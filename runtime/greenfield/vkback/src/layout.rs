@@ -63,6 +63,11 @@ pub fn with_samplers(d: &Dev, sets: [vk::DescriptorSetLayout; 2], descs: &[Optio
         let layouts = [sets[0], sets[1], l2];
         let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(256)];
         let pl = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None).map_err(e)?;
+        if crate::pipejob::fp_on() {
+            // What the layout is made of (VKB_PIPE_FP): the static samplers as the device gets them.
+            let q: Vec<String> = descs.iter().map(|q| format!("{:?}", q.map(|q| { let mut r = q; let b = crate::config_overlay::mip_lod_bias(); if b != 0.0 && !r.bias.is_nan() { r.bias += b; } viewdesc::sanitise_sampler(&r, d.limits.max_sampler_lod_bias) }))).collect();
+            crate::pipejob::layout_fp(vk::Handle::as_raw(pl), q.join(";"));
+        }
         Ok((pl, l2, samplers))
     }
 }

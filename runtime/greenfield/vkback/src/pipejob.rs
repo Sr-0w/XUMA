@@ -174,7 +174,28 @@ pub fn make(dev: &ash::Device, cache: vk::PipelineCache, job: &Job) -> Result<vk
     r
 }
 
+/// VKB_PIPE_FP=<file>: every pipeline creation's full input, one line each (cache-miss hunt).
+pub fn fp_on() -> bool {
+    static ON: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    fp_file(&ON).is_some()
+}
+fn fp_file(on: &'static std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>>) -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    on.get_or_init(|| std::env::var("VKB_PIPE_FP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)).as_ref()
+}
+static FP_FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+static LAYOUTS: std::sync::Mutex<Option<std::collections::HashMap<u64, String>>> = std::sync::Mutex::new(None);
+pub fn layout_fp(raw: u64, what: String) {
+    LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(raw, what);
+}
+fn fp_write(line: String) {
+    if let Some(f) = fp_file(&FP_FILE) {
+        use std::io::Write;
+        let _ = writeln!(f.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
+    }
+}
+
 thread_local! {
+    static FP_STAGES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Set by the creation call: whether the driver found the pipeline in the pipeline cache.
     static CACHE_HIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -211,6 +232,7 @@ fn describe(job: &Job) -> String {
 /// [`make`] with extra creation flags for a compute pipeline (the offline cost tool's capture
 /// flags, vk-xlcost): the same SPIR-V patches and subgroup sizes as a run.
 pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: vk::PipelineCreateFlags) -> Result<vk::Pipeline, String> {
+    let cache = shard_of(cache, job);
     unsafe {
         let mut modules = vec![];
         let mut uses = crate::pipestate::SpirvUses::default();
@@ -241,6 +263,10 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                     crate::valdump::maybe_patch(&mut code, hash);
                 }
             }
+            if fp_on() {
+                let words: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+                FP_STAGES.with(|v| v.borrow_mut().push(format!("{stage:?}={}", &blake3::hash(&words).to_hex()[..16])));
+            }
             let u = crate::pipestate::spirv_uses(&code);
             uses.interlock |= u.interlock;
             uses.subgroups |= u.subgroups;
@@ -263,6 +289,14 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                 ci = ci.push_next(sz);
             }
             sci.push(ci);
+        }
+        if fp_on() {
+            let st = FP_STAGES.with(|v| std::mem::take(&mut *v.borrow_mut())).join(" ");
+            let sizes: Vec<u32> = job.stages.iter().map(|(st, _c, w)| stage_size(*st, *w).unwrap_or(0)).collect();
+            let lay = LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&vk::Handle::as_raw(job.layout)).cloned()).unwrap_or_default();
+            let gfx = job.gfx.as_ref().map(|g| format!("{:?} | {:?} | {:?}", g.g, g.vbinds, g.vattrs)).unwrap_or_default();
+            let h = |x: &str| blake3::hash(x.as_bytes()).to_hex()[..16].to_string();
+            fp_write(format!("{} | code {st} | sizes {sizes:?} extra {:?} | layout {} | gfx {} | uses {:?}", describe(job).split(" state").next().unwrap_or(""), extra, h(&lay), h(&gfx), (uses.interlock, uses.subgroups, uses.writes_sample_mask)));
         }
         let r = match &job.gfx {
             Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
@@ -682,31 +716,86 @@ pub enum CacheLoad {
     Skipped(&'static str),
 }
 
-/// A pipeline cache, with the saved data if there is any (the driver ignores data that is not its), unless
-/// `skip` or the size limit says no.
-pub fn load_cache(dev: &ash::Device, path: Option<&PathBuf>, skip: Option<&'static str>) -> (vk::PipelineCache, CacheLoad) {
-    let mut how = CacheLoad::Empty;
-    let mut data = Vec::new();
-    if let Some(r) = skip {
-        how = CacheLoad::Skipped(r);
-    } else if let Some(p) = path {
-        remove_stale_temps(p);
-        match std::fs::metadata(p).map(|m| m.len()) {
-            Ok(n) if n > MAX_CACHE_BYTES => how = CacheLoad::TooBig(n),
-            Ok(_) => {
-                if let Ok(d) = std::fs::read(p) {
-                    how = CacheLoad::Loaded(d.len() as u64);
-                    data = d;
-                }
-            }
-            Err(_) => {}
+/// Pipeline caches per pipeline, in [`SHARDS`] parts: the AMD Windows driver hands back at most
+/// ~1.43 GiB from vkGetPipelineCacheData (2026-12-04: 83,668 pipelines 1,184 MB, 93,406 and 101,397
+/// both 1,461.5 MB), so one cache past that saved only part of what it held: the precompile's bake
+/// hit everything in its own process and the run, reading the file, compiled thousands again
+/// (4-5 s per world compute pipeline, the title's watchdog at world entry). Each pipeline goes to
+/// the part its shaders name ([`shard_index`]), the same in the bake and the run; each part is a
+/// file of its own (`<cache>-s<k>.bin`), far below the driver's limit.
+pub const SHARDS: usize = 8;
+static SHARD_SETS: std::sync::Mutex<Option<std::collections::HashMap<u64, Vec<vk::PipelineCache>>>> = std::sync::Mutex::new(None);
+
+/// The file of part `k` of the cache at `path`.
+pub fn shard_path(path: &std::path::Path, k: usize) -> PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("pipelines");
+    path.with_file_name(format!("{stem}-s{k}.bin"))
+}
+
+/// The part of the cache a pipeline goes to: by its shaders (stage and console hash), so the bake and
+/// the run agree whatever the state.
+fn shard_index(job: &Job) -> usize {
+    let mut h = blake3::Hasher::new();
+    let mut any = false;
+    for (_, c, _) in &job.stages {
+        if let Code::Db(_, stage, hash) = c {
+            h.update(stage.as_bytes());
+            h.update(hash.as_bytes());
+            any = true;
         }
     }
-    let ci = vk::PipelineCacheCreateInfo::default().initial_data(&data);
-    let cache = unsafe { dev.create_pipeline_cache(&ci, None) }
-        .or_else(|_| unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
-        .unwrap_or(vk::PipelineCache::null());
-    (cache, how)
+    if !any {
+        return 0;
+    }
+    (h.finalize().as_bytes()[0] as usize) % SHARDS
+}
+
+/// The cache part `job` is made with: `cache` is the handle [`load_cache`] returned.
+fn shard_of(cache: vk::PipelineCache, job: &Job) -> vk::PipelineCache {
+    let sets = SHARD_SETS.lock().unwrap_or_else(|e| e.into_inner());
+    match sets.as_ref().and_then(|m| m.get(&vk::Handle::as_raw(cache))) {
+        Some(parts) => parts[shard_index(job)],
+        None => cache,
+    }
+}
+
+/// The caches, with the saved data if there is any (the driver ignores data that is not its), unless
+/// `skip` or the size limit says no. The handle returned stands for all [`SHARDS`] parts.
+pub fn load_cache(dev: &ash::Device, path: Option<&PathBuf>, skip: Option<&'static str>) -> (vk::PipelineCache, CacheLoad) {
+    let mut how = CacheLoad::Empty;
+    let mut parts = Vec::with_capacity(SHARDS);
+    let mut total = 0u64;
+    for k in 0..SHARDS {
+        let mut data = Vec::new();
+        if let Some(r) = skip {
+            how = CacheLoad::Skipped(r);
+        } else if let Some(p) = path.map(|p| shard_path(p, k)) {
+            remove_stale_temps(&p);
+            match std::fs::metadata(&p).map(|m| m.len()) {
+                Ok(n) if n > MAX_CACHE_BYTES => how = CacheLoad::TooBig(n),
+                Ok(_) => {
+                    if let Ok(d) = std::fs::read(&p) {
+                        total += d.len() as u64;
+                        data = d;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let ci = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+        let cache = unsafe { dev.create_pipeline_cache(&ci, None) }
+            .or_else(|_| unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
+            .unwrap_or(vk::PipelineCache::null());
+        parts.push(cache);
+    }
+    if total > 0 && !matches!(how, CacheLoad::TooBig(_)) {
+        how = CacheLoad::Loaded(total);
+    }
+    let first = parts[0];
+    if first != vk::PipelineCache::null() {
+        SHARD_SETS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(vk::Handle::as_raw(first), parts);
+    }
+    (first, how)
 }
 
 /// Writes the cache's data to `path` (through a temporary file, so a run stopped meanwhile leaves
@@ -716,14 +805,20 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
     if cache == vk::PipelineCache::null() {
         return Ok(0);
     }
-    let data = unsafe { dev.get_pipeline_cache_data(cache) }.map_err(|e| e.to_string())?;
+    let parts = SHARD_SETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&vk::Handle::as_raw(cache)).cloned()).unwrap_or_else(|| vec![cache]);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(data.len())
+    let mut total = 0;
+    for (k, part) in parts.into_iter().enumerate() {
+        let data = unsafe { dev.get_pipeline_cache_data(part) }.map_err(|e| e.to_string())?;
+        let p = shard_path(path, k);
+        let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+        total += data.len();
+    }
+    Ok(total)
 }
 
 #[cfg(test)]

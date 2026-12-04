@@ -46,7 +46,6 @@ impl Live {
             infos.push(frame::objects::PipelineInfo { shaders, graphics: p.graphics, graphics_bad: false });
         }
         self.sync_shaders();
-        let n = infos.len();
         let warm_known = self.be.warm_loaded(s.warm);
         (self.log)(&format!("vkback live: pipeline warm-up: {warm_known} pipelines known from earlier runs (the store's recorded pipelines)"));
         self.be.sstore.started(s.known);
