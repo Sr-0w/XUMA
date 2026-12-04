@@ -557,6 +557,38 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // reads into 4 KiB-aligned destinations can retry a failed `ReadFile`
 // forever. So the destination is opened first.
 
+/// Pass A (umem homes): whether part of `[at, at + len)` is a page whose home is VRAM (a parked CPU
+/// view: the kernel's write would fail, and faulting it home costs a GPU wait).
+fn over_vram_home(at: usize, len: usize) -> bool {
+    if !boxon_gpu_vk::homes_any_moved() || len == 0 {
+        return false;
+    }
+    let mut a = at & !0xffff;
+    while a < at + len {
+        if boxon_gpu_vk::home_is_vram_va(a.max(at)) {
+            return true;
+        }
+        a += 0x10000;
+    }
+    false
+}
+
+/// Pass A: `data` written at title address `at` by page home (VRAM through the BAR, else a copy
+/// through the address), then noted written for the GPU side's copies.
+fn write_by_home(at: usize, data: &[u8]) {
+    let mut done = 0;
+    while done < data.len() {
+        let a = at + done;
+        let k = (0x10000 - (a & 0xffff)).min(data.len() - done);
+        if !boxon_gpu_vk::home_write_va(a, &data[done..done + k]) {
+            // SAFETY: the title's buffer; a user-mode copy faults like the title's own writes.
+            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), a as *mut u8, k) };
+        }
+        done += k;
+    }
+    boxon_gpu_vk::title_memory_written(at, data.len(), false);
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -569,6 +601,24 @@ pub extern "system" fn ReadFile(
             crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
                 format!("ReadFile into {:#x}, {len} bytes", buffer as usize)
             });
+        }
+        // Pass A: a synchronous read over VRAM-homed pages lands aside, then by page home.
+        if overlapped.is_null() && over_vram_home(buffer as usize, len as usize) {
+            let mut tmp = vec![0u8; len as usize];
+            let mut got = 0u32;
+            let ok = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+                file, tmp.as_mut_ptr(), len, &mut got, std::ptr::null_mut(),
+            );
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            if ok != 0 {
+                write_by_home(buffer as usize, &tmp[..got as usize]);
+            }
+            if !read.is_null() {
+                // SAFETY: the title's out parameter.
+                unsafe { read.write(got) };
+            }
+            unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+            return ok;
         }
         let writing = boxon_gpu_vk::kernel_writing(buffer as usize, len as usize);
         let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
@@ -601,6 +651,14 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
                 format!("fread into {:#x}, {total} bytes", buffer as usize)
             });
+        }
+        if over_vram_home(buffer as usize, total) && size > 0 {
+            let mut tmp = vec![0u8; total];
+            let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
+                tmp.as_mut_ptr(), size, count, stream,
+            );
+            write_by_home(buffer as usize, &tmp[..(n * size).min(total)]);
+            return n;
         }
         let _writing = boxon_gpu_vk::kernel_writing(buffer as usize, total);
         return host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
