@@ -1,0 +1,192 @@
+# Pass A: VRAM homes by use (design, 2026-12-04)
+
+Lead's order: audit-vk27.md grouped pass A-E, A first. ARCHITECTURE.md sections 2-4 are the target;
+this is how umem gets there. Status lines at the end.
+
+## What is there today (read 2026-12-04)
+
+* Every umem chunk on Windows is a page-file section mapped in our process and imported into Vulkan as
+  host memory (`os_win.rs` `make_chunk` -> `import_host_pointer_chunk`), whatever its `Kind`:
+  `Kind::Vram` only picks the host-pointer memory type the driver allows (system memory). **No title
+  byte lives in VRAM**; the GPU reads all of it over PCIe (vk27: GPU 91 ms/frame, the serial
+  single-group passes of the RT builder pay dependent loads over PCIe).
+* The pool (XMemAllocatePhysicalPages, 6.3 GB + 0.77 GB WC) is backed by 64 MiB chunks entered at a
+  pool chunk's first view (`PoolState::backing`), one kind per chunk. CPU views: `MapViewOfFile3` of
+  the chunk's section at the title address. GPU views: sparse binds of the chunk's `VkDeviceMemory`
+  into the title windows (8 x 16 GiB, `binds.rs`), ordered against vkback's reader timeline.
+* Title views of pool pages, census (vk55): 6.27 GB allocation shown cpu+both / gpu+both /
+  cpu+gpu+both; 0.77 GB shown write-combined only. Almost every page has a CPU-reachable view
+  *somewhere*; whether the CPU really touches it is the question (`BOXON_UMEM_CPU_PROBE`, vk63).
+
+## Target
+
+A physical page (64 KiB of the pool, or of an XMemAlloc block) has one home: RAM (section, CPU views
+mapped at the title addresses) or VRAM (device-local memory; every CPU view at a title address is a
+no-access placeholder; HLE writers reach it through the chunk's own host-visible BAR mapping).
+
+1. **Per-page home.** `PoolState::backing` stays the default home per 64 MiB pool chunk; a page whose
+   home differs from its chunk's has an entry in `PoolState::moved: HashMap<page, (chunk, off)>`.
+   Lookups (`pool_view*`, `read_backing`, HLE writes) take the page's home, not the chunk's.
+2. **Reverse map.** `PoolState::shown: HashMap<page, SmallVec<(addr, cpu)>>`: every title address the
+   page is shown at, so a migration rebinds every alias (one physical identity, all views).
+3. **VRAM chunks.** `Kind::Vram` allocates device-local + host-visible memory (ReBAR type), not a
+   section: `RawChunk::handle = OsHandle::Device { mapped }` with the driver's mapping for HLE writes.
+   No CPU view at a title address can map it: `map_view` of a VRAM page = `map_none` placeholder
+   (reserved, no access), remembered as "CPU view parked".
+4. **Migration (one mechanism, both ways).** `Memory::migrate(pages, to)`: under the state lock
+   claim the pages (`busy`), then without it:
+   a. allocate the new homes (64 KiB pages of a chunk of the target kind, runs of up to 2 MiB);
+   b. wait for the reader timeline value covering all GPU work submitted before the decision (the
+      only work that may still write the old home);
+   c. copy old -> new on the GPU (one command buffer on umem's queue, one fence per batch);
+   d. queue the sparse rebinds of every GPU alias to the new home (the bind waits on (b), later
+      reader submissions wait on the bind: `binds.rs` order);
+   e. RAM target: map every CPU view from the new section; VRAM target: park every CPU view;
+   f. retire the old home to the graveyard, freed once the bind flush and the reader timeline passed
+      (`bury`, existing rule).
+   No second copy is ever visible: the CPU views are parked or unmapped during (b)-(e) and a CPU
+   access waits in the fault handler; the GPU sees old or new, never a mix (one bind per page).
+5. **CPU fault -> RAM.** A vectored handler (registered first, before the write guards and the
+   crash handler) catches an access violation on a parked view: `migrate([page run], Ram)`, map, let
+   the access run again. Pinned in RAM after it (hysteresis: a page that went back to RAM twice stays
+   there; counted).
+6. **GPU-steady -> VRAM.** A sampler thread parks random RAM pages of the CPU-reachable spaces for a
+   window (as `cpuprobe.rs`): a page not touched by the CPU in `K` windows while the GPU binds name it
+   is migrated to VRAM in batches, under the VRAM budget (VK_EXT_memory_budget, headroom for vkback's
+   images and arenas). Initial home stays RAM (today's behaviour: safe start, no fault storm at boot).
+7. **HLE writers.** DirectStorage (`write_physical`, `page_window`) and the other HLE writers ask umem
+   for the page's home: RAM -> the section view as today; VRAM -> the BAR mapping (write-combined,
+   sequential writes only; no reads through it).
+8. **Kernel writes.** A kernel API writing a parked page (ReadFile into title memory) fails with
+   ERROR_NOACCESS instead of faulting: HLE file reads into title memory touch (fault in) the
+   destination first; pages the title hands to host kernel32 calls directly are pinned in RAM
+   (counted, rule 32 if one fails).
+
+## Invariants (STRICT)
+
+* One home per page; the ledger (`PoolState`) is the only truth; every bind and CPU view is checked
+  against it in STRICT after each migration batch.
+* A parked CPU view is never readable; an unbound GPU page is never read (poison page in STRICT).
+* Migrations are counted per direction, with bytes, waits and copy time; a page that bounces twice is
+  pinned and reported.
+
+## Order of implementation
+
+1. umem: per-page home table + reverse map + VRAM chunk kind + parked CPU views (unit tests).
+2. umem: `migrate` (both ways), graveyard reuse, counters.
+3. boxon-hle: fault handler, HLE writer routing (DirectStorage), kernel-write guard.
+4. Sampler + budget.
+Then B, C, D; then one non-STRICT discovery run, global analysis, STRICT validation.
+
+## Status
+
+* 2026-12-04 19:50: design written; vk63 = CPU probe discovery run (which CPU-reachable pool pages
+  the CPU really touches) to size the VRAM share and the fault rate.
+* vk63 (CPU probe, before world entry): of ~3,500 sampled CPU-reachable pool pages, 4 read and 3
+  written by the CPU in 100 ms windows (< 0.2 %): VRAM homes with fault migration are viable.
+* 2026-12-04 21:10, commit 60f7683a: pass A implemented (devheap.rs, homes.rs; routing of binds,
+  CPU views, read_backing; copies in the bind flushes; placement thread; fault handler; write-watch
+  hook; DirectStorage pre-touch; vkback in-place pins and self-read fallback).
+* vk64 (first run): 44,427 pages to VRAM (2.5 GiB), 3,692 back (3,846 faults, 1.8 ms each on
+  average), 629 pages touched while watched, 85 pinned in place. Died on a rule-32 stop: a parked
+  view in the HLE's own pool window (not umem's placeholders) could not be mapped again (error
+  487). Fix: views in our own window are parked by protection (no access, still mapped to the RAM
+  page) and restored by protection; title addresses keep placeholders. vk65 checks it.
+* vk65-vk76 (fixes, in order): views with mixed protections (thread stack guard pages) are never
+  watched (one restore per 64 KiB lost them); only read-write views are watched (a read-only view is
+  the write watch's guard); the VRAM room comes from the driver's budget less 3 GiB headroom and no
+  watching happens without room; kernel writes into title memory (ReadFile, fread, DirectStorage raw
+  reads) touch parked pages first and those pages are not watched/moved for 30 s; a fault finds a
+  view in any of our transitions (PARKED set before WATCHED cleared, access restored before an entry
+  goes, the handler looks again ~20 ms while a page is no-access or a placeholder).
+* Loading stalls (vk67-vk72, the title idle, no thread in umem): with every CPU-viewed pool page
+  eligible. Copies verified exact (vk72). vk73 (nothing moved) loaded. Eligible now: pages the title
+  shows in a GPU space (GPU-only, write-combined, GPU-cached 'both') and not in its CPU-only space
+  (heaps; what it hands the kernel lives there). viewspace.rs classes reach umem through a hook.
+* vk77: loading progressed, world reached at 14.4 fps, but 47.8k of 104.7k moved pages came back
+  (53k faults, 372 s waited): 28k DirectStorage writes into recycled streaming pages. Fix (720c9365):
+  HLE writers write VRAM-homed pages through the BAR (write_physical by page home; no in-place decode
+  window over pool pages while homes move; address destinations made aside and written by home).
+* Open: the fault path waits for all submitted GPU work (~7 ms each); the cpu+gpu+both pages (~4 GB)
+  are not eligible yet (what in them stalls the title is unknown).
+* vk78-vk82: races fixed (HLE write vs pending inbound copy: 331526da; aligned aside buffer for
+  routed ReadFile: 212c3734); vk81/vk82 still idle early (3 draws/frame, 0 faults, 0 HLE writes):
+  cause not found. vk83 (`UMEM_HOMES_DELAY_S=200`: moves start in the world) reached step 5 of the
+  opening (boat talk), picture matches the console reference (user's video, 2026-12-04).
+* **vk83 verdict (gameplay)**: pass A as it is costs more than it gives: 2,079 faults, 482 s waited
+  (~230 ms each: a fault waits for all submitted GPU work, several frames in the world), 6,375 moved
+  / 1,945 back, 277 MiB resident; GPU 84-88 ms/frame vs 55-71 ms before the moves. Faults are mostly
+  the title's asynchronous (OVERLAPPED) file reads into resource pages (kernel writes, not routed).
+* Next (design): (1) a cheap fault: read faults map the RAM page read-only at once after a CPU copy
+  from the BAR, the GPU copy back runs when the reader passes, write access then; only writes wait;
+  (2) pages a kernel call wrote stay in RAM (pinned), or async reads are routed aside like sync ones;
+  (3) longer observation. Pass A stays off by default until a run shows a net GPU gain without stalls.
+
+## v2: placement by real use (lead, 2026-12-04 night)
+
+Lead after vk83: the problem is the placement policy, not the migration speed; build an architecture
+that avoids the ping-pong, not one that makes it faster. The BAR-snapshot "fast read fault" was
+dropped (a GPU write in flight makes the snapshot incoherent; reverted before any commit).
+
+Fact that reframes it: textures (most resource bytes) are not read by the GPU from title memory each
+frame: vkback copies them once into its own images (already in VRAM). Moving their source pages
+buys little and only creates traffic. What the GPU reads by address every frame is buffers
+(vertex/index, constants, structured, shader by-address reads) and RT structures.
+
+1. **Real use, from vkback**: per frame, the title ranges the GPU reads by address (buffer views,
+   root views, vertex/index, RT) and the ranges it writes (UAV, targets, copy destinations, labels,
+   with their submission serial), at 64 KiB, as bitsets folded per frame.
+2. **Candidates**: read by address by the GPU in most recent frames, shown in a GPU space of the
+   title, no CPU write and no kernel operation on it. Texture source pages stay in RAM.
+3. **Initial placement in VRAM** once a page is established hot (one move).
+4. **Targeted return**: a move back waits only for the last submission that writes that page; none in
+   flight -> the copy needs no GPU wait (coherent by construction).
+5. **No ping-pong**: a page brought back by a CPU write is pinned in RAM for the run (CPU-written
+   data); pages a kernel operation targets are pinned until that operation completes.
+
+Step 1 first: it also measures how much the GPU reads by address per frame (the ceiling of pass A's
+gain) before anything moves.
+* **v2 PoC measurement (vk85, fullscreen, VKB_USAGE)**: what the GPU reads through declared paths
+  (buffer/root views, descriptors, copies, labels) is tiny: steady 8-11 MiB/frame (6 MiB in UAV
+  buffers), 40-50 MiB seen over 8 frames. Meanwhile ~360 draws/dispatches per frame get the memory
+  base and read by addresses computed in shaders (pointers in the title's data: world mesh shaders,
+  RT builder): invisible to vkback and to the API. A declared GPU-only category is a few MiB: the
+  PoC as scoped cannot show a gain. Ghidra: physical page mapping goes through one generic manager
+  (free-page table, scatter buffer), no per-category type there. Next: measure the real GPU read set
+  on the GPU side (sampled page bitmap in translated by-address loads, diagnostic switch), the
+  ceiling of pass A, before any placement work.
+
+## v2 PoC result (2026-12-04 night): negative, and why
+
+* Real GPU read set (vk89, `BOXON_PAGE_USAGE=1` shader page marks + declared accesses; a lower
+  bound: one lane per access marks): 45-153 MiB steady per frame, 86-235 MiB over 8 frames, ~90 %
+  of it memory reached by shader-computed addresses (no declared buffer resource).
+* Arm A (vk89, instrumented, nothing moves), PresentMon 120 s from fps line 62: 12.5 fps; frametime
+  median 79.1 / P95 100.4 / P99 148.1 ms; GPU busy median 78.4 / P95 96.6 / P99 109.2 ms.
+* Arm B (vk90, `UMEM_HOMES=1 UMEM_HOMES_POC=hot`: only the steady read set moves): **fidelity
+  regression** (user: low-LOD 3D, textures, flicker; at 330 s arm B was still at opening step 3 with
+  low-LOD people while arm A was at step 5). Stopped: no perf A/B on a degraded picture.
+* Why: of 98,015 hot-page looks, 49 % are not pool pages (umem blocks: the title's XMemAllocDefault
+  GPU heaps, outside pass A's scope), 35 % are pool pages the title also shows in its CPU-only space,
+  7.5 % have no GPU view. The 19 MiB that moved were not GPU-only: 62 came back (71 CPU faults,
+  ~26 ms each), 69 kernel writes and 70 DirectStorage writes targeted them. "Read by the GPU every
+  frame" is not "used by the GPU only": the hot set is shared CPU/GPU data (streaming state), and
+  stalls on it starved streaming (low LOD, late scenes).
+* Ceiling: even all of the read set in VRAM is 50-150 MiB/frame, a few ms of PCIe at 25 GB/s against
+  ~78 ms of GPU time: pass A cannot be the main lever. No further investment in pass A placement
+  until the GPU time is attributed (gpuprof by pass: which dispatches/draws make the 78 ms and
+  whether they are memory-latency bound).
+* Arm B's PresentMon window did complete before the stop: 16.7 fps, frametime median 60.0 / P95 88.5
+  / P99 146.1 ms, GPU busy median 60.0 / P95 84.2 / P99 92.1 ms. **Not a gain**: arm B was at opening
+  step 3 with low-LOD models (less GPU work) while arm A was at step 5; the windows show different
+  scenes. Recorded for completeness only.
+
+## Closed for now (lead, 2026-12-04 night)
+
+Pass A is closed provisionally (`PLAN.md`). Kept in the tree, all **off by default**: the migration
+mechanism (`umem/src/devheap.rs`, `homes.rs`, `UMEM_HOMES`), the GPU-only PoC (`UMEM_HOMES_POC=hot`,
+`UMEM_HOMES_CLASS=gpuonly`), the diagnostics (`VKB_USAGE`, `BOXON_PAGE_USAGE`, `UMEM_HOMES_VERIFY`,
+`VKB_CPU_SPACE_WRITES`). Limits recorded: umem blocks outside the pool (~49 % of the GPU read set),
+shared CPU/GPU access (~35 % of the pool part has CPU-only-space aliases), synchronisation costs
+(parking, faults, kernel pins, bind ordering) above the PCIe time saved. Reopened in pass H only if
+the H profile shows PCIe latency / RAM reads as a significant bottleneck.

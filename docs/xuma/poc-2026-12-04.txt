@@ -1,0 +1,71 @@
+device AMD  Radeon RX 7800 XT driver 0x8001a0 api 1.4.359
+== 1. sparse windows
+PASS sparse buffer 2 GiB                                        da 0x200600000 align 0x10000 types 0xf
+PASS sparse buffer 4 GiB                                        da 0x200600000 align 0x10000 types 0xf
+PASS sparse buffer 64 GiB                                       da 0x200600000 align 0x10000 types 0xf
+PASS sparse buffer 1024 GiB                                     da 0x200600000 align 0x10000 types 0xf
+     replayable window without a request: da 0x3ffc00000000, opaque 0x3ffc00000000
+PASS window at chosen address 0x200000000000                    got 0x200000000000
+PASS window at chosen address 0x400c00000000                    got 0x400c00000000
+PASS window at chosen address 0x400000000000                    got 0x400000000000
+FAIL window at chosen address 0x1000000000000                   ERROR_UNKNOWN
+PASS window at chosen address 0x7f0000000000                    got 0x7f0000000000
+PASS 8 back-to-back 2 GiB windows at chosen addresses           8 made
+     4 GiB at 0x200000000000 external-host false: 0x200000000000
+     4 GiB at 0x200000000000 external-host true: 0x200000000000
+     16 GiB at 0x200000000000 external-host false: 0x200000000000
+     16 GiB at 0x200000000000 external-host true: 0x200000000000
+     32 GiB at 0x200000000000 external-host false: ERROR_UNKNOWN
+     32 GiB at 0x200000000000 external-host true: ERROR_UNKNOWN
+     64 GiB at 0x200000000000 external-host false: ERROR_UNKNOWN
+     64 GiB at 0x200000000000 external-host true: ERROR_UNKNOWN
+     128 GiB at 0x200000000000 external-host false: ERROR_UNKNOWN
+     128 GiB at 0x200000000000 external-host true: ERROR_UNKNOWN
+     256 GiB at 0x200000000000 external-host false: ERROR_UNKNOWN
+     256 GiB at 0x200000000000 external-host true: ERROR_UNKNOWN
+     512 GiB at 0x200000000000 external-host false: ERROR_UNKNOWN
+     512 GiB at 0x200000000000 external-host true: ERROR_UNKNOWN
+     1024 GiB at 0x200000000000 external-host false: ERROR_UNKNOWN
+     1024 GiB at 0x200000000000 external-host true: ERROR_UNKNOWN
+PASS 128 GiB as 8 back-to-back 16 GiB windows at chosen addresses 8 made
+PASS one dispatch reads across a 16 GiB window boundary         SUCCESS SUCCESS SUCCESS SUCCESS SUCCESS v0=0x12345679 vlast=0x12345679
+     working window 16 GiB at 0x200000000000 (page 0x10000, types 0xf)
+== 2. title RAM imported in place
+PASS VirtualAlloc at a fixed title address                      0x40000000
+PASS host pointer properties (private)                          Ok(aaaa)
+     host-import types 0xaaaa & window types 0xf; picked Some(3)
+PASS import private title memory (64 MiB)                       
+PASS GPU r/w of imported RAM, plain buffer, CPU sees it         SUCCESS w[8388608]=7
+PASS bindSparse imported RAM into the window at its title address SUCCESS
+PASS GPU r/w at bias + title address, CPU at title address      SUCCESS
+== 3. section view in place
+PASS section view at a fixed title address                      0x50000000
+PASS host pointer properties (section view)                     Ok(aaaa)
+PASS import a section view (64 MiB)                             
+PASS bindSparse a section view into the window                  SUCCESS
+PASS GPU reads the section through the window                   SUCCESS
+== 4. VRAM bound into the window
+PASS allocate 64 MiB VRAM (device-local, not host-visible)      type Some(0)
+PASS bindSparse VRAM into the window                            SUCCESS
+PASS GPU RAM -> VRAM -> RAM by title address                    SUCCESS SUCCESS
+== 5. migration at a stable address
+PASS move 1 MiB to VRAM: copy, rebind, CPU access off           SUCCESS SUCCESS 499 us
+PASS GPU r/w at the unchanged address after the move            SUCCESS
+PASS move back to RAM: GPU's write seen by the CPU at the title address SUCCESS SUCCESS w[0]=0xc0de0001
+== 6. holes and aliases
+PASS read of an unbound page returns 0 (no fault)               SUCCESS got 9
+PASS write to an unbound page is dropped (device alive)         SUCCESS
+PASS one RAM page at two title addresses (alias)                SUCCESS SUCCESS
+== 7. machine code
+PASS ISA: plain global loads/stores, no descriptor waterfall    SUCCESS global_load 3 global_store 3 buffer_load 0 s_cbranch_execnz 2 readfirstlane 0 (k.isa)
+== 8. read speed (256 MiB stream, 1M random reads x 64)
+     device before the speed test: SUCCESS
+     plain stream groups 1 words 1024: SUCCESS 100 us
+     plain stream groups 64 words 1048576: SUCCESS 214 us
+     plain stream groups 2048 words 1048576: SUCCESS 110 us
+     plain stream groups 2048 words 67108864: SUCCESS 757 us
+     stream VRAM: plain 384 GB/s, window 382 GB/s, 64 KiB scatter 218 GB/s (bind SUCCESS)
+     random VRAM: plain 13021 us, window 13032 us, 64 KiB scatter 57414 us
+PASS window read cost within 10 % of a plain buffer             
+     stream imported RAM through the window: 26.2 GB/s
+== 0 failed

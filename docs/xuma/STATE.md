@@ -1,0 +1,267 @@
+# Vulkan backend: state (read first after a compaction)
+
+**Plan (lead 2026-12-04 night, permanent): `docs/xuma/PLAN.md`, passes A-H.** A closed for now
+(off by default, `pass-a.md`); B direct descriptors is next. GPU baseline before B-H:
+`docs/xuma/profile-2026-12-04.md` (122/110 ms GPU at world entry, 80 ms compute, 13-16 ms
+barriers + descriptor copies, 4K passes = title output stage 0.31 ms, translation x2.2).
+
+Branch `vulkan/xmem-windows` (worktree `Victory/wt-vulkan`, remote `native`). D3D12 branch
+`chatgpt/e6-shared-direct` is the frozen historical reference (benchmarks only).
+
+Lead 2026-12-04: priority = this branch; target architecture in `ARCHITECTURE.md` (to write);
+Vulkan direct, AMD driver, 8 x 16 GiB windows, by-address shaders, hardware page mapping,
+place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/custom driver.
+
+## Layout
+* `greenfield/vk-poc`: the feasibility probe (all PASS, `feasibility.md`).
+* `runtime/`: Boxon (GPL-3, CaullenOmdahl/Boxon ff58dcd, VKtory greenfield) imported by
+  `git subtree`; build `cd runtime && GLSLC=/c/tools/msys-shaderc/ucrt64/bin/glslc.exe cargo build --release -p boxon`.
+  Tools vkback needs at run time, in `%USERPROFILE%\.local\share\boxon\vkback\`: `dxil-probe.exe`
+  + `dxil-spirv-c-shared.dll` (dxil-spirv b540c8a, MIT, built with MSVC: scratchpad `build_dxil.bat`),
+  `translate-dir.exe`, `rect-gs.exe` (`runtime/greenfield/vkback/translate`, cargo).
+* Run: `BOXON_BACKEND=vulkan RUST_LOG=info runtime/target/release/boxon.exe run <game exe> --execute`.
+  `BOXON_KEYS=20:Enter,...` scripted keys (Enter = A). `BOXON_TRACE_AT=<hex>` CPU map trace.
+
+## Done
+1. umem Windows: 16 GiB windows at 0x2000_0000_0000 (driver: <=16 GiB, <2^48); placeholders from
+   the OS's regions; one CPU view per 64 KiB page (no whole-run unmap gap). Commit 7dd8522d.
+2. Device fault report on loss (`umem::Memory::fault_report`, VK_EXT_device_fault).
+3. Title reaches its loading artwork rendered by vkback (2026-12-04 12:00), with RGD armed.
+
+## Findings
+* RTSS (RivaTuner overlay, from MSI Afterburner) hooks vkQueuePresentKHR: with it, device losses
+  (fault READ at 0x0) and a driver crash under RGD. **Close RTSS/Afterburner before every run.**
+* Grey/black screen earlier = those device losses.
+
+4. Runs vk17/vk18 (2026-12-04 12:00-12:10): Press A passed, loading screen ("Compiling shaders
+   4/5") at a steady 30 fps; `vk-store warm` + `bake-pipelines` before each run (19099 shaders,
+   155 pipelines; scratchpad `vkrun.sh`).
+5. dxil-spirv option `DXIL_SPV_OPTION_WIDE_ROOT_SPACE` (`dxil-spirv-wide-root.patch`, on b540c8a):
+   BDA root descriptors of one register space take a 64-bit byte offset (coordinate 0 = low
+   bits, 1 = high bits) for raw loads/stores, atomics and cmpxchg. Builds; not yet used by
+   vkshader. It is how by-address accesses become `root + title` with no flat views.
+
+## Findings
+* Blocker now: at the world's first frame (frame ~1602, first world pipelines, upload memory
+  grows) vkback's host loop stops (no fps line, no device loss); 30 s later the title's main-loop
+  watchdog (+0x23cf683, write 0x0) kills it. Same in vk17 and vk18. vk19 dumps every thread's
+  stack with cdb during the stall (scratchpad `stalldump.sh`).
+* RTSS: telemetry through PresentMon (ETW, no hook) instead; an A/B with RTSS once gameplay is
+  stable, to tell whether its hook or our sparse windows are at fault.
+
+6. Precompile (lead 2026-12-04: no compile as the game goes): `boxon precompile <title dir>` and
+   every Vulkan `boxon run` first put the whole shader set (shaders.rpf, 25,889 unique containers)
+   through console->DXIL, DXIL->SPIR-V and the recorded pipelines, behind the XUMA loading screen
+   (`apps/boxon/src/precompile.rs`, GDI+, English, elapsed + remaining time; `BOXON_FULLSCREEN=1`
+   borderless fullscreen for it and the title). Commit 8575d2e1.
+7. True BDA (commit 513b7ebd): by-address accesses go through vkshader `TITLE_SPACE` (space 2,
+   structured buffers of dwords, coordinates = 64-bit title address); dxil-spirv's wide root space
+   makes it `0x2000_0000_0000 + address` with the base a shader constant. vkback writes no flat
+   views any more (only the past-the-window count slot). 346 vkshader tests pass.
+
+## Next
+* Root-cause the world-entry stall (stacks).
+* BDA precompile 2026-12-04 13:25: 25,749 translated, 195 not translatable (as before), 518
+  pipelines compiled, 0 failed, 638 s cold. Title-root shaders checked: probe maps space 2,
+  SPIR-V has PhysicalStorageBuffer and the 0x2000 base constant (about 1 shader in 150 uses it).
+* vk21 (BDA, 13:33): 30 fps through boot/menus, no device loss, no past-window access; stall at
+  frame 1565 (world entry) = live pipeline compiles of world pipelines (one worker in the driver
+  >5 s per pipeline, draw waits, STUCK 12 s x2 > title watchdog 30 s). Not a lost job. vk20 failed
+  before the title: RGD (crash mode) slows the driver bake ~600x and failed it; no RGD by default.
+* The run recorded the 83,668 pipelines the title creates; precompile baked all (0 failed, 1219 s,
+  cache 1.18 GB). Loading screen ETA now from the current step's rate.
+* vk22 (all 83,668 baked): no waits until frame 1661, then the same stall: the title created
+  9,738 pipelines no earlier run had reached (world entry), compiled live while the 14 workers
+  were also re-making the 83,668 cached ones (in-run store warm-up). Offline re-bake: 93,406 hits,
+  0 misses (VK_EXT_pipeline_creation_feedback, now counted in runs too). In-run store warm-up off
+  (VKB_STORE_WARM=1 to restore): the precompile bakes before every run.
+* vk23/vk24: still live compiles at world entry (vk24: 51,192 hits, 208 misses, 243 s compiling,
+  4-5 s per world compute pipeline). VKB_PIPE_FP fingerprints: the run's 51,534 creations are
+  byte-identical to the bake's, yet miss. Cause: the AMD Windows driver returns at most ~1.43 GiB
+  from vkGetPipelineCacheData (file stuck at 1,461.5 MB from 93k to 101k pipelines): the bake hit
+  in its own process, the run reading the file did not. Fix: the cache in 8 parts by shaders
+  (`pipejob::SHARDS`, `<cache>-s<k>.bin`), the same in bake and run.
+* vk25: sharded cache, still 51,543 misses. The AMD Windows driver keys pipeline cache entries by
+  the executable's name: same binary, same cache, 1,500/1,500 hits as vk-store.exe, 42 as
+  boxon.exe. Fix: vk-store is built into boxon (`boxon vk-store <args>`), the precompile bakes as
+  boxon.exe.
+* vk26 (boxon's own entries from vk25): 145 misses, 4 s compiling, yet the watchdog at frame 1615:
+  two queues "hold a submission of 1 lists behind waits", the host loop stops 30 s, no compile.
+  The world-entry blocker is a wait never signalled, not compiles.
+* vk27 (2026-12-04 15:00, precompile as boxon.exe, 125,465 pipelines): world entry PASSED, first
+  3D cinematic rendered right with BDA shaders, pipeline cache hits 79,285 misses 0. ~7 fps in the
+  world: ~80 ms/frame "preparing" (vkback recording+submitting, CPU) and ~80 ms on the GPU,
+  ~1,500 draws + ~2,000 dispatches/frame. Next: profile both halves (CPU recording first).
+* vk27 played ~10 min by the user: BASELINE in `docs/xuma/runs/2026-12-04-vk27-baseline.md`, analysis +
+  grouped plan in `docs/xuma/audit-vk27.md`. World median 84.8 ms (11.8 fps), p99 218 ms; GPU 83,
+  CPU 47. Reference save: `Victory/bench-save-2026-12-04` (vkrun.sh restores it before each run).
+* NOW: grouped pass A-E of audit-vk27.md (A = VRAM homes first).
+* Old next: a run: the
+  world-entry stall / watchdog, now with BDA shaders (lead's order: precompile, BDA, blockers).
+* Then VRAM homes (ARCHITECTURE.md section 7, step 2).
+
+## 2026-12-04 afternoon: corruption G (title memory) — investigation state
+
+* Triage (lead rule): blocks safe development -> resolve now, at the source.
+* Crashes at world entry in vk28a/vk28/vk29/vk30/vk31/vk32 (vk27 passed). Not RGP.
+* Ruled out: DirectStorage self-submits (0 everywhere); linear textures bound in place
+  (vk32 with `VKB_LINEAR_INPLACE=0` crashed the same way).
+* vk32 page note: corrupted object at 0x62d1b81f0 (title CPU view of pool page 72572) holds
+  packed 16-bit pairs (vertex/texture-like); the page is shown at 0x62d1b0000 (cpu),
+  0xc2d1b0000 (gpu twin) AND 0xf3bfc0000 (a "both" 0x2404 space). The pool census shows
+  pages shown in cpu and both spaces at once (`cpu+both`, up to ~700).
+* vk33 (running): crash note now says, per shown address, whether the title's own mapping
+  (`Physical.views`) still puts that page there (STALE otherwise) and whether the OS shows the
+  same bytes. Next: if STALE -> our hide/unmap misses a view (fix in xmem); if the title meant
+  it -> the writer through the both-space view is legitimate and the bug is ordering.
+* Tools: `BOXON_CRASH_PAGES=<dir>` saves the 64 KiB pages registers point into.
+
+### Corruption G, evening update (vk33-vk38)
+
+* vk33: the corrupted page's other view (both space) is the title's own (not stale).
+* vk34: umem's GPU binds of the page match the title's views exactly (not a stale GPU bind).
+* vk35/vk36: streaming log `D` lines (destination addresses + physical identities): **no
+  DirectStorage request ever wrote the corrupted pages**, at any view.
+* vk37: RDNA raw range check (OOB_SELECT 3) for by-address buffer views (32240288, translator
+  v11): correct and kept, but the crash stays -> not the cause.
+* Current suspect: GPU writes landing after the title saw a label/fence of the work done
+  (title reuses the page for its heap while the GPU still writes the old buffer at the both
+  view). Precise + narrow sync + parallel list recording (execpar's simulated `SyncCarry`)
+  decide whether a label write gets a barrier. vk38: `VKB_SYNC=global` (bisect only).
+* Also landed: loading screen stays up until the first Present (c800cd07).
+
+### Corruption G, vk39-vk41 (2026-12-04 evening)
+
+* vk39 (`BOXON_DSTORAGE_LOG` with physical page identities at enqueue and completion): 0 address
+  requests whose pages changed between enqueue and write (MOVED 0 of 64,627). The crash page
+  (section page 90070) was written by 7 requests; their bytes, decompressed from levels.rpf, match
+  the page except where the title itself relocated pointers afterwards (0x5000xxxx file offsets ->
+  0x62e49xxxx / 0xd0f... pointers). **DirectStorage writes the right bytes to the right page.**
+* All crashed runs die 2-3 s after the 30 fps menu/loading phase ends (first slow second at world
+  entry); vk27 went through the same moment (30 -> 9.8 -> 4.0 fps) and lived.
+* vk40: reference save without the `Player~` profile (rewritten during crashed vk28): same crash.
+  The save is not the cause.
+* vk41: launched exactly like vk27 (`vkrun.sh`, no `VKB_LIVE_SHOT`, no profiler): same crash. The
+  launch environment is not the cause. System commit 64 GB at rest (safe below ~90 GB), no
+  allocation failure logged.
+* Next: build the vk27 binary itself (0b124a4f, worktree `wt-vk27`, target dir outside the repo)
+  and run it on the same save. Crashes -> vk27 passed by luck (1 of 14), hunt the timing race at
+  world entry. Passes -> bisect the 15 commits since (diagnostics + OOB range check + window fix).
+
+### Corruption G, vk42-vk45: tied to machine state, not code (2026-12-04 evening)
+
+* vk42: the vk27 binary itself (0b124a4f, worktree wt-vk27): same crash. Not a code regression.
+* vk43: pipeline store cut back to vk27's 125,465 records: same crash. Not the pipeline set.
+  (Full store restored from `Victory/shader-store-backup-2026-12-04`, 220,350 records.)
+* Windows reboot (user, 17:10), commit 64 GB -> 12 GB at rest. vk44, same binary/save/script:
+  **no crash**, 3+ min of gameplay at 12-20 fps, stopped by hand. First survivor since vk27.
+* No commit refusal is logged by xmem in any run (its `commit_refused` writes crashes.log), so if
+  commit pressure is the trigger, the failing allocation is elsewhere (driver / Vulkan host import)
+  or silent. Other state a reboot resets: leaked driver/GPU memory of killed runs, file cache.
+* vk45 (running): same as vk44 plus a 48 GB commit hog (`commithog.py`, commit 64.6 GB at start).
+  Crash -> commit pressure is causal: find the silent allocation failure and make it loud and
+  correct at the source. No crash -> other accumulated state (driver memory of killed runs).
+* Killed runs leak commit: vk44 12.32 -> 16.34 GB after taskkill (~4 GB per killed run): to fix
+  (what holds it once the process is gone).
+* Fidelity (user, vk44): overlay text (credits) drawn with random textures (bricks, grime).
+  Queued after G (user: "tu traiteras les textes après").
+
+### Corruption G: cause = high system commit; classed minor (lead, 2026-12-04)
+
+* vk45 (48 GB commit hog, 64.6 GB at start): crash at world entry. vk46 (same + 0.7 s sampler):
+  crash; system commit peak 100.7 / 127.9 GB, process 28.9 GB, free RAM 24 GB: **the commit limit is
+  not reached** and nothing logs a refused allocation. vk44 (12 GB at start, no hog): no crash.
+* Trigger: a system already holding ~64 GB of commit when the game starts. Mechanism not found
+  (not xmem commit refusals, not the GPU heap budgets, identical in vk44/vk45).
+* Lead: rare on users' machines (60+ GB committed) -> minor; documented, back to A-E. Keep the idle
+  commit low before runs (killed runs leak ~4 GB each: also to fix). Tools: scratchpad
+  `commithog.py GB`, `memsample.ps1 out` (reproduce at will).
+
+### Correction (vk47, same evening): commit is NOT the cause
+
+* vk47 started at 16.5 GB commit, no hog: same crash at world entry. vk45/vk46 were confounded
+  (they ran after vk44, so the machine was no longer in its post-reboot state). G stays a blocker
+  (triage point 3: no trustworthy run to validate A-E).
+* The two runs that lived, vk27 (after a 20 min cold pipeline bake) and vk44 (first run after a
+  reboot), both likely started with levels.rpf (76 GB) out of the Windows file cache: slow
+  DirectStorage reads. Warm cache = reads complete almost at once, far faster than the console.
+  Hypothesis: a race in streaming completion exposed by instant reads. vk48 tests it with
+  `BOXON_DSTORAGE_IO=direct` (reads past the file cache).
+* vk47 gpuprof, present 1599 (95.2 ms GPU): dispatch 61.7, draw 18.6, barriers + descriptor
+  copies 13.5 ms; one compute pass 11.5 ms (21 ops), one dispatch 8.0 ms.
+
+### Corruption G, vk48-vk53 (2026-12-04 evening)
+
+* vk48 (`BOXON_DSTORAGE_IO=direct`, reads past the file cache) lived past world entry; vk49, same
+  setting, crashed (`+0x3de2cd7`). The file cache / read speed is not the cause.
+* vk50 (`VKB_NO_TEXBACK=1`, texture write-back off) crashed (int3 `+0xb59278`): not texback.
+* vk51: DirectStorage address destinations checked against queued page-mapping copies
+  (`remap_pending_over`): none written under a pending copy. Destination page identities
+  (enqueue vs completion) unchanged. Crash `+0x4e51965` again (as vk47): the entity resource base
+  read through `vfunc[0x80]` points at vertex-like data (page 94219, shown at two addresses).
+  Page-mapping copies: release -> applied 6 ms mean, 85 ms max (the CPU view changes late too).
+* vk52: crash `+0x2215c35` (as vk40/vk42), registers in reserved, never committed addresses.
+  The crash note checked pending copies only for addresses with a pool page, so the test did not
+  run there. vk53 checks every address.
+* Hypothesis under test: `CopyPageMappingsBatchX` is queue-ordered for the GPU, but our CPU views
+  also change only when the remapper reaches it; if the title expects the CPU mapping at call
+  time, its CPU reads in between see unmapped or old pages. If vk53 confirms it, the fix goes into
+  pass A as a transactional remap: CPU visibility at the moment the API guarantees, GPU binds in
+  queue order, old physical pages kept alive until the fences of work that used them pass,
+  reusable for RAM<->VRAM migrations. No CPU-now/GPU-later split without that page-lifetime
+  protection.
+
+### Corruption G, vk53-vk60: GPU writes into the title's cached-CPU space (2026-12-04 night)
+
+* vk53: no pending page-mapping copy over any crash page (title assert, allocator range check).
+* vk54/vk55 (`BOXON_REMAP_SYNC=1`: CopyPageMappings returns once applied, CPU and GPU together):
+  vk54 lived, vk55 crashed (null + 0x18). **The deferred-remap lead is dropped** (two negative
+  tests); no transactional remap is built on it.
+* vk56 (`BOXON_PAGE_HISTORY=1`): crash object at 0x629c1ca28 holds vertex-like bytes; the page
+  was mapped there once (1.46 s before), written by DirectStorage, GPU view applied after.
+* vk57 (DS log): the crash (animation track lookup, two threads at once) reads a hash table at
+  0x56d2dcd90 in the title's CPU heap (protection-0x4 space 0x1_0000_0000..0x7_0000_0000)
+  overwritten by 256-byte-aligned blocks of 16-byte records `{0x011c00040000xxxx, 64-bit}`
+  (14 blocks on the page). **No DirectStorage request wrote that page.**
+* vk58/vk59 (`UMEM_NO_GPU_RANGE=100000000:700000000`: CPU views there not bound for the GPU):
+  both lived past world entry to gameplay (base rate ~3/20). But vk59 had no water, characters
+  without arms, the boat on the ground: **the GPU legitimately writes into that space** (not
+  CPU-only on the console; viewspace.rs's "CPU-only" reading is wrong). So G = some GPU write
+  into the title's cached-CPU space landing where the title has reused the memory (wrong place or
+  wrong time). Not a fix.
+* vk60: `VKB_CPU_SPACE_WRITES=<file>` (vkback cpuwrites.rs) lists every write view (UAV slot or
+  root view) into that space by pipeline, range and time, to match the overwritten bytes.
+* vk60 (diagnostics only) crashed late (recursive tree walk, heap 0x54da00000), vk61 crashed early
+  (object 0xd1f563540 -> pointer 0x56d14cb20 into garbage), vk62 (diagnostics only) lived to
+  gameplay, clean per the user. The census found **no** UAV view, buffer copy, label, readback or
+  query result written into 0x1..0x7 (vk60-vk62). RT builder (`VKB_RTCHECK`, vk62): no root view
+  or copy of the builder in that space. Base survival is higher than 3/20 (vk54, vk58, vk59, vk62
+  lived), so vk58/vk59 prove nothing alone.
+* **Decision (lead, 2026-12-04 19:30)**: G is intermittent and no longer blocks development; per
+  the triage rule it is documented and the work moves to the grouped pass A-E (audit-vk27.md), then
+  we look whether G survives the memory refonte (pass A rewrites placement and mapping, the area G
+  lives in). Diagnostics stay (all off by default).
+
+## 2026-12-04 night: pass A status (read docs/xuma/pass-a.md first)
+
+* Pass A v1 (VRAM homes, fault migration) is implemented in umem (devheap.rs, homes.rs) and OFF by
+  default (`UMEM_HOMES=1`). vk83 verdict: net loss (faults ~230 ms each, ping-pong). Lead: fix the
+  placement policy by real use; no fast fault without guaranteed coherence (memory
+  avoid-ping-pong-placement). v2 design in pass-a.md.
+* Lead's order now: a minimal PoC before v2: reuse the migration, place only a category with
+  demonstrated GPU-only use (generic, by API guarantees), A/B on the same scene (GPU median/P95/P99,
+  fps/frametimes, VRAM kept, returns and waits, integrity, fidelity; PresentMon is installed), and
+  generalize only after a net reproducible gain; if negative, explain why first.
+* vk85 (VKB_USAGE): declared GPU reads of title memory are ~10 MiB/frame; ~360 draws/dispatches
+  per frame read by shader-computed addresses (memory base). vk86/vk87: `BOXON_PAGE_USAGE=1`
+  instruments translated by-address reads (page bitmap); the vkback translator is the separate
+  `greenfield/vkback/translate` workspace, installed as ~/.local/share/boxon/vkback/translate-dir.exe
+  (rebuild + copy after any vkshader change; backup translate-dir.exe.bak-2026-12-04).
+* User rules this session: runs fullscreen (vkrun.sh sets BOXON_FULLSCREEN=1); precompiles through
+  boxon run with the progress window; the beach sunset shot = loading fallback; opening scene order
+  in memory (opening-scene-order).
+* Validation rule (lead, 2026-12-04): graphical fidelity is a criterion of every optimization, like
+  fps, frametimes and memory integrity; no gain obtained through rendering degradation counts.
+  Every A/B gets a console | A | B sheet aligned on visual landmarks (scratchpad vmatch.py).
+* Fidelity gaps seen against the console video (vk89, no pass A): interiors much darker (social
+  worker shot, the first protagonist's background), water more saturated/greener. Pass F items.

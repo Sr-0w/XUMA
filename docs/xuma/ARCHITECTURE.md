@@ -1,0 +1,92 @@
+# Victory Vulkan: target architecture (2026-12-04)
+
+Lead's directive (2026-12-04): direct Vulkan on Windows with AMD's driver; the GPU's page tables
+replace the software directory. This document is the plan; `STATE.md` is the progress.
+
+## 1. One title space, translated by the GPU
+
+* 128 GiB of title addresses (`TITLE_ADDRESS_BITS` 37) = 8 capture/replay sparse buffers of 16 GiB at
+  device address `0x2000_0000_0000 + title` (driver limits: <= 16 GiB each, < 2^48). Made once at
+  start; never move.
+* A shader reaches title byte `t` at `BIAS + t`: one 64-bit add, one `global_load`/`global_store`
+  (PoC ISA). No directory row, no slot, no per-lane view choice.
+* Every 64 KiB title page is bound (vkQueueBindSparse) to **its one physical home**, or to nothing.
+
+## 2. Physical pages and their homes
+
+The title's physical pool (XMemAllocatePhysicalPages: measured 6.3 GB, plus 2.3 GB WC and 2.4 GB
+cached GPU memory) is a set of physical pages. A physical page has exactly one home at a time:
+
+| Home | Vulkan memory | CPU access at the title address | When |
+|---|---|---|---|
+| RAM | title RAM imported in place (VK_EXT_external_memory_host on our section) | yes, direct | the CPU touches it (cached CPU views, `0x2004`/`0x22004` written by the CPU) |
+| VRAM | device-local, not host-visible (type 0) | **no**: CPU view is a placeholder | GPU-only use: views only in the GPU-only space (`0x801`), render targets, textures streamed once |
+| VRAM, BAR-visible | device-local + host-visible (type 7, ReBAR) | through the driver's mapping only (not at the title address) | our own HLE writes (DirectStorage, uploads) into VRAM pages without moving them |
+
+Aliases (one physical page at several title addresses, CPU and GPU-only spaces at once) bind the
+same Vulkan memory at each address: never a copy.
+
+Today (Boxon on Windows) every home is RAM: the GPU reads all title memory over PCIe (26 GB/s vs
+387 GB/s, PoC). **Moving GPU-only pages to VRAM is the first performance change.**
+
+## 3. Placement by use, migration at a stable address
+
+* Initial home from the console attributes: `0x801` (GPU, no CPU) and pages shown only in the
+  GPU-only space -> VRAM; CPU-cached views -> RAM; write-combined `0x2404` -> VRAM-BAR when the
+  title writes them sequentially (uploads), else RAM.
+* CPU touch of a VRAM page: the CPU view is a placeholder, the title faults (VEH): the page (and its
+  contiguous run, up to 2 MiB) migrates home to RAM: GPU copy VRAM -> RAM pages, rebind the window
+  range, map the CPU view, continue. One fence per batch, not per page.
+* GPU-only steady use of a RAM page (counted per run by access sampling: the GPU never faults, so
+  the evidence is "no CPU touch for N frames while the GPU's command lists name it"): batched
+  migration to VRAM, CPU view removed.
+* Hysteresis: a page that migrated stays at least `K` frames; a page that bounced twice is pinned in
+  RAM (counted, reported).
+* Contiguity: migrations and VRAM allocations by runs of 2 MiB where possible (64 KiB scatter costs
+  -43 % stream bandwidth, PoC).
+* Synchronisation: binds go on the sparse queue after a timeline value that covers every queue's
+  work submitted before the decision; title work after the bind waits on the bind's signal. The
+  GPU never sees a half-moved page: copy, then rebind, then release the old home after the fence.
+
+## 4. Budget, residency, reuse
+
+* One VRAM budget (VK_EXT_memory_budget), headroom for our own resources (swapchain, BVH, scratch).
+  Over budget: evict the coldest VRAM runs to RAM (same path as a CPU-touch migration, without the
+  fault).
+* Freed homes are reused after their fence (no allocation per migration: VRAM in 64 MiB chunks
+  suballocated in 64 KiB pages).
+
+## 5. Invariants (Native Only, STRICT)
+
+* One physical home per page; a second copy exists only during a migration, between copy and
+  rebind, never visible to either side.
+* The ledger (umem's mapping book) owns identities, mappings, homes, migrations; it is never read by
+  a shader.
+* Unbound pages read 0 on the GPU (residencyNonResidentStrict): **STRICT must catch it**: every
+  bind/unbind is checked against the ledger; in STRICT, holes in the title space are bound to a
+  poison page whose reads are detected (a 64 KiB page of a known pattern, checked after each
+  frame), and VK_EXT_device_fault names any real fault.
+* Diagnostics are switches outside production shaders (no directory in production).
+
+## 6. What comes from where
+
+| Part | Source | Action |
+|---|---|---|
+| HLE, loader, DirectStorage, title services | Boxon | keep |
+| Shaders: console ISA -> DXIL -> SPIR-V | Boxon/VKtory (victory-shader lineage) + dxil-spirv (MIT) | keep; by-address loads become raw BDA (`flatviews` descriptors -> one push-constant bias) |
+| Renderer (vkback) | VKtory greenfield | keep; adapt memory-facing parts |
+| umem (title memory) | VKtory + Boxon Windows | rewrite homes: VRAM homes, migrations, budget (sections 2-4) |
+| Windows title space | ours (PoC) | done (8 x 16 GiB windows) |
+| Ray tracing | Boxon: DXR 1.1 via ray query + software BVH | move to hardware AS (VK_KHR_acceleration_structure), as approved for D3D12 |
+| D3D12 Victory | ours | reference only (benchmarks) |
+
+## 7. Order of work
+
+1. Reach gameplay on the current Boxon base (find what blocks after loading).
+2. VRAM homes for GPU-only memory (first perf lever), with CPU-fault migration and DirectStorage
+   writes through BAR/GPU copy.
+3. Shaders: raw BDA for title addresses (drop flat views).
+4. Budget/eviction, hysteresis, batching.
+5. Hardware RT.
+6. Non-STRICT audit run, global analysis, grouped fixes, STRICT validation, PresentMon vs D3D12
+   reference.

@@ -1,0 +1,178 @@
+diff --git a/greenfield/Cargo.lock b/greenfield/Cargo.lock
+index e153a6f..8153c17 100644
+--- a/greenfield/Cargo.lock
++++ b/greenfield/Cargo.lock
+@@ -45,6 +45,9 @@ dependencies = [
+ [[package]]
+ name = "boxon-formats"
+ version = "0.1.0"
++dependencies = [
++ "miniz_oxide 0.9.1",
++]
+ 
+ [[package]]
+ name = "boxon-vkshader"
+diff --git a/greenfield/umem/src/lib.rs b/greenfield/umem/src/lib.rs
+index a1d51e8..90a48b6 100644
+--- a/greenfield/umem/src/lib.rs
++++ b/greenfield/umem/src/lib.rs
+@@ -105,7 +105,12 @@ pub const TITLE_ADDRESS_BITS: u32 = 37;
+ /// bias it gives is 0xffff_e000_0000_0000, flatva.md). Needs sparse binding and
+ /// bufferDeviceAddressCaptureReplay. The only mode since flatimpl (the per-chunk mode without windows,
+ /// which the HLE never chose, is gone); the value the sparse runs vk40-vk51 used.
++#[cfg(not(windows))]
+ pub const BIAS_REQUEST: u64 = 0xffff_a000_0000_0000;
++/// AMD's Windows driver places capture-replay buffers only inside the 48-bit space (0x1_0000_0000_0000
++/// and above: VK_ERROR_UNKNOWN; vk-poc 2026-12-04).
++#[cfg(windows)]
++pub const BIAS_REQUEST: u64 = 0x2000_0000_0000;
+ 
+ pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
+ 
+@@ -323,6 +328,12 @@ pub(crate) unsafe fn content_hash(p: *const u8, len: usize) -> u64 {
+ struct Window { buffer: vk::Buffer, da: u64 }
+ 
+ /// One window is the title window ([`TITLE_ADDRESS_BITS`]); the HLE's pool window (`host_range`) is another.
++/// AMD's Windows driver makes a capture-replay sparse buffer of at most 16 GiB (32 GiB:
++/// VK_ERROR_UNKNOWN; vk-poc 2026-12-04), so the title space is 8 back-to-back windows there, one
++/// flat device range (`title_window` makes them all).
++#[cfg(windows)]
++const WIN_SHIFT: u32 = 34;
++#[cfg(not(windows))]
+ const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
+ const WIN_SIZE: u64 = 1 << WIN_SHIFT;
+ 
+@@ -1093,7 +1104,8 @@ impl Memory {
+                     | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
+                 .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
+                     | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER)
+-                .push_next(&mut cap), None)?
++                .push_next(&mut cap), None)
++                .map_err(|e| { eprintln!("umem: window {idx:#x} at {want:#x} ({} made): {e:?}", st.windows.len()); e })?
+         };
+         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+         // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
+@@ -1102,6 +1114,14 @@ impl Memory {
+         if old != 0 && old != bias { return Err(Error::Setup("sparse windows got inconsistent device biases".into())); }
+         let w = Window { buffer, da };
+         st.windows.insert(idx, w);
++        eprintln!("umem: window {idx:#x} at {da:#x}");
++        // The title windows all at once, first (they are one flat device range: `title_window`).
++        #[cfg(windows)]
++        if idx == 0 {
++            for k in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
++                self.window(st, k)?;
++            }
++        }
+         Ok(w)
+     }
+ 
+@@ -1275,6 +1295,12 @@ impl Memory {
+     /// of it are written once (vkback's views over title memory).
+     pub fn title_window(&self) -> Option<(vk::Buffer, u64)> {
+         let mut st = self.lock_state();
++        for idx in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
++            if let Err(e) = self.window(&mut st, idx) {
++                self.log(&format!("umem: ERROR title window {idx} was not made: {e}"));
++                return None;
++            }
++        }
+         match self.window(&mut st, 0) {
+             Ok(w) => Some((w.buffer, w.da)),
+             Err(e) => {
+diff --git a/greenfield/umem/src/os_win.rs b/greenfield/umem/src/os_win.rs
+index 0321b12..2834f47 100644
+--- a/greenfield/umem/src/os_win.rs
++++ b/greenfield/umem/src/os_win.rs
+@@ -375,50 +375,52 @@ impl VmTracker {
+     unsafe fn take_placeholder(&mut self, dst: usize, len: usize) -> Result<usize> {
+         check_64k_aligned(dst, len as u64, 0)?;
+         let end = dst.checked_add(len).ok_or(Error::Invalid("address overflow"))?;
+-
+-        let found = self
+-            .placeholders
+-            .range(..=dst)
+-            .next_back()
+-            .filter(|(_, p)| p.end >= end)
+-            .map(|(&s, &p)| (s, p));
+-
+-        let (ps, p) = match found {
+-            Some(pair) => pair,
+-            None => {
+-                // Check if the caller reserved a Win32 placeholder directly via VirtualAlloc2
+-                // without going through `umem::reserve`.
+-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+-                if VirtualQuery(dst as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+-                    return Err(os_err());
+-                }
+-                let reg_s = mbi.BaseAddress as usize;
+-                let reg_e = reg_s.saturating_add(mbi.RegionSize);
+-                if mbi.State != MEM_RESERVE || mbi.Type != MEM_PRIVATE || reg_s > dst || reg_e < end {
+-                    return Err(Error::Invalid("target range is not a placeholder"));
+-                }
+-                let ph = Placeholder {
+-                    end: reg_e,
+-                    alloc_base: mbi.AllocationBase as usize,
+-                };
+-                self.placeholders.insert(reg_s, ph);
+-                (reg_s, ph)
+-            }
+-        };
+-
+-        if ps < dst || end < p.end {
+-            if VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
++        // The OS's regions are the truth: callers (xmem) split placeholders with VirtualFree
++        // themselves. Walk the placeholders that cover [dst, end), back to back.
++        let query = |at: usize| -> Result<MEMORY_BASIC_INFORMATION> {
++            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
++            if VirtualQuery(at as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+                 return Err(os_err());
+             }
++            if mbi.State != MEM_RESERVE || mbi.Type != MEM_PRIVATE {
++                return Err(Error::Invalid("target range is not a placeholder"));
++            }
++            Ok(mbi)
++        };
++        let first = query(dst)?;
++        let reg_s = first.BaseAddress as usize;
++        let alloc_base = first.AllocationBase as usize;
++        let mut reg_e = reg_s.saturating_add(first.RegionSize);
++        let mut pieces = 1;
++        while reg_e < end {
++            let next = query(reg_e)?;
++            reg_e = (next.BaseAddress as usize).saturating_add(next.RegionSize);
++            pieces += 1;
++        }
++        // The tracker forgets what it knew of [reg_s, reg_e); it learns the result below.
++        let stale: Vec<usize> = self
++            .placeholders
++            .range(..reg_e)
++            .rev()
++            .take_while(|(_, p)| p.end > reg_s)
++            .map(|(&k, _)| k)
++            .collect();
++        for k in stale {
++            self.placeholders.remove(&k);
++        }
++        if pieces > 1 && VirtualFree(reg_s as *mut c_void, reg_e - reg_s, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) == 0 {
++            return Err(os_err());
++        }
++        if (reg_s < dst || end < reg_e) && VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
++            return Err(os_err());
+         }
+-        self.placeholders.remove(&ps);
+-        if ps < dst {
+-            self.placeholders.insert(ps, Placeholder { end: dst, alloc_base: p.alloc_base });
++        if reg_s < dst {
++            self.placeholders.insert(reg_s, Placeholder { end: dst, alloc_base });
+         }
+-        if end < p.end {
+-            self.placeholders.insert(end, Placeholder { end: p.end, alloc_base: p.alloc_base });
++        if end < reg_e {
++            self.placeholders.insert(end, Placeholder { end: reg_e, alloc_base });
+         }
+-        Ok(p.alloc_base)
++        Ok(alloc_base)
+     }
+ 
+     unsafe fn insert_placeholder_and_coalesce(&mut self, start: usize, end: usize, alloc_base: usize) {

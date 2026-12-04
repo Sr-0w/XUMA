@@ -1,0 +1,152 @@
+// _amdgpu_cs_main_pm4Crc = 0x1e9b653ec5333ba9
+_amdgpu_cs_main:
+	v_and_b32_e32 v0, 0x3ff, v0             ;  360000ff 000003ff
+	s_delay_alu instid0(VALU_DEP_1)         ;  bf870001
+	v_lshl_add_u32 v0, s12, 6, v0           ;  d6460000 04010c0c
+	s_add_u32 s12, s5, s3                   ;  800c0305
+	s_addc_u32 s6, s6, s4                   ;  82060406
+	s_add_u32 s5, s7, s3                    ;  80050307
+	s_addc_u32 s4, s8, s4                   ;  82040408
+	s_cmp_lg_u32 s11, 0                     ;  bf07800b
+	s_cbranch_scc0 _L21c                    ;  bfa1007c
+	s_mov_b32 s14, s1                       ;  be8e0001
+	s_cmp_lg_u32 s11, 1                     ;  bf07810b
+	s_mov_b64 s[0:1], -1                    ;  be8001c1
+	s_cbranch_scc0 _Lf8                     ;  bfa1002f
+	v_mov_b32_e32 v3, 0                     ;  7e060280
+	s_mov_b64 s[0:1], exec                  ;  be80017e
+	v_cmpx_gt_u32_e64 s9, v0                ;  d4cc007e 02020009
+	s_cbranch_execz _Lc4                    ;  bfa5001d
+	s_mov_b32 s15, s2                       ;  be8f0002
+	v_mov_b32_e32 v3, 0                     ;  7e060280
+	s_load_b32 s2, s[14:15], null           ;  f4000087 f8000000
+	v_mov_b32_e32 v1, v0                    ;  7e020300
+	s_waitcnt lgkmcnt(0)                    ;  bf89fc07
+	s_lshl_b32 s7, s2, 6                    ;  84078602
+	s_mov_b64 s[2:3], 0                     ;  be820180
+_L70:
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_ashrrev_i32_e32 v2, 31, v1            ;  3404029f
+	v_lshlrev_b64 v[4:5], 2, v[1:2]         ;  d73c0004 02020282
+	v_add_nc_u32_e32 v1, s7, v1             ;  4a020207
+	s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870092
+	v_add_co_u32 v4, vcc_lo, s12, v4        ;  d7006a04 0202080c
+	v_add_co_ci_u32_e64 v5, null, s6, v5, vcc_lo ;  d5207c05 01aa0a06
+	s_delay_alu instid0(VALU_DEP_3)         ;  bf870003
+	v_cmp_le_u32_e32 vcc_lo, s9, v1         ;  7c960209
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	global_load_b32 v2, v[4:5], off         ;  dc520000 027c0004
+	s_or_b64 s[2:3], vcc, s[2:3]            ;  8c82026a
+	s_waitcnt vmcnt(0)                      ;  bf8903f7
+	v_add_nc_u32_e32 v3, v2, v3             ;  4a060702
+	s_and_not1_b64 exec, exec, s[2:3]       ;  91fe027e
+	s_cbranch_execnz _L70                   ;  bfa6ffec
+	s_or_b64 exec, exec, s[2:3]             ;  8cfe027e
+_Lc4:
+	s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_2) | instid1(VALU_DEP_1) ;  bf8700b9
+	s_or_b64 exec, exec, s[0:1]             ;  8cfe007e
+	v_ashrrev_i32_e32 v1, 31, v0            ;  3402009f
+	s_mov_b64 s[0:1], 0                     ;  be800180
+	v_lshlrev_b64 v[1:2], 2, v[0:1]         ;  d73c0001 02020082
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_add_co_u32 v1, vcc_lo, s5, v1         ;  d7006a01 02020205
+	v_add_co_ci_u32_e64 v2, null, s4, v2, vcc_lo ;  d5207c02 01aa0404
+	global_store_b32 v[1:2], v3, off        ;  dc6a0000 007c0301
+_Lf8:
+	s_and_b64 vcc, exec, s[0:1]             ;  8bea007e
+	s_waitcnt_depctr depctr_sa_sdst(0)      ;  bf88ff9e
+	s_cbranch_vccz _L220                    ;  bfa30047
+	s_cmp_eq_u32 s10, 0                     ;  bf06800a
+	s_cbranch_scc1 _L228                    ;  bfa20047
+	v_cvt_f32_u32_e32 v1, s9                ;  7e020c09
+	s_sub_i32 s0, 0, s9                     ;  81800980
+	v_mul_lo_u32 v3, 0x9e3779b1, v0         ;  d72c0003 020200ff 9e3779b1
+	s_mov_b32 s1, s10                       ;  be81000a
+	s_delay_alu instid0(VALU_DEP_2) | instskip(SKIP_2) | instid1(VALU_DEP_1) ;  bf8700b2
+	v_rcp_f32_e32 v1, v1                    ;  7e025501
+	s_waitcnt_depctr depctr_va_vdst(0)      ;  bf880f9f
+	v_mul_f32_e32 v1, 0x4f7ffffe, v1        ;  100202ff 4f7ffffe
+	v_cvt_u32_f32_e32 v1, v1                ;  7e020f01
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ;  bf8700a1
+	v_mul_lo_u32 v2, s0, v1                 ;  d72c0002 02020200
+	s_mov_b32 s0, 0x19660d                  ;  be8000ff 0019660d
+	v_mul_hi_u32 v2, v1, v2                 ;  d72d0002 02020501
+	s_delay_alu instid0(VALU_DEP_1)         ;  bf870001
+	v_add_nc_u32_e32 v1, v1, v2             ;  4a020501
+	v_mov_b32_e32 v2, 0                     ;  7e040280
+	s_nop 0                                 ;  bf800000
+	s_nop 0                                 ;  bf800000
+	s_nop 0                                 ;  bf800000
+	s_nop 0                                 ;  bf800000
+	s_nop 0                                 ;  bf800000
+	s_nop 0                                 ;  bf800000
+	s_nop 0                                 ;  bf800000
+_L180:
+	v_mad_u64_u32 v[4:5], null, v3, s0, 0x3c6ef35f ;  d6fe7c04 03fc0103 3c6ef35f
+	s_add_i32 s1, s1, -1                    ;  8101c101
+	s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ;  bf8700a9
+	s_cmp_lg_u32 s1, 0                      ;  bf078001
+	v_mul_hi_u32 v3, v4, v1                 ;  d72d0003 02020304
+	v_mul_lo_u32 v3, v3, s9                 ;  d72c0003 02001303
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_sub_nc_u32_e32 v3, v4, v3             ;  4c060704
+	v_cmp_le_u32_e32 vcc_lo, s9, v3         ;  7c960609
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	v_subrev_nc_u32_e32 v5, s9, v3          ;  4e0a0609
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_cndmask_b32_e32 v3, v3, v5, vcc_lo    ;  02060b03
+	v_cmp_le_u32_e32 vcc_lo, s9, v3         ;  7c960609
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	v_subrev_nc_u32_e32 v5, s9, v3          ;  4e0a0609
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_2) ;  bf870121
+	v_cndmask_b32_e32 v5, v3, v5, vcc_lo    ;  020a0b03
+	v_mov_b32_e32 v3, v4                    ;  7e060304
+	v_ashrrev_i32_e32 v6, 31, v5            ;  340c0a9f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_lshlrev_b64 v[5:6], 2, v[5:6]         ;  d73c0005 02020a82
+	v_add_co_u32 v5, vcc_lo, s12, v5        ;  d7006a05 02020a0c
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	s_delay_alu instid0(VALU_DEP_2)         ;  bf870002
+	v_add_co_ci_u32_e64 v6, null, s6, v6, vcc_lo ;  d5207c06 01aa0c06
+	global_load_b32 v5, v[5:6], off         ;  dc520000 057c0005
+	s_waitcnt vmcnt(0)                      ;  bf8903f7
+	v_add_nc_u32_e32 v2, v5, v2             ;  4a040505
+	s_cbranch_scc1 _L180                    ;  bfa2ffda
+	s_branch _L22c                          ;  bfa00004
+_L21c:
+	s_branch _L260                          ;  bfa00010
+_L220:
+	s_cbranch_execz _L260                   ;  bfa5000f
+_L224:
+	s_endpgm                                ;  bfb00000
+_L228:
+	v_mov_b32_e32 v2, 0                     ;  7e040280
+_L22c:
+	v_ashrrev_i32_e32 v1, 31, v0            ;  3402009f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_lshlrev_b64 v[3:4], 2, v[0:1]         ;  d73c0003 02020082
+	v_add_co_u32 v3, vcc_lo, s5, v3         ;  d7006a03 02020605
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	s_delay_alu instid0(VALU_DEP_2)         ;  bf870002
+	v_add_co_ci_u32_e64 v4, null, s4, v4, vcc_lo ;  d5207c04 01aa0804
+	global_store_b32 v[3:4], v2, off        ;  dc6a0000 007c0203
+	s_cbranch_execnz _L224                  ;  bfa6fff1
+_L260:
+	s_mov_b64 s[0:1], exec                  ;  be80017e
+	v_cmpx_gt_u32_e64 s9, v0                ;  d4cc007e 02020009
+	s_cbranch_execz _L224                   ;  bfa5ffed
+	v_ashrrev_i32_e32 v1, 31, v0            ;  3402009f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ;  bf870091
+	v_lshlrev_b64 v[0:1], 2, v[0:1]         ;  d73c0000 02020082
+	v_add_co_u32 v2, vcc_lo, s12, v0        ;  d7006a02 0202000c
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	s_delay_alu instid0(VALU_DEP_2)         ;  bf870002
+	v_add_co_ci_u32_e64 v3, null, s6, v1, vcc_lo ;  d5207c03 01aa0206
+	v_add_co_u32 v0, vcc_lo, s5, v0         ;  d7006a00 02020005
+	s_waitcnt_depctr depctr_va_vcc(0)       ;  bf88ff9d
+	global_load_b32 v2, v[2:3], off         ;  dc520000 027c0002
+	v_add_co_ci_u32_e64 v1, null, s4, v1, vcc_lo ;  d5207c01 01aa0204
+	s_waitcnt vmcnt(0)                      ;  bf8903f7
+	v_add_nc_u32_e32 v2, s10, v2            ;  4a04040a
+	global_store_b32 v[0:1], v2, off        ;  dc6a0000 007c0200
+	s_endpgm                                ;  bfb00000
