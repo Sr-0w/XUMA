@@ -1137,6 +1137,13 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// Where the title sees the pages under bytes `[offset, offset + len)` now,
 /// in order (for the streaming trace: whether that changed while a request
 /// wrote them).
+/// The streaming log: physical identity (section, page index) of title page numbers (crash notes
+/// print the same pair).
+pub(crate) fn page_identities(pages: &[usize]) -> Vec<(usize, usize)> {
+    let table = page_table();
+    pages.iter().map(|n| table.pages.get(n).map_or((0, 0), |s| (Arc::as_ptr(&s.section) as usize, s.index))).collect()
+}
+
 pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
     let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
     let slices: Vec<Slice> = {

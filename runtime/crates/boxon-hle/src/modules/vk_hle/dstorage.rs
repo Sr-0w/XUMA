@@ -1777,7 +1777,9 @@ fn destination_note(request: &Request) -> String {
     let offset = (request.page_offset & 0xffff) as usize;
     let pages = read_list(request.destination.cast(), offset, len);
     let runs: Vec<String> = super::xmem::pages_shown(&pages, offset, len).iter().take(16).map(|(a, n)| format!("{a:x}+{n:x}")).collect();
-    format!("p{:x}:{}", pages.first().copied().unwrap_or(0), runs.join(","))
+    let wanted = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
+    let ids: Vec<String> = super::xmem::page_identities(wanted).iter().map(|(s, i)| format!("{s:x}/{i}")).collect();
+    format!("p{:x}:{} ids:{}", pages.first().copied().unwrap_or(0), runs.join(","), ids.join(","))
 }
 
 fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {

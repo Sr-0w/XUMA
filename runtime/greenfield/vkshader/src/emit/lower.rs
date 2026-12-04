@@ -12642,6 +12642,9 @@ impl<'a> Lower<'a> {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
         }
+        // The offset the console's raw range check sees: the VGPR offset and the instruction's,
+        // not soffset (RDNA2 ISA, buffer range checking).
+        let range_off = off;
         if !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
@@ -12729,14 +12732,40 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            // RDNA2 range checking with dword 3's OOB_SELECT 1 (structured,
-            // element only): an element at or past num_records touches
-            // nothing. Other modes go unchecked, as before; check them once
-            // their offsets and strides are known exactly.
-            let inside = match (&src, asked) {
-                (Source::Built { words, .. }, Some(element)) if (words[1] >> 28) & 3 == 1 => {
+            // RDNA2 range checking by dword 3's OOB_SELECT: 1 (structured, element only): an
+            // element at or past num_records touches nothing; 3 (raw): bytes at or past
+            // num_records (offset = index * stride + VGPR offset + instruction offset, soffset
+            // apart) read zeros and are not written. By address there is no host view to
+            // bound the access, so without this a store past the buffer's end lands in the
+            // memory after it, which the console's check drops (corruption G, 2026-12-04).
+            // A store goes only if all its bytes are inside (no title store straddles the end);
+            // a load where its first byte is. Mode 0's offset-within-stride half and mode 2
+            // (no check) stay as they were.
+            let bytes = narrow.map_or(4 * count as u32, |(bits, _)| bits / 8);
+            let inside = match &src {
+                Source::Built { words, .. } if (words[1] >> 28) & 3 == 1 => asked.map(|element| {
                     let n = self.s.m.i32(words[0]);
-                    Some(self.s.m.cmp(c, pred::IULT, element, n))
+                    self.s.m.cmp(c, pred::IULT, element, n)
+                }),
+                Source::Built { words, bits, .. } if (words[1] >> 28) & 3 == 3 => {
+                    let mut at = range_off;
+                    if let Some(element) = asked {
+                        let stride = self.s.m.i32((bits >> 16) & 0x3fff);
+                        let skip = self.s.m.bin(c, Bin::Mul, element, stride);
+                        at = self.s.m.bin(c, Bin::Add, skip, at);
+                    }
+                    let n = self.s.m.i32(words[0]);
+                    let first_in = self.s.m.cmp(c, pred::IULT, at, n);
+                    Some(if store || atomic.is_some() {
+                        let k = self.s.m.i32(bytes - 1);
+                        let last = self.s.m.bin(c, Bin::Add, at, k);
+                        let last_in = self.s.m.cmp(c, pred::IULT, last, n);
+                        let no_wrap = self.s.m.cmp(c, pred::IUGE, last, at);
+                        let both = self.s.m.bin(c, Bin::And, last_in, no_wrap);
+                        self.s.m.bin(c, Bin::And, first_in, both)
+                    } else {
+                        first_in
+                    })
                 }
                 _ => None,
             };
@@ -14097,6 +14126,16 @@ mod tests {
 
     fn iult_count(l: &Lowered) -> usize {
         l.cmp_preds.iter().filter(|&&p| p == pred::IULT).count()
+    }
+
+    #[test]
+    fn oob_select_raw_checks_the_offset_against_num_records() {
+        // Corruption G (2026-12-04): a raw buffer reached by address had no range check, so a
+        // store past num_records wrote the memory after the buffer.
+        let raw = 3 << 28;
+        let checked = lower_spilled_root_buffer(64, raw, false).unwrap();
+        let disabled = lower_spilled_root_buffer(64, 2 << 28, false).unwrap();
+        assert_eq!(iult_count(&checked), iult_count(&disabled) + 1, "OOB_SELECT 3 adds the offset check");
     }
 
     #[test]
