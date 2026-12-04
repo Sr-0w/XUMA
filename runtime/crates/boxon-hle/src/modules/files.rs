@@ -604,15 +604,23 @@ pub extern "system" fn ReadFile(
         }
         // Pass A: a synchronous read over VRAM-homed pages lands aside, then by page home.
         if overlapped.is_null() && over_vram_home(buffer as usize, len as usize) {
-            let mut tmp = vec![0u8; len as usize];
+            // Aligned as the title's own buffer is to a sector (an unbuffered handle refuses others:
+            // vk81's load waited on a read that failed with an unaligned buffer).
+            let align = 1usize << (buffer as usize).trailing_zeros().min(16).max(4);
+            let layout = std::alloc::Layout::from_size_align((len as usize).max(1), align.max(4096)).unwrap();
+            // SAFETY: a fresh allocation of `layout`, freed below.
+            let tmp = unsafe { std::alloc::alloc(layout) };
             let mut got = 0u32;
             let ok = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-                file, tmp.as_mut_ptr(), len, &mut got, std::ptr::null_mut(),
+                file, tmp, len, &mut got, std::ptr::null_mut(),
             );
             let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             if ok != 0 {
-                write_by_home(buffer as usize, &tmp[..got as usize]);
+                // SAFETY: `got` bytes the read filled.
+                write_by_home(buffer as usize, unsafe { std::slice::from_raw_parts(tmp, got as usize) });
             }
+            // SAFETY: allocated above with `layout`.
+            unsafe { std::alloc::dealloc(tmp, layout) };
             if !read.is_null() {
                 // SAFETY: the title's out parameter.
                 unsafe { read.write(got) };
