@@ -112,6 +112,7 @@ name = "boxon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "blake3",
  "boxon-core",
  "boxon-game",
@@ -122,7 +123,10 @@ dependencies = [
  "boxon-pe",
  "boxon-shader",
  "clap",
+ "frame",
  "memchr",
+ "umem",
+ "vkback",
  "walkdir",
  "windows-sys",
 ]

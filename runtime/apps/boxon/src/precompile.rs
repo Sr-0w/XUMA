@@ -94,7 +94,9 @@ pub fn run(title_dir: &Path) -> Result<()> {
 
 fn steps(title_dir: &Path) -> Result<()> {
     let store = store_dir()?;
-    let vk_store = tool("vk-store")?;
+    // The store's tool runs as this executable (`boxon vk-store`): the AMD driver keys pipeline
+    // cache entries by the executable's name, so the bake must be boxon.exe's to serve the run.
+    let me = std::env::current_exe()?;
     let translate_dir = tool("translate-dir")?;
     let probe = tool("dxil-probe")?;
     let export = store.join("rpf-containers");
@@ -126,7 +128,7 @@ fn steps(title_dir: &Path) -> Result<()> {
                 }
             }
             set(0, |s| s.note = "adding them to the shader store".into());
-            let out = std::process::Command::new(&vk_store).arg("seed").arg(&export).output()?;
+            let out = std::process::Command::new(&me).arg("vk-store").arg("seed").arg(&export).output()?;
             if !out.status.success() {
                 bail!("precompile: vk-store seed failed: {}", String::from_utf8_lossy(&out.stderr));
             }
@@ -179,7 +181,8 @@ fn steps(title_dir: &Path) -> Result<()> {
     // 3 and 4: vk-store, its progress read from its output.
     let store_step = |args: &[&str], steps: &[(usize, usize, &'static str)]| -> Result<String> {
         use std::io::BufRead;
-        let mut child = std::process::Command::new(&vk_store)
+        let mut child = std::process::Command::new(&me)
+            .arg("vk-store")
             .args(args)
             .env("VKS_PROGRESS", "1")
             .env("VKB_TRANSLATE_DIR", &translate_dir)
@@ -201,7 +204,11 @@ fn steps(title_dir: &Path) -> Result<()> {
                     });
                 }
             } else {
-                summary = line;
+                if !summary.is_empty() {
+                    summary.push_str("
+precompile     ");
+                }
+                summary.push_str(&line);
             }
         }
         let out = child.wait_with_output()?;

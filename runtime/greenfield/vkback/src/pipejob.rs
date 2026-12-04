@@ -296,7 +296,8 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
             let lay = LAYOUTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&vk::Handle::as_raw(job.layout)).cloned()).unwrap_or_default();
             let gfx = job.gfx.as_ref().map(|g| format!("{:?} | {:?} | {:?}", g.g, g.vbinds, g.vattrs)).unwrap_or_default();
             let h = |x: &str| blake3::hash(x.as_bytes()).to_hex()[..16].to_string();
-            fp_write(format!("{} | code {st} | sizes {sizes:?} extra {:?} | layout {} | gfx {} | uses {:?}", describe(job).split(" state").next().unwrap_or(""), extra, h(&lay), h(&gfx), (uses.interlock, uses.subgroups, uses.writes_sample_mask)));
+            let keys: Vec<String> = job.stages.iter().filter_map(|(_, c, _)| if let Code::Db(_, st, hs) = c { Some(format!("{st}/{hs}")) } else { None }).collect();
+            fp_write(format!("{} | code {st} | sizes {sizes:?} extra {:?} | layout {} | gfx {} | uses {:?} | shard {} {}", describe(job).split(" state").next().unwrap_or(""), extra, h(&lay), h(&gfx), (uses.interlock, uses.subgroups, uses.writes_sample_mask), shard_index(job), keys.join(",")));
         }
         let r = match &job.gfx {
             Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),

@@ -43,7 +43,14 @@ use vkback::shaderdb::{self, Db, Kind, Write};
 use vkback::{layout, pipestate, shaderstore};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    run(std::env::args().skip(1).collect());
+}
+
+/// The commands, from `args` (also `boxon vk-store <args>`: the AMD Windows driver keys its
+/// pipeline cache entries by the executable's name, so a bake meant for the run has to run as
+/// boxon.exe; 2026-12-04, the same binary on the same cache: 1,500 of 1,500 hits as vk-store.exe,
+/// 42 as boxon.exe). Exits the process when done.
+pub fn run(args: Vec<String>) {
     let Some(store) = shaderstore::dir() else {
         eprintln!("vk-store: VKB_SHADER_STORE=0: no store");
         std::process::exit(2);

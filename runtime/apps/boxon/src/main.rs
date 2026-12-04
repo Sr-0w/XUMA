@@ -167,7 +167,17 @@ enum Console {
     SeriesS,
 }
 
+/// The shader store's tool (greenfield/vkback/src/bin/vk-store.rs), run as `boxon vk-store <args>`.
+#[path = "../../../greenfield/vkback/src/bin/vk-store.rs"]
+#[allow(dead_code, clippy::all)]
+mod vkstore;
+
 fn main() -> Result<()> {
+    // `boxon vk-store ...`: the store's tool under this executable's name (precompile.rs).
+    if std::env::args().nth(1).as_deref() == Some("vk-store") {
+        vkstore::run(std::env::args().skip(2).collect());
+        std::process::exit(0);
+    }
     boxon_core::logging::init("info");
     // The audio recorder `run` starts for `BOXON_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
