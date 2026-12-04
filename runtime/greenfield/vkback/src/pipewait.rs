@@ -282,7 +282,10 @@ impl VulkanBackend {
     pub fn hold_report(&self) -> String {
         let (h, g, l, t, m) = self.hold.stats;
         let (left_out, healed) = self.hold.stuck_stats;
-        format!("pipeline waits: stalls {h} ({:.1} s, longest {:.1} s), given up {g}, presents showing the line {l}; pipelines stuck now {}, draws left out at once for them {left_out}, stuck pipelines made after all {healed}", t.as_secs_f64(), m.as_secs_f64(), self.hold.stuck.len())
+        use std::sync::atomic::Ordering::Relaxed;
+        let c = &crate::pipejob::CACHE_STATS;
+        let (hit, miss, miss_us) = (c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed));
+        format!("pipeline waits: stalls {h} ({:.1} s, longest {:.1} s), given up {g}, presents showing the line {l}; pipelines stuck now {}, draws left out at once for them {left_out}, stuck pipelines made after all {healed}; pipeline cache hits {hit}, misses {miss} ({:.1} s compiling)", t.as_secs_f64(), m.as_secs_f64(), self.hold.stuck.len(), miss_us as f64 / 1e6)
     }
 
     /// Whether the current draw's wait is past [`STUCK`] (then it is given up: counted, noted).

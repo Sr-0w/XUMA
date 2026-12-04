@@ -877,6 +877,8 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
         after_bytes as f64 / 1048576.0,
         t0.elapsed().as_secs_f64()
     );
+    let c = &vkback::pipejob::CACHE_STATS;
+    println!("vk-store bake-pipelines: pipeline cache hits {}, misses {} ({:.1} s compiling)", c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed) as f64 / 1e6);
     Ok(())
 }
 

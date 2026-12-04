@@ -152,9 +152,60 @@ pub fn subgroup_size(w: crate::shader::Waves, subgroups: bool) -> Option<u32> {
 pub fn make(dev: &ash::Device, cache: vk::PipelineCache, job: &Job) -> Result<vk::Pipeline, String> {
     let t0 = std::time::Instant::now();
     let r = make_with(dev, cache, job, vk::PipelineCreateFlags::empty());
+    let us = t0.elapsed().as_micros() as u64;
     crate::frec::add(crate::frec::C::PipeN, 1);
-    crate::frec::add(crate::frec::C::PipeUs, t0.elapsed().as_micros() as u64);
+    crate::frec::add(crate::frec::C::PipeUs, us);
+    // The driver's word on the pipeline cache (VK_EXT_pipeline_creation_feedback): a pipeline the
+    // precompile baked must be a hit; a miss compiles in the driver (seconds for world shaders).
+    use std::sync::atomic::Ordering::Relaxed;
+    match CACHE_HIT.with(|h| h.take()) {
+        Some(true) => {
+            CACHE_STATS[0].fetch_add(1, Relaxed);
+        }
+        Some(false) => {
+            CACHE_STATS[1].fetch_add(1, Relaxed);
+            CACHE_STATS[2].fetch_add(us, Relaxed);
+            if us > 300_000 && CACHE_STATS[3].fetch_add(1, Relaxed) < 40 {
+                eprintln!("vkback pipeline cache miss: {} ms, {}", us / 1000, describe(job));
+            }
+        }
+        None => {}
+    }
     r
+}
+
+thread_local! {
+    /// Set by the creation call: whether the driver found the pipeline in the pipeline cache.
+    static CACHE_HIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// Pipeline cache hits, misses, microseconds in misses, slow misses logged.
+pub static CACHE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The cache verdict of a creation with `fb` chained.
+fn note_feedback(fb: &vk::PipelineCreationFeedback) {
+    if fb.flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
+        CACHE_HIT.with(|h| h.set(Some(fb.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT))));
+    }
+}
+
+/// What tells a pipeline apart, for a cache miss line: stages by shader, and the fixed state.
+fn describe(job: &Job) -> String {
+    let stages: Vec<String> = job
+        .stages
+        .iter()
+        .map(|(st, c, _)| match c {
+            Code::Db(_, name, hash) => format!("{name}:{}", &hash[..hash.len().min(12)]),
+            _ => format!("{st:?}:inline"),
+        })
+        .collect();
+    let state = job.gfx.as_ref().map(|g| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        format!("{:?}", g.g).hash(&mut h);
+        let vi: Vec<String> = g.vattrs.iter().map(|a| format!("{}:{}:{:?}+{}", a.location, a.binding, a.format, a.offset)).collect();
+        format!(" state {:016x} vbinds {} vattrs [{}]", h.finish(), g.vbinds.len(), vi.join(" "))
+    });
+    format!("{}{}", stages.join(" "), state.unwrap_or_default())
 }
 
 /// [`make`] with extra creation flags for a compute pipeline (the offline cost tool's capture
@@ -216,8 +267,12 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
         let r = match &job.gfx {
             Some(g) => make_gfx(dev, cache, g, &sci, job.layout, &uses),
             None => {
-                let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout);
-                dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
+                let mut fb = vk::PipelineCreationFeedback::default();
+                let mut fbi = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
+                let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT | extra).stage(sci[0]).layout(job.layout).push_next(&mut fbi);
+                let r = dev.create_compute_pipelines(cache, &[ci], None).map(|p| p[0]).map_err(|(_, e)| format!("compute pipeline: {e}"));
+                note_feedback(&fb);
+                r
             }
         };
         for m in modules {
@@ -407,8 +462,12 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     if !is_mesh {
         ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
     }
-    let ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri);
-    unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
+    let mut fb = vk::PipelineCreationFeedback::default();
+    let mut fbi = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
+    let ci = ci.viewport_state(&vp).rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds).color_blend_state(&cb).dynamic_state(&dy).layout(layout).push_next(&mut ri).push_next(&mut fbi);
+    let r = unsafe { dev.create_graphics_pipelines(cache, &[ci], None) }.map(|p| p[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"));
+    note_feedback(&fb);
+    r
 }
 
 /// The workers: jobs in, results out (with a condition variable for whoever waits).
