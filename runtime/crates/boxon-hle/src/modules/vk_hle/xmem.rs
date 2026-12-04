@@ -1279,7 +1279,8 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
             format!("not readable (state {:#x} protect {:#x})", mbi.State, mbi.Protect)
         }
     };
-    Some(format!("section {:#x} page {} pool {} | shown at {} | {}", Arc::as_ptr(&slice.section) as usize, slice.index,
+    let gpu = super::umem::crash_bound_with(at).unwrap_or_else(|| "umem: n/a".into());
+    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}", Arc::as_ptr(&slice.section) as usize, slice.index,
         pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
 }
 

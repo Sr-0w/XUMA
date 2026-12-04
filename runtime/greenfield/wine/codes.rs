@@ -78,6 +78,7 @@ pub const OP_GPU_COPY: u32 = 19;
 /// GPU fill: a0 = dst cpu address, a1 = len, a2 = value.
 pub const OP_GPU_FILL: u32 = 20;
 /// a0 = pointer to a buffer, a1 = capacity; ret = bytes written (the last error text of this process).
+/// a2 != 0 (crash reports): instead, umem's GPU bindings of the chunk byte under title address a2.
 pub const OP_LAST_ERROR: u32 = 21;
 /// vkback live (vkback-unix only): a0 = pointer to a batch of events (events.bin layout without the
 /// magic), a1 = bytes. Copied and queued for the renderer thread. o0 = bytes queued after it.

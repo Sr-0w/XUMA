@@ -190,6 +190,14 @@ fn call(c: &Client, op: u32, a: &[u64]) -> Call {
     call
 }
 
+/// Crash reports: umem's GPU bindings of the chunk byte under title address `at` (`OP_LAST_ERROR`, a2).
+pub(crate) fn crash_bound_with(at: usize) -> Option<String> {
+    let c = client()?;
+    let mut buf = [0u8; 1024];
+    call(c, OP_LAST_ERROR, &[buf.as_mut_ptr() as u64, 1024, at as u64]);
+    Some(String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned())
+}
+
 fn last_error(c: &Client) -> String {
     let mut buf = [0u8; 256];
     call(c, OP_LAST_ERROR, &[buf.as_mut_ptr() as u64, 256]);

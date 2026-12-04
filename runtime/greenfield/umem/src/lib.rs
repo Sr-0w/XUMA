@@ -1459,6 +1459,22 @@ impl Memory {
     /// 539 ms per 5 s of the renderer thread, mostly off the CPU, while textures stream in (streaming.md, b2), since
     /// `title_written` asks per 64 KiB page. Bytes left: to the end of the record (a mapping's part in one window),
     /// at most the mapping's; a record read while its mapping is replaced reads as not mapped.
+    /// Crash reports only (never blocks: None if the state lock is held): every title range umem has
+    /// bound to the same chunk byte as `cpu` (start of each, `cpu`/`gpu-only`), and the pending binds
+    /// not yet flushed. A range left in `maps` after the title moved its view elsewhere names a page a
+    /// GPU write would still reach.
+    pub fn crash_bound_with(&self, cpu: usize) -> Option<String> {
+        let st = self.state.try_lock().ok()?;
+        let (&base, m) = st.maps.range(..=cpu).next_back().filter(|(&b, m)| cpu < b + m.len as usize)?;
+        let (chunk, off) = (m.chunk, m.chunk_off + (cpu - base) as u64);
+        let mut same: Vec<String> = st.maps.iter()
+            .filter(|(_, n)| n.chunk == chunk && off >= n.chunk_off && off < n.chunk_off + n.len)
+            .map(|(&b, n)| format!("{:#x}{}", b + (off - n.chunk_off) as usize, if n.cpu { "" } else { "(gpu-only)" }))
+            .collect();
+        same.sort();
+        Some(format!("umem chunk {chunk} offset {off:#x} bound at {} | pending binds {} stale {}", same.join(" "), st.pending.len(), st.stale.len()))
+    }
+
     pub fn backing_of(&self, cpu: usize) -> Option<(u64, u64)> {
         let d = self.lookup.get(cpu as u64)?;
         let delta = cpu as u64 - d.start;

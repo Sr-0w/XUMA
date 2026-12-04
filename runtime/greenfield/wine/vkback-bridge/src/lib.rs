@@ -357,7 +357,12 @@ extern "C" fn gpu_fill(args: *mut c_void) -> i32 {
 
 extern "C" fn last_error(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
-    let s = LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    // a2 != 0 (crash reports only): umem's GPU bindings of the chunk byte under title address a2.
+    let s = if c.a[2] != 0 {
+        mem().and_then(|m| m.crash_bound_with(c.a[2] as usize)).unwrap_or_else(|| "umem: no binding or state busy".into())
+    } else {
+        LAST_ERROR.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    };
     let n = s.len().min((c.a[1] as usize).saturating_sub(1));
     unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), c.a[0] as *mut u8, n); *(c.a[0] as *mut u8).add(n) = 0; }
     c.ret = n as i64;
