@@ -333,7 +333,9 @@ mod ui {
                 (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1600, 900)
             };
             let title = wide("XUMA - preparing shaders");
-            let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+            // Fullscreen: on top of the title's window until its first Present (no flash between).
+            let ex = if full { WS_EX_TOPMOST } else { 0 };
+            let hwnd = CreateWindowExW(ex, class.as_ptr(), title.as_ptr(), style, x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
             if !hwnd.is_null() {
                 SetTimer(hwnd, 1, 100, None);
                 let mut msg: MSG = std::mem::zeroed();

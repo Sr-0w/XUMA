@@ -574,6 +574,13 @@ fn title_fullscreen_hook() -> bool {
 }
 
 fn setup_top_level_chrome(hwnd: HWND) {
+    // Black, not the class's (often white) brush, until the title's first frame is shown: no white
+    // flash between boxon's loading screen and the game.
+    // SAFETY: a window this call just made; GetStockObject returns a shared brush (never freed).
+    unsafe {
+        let black = windows_sys::Win32::Graphics::Gdi::GetStockObject(windows_sys::Win32::Graphics::Gdi::BLACK_BRUSH);
+        wm::SetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND, black as isize);
+    }
     apply_dark_titlebar(hwnd);
     apply_window_icon(hwnd);
     register_title_window(hwnd);
