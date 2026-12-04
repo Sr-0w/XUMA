@@ -1014,7 +1014,7 @@ impl Memory {
         b
     }
 
-    fn heap_budget(&self, kind: Kind) -> Budget {
+    pub(crate) fn heap_budget(&self, kind: Kind) -> Budget {
         unsafe {
             let h = self.heaps[kind.index()] as usize;
             let mut bud = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
