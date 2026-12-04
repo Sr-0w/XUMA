@@ -1809,6 +1809,11 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // Pass A (umem homes): a page with a VRAM home or watched for a moment has no access; the
+    // kernel's write would fail there (a synchronous read retried for ever: vk67/vk68's loading).
+    // A user-mode read of each such page first brings it home.
+    #[cfg(windows)]
+    umem::touch_for_kernel(at, len.min(usize::MAX - at));
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
