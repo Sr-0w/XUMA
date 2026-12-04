@@ -342,9 +342,9 @@ struct Window { buffer: vk::Buffer, da: u64 }
 /// VK_ERROR_UNKNOWN; vk-poc 2026-12-04), so the title space is 8 back-to-back windows there, one
 /// flat device range (`title_window` makes them all).
 #[cfg(windows)]
-const WIN_SHIFT: u32 = 34;
+pub(crate) const WIN_SHIFT: u32 = 34;
 #[cfg(not(windows))]
-const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
+pub(crate) const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
 const WIN_SIZE: u64 = 1 << WIN_SHIFT;
 
 struct State {

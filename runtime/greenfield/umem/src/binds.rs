@@ -345,6 +345,24 @@ impl Memory {
         }
     }
 
+    /// Diagnostic (pass A verify): submits `cbs` on the sparse queue after bind flush `wait_n`, and
+    /// blocks until they ran. False on any error.
+    pub(crate) fn submit_on_sparse_and_wait(&self, cbs: &[vk::CommandBuffer], wait_n: u64) -> bool {
+        let o = self.order();
+        let _s = crate::lockwait::lock(&o.sending).unwrap();
+        unsafe {
+            let Ok(fence) = self.device.create_fence(&vk::FenceCreateInfo::default(), None) else { return false };
+            let (ws, wv) = ([o.tl], [wait_n]);
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv);
+            let si = [vk::SubmitInfo::default().wait_semaphores(&ws).wait_dst_stage_mask(&stages).command_buffers(cbs).push_next(&mut tsi)];
+            let ok = self.device.queue_submit(self.sparse_queue, &si, fence).is_ok()
+                && self.device.wait_for_fences(&[fence], true, 10_000_000_000).is_ok();
+            self.device.destroy_fence(fence, None);
+            ok
+        }
+    }
+
     /// The number of the last flush prepared (pass A: the copy of a migration is the one before it).
     pub(crate) fn order_taken(&self) -> u64 { self.order().taken.load(Ordering::Acquire) }
 
