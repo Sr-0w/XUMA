@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod precompile;
 mod run;
 mod shader;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -69,6 +70,11 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Write each container to `<dir>/containers/<stage>-<hash>.bin` (the shader store's
+        /// naming: `vk-store seed <dir>` takes them in, so every shader of the game is translated
+        /// before a run).
+        #[arg(long)]
+        export: Option<PathBuf>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -118,6 +124,12 @@ enum Command {
         /// Override pipeline cache directory (defaults to configured pipelines cache dir).
         #[arg(long)]
         pipeline_cache_dir: Option<PathBuf>,
+    },
+    /// Compile every shader and pipeline of a title before running it (Vulkan backend), with the
+    /// loading screen: what `run --execute` does first.
+    Precompile {
+        /// The title's folder (holds `shaders.rpf`).
+        title_dir: PathBuf,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -175,11 +187,17 @@ fn main() -> Result<()> {
             missing,
         } => census::run(paths, strict, missing),
         Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
+        Command::Precompile { title_dir } => {
+            let cfg = boxon_core::Config::load()?;
+            boxon_hle::modules::vk_hle::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+            precompile::run(&title_dir)
+        }
         Command::ShaderInfo {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            export,
+        } => shader::run(paths, verbose || disasm, disasm, export),
         Command::Translate {
             paths,
             validate,

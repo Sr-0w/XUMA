@@ -12,6 +12,14 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// The title's memory by address (`TITLE_ADDRESS_BITS`), in this space: `t0` read only, `u0`
+/// read and written, `u1` read and written, globally coherent. Each is one root raw buffer whose
+/// base is the title space's GPU address (umem's windows, bias `0x2000_0000_0000` on Windows), a
+/// constant of the host shader (dxil-probe's `DXIL_SPV_OPTION_WIDE_ROOT_SPACE`): an access is
+/// `rawBufferLoad/Store`, atomics, with the 64-bit title address as its two coordinates (index =
+/// low 32 bits, element offset = high bits), one 64-bit add and a `global_load` on the GPU. No
+/// view per slice, no waterfall, no directory (lead 2026-12-04, ARCHITECTURE.md section 1).
+pub const TITLE_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -242,6 +250,8 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// The title-space roots ([`TITLE_SPACE`]): `t0`, `u0`, `u1` (coherent), once made.
+    pub title: [Option<V>; 3],
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -302,6 +312,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            title: [None; 3],
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -441,6 +452,29 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// The handle of title-space root `which` ([`TITLE_SPACE`]): 0 read only (`t0`), 1 read and
+    /// written (`u0`), 2 read and written, globally coherent (`u1`). Made in the entry block.
+    pub fn title_handle(&mut self, which: usize) -> V {
+        if let Some(h) = self.title[which] {
+            return h;
+        }
+        let (reg, class, props): (u32, u8, u32) = match which {
+            0 => (0, 0, 11),
+            1 => (0, 1, 11 | 0x1000),
+            _ => (1, 1, 11 | 0x1000 | 0x4000),
+        };
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(TITLE_SPACE), self.m.i8(class)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, props, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.title[which] = Some(h);
         h
     }
 
@@ -600,7 +634,7 @@ impl Shader {
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap.
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
-        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+        if (!self.root_uavs.is_empty() || self.title[1].is_some() || self.title[2].is_some()) && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
         let mut resources = None;
@@ -614,6 +648,7 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.title.iter().any(Option::is_some)
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -668,7 +703,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || self.title[0].is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -695,10 +730,25 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
+                if self.title[0].is_some() {
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, TITLE_SPACE)),
+                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 4, space: TITLE_SPACE, register: 0, dxil_kind: 11 });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || self.title[1].is_some() || self.title[2].is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -731,6 +781,28 @@ impl Shader {
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
+                }
+                for (reg, coherent) in [(0u32, false), (1, true)] {
+                    if self.title[1 + reg as usize].is_none() {
+                        continue;
+                    }
+                    let gc = self.m.bool(coherent);
+                    let gc = self.m.md_value(gc);
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, TITLE_SPACE)),
+                        Some(i32c(&mut self, reg)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(gc),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 7, space: TITLE_SPACE, register: reg, dxil_kind: 11 });
                 }
                 uavs = Some(self.m.md_node(list));
             }

@@ -124,6 +124,7 @@ dependencies = [
  "clap",
  "memchr",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

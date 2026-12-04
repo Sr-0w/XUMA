@@ -375,7 +375,7 @@ pub fn default_tool_path(name: &str) -> PathBuf {
 }
 
 pub(crate) mod tools;
-pub use tools::{Containers, Mem, ToolSet, Tools, DB_ERRORS};
+pub use tools::{Containers, Mem, ToolSet, Tools, DB_ERRORS, PROGRESS, progress_step};
 
 #[cfg(test)]
 mod tests;

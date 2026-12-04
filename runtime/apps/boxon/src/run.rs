@@ -59,6 +59,10 @@ pub fn run(
     let shader_dir = cfg.cache_subdir("shaders")?;
     if boxon_hle::is_vulkan_backend() {
         boxon_hle::modules::vk_hle::d3d12x::use_shader_cache(shader_dir);
+        // Every shader and pipeline compiled before the title's code runs, loading screen up.
+        if execute {
+            crate::precompile::run(title_dir)?;
+        }
     } else {
         boxon_hle::modules::d3d12x::use_shader_cache(shader_dir);
     }

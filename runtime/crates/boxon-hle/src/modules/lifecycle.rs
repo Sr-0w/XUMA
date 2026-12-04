@@ -578,6 +578,15 @@ fn setup_top_level_chrome(hwnd: HWND) {
     apply_window_icon(hwnd);
     register_title_window(hwnd);
     boxon_core::live_config::register_fullscreen_hook(title_fullscreen_hook);
+    // `BOXON_FULLSCREEN=1`: the title's first top-level window starts borderless fullscreen (the
+    // same state Alt+Enter/F11 toggles), so the shader loading screen and the game fill the screen.
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if boxon_core::env::var_os("BOXON_FULLSCREEN").is_some_and(|v| v == "1")
+        && !STARTED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        && !boxon_core::live_config::borderless_state()
+    {
+        toggle_title_borderless(hwnd);
+    }
 }
 
 pub extern "system" fn CreateWindowExW(

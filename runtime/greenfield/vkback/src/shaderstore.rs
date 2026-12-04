@@ -273,6 +273,18 @@ pub fn wanted_shaders_with_legacy(source: &Path, legacy: Option<&Path>) -> Resul
 /// them (`shader::Mem`) and handed to the writer for the store, its state blob (hash, bytes) too.
 /// No file is touched here; `record` is off in a run without a store.
 pub fn write_created(tools: &Tools, record: bool, jobs: Vec<(String, Vec<u8>)>, state: Option<([u8; 16], Vec<u8>)>) {
+    // Every pipeline the title creates is recorded, not only those a draw used: the title creates
+    // its pipelines (some 60,000) long before it draws with them, so a store filled at creation lets
+    // `vk-store warm` + `bake-pipelines` compile all of them before a run, and the run compiles
+    // nothing as it goes (lead 2026-12-04: precompile, not compile on the fly). Same key as
+    // `store_used`, so a pipeline is one line whichever way it came.
+    let entry = Entry {
+        shaders: jobs.iter().map(|(stage, code)| (stage.clone(), hex(&hash16(code)))).collect(),
+        state: state.as_ref().map(|(h, _)| hex(h)),
+    };
+    if record && !entry.shaders.is_empty() && tools.mem.pipeline_new(entry.key()) {
+        let _ = tools.store(Write::Pipeline { key: entry.key(), line: entry.line() });
+    }
     for (stage, code) in jobs {
         let hash = hex(&hash16(&code));
         if let Some(code) = tools.mem.container_new(&stage, &hash, code) {

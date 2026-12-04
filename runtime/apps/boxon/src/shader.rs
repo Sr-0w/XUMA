@@ -71,9 +71,18 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, export: Option<PathBuf>) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
+    let export = match export {
+        Some(d) => {
+            let d = d.join("containers");
+            std::fs::create_dir_all(&d)?;
+            Some(d)
+        }
+        None => None,
+    };
+    let mut exported = 0usize;
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -99,6 +108,11 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
+                if let Some(dir) = &export {
+                    if export_container(dir, &bytes, &container)? {
+                        exported += 1;
+                    }
+                }
                 found_here += 1;
                 t.containers += 1;
                 let dxil = container.part(FourCC::DXIL);
@@ -184,6 +198,9 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             t.files_with_shaders += usize::from(found_here > 0);
         }
     }
+    if let Some(d) = &export {
+        println!("exported {exported} containers to {}", d.display());
+    }
     println!(
         "containers found       {} (in {} files)",
         t.containers, t.files_with_shaders
@@ -221,6 +238,30 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
         println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
     Ok(())
+}
+
+/// Writes `bytes` (a container, cut to its header's size) as `<dir>/<stage>-<hash>.bin`, the
+/// stage the DXIL program's kind (the name the title's pipelines give it), the hash the shader
+/// store's (the first 16 bytes of its BLAKE3, hex). Whether it was written (a stage known).
+pub(crate) fn export_container(dir: &std::path::Path, bytes: &[u8], container: &Container<'_>) -> Result<bool> {
+    let total = bytes.get(0x18..0x1c).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).unwrap_or(0);
+    let Some(code) = bytes.get(..total) else { return Ok(false) };
+    let kind = container.part(FourCC::DXIL).and_then(|p| p.data.get(0..4)).map(|v| u32::from_le_bytes(v.try_into().unwrap()) >> 16);
+    let stage = match kind {
+        Some(0) => "pixel",
+        Some(1) => "vertex",
+        Some(2) => "geometry",
+        Some(3) => "hull",
+        Some(4) => "domain",
+        Some(5) => "compute",
+        Some(13) => "mesh",
+        Some(14) => "amplification",
+        _ => return Ok(false),
+    };
+    let h = blake3::hash(code);
+    let hex: String = h.as_bytes()[..16].iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(dir.join(format!("{stage}-{hex}.bin")), code)?;
+    Ok(true)
 }
 
 fn format_instruction(i: &Instruction, wave64: bool) -> String {

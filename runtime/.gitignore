@@ -80,3 +80,4 @@ tools/vk-layer-placed/libVkLayer_boxon_placed.so
 *.swp
 Thumbs.db
 .DS_Store
+/target-gf/

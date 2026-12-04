@@ -48,6 +48,21 @@ fn main() {
         eprintln!("vk-store: VKB_SHADER_STORE=0: no store");
         std::process::exit(2);
     };
+    // `VKS_PROGRESS=1`: "progress <step> <done> <total>" lines on stdout while it works (the
+    // run's shader loading screen reads them; `vkback::shader::PROGRESS`).
+    if std::env::var_os("VKS_PROGRESS").is_some_and(|v| v == "1") {
+        std::thread::spawn(|| loop {
+            use std::io::Write as _;
+            let p = &vkback::shader::PROGRESS;
+            let (st, done, total) = (p[0].load(Relaxed), p[1].load(Relaxed), p[2].load(Relaxed));
+            if st != 0 {
+                let mut o = std::io::stdout().lock();
+                let _ = writeln!(o, "progress {st} {done} {total}");
+                let _ = o.flush();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+    }
     let r = match args.first().map(String::as_str) {
         Some("seed") if args.len() > 1 => seed(&store, &args[1..]),
         Some("warm") if args.len() <= 2 => warm(&store),
@@ -115,6 +130,7 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
     let mut stage_of: HashMap<String, String> = out.db.containers()?.into_iter().map(|(st, h, _)| (h, st)).collect();
     let (mut added, mut seen_files) = (0u64, 0u64);
     let mut translated: BTreeSet<String> = BTreeSet::new();
+    let mut seeded: Vec<(String, String)> = vec![];
     let mut stack: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -134,6 +150,10 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
             if in_containers {
                 if let Some((st, h)) = container_name(&fname) {
                     seen_files += 1;
+                    // Every container seeded is wanted: `warm` translates it before any run
+                    // (a game's whole shader set, `boxon shader-info --export`; lead 2026-12-04:
+                    // precompile, not compile as the game goes).
+                    seeded.push((st.to_owned(), h.to_owned()));
                     if !stage_of.contains_key(h) {
                         if let Ok(code) = std::fs::read(e.path()) {
                             let n = code.len();
@@ -150,8 +170,14 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
             }
         }
     }
-    let have: HashSet<(String, String)> = out.db.wanted()?.into_iter().collect();
+    let mut have: HashSet<(String, String)> = out.db.wanted()?.into_iter().collect();
     let (mut newly, mut no_container) = (0, 0);
+    for (st, h) in seeded {
+        if have.insert((st.clone(), h.clone())) {
+            out.add(Write::Wanted { stage: st, hash: h }, 0)?;
+            newly += 1;
+        }
+    }
     for h in &translated {
         match stage_of.get(h) {
             Some(st) if !have.contains(&(st.clone(), h.clone())) => {
@@ -733,11 +759,13 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let (next, gfx_ok, cs_ok, untranslated, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     eprintln!("vk-store bake-pipelines: {} ({total} recorded pipelines, {} jobs, cache {:.1} MB)", bd.dev.name, args.jobs, before_mb);
+    vkback::shader::progress_step(3, total);
 
     std::thread::scope(|s| {
         for _ in 0..args.jobs {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Relaxed);
+                vkback::shader::PROGRESS[1].store(i.min(entries.len()), Relaxed);
                 let Some(entry) = entries.get(i) else { break };
                 let mut trs = Vec::with_capacity(entry.shaders.len());
                 let mut stages = Vec::with_capacity(entry.shaders.len() + 1);

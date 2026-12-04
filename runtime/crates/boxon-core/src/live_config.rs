@@ -325,6 +325,11 @@ pub fn set_borderless_state(borderless: bool) {
     BORDERLESS_STATE.store(borderless, Ordering::Release);
 }
 
+/// Whether the title window is borderless fullscreen now.
+pub fn borderless_state() -> bool {
+    BORDERLESS_STATE.load(Ordering::Acquire)
+}
+
 fn step_render_scale(cur: f32, dir: i32, confirm: bool) -> f32 {
     let scaled = cur.clamp(0.5, 1.0) * 20.0;
     let rounded = scaled.round();

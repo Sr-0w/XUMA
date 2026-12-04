@@ -35,6 +35,8 @@ pub struct Mem {
     containers: Mutex<FxMap<String, Option<Arc<Vec<u8>>>>>,
     /// State blobs handed to the writer in this run.
     states: Mutex<FxSet<[u8; 16]>>,
+    /// Pipelines (`shaderstore::Entry::key`) recorded at their creation in this run.
+    pipelines: Mutex<FxSet<[u8; 16]>>,
     /// Legacy cache keys found unusable in this run (skipped on subsequent lookups since the
     /// legacy DB is read-only; retranslated into primary).
     bad_legacy: Mutex<FxSet<String>>,
@@ -94,6 +96,11 @@ impl Mem {
     pub fn state_new(&self, hash: [u8; 16]) -> bool {
         lk(&self.states).insert(hash)
     }
+
+    /// Whether pipeline `key` was not recorded at a creation in this run yet.
+    pub fn pipeline_new(&self, key: [u8; 16]) -> bool {
+        lk(&self.pipelines).insert(key)
+    }
 }
 
 /// Where console shader containers come from.
@@ -109,6 +116,18 @@ pub enum Containers {
 /// Database reads that failed (the file cannot be opened or read), since the start: the shader is
 /// then translated as if it were not there.
 pub static DB_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Progress of the offline work (`Tools::prepare`, `vk-store bake-*`), for the loading screen
+/// (`vk-store` prints it with `VKS_PROGRESS=1`): the step (0 none, 1 shaders to DXIL by
+/// translate-dir, 2 DXIL to SPIR-V by dxil-probe, 3 pipelines), done, total.
+pub static PROGRESS: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
+
+/// Sets the step and its total; done back to 0.
+pub fn progress_step(step: usize, total: usize) {
+    PROGRESS[1].store(0, Relaxed);
+    PROGRESS[2].store(total, Relaxed);
+    PROGRESS[0].store(step, Relaxed);
+}
 static FIRST_DB_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 pub(crate) fn db_error(e: &str) {
@@ -548,7 +567,23 @@ impl Tools {
                 }
             }
         }
-        let _ = Command::new(&self.translate_dir).arg(&tin).arg(&tout).output();
+        // translate-dir works the whole batch in one process: its progress is the translations in
+        // its output folder so far (counted while it runs, for the loading screen).
+        progress_step(1, stage_of.len());
+        let count_out = |tout: &Path| -> usize {
+            std::fs::read_dir(tout).into_iter().flatten().flatten().map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".dxil")).count()).sum()
+        };
+        if let Ok(mut child) = Command::new(&self.translate_dir).arg(&tin).arg(&tout).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        PROGRESS[1].store(count_out(&tout), Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                }
+            }
+        }
         // (dir, hash) of every translated shader
         let mut found = vec![];
         for d in std::fs::read_dir(&tout).into_iter().flatten().flatten() {
@@ -558,6 +593,7 @@ impl Tools {
                 }
             }
         }
+        progress_step(2, found.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let ok = std::sync::atomic::AtomicUsize::new(0);
         let waiting: Mutex<Vec<Write>> = Mutex::new(vec![]);
@@ -571,6 +607,7 @@ impl Tools {
             for _ in 0..8 {
                 sc.spawn(|| loop {
                     let i = next.fetch_add(1, Relaxed);
+                    PROGRESS[1].store(i.min(found.len()), Relaxed);
                     let Some((d, hash)) = found.get(i) else { break };
                     let Some(stage) = stage_of.get(hash.as_str()) else { continue };
                     let Ok(raw) = std::fs::read(d.join(format!("{hash}.meta.json"))) else { continue };
