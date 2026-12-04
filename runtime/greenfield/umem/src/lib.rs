@@ -105,7 +105,12 @@ pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// bias it gives is 0xffff_e000_0000_0000, flatva.md). Needs sparse binding and
 /// bufferDeviceAddressCaptureReplay. The only mode since flatimpl (the per-chunk mode without windows,
 /// which the HLE never chose, is gone); the value the sparse runs vk40-vk51 used.
+#[cfg(not(windows))]
 pub const BIAS_REQUEST: u64 = 0xffff_a000_0000_0000;
+/// AMD's Windows driver places capture-replay buffers only inside the 48-bit space (0x1_0000_0000_0000
+/// and above: VK_ERROR_UNKNOWN; vk-poc 2026-12-04).
+#[cfg(windows)]
+pub const BIAS_REQUEST: u64 = 0x2000_0000_0000;
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -323,6 +328,12 @@ pub(crate) unsafe fn content_hash(p: *const u8, len: usize) -> u64 {
 struct Window { buffer: vk::Buffer, da: u64 }
 
 /// One window is the title window ([`TITLE_ADDRESS_BITS`]); the HLE's pool window (`host_range`) is another.
+/// AMD's Windows driver makes a capture-replay sparse buffer of at most 16 GiB (32 GiB:
+/// VK_ERROR_UNKNOWN; vk-poc 2026-12-04), so the title space is 8 back-to-back windows there, one
+/// flat device range (`title_window` makes them all).
+#[cfg(windows)]
+const WIN_SHIFT: u32 = 34;
+#[cfg(not(windows))]
 const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
 const WIN_SIZE: u64 = 1 << WIN_SHIFT;
 
@@ -1093,7 +1104,8 @@ impl Memory {
                     | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
                 .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
                     | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER)
-                .push_next(&mut cap), None)?
+                .push_next(&mut cap), None)
+                .map_err(|e| { eprintln!("umem: window {idx:#x} at {want:#x} ({} made): {e:?}", st.windows.len()); e })?
         };
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
@@ -1102,6 +1114,14 @@ impl Memory {
         if old != 0 && old != bias { return Err(Error::Setup("sparse windows got inconsistent device biases".into())); }
         let w = Window { buffer, da };
         st.windows.insert(idx, w);
+        eprintln!("umem: window {idx:#x} at {da:#x}");
+        // The title windows all at once, first (they are one flat device range: `title_window`).
+        #[cfg(windows)]
+        if idx == 0 {
+            for k in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
+                self.window(st, k)?;
+            }
+        }
         Ok(w)
     }
 
@@ -1275,6 +1295,12 @@ impl Memory {
     /// of it are written once (vkback's views over title memory).
     pub fn title_window(&self) -> Option<(vk::Buffer, u64)> {
         let mut st = self.lock_state();
+        for idx in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
+            if let Err(e) = self.window(&mut st, idx) {
+                self.log(&format!("umem: ERROR title window {idx} was not made: {e}"));
+                return None;
+            }
+        }
         match self.window(&mut st, 0) {
             Ok(w) => Some((w.buffer, w.da)),
             Err(e) => {

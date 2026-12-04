@@ -375,50 +375,59 @@ impl VmTracker {
     unsafe fn take_placeholder(&mut self, dst: usize, len: usize) -> Result<usize> {
         check_64k_aligned(dst, len as u64, 0)?;
         let end = dst.checked_add(len).ok_or(Error::Invalid("address overflow"))?;
-
-        let found = self
-            .placeholders
-            .range(..=dst)
-            .next_back()
-            .filter(|(_, p)| p.end >= end)
-            .map(|(&s, &p)| (s, p));
-
-        let (ps, p) = match found {
-            Some(pair) => pair,
-            None => {
-                // Check if the caller reserved a Win32 placeholder directly via VirtualAlloc2
-                // without going through `umem::reserve`.
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(dst as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
-                    return Err(os_err());
-                }
-                let reg_s = mbi.BaseAddress as usize;
-                let reg_e = reg_s.saturating_add(mbi.RegionSize);
-                if mbi.State != MEM_RESERVE || mbi.Type != MEM_PRIVATE || reg_s > dst || reg_e < end {
-                    return Err(Error::Invalid("target range is not a placeholder"));
-                }
-                let ph = Placeholder {
-                    end: reg_e,
-                    alloc_base: mbi.AllocationBase as usize,
-                };
-                self.placeholders.insert(reg_s, ph);
-                (reg_s, ph)
-            }
-        };
-
-        if ps < dst || end < p.end {
-            if VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
+        // The OS's regions are the truth: callers (xmem) split placeholders with VirtualFree
+        // themselves. Walk the placeholders that cover [dst, end), back to back.
+        let query = |at: usize| -> Result<MEMORY_BASIC_INFORMATION> {
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(at as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
                 return Err(os_err());
             }
+            if mbi.State != MEM_RESERVE || mbi.Type != MEM_PRIVATE {
+                return Err(Error::Invalid("target range is not a placeholder"));
+            }
+            Ok(mbi)
+        };
+        let first = query(dst)?;
+        let reg_s = first.BaseAddress as usize;
+        let alloc_base = first.AllocationBase as usize;
+        let mut reg_e = reg_s.saturating_add(first.RegionSize);
+        let mut pieces = 1;
+        while reg_e < end {
+            let next = query(reg_e)?;
+            reg_e = (next.BaseAddress as usize).saturating_add(next.RegionSize);
+            pieces += 1;
         }
-        self.placeholders.remove(&ps);
-        if ps < dst {
-            self.placeholders.insert(ps, Placeholder { end: dst, alloc_base: p.alloc_base });
+        // The tracker forgets what it knew of [reg_s, reg_e); it learns the result below.
+        let stale: Vec<usize> = self
+            .placeholders
+            .range(..reg_e)
+            .rev()
+            .take_while(|(_, p)| p.end > reg_s)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in stale {
+            self.placeholders.remove(&k);
         }
-        if end < p.end {
-            self.placeholders.insert(end, Placeholder { end: p.end, alloc_base: p.alloc_base });
+        if traced(dst, len) {
+            eprintln!("umem trace: take {dst:#x}+{len:#x}: regions {reg_s:#x}..{reg_e:#x} pieces {pieces} alloc_base {alloc_base:#x} first {:#x}+{:#x}", first.BaseAddress as usize, first.RegionSize);
         }
-        Ok(p.alloc_base)
+        if pieces > 1 && VirtualFree(reg_s as *mut c_void, reg_e - reg_s, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) == 0 {
+            return Err(os_err());
+        }
+        if (reg_s < dst || end < reg_e) && VirtualFree(dst as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) == 0 {
+            return Err(os_err());
+        }
+        if traced(dst, len) {
+            let after = query(dst);
+            eprintln!("umem trace: after split: {:x?}", after.map(|m| (m.BaseAddress as usize, m.RegionSize, m.AllocationBase as usize, m.State, m.Type)));
+        }
+        if reg_s < dst {
+            self.placeholders.insert(reg_s, Placeholder { end: dst, alloc_base });
+        }
+        if end < reg_e {
+            self.placeholders.insert(end, Placeholder { end: reg_e, alloc_base });
+        }
+        Ok(alloc_base)
     }
 
     unsafe fn insert_placeholder_and_coalesce(&mut self, start: usize, end: usize, alloc_base: usize) {
@@ -460,6 +469,9 @@ impl VmTracker {
         dst: usize,
         prot: Prot,
     ) -> Result<()> {
+        if traced(dst, len) {
+            eprintln!("umem trace: view {dst:#x}+{len:#x} off {off:#x}");
+        }
         let alloc_base = self.take_placeholder(dst, len)?;
         let res = MapViewOfFile3(
             section.0,
@@ -474,6 +486,9 @@ impl VmTracker {
         );
         if res.Value.is_null() {
             let err = os_err();
+            if traced(dst, len) {
+                eprintln!("umem trace: MapViewOfFile3 {dst:#x}+{len:#x} failed: {err}");
+            }
             self.insert_placeholder_and_coalesce(dst, dst + len, alloc_base);
             return Err(err);
         }
@@ -503,6 +518,10 @@ impl VmTracker {
 
         for vs in hits {
             let mv = self.views.remove(&vs).unwrap();
+            if traced(vs, mv.end - vs) {
+                eprintln!("umem trace: unview {vs:#x}..{:#x} for {at:#x}+{len:#x}
+{}", mv.end, std::backtrace::Backtrace::force_capture());
+            }
             let addr = MEMORY_MAPPED_VIEW_ADDRESS { Value: vs as *mut c_void };
             if UnmapViewOfFile2(GetCurrentProcess(), addr, MEM_PRESERVE_PLACEHOLDER) == 0 {
                 let err = os_err();
@@ -554,8 +573,18 @@ impl VmTracker {
     }
 }
 
+/// `BOXON_TRACE_AT=<hex>`: every CPU map/unmap that covers that address is printed.
+fn traced(at: usize, len: usize) -> bool {
+    static T: OnceLock<usize> = OnceLock::new();
+    let t = *T.get_or_init(|| std::env::var("BOXON_TRACE_AT").ok().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    t != 0 && at <= t && t < at + len
+}
+
 pub(crate) unsafe fn map_view(handle: &OsHandle, off: u64, len: u64, at: usize, prot: Prot) -> Result<()> {
     let _t = crate::span!("sys MapViewOfFile3");
+    if traced(at, len as usize) {
+        eprintln!("umem trace: map_view {at:#x}+{len:#x} off {off:#x}");
+    }
     let OsHandle::Section { section, .. } = handle else {
         return Err(Error::Invalid("cannot map view of non-section handle"));
     };
@@ -563,11 +592,22 @@ pub(crate) unsafe fn map_view(handle: &OsHandle, off: u64, len: u64, at: usize, 
     let len_usize = usize::try_from(len).map_err(|_| Error::Invalid("length overflow"))?;
     let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
     tr.unmap_overlapping(at, len_usize)?;
-    tr.map_view_internal(section, off, len_usize, at, prot)
+    // One view per 64 KiB page, as the console maps: a later change of one page (hide, migrate,
+    // alias) unmaps that page's view alone, never its neighbours (unmapping a run and mapping
+    // its rest again left a moment, and on failure a lasting hole, the title faulted in).
+    let mut k = 0usize;
+    while k < len_usize {
+        tr.map_view_internal(section, off + k as u64, WIN_GRAN as usize, at + k, prot)?;
+        k += WIN_GRAN as usize;
+    }
+    Ok(())
 }
 
 pub(crate) unsafe fn map_none(at: usize, len: u64) {
     let _t = crate::span!("sys UnmapViewOfFile2");
+    if traced(at, len as usize) {
+        eprintln!("umem trace: map_none {at:#x}+{len:#x}");
+    }
     if len == 0 {
         return;
     }
