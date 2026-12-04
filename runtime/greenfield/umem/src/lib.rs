@@ -813,6 +813,9 @@ impl Memory {
                     f.device_memory_report == vk::TRUE
                 };
                 let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+                // The GPU's own account of a device loss (faulting addresses, VK_EXT_device_fault): `fault_report`.
+                let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
+                if has(ash::ext::device_fault::NAME) { exts.push(ash::ext::device_fault::NAME.as_ptr()); g2 = g2.push_next(&mut fault_f); }
                 if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
                 instance.get_physical_device_features2(pdev, &mut g2);
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
@@ -883,6 +886,36 @@ impl Memory {
     pub fn instance(&self) -> &ash::Instance { &self.instance }
     pub fn queue_family(&self) -> u32 { self.queue_family }
     pub fn present_queue(&self) -> Option<(vk::Queue, u32)> { self.present_queue }
+    /// After a device loss: the faults the GPU reports (VK_EXT_device_fault), with each address
+    /// as a title address when it falls in the title space (`device_bias`), else as it is.
+    pub fn fault_report(&self) -> String {
+        unsafe {
+            let f = ash::ext::device_fault::Device::new(&self.instance, &self.device);
+            let mut counts = vk::DeviceFaultCountsEXT::default();
+            if let Err(e) = (f.fp().get_device_fault_info_ext)(self.device.handle(), &mut counts, std::ptr::null_mut()).result() {
+                return format!("device fault: no report ({e:?})");
+            }
+            let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+            let mut vendor = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+            let mut info = vk::DeviceFaultInfoEXT::default();
+            info.p_address_infos = addrs.as_mut_ptr();
+            info.p_vendor_infos = vendor.as_mut_ptr();
+            let r = (f.fp().get_device_fault_info_ext)(self.device.handle(), &mut counts, &mut info);
+            let bias = self.device_bias();
+            let title_end = bias.wrapping_add(1u64 << TITLE_ADDRESS_BITS);
+            let mut out = format!("device fault ({r:?}): {}", std::ffi::CStr::from_ptr(info.description.as_ptr()).to_string_lossy());
+            for a in &addrs {
+                let at = a.reported_address;
+                let place = if bias != 0 && at >= bias && at < title_end { format!("title {:#x}", at - bias) } else { "outside the title space".into() };
+                out += &format!("; {:?} {at:#x} (+/- {:#x}, {place})", a.address_type, a.address_precision);
+            }
+            for v in &vendor {
+                out += &format!("; vendor {:#x}/{:#x} {}", v.vendor_fault_code, v.vendor_fault_data, std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy());
+            }
+            out
+        }
+    }
+
     /// `device address = title address + device_bias()` for every mapped byte (0 until the first window is made).
     pub fn device_bias(&self) -> u64 {
         self.device_bias.load(std::sync::atomic::Ordering::Relaxed)

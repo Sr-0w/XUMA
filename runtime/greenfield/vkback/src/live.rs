@@ -425,6 +425,9 @@ impl Live {
                 // Remaps are not waited for any more (the remapper maps what is left in order).
                 crate::maporder::stop();
                 (self.log)(&format!("vkback live: DEVICE LOST at present {}; the renderer stops recording and frees its work (issues: {:?})", self.stats.presents, self.be.issues.iter().filter(|(k, _)| k.contains("lost") || k.contains("failed")).collect::<Vec<_>>()));
+                if let Some(t) = self.be.tm.as_ref() {
+                    (self.log)(&format!("vkback live: {}", t.m.fault_report()));
+                }
                 self.be.release_after_loss();
             }
             self.answer_signals(d);
