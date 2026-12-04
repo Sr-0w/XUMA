@@ -3,6 +3,9 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
+        if let Some(line) = crate::usage::present() {
+            (self.log)(&line);
+        }
         let arm = self.frec.at_present(self.stats.presents, self.busy_us, self.be.prof_snap());
         self.store_poll();
         let mark_rdc = self.mark();

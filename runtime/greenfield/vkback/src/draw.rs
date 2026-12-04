@@ -81,6 +81,9 @@ impl crate::VulkanBackend {
                 2 => self.rec.root_table(stage, u.slot).unwrap_or(0).wrapping_sub(start) as u32,
                 r if r >= 6 => match r - 6 {
                     0x100 => {
+                        if *crate::usage::ON {
+                            crate::usage::MEM_BASE_USERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if self.mem_base == 0 {
                             let pipe = self.rec.cur_pipeline;
                             self.fail("address 0 handed to the GPU: memory base (user word 0x100)", || format!("pipeline {pipe:#x}"));

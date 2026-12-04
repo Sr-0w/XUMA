@@ -75,6 +75,7 @@ mod rtcheck;
 mod watch;
 mod coherent;
 mod cpuwrites;
+mod usage;
 mod dualsrc;
 mod valdump;
 mod clampreport;
@@ -2416,6 +2417,7 @@ impl Backend for VulkanBackend {
                     }
                 } else if let Some(a) = r.address.or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
                     self.buffers.insert(obj.id, (a, r.size));
+                    crate::usage::buffer(a, r.size, r.desc.map_or(0, |d| d.flags));
                 } else {
                     let known = r.heap.map(|(h, _)| self.cfg.heap_addrs.contains_key(&h));
                     self.fail("buffer resource without an address", || format!("{:#x} entry {:?} heap {:?} (heap address known {known:?}) size {} noted {:x?}", obj.id, obj.entry, r.heap, r.size, obj.addresses));

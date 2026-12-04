@@ -167,10 +167,12 @@ impl TitleMemory {
     pub fn locate_span(&self, addr: u64, len: u64) -> Option<umem::GpuLocation> {
         // Every caller sets up a read (or write) of these bytes for the work being recorded (map-order counter).
         crate::maporder::check(addr, len);
+        crate::usage::note(addr, len);
         self.m.locate_span(addr as usize, len)
     }
 
     pub fn device_address(&self, addr: u64) -> Option<u64> {
+        crate::usage::note(addr, 1);
         self.locate(addr).map(|l| l.device_address)
     }
 

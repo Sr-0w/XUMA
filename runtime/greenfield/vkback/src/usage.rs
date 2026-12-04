@@ -1,0 +1,86 @@
+//! Pass A v2 step 1 (docs/vulkan/pass-a.md "v2"): which title pages the GPU reads by address, frame
+//! by frame (`VKB_USAGE=1`, measurement for now; the placement feed later).
+//!
+//! Every setup of a GPU access to title memory for recorded work goes through `TitleMemory::locate_span`
+//! or `device_address` (buffer views, root views, descriptors, copies, labels): each records its 64 KiB
+//! pages here. Not seen: addresses a shader computes from data (by-address reads off the memory base),
+//! counted apart by the draws/dispatches that get the memory base (`mem_base_users`).
+//! At each present the frame's set is folded into an 8-frame history; every 60 presents a line:
+//! pages used this frame, pages used in at least 6 of the last 8 frames (the steady set a VRAM home
+//! would serve), and the memory-base users.
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex};
+
+const PAGE: u64 = 64 << 10;
+
+pub(crate) static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VKB_USAGE").is_ok_and(|v| v != "0"));
+
+static FRAME: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
+static HISTORY: LazyLock<Mutex<HashMap<u64, u8>>> = LazyLock::new(Default::default);
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MEM_BASE_USERS: AtomicU64 = AtomicU64::new(0);
+/// Buffer resources by address: (end, resource flags) (D3D12_RESOURCE_FLAGS: 4 unordered access).
+static BUFFERS: LazyLock<Mutex<std::collections::BTreeMap<u64, (u64, u32)>>> = LazyLock::new(Default::default);
+
+/// A buffer resource made at `addr` (`len` bytes, resource flags).
+pub(crate) fn buffer(addr: u64, len: u64, flags: u32) {
+    if *ON {
+        BUFFERS.lock().unwrap_or_else(|p| p.into_inner()).insert(addr, (addr + len, flags));
+    }
+}
+
+#[inline]
+pub(crate) fn note(addr: u64, len: u64) {
+    if !*ON || len == 0 {
+        return;
+    }
+    let mut f = FRAME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut p = addr / PAGE;
+    let end = (addr + len).div_ceil(PAGE);
+    while p < end {
+        f.insert(p);
+        p += 1;
+    }
+}
+
+/// At a present: the frame's pages into the history; a summary line now and then.
+pub(crate) fn present() -> Option<String> {
+    if !*ON {
+        return None;
+    }
+    let frame: HashSet<u64> = std::mem::take(&mut *FRAME.lock().unwrap_or_else(|p| p.into_inner()));
+    let mut h = HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+    for v in h.values_mut() {
+        *v <<= 1;
+    }
+    for p in &frame {
+        *h.entry(*p).or_insert(0) |= 1;
+    }
+    h.retain(|_, v| *v != 0);
+    let n = PRESENTS.fetch_add(1, Relaxed) + 1;
+    (n % 60 == 0).then(|| {
+        let steady_pages: Vec<u64> = h.iter().filter(|(_, v)| v.count_ones() >= 6).map(|(p, _)| *p).collect();
+        let steady = steady_pages.len() as u64;
+        let mb = |pages: u64| pages * PAGE >> 20;
+        // The steady pages by the resource they lie in (generic, by API declaration): a buffer the GPU
+        // may write (unordered access), a buffer it only reads, or no buffer resource (raw memory the
+        // title hands the GPU by address: descriptors, root views over its own allocations).
+        let (mut uav, mut ro, mut none) = (0u64, 0u64, 0u64);
+        {
+            let b = BUFFERS.lock().unwrap_or_else(|p| p.into_inner());
+            for p in &steady_pages {
+                let at = p * PAGE;
+                match b.range(..at + PAGE).next_back().filter(|(_, (end, _))| *end > at) {
+                    Some((_, (_, f))) if f & 4 != 0 => uav += 1,
+                    Some(_) => ro += 1,
+                    None => none += 1,
+                }
+            }
+        }
+        format!(
+            "  GPU use of title memory by address (VKB_USAGE): this frame {} MiB, steady (6 of 8 frames) {} MiB [in UAV buffers {} MiB, read-only buffers {} MiB, no buffer resource {} MiB], seen in 8 frames {} MiB; draws/dispatches given the memory base (by-address reads not seen) {} since the last line",
+            mb(frame.len() as u64), mb(steady), mb(uav), mb(ro), mb(none), mb(h.len() as u64), MEM_BASE_USERS.swap(0, Relaxed)
+        )
+    })
+}
