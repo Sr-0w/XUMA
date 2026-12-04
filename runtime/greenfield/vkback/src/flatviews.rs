@@ -1,5 +1,9 @@
-//! The views over the title window: title memory by address (boxon-vkshader `emit::shader`
-//! `TITLE_ADDRESS_BITS`).
+//! Title memory by address (boxon-vkshader `emit::shader` `TITLE_ADDRESS_BITS`, `TITLE_SPACE`).
+//!
+//! Since 2026-12-04 (lead: true BDA) shaders reach the window through one root whose base is the
+//! window's device address, a constant of each host shader (dxil-spirv's wide root space): no
+//! views are written any more. What follows describes the slot layout they had, kept so the
+//! past-the-window count stays at `mem_base + FLAT_PAST`.
 //!
 //! umem binds every title mapping below `1 << umem::TITLE_ADDRESS_BITS` into one sparse buffer,
 //! the title window, at byte = title address (device address = bias + title address, as buffer
@@ -27,9 +31,6 @@ use ash::vk;
 pub(crate) const FLAT_SLICE_BITS: u32 = 31;
 /// Views over the title window.
 pub(crate) const FLAT_VIEWS: u32 = 1 << (umem::TITLE_ADDRESS_BITS - FLAT_SLICE_BITS);
-/// Bytes of each view: its slice and 64 KiB more, so an access of several dwords that begins at a
-/// slice's end stays in one view (the last view ends with the window).
-pub(crate) const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
 /// Slot (after `mem_base`) of the past-the-window count (boxon-vkshader `FLAT_PAST`).
 pub(crate) const FLAT_PAST: u32 = FLAT_VIEWS + 1;
 /// The count's per-shader table (boxon-vkshader `FLAT_PAST_TABLE`, `FLAT_PAST_ENTRIES`): from this byte,
@@ -41,12 +42,6 @@ const PAST_EVERY: u64 = 150;
 const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 /// Heap slots from `mem_base` on: the views, the null view and the count.
 pub(crate) const SLOTS: u32 = FLAT_PAST + 1;
-
-/// View `k`: its first byte in the window and its length.
-pub(crate) fn view_range(k: u32) -> (u64, u64) {
-    let start = u64::from(k) << FLAT_SLICE_BITS;
-    (start, FLAT_VIEW_BYTES.min((1u64 << umem::TITLE_ADDRESS_BITS) - start))
-}
 
 impl VulkanBackend {
     /// Writes the views over the title window into both raw-buffer bindings (4 read-only, 5
@@ -61,14 +56,12 @@ impl VulkanBackend {
             }
             return;
         };
-        let base = self.mem_base;
-        for k in 0..FLAT_VIEWS {
-            let (start, len) = view_range(k);
-            for b in [4u32, 5] {
-                let blob = self.buf_blob(b, da + start, len, vk::Format::UNDEFINED);
-                self.queue_desc(b, base + k, &blob);
-            }
+        // The shaders' title root is the window's device address as a constant: it must be the
+        // one they were translated for.
+        if da != umem::BIAS_REQUEST {
+            self.fail("the title window is not at the shaders' title base", || format!("window at {da:#x}, shaders built for {:#x}", umem::BIAS_REQUEST));
         }
+        let base = self.mem_base;
         match self.d.buffer_readback(FLAT_PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
             Ok(b) => {
                 // SAFETY: host-visible and FLAT_PAST_BYTES long; no GPU work names it yet.
@@ -139,19 +132,8 @@ mod tests {
         assert_eq!(umem::TITLE_ADDRESS_BITS, e::TITLE_ADDRESS_BITS);
         assert_eq!(FLAT_SLICE_BITS, e::FLAT_SLICE_BITS);
         assert_eq!(FLAT_VIEWS, e::FLAT_VIEWS);
-        assert_eq!(FLAT_VIEW_BYTES, e::FLAT_VIEW_BYTES);
         assert_eq!(FLAT_PAST, e::FLAT_PAST);
         assert_eq!(FLAT_PAST_TABLE, e::FLAT_PAST_TABLE);
         assert_eq!(FLAT_PAST_ENTRIES, e::FLAT_PAST_ENTRIES);
-    }
-
-    #[test]
-    fn the_views_cover_the_window_and_end_with_it() {
-        assert_eq!(FLAT_VIEWS, 64);
-        assert_eq!(view_range(0), (0, (2 << 30) + (64 << 10)));
-        assert_eq!(view_range(1).0, 2 << 30);
-        let (start, len) = view_range(FLAT_VIEWS - 1);
-        assert_eq!(start + len, 1 << 37, "the last view ends with the window");
-        assert!(len < u64::from(u32::MAX), "a view fits a descriptor's range");
     }
 }
