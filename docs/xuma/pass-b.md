@@ -20,3 +20,46 @@ Audit-vk27 B said "changed-slot tracking, cost proportional to slots written". M
   textures are made, not per slot write. Translator work (boxon-shader / dxil-spirv).
 * Order: the GPU is the bottleneck (~90 ms/frame vs ~29 ms renderer CPU in vk62), so pass A
   (VRAM homes) first; B (direct descriptors) after A's measurement.
+
+## Design (2026-12-05 night): shaders decode the slot records themselves
+
+Map of today's path (Explore agent, file:line in the session; summary):
+* A heap slot does **not** hold a console V#/T#/S#: `Create*View` writes a 12-byte record
+  `[VIEW_TAG, w0, w1]` (`boxon-gpu-vk/src/descriptor.rs` `record`), and the title copies records
+  into its shader-visible heaps with plain stores. `w1 >> 30` is the record kind
+  (`descriptor/views.rs`): **0 TABLE** (`w0` = view-table entry `i`, deduplicated by view in
+  `views.index`), **1 CONSTANT** (CBV named whole: 47-bit address + 15-bit size code inline),
+  **2 PLACED** (40-bit address + shape number; shapes deduplicated, a few hundred).
+* Translator (`vkshader/src/emit/lower.rs` `handle` / `heap_index`): a descriptor load from a
+  table or heap becomes `createHandleFromHeap(slot)`, slot = heap byte offset >> 5 (>> 4 samplers);
+  SM 6.6 heap indexing; host arrays (VK_EXT_descriptor_buffer, set 0 bindings 0-6, set 1 samplers)
+  are indexed by **title slot**.
+* So every slot change needs a host descriptor at that slot: PE compares heap pages (9.6 ms/frame:
+  650k slots looked at, 72k new records), sends SLOTS events; vkback resolves each (12 ms at
+  Execute + 8 ms descriptor-bytes helper).
+* GPU "sync" class is barriers + exact copies of unaligned buffer views, not descriptor copies.
+
+Target (`BOXON_DIRECT_DESC=1`, translation switch in the shader-cache key, off until validated):
+1. **The shader reads the record at the slot's title address**, as the console reads its V#
+   with `s_load` at that address: heap title base (new host word) + the byte offset `heap_index`
+   already computes; one 8-byte scalar load (`Lower::memory`, title space) when uniform.
+2. Decode by kind, in the shader:
+   * **CONSTANT** -> by-address access at the record's address, bounded by its size (no host
+     descriptor at all; CBV reads become title-space raw loads).
+   * **PLACED buffer** -> address + the shape's stride/first/count from a small GPU shape table
+     (written once per new shape: `ViewShape` events already cross) -> by-address access.
+   * **TABLE** -> `createHandleFromHeap(i)`: host descriptor arrays indexed by **view-table entry**,
+     written once when the entry is made / re-pointed (`ViewEntry`, `ViewForget` events), never per
+     slot write. Textures, typed buffers, samplers, UAV counters keep their host descriptors there.
+   * **PLACED texture** -> becomes a TABLE entry at creation (PE: `create_placed_srv/uav` of a
+     non-buffer shape takes a deduplicated table entry), so the image is found by index.
+3. PE: with every slot direct, `sync_heaps` page comparison, `SentSlots` and the SLOTS events are
+   not needed for shader reads; what remains is the per-entry stream (proportional to distinct
+   views, not to slot writes). Texture use tracking (today hung on slot reads) moves to pass C.
+4. vkback: `live/slots.rs` slot pipeline, `slotwrite.rs`, `descjob.rs` per-slot jobs, `exact.rs`
+   unaligned copies go away for direct shaders; view-table writer added.
+
+Order: census first (which kinds the 72k/frame are, `BOXON_DESC_CENSUS=1`, run vk93), then
+CONSTANT + PLACED buffers (shader-only, no host change), then TABLE indexing, then retiring the
+slot pipeline. Each step translates all store containers offline (`translate-dir`, failures = 0)
+before a game run.
