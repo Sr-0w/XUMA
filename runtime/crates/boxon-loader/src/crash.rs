@@ -613,6 +613,31 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
                 }
             }
         }
+        // `BOXON_CRASH_PAGES=<dir>`: the readable 64 KiB title pages the registers point into, saved
+        // as `<dir>/page-<address>.bin` (what overwrote a corrupted object shows in its bytes).
+        if let Some(dir) = std::env::var_os("BOXON_CRASH_PAGES") {
+            let regs = [context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rbp,
+                context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15];
+            let mut pages: Vec<usize> = regs.iter().map(|&r| r as usize)
+                .filter(|&r| (1usize << 32..1usize << 40).contains(&r)).map(|r| r & !0xffff).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            for page in pages {
+                use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE};
+                // SAFETY: a query of our own address space.
+                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let n = unsafe { VirtualQuery(page as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+                let end = mbi.BaseAddress as usize + mbi.RegionSize;
+                if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_READONLY | PAGE_READWRITE) == 0 || end < page + 0x10000 {
+                    line(format!("  page {page:#x}: not saved (state {:#x} protect {:#x})", mbi.State, mbi.Protect));
+                    continue;
+                }
+                // SAFETY: committed and readable for the whole 64 KiB just now.
+                let bytes = unsafe { std::slice::from_raw_parts(page as *const u8, 0x10000) };
+                let file = std::path::Path::new(&dir).join(format!("page-{page:x}.bin"));
+                line(format!("  page {page:#x}: saved to {} ({:?})", file.display(), std::fs::write(&file, bytes).map(|_| ())));
+            }
+        }
     }
     if to_file {
         let end = report_end();
