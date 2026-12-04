@@ -545,7 +545,20 @@ mod ui {
             }
             text(g, &format!("{:.0} %", overall * 100.0), x1 + 18.0 * u, y - 13.0 * u, 120.0 * u, 19.0 * u, false, 0xfff0_f0f0, 0);
             if let Some(st) = steps.get(current) {
-                let left = if overall > 0.02 && overall < 1.0 { format!("  ·  about {} left", clock(elapsed / overall - elapsed)) } else { String::new() };
+                // Remaining: from the current step's own rate (steps differ by orders of magnitude:
+                // 83,668 pipelines after four quick steps), once it has run a few seconds.
+                static STEP_T: std::sync::Mutex<Option<(usize, std::time::Instant, usize)>> = std::sync::Mutex::new(None);
+                let mut t = STEP_T.lock().unwrap_or_else(|e| e.into_inner());
+                if t.is_none_or(|(i, _, _)| i != current) {
+                    *t = Some((current, std::time::Instant::now(), st.done));
+                }
+                let (_, since, d0) = t.unwrap();
+                let (secs, made) = (since.elapsed().as_secs_f64(), st.done.saturating_sub(d0));
+                let left = if st.total > 0 && !st.finished && secs > 3.0 && made > 0 {
+                    format!("  ·  about {} left", clock(secs / made as f64 * st.total.saturating_sub(st.done) as f64))
+                } else {
+                    String::new()
+                };
                 text(g, &format!("Step {} of {}  ·  {}  ·  {} elapsed{left}", current + 1, n, st.note, clock(elapsed)), 0.0, 742.0 * u, w as f32, 15.0 * u, false, 0xffe4_ece4, StringAlignmentCenter);
             }
             GdipDeleteGraphics(g);
