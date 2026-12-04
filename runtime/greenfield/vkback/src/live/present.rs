@@ -5,6 +5,14 @@ impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
         if *crate::usage::ON {
             let marks = self.be.take_page_marks();
+            // G investigation: pages the shaders read by address that are not mapped in the title
+            // window at this present (the GPU reads zeros there: residencyNonResidentStrict).
+            if let Some(tm) = self.be.tm.as_ref() {
+                let unbound: Vec<u64> = marks.iter().copied().filter(|&p| tm.locate(p * crate::usage::PAGE).is_none()).collect();
+                if let Some(line) = crate::usage::unbound_reads(self.stats.presents, &unbound) {
+                    (self.log)(&line);
+                }
+            }
             crate::usage::shader_pages(&marks);
         }
         if let Some(line) = crate::usage::present() {

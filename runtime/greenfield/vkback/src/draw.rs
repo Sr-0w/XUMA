@@ -103,6 +103,9 @@ impl crate::VulkanBackend {
                     }
                     0x103 => 0,
                     0x106 => self.threads_x,
+                    // Pass B (vkshader `USER_HEAP_BASE`): the heap start subtracted from table words.
+                    0x107 => start as u32,
+                    0x108 => (start >> 32) as u32,
                     k @ (0x104 | 0x105) => {
                         let set = self.rec.root_view(stage, u.slot);
                         let a = set.unwrap_or(0);

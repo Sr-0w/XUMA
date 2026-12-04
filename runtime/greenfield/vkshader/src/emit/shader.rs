@@ -137,6 +137,22 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+/// `RootType::Other` code of a user-data dword the host computes: the low 32 bits of the title
+/// address that the host subtracted from every descriptor-table user word (the shader-visible
+/// view heap's start); [`USER_HEAP_BASE`] + 1: its bits from 32 up. With it a shader turns a
+/// table word back into the title address of the slot, and reads the slot's record there as the
+/// console reads its descriptor (pass B, [`direct_desc`]).
+pub const USER_HEAP_BASE: u32 = 0x107;
+
+/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, off by default; work in progress: NOT yet in the
+/// translation cache key, boxon-gpu-vk shader_cache.rs, so never set it until the key entry is added
+/// with B's validation bake): shaders read the heap slot's record from title memory and decode it
+/// (docs/xuma/pass-b.md).
+pub fn direct_desc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::env_var("BOXON_DIRECT_DESC").is_ok_and(|v| v == "1"))
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).

@@ -280,6 +280,7 @@ pub(crate) fn sync_heaps() {
             mirrored += part.mirrored;
             wait.append(&mut part.wait);
             if !part.loose.is_empty() {
+                census(&part.loose);
                 loose_chunks.push(part.loose);
             }
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
@@ -309,6 +310,54 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     SYNC_SHORT.fetch_add(short, Relaxed);
+}
+
+/// Pass B census (`BOXON_DESC_CENSUS=1`, off): the kinds of the records mirrored to vkback,
+/// since the last frame line: no view, constant buffer view, placed buffer, placed texture,
+/// table entry: constant / shader resource buffer / shader resource texture / unordered buffer /
+/// unordered texture / sampler / stale. Which record kinds the shaders must decode directly.
+static CENSUS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+const CENSUS_NAMES: [&str; 11] = ["none", "constant", "placed", "-", "table", "-", "-", "-", "-", "-", "-"];
+
+fn census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_DESC_CENSUS").is_some_and(|v| v != "0"))
+}
+
+fn census(loose: &[(u64, u64, [u32; 3])]) {
+    if !census_on() {
+        return;
+    }
+    // Record words only (no view-table lock on the sync path): none, constant, placed, table.
+    let mut n = [0u64; 11];
+    for &(_, _, [tag, _, generation]) in loose {
+        let at = if tag != crate::descriptor::VIEW_TAG {
+            0
+        } else {
+            match generation >> super::views::KIND_SHIFT {
+                super::views::CONSTANT => 1,
+                super::views::PLACED => 2,
+                _ => 4,
+            }
+        };
+        n[at] += 1;
+    }
+    for (c, v) in CENSUS.iter().zip(n) {
+        c.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn census_line(frames: f64) {
+    if !census_on() {
+        return;
+    }
+    let parts: Vec<String> = CENSUS
+        .iter()
+        .zip(CENSUS_NAMES)
+        .map(|(c, name)| format!("{name} {:.0}", c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames))
+        .collect();
+    tracing::info!("descriptor census (pass B): mirrored records per frame by kind: {}", parts.join(", "));
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read,
@@ -390,6 +439,7 @@ pub(crate) fn sync_line(frames: f64) {
     #[cfg(feature = "vklive")]
     sent::line(frames);
     crate::port_descriptors::line(frames);
+    census_line(frames);
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);

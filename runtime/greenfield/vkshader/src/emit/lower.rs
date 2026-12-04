@@ -7095,6 +7095,30 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // Pass B: a constant buffer view named whole in its record (kind 1: address and size
+        // inline) is read by address, with no host descriptor; other records keep the heap handle.
+        let direct = match src {
+            Source::Loaded { load, first } if super::shader::direct_desc() => Some((*load, *first)),
+            _ => None,
+        };
+        let mut by_address: Vec<V> = Vec::new();
+        let mut handled = None;
+        if let Some((load, first)) = direct {
+            let (w0, w1) = self.slot_record(load, first)?;
+            let c = self.cur;
+            let (k30, one) = (self.s.m.i32(30), self.s.m.i32(1));
+            let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
+            let is_constant = self.s.m.cmp(c, pred::EQ, kind, one);
+            let at = self.begin_guarded(Some(is_constant));
+            let values = self.constant_by_address(w0, w1, addr, count);
+            let zero = self.s.m.i32(0);
+            let pairs: Vec<(V, V)> = values.iter().map(|&x| (x, zero)).collect();
+            by_address = self.end_guarded(at, &pairs);
+            let c = self.cur;
+            let other = self.s.m.cmp(c, pred::NE, kind, one);
+            handled = self.begin_guarded(Some(other));
+        }
+        let c = self.cur;
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
@@ -7105,6 +7129,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut through_heap: Vec<V> = Vec::new();
         for k in 0..count {
             let x = match constant {
                 Some(base) => {
@@ -7133,9 +7158,55 @@ impl<'a> Lower<'a> {
                     self.cbuffer_dword(h, a)
                 }
             };
+            through_heap.push(x);
+        }
+        let values = if direct.is_some() {
+            let pairs: Vec<(V, V)> = through_heap.iter().zip(&by_address).map(|(&a, &b)| (a, b)).collect();
+            self.end_guarded(handled, &pairs)
+        } else {
+            through_heap
+        };
+        for (k, x) in values.into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Pass B: `count` dwords at byte `addr` of the constant buffer view a kind-1 record names
+    /// (boxon-gpu-vk `descriptor::views::constant_words`: `w0` = address bits 0-31, `w1` bits
+    /// 0-14 = address bits 32-46, bits 15-29 the size code: below 2^14 bytes, else
+    /// `(code & 0x3fff) << 8`), read from title memory; a dword past the view's size reads 0, as a
+    /// constant buffer read past its end does.
+    fn constant_by_address(&mut self, w0: V, w1: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (m15, k15, k14, k8) = (k(self, 0x7fff), k(self, 15), k(self, 1 << 14), k(self, 8));
+        let hi = self.s.m.bin(c, Bin::And, w1, m15);
+        let shifted = self.s.m.bin(c, Bin::LShr, w1, k15);
+        let code = self.s.m.bin(c, Bin::And, shifted, m15);
+        let small = self.s.m.cmp(c, pred::IULT, code, k14);
+        let m14 = k(self, 0x3fff);
+        let units = self.s.m.bin(c, Bin::And, code, m14);
+        let big = self.s.m.bin(c, Bin::Shl, units, k8);
+        let size = self.s.m.select(c, small, code, big);
+        let lo = self.s.m.bin(c, Bin::Add, w0, addr);
+        let carry = self.s.m.cmp(c, pred::IULT, lo, w0);
+        let (one, zero) = (k(self, 1), k(self, 0));
+        let inc = self.s.m.select(c, carry, one, zero);
+        let hi = self.s.m.bin(c, Bin::Add, hi, inc);
+        let (h, title) = self.memory(lo, hi, None, false);
+        let words = self.raw_dwords(h, title, count);
+        let c = self.cur;
+        words
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let end = self.s.m.i32(4 * i as u32 + 4);
+                let need = self.s.m.bin(c, Bin::Add, addr, end);
+                let inside = self.s.m.cmp(c, pred::IULE, need, size);
+                self.s.m.select(c, inside, x, zero)
+            })
+            .collect()
     }
 
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
@@ -8514,6 +8585,35 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        let addr = self.heap_byte(load, first)?;
+        let c = self.cur;
+        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+    }
+
+    /// Pass B ([`super::shader::direct_desc`]): the two record words after the tag of the heap slot
+    /// the descriptor load `load` reads (boxon-gpu-vk `descriptor::record`: `[tag, w0, w1]`, the
+    /// kind in `w1`'s top two bits), read from title memory at the slot's address, as the console
+    /// reads its descriptor with `s_load` there. One scalar load when the address is uniform.
+    fn slot_record(&mut self, load: Site, first: u8) -> Result<(V, V), Why> {
+        use super::shader::USER_HEAP_BASE;
+        let byte = self.heap_byte(load, first)?;
+        let lo = self.host_word(RootType::Other(USER_HEAP_BASE), 0, 0);
+        let hi = self.host_word(RootType::Other(USER_HEAP_BASE + 1), 0, 0);
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Add, lo, byte);
+        let carry = self.s.m.cmp(c, pred::IULT, at, lo);
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let inc = self.s.m.select(c, carry, one, zero);
+        let hi = self.s.m.bin(c, Bin::Add, hi, inc);
+        let (h, title) = self.memory(at, hi, None, false);
+        let past_tag = self.title_plus(title, 4);
+        let w = self.raw_dwords(h, past_tag, 2);
+        Ok((w[0], w[1]))
+    }
+
+    /// The heap byte offset (from the host's table word) the descriptor load `load` reads at.
+    fn heap_byte(&mut self, load: Site, first: u8) -> Result<V, Why> {
         let a = *self
             .scalar
             .get(&load)
@@ -8547,8 +8647,7 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        Ok(addr)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

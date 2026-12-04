@@ -1,4 +1,4 @@
-//! Pass A v2 step 1 (docs/vulkan/pass-a.md "v2"): which title pages the GPU reads by address, frame
+//! Pass A v2 step 1 (docs/xuma/pass-a.md "v2"): which title pages the GPU reads by address, frame
 //! by frame (`VKB_USAGE=1`, measurement for now; the placement feed later).
 //!
 //! Every setup of a GPU access to title memory for recorded work goes through `TitleMemory::locate_span`
@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 
-const PAGE: u64 = 64 << 10;
+pub(crate) const PAGE: u64 = 64 << 10;
 
 pub(crate) static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VKB_USAGE").is_ok_and(|v| v != "0"));
 
@@ -42,6 +42,29 @@ pub(crate) fn note(addr: u64, len: u64) {
         f.insert(p);
         p += 1;
     }
+}
+
+/// G investigation (`VKB_USAGE=1` + `BOXON_PAGE_USAGE=1`): pages the shaders read by address while
+/// not mapped in the title window at the present (they read zeros on the GPU). Every new page is
+/// logged with the present it was first seen at (first 32 per run in full, then counts), so a broken
+/// run and a clean one compare by address and time.
+pub(crate) fn unbound_reads(present: u64, pages: &[u64]) -> Option<String> {
+    static SEEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    if pages.is_empty() {
+        return None;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    let new: Vec<u64> = pages.iter().copied().filter(|p| seen.insert(*p)).collect();
+    TOTAL.fetch_add(pages.len() as u64, Relaxed);
+    if new.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = new.iter().take(16).map(|p| format!("{:#x}", p * PAGE)).collect();
+    Some(format!(
+        "  GPU read of unmapped title pages (G): present {present}: {} pages this frame, {} new (distinct so far {}, reads so far {}): {}",
+        pages.len(), new.len(), seen.len(), TOTAL.load(Relaxed), shown.join(" ")
+    ))
 }
 
 /// Pages the shaders marked by address this frame (`BOXON_PAGE_USAGE`), merged into the frame's set.
