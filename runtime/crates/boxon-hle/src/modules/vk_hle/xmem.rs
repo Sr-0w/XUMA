@@ -1225,6 +1225,35 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+/// For the crash report (`boxon_loader::ADDRESS_NOTE`): the page at `at` (64 KiB aligned) as xmem
+/// knows it, every address that shows the same physical page (with its view space), and its first
+/// bytes when the CPU view is readable. Try-locks only: the crashing thread may hold them.
+pub(crate) fn crash_note(at: usize) -> Option<String> {
+    let slice = PHYSICAL.try_lock().ok()?.slice_at(at)?;
+    let pool = slice.section.pool.map(|p| p + (slice.index * PAGE) as u64);
+    let shown = SHOWN.try_read().ok().map(|s| s.at(&slice)).unwrap_or_default();
+    let mut list: Vec<String> = shown.iter().map(|&(a, _)| format!("{a:#x}{}", if gpu_only_space(a, PAGE) { "(gpu)" } else { "" })).collect();
+    list.sort();
+    let bytes = if gpu_only_space(at, PAGE) {
+        String::from("gpu-only view")
+    } else {
+        // SAFETY: plain query of our own address space.
+        let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { windows_sys::Win32::System::Memory::VirtualQuery(at as *const c_void, &mut mbi, size_of_val(&mbi)) };
+        let readable = n != 0 && mbi.State == windows_sys::Win32::System::Memory::MEM_COMMIT
+            && mbi.Protect & (windows_sys::Win32::System::Memory::PAGE_READONLY | windows_sys::Win32::System::Memory::PAGE_READWRITE) != 0;
+        if readable {
+            // SAFETY: committed and readable just now.
+            let b = unsafe { std::slice::from_raw_parts(at as *const u8, 32) };
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        } else {
+            format!("not readable (state {:#x} protect {:#x})", mbi.State, mbi.Protect)
+        }
+    };
+    Some(format!("section {:#x} page {} pool {} | shown at {} | {}", Arc::as_ptr(&slice.section) as usize, slice.index,
+        pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
+}
+
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
 /// now, byte for byte, as runs (address, bytes) in address order: a write
 /// to the pages through a view of our own ([`page_window`],

@@ -533,6 +533,12 @@ unsafe fn thrown(p: &[usize]) -> String {
 
 /// # Safety
 /// See [`report_unhandled`].
+/// What the HLE knows about a title address (its page's physical identity, the other addresses
+/// showing that page, its first bytes), for the crash report: a corrupted object names the page
+/// that holds it (2026-12-04, item G of docs/vulkan/audit-vk27.md). Set once by the HLE; it must
+/// not block (try-locks only), the crashing thread may hold any lock.
+pub static ADDRESS_NOTE: std::sync::OnceLock<fn(usize) -> Option<String>> = std::sync::OnceLock::new();
+
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
@@ -592,6 +598,21 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if to_file {
+        if let Some(note) = ADDRESS_NOTE.get() {
+            let regs = [context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rbp,
+                context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15];
+            let mut pages: Vec<usize> = regs.iter().map(|&r| r as usize)
+                .filter(|&r| (1usize << 32..1usize << 40).contains(&r)).map(|r| r & !0xffff).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            for page in pages {
+                if let Some(n) = note(page) {
+                    line(format!("  page {page:#x}: {n}"));
+                }
+            }
+        }
     }
     if to_file {
         let end = report_end();

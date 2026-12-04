@@ -392,6 +392,7 @@ pub(crate) fn pool_enabled() -> bool {
 }
 
 fn page_pool() -> Option<&'static PagePool> {
+    let _ = boxon_loader::ADDRESS_NOTE.set(super::xmem::crash_note);
     POOL.get_or_init(|| if pool_enabled() { client().and_then(create_pool) } else { None }).as_ref()
 }
 
