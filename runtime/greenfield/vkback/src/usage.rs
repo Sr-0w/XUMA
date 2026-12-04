@@ -60,7 +60,16 @@ pub(crate) fn unbound_reads(present: u64, pages: &[u64]) -> Option<String> {
     if new.is_empty() {
         return None;
     }
-    let shown: Vec<String> = new.iter().take(16).map(|p| format!("{:#x}", p * PAGE)).collect();
+    // With UMEM_TIMELINE=1, each new page's kind of hole (never mapped / mapped later / after an
+    // unmap and how long ago: umem timeline.rs); otherwise the address alone.
+    let shown: Vec<String> = new
+        .iter()
+        .take(16)
+        .map(|p| {
+            let kind = umem::timeline::hole("shader read by address (page mark)", p * PAGE);
+            if kind.is_empty() { format!("{:#x}", p * PAGE) } else { format!("{:#x} [{kind}]", p * PAGE) }
+        })
+        .collect();
     Some(format!(
         "  GPU read of unmapped title pages (G): present {present}: {} pages this frame, {} new (distinct so far {}, reads so far {}): {}",
         pages.len(), new.len(), seen.len(), TOTAL.load(Relaxed), shown.join(" ")
