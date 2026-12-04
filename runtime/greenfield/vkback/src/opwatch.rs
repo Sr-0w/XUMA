@@ -73,6 +73,7 @@ impl crate::VulkanBackend {
     /// Copies title memory to title memory (split at the umem mappings' ends).
     pub(crate) fn copy_memory_range(&mut self, cb: vk::CommandBuffer, mut dst: u64, mut src: u64, mut len: u64) {
         let (dst0, src0, len0) = (dst, src, len);
+        crate::cpuwrites::note(self.rec.cur_pipeline, dst, len, b'c');
         rtcheck::copy(dst, src, len);
         crate::maporder::check(src, len);
         crate::maporder::check(dst, len);

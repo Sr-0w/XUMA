@@ -37,6 +37,7 @@ impl VulkanBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_back(&mut self, cb: vk::CommandBuffer, src: u64, n: u32, addr: u64, (format, _width, height, _depth, row_pitch): (u32, u32, u32, u32, u32), (x, y, z): (u32, u32, u32), b: Option<frame::d3d::Box3>) {
         let img = self.images[&src];
+        crate::cpuwrites::note(src, addr, u64::from(row_pitch) * u64::from(height.max(1)), b't');
         let sub = copysub::sub_layers(img.fmt, img.mips, img.layers, n);
         let bpp = copysub::plane_texel_bytes(img.fmt, sub.aspect_mask).or(fmt::dxgi(format, false).map(|f| f.1)).unwrap_or(img.bpp);
         let bc = fmt::is_bc(img.fmt);
@@ -96,6 +97,7 @@ impl VulkanBackend {
             self.fail("query results into an unknown buffer", || format!("{buffer:#x}"));
             return;
         };
+        crate::cpuwrites::note(u64::from(kind), base + offset, u64::from(count) * 8, b'q');
         let (first_word, bytes) = match kind {
             0 => (1u64 << 20, 8u64),
             1 => (1, 8),
@@ -147,6 +149,7 @@ impl VulkanBackend {
     pub(crate) fn write_label(&mut self, address: u64, value: u64, bits: u8) {
         let Some(cb) = self.cb else { return };
         let n: u64 = if bits == 64 { 8 } else { 4 };
+        crate::cpuwrites::note(0, address, n, b'l');
         let bytes = value.to_le_bytes();
         let Some(d) = self.tm.as_ref().and_then(|t| t.locate_span(address, n)) else {
             let tl = umem::timeline::hole("label write into no title memory", address);
