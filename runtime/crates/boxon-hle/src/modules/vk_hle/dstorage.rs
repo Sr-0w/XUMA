@@ -1615,6 +1615,17 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    if request.options & PAGE_DESTINATION == 0 {
+        // Diagnostic (corruption G, 2026-12-04): an address destination under a queue-ordered remap still
+        // to come (maporder): the bytes go to the pages the address shows now, not those it will show.
+        static UNDER: AtomicU64 = AtomicU64::new(0);
+        if let Some(seq) = boxon_gpu_vk::remap_pending_over(request.destination as u64, len as u64) {
+            let n = UNDER.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 20 || n.is_power_of_two() {
+                tracing::warn!(n, seq, at = format_args!("{:#x}", request.destination as u64), len, "dstorage: an address destination written before a pending page-mapping copy over it");
+            }
+        }
+    }
     if request.options & PAGE_DESTINATION == 0 && super::xmem::gpu_only_touched(request.destination as usize, len) {
         // An address in a GPU-only view space (xmem `gpu_only_space`): nothing is mapped there for the CPU,
         // as on the console, where DirectStorage's hardware writes it. The bytes are made beside and go in

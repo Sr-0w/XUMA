@@ -22,6 +22,15 @@ use crate::queue::PageOp;
 
 /// Remaps registered as deferred, by event sequence number: the pool and the ops read at the call.
 static PENDING: Mutex<BTreeMap<u64, (u64, Vec<PageOp>)>> = Mutex::new(BTreeMap::new());
+/// Diagnostic (corruption G, 2026-12-04): destination ranges of remaps registered and not yet applied,
+/// so a CPU write (DirectStorage) can tell it lands where a queue-ordered remap is still to come.
+static PENDING_DESTS: Mutex<BTreeMap<u64, Vec<(u64, u64)>>> = Mutex::new(BTreeMap::new());
+
+/// The first registered, not yet applied remap whose destination overlaps `[at, at + len)`.
+pub(crate) fn pending_over(at: u64, len: u64) -> Option<u64> {
+    let g = PENDING_DESTS.lock().unwrap_or_else(|p| p.into_inner());
+    g.iter().find(|(_, d)| d.iter().any(|&(a, n)| a < at + len && at < a + n)).map(|(&s, _)| s)
+}
 
 /// The call was recorded as event `seq`, under the event buffer's lock (`record_queue_call_then`):
 /// registers it with vkback-unix. None: deferred (kept here, mapped once released); the ops: the
@@ -32,6 +41,7 @@ pub(crate) fn registered(seq: u64, pool: u64, ops: Vec<PageOp>, dests: &[(u64, u
     // Into PENDING before the unix side can release it (the renderer sees the event only after this
     // call returns: we are under the event buffer's lock).
     PENDING.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, (pool, ops));
+    PENDING_DESTS.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, dests.to_vec());
     if crate::vklive::remap(seq, dests, REMAP_DEFERRED) {
         start_remapper();
         return None;
@@ -42,6 +52,7 @@ pub(crate) fn registered(seq: u64, pool: u64, ops: Vec<PageOp>, dests: &[(u64, u
         tracing::warn!(seq, "page-mapping copy not deferred (no vkback renderer to release it): mapped at the call");
     }
     crate::vklive::remap(seq, &[], crate::vklive::codes::REMAP_APPLYING);
+    PENDING_DESTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
     PENDING.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq).map(|p| p.1)
 }
 
@@ -63,6 +74,7 @@ fn start_remapper() {
                         Some((pool, ops)) => {
                             crate::vklive::remap(seq, &[], crate::vklive::codes::REMAP_APPLYING);
                             crate::queue::apply_page_mappings(pool, &ops);
+                            PENDING_DESTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
                         }
                         // Rule 32: our own bookkeeping; loud.
                         None => tracing::error!(seq, "vkback live: a released page-mapping copy is not pending (map-order bookkeeping)"),

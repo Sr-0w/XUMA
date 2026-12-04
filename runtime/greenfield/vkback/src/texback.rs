@@ -142,6 +142,12 @@ impl VulkanBackend {
         if self.texback.written.is_empty() {
             return;
         }
+        // Diagnostic (corruption G, 2026-12-04; remove once G is closed): `VKB_NO_TEXBACK=1` drops
+        // every write-back, to test whether stale write-backs land on memory the title reused.
+        if crate::envc!("VKB_NO_TEXBACK").is_ok_and(|v| v != "0") {
+            self.texback.written.clear();
+            return;
+        }
         let Some(cb) = self.cb else { return };
         let ids = std::mem::take(&mut self.texback.written);
         let mut ready = vec![];

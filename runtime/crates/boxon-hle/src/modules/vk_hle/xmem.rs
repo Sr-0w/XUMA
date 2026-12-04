@@ -1245,8 +1245,13 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// knows it, every address that shows the same physical page (with its view space), and its first
 /// bytes when the CPU view is readable. Try-locks only: the crashing thread may hold them.
 pub(crate) fn crash_note(at: usize) -> Option<String> {
+    // Diagnostic for corruption G: a page-mapping copy still queued over this page, checked first so an
+    // address with no page mapped yet (the copy not applied) is reported too.
+    let pending_seq = boxon_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
     let physical = PHYSICAL.try_lock().ok()?;
-    let slice = physical.slice_at(at)?;
+    let Some(slice) = physical.slice_at(at) else {
+        return pending_seq.map(|seq| format!("no page mapped | PENDING REMAP seq {seq}"));
+    };
     let pool = slice.section.pool.map(|p| p + (slice.index * PAGE) as u64);
     let shown = SHOWN.try_read().ok().map(|s| s.at(&slice)).unwrap_or_default();
     // Each address we show the page at, against what the title's own calls put there (a view the title
@@ -1296,7 +1301,11 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
         }
     };
     let gpu = super::umem::crash_bound_with(at).unwrap_or_else(|| "umem: n/a".into());
-    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}", Arc::as_ptr(&slice.section) as usize, slice.index,
+    // A queue-ordered page-mapping copy over this page not applied yet (maporder): the CPU still sees the
+    // page from before it (diagnostic, corruption G).
+    let pending = pending_seq
+        .map_or(String::new(), |seq| format!(" | PENDING REMAP seq {seq}"));
+    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}", Arc::as_ptr(&slice.section) as usize, slice.index,
         pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
 }
 

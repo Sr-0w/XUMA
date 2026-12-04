@@ -168,3 +168,14 @@ pub use watch::{
     title_gpu_only_mapped, title_placeholder_reserved, title_umem_mapped,
     writing as kernel_will_write,
 };
+
+/// Diagnostic (corruption G): the event number of a queue-ordered page-mapping copy, registered and not yet
+/// applied, whose destination overlaps `[at, at + len)` (a CPU write there lands before that remap).
+#[cfg(all(windows, feature = "vklive"))]
+pub fn remap_pending_over(at: u64, len: u64) -> Option<u64> {
+    maporder::pending_over(at, len)
+}
+#[cfg(not(all(windows, feature = "vklive")))]
+pub fn remap_pending_over(_at: u64, _len: u64) -> Option<u64> {
+    None
+}
