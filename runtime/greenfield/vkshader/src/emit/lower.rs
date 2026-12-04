@@ -3639,6 +3639,38 @@ impl<'a> Lower<'a> {
         self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, at_count, iu, iu, one]);
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four]);
         self.end_guarded(noting, &[]);
+        // Diagnostic (`BOXON_PAGE_USAGE=1`, pass A v2: what the GPU reads by address): the first
+        // active lane of each access marks its 64 KiB page in a bitmap after the per-shader table
+        // (`shader.rs` `PAGE_USAGE_AT`), which the host reads and clears each present.
+        if super::shader::page_usage() {
+            let c = self.cur;
+            self.s.flags |= super::shader::flags::WAVE_OPS;
+            let mut mark = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+            mark = self.s.m.bin(c, Bin::And, mark, inside);
+            if let Some(g) = guard {
+                mark = self.s.m.bin(c, Bin::And, mark, g);
+            }
+            let marking = self.begin_guarded(Some(mark));
+            let c = self.cur;
+            let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+            let past_slot = k(self, FLAT_PAST);
+            let at = self.s.m.bin(c, Bin::Add, base, past_slot);
+            let buf = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
+            // page = address >> 16 (37-bit space: 21 bits), word = page >> 5, bit = page & 31.
+            let (k16, k5, k31, k2, one) = (k(self, 16), k(self, 5), k(self, 31), k(self, 2), k(self, 1));
+            let hi16 = self.s.m.bin(c, Bin::Shl, high, k16);
+            let lo16 = self.s.m.bin(c, Bin::LShr, lo, k16);
+            let page = self.s.m.bin(c, Bin::Or, hi16, lo16);
+            let word = self.s.m.bin(c, Bin::LShr, page, k5);
+            let low = self.s.m.bin(c, Bin::And, page, k31);
+            let bit = self.s.m.bin(c, Bin::Shl, one, low);
+            let wbyte = self.s.m.bin(c, Bin::Shl, word, k2);
+            let start = k(self, super::shader::PAGE_USAGE_AT);
+            let byte = self.s.m.bin(c, Bin::Add, wbyte, start);
+            let (iu, or) = (self.s.m.undef(i32t), k(self, 2));
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[buf, or, byte, iu, iu, bit]);
+            self.end_guarded(marking, &[]);
+        }
         (h, lo)
     }
 

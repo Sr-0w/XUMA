@@ -44,6 +44,17 @@ pub(crate) fn note(addr: u64, len: u64) {
     }
 }
 
+/// Pages the shaders marked by address this frame (`BOXON_PAGE_USAGE`), merged into the frame's set.
+pub(crate) fn shader_pages(pages: &[u64]) {
+    if !*ON || pages.is_empty() {
+        return;
+    }
+    let mut f = FRAME.lock().unwrap_or_else(|p| p.into_inner());
+    f.extend(pages.iter().copied());
+    SHADER_PAGES.fetch_add(pages.len() as u64, Relaxed);
+}
+pub(crate) static SHADER_PAGES: AtomicU64 = AtomicU64::new(0);
+
 /// At a present: the frame's pages into the history; a summary line now and then.
 pub(crate) fn present() -> Option<String> {
     if !*ON {
@@ -79,8 +90,8 @@ pub(crate) fn present() -> Option<String> {
             }
         }
         format!(
-            "  GPU use of title memory by address (VKB_USAGE): this frame {} MiB, steady (6 of 8 frames) {} MiB [in UAV buffers {} MiB, read-only buffers {} MiB, no buffer resource {} MiB], seen in 8 frames {} MiB; draws/dispatches given the memory base (by-address reads not seen) {} since the last line",
-            mb(frame.len() as u64), mb(steady), mb(uav), mb(ro), mb(none), mb(h.len() as u64), MEM_BASE_USERS.swap(0, Relaxed)
+            "  GPU use of title memory by address (VKB_USAGE): this frame {} MiB, steady (6 of 8 frames) {} MiB [in UAV buffers {} MiB, read-only buffers {} MiB, no buffer resource {} MiB], seen in 8 frames {} MiB; draws/dispatches given the memory base {} and page marks from shaders (BOXON_PAGE_USAGE) {} since the last line",
+            mb(frame.len() as u64), mb(steady), mb(uav), mb(ro), mb(none), mb(h.len() as u64), MEM_BASE_USERS.swap(0, Relaxed), SHADER_PAGES.swap(0, Relaxed)
         )
     })
 }

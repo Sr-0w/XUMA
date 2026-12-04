@@ -121,6 +121,7 @@ fn build() -> [u8; 32] {
             "BOXON_MESH_OUTPUT_STRICT",
             "BOXON_BVH_FENCES",
             "BOXON_BVH_BOUNDS",
+            "BOXON_PAGE_USAGE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

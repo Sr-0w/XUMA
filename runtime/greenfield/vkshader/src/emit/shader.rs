@@ -91,6 +91,17 @@ pub const FLAT_PAST: u32 = FLAT_VIEWS + 1;
 pub const FLAT_PAST_TABLE: u32 = 64;
 /// See [`TITLE_ADDRESS_BITS`]: entries of that table (16 bytes each).
 pub const FLAT_PAST_ENTRIES: u32 = 1024;
+/// Diagnostic `BOXON_PAGE_USAGE=1` (pass A v2): a bitmap of the title's 64 KiB pages read by address
+/// (2^21 bits for the 2^37-byte space), from this byte of the past-the-window buffer.
+pub const PAGE_USAGE_AT: u32 = FLAT_PAST_TABLE + FLAT_PAST_ENTRIES * 16;
+pub const PAGE_USAGE_BYTES: u32 = 1 << (super::shader::TITLE_ADDRESS_BITS - 16 - 3);
+
+/// Whether translations mark the pages they read by address (`BOXON_PAGE_USAGE=1`; part of the
+/// translation cache key, boxon-gpu-vk shader_cache.rs).
+pub fn page_usage() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::env_var("BOXON_PAGE_USAGE").is_ok_and(|v| v == "1"))
+}
 /// See [`TITLE_ADDRESS_BITS`]: bytes of each view (the last one ends with the window).
 pub const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
 /// `RootType::Other` code of a user-data dword the host computes: the view

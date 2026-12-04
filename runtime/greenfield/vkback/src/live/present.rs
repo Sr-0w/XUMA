@@ -3,6 +3,10 @@ use super::*;
 
 impl Live {
     pub(super) fn present(&mut self, resources: &[u64]) {
+        if *crate::usage::ON {
+            let marks = self.be.take_page_marks();
+            crate::usage::shader_pages(&marks);
+        }
         if let Some(line) = crate::usage::present() {
             (self.log)(&line);
         }
