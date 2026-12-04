@@ -22,6 +22,9 @@ impl VulkanBackend {
             (u64::from(b), b | fmt::view_kind(format), true)
         };
         let (off, len) = (first * esize, (num * esize).min(rsize.saturating_sub(first * esize)));
+        if !srv {
+            crate::cpuwrites::note(self.rec.cur_pipeline, base + off, len, b'u');
+        }
         // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
         if !self.slot_dbg.is_empty() {
             if let Some(d) = self.slot_dbg.get_mut(&index) {

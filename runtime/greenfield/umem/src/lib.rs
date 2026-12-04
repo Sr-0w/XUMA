@@ -1188,7 +1188,10 @@ impl Memory {
         crate::timeline::mapped(start as u64, len);
         if bind {
             let c = &st.chunks[&chunk];
-            let mem = c.memory;
+            // Diagnostic (corruption G, `UMEM_NO_GPU_RANGE=<lo hex>:<hi hex>`): CPU views in that range are
+            // not bound for the GPU (unbound: its reads see zeros, its writes are dropped), as the console's
+            // CPU-only view space (protection 0x4) has no GPU access. A stray GPU write there stops landing.
+            let mem = if cpu && no_gpu_range(start as u64, len) { vk::DeviceMemory::null() } else { c.memory };
             let _q = crate::span!("book queue_bind");
             self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
         }
@@ -1571,4 +1574,18 @@ mod host_range_tests {
         assert!(!cache.contains(w + 19 * 0x100_0000, 0x10000), "17th+ disjoint range misses fast path");
         assert!(st.in_host(w + 19 * 0x100_0000, 0x10000), "still recorded in State::host");
     }
+}
+
+/// See `insert_mapping_with` (diagnostic, corruption G).
+fn no_gpu_range(start: u64, len: u64) -> bool {
+    static R: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let r = R.get_or_init(|| {
+        let v = std::env::var("UMEM_NO_GPU_RANGE").ok()?;
+        let (a, b) = v.split_once(':')?;
+        let p = |x: &str| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok();
+        let r = (p(a)?, p(b)?);
+        eprintln!("umem: UMEM_NO_GPU_RANGE {:#x}..{:#x}: CPU views there are not bound for the GPU", r.0, r.1);
+        Some(r)
+    });
+    r.is_some_and(|(lo, hi)| start >= lo && start + len <= hi)
 }

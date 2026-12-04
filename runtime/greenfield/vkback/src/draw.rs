@@ -47,6 +47,7 @@ impl crate::VulkanBackend {
             let va = match (*c, *slot) {
                 ('s', 255) => self.strides.as_ref().map(|b| b.addr),
                 _ => match self.rec.root_view(stage, *slot) {
+                    Some(a) if *c == 'u' && { crate::cpuwrites::note(self.rec.cur_pipeline, a, 1, b'r'); false } => None,
                     Some(a) => match self.tm.as_ref().and_then(|t| t.device_address(a)) {
                         Some(d) => Some(d),
                         None => {

@@ -658,6 +658,16 @@ pub fn use_many_page_mapper(mapper: ManyPageMapper) {
     let _ = MANY_PAGE_MAPPER.set(mapper);
 }
 
+/// Diagnostic (corruption G): a hash of the physical pages behind a title range.
+pub type IdentityHash = fn(u64, u64) -> u64;
+static IDENTITY_HASH: std::sync::OnceLock<IdentityHash> = std::sync::OnceLock::new();
+pub fn use_identity_hash(f: IdentityHash) {
+    let _ = IDENTITY_HASH.set(f);
+}
+pub(crate) fn identity_hash() -> Option<IdentityHash> {
+    IDENTITY_HASH.get().copied()
+}
+
 pub(crate) fn many_page_mapper() -> Option<ManyPageMapper> {
     MANY_PAGE_MAPPER.get().copied()
 }

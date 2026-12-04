@@ -855,26 +855,107 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Diagnostic (corruption G, `BOXON_PAGE_HISTORY=1`): the last events of each title page address
+/// and of each physical page: shown ('S', 'R' when the remapper thread applies a queue-ordered
+/// page-mapping copy), hidden ('H', 'h' by the remapper), written by DirectStorage ('D'). The crash
+/// note prints them for the pages the registers point into.
+mod history {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{LazyLock, Mutex};
+    const KEEP: usize = 8;
+    pub(super) static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("BOXON_PAGE_HISTORY").is_ok_and(|v| v != "0"));
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    type Ev = (u32, u8, usize, usize);
+    pub(super) static BY_VA: LazyLock<Mutex<HashMap<usize, VecDeque<Ev>>>> = LazyLock::new(Default::default);
+    pub(super) static BY_ID: LazyLock<Mutex<HashMap<(usize, usize), VecDeque<Ev>>>> = LazyLock::new(Default::default);
+    pub(super) fn now() -> u32 {
+        START.elapsed().as_millis() as u32
+    }
+    fn push<K: std::hash::Hash + Eq>(m: &Mutex<HashMap<K, VecDeque<Ev>>>, k: K, e: Ev) {
+        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+        let q = g.entry(k).or_default();
+        if q.len() == KEEP {
+            q.pop_front();
+        }
+        q.push_back(e);
+    }
+    /// `kind` for the title's calls; the remapper's own is the lowercase/'R' twin.
+    pub(super) fn note(kind: u8, va: usize, section: usize, index: usize) {
+        if !*ON {
+            return;
+        }
+        let remapper = std::thread::current().name() == Some("vkback-remaps");
+        let kind = match (kind, remapper) {
+            (b'S', true) => b'R',
+            (b'H', true) => b'h',
+            (k, _) => k,
+        };
+        let t = now();
+        if va != 0 {
+            push(&BY_VA, va, (t, kind, section, index));
+        }
+        if section != 0 {
+            push(&BY_ID, (section, index), (t, kind, va, 0));
+        }
+    }
+    fn fmt(q: Option<&VecDeque<Ev>>, t: u32, by_va: bool) -> String {
+        q.map_or_else(String::new, |q| {
+            q.iter()
+                .map(|&(ms, k, a, b)| {
+                    if by_va {
+                        format!("-{}ms {} {:#x}/{}", t.saturating_sub(ms), k as char, a, b)
+                    } else {
+                        format!("-{}ms {} at {:#x}", t.saturating_sub(ms), k as char, a)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+    /// For the crash note (try-locks).
+    pub(super) fn describe(va: usize, id: Option<(usize, usize)>) -> String {
+        if !*ON {
+            return String::new();
+        }
+        let t = now();
+        let a = BY_VA.try_lock().ok().map(|g| fmt(g.get(&va), t, true)).unwrap_or_else(|| "locked".into());
+        let b = id.map(|id| BY_ID.try_lock().ok().map(|g| fmt(g.get(&id), t, false)).unwrap_or_else(|| "locked".into()));
+        format!(" | history at {va:#x}: [{a}]{}", b.map_or(String::new(), |b| format!(" page: [{b}]")))
+    }
+}
+
 impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
         let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
+            if *history::ON && len / PAGE <= 4096 {
+                for k in 0..len / PAGE {
+                    history::note(b'S', base + k * PAGE, section, slice.index + k);
+                }
+            }
             self.long.push((base, len, section, slice.index));
             return;
         }
         for k in 0..len / PAGE {
             self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
+            history::note(b'S', base + k * PAGE, section, slice.index + k);
         }
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
+            if *history::ON && len / PAGE <= 4096 {
+                for k in 0..len / PAGE {
+                    history::note(b'H', base + k * PAGE, section, slice.index + k);
+                }
+            }
             self.long.retain(|view| view.0 != base);
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
+            history::note(b'H', base + k * PAGE, section, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
                 at.retain(|&at| at != base + k * PAGE);
                 if at.is_empty() {
@@ -1148,6 +1229,23 @@ pub(crate) fn identities_at(at: usize, len: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Diagnostic (corruption G): DirectStorage wrote `[at, at + len)` through title addresses ('A').
+pub(crate) fn history_address_write(at: usize, len: usize) {
+    if *history::ON {
+        for p in (at / PAGE)..(at + len.max(1)).div_ceil(PAGE) {
+            history::note(b'A', p * PAGE, 0, 0);
+        }
+    }
+}
+
+/// Diagnostic (corruption G, `BOXON_REMAP_IDCHECK`): a hash of the physical pages behind `[at, at + len)`.
+pub(crate) fn identity_hash(at: u64, len: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    identities_at(at as usize, len as usize).hash(&mut h);
+    h.finish()
+}
+
 pub(crate) fn page_identities(pages: &[usize]) -> Vec<(usize, usize)> {
     let table = page_table();
     pages.iter().map(|n| table.pages.get(n).map_or((0, 0), |s| (Arc::as_ptr(&s.section) as usize, s.index))).collect()
@@ -1176,6 +1274,11 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     };
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
+        if *history::ON {
+            for i in 0..*n {
+                history::note(b'D', 0, Arc::as_ptr(&slice.section) as usize, slice.index + i);
+            }
+        }
         let k = (n * PAGE - within).min(data.len() - done);
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
@@ -1250,7 +1353,12 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     let pending_seq = boxon_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
     let physical = PHYSICAL.try_lock().ok()?;
     let Some(slice) = physical.slice_at(at) else {
-        return pending_seq.map(|seq| format!("no page mapped | PENDING REMAP seq {seq}"));
+        let h = history::describe(at & !(PAGE - 1), None);
+        return match pending_seq {
+            Some(seq) => Some(format!("no page mapped | PENDING REMAP seq {seq}{h}")),
+            None if !h.is_empty() => Some(format!("no page mapped{h}")),
+            None => None,
+        };
     };
     let pool = slice.section.pool.map(|p| p + (slice.index * PAGE) as u64);
     let shown = SHOWN.try_read().ok().map(|s| s.at(&slice)).unwrap_or_default();
@@ -1305,7 +1413,8 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     // page from before it (diagnostic, corruption G).
     let pending = pending_seq
         .map_or(String::new(), |seq| format!(" | PENDING REMAP seq {seq}"));
-    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}", Arc::as_ptr(&slice.section) as usize, slice.index,
+    let hist = history::describe(at & !(PAGE - 1), Some((Arc::as_ptr(&slice.section) as usize, slice.index)));
+    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}{hist}", Arc::as_ptr(&slice.section) as usize, slice.index,
         pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
 }
 

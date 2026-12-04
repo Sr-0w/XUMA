@@ -22,6 +22,7 @@ extern "system" fn create_device(
         boxon_gpu_vk::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
         boxon_gpu_vk::resource::use_page_mapper(super::xmem::map_alias);
         boxon_gpu_vk::resource::use_many_page_mapper(super::xmem::map_aliases);
+        boxon_gpu_vk::resource::use_identity_hash(super::xmem::identity_hash);
         // The GPU's writes the CPU emulates (timestamps) may land in GPU-only views (xmem `gpu_only_space`).
         boxon_gpu_vk::resource::use_title_writer(super::xmem::write_title);
         // The lists' upload memory is the card's memory where the title's is (umem).

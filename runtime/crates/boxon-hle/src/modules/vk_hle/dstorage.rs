@@ -1616,6 +1616,7 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        super::xmem::history_address_write(request.destination as usize, len);
         // Diagnostic (corruption G, 2026-12-04): an address destination under a queue-ordered remap still
         // to come (maporder): the bytes go to the pages the address shows now, not those it will show.
         static UNDER: AtomicU64 = AtomicU64::new(0);

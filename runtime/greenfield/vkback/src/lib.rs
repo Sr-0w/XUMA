@@ -74,6 +74,7 @@ mod dump;
 mod rtcheck;
 mod watch;
 mod coherent;
+mod cpuwrites;
 mod dualsrc;
 mod valdump;
 mod clampreport;

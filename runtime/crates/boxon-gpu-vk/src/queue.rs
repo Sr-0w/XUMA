@@ -514,11 +514,14 @@ pub(crate) extern "system" fn copy_page_mappings(
         let mut args: Vec<&dyn Arg> = vec![&count, &batches_bytes, &pool, &pool_pages, &_flags];
         args.extend(ranges.iter().map(|r| r as &dyn Arg));
         let dests: Vec<(u64, u64)> = ops.iter().filter_map(|o| o.destination()).collect();
+        let ids = if crate::maporder::idcheck() { crate::maporder::source_ids(&ops) } else { None };
         let mut ops = Some(ops);
         let mut now = None;
+        let mut deferred = None;
         if crate::vklive::live() {
             crate::record::record_queue_call_then(crate::record::Entry::CopyPageMappingsRanges, _this as *const (), &args, &mut |seq| {
-                now = crate::maporder::registered(seq, pool, ops.take().unwrap_or_default(), &dests);
+                now = crate::maporder::registered(seq, pool, ops.take().unwrap_or_default(), &dests, ids);
+                deferred = Some(seq);
             });
         } else {
             crate::record::record_call(crate::record::Entry::CopyPageMappingsRanges, _this as *const (), &args);
@@ -526,7 +529,13 @@ pub(crate) extern "system" fn copy_page_mappings(
         }
         match now {
             Some(ops) => ops,
-            None => return S_OK,
+            None => {
+                // Outside the event buffer's lock: the renderer must reach the event to release it.
+                if let Some(seq) = deferred {
+                    crate::maporder::wait_applied_if_sync(seq);
+                }
+                return S_OK;
+            }
         }
     };
     apply_page_mappings(pool, &ops);
