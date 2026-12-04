@@ -204,6 +204,15 @@ fn steps(title_dir: &Path) -> Result<()> {
             .stderr(std::process::Stdio::piped())
             .spawn()?;
         let stdout = child.stdout.take().unwrap();
+        // Drained on a thread of its own while stdout is read: a child that writes more than a
+        // pipe's buffer to stderr blocked on it while we waited for stdout's end (vk87's bake stuck
+        // at 410,999 of 424,730 pipelines).
+        let mut stderr = child.stderr.take().unwrap();
+        let err_reader = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stderr, &mut b);
+            b
+        });
         let mut summary = String::new();
         for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
             let w: Vec<&str> = line.split_whitespace().collect();
@@ -224,11 +233,12 @@ precompile     ");
                 summary.push_str(&line);
             }
         }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            bail!("precompile: vk-store {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+        let status = child.wait()?;
+        let err_bytes = err_reader.join().unwrap_or_default();
+        if !status.success() {
+            bail!("precompile: vk-store {} failed: {}", args.join(" "), String::from_utf8_lossy(&err_bytes));
         }
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = String::from_utf8_lossy(&err_bytes);
         Ok(if summary.is_empty() { err.lines().last().unwrap_or("").to_owned() } else { summary })
     };
     set(2, |s| s.note = "reading the shader store".into());
