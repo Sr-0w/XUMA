@@ -37,6 +37,10 @@ thread_local! {
     /// byte. (The card tests have no title window.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// The tests' way to translate as with `BOXON_BVH_MISS=1`
+    /// ([`bvh_miss`]).
+    pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Where the instruction's node is.
@@ -57,6 +61,38 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     inverse: [V; 3],
+}
+
+/// `BOXON_BVH_MISS=1`: the node test misses every node. While the title's
+/// structure builder is off its structures are never built, and a walk of
+/// what lies in their memory brings back garbage light (purple/magenta on
+/// plants). (From SandBar-developer/VIctory-SandBar 41c11df7, after
+/// rorodev6's victory-nvidia-megafork.) A box returns no child, anything
+/// else the triangle miss, and nothing is read, so a walk ends at its
+/// first node.
+/// Part of the translation: the shader cache keys on it
+/// ([`crate::emit::bvh_miss`]).
+pub(in crate::emit) fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if TEST_MISS.get() {
+        return true;
+    }
+    // With `BOXON_HW_RT=1` (`hw_rt`) the title's builder is ours and never
+    // runs: the console-format structures are never written, and a loop left
+    // unlifted that walked them would read memory nobody filled (garbage
+    // nodes, a walk that may not end: a device removal). So it always misses,
+    // whatever `BOXON_BVH_MISS` says (`victory-gpu`'s `hwrt::requested`
+    // says so once if `BOXON_BVH_MISS=0` was asked).
+    if crate::emit::hw_rt() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Never while the title's own builder runs (BOXON_BVH_BUILDER=1, the F1
+    // menu's ray tracing): then the structures are real.
+    *ON.get_or_init(|| {
+        crate::env_var_os("BOXON_BVH_MISS").is_some_and(|v| v == "1")
+            && !crate::env_var_os("BOXON_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
 }
 
 impl<'a> Lower<'a> {
@@ -135,6 +171,21 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if bvh_miss() {
+            // No console structures (`BOXON_HW_RT=1`: the builder is ours,
+            // or `BOXON_BVH_MISS=1`): a box enters no child, anything else
+            // is missed. Nothing is read, nothing asked of title memory.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self

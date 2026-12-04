@@ -38,6 +38,19 @@ fn meta(s: &HostShader, threads: Option<[u32; 3]>) -> String {
     if let Some(why) = s.kept_per_lane {
         write!(o, ",\"kept_per_lane\":{}", json_str(why)).unwrap();
     }
+    // Pass E (`BOXON_HW_RT=1`): the traversal loops found and lifted to `RayQuery`, and the root
+    // acceleration-structure SRVs the host fills (boxon-vkshader `HostShader::ray_queries`):
+    // `[tlas_root_slot, table_root_slot, table_dword]`; the TLAS slot is also in `root_srvs`, so
+    // dxil-probe gives it a push-block root address (OpConvertUToAccelerationStructureKHR).
+    let q = &s.ray_queries;
+    if q.found() > 0 || !q.tlas_srvs.is_empty() {
+        let tlas = q.tlas_srvs.iter().map(|(t, b, d)| format!("[{t},{b},{d}]")).collect::<Vec<_>>().join(",");
+        write!(o, ",\"ray_queries\":{{\"tlas\":[{tlas}],\"found\":[{},{}],\"lifted\":[{},{}]", q.found[0], q.found[1], q.lifted[0], q.lifted[1]).unwrap();
+        if let Some(why) = &q.why {
+            write!(o, ",\"why\":{}", json_str(why)).unwrap();
+        }
+        o += "}";
+    }
     o += "}";
     o
 }
@@ -87,6 +100,8 @@ fn main() {
     }
     let (inp, out) = (PathBuf::from(first), PathBuf::from(a.next().unwrap()));
     let files: Vec<_> = fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
+    // Per program with traversal loops: hash, found, lifted, why (pass E's offline statistics).
+    let rq_rows = std::sync::Mutex::new(Vec::<String>::new());
     let results: Vec<(String, String, Result<(), String>)> = files.par_iter().map(|p| {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let (stage, hash) = name.split_once('-').map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or_default();
@@ -98,6 +113,11 @@ fn main() {
                 fs::create_dir_all(&d).unwrap();
                 fs::write(d.join(format!("{hash}.dxil")), &h.dxil).unwrap();
                 fs::write(d.join(format!("{hash}.meta.json")), meta(&h, cs_threads(&bytes))).unwrap();
+                let q = &h.ray_queries;
+                if q.found() > 0 {
+                    let why = q.why.as_deref().unwrap_or("").replace(['\t', '\n'], " ");
+                    rq_rows.lock().unwrap().push(format!("{hash}\t{}\t{}\t{}\t{}\t{why}", q.found[0], q.found[1], q.lifted[0], q.lifted[1]));
+                }
                 Ok(())
             }
             Ok(Err(e)) => Err(format!("{e}")),
@@ -110,4 +130,19 @@ fn main() {
     for (h, s, r) in &results { match r { Ok(()) => ok += 1, Err(e) => { bad += 1; writeln!(tsv, "{h}\t{s}\t{}", e.replace('\n', " ")).unwrap(); } } }
     fs::write(out.join("failures.tsv"), tsv).unwrap();
     println!("translated {ok}, failed {bad}");
+    let mut rows = rq_rows.into_inner().unwrap();
+    if !rows.is_empty() {
+        rows.sort();
+        let (mut full, mut part, mut none) = (0, 0, 0);
+        for r in &rows {
+            let f: Vec<u32> = r.split('\t').skip(1).take(4).map(|x| x.parse().unwrap_or(0)).collect();
+            let (found, lifted) = (f[0] + f[1], f[2] + f[3]);
+            if lifted == found { full += 1 } else if lifted > 0 { part += 1 } else { none += 1 }
+        }
+        let mut text = String::from("hash\tfound_bvh64\tfound_pair\tlifted_bvh64\tlifted_pair\twhy\n");
+        text += &rows.join("\n");
+        text.push('\n');
+        fs::write(out.join("ray_queries.tsv"), text).unwrap();
+        println!("ray queries: programs with traversal loops {}, lifted fully {full}, partly {part}, fell back {none}", rows.len());
+    }
 }
