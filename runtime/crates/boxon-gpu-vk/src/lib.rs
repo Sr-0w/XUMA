@@ -162,6 +162,11 @@ pub fn count_page_ops(which: usize, n: u64) {
 /// Pass A (umem homes): umem parks and maps again CPU views of pages it moves between RAM and VRAM;
 /// the write watch hears of it as of the runtime's own view changes.
 #[cfg(windows)]
+pub fn install_umem_space_hook(f: fn(usize) -> u8) {
+    umem::set_space_class_hook(f);
+}
+
+#[cfg(windows)]
 pub fn install_umem_view_hook() {
     umem::set_cpu_view_hook(|at, len, mapped| if mapped { watch::title_memory_remapped(at, len) } else { watch::title_memory_unmapping(at, len) });
 }

@@ -20,6 +20,7 @@ pub use homes::HomeStats;
 /// Pass A: whether any page has a VRAM home (its CPU views are parked).
 pub fn homes_any_moved() -> bool { homes::any_moved() }
 pub use homes::set_cpu_view_hook;
+pub use homes::set_space_class_hook;
 /// Pass A: before a kernel call writes title memory, the pages that would refuse it fault home.
 pub fn touch_for_kernel(at: usize, len: usize) { Memory::touch_for_kernel(at, len) }
 pub mod switches;
