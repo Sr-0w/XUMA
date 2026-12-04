@@ -535,7 +535,7 @@ unsafe fn thrown(p: &[usize]) -> String {
 /// See [`report_unhandled`].
 /// What the HLE knows about a title address (its page's physical identity, the other addresses
 /// showing that page, its first bytes), for the crash report: a corrupted object names the page
-/// that holds it (2026-12-04, item G of docs/vulkan/audit-vk27.md). Set once by the HLE; it must
+/// that holds it (2026-12-04, item G of docs/xuma/audit-vk27.md). Set once by the HLE; it must
 /// not block (try-locks only), the crashing thread may hold any lock.
 pub static ADDRESS_NOTE: std::sync::OnceLock<fn(usize) -> Option<String>> = std::sync::OnceLock::new();
 

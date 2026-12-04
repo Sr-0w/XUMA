@@ -169,7 +169,7 @@ extern "C" fn init(args: *mut c_void) -> i32 {
             let _ = MEM.set(std::sync::Arc::new(m));
             // umem's bind sender (binds.rs `start_bind_sender`): sparse binds go out beside the renderer, not inside a submission.
             if let Some(m) = MEM.get() { m.start_bind_sender(); }
-            // Pass A (docs/vulkan/pass-a.md): VRAM homes by use, the fault handler and the placement thread.
+            // Pass A (docs/xuma/pass-a.md): VRAM homes by use, the fault handler and the placement thread.
             if let Some(m) = MEM.get() { m.start_homes(); }
             0
         }
