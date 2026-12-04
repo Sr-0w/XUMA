@@ -158,6 +158,7 @@ fn send_window() {
 /// title's thread at its Present: one unix call that only stores five words (~1 us). Only once the live
 /// path has loaded the library, as [`hotkey`].
 pub(crate) fn frame_note(frame: u64) {
+    crate::PRESENTED.store(true, Relaxed);
     // The title thread's CPU time is not taken here: GetThreadTimes under Wine moves in 10 ms ticks
     // (0 or multiples of 10 ms); greenfield/tools/frec/schedsamp.py samples every thread's
     // schedstat from outside instead (2026-11-29).

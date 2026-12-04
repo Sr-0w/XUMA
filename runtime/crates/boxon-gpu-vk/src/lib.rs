@@ -54,6 +54,10 @@ pub fn hotkey(vk: u8) {
     let _ = vk;
 }
 
+/// Set at the title's first Present (vklive `frame_note`): boxon's loading screen stays up until then,
+/// so the desktop never shows between it and the game.
+pub static PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// boxon-hle: send an overlay navigation/toggle action (`OP_LIVE_OVERLAY`), returning whether the overlay is open.
 pub fn overlay_nav(action: u64) -> bool {
     #[cfg(all(windows, feature = "vklive"))]

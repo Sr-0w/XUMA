@@ -37,6 +37,10 @@ struct Step {
 
 static STEPS: Mutex<Vec<Step>> = Mutex::new(Vec::new());
 static CLOSED: AtomicBool = AtomicBool::new(false);
+/// The steps are done: the screen goes at the title's first Present (or after `LINGER`).
+static DONE: AtomicBool = AtomicBool::new(false);
+/// How long the screen waits for the title's first Present once the steps are done.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(180);
 
 fn set(i: usize, f: impl FnOnce(&mut Step)) {
     let mut s = STEPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -84,9 +88,18 @@ pub fn run(title_dir: &Path) -> Result<()> {
     #[cfg(windows)]
     let ui = std::thread::Builder::new().name("precompile-ui".into()).spawn(ui::window)?;
     let r = steps(title_dir);
-    CLOSED.store(true, Relaxed);
+    // The loading screen stays up over the title's start (`ui::window` closes it at the title's first
+    // Present, or after LINGER): no desktop between the two. A failed precompile closes it now.
     #[cfg(windows)]
-    let _ = ui.join();
+    if r.is_err() {
+        CLOSED.store(true, Relaxed);
+        let _ = ui.join();
+    } else {
+        DONE.store(true, Relaxed);
+        drop(ui);
+    }
+    #[cfg(not(windows))]
+    CLOSED.store(true, Relaxed);
     r?;
     println!("precompile     done in {:.1} s", t0.elapsed().as_secs_f64());
     Ok(())
@@ -244,7 +257,7 @@ mod ui {
     //! overall percent, the step's detail, and the four project badges. Drawn with GDI+ (PNG with
     //! alpha, antialiased text and strokes) in a plain Win32 window: no GPU device yet (the
     //! renderer's comes after). Fullscreen with `BOXON_FULLSCREEN=1`.
-    use super::{CLOSED, STEPS};
+    use super::{CLOSED, DONE, LINGER, STEPS};
     use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
@@ -346,7 +359,9 @@ mod ui {
         unsafe {
             match msg {
                 WM_TIMER => {
-                    if CLOSED.load(Relaxed) {
+                    static DONE_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                    let done_for = DONE.load(Relaxed).then(|| DONE_AT.get_or_init(std::time::Instant::now).elapsed());
+                    if CLOSED.load(Relaxed) || done_for.is_some_and(|t| boxon_gpu_vk::PRESENTED.load(Relaxed) || t > LINGER) {
                         DestroyWindow(hwnd);
                     } else {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
