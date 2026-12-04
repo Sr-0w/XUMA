@@ -1139,6 +1139,15 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// wrote them).
 /// The streaming log: physical identity (section, page index) of title page numbers (crash notes
 /// print the same pair).
+/// The streaming log: physical identity (section, page index) of each 64 KiB page title memory shows
+/// at `[at, at + len)` now ((0, 0): none), as `write_title` would resolve it.
+pub(crate) fn identities_at(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let physical = physical();
+    (at / PAGE..(at + len.max(1)).div_ceil(PAGE))
+        .map(|p| physical.slice_at(p * PAGE).map_or((0, 0), |s| (Arc::as_ptr(&s.section) as usize, s.index)))
+        .collect()
+}
+
 pub(crate) fn page_identities(pages: &[usize]) -> Vec<(usize, usize)> {
     let table = page_table();
     pages.iter().map(|n| table.pages.get(n).map_or((0, 0), |s| (Arc::as_ptr(&s.section) as usize, s.index))).collect()

@@ -998,6 +998,8 @@ fn trace() -> u8 {
 /// `early`.
 #[derive(Clone, Copy, Default)]
 struct Note {
+    /// Streaming log only: what title memory showed at an address destination when it was enqueued.
+    ids_enqueued: Option<(u64, [(usize, usize); 4])>,
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
@@ -1008,6 +1010,14 @@ struct Note {
 
 impl Note {
     fn enqueued(request: &Request) -> Note {
+        let mut note = Note::enqueued_times(request);
+        if stream_log::on() && request.options & PAGE_DESTINATION == 0 {
+            note.ids_enqueued = Some(ids_print(&super::xmem::identities_at(request.destination as usize, request.destination_size as usize)));
+        }
+        note
+    }
+
+    fn enqueued_times(request: &Request) -> Note {
         match trace() {
             0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
@@ -1769,10 +1779,24 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 /// 1.5 s; what it holds then is used as it is.
 /// The streaming log's destination field: `a<address>+<bytes>`, or for page destinations the
 /// title addresses that show the pages (`p<first page number>:` then `<address>+<bytes>` runs).
-fn destination_note(request: &Request) -> String {
+/// A hash of page identities and the first four (the streaming log's "was" of an address destination).
+fn ids_print(ids: &[(usize, usize)]) -> (u64, [(usize, usize); 4]) {
+    let mut first = [(0, 0); 4];
+    for (f, &id) in first.iter_mut().zip(ids) {
+        *f = id;
+    }
+    let h = ids.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &(s, i)| (h ^ s as u64 ^ (i as u64) << 40).wrapping_mul(0x0100_0000_01b3));
+    (h, first)
+}
+
+fn destination_note(request: &Request, note: &Note) -> String {
     let len = request.destination_size as usize;
     if request.options & PAGE_DESTINATION == 0 {
-        return format!("a{:x}+{len:x}", request.destination as usize);
+        let now = super::xmem::identities_at(request.destination as usize, len);
+        let ids: Vec<String> = now.iter().map(|(s, i)| format!("{s:x}/{i}")).collect();
+        let moved = if note.ids_enqueued.is_none_or(|(h, _)| h == ids_print(&now).0) { "" } else { " MOVED" };
+        let was: Vec<String> = note.ids_enqueued.filter(|_| !moved.is_empty()).map_or(vec![], |(_, f)| f.iter().filter(|x| x.0 != 0).map(|(s, i)| format!("{s:x}/{i}")).collect());
+        return format!("a{:x}+{len:x} ids:{}{moved}{}", request.destination as usize, ids.join(","), if moved.is_empty() { String::new() } else { format!(" was:{}", was.join(",")) });
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let pages = read_list(request.destination.cast(), offset, len);

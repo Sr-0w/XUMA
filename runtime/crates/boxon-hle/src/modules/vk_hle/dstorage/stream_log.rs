@@ -240,5 +240,5 @@ pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<()
     ));
     // The destination as title addresses (`D` line: lane, number, then address+bytes runs): a
     // corrupted object a crash names maps back to the request that wrote it.
-    line(format_args!("D	{}	{}	{}", job.lane, job.seq, super::destination_note(r)));
+    line(format_args!("D	{}	{}	{}", job.lane, job.seq, super::destination_note(r, &job.note)));
 }
