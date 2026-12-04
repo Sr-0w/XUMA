@@ -400,7 +400,7 @@ struct State {
 
 impl State {
     /// Whether `[start, start + len)` lies wholly in one of the caller's own ranges (`host`).
-    fn in_host(&self, start: usize, len: u64) -> bool {
+    pub(crate) fn in_host(&self, start: usize, len: u64) -> bool {
         self.host.range(..=start).next_back().is_some_and(|(_, &e)| start as u64 + len <= e as u64)
     }
 
@@ -1341,6 +1341,11 @@ impl Memory {
     /// (DirectStorage ...) reach pool pages. No shader reaches it, so the title window need not hold
     /// it, and a mapping there past the window's end is no rule-32 error. Mappings at any other address
     /// past the end still are. Ranges only grow (the window is never given back).
+    /// Lock-free: whether `[start, start + len)` lies in one of the caller's own ranges (`host_range`).
+    pub(crate) fn host_cache_contains(&self, start: usize, len: u64) -> bool {
+        self.host_cache.contains(start, len)
+    }
+
     pub fn host_range(&self, start: usize, len: u64) {
         if self.host_cache.contains(start, len) {
             return;
