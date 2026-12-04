@@ -1767,6 +1767,19 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 /// one ([`half_submits`]). Page 0 does (an address never mapped yet): a list
 /// with a page the title does not own is read again for a while, up to
 /// 1.5 s; what it holds then is used as it is.
+/// The streaming log's destination field: `a<address>+<bytes>`, or for page destinations the
+/// title addresses that show the pages (`p<first page number>:` then `<address>+<bytes>` runs).
+fn destination_note(request: &Request) -> String {
+    let len = request.destination_size as usize;
+    if request.options & PAGE_DESTINATION == 0 {
+        return format!("a{:x}+{len:x}", request.destination as usize);
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    let pages = read_list(request.destination.cast(), offset, len);
+    let runs: Vec<String> = super::xmem::pages_shown(&pages, offset, len).iter().take(16).map(|(a, n)| format!("{a:x}+{n:x}")).collect();
+    format!("p{:x}:{}", pages.first().copied().unwrap_or(0), runs.join(","))
+}
+
 fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     let mut pages = read_list(list, offset, len);
     if super::xmem::pages_known(&pages, offset, len) {
