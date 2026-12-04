@@ -1675,6 +1675,15 @@ fn into_destination(
         };
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
+        // Pass A (umem homes): the file read below is the kernel's write into title memory, which a
+        // parked or watched page refuses: a user-mode read of each page first faults it home.
+        let base = request.destination as usize;
+        let mut a = base & !0xffff;
+        while a < base + len {
+            // SAFETY: the title's destination, `len` bytes from `base`.
+            unsafe { std::ptr::read_volatile(a.max(base) as *const u8) };
+            a += 0x10000;
+        }
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         timed(Stage::Notice, || {

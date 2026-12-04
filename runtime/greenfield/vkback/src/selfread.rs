@@ -149,6 +149,12 @@ fn read_self_inner(addr: u64, out: &mut [u8]) -> bool {
     if addr == 0 || out.is_empty() {
         return out.is_empty();
     }
+    // Pass A: a page with a VRAM home (parked) or watched (no access for a moment) refuses the kernel's
+    // read: read through umem's backing instead.
+    read_self_plain(addr, out) || UMEM.get().is_some_and(|m| m.read_backing(addr as usize, out).is_ok())
+}
+
+fn read_self_plain(addr: u64, out: &mut [u8]) -> bool {
     if UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self")) {
         return false;
     }

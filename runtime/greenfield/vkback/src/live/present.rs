@@ -50,6 +50,8 @@ impl Live {
             if let Some(t) = self.be.tm.as_ref() {
                 let u = t.m.stats();
                 (self.log)(&format!("  umem so far: {} mappings entered, {} runs of earlier mappings rewritten (span_of upkeep), {} sparse bind flushes ({} binds queued, {} sent after merging); lookups answered 'not mapped' for a mapping caught in a change {}; unviews left bound (UMEM_LAZY_UNBIND) {}, replaced by a bind {}, unbound later {}; stray-write detector checks {} (failed {}), changed while shown elsewhere {}, changed while shown nowhere {}", u.maps_entered, u.run_updates, u.bind_flushes, u.binds_queued, u.binds_sent, u.lookup_busy, u.unbinds_left, u.unbinds_saved, u.unbinds_late, u.stale_checks, u.stale_checks_failed, u.stale_changed_viewed, u.stale_strays));
+                let h = t.m.home_stats();
+                (self.log)(&format!("  umem homes (pass A) so far: {} pages to VRAM, {} back to RAM ({} CPU faults, {:.1} ms waited), {} MiB in VRAM; watched {} views, {} pages touched, {} pinned, {} pinned in place, {} refused by the VRAM cap, {} kernel-write touches", h.to_vram, h.to_ram, h.faults, h.fault_wait_us as f64 / 1e3, h.vram_bytes >> 20, h.observed, h.touched, h.pinned, h.in_place_pins, h.refused_budget, h.kernel_touches));
             }
             (self.log)(&format!("  {}", crate::maporder::report()));
             if self.dedupe_check[0] > 0 {

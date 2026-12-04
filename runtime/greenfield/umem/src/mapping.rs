@@ -46,20 +46,20 @@ pub(crate) struct Claim {
 }
 
 impl State {
-    fn range_free(&self, s: usize, e: usize) -> bool {
+    pub(crate) fn range_free(&self, s: usize, e: usize) -> bool {
         !self.busy.range(..e).next_back().is_some_and(|(_, &be)| be > s)
     }
 
     /// No claim on any of `chunks`, nor on a title range they are mapped at (looked up from the
     /// claims, a handful, not from every mapping).
-    fn chunks_free(&self, chunks: &[u32]) -> bool {
+    pub(crate) fn chunks_free(&self, chunks: &[u32]) -> bool {
         chunks.iter().all(|c| !self.busy_chunks.contains_key(c))
             && self.busy.iter().all(|(&s, &e)| {
                 !self.maps.range(..e).rev().take_while(|(&ms, m)| ms + m.len as usize > s).any(|(_, m)| chunks.contains(&m.chunk))
             })
     }
 
-    fn claim(&mut self, ranges: Vec<(usize, usize)>, chunks: Vec<u32>) -> Claim {
+    pub(crate) fn claim(&mut self, ranges: Vec<(usize, usize)>, chunks: Vec<u32>) -> Claim {
         for &(s, e) in &ranges {
             self.busy.insert(s, e);
         }
@@ -185,11 +185,11 @@ impl Memory {
 
     /// Waits (the lock released meanwhile) until `clear` holds; the wait is timed as a lock wait.
     #[track_caller]
-    fn wait_for<'a>(&'a self, st: Guard<'a>, clear: impl Fn(&State) -> bool) -> Guard<'a> {
+    pub(crate) fn wait_for<'a>(&'a self, st: Guard<'a>, clear: impl Fn(&State) -> bool) -> Guard<'a> {
         wait_for_cond(&self.idle, st, clear)
     }
 
-    fn unclaim(&self, st: &mut State, c: Claim) {
+    pub(crate) fn unclaim(&self, st: &mut State, c: Claim) {
         for (s, _) in c.ranges {
             st.busy.remove(&s);
         }
@@ -498,8 +498,8 @@ impl Memory {
     fn map_pieces(&self, block: u64, pieces: &[(usize, u64, u32, u64, OsHandle)], claim: Claim, pool: bool, cpu: bool) -> Result<()> {
         let mut res = Ok(());
         let mut mapped = if cpu { 0 } else { pieces.len() };
-        for (dst, len, _, chunk_off, handle) in pieces.iter().take_while(|_| cpu) {
-            if let Err(e) = unsafe { os::map_view(handle, *chunk_off, *len, *dst, Prot::ReadWrite) } {
+        for (dst, len, chunk, chunk_off, handle) in pieces.iter().take_while(|_| cpu) {
+            if let Err(e) = unsafe { self.map_cpu_home(handle, *chunk, *chunk_off, *len, *dst, Prot::ReadWrite) } {
                 res = Err(e);
                 break;
             }
@@ -675,6 +675,12 @@ impl Memory {
             };
             let n = (out.len() - done).min(ms + m.len as usize - a);
             let off = m.chunk_off + (a - ms) as u64;
+            // Pass A: a page with a VRAM home is read through its BAR mapping, a page at a time.
+            let n = if crate::homes::any_moved() { n.min((crate::devheap::DEV_PAGE - off % crate::devheap::DEV_PAGE) as usize) } else { n };
+            if crate::homes::any_moved() && Self::read_home(&st, m.chunk, off, &mut out[done..done + n]) {
+                done += n;
+                continue;
+            }
             let handle = &st.chunks[&m.chunk].handle;
             unsafe { os::read_backing(handle, off, &mut out[done..done + n])? };
             done += n;
@@ -1066,8 +1072,8 @@ impl Memory {
             }
             let mut mapped = 0usize;
             let mut map_res = Ok(());
-            for (dst, len, _, chunk_off, handle) in &pieces {
-                if let Err(e) = unsafe { os::map_view(handle, *chunk_off, *len, *dst, Prot::ReadWrite) } {
+            for (dst, len, chunk, chunk_off, handle) in &pieces {
+                if let Err(e) = unsafe { self.map_cpu_home(handle, *chunk, *chunk_off, *len, *dst, Prot::ReadWrite) } {
                     map_res = Err(e);
                     break;
                 }

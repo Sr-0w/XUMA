@@ -162,6 +162,10 @@ pub(crate) struct Batch {
     after: u64,
     queued: usize,
     sent: usize,
+    /// Pass A (`homes`): copies that run first, numbered `n - 1` on the timeline (0: none); the
+    /// binds then wait for that number instead of `waits`.
+    copies: Vec<crate::homes::CopyOp>,
+    copy_n: u64,
 }
 
 // SAFETY: plain Vulkan handles and values, used by one thread at a time (`sending`).
@@ -341,6 +345,25 @@ impl Memory {
         }
     }
 
+    /// The number of the last flush prepared (pass A: the copy of a migration is the one before it).
+    pub(crate) fn order_taken(&self) -> u64 { self.order().taken.load(Ordering::Acquire) }
+
+    /// The reader value a resource dying now must wait for (`reader_reserve`).
+    pub(crate) fn order_reader_reserved(&self) -> u64 {
+        let o = self.order();
+        o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire))
+    }
+
+    /// Blocks until the bind timeline reached `n` (a migration's copy ran); loud after 10 s.
+    pub(crate) fn wait_bind_number(&self, n: u64) {
+        let o = self.order();
+        let (s, v) = ([o.tl], [n]);
+        let r = unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), 10_000_000_000) };
+        if r.is_err() {
+            crate::loud::fail("umem homes: a migration's copy did not run within 10 s", || format!("flush {n}: {r:?}"));
+        }
+    }
+
     /// The renderer's timeline: binds wait for it (at `reader_submitted`) before they change pages.
     /// Null unregisters it; the reader does so before destroying the semaphore.
     pub fn set_reader_timeline(&self, sem: vk::Semaphore) {
@@ -501,6 +524,8 @@ impl Memory {
         }
         if MERGE.on() { for g in &mut groups { merge_adjacent(&mut g.1); } }
         let sent: usize = groups.iter().map(|g| g.1.len()).sum();
+        let copies = std::mem::take(&mut st.pending_copies);
+        let needs_reader = needs_reader || !copies.is_empty();
         let n = o.taken.load(Ordering::Acquire) + 1;
         let reader = o.reader.load(Ordering::Acquire);
         let after = if needs_reader { o.reader_submitted.load(Ordering::Acquire) } else { 0 };
@@ -508,10 +533,12 @@ impl Memory {
         let mut wvals = vec![];
         if n > 1 { waits.push(o.tl); wvals.push(n - 1); }
         if reader != 0 && after > 0 { waits.push(<vk::Semaphore as vk::Handle>::from_raw(reader)); wvals.push(after); }
+        // With copies: they take number `n` (waiting as the binds would have), the binds `n + 1`.
+        let (n, copy_n) = if copies.is_empty() { (n, 0) } else { (n + 1, n) };
         // Number and outbox change together under the state lock, so the outbox is in number order.
         o.taken.store(n, Ordering::Release);
         o.mark_dirty();
-        crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, waits, wvals, after, queued, sent });
+        crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, waits, wvals, after, queued, sent, copies, copy_n });
         st.stats.bind_flushes += 1;
         st.stats.binds_queued += queued as u64;
         st.stats.binds_sent += sent as u64;
@@ -531,7 +558,25 @@ impl Memory {
                 match o.sending.try_lock() { Ok(g) => g, Err(_) => return }
             };
             loop {
-                let Some(b) = crate::lockwait::lock(&o.outbox).unwrap().pop_front() else { break };
+                let Some(mut b) = crate::lockwait::lock(&o.outbox).unwrap().pop_front() else { break };
+                if b.copy_n != 0 {
+                    // Pass A: the copies first (waiting as the binds would have), then the binds wait for them.
+                    let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
+                    let cb = self.record_copies(&b.copies, b.copy_n, done);
+                    let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; b.waits.len()];
+                    let (csig, cvals) = ([o.tl], [b.copy_n]);
+                    let cbs: Vec<vk::CommandBuffer> = cb.into_iter().collect();
+                    let mut ctsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&cvals);
+                    let si = [vk::SubmitInfo::default().wait_semaphores(&b.waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&csig).push_next(&mut ctsi)];
+                    if let Err(e) = unsafe { self.device.queue_submit(self.sparse_queue, &si, vk::Fence::null()) } {
+                        self.log(&format!("umem homes: copy submit of flush {} failed ({e})", b.copy_n));
+                    }
+                    if cbs.is_empty() {
+                        crate::loud::fail("umem homes: no command buffer for a migration's copies", || format!("flush {}", b.copy_n));
+                    }
+                    b.waits = vec![o.tl];
+                    b.wvals = vec![b.copy_n];
+                }
                 let infos: Vec<_> = b.groups.iter().map(|(buf, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*buf).binds(v)).collect();
                 let (sig, svals) = ([o.tl], [b.n]);
                 let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
@@ -593,13 +638,16 @@ impl Memory {
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
     pub(crate) fn reap(&self, st: &mut State) {
         let o = self.order();
-        if st.graveyard.is_empty() { return; }
+        if st.graveyard.is_empty() && st.dev_graveyard.is_empty() { return; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
+        if !st.dev_graveyard.is_empty() {
+            self.reap_dev(st, done, read);
+        }
         let mut i = 0;
         while i < st.graveyard.len() {
             if st.graveyard[i].after > done || st.graveyard[i].reader_after > read {

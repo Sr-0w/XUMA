@@ -14,6 +14,12 @@ pub mod memreport;
 pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod binds;
+mod devheap;
+mod homes;
+pub use homes::HomeStats;
+/// Pass A: whether any page has a VRAM home (its CPU views are parked).
+pub fn homes_any_moved() -> bool { homes::any_moved() }
+pub use homes::set_cpu_view_hook;
 pub mod switches;
 mod mapping;
 pub mod loud;
@@ -373,6 +379,23 @@ struct State {
     /// The caller's own address space (start -> end, merged; [`Memory::host_range`]): never a title
     /// address, so no shader reaches it and the title window need not hold it.
     host: BTreeMap<usize, usize>,
+    /// Pass A (`homes`): VRAM pages, and the pool pages whose home is one of them (by their pool
+    /// chunk and page offset in it); the chunk's own page then holds nothing anyone sees.
+    dev: devheap::DevHeap,
+    moved: HashMap<(u32, u64), devheap::DevPage>,
+    /// Pool pages that stay in RAM (the CPU touched them after a migration, or something binds the
+    /// chunk's memory in place).
+    pinned: std::collections::HashSet<(u32, u64)>,
+    /// Copies of the next flush (they run before its binds, `binds::prepare`).
+    pending_copies: Vec<homes::CopyOp>,
+    /// VRAM pages let go: (bind flush number, reader value) to pass before reuse.
+    dev_graveyard: Vec<(u64, u64, devheap::DevPage)>,
+    /// Every mapping of each chunk: (chunk offset, title address), for the aliases of a page.
+    chunk_maps: HashMap<u32, BTreeSet<(u64, usize)>>,
+    homes: homes::HomeStats,
+    /// Pages brought back to RAM by a CPU access: not watched again before the instant; the count
+    /// of such returns (pinned at two).
+    cool: HashMap<(u32, u64), (std::time::Instant, u32)>,
 }
 
 impl State {
@@ -405,7 +428,8 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(),
+            dev: Default::default(), moved: HashMap::new(), pinned: Default::default(), pending_copies: Vec::new(), dev_graveyard: Vec::new(), chunk_maps: HashMap::new(), homes: Default::default(), cool: HashMap::new() }
     }
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
@@ -564,6 +588,9 @@ pub struct Memory {
     has_budget: bool,
     capture_replay: bool,
     sparse_queue: vk::Queue,
+    /// The sparse queue's family (pass A's copies run on it, `homes::Copier`).
+    sparse_family: u32,
+    copier: Mutex<homes::Copier>,
     present_queue: Option<(vk::Queue, u32)>,
     /// Binds ordered against the reader's GPU work (`binds`).
     order: binds::Order,
@@ -875,7 +902,7 @@ impl Memory {
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             Ok(Memory {
-                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, present_queue, order, device_bias: 0.into(),
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, sparse_family: bind_qf.unwrap_or(qf), copier: Mutex::new(homes::Copier::default()), present_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
             })
@@ -1037,6 +1064,7 @@ impl Memory {
 
     unsafe fn destroy_chunk(&self, st: &mut State, id: u32) {
         self.unbind_stale(st, id, 0, u64::MAX);
+        self.forget_chunk_homes(st, id);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
             self.bury(st, c.handle, c.buffer, c.memory);
@@ -1193,8 +1221,13 @@ impl Memory {
             // CPU-only view space (protection 0x4) has no GPU access. A stray GPU write there stops landing.
             let mem = if cpu && no_gpu_range(start as u64, len) { vk::DeviceMemory::null() } else { c.memory };
             let _q = crate::span!("book queue_bind");
-            self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
+            if mem == vk::DeviceMemory::null() {
+                self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
+            } else {
+                self.queue_bind_home(st, start, len, chunk, chunk_off, overwrite)?;
+            }
         }
+        st.chunk_maps.entry(chunk).or_default().insert((chunk_off, start));
         st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
         st.stats.maps_entered += 1;
         if update_runs {
@@ -1222,9 +1255,15 @@ impl Memory {
         let mut left_ms = None;
         for ms in hits {
             let m = st.maps.remove(&ms).unwrap();
+            if let Some(set) = st.chunk_maps.get_mut(&m.chunk) {
+                set.remove(&(m.chunk_off, ms));
+            }
             { let _l = crate::span!("book lookup remove"); for &(r, rs, rl) in &m.recs { self.lookup.remove(r, rs, rl); } }
             st.blocks.get_mut(&m.block).unwrap().mappings.remove(&ms);
             let me = ms + m.len as usize;
+            if m.cpu {
+                Self::forget_parked(ms.max(s), me.min(e));
+            }
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
             if unbind {
@@ -1382,6 +1421,11 @@ impl Memory {
     /// call while textures stream in, most of it waiting for the lock; streaming.md, s1). The bytes that follow
     /// are the record's run (mappings that continue in the same chunk), cut at the chunk's end.
     pub fn memory_of(&self, cpu: usize) -> Option<(vk::DeviceMemory, u64, u64, u32)> {
+        if homes::any_moved() {
+            // Pass A: a page whose home is VRAM is not this memory; callers that bind it in place
+            // pin what they bind ([`Self::pin_in_place`]).
+            return None;
+        }
         let d = self.lookup.get(cpu as u64)?;
         let delta = cpu as u64 - d.start;
         let off = d.memory_off + delta;
@@ -1507,6 +1551,8 @@ impl Drop for Memory {
             for id in ids { self.destroy_chunk(&mut st, id); }
             self.device.device_wait_idle().ok();
             self.reap_all(&mut st);
+            st.dev.destroy(&self.device);
+            self.destroy_copier();
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
             drop(st);

@@ -192,7 +192,8 @@ impl VulkanBackend {
         if tiled_bytes < pitch * u64::from(h) {
             return Ok(None);
         }
-        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { return Ok(None) };
+        // Pass A: bound in place, its pages stay in RAM (umem pins them); None if part of it is in VRAM.
+        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_in_place(address as usize, pitch * u64::from(h))) else { return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return Ok(None);
