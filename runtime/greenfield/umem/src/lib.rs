@@ -21,6 +21,7 @@ pub use homes::HomeStats;
 pub fn homes_any_moved() -> bool { homes::any_moved() }
 pub use homes::set_cpu_view_hook;
 pub use homes::set_space_class_hook;
+pub use homes::{home_is_vram_va, home_write_pool, home_write_va};
 /// Pass A: before a kernel call writes title memory, the pages that would refuse it fault home.
 pub fn touch_for_kernel(at: usize, len: usize) { Memory::touch_for_kernel(at, len) }
 pub mod switches;

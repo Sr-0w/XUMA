@@ -1645,6 +1645,42 @@ fn into_destination(
         });
         return if written { Ok(()) } else { Err(windows_sys::Win32::Foundation::E_FAIL) };
     }
+    if request.options & PAGE_DESTINATION == 0 && boxon_gpu_vk::homes_any_moved() && {
+        let base = request.destination as usize;
+        let mut a = base & !0xffff;
+        let mut any = false;
+        while a < base + len && !any {
+            any = boxon_gpu_vk::home_is_vram_va(a.max(base));
+            a += 0x10000;
+        }
+        any
+    } {
+        // Pass A (umem homes): an address destination over pages whose home is VRAM: the bytes are
+        // made aside and written by home (VRAM through the BAR, as the console's DMA), page by page;
+        // a page whose home is RAM is written through the address as before.
+        let at = request.destination as usize;
+        let mut data = vec![0u8; len];
+        let n = fill(&mut data)?.min(len);
+        timed(Stage::Notice, || boxon_gpu_vk::kernel_will_write(at, len));
+        let mut done = 0;
+        while done < n {
+            let a = at + done;
+            let k = (0x10000 - (a & 0xffff)).min(n - done);
+            if !boxon_gpu_vk::home_write_va(a, &data[done..done + k]) {
+                // SAFETY: the title's destination (see below); a user-mode copy faults like the title's.
+                unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), a as *mut u8, k) };
+            }
+            done += k;
+        }
+        timed(Stage::Notice, || {
+            if super::xmem::stream_notice() {
+                boxon_gpu_vk::kernel_will_write(at, len);
+            } else {
+                boxon_gpu_vk::title_memory_written(at, len, false);
+            }
+        });
+        return Ok(());
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
