@@ -105,6 +105,12 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
     }
     let waves = Waves::from_probe(&said);
     let bytes = std::fs::read(&spv).map_err(|e| format!("spv: {e}"))?;
+    // With --isa, keep the SPIR-V beside the assembly: on drivers that do not report the assembly
+    // (AMD Windows), an offline compiler (RGA, gfx1101) reads it instead.
+    if let Some(dir) = &a.isa {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::copy(&spv, dir.join(format!("{hash}.spv")));
+    }
     let _ = std::fs::remove_file(&spv);
     let words = shader::spirv_words(&bytes)?;
     // Set 2 holds the shader's static samplers, as a run's `pipeline_layout` makes it.
