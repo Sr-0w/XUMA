@@ -25,6 +25,11 @@ enum : unsigned {
 	SET_META = 3,      // 0: raw heap view (RO SSBO), 1: heap size UBO
 };
 static const unsigned USER_SPACE = 0, ROOT_SPACE = 1;
+// vkshader's TITLE_SPACE: the title's memory by address, one root whose base is the title space's
+// GPU address (a constant of the shader, DXIL_SPV_OPTION_WIDE_ROOT_SPACE), coordinates = 64-bit
+// title address. Not a root parameter: nothing in the push block.
+static const unsigned TITLE_SPACE = 2;
+static unsigned long long title_base = 0x200000000000ull;
 
 struct Ctx {
 	std::map<std::string, int> res;       // histogram of what the shader asked for
@@ -56,6 +61,13 @@ static void heap_bind(dxil_spv_vulkan_binding *v, unsigned set, unsigned binding
 	v->root_constant_index = UINT32_MAX; v->descriptor_type = t;
 }
 static bool root_bda(Ctx *c, int cls, const dxil_spv_d3d_binding *b, dxil_spv_vulkan_binding *v) {
+	if (b->register_space == TITLE_SPACE) {
+		memset(v, 0, sizeof *v);
+		v->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
+		v->root_constant_index = 0;
+		c->res["title-root"]++;
+		return true;
+	}
 	if (b->register_space != ROOT_SPACE) return false;
 	auto &m = c->root_ord[cls];
 	auto it = m.find(b->register_index);
@@ -139,6 +151,7 @@ int main(int argc, char **argv) {
 		else if (!strcmp(argv[i], "--vkmm")) vkmm = true;
 		else if (!strcmp(argv[i], "--push-base") && i + 1 < argc) ctx.push_base = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--legacy-coherent")) legacy_coh = true;
+		else if (!strcmp(argv[i], "--title-base") && i + 1 < argc) title_base = strtoull(argv[++i], nullptr, 0);
 		else if (!strcmp(argv[i], "--root") && i + 1 < argc) {
 			std::string s = argv[++i]; size_t p = 0;
 			while (p < s.size()) {
@@ -171,6 +184,8 @@ int main(int argc, char **argv) {
 		dxil_spv_converter_set_vertex_input_remapper(conv, vin_cb, &ctx);
 		// Options: what RADV (GFX12) exposes and what vkd3d-proton turns on for it.
 		OPT(dxil_spv_option_physical_storage_buffer, {DXIL_SPV_OPTION_PHYSICAL_STORAGE_BUFFER}, DXIL_SPV_TRUE);
+		OPT(dxil_spv_option_wide_root_space, {DXIL_SPV_OPTION_WIDE_ROOT_SPACE}, DXIL_SPV_TRUE, TITLE_SPACE,
+		    (unsigned)(title_base & 0xffffffffu), (unsigned)(title_base >> 32));
 		OPT(dxil_spv_option_ssbo_alignment, {DXIL_SPV_OPTION_SSBO_ALIGNMENT}, 1);
 		OPT(dxil_spv_option_shader_demote_to_helper, {DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_typed_uav_read_without_format, {DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT}, DXIL_SPV_TRUE);

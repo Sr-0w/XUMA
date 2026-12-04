@@ -200,6 +200,8 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, Strin
     let mut h = blake3::Hasher::new();
     h.update(said.as_bytes());
     h.update(build.as_bytes());
+    // The title space's GPU address is a constant of every host shader (TITLE_SPACE).
+    h.update(&umem::BIAS_REQUEST.to_le_bytes());
     Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
 }
 

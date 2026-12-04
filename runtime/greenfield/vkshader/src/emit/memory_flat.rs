@@ -13,12 +13,11 @@
 //! off0)`. (Since flatimpl a view reaches 64 KiB past its slice, so the fix-up is all but never
 //! taken; it keeps the run exact at a slice's end.)
 
-use super::{Attr, Bin, Lower, V, Why, pred};
+use super::{Attr, Lower, V, Why};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg};
 use crate::native::NativeProgram;
 use crate::resource::MEMORY;
-use super::super::shader::FLAT_SLICE_BITS;
 
 /// Whether loads by address in `p` may go through the read-only binding of the views over title
 /// memory (vkback writes both bindings of every view): the program never stores by address (no `global_store_*` or `global_atomic_*`; a program with a spilled user-data table,
@@ -150,40 +149,13 @@ impl<'a> Lower<'a> {
                 })
                 .collect()
         };
-        let off0 = parts[0].0;
-        let (lo0, hi0) = self.address_plus(lo, hi, off0);
-        let (h, byte) = self.memory(lo0, hi0, guard, false);
-        self.memory_shared += parts.len() as u32 - 1;
+        // Each part at its own 64-bit address through the one title root: no slice to stay in.
         let mut words = Vec::with_capacity(parts.len());
+        let (h, byte0) = self.memory(lo, hi, guard, false);
+        self.memory_shared += parts.len() as u32 - 1;
         for &(off, n) in parts {
-            let byte = match off - off0 {
-                0 => byte,
-                d => {
-                    let k = self.s.m.i32(d as u32);
-                    self.s.m.bin(self.cur, Bin::Add, byte, k)
-                }
-            };
+            let byte = self.title_plus(byte0, off);
             words.push(load(self, h, byte, n));
-        }
-        let mask = self.s.m.i32((1 << FLAT_SLICE_BITS) - 1);
-        let within = self.s.m.bin(self.cur, Bin::And, lo0, mask);
-        for (k, &(off, n)) in parts.iter().enumerate().skip(1) {
-            let d = off - off0;
-            if d == 0 {
-                continue;
-            }
-            // Off the first part's slice: the byte in it is below 0 (wraps) or 2 GiB and up.
-            let c = self.cur;
-            let kd = self.s.m.i32(d as u32);
-            let at = self.s.m.bin(c, Bin::Add, within, kd);
-            let slice = self.s.m.i32(1 << FLAT_SLICE_BITS);
-            let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
-            let fix = self.begin_guarded(Some(off_page));
-            let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
-            let own = load(self, h_k, byte_k, n);
-            let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
-            words[k] = self.end_guarded(fix, &pairs);
         }
         words
     }

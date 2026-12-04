@@ -130,11 +130,12 @@ fn encodings_are_what_they_say() {
 #[test]
 fn a_run_shares_its_first_loads_view() {
     let on = lowered(&node());
-    // One view for the run, and one for each later load's lanes off the first's slice.
+    // One title root access for the whole run: each load at its own 64-bit address (BDA), no
+    // view per slice to fix up.
     assert_eq!(on.memory_shared, 2);
-    assert_eq!(on.memory_lookups, 3);
-    // Every view through the read-only binding: the program does not store by address.
-    assert_eq!(on.memory_read_handles, 3);
+    assert_eq!(on.memory_lookups, 1);
+    // Through the read-only root: the program does not store by address.
+    assert_eq!(on.memory_read_handles, 1);
 }
 
 #[test]
@@ -171,5 +172,5 @@ fn a_wide_scalar_load_shares_one_view() {
         0x7E0C_0211, // v_mov_b32 v6, s17
     ];
     let on = lowered(&body);
-    assert_eq!((on.memory_lookups, on.memory_shared), (2, 1));
+    assert_eq!((on.memory_lookups, on.memory_shared), (1, 1));
 }

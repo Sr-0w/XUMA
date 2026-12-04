@@ -292,10 +292,9 @@ impl<'a> Lower<'a> {
             let mut byte = start_byte;
             let c = self.cur;
             if let Some(b) = base {
-                byte = self.s.m.bin(c, Bin::Add, byte, b);
+                byte = self.title_add(byte, b);
             }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
+            let byte = self.title_plus(byte, node_byte as i32);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,

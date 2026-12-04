@@ -2314,14 +2314,13 @@ impl<'a> Lower<'a> {
         for k in 0..n {
             let x = match sub {
                 None => {
-                    let four = self.s.m.i32(4 * k);
-                    let at = self.s.m.bin(c, Bin::Add, off, four);
+                    let at = self.title_plus(off, (4 * k) as i32);
                     dword(self, at)?
                 }
                 Some((width, signed)) => {
                     // shortcut: the field is taken not to cross a dword.
-                    let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
-                    let at = self.s.m.bin(c, Bin::And, off, not3);
+                    let three = self.s.m.i32(3);
+                    let at = self.title_and(off, !3);
                     let w = dword(self, at)?;
                     let byte = self.s.m.bin(c, Bin::And, off, three);
                     let sh = self.s.m.bin(c, Bin::Shl, byte, three);
@@ -2861,6 +2860,10 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if self.s.title_unknown_hi != 0 {
+            // A title-space access lost its address's high bits: it would reach a wrong address.
+            return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what: "a title-space access without its address's high bits" }));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3582,56 +3585,47 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
-    /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
-    /// `TITLE_ADDRESS_BITS`): the handle of the view over the title window's
-    /// slice holding it and the byte in that view. An address at or above the
-    /// window's end gets the null view (zeros, writes dropped) and
-    /// [`Self::page_there`] false, and is counted for the host (`shader.rs`
-    /// `FLAT_PAST`) where `guard` holds (the lanes that run, and not an
-    /// address a caller sent past the window on purpose). `store` picks the
-    /// writable binding; no page is closed to stores (flatimpl dropped the t254
-    /// directory, its u253 notes and the bounded-stores guard, user decision
-    /// 2026-11-29). Goes on in another block.
+    /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs` `TITLE_ADDRESS_BITS`): the
+    /// title-space root (`shader.rs` `TITLE_SPACE`: one raw buffer at the title space's GPU base,
+    /// a constant of the host shader) and the byte offset in it, the address's low 32 bits; its
+    /// high bits go with it (`Shader::hi_of`) as the access's second coordinate. One 64-bit add
+    /// and a `global_load` on the GPU: no view per slice, no waterfall (lead 2026-12-04, BDA).
+    /// An address at or above the title space's end reads zeros and drops writes, as the
+    /// console's range check does: it is sent to title address 0 (never mapped) and
+    /// [`Self::page_there`] is false; where `guard` holds (the lanes that run, and not an address
+    /// a caller sent past the window on purpose) it is counted for the host (`shader.rs`
+    /// `FLAT_PAST`). `store` picks the writable root. Goes on in another block.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{FLAT_PAST, FLAT_SLICE_BITS, FLAT_VIEWS, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
+        use super::shader::{FLAT_PAST, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
         let c = self.cur;
         let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        // The slice: address bits 31-39 (`hi` holds bits 32 up; the console's addresses have 40).
-        let (k_hi, k_lo, k8) = (k(self, 32 - FLAT_SLICE_BITS), k(self, FLAT_SLICE_BITS), k(self, 0xFF));
+        // The address's bits 32 up (the console's addresses have 40): inside below 2^(37-32).
+        let (k8, end) = (k(self, 0xFF), k(self, 1 << (TITLE_ADDRESS_BITS - 32)));
         let high = self.s.m.bin(c, Bin::And, hi, k8);
-        let high = self.s.m.bin(c, Bin::Shl, high, k_hi);
-        let low = self.s.m.bin(c, Bin::LShr, lo, k_lo);
-        let slice = self.s.m.bin(c, Bin::Or, high, low);
-        // At or above the window's end: the null view after the slices' views.
-        let views = k(self, FLAT_VIEWS);
-        debug_assert_eq!(FLAT_VIEWS, 1 << (TITLE_ADDRESS_BITS - FLAT_SLICE_BITS));
-        let slice = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slice, views]);
-        self.s.m.tag(slice, Tag::Clamp);
-        self.page_there = Some(self.s.m.cmp(c, pred::IULT, slice, views));
-        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
-        let slot = self.s.m.bin(c, Bin::Add, base, slice);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        // A load in a program that never stores by address: the read-only binding (the same bytes,
-        // a load the host compiler may reorder, so RADV shares one waterfall loop among the loads;
-        // Mesa `nir_lower_non_uniform_access` groups only `nir_intrinsic_can_reorder` accesses).
+        let inside = self.s.m.cmp(c, pred::IULT, high, end);
+        self.page_there = Some(inside);
+        let zero = k(self, 0);
+        let lo = self.s.m.select(c, inside, lo, zero);
+        let high = self.s.m.select(c, inside, high, zero);
+        // The builder's threads read what others of the dispatch wrote (a refit climbs from
+        // children to parents): globally coherent.
+        let coherent = crate::spill::is_spilled(self.x.native);
+        // A load in a program that never stores by address: the read-only root.
         let read_only = !store && self.memory_read_only;
-        let uav = if read_only { 0 } else { 0x1000 | coherent };
         self.memory_lookups += 1;
         self.memory_read_handles += u32::from(read_only);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | uav, 0));
-        let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
-        let byte = self.s.m.bin(c, Bin::And, lo, within);
-        // Past the window: counted, with the address, in a branch (rule 5/32; the count is the host's
-        // stats line, no lane waits on it).
-        let mut past = self.s.m.cmp(c, pred::IUGE, slice, views);
+        let h = self.s.title_handle(if read_only { 0 } else if coherent { 2 } else { 1 });
+        self.s.hi_of.insert(lo, high);
+        // Past the window: counted, with the address, in a branch (rule 5/32; the count is the
+        // host's stats line, no lane waits on it).
+        let mut past = self.s.m.cmp(c, pred::IUGE, high, end);
         if let Some(g) = guard {
             past = self.s.m.bin(c, Bin::And, past, g);
         }
         let noting = self.begin_guarded(Some(past));
         let c = self.cur;
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let past_slot = k(self, FLAT_PAST);
         let at = self.s.m.bin(c, Bin::Add, base, past_slot);
         let counter = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
@@ -3645,7 +3639,50 @@ impl<'a> Lower<'a> {
         self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, at_count, iu, iu, one]);
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four]);
         self.end_guarded(noting, &[]);
-        (h, byte)
+        (h, lo)
+    }
+
+    /// A title-space byte offset `byte` (from [`Self::memory`]) plus `k` bytes, with the carry
+    /// into its high bits (`Shader::hi_of`); any other byte offset plus `k` (32 bits).
+    pub(super) fn title_plus(&mut self, byte: V, k: i32) -> V {
+        let c = self.cur;
+        match self.s.hi_of.get(&byte).copied() {
+            Some(hi) => {
+                let (lo, hi) = self.address_plus(byte, hi, k);
+                self.s.hi_of.insert(lo, hi);
+                lo
+            }
+            None => {
+                let kv = self.s.m.i32(k as u32);
+                self.s.m.bin(c, Bin::Add, byte, kv)
+            }
+        }
+    }
+
+    /// A title-space byte offset `byte` plus the unsigned 32-bit value `v`, with the carry; any
+    /// other byte offset plus `v`.
+    pub(super) fn title_add(&mut self, byte: V, v: V) -> V {
+        let c = self.cur;
+        let sum = self.s.m.bin(c, Bin::Add, byte, v);
+        if let Some(hi) = self.s.hi_of.get(&byte).copied() {
+            let wrapped = self.s.m.cmp(c, pred::IULT, sum, byte);
+            let carry = self.s.m.cast(c, Cast::ZExt, wrapped, self.s.t.i32);
+            let hi = self.s.m.bin(c, Bin::Add, hi, carry);
+            self.s.hi_of.insert(sum, hi);
+        }
+        sum
+    }
+
+    /// A title-space byte offset with its low bits cleared by `mask` (a dword's address): the
+    /// same high bits; any other byte offset likewise masked.
+    fn title_and(&mut self, byte: V, mask: u32) -> V {
+        let c = self.cur;
+        let m = self.s.m.i32(mask);
+        let out = self.s.m.bin(c, Bin::And, byte, m);
+        if let Some(hi) = self.s.hi_of.get(&byte).copied() {
+            self.s.hi_of.insert(out, hi);
+        }
+        out
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -6838,8 +6875,7 @@ impl<'a> Lower<'a> {
         let mut out = Vec::with_capacity(count as usize);
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let off = self.s.m.i32(4 * first);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let a = self.title_plus(addr, (4 * first) as i32);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -7005,8 +7041,7 @@ impl<'a> Lower<'a> {
             }
             let c = self.cur;
             for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                let a = self.title_plus(addr, (4 * k) as i32);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -7576,8 +7611,8 @@ impl<'a> Lower<'a> {
         };
         let words = if total < 32 {
             // A byte or half inside the dword that holds it.
-            let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
-            let at = self.s.m.bin(c, Bin::And, off, not3);
+            let three = self.s.m.i32(3);
+            let at = self.title_and(off, !3);
             let w = load(self, at, 1)[0];
             let byte = self.s.m.bin(c, Bin::And, off, three);
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
@@ -12734,10 +12769,9 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
-            let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+            let aligned = self.title_and(byte, !3);
             let shift = self.s.m.bin(c, Bin::Shl, within, k3);
-            let four = self.s.m.i32(4);
-            let next = self.s.m.bin(c, Bin::Add, aligned, four);
+            let next = self.title_plus(aligned, 4);
             let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
             let zero = self.s.m.i32(0);
             let k8 = self.s.m.i32(8);

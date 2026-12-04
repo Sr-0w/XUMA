@@ -681,6 +681,8 @@ impl Tools {
         let dxil = dir.join(format!("{hash}.dxil"));
         let mut cmd = Command::new(&self.probe);
         cmd.arg(&dxil).arg(spv).arg("--push-base").arg(base.to_string()).arg("--user-dwords").arg(dwords.to_string());
+        // The title space's GPU address: the base of every by-address access (vkshader TITLE_SPACE).
+        cmd.arg("--title-base").arg(format!("{:#x}", umem::BIAS_REQUEST));
         if !root_arg.is_empty() {
             cmd.arg("--root").arg(&root_arg);
         }

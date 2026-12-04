@@ -13,11 +13,11 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 /// The title's memory by address (`TITLE_ADDRESS_BITS`), in this space: `t0` read only, `u0`
-/// read and written, `u1` read and written, globally coherent. Each is one root raw buffer whose
+/// read and written, `u1` read and written, globally coherent. Each is one root structured buffer of dwords whose
 /// base is the title space's GPU address (umem's windows, bias `0x2000_0000_0000` on Windows), a
 /// constant of the host shader (dxil-probe's `DXIL_SPV_OPTION_WIDE_ROOT_SPACE`): an access is
 /// `rawBufferLoad/Store`, atomics, with the 64-bit title address as its two coordinates (index =
-/// low 32 bits, element offset = high bits), one 64-bit add and a `global_load` on the GPU. No
+/// low 32 bits, element offset = high bits; a structured buffer so DXIL validates both), one 64-bit add and a `global_load` on the GPU. No
 /// view per slice, no waterfall, no directory (lead 2026-12-04, ARCHITECTURE.md section 1).
 pub const TITLE_SPACE: u32 = 2;
 
@@ -252,6 +252,12 @@ pub(crate) struct Shader {
     pub root_uavs: Vec<(u8, V)>,
     /// The title-space roots ([`TITLE_SPACE`]): `t0`, `u0`, `u1` (coherent), once made.
     pub title: [Option<V>; 3],
+    /// The high bits of each title-space byte offset made (`Lower::memory`, `Lower::title_plus`):
+    /// an access through a title root takes them as its second coordinate ([`Self::op`]).
+    pub hi_of: std::collections::HashMap<V, V>,
+    /// Title-space accesses whose byte offset had no high bits known: a lowering bug; the
+    /// translation fails rather than reach a wrong address (`Lower`).
+    pub title_unknown_hi: u32,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -313,6 +319,8 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             title: [None; 3],
+            hi_of: std::collections::HashMap::new(),
+            title_unknown_hi: 0,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -347,6 +355,24 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // A raw access through a title-space root: its second coordinate is the address's high bits
+        // (index = low 32 bits, element offset = high bits; dxil-probe's wide root space).
+        let mut patched;
+        let args = match (opcode, args.first()) {
+            (139 | 140 | 78 | 79, Some(h)) if self.title.contains(&Some(*h)) => {
+                let (lo, hi) = match opcode {
+                    78 => (2, 3),
+                    _ => (1, 2),
+                };
+                patched = args.to_vec();
+                match self.hi_of.get(&args[lo]) {
+                    Some(&x) => patched[hi] = x,
+                    None => self.title_unknown_hi += 1,
+                }
+                &patched[..]
+            }
+            _ => args,
+        };
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -461,10 +487,12 @@ impl Shader {
         if let Some(h) = self.title[which] {
             return h;
         }
+        // Structured buffers of dwords (shape 12, stride 4): index and element offset are both
+        // coordinates, which carry the address's low and high bits.
         let (reg, class, props): (u32, u8, u32) = match which {
-            0 => (0, 0, 11),
-            1 => (0, 1, 11 | 0x1000),
-            _ => (1, 1, 11 | 0x1000 | 0x4000),
+            0 => (0, 0, 12),
+            1 => (0, 1, 12 | 0x1000),
+            _ => (1, 1, 12 | 0x1000 | 0x4000),
         };
         let r = self.m.i32(reg);
         let bind = [r, r, self.m.i32(TITLE_SPACE), self.m.i8(class)];
@@ -472,7 +500,7 @@ impl Shader {
         let f = self.m.bool(false);
         let block = self.entry;
         let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
-        let h = self.annotate(block, h, props, 0);
+        let h = self.annotate(block, h, props, 4);
         self.flags |= flags::RAW_BUFFERS;
         self.title[which] = Some(h);
         h
@@ -731,19 +759,26 @@ impl Shader {
                     });
                 }
                 if self.title[0].is_some() {
+                    // A structured buffer of dwords (shape 12, element stride 4): its two
+                    // coordinates carry the 64-bit title address ([`TITLE_SPACE`]).
+                    let tty = self.m.named_struct("struct.StructuredBuffer<uint>", vec![self.t.i32]);
+                    let tp = self.m.ptr(tty);
+                    let tu = self.m.undef(tp);
+                    let tags = vec![Some(i32c(&mut self, 1)), Some(i32c(&mut self, 4))];
+                    let tags = self.m.md_node(tags);
                     let ops = vec![
                         Some(i32c(&mut self, list.len() as u32)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(tu)),
                         Some(empty),
                         Some(i32c(&mut self, TITLE_SPACE)),
                         Some(i32c(&mut self, 0)),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 12)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        Some(tags),
                     ];
                     list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding { kind: 4, space: TITLE_SPACE, register: 0, dxil_kind: 11 });
+                    bindings.push(Binding { kind: 5, space: TITLE_SPACE, register: 0, dxil_kind: 12 });
                 }
                 srvs = Some(self.m.md_node(list));
             }
@@ -786,23 +821,28 @@ impl Shader {
                     if self.title[1 + reg as usize].is_none() {
                         continue;
                     }
+                    let tty = self.m.named_struct("struct.RWStructuredBuffer<uint>", vec![self.t.i32]);
+                    let tp = self.m.ptr(tty);
+                    let tu = self.m.undef(tp);
+                    let tags = vec![Some(i32c(&mut self, 1)), Some(i32c(&mut self, 4))];
+                    let tags = self.m.md_node(tags);
                     let gc = self.m.bool(coherent);
                     let gc = self.m.md_value(gc);
                     let ops = vec![
                         Some(i32c(&mut self, list.len() as u32)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(tu)),
                         Some(empty),
                         Some(i32c(&mut self, TITLE_SPACE)),
                         Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 12)),
                         Some(gc),
                         Some(no),
                         Some(no),
-                        None,
+                        Some(tags),
                     ];
                     list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding { kind: 7, space: TITLE_SPACE, register: reg, dxil_kind: 11 });
+                    bindings.push(Binding { kind: 8, space: TITLE_SPACE, register: reg, dxil_kind: 12 });
                 }
                 uavs = Some(self.m.md_node(list));
             }
