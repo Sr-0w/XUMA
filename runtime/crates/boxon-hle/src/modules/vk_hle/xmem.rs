@@ -1229,10 +1229,39 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 /// knows it, every address that shows the same physical page (with its view space), and its first
 /// bytes when the CPU view is readable. Try-locks only: the crashing thread may hold them.
 pub(crate) fn crash_note(at: usize) -> Option<String> {
-    let slice = PHYSICAL.try_lock().ok()?.slice_at(at)?;
+    let physical = PHYSICAL.try_lock().ok()?;
+    let slice = physical.slice_at(at)?;
     let pool = slice.section.pool.map(|p| p + (slice.index * PAGE) as u64);
     let shown = SHOWN.try_read().ok().map(|s| s.at(&slice)).unwrap_or_default();
-    let mut list: Vec<String> = shown.iter().map(|&(a, _)| format!("{a:#x}{}", if gpu_only_space(a, PAGE) { "(gpu)" } else { "" })).collect();
+    // Each address we show the page at, against what the title's own calls put there (a view the title
+    // moved elsewhere or let go is stale: whatever writes through it writes into this page), and whether
+    // its first bytes are this page's (the OS maps the same page there).
+    let head = |a: usize| -> Option<[u8; 32]> {
+        if gpu_only_space(a, PAGE) {
+            return None;
+        }
+        // SAFETY: plain query of our own address space.
+        let mut mbi: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { windows_sys::Win32::System::Memory::VirtualQuery(a as *const c_void, &mut mbi, size_of_val(&mbi)) };
+        let ok = n != 0 && mbi.State == windows_sys::Win32::System::Memory::MEM_COMMIT
+            && mbi.Protect & (windows_sys::Win32::System::Memory::PAGE_READONLY | windows_sys::Win32::System::Memory::PAGE_READWRITE) != 0;
+        // SAFETY: committed and readable just now.
+        ok.then(|| unsafe { std::ptr::read_unaligned(a as *const [u8; 32]) })
+    };
+    let page_of = |a: usize| a & !(PAGE - 1);
+    let mine = head(page_of(at));
+    let mut list: Vec<String> = shown.iter().map(|&(a, _)| {
+        let title = match physical.slice_at(a) {
+            Some(s) if Arc::ptr_eq(&s.section, &slice.section) && s.index == slice.index => "title: this page".to_string(),
+            Some(s) => format!("title: STALE, page {} of section {:#x}", s.index, Arc::as_ptr(&s.section) as usize),
+            None => "title: STALE, nothing mapped".to_string(),
+        };
+        let os = match (head(page_of(a)), mine) {
+            (Some(x), Some(y)) => if x == y { "same bytes" } else { "OTHER bytes" },
+            _ => "bytes n/a",
+        };
+        format!("{a:#x}{} [{title}; {os}]", if gpu_only_space(a, PAGE) { "(gpu)" } else { "" })
+    }).collect();
     list.sort();
     let bytes = if gpu_only_space(at, PAGE) {
         String::from("gpu-only view")
