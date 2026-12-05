@@ -69,14 +69,15 @@ pass that removes it.
 ## C7. Translator <-> renderer conventions
 | Convention | Single owner (target) | Check | Gap |
 |---|---|---|---|
-| Descriptor layout (sets, bindings, types) | `vkback/src/layout.rs` (`SET0`, `declared`) | `check_spirv` at every pipeline (refuses), corpus test `VKB_SPIRV_DIR` | probe.cpp has its own enum, with set 0 binding 7 and set 3 undeclared in the layout; types not compared (B/E) |
-| Heap RTAS | pass E design: set 0 binding 7 = SSBO of host TLAS addresses | to add with E | today refused in the lifter (`HEAP_TLAS_BOUND`) |
+| Descriptor layout (sets, bindings, types) | `vkback/src/layout.rs` (`SET0`, `SET0_RTAS`, `declared`) | `check_spirv` at every pipeline (refuses), corpus test `VKB_SPIRV_DIR`; 0 refusals in vk131/vk132 | probe.cpp keeps its own enum (C++); set 3 (`SET_META`) declared by the probe only, never emitted so far (latent); types not compared |
+| Heap RTAS | set 0 binding 7 = one SSBO of host top-level addresses (`tlas_addrs`); keys in t255 at `TLAS_KEYS`; `tlas_hash` shared by translator and hwrt.rs | layout test; to add: lookup integration test | implemented 2026-12-05 (translator, probe, vkback), built with the next re-bake |
 | Push block (256 B, VS 0.., PS 32.., root ordinals, user-word codes) | vkshader `emit/shader.rs` constants | to add: shared constants imported by vkback, VS block <= 32 words assert | user-word codes duplicated as hex literals in two `push_one` copies (B) |
 | Record format `[VIEW_TAG, w0, w1]`, kinds, generations | one module (vkshader or a `xuma-gpu` contract module) | to add | defined in 3 crates + asm literals (B) |
-| Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `PAGE_USAGE_AT`) | vkshader `emit/shader.rs` | tests in vkback `lib.rs`/`flatviews.rs` (except PAGE_USAGE) | `heap_slots` literal x3, no `<= VIEWS_AT` assert (B) |
+| Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `TLAS_KEYS`, `PAGE_USAGE_AT`) | vkshader `emit/shader.rs`; vkback imports the t255 ones (boxon-vkshader is a normal dependency since 2026-12-05) | tests in vkback `lib.rs`/`flatviews.rs` (except PAGE_USAGE) | other mirrors still duplicated; `heap_slots` literal x3, no `<= VIEWS_AT` assert (B) |
 | Switches that change translation (`DIRECT_DESC`, `HW_RT`, ...) | one reader (`xuma-core::env`) | to add: both sides read the same function | read differently on each side (translator accepts `VICTORY_`, renderer not): can disagree (B/E) |
 | Shader cache keys | one key (translation fingerprint) | — | PE-side `shader_cache.rs` keeps a hand-written switch list (B) |
-| VICREC event format | `vicrec` | to add: boxon-gpu-vk uses `vicrec` | 3 copies (record.rs, vicrec, vklive WRITTEN=9) |
+| VICREC event format | `vicrec` | to add: boxon-gpu-vk uses `vicrec` | 3 copies (record.rs, vicrec, vklive WRITTEN=9 and the WRITTEN_EXACT bit) |
+| dxil-spirv version | `runtime/third_party/dxil-spirv/` (xuma.patch on BASE, build script) | rebuild from the repo | (was outside the repo until 2026-12-05) |
 
 ## Integration tests (game-independent), status
 | Test | Covers | Status |
@@ -84,7 +85,7 @@ pass that removes it.
 | layout contract on a translated corpus (`VKB_SPIRV_DIR`) | C7 layout | **done** (catches the vk129 crash class) |
 | driver compile of lifted ray-query programs (`vk-xlcost --only`, `BOXON_HW_RT=1`) | C7 + E | done (offline tool) |
 | CPU write -> GPU read -> CPU read, window and in-place image | C1, C2, C3 | to add |
-| free/reallocate with a pending reader | C4 | to add |
+| free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); umem pieces: to add |
 | remap under an image/descriptor/structure | C5 | to add |
-| BLAS/TLAS build, publish, query hit/miss | E | to add |
+| BLAS/TLAS build, publish, query hit/miss | E | to add (structures now suballocated: bufheap.rs) |
 | streaming: status => bytes present; pending remap over a destination | C3, G | to add |
