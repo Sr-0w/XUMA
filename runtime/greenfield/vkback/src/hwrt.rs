@@ -99,6 +99,9 @@ pub(crate) struct HostAs {
     top: bool,
     /// Built with `ALLOW_UPDATE`.
     updatable: bool,
+    /// Builds into this structure so far (a rebuild in place makes a pending compacted-size query
+    /// stale: `Compact::built`).
+    built: u64,
     /// Primitives per geometry (what a refit must keep).
     prims: Vec<u32>,
     /// A top level: the bottom levels it may name (kept alive until it is built again).
@@ -151,6 +154,12 @@ pub(crate) struct Stats {
     /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
     pub compacted: u64,
     pub compacted_saved: u64,
+    /// Compaction funnel: queried, then dropped because the structure changed or went, the
+    /// query failed or answered 0, or the saving was too small (diagnostics of the policy).
+    pub compact_queried: u64,
+    pub compact_changed: u64,
+    pub compact_query_failed: u64,
+    pub compact_small_saving: u64,
 }
 
 /// The smallest lease handed out.
@@ -168,6 +177,8 @@ const COMPACT_MIN_SAVING: f64 = 0.15;
 struct Compact {
     key: u64,
     a: std::sync::Weak<HostAs>,
+    /// The structure's `built` when queried.
+    built: u64,
     query: u32,
     serial: u64,
     frame: u64,
@@ -299,7 +310,7 @@ impl HwRt {
             }
         };
         let addr = unsafe { self.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
-        Ok(HostAs { accel, buf, addr, top, updatable: false, prims: vec![], keeps: vec![] })
+        Ok(HostAs { accel, buf, addr, top, updatable: false, built: 0, prims: vec![], keeps: vec![] })
     }
 
     /// The title unmapped or remapped `ranges` (umem events, drained at each Execute): the host
@@ -371,7 +382,7 @@ impl HwRt {
         let (held, n, used, spare) = self.bytes();
         let s = &self.stats;
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten on unmap {}, compacted {} ({:.1} MiB saved)",
+            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten on unmap {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {})",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -388,6 +399,10 @@ impl HwRt {
             s.forgotten,
             s.compacted,
             s.compacted_saved as f64 / 1048576.0,
+            s.compact_queried,
+            s.compact_changed,
+            s.compact_query_failed,
+            s.compact_small_saving,
         )
     }
 }
@@ -519,6 +534,7 @@ impl VulkanBackend {
         self.dirty = true;
         self.hwrt_publish_tops(cb);
         self.hwrt_query_compacted(cb);
+        self.hwrt_compact_due(cb);
         // Postbuild answers: the size told at prebuild (the title places its copies with it).
         let mut answers = vec![];
         for (p, ..) in &records {
@@ -745,6 +761,7 @@ impl VulkanBackend {
             let a = h.map.get_mut(&dest).unwrap();
             match Arc::get_mut(a) {
                 Some(m) => {
+                    m.built += 1;
                     m.updatable = updatable;
                     m.prims = counts.clone();
                     m.keeps = std::mem::take(&mut p.keeps);
@@ -829,7 +846,9 @@ impl VulkanBackend {
                 h.compacts.pop_front();
             }
             writes.push((a.accel, query));
-            h.compacts.push_back(Compact { key, a: w, query, serial, frame });
+            h.stats.compact_queried += 1;
+            let built = a.built;
+            h.compacts.push_back(Compact { key, a: w, built, query, serial, frame });
         }
         for (accel, q) in writes {
             unsafe {
@@ -856,13 +875,18 @@ impl VulkanBackend {
                 break;
             }
             let c = h.compacts.pop_front().unwrap();
-            let Some(a) = c.a.upgrade() else { continue };
-            if !h.map.get(&c.key).is_some_and(|m| Arc::ptr_eq(m, &a)) {
+            let Some(a) = c.a.upgrade().filter(|a| a.built == c.built && h.map.get(&c.key).is_some_and(|m| Arc::ptr_eq(m, a))) else {
+                h.stats.compact_changed += 1;
                 continue;
-            }
+            };
             let mut size = [0u64; 1];
             let got = unsafe { d.dev.get_query_pool_results(h.qpool, c.query, &mut size, vk::QueryResultFlags::TYPE_64) };
-            if got.is_err() || size[0] == 0 || (size[0] as f64) > a.buf.size as f64 * (1.0 - COMPACT_MIN_SAVING) {
+            if got.is_err() || size[0] == 0 {
+                h.stats.compact_query_failed += 1;
+                continue;
+            }
+            if (size[0] as f64) > a.buf.size as f64 * (1.0 - COMPACT_MIN_SAVING) {
+                h.stats.compact_small_saving += 1;
                 continue;
             }
             let mut n = match h.create(d, size[0], false) {
