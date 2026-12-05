@@ -683,6 +683,8 @@ impl Live {
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
                     self.be.refresh_dirty();
+                    // Contract C8.4 (never silent): no copy a slot shows is behind a reported write.
+                    self.be.derived_check_stale_uses(None);
                 }
                 let t = crate::tick::Tick::now();
                 if !drop && (self.held.get(&this).is_some_and(|h| !h.is_empty()) || self.lists_wait(recs)) {

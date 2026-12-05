@@ -163,7 +163,7 @@ impl VulkanBackend {
                     }
                     let r = self.upload_info(img, &info, &data);
                     if r.is_ok() {
-                        umem::texpath::filled(id, false);
+                        self.derived_copy_filled(id, false);
                     }
                     return r;
                 }
@@ -247,7 +247,7 @@ impl VulkanBackend {
                     if !self.texw.in_refresh {
                         self.texw.refresh_record(self.frame_no, t_fill.elapsed().as_micros() as u64, info.contents_bytes);
                     }
-                    umem::texpath::filled(id, partial);
+                    self.derived_copy_filled(id, partial);
                     if partial {
                         // Zeros where its memory is not mapped yet: read again as pages come (`TexWatch::partial`).
                         let held = self.tm.as_ref().map_or(0, |t| t.backing_held(address_of(&info), tiled_of(&info)).iter().map(|r| r.1).sum());

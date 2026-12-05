@@ -60,25 +60,15 @@ impl VulkanBackend {
         self.pf_add("tex:  of which backing lookups (umem state lock)", spent.get());
     }
 
-    /// Live: title memory written byte for byte (`vicrec::event::WRITTEN_EXACT`): the GPU-written
-    /// textures over it are filled again before their next use.
+    /// Live: title memory written byte for byte (`vicrec::event::WRITTEN_EXACT`: the kernel,
+    /// DirectStorage). One write path (contract C8): reported to the derived registry at the event
+    /// being handled; every object made from those bytes, through any address that shows their
+    /// pages, is told at the next `derived_reach` (copies are filled again, ahead of the lists when
+    /// a slot shows them or the GPU writes them). Until 2026-12-06 the texture watch matched these
+    /// notes itself, for GPU-written textures only.
     pub fn title_written_exact(&mut self, ranges: &[(u64, u64)]) {
-        let tm = self.tm.as_ref();
-        let marked = self.texw.written_exact(ranges, |a| tm.and_then(|t| t.backing(a)));
-        // The textures the GPU does not write, by the bytes written (C3: a DirectStorage write is in
-        // the page before its status says so, and the work submitted after it sees it). One a slot
-        // shows is filled again ahead of the next lists, outside the refresh budget, which is for
-        // the page-granular reports of the guards; one nothing names is filled when named.
-        let ordinary = self.texw.written_bytes(ranges, |a| tm.and_then(|t| t.backing(a)));
-        for id in ordinary {
-            if self.naming.contains_key(&id) {
-                self.texw.forced.insert(id);
-            }
-        }
-        // Before the next use: a GPU-written texture is read by the next lists that name it.
-        if marked > 0 {
-            let ids: Vec<u64> = self.texw.dirty.iter().copied().filter(|id| self.texw.exact_only.contains(id)).collect();
-            self.texw.forced.extend(ids);
+        for &(addr, len) in ranges {
+            umem::derived::wrote_at(addr, len, self.cur_seq, None);
         }
     }
 
@@ -93,6 +83,7 @@ impl VulkanBackend {
             self.texw.forced.insert(id);
             self.refresh_dirty();
         }
+        self.derived_check_stale_uses(Some(id));
     }
 
     /// Live: fills the dirty textures again, all of them into the setup command buffer (which goes
@@ -215,7 +206,7 @@ impl VulkanBackend {
                             self.texw.set_dev(id, pieces);
                             // Filled from the pages there now: registered again if they had changed.
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
-                            umem::texpath::filled(id, partial);
+                            self.derived_copy_filled(id, partial);
                             self.pf("tex:  of which watch upkeep (set_dev)", t1);
                             if partial {
                                 let named = self.naming.contains_key(&id);
@@ -278,7 +269,7 @@ impl VulkanBackend {
                         Ok(()) => {
                             self.tex_keys.insert(id, (k, hash_bytes(&data)));
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
-                            umem::texpath::filled(id, false);
+                            self.derived_copy_filled(id, false);
                             self.refreshed.0 += 1;
                             self.refreshed.1 += data.len() as u64;
                             self.texw.refresh_bytes += data.len() as u64;

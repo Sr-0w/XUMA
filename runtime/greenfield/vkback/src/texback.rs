@@ -49,8 +49,9 @@ const KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16
 /// One texture's write-back, built on its first use and kept with the image.
 struct Job {
     image: vk::Image,
-    /// The title range's GPU address and length the job writes.
+    /// The title range's GPU address and length the job writes, and its title address.
     dst: (u64, u64),
+    title: u64,
     /// The job's registration over the title range it writes (stage M4, derived.rs): dropped when
     /// those pages change, built again at its next use.
     registration: umem::derived::DerivedId,
@@ -168,6 +169,12 @@ impl VulkanBackend {
         if ready.is_empty() || self.detile.0 == vk::Pipeline::null() {
             return;
         }
+        // Contract C8: the write-backs change title bytes; the other objects made from them (not the
+        // written texture's own copy, which holds them) are told.
+        let wrote: Vec<(u64, u64, u64)> = ready.iter().map(|id| (self.texback.jobs[id].title, self.texback.jobs[id].dst.1, *id)).collect();
+        for (address, len, id) in wrote {
+            self.derived_gpu_wrote(address, len, Some(id));
+        }
         self.end_pass(cb);
         let (pipe, layout) = self.detile;
         unsafe {
@@ -278,7 +285,7 @@ impl VulkanBackend {
             })
             .collect();
         let count = runs.len() as u32;
-        self.texback.jobs.insert(id, Job { image: img.image, dst, registration, lin, runs: rb, count, regions });
+        self.texback.jobs.insert(id, Job { image: img.image, dst, title: address, registration, lin, runs: rb, count, regions });
         true
     }
 }

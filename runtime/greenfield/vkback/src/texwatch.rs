@@ -49,7 +49,7 @@ struct Entry {
 #[derive(Default)]
 pub struct TexWatch {
     /// Textures the GPU writes (render targets, UAVs): refilled only from exact writes of their
-    /// memory ([`TexWatch::written_exact`]), never from a guarded block (a page-granular fault could
+    /// memory (contract C8: `umem::derived::wrote`, told at `derived_reach`), never from a guarded block (a page-granular fault could
     /// undo GPU results not yet in title memory). CONTRACTS.md C1/C3.
     pub exact_only: std::collections::HashSet<u64>,
     /// GPU-written textures marked by exact writes (counter: the title writing what the GPU uses,
@@ -416,91 +416,6 @@ impl TexWatch {
     /// Exact writes (`vicrec::event::WRITTEN_EXACT`): marks the [`TexWatch::exact_only`] textures
     /// whose memory (title range, or a backing range through `locate`) they overlap byte for byte.
     /// Returns how many were marked.
-    /// Title memory written byte for byte (DirectStorage, the kernel: `WRITTEN_EXACT`): the watched
-    /// textures the GPU does not write whose **bytes** the write overlaps (by title address, or by
-    /// backing address for a write through another view) are dirty; their ids. A texture beside
-    /// the written bytes in the same 64 KiB page is not. Until 2026-12-06 an exact write marked
-    /// GPU-written textures only: an ordinary texture was refilled only if a guard over its block
-    /// was armed when the write came, so one filled just before its bytes landed kept what the
-    /// pages held then (docs/xuma/texture-latency.md 7).
-    pub fn written_bytes(&mut self, ranges: &[(u64, u64)], locate: impl Fn(u64) -> Option<(u64, u64)>) -> Vec<u64> {
-        let overlaps = |a: u64, n: u64, r: (u64, u64)| a < r.0 + r.1 && r.0 < a + n;
-        let mut hit = vec![];
-        for &(start, len) in ranges {
-            if len == 0 {
-                continue;
-            }
-            for p in pages(start, len) {
-                for id in self.by_title.get(&p).into_iter().flatten() {
-                    if !self.exact_only.contains(id) && self.of.get(id).is_some_and(|e| overlaps(start, len, e.title)) {
-                        hit.push(*id);
-                    }
-                }
-            }
-            if self.by_dev.is_empty() {
-                continue;
-            }
-            let mut at = start;
-            while at < start + len {
-                let Some((dev, remaining)) = locate(at) else {
-                    // Not umem memory: on to the next page.
-                    at = (at / PAGE + 1) * PAGE;
-                    continue;
-                };
-                let n = remaining.max(1).min(start + len - at);
-                for p in pages(dev, n) {
-                    for id in self.by_dev.get(&p).into_iter().flatten() {
-                        if !self.exact_only.contains(id) && self.of.get(id).is_some_and(|e| e.dev.iter().any(|&r| overlaps(dev, n, r))) {
-                            hit.push(*id);
-                        }
-                    }
-                }
-                at += n;
-            }
-        }
-        hit.sort_unstable();
-        hit.dedup();
-        for id in &hit {
-            self.timer.remove(id);
-        }
-        self.reports.1 += hit.len() as u64;
-        self.dirty.extend(hit.iter().copied());
-        hit
-    }
-
-    pub fn written_exact(&mut self, ranges: &[(u64, u64)], locate: impl Fn(u64) -> Option<(u64, u64)>) -> usize {
-        if self.exact_only.is_empty() {
-            return 0;
-        }
-        let overlaps = |a: u64, n: u64, r: (u64, u64)| a < r.0 + r.1 && r.0 < a + n;
-        let mut hit = vec![];
-        for &(start, len) in ranges {
-            if len == 0 {
-                continue;
-            }
-            for p in pages(start, len) {
-                for id in self.by_title.get(&p).into_iter().flatten() {
-                    if self.exact_only.contains(id) && self.of.get(id).is_some_and(|e| overlaps(start, len, e.title)) {
-                        hit.push(*id);
-                    }
-                }
-            }
-            if let Some((dev, _)) = locate(start) {
-                for p in pages(dev, len) {
-                    for id in self.by_dev.get(&p).into_iter().flatten() {
-                        if self.exact_only.contains(id) && self.of.get(id).is_some_and(|e| e.dev.iter().any(|&r| overlaps(dev, len, r))) {
-                            hit.push(*id);
-                        }
-                    }
-                }
-            }
-        }
-        let n = hit.len();
-        self.exact_refills += n as u64;
-        self.dirty.extend(hit);
-        n
-    }
-
     /// The textures to fill now. One refused within this present waits for its next try (written
     /// again meanwhile: that try comes with the next present at the latest).
     pub fn take_dirty(&mut self) -> Vec<u64> {
@@ -699,29 +614,6 @@ mod tests {
     /// never by a guarded block nor an exact write elsewhere in the same page; the flags travel in
     /// the WRITTEN payload.
     #[test]
-    fn gpu_written_textures_refill_only_from_exact_overlapping_writes() {
-        let mut w = TexWatch::default();
-        w.add(1, (0x10_0000, 0x8000), vec![]);
-        w.exact_only.insert(1);
-        w.add(2, (0x10_8000, 0x8000), vec![]);
-        // A guarded block over both: only the ordinary texture.
-        w.written(&[(0x10_0000, PAGE)], |_| None);
-        assert_eq!(w.take_dirty(), vec![2]);
-        // Exact, same 64 KiB page, not over texture 1's bytes: nothing.
-        assert_eq!(w.written_exact(&[(0x10_9000, 0x100)], |_| None), 0);
-        // Exact over texture 1: marked.
-        assert_eq!(w.written_exact(&[(0x10_7ff0, 0x20)], |_| None), 1);
-        assert_eq!(w.take_dirty(), vec![1]);
-        let mut p = vec![];
-        for (a, n) in [(5u64, 6u64), (7, 8 | vicrec::event::WRITTEN_EXACT)] {
-            p.extend_from_slice(&a.to_le_bytes());
-            p.extend_from_slice(&n.to_le_bytes());
-        }
-        assert_eq!(parse_written_flagged(&p), vec![(5, 6, false), (7, 8, true)]);
-        assert_eq!(parse_written(&p), vec![(5, 6)]);
-    }
-
-    #[test]
     fn a_write_report_brings_a_long_wait_to_the_next_present() {
         let mut w = TexWatch::default();
         w.add(1, (0x10_0000, 0x1_0000), vec![]);
@@ -770,27 +662,6 @@ mod tests {
         w.filled(1);
         assert_eq!(w.stale_report().1, [0, 0, 0]);
         assert_eq!(w.partial_fills, 2);
-    }
-
-    #[test]
-    fn an_exact_write_marks_the_ordinary_textures_whose_bytes_it_overlaps() {
-        let mut w = TexWatch::default();
-        // Three small textures in one 64 KiB page, and one the GPU writes.
-        w.add(1, (0x10_0000, 0x2000), vec![(0x9000_0000, 0x2000)]);
-        w.add(2, (0x10_2000, 0x2000), vec![(0x9000_2000, 0x2000)]);
-        w.add(3, (0x10_4000, 0x2000), vec![]);
-        w.add(4, (0x10_6000, 0x2000), vec![]);
-        w.exact_only.insert(4);
-        // DirectStorage wrote texture 2's bytes: only texture 2 (not its neighbours in the page).
-        assert_eq!(w.written_bytes(&[(0x10_2800, 0x100)], |_| None), vec![2]);
-        assert!(w.dirty.contains(&2) && !w.dirty.contains(&1) && !w.dirty.contains(&3));
-        // Through another view of the same pages (the pool window): found by backing address.
-        w.dirty.clear();
-        assert_eq!(w.written_bytes(&[(0x7000_0100, 0x40)], |a| Some((0x9000_0000 + (a - 0x7000_0000), 0x1_0000))), vec![1]);
-        // A write over the GPU-written one is `written_exact`'s; an empty write marks nothing.
-        w.dirty.clear();
-        assert!(w.written_bytes(&[(0x10_6000, 0x2000), (0x10_0000, 0)], |_| None).is_empty());
-        assert_eq!(w.written_exact(&[(0x10_6000, 0x10)], |_| None), 1);
     }
 
     #[test]

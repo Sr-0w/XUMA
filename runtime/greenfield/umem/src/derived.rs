@@ -132,6 +132,8 @@ struct Pending {
     page: Option<(u64, u32, ledger::TransitionKind)>,
     /// A write of the bytes `[addr, addr + len)` (contract C8): content, not identity.
     content: bool,
+    /// A write: the object that is not told (the writer's own, which holds what it wrote); 0: none.
+    except: u64,
 }
 
 /// Counters, since the start.
@@ -193,7 +195,7 @@ impl Registry {
             if t.kind == ledger::TransitionKind::Shown {
                 crate::texpath::page_shown(t.addr);
             }
-            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false });
+            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0 });
         }
     }
 
@@ -326,7 +328,7 @@ impl Registry {
                 self.stats.content_changes += 1;
                 for a in pages_of(&[(p.addr, p.len)]) {
                     for id in self.by_addr.get(&a).into_iter().flatten() {
-                        if self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
+                        if *id != p.except && self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
                             written.push((p.seq, p.stream, *id));
                         }
                     }
@@ -440,9 +442,16 @@ impl Registry {
     /// address that shows the same pages**: the ledger gives each page's views. `seq` orders it
     /// among the transitions.
     pub fn wrote(&mut self, ledger: &Ledger, addr: u64, len: u64, stream: u64) {
+        self.wrote_except(ledger, addr, len, stream, None)
+    }
+
+    /// [`Self::wrote`] by a writer that is itself a derived object (`except`: a GPU-written copy
+    /// written back into its title memory holds those bytes already and is not told).
+    pub fn wrote_except(&mut self, ledger: &Ledger, addr: u64, len: u64, stream: u64, except: Option<DerivedId>) {
         if len == 0 {
             return;
         }
+        let except = except.map_or(0, |e| e.0);
         let seq = ledger.seq();
         let mut at = addr;
         while at < addr + len {
@@ -452,11 +461,11 @@ impl Registry {
                 // The same bytes at every address the title sees the page at.
                 Some((_, p)) => {
                     for &view in &p.views {
-                        self.pending.push_back(Pending { seq, stream, addr: view + (at - page), len: n, page: None, content: true });
+                        self.pending.push_back(Pending { seq, stream, addr: view + (at - page), len: n, page: None, content: true, except });
                     }
                 }
                 // Not a page of the ledger (unledgered memory, module note): by this address only.
-                None => self.pending.push_back(Pending { seq, stream, addr: at, len: n, page: None, content: true }),
+                None => self.pending.push_back(Pending { seq, stream, addr: at, len: n, page: None, content: true, except }),
             }
             at += n;
         }
@@ -466,13 +475,14 @@ impl Registry {
     /// bytes `[offset, offset + len)` of the run of pages `numbers`.
     pub fn wrote_pages(&mut self, ledger: &Ledger, numbers: &[u64], offset: u64, len: u64, stream: u64) {
         let seq = ledger.seq();
+        let except = 0;
         let (mut at, end) = (offset, offset + len);
         while at < end {
             let (i, within) = ((at / PAGE) as usize, at % PAGE);
             let n = (PAGE - within).min(end - at);
             if let Some(p) = numbers.get(i).and_then(|&number| ledger.page(number)) {
                 for &view in &p.views {
-                    self.pending.push_back(Pending { seq, stream, addr: view + within, len: n, page: None, content: true });
+                    self.pending.push_back(Pending { seq, stream, addr: view + within, len: n, page: None, content: true, except });
                 }
             }
             at += n;
@@ -488,7 +498,7 @@ impl Registry {
     /// An unledgered range (module note) stopped showing what it showed: `seq` is the ledger's last
     /// transition, which orders it among them.
     pub fn unledgered_unmapped(&mut self, seq: u64, addr: u64, len: u64) {
-        self.pending.push_back(Pending { seq, stream: 0, addr, len, page: None, content: false });
+        self.pending.push_back(Pending { seq, stream: 0, addr, len, page: None, content: false, except: 0 });
     }
 
     pub fn stats(&self) -> Stats {
@@ -611,6 +621,20 @@ pub fn wrote(addr: u64, len: u64) {
         let stream = ledger::stream_position();
         with(|r, l| r.wrote(l, addr, len, stream));
     }
+}
+
+/// [`wrote`] for a write that belongs to the event at stream position `stream` (the renderer's own
+/// writes into title memory, and the write notes of the event stream: their position is the event
+/// being handled, not the title's position now), by `except` if the writer is a derived object.
+pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>) {
+    if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        with(|r, l| r.wrote_except(l, addr, len, stream, except));
+    }
+}
+
+/// See [`Registry::content_version`].
+pub fn content_version(id: DerivedId) -> Option<u64> {
+    with(|r, _| r.content_version(id))
 }
 
 /// See [`Registry::wrote_pages`].
@@ -958,6 +982,17 @@ mod tests {
         assert_eq!(ids(&r.take_invalidated()), vec![at_a]);
     }
 
+    #[test]
+    fn a_writer_that_is_a_derived_object_is_not_told_of_its_own_write() {
+        let (mut l, mut r, _) = setup(1);
+        let writer = r.register(&mut l, Kind::TextureCopy, &[(A, 0x1000)], NONE);
+        let reader = r.register(&mut l, Kind::ExactHome, &[(A + 0x800, 0x100)], NONE);
+        r.wrote_except(&l, A, 0x1000, 0, Some(writer));
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![reader]);
+        assert_eq!(r.content_version(writer), Some(0));
+    }
+
     /// C8 and stream positions: a write at stream S is told when the owner handles event S or a
     /// later one (the renderer behind the title); an object dropped for its mapping in the same
     /// batch is told of the mapping only.
@@ -1034,7 +1069,7 @@ mod tests {
                         m.2 = true;
                     }
                 }
-                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false });
+                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0 });
             }
             r.advance(&mut l, 0);
             if rnd(16) == 0 && !model.is_empty() {
