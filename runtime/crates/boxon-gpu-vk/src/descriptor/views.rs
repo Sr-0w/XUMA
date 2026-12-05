@@ -83,10 +83,15 @@ pub(super) type Shape = (bool, [u32; 14], [u32; 14]);
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `BOXON_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
-/// Pass B: placed views as table entries (`BOXON_DIRECT_DESC=1`).
+/// Pass B: placed views as table entries (`BOXON_DIRECT_PLACED=1` with `BOXON_DIRECT_DESC=1`, off).
+/// Off by default since vk109: the title makes ~780k distinct placed views in 3 minutes (frame-ring
+/// memory), entries are never freed and the virtual range fills; needs a release rule first.
 fn direct_placed() -> bool {
     #[cfg(all(windows, feature = "vklive"))]
-    return super::direct_desc();
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return super::direct_desc() && *ON.get_or_init(|| boxon_core::env::var_os("BOXON_DIRECT_PLACED").is_some_and(|v| v == "1"));
+    }
     #[cfg(not(all(windows, feature = "vklive")))]
     false
 }
