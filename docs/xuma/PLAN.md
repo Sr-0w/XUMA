@@ -86,7 +86,7 @@ A-H (not as a separate endless project):
    and DirectStorage, Vulkan renderer, RDNA2->DXIL translator, dxil-spirv/SPIR-V, sync,
    descriptors/resources/lifetimes, RT structures), its responsibilities, interfaces and direct and
    transitive dependencies; list the inherited Boxon/VKtory assumptions that contradict the target.
-   Result: `ARCHITECTURE.md`.
+   Result: `AUDIT-2026-12-05.md` (target: `ARCHITECTURE.md`).
 2. **Freedom to refactor**: any component or dependency may be changed, replaced or removed when
    coherence needs it. Reason end to end (what the title expects -> what runs on the GPU). An
    incompatible interface is redesigned with all its consumers, never wrapped in a compatibility

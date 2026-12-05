@@ -2,7 +2,7 @@
 
 One definition per contract, owned by one component, used by every other one; each contract has a
 check (a test or a run-time refusal) so that a mismatch is found without running the game. Status
-as of 2026-12-05 (audit, [ARCHITECTURE.md](ARCHITECTURE.md)). "Gap" = a known violation, with the
+as of 2026-12-05 (audit, [AUDIT-2026-12-05.md](AUDIT-2026-12-05.md); target [ARCHITECTURE.md](ARCHITECTURE.md)). "Gap" = a known violation, with the
 pass that removes it.
 
 ## C1. Physical identity of title memory

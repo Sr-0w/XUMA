@@ -1,109 +1,95 @@
-# XUMA architecture: component map and audit (2026-12-05)
+# Victory Vulkan: target architecture (2026-12-04)
 
-The lead's transversal directive (PLAN.md): XUMA is one architecture we own end to end. This file
-maps what exists (audit of `runtime/`, 2026-12-05, ~340k lines of Rust + one C++ tool), what each
-part is responsible for, how the parts talk, and which inherited Boxon/VKtory assumptions contradict
-the target. The contracts between parts are in [CONTRACTS.md](CONTRACTS.md). Each violation below
-names the pass (PLAN.md A-H) that removes it.
+> Audit of what exists against this target (component map, inherited assumptions, naming plan):
+> [AUDIT-2026-12-05.md](AUDIT-2026-12-05.md). Contracts between components: [CONTRACTS.md](CONTRACTS.md).
 
-Target, in one paragraph: the title runs natively on x86-64; its system calls are implemented by
-our HLE; its memory is one physical identity per page (umem), reached directly by CPU and GPU at
-stable addresses (GPU VA = window bias + title address), placed by real use; its GPU commands are
-recorded by vkback on Vulkan (AMD Windows driver), its shaders translated RDNA2 -> DXIL -> SPIR-V
-with descriptors read by the shaders from the title's own heap and buffers by address; hardware RT
-from the title's builder calls; no legacy path, no duplicated source of truth, no compatibility layer.
+Lead's directive (2026-12-04): direct Vulkan on Windows with AMD's driver; the GPU's page tables
+replace the software directory. This document is the plan; `STATE.md` is the progress.
 
-## 1. Components
+## 1. One title space, translated by the GPU
 
-| Component (code) | Responsibility | Live on XUMA? | XUMA name |
+* 128 GiB of title addresses (`TITLE_ADDRESS_BITS` 37) = 8 capture/replay sparse buffers of 16 GiB at
+  device address `0x2000_0000_0000 + title` (driver limits: <= 16 GiB each, < 2^48). Made once at
+  start; never move.
+* A shader reaches title byte `t` at `BIAS + t`: one 64-bit add, one `global_load`/`global_store`
+  (PoC ISA). No directory row, no slot, no per-lane view choice.
+* Every 64 KiB title page is bound (vkQueueBindSparse) to **its one physical home**, or to nothing.
+
+## 2. Physical pages and their homes
+
+The title's physical pool (XMemAllocatePhysicalPages: measured 6.3 GB, plus 2.3 GB WC and 2.4 GB
+cached GPU memory) is a set of physical pages. A physical page has exactly one home at a time:
+
+| Home | Vulkan memory | CPU access at the title address | When |
 |---|---|---|---|
-| `apps/boxon` | CLI: `run`, precompile/bake (`vk-store` compiled in), translate tools | yes | `xuma` |
-| `crates/boxon-pe` | PE32+/COFF reading | yes | part of `xuma-loader` |
-| `crates/boxon-loader` | map the title's image, bind imports, code patches, crash reports | yes | `xuma-loader` |
-| `crates/boxon-core` | config, paths, env lookup (BOXON_/VICTORY_ fallback), logging | yes | `xuma-core` |
-| `crates/boxon-game` | title profiles, shader container archive | yes | part of `xuma-core` |
-| `crates/boxon-hle` | Xbox system API; `vk_hle/` = the XUMA modules (xmem, umem client, dstorage, d3d12x, xboxbvh) | yes (vk_hle); legacy D3D12 modules compiled in | `xuma-hle` (+ `xuma-streaming` = vk_hle/dstorage) |
-| `greenfield/umem` | physical page identity, title window (sparse), binds/ordering, homes (pass A) | yes | `xuma-memory` |
-| `crates/boxon-gpu-vk` | D3D12.X front end: objects, root signatures, descriptor heaps/view table, VICREC event recording, shader cache (PE side), RT builder HLE | yes | `xuma-gpu` |
-| `greenfield/vicrec`, `greenfield/frame` | event format (VICREC02) and decoders shared with vkback | yes (+ capture/replay-only code) | part of `xuma-gpu` |
-| `greenfield/vkback` (+ `translate/`, `tools/probe.cpp`) | the Vulkan renderer: decode, record (workers/tape), submit, descriptors, images, memory views, RT structures; tools translate-dir, dxil-probe, vk-store, vk-xlcost | yes | `xuma-vulkan` (+ `xuma-rt` = hwrt.rs if split) |
-| `greenfield/vkshader` (`boxon-vkshader`) | RDNA2 -> DXIL translator, ray-query lifting | yes | `xuma-shader` |
-| `crates/boxon-pipeline` | content-addressed cache (both shader caches) | yes | part of `xuma-shader` |
-| `crates/boxon-gpu` (74k) | the D3D12 backend | **no** (linked; only `console::set` and app tools call it) | remove |
-| `crates/boxon-shader` (57k) | older drifted copy of the translator | **no** for runtime (app translate tools, boxon-gpu) | remove |
-| `greenfield/wine` | Wine/Unix bridge (op codes, vkback-bridge) | partly (op codes, bridge entry) | fold into xuma-gpu/xuma-memory |
-| dxil-spirv (third party, via dxil-probe) | DXIL -> SPIR-V | yes | keep name |
+| RAM | title RAM imported in place (VK_EXT_external_memory_host on our section) | yes, direct | the CPU touches it (cached CPU views, `0x2004`/`0x22004` written by the CPU) |
+| VRAM | device-local, not host-visible (type 0) | **no**: CPU view is a placeholder | GPU-only use: views only in the GPU-only space (`0x801`), render targets, textures streamed once |
+| VRAM, BAR-visible | device-local + host-visible (type 7, ReBAR) | through the driver's mapping only (not at the title address) | our own HLE writes (DirectStorage, uploads) into VRAM pages without moving them |
 
-## 2. Flows
+Aliases (one physical page at several title addresses, CPU and GPU-only spaces at once) bind the
+same Vulkan memory at each address: never a copy.
 
-* **Commands**: title -> `boxon-gpu-vk` objects -> VICREC events (`record.rs`) through `unixgate`
-  -> vkback `live.rs` decoder (`liststage.rs`) -> `execpar` workers -> tape -> submit (one timeline).
-* **Descriptors**: title writes `[VIEW_TAG, w0, w1]` records (view-table entry / CONSTANT / PLACED);
-  PE `sync_heaps` diffs a full CPU copy of each heap every Execute and sends changed slots; vkback
-  rebuilds host descriptors per slot (default path) or, with pass B, shaders read the record and
-  index host descriptors by view-table entry (virtual range `VIEWS_AT`).
-* **Memory**: `xmem` (title XMem* calls) -> umem pool (64 GiB, 64 MiB chunks) shown at title
-  addresses and bound in the sparse title window; queue-ordered `CopyPageMappings` via maporder;
-  notifications (`title_memory_*`, `kernel_will_write`) -> vkback WRITTEN events.
-* **Streaming**: `vk_hle/dstorage.rs` decodes (zlib-rs, BCPack) into RAM, copies to the destination
-  (address or page list), notifies; status written in sequence order.
-* **Shaders**: console container -> `boxon-vkshader` (translate-dir or PE-side shader_cache) ->
-  DXIL + meta -> dxil-probe (dxil-spirv) -> SPIR-V -> `pipejob` (layout contract check) -> driver.
-* **RT**: title builder calls -> `xboxbvh` HLE -> `HwRtBuild` events -> vkback `hwrt.rs` (prep
-  shader, BLAS/TLAS) -> TLAS address pushed to lifted queries (root `s230..241`).
+Today (Boxon on Windows) every home is RAM: the GPU reads all title memory over PCIe (26 GB/s vs
+387 GB/s, PoC). **Moving GPU-only pages to VRAM is the first performance change.**
 
-## 3. Inherited assumptions that contradict the target (and the pass that removes them)
+## 3. Placement by use, migration at a stable address
 
-1. **Two backends.** Vulkan only with `BOXON_BACKEND=vulkan`; the D3D12 modules, `boxon-gpu` and
-   `boxon-shader` are compiled and linked (hle `lib.rs:28-38`, `modules/mod.rs:61-108`). -> naming
-   step 1 + G: XUMA is the only backend; remove D3D12 modules and crates.
-2. **Several page-identity tables.** xmem `PHYSICAL`/`PAGES`/`SHOWN`, umem `maps`/`Lookup`, homes
-   statics, gpu-vk `UMEM`/`GPU_ONLY` ranges, a Windows section per allocation besides the umem pool.
-   -> D/G: umem is the only identity; xmem keeps title-call bookkeeping only; sections removed.
-3. **Texture copies instead of title memory.** Every non-linear texture is an arena copy refilled
-   from the window; GPU-written images live in the arena (vk130: 1,178 GPU-written images, ~4 GB)
-   and reach title memory only through texback's heuristic write-back; depth twins; re-tiling copies.
-   -> C: images over title memory (one identity), explicit layout transforms where the hardware
-   format differs, write-back as a contract, not a heuristic. **Prime suspect for the water loss**
-   (the title's CPU and its other passes read GPU-written water data through title memory).
-4. **Descriptor rebuild per slot on the CPU** with five copies of each descriptor (title heap, PE
-   `SentSlots.copied`, PE view table, vkback view table, vkback slot cache); pass B off by default.
-   -> B.
-5. **Reuse by frame count, not GPU completion.** View-table entries reused after 8 title presents
-   (`COOL_FRAMES`), virtual slot nulled at once, shaders never check the generation. -> B.
-6. **Commit pieces reused while GPU work is in flight** (`decommit` -> `free_piece` immediately; only
-   whole chunks go through `bury`/`reap`). -> D/G.
-7. **Invalidation at CPU time, not queue time.** In-place images dropped at the next Execute vkback
-   processes; texture watch resolves the backing when the event is processed, not when written;
-   RT structures never invalidated on unmap. -> C (images), E (structures), D (ordering).
-8. **Placement by Xbox attribute, not use.** `Kind::from_xbox_attributes`, chunk kind fixed at first
-   view; use-based placement only in pass A (closed, off). -> A when reopened in H.
-9. **DirectStorage gaps.** Fence-signal slot not implemented (`missing::<5>`); status does not wait
-   for pending GPU-ordered remaps over destinations; decode-aside + copy. -> G.
-10. **Contracts defined twice or as literals.** Layout (probe.cpp vs layout.rs; set 0 binding 7 and
-    set 3 declared by the probe only), push-block user-word codes (hex literals in two vkback
-    copies of `push_one`), VICREC format (three copies), record constants (three crates), switch
-    reading (`BOXON_DIRECT_DESC`/`BOXON_HW_RT` read differently on each side: can disagree),
-    `heap_slots` literal x3 with no `<= VIEWS_AT` check, two shader-cache keys. -> CONTRACTS.md,
-    each with the pass that owns it.
-11. **RADV/Linux/Wine assumptions** in comments and code (RADV notes, `on_wine()`, Unix .so paths,
-    RX 9070 XT host constants) on an AMD Windows target. -> naming/cleanup steps, by component.
-12. **Switch sprawl**: ~500 env switch names (BOXON_ 93+69+140+42, VKB_ 74, UMEM_ 16, VICTORY_
-    fallback on every lookup). -> naming: one `XUMA_` registry; diagnostics kept only where they
-    serve an open question.
+* Initial home from the console attributes: `0x801` (GPU, no CPU) and pages shown only in the
+  GPU-only space -> VRAM; CPU-cached views -> RAM; write-combined `0x2404` -> VRAM-BAR when the
+  title writes them sequentially (uploads), else RAM.
+* CPU touch of a VRAM page: the CPU view is a placeholder, the title faults (VEH): the page (and its
+  contiguous run, up to 2 MiB) migrates home to RAM: GPU copy VRAM -> RAM pages, rebind the window
+  range, map the CPU view, continue. One fence per batch, not per page.
+* GPU-only steady use of a RAM page (counted per run by access sampling: the GPU never faults, so
+  the evidence is "no CPU touch for N frames while the GPU's command lists name it"): batched
+  migration to VRAM, CPU view removed.
+* Hysteresis: a page that migrated stays at least `K` frames; a page that bounced twice is pinned in
+  RAM (counted, reported).
+* Contiguity: migrations and VRAM allocations by runs of 2 MiB where possible (64 KiB scatter costs
+  -43 % stream bandwidth, PoC).
+* Synchronisation: binds go on the sparse queue after a timeline value that covers every queue's
+  work submitted before the decision; title work after the bind waits on the bind's signal. The
+  GPU never sees a half-moved page: copy, then rebind, then release the old home after the fence.
 
-## 4. Naming plan (XUMA identity)
+## 4. Budget, residency, reuse
 
-Grouped steps, each one build, never a priority over architecture:
-1. Remove what is not XUMA (D3D12 modules of boxon-hle, `boxon-gpu`, `boxon-shader`, Wine paths).
-2. Crates: boxon-core -> xuma-core, boxon-loader(+pe) -> xuma-loader, boxon-hle -> xuma-hle,
-   umem -> xuma-memory, boxon-gpu-vk(+vicrec, frame) -> xuma-gpu, vkback -> xuma-vulkan,
-   boxon-vkshader(+pipeline) -> xuma-shader; binary `boxon` -> `xuma`.
-3. Env: one registry (`xuma-core::env`) reading `XUMA_*`; old names accepted for one transition
-   build with a loud note, then removed.
-4. Paths: `%LOCALAPPDATA%\XUMA\{cache,data,shader-store,tools}`; logs and messages.
-5. **Driver cache**: the AMD driver keys its pipeline cache by executable name; the precompile
-   already bakes under the running exe (`precompile.rs:110-112`). The exe rename is done together
-   with the next translator change that forces a full re-bake anyway (no extra 2 h bake).
-Licences, copyrights and provenance of Boxon/VKtory and third parties stay (LICENSE, headers, README
-section on provenance).
+* One VRAM budget (VK_EXT_memory_budget), headroom for our own resources (swapchain, BVH, scratch).
+  Over budget: evict the coldest VRAM runs to RAM (same path as a CPU-touch migration, without the
+  fault).
+* Freed homes are reused after their fence (no allocation per migration: VRAM in 64 MiB chunks
+  suballocated in 64 KiB pages).
+
+## 5. Invariants (Native Only, STRICT)
+
+* One physical home per page; a second copy exists only during a migration, between copy and
+  rebind, never visible to either side.
+* The ledger (umem's mapping book) owns identities, mappings, homes, migrations; it is never read by
+  a shader.
+* Unbound pages read 0 on the GPU (residencyNonResidentStrict): **STRICT must catch it**: every
+  bind/unbind is checked against the ledger; in STRICT, holes in the title space are bound to a
+  poison page whose reads are detected (a 64 KiB page of a known pattern, checked after each
+  frame), and VK_EXT_device_fault names any real fault.
+* Diagnostics are switches outside production shaders (no directory in production).
+
+## 6. What comes from where
+
+| Part | Source | Action |
+|---|---|---|
+| HLE, loader, DirectStorage, title services | Boxon | keep |
+| Shaders: console ISA -> DXIL -> SPIR-V | Boxon/VKtory (victory-shader lineage) + dxil-spirv (MIT) | keep; by-address loads become raw BDA (`flatviews` descriptors -> one push-constant bias) |
+| Renderer (vkback) | VKtory greenfield | keep; adapt memory-facing parts |
+| umem (title memory) | VKtory + Boxon Windows | rewrite homes: VRAM homes, migrations, budget (sections 2-4) |
+| Windows title space | ours (PoC) | done (8 x 16 GiB windows) |
+| Ray tracing | Boxon: DXR 1.1 via ray query + software BVH | move to hardware AS (VK_KHR_acceleration_structure), as approved for D3D12 |
+| D3D12 Victory | ours | reference only (benchmarks) |
+
+## 7. Order of work
+
+1. Reach gameplay on the current Boxon base (find what blocks after loading).
+2. VRAM homes for GPU-only memory (first perf lever), with CPU-fault migration and DirectStorage
+   writes through BAR/GPU copy.
+3. Shaders: raw BDA for title addresses (drop flat views).
+4. Budget/eviction, hysteresis, batching.
+5. Hardware RT.
+6. Non-STRICT audit run, global analysis, grouped fixes, STRICT validation, PresentMon vs D3D12
+   reference.
