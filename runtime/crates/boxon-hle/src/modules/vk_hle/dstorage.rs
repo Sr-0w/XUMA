@@ -704,6 +704,7 @@ fn work(scheduler: &'static Scheduler) {
         let waits_before = if stream_log::on() { boxon_gpu_vk::lock_waits() } else { [0; 2] };
         let traced = Traced::start(&job);
         let reading = boxon_gpu_vk::timeline::span("streaming: a request");
+        kept::current(job.lane, job.seq);
         let result = execute(&job.request);
         reading.end();
         walls_request(&job.request, &result, started);
@@ -2773,6 +2774,9 @@ pub(crate) mod kept {
     /// cap, then the oldest go).
     struct Rec {
         seq: u64,
+        /// The request's queue and its enqueue order there.
+        lane: u64,
+        enqueued: u64,
         len: usize,
         when: std::time::Instant,
         kind: Kind,
@@ -2786,6 +2790,19 @@ pub(crate) mod kept {
         cap: usize,
         longest: usize,
         seq: u64,
+        /// Overlapping requests of one queue that landed against their enqueue order (E3).
+        out_of_order: u64,
+        /// Overlapping requests of different queues (no order between them here).
+        cross_lane: u64,
+    }
+
+    thread_local! {
+        static CURRENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    /// The queue and enqueue order of the request this worker runs now (the ledger's records).
+    pub(super) fn current(lane: u64, seq: u64) {
+        CURRENT.with(|c| c.set((lane, seq)));
     }
 
     fn ledger() -> Option<&'static Mutex<Ledger>> {
@@ -2800,6 +2817,8 @@ pub(crate) mod kept {
                 cap: mib << 20,
                 longest: 0,
                 seq: 0,
+                out_of_order: 0,
+                cross_lane: 0,
             }))
         })
         .as_ref()
@@ -2828,9 +2847,38 @@ pub(crate) mod kept {
         let mut l = l.lock().unwrap_or_else(|p| p.into_inner());
         l.seq += 1;
         let seq = l.seq;
+        let (lane, enqueued) = CURRENT.with(|c| c.get());
+        // E3 (memory-architecture-study.md 3.5): an earlier-enqueued request of the same queue landing
+        // after a later one over shared bytes; and overlaps across queues.
+        let end = at + bytes.len();
+        let lo = at.saturating_sub(l.longest);
+        let (mut late, mut cross) = (None, 0u64);
+        for (&s, v) in l.by_start.range(lo..end) {
+            for r in v.iter().filter(|r| s + r.len > at) {
+                if r.lane != lane {
+                    cross += 1;
+                } else if r.enqueued > enqueued {
+                    late = Some((r.seq, r.enqueued, s, r.len));
+                }
+            }
+        }
+        l.cross_lane += cross;
+        if let Some((rseq, renq, rs, rlen)) = late {
+            l.out_of_order += 1;
+            let n = l.out_of_order;
+            if n <= 50 || n.is_power_of_two() {
+                tracing::warn!(n, lane, enqueued, at = format_args!("{at:#x}"), len = bytes.len(), later = rseq, later_enqueued = renq, later_at = format_args!("{rs:#x}"), later_len = rlen, "dstorage: a request landed after a later-enqueued request of its queue over the same bytes (E3)");
+            }
+        }
+        if cross > 0 {
+            let n = l.cross_lane;
+            if n <= 20 || (n.is_power_of_two() && n >= 1024) {
+                tracing::info!(n, lane, at = format_args!("{at:#x}"), len = bytes.len(), "dstorage: overlap with another queue's earlier request (E3)");
+            }
+        }
         l.bytes += blocks.len() * 4 + 64;
         l.longest = l.longest.max(bytes.len());
-        l.by_start.entry(at).or_default().push(Rec { seq, len: bytes.len(), when: std::time::Instant::now(), kind, blocks });
+        l.by_start.entry(at).or_default().push(Rec { seq, lane, enqueued, len: bytes.len(), when: std::time::Instant::now(), kind, blocks });
         l.order.push_back(at);
         while l.bytes > l.cap {
             let Some(old) = l.order.pop_front() else { break };
