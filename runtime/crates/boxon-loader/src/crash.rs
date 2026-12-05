@@ -603,13 +603,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         if let Some(note) = ADDRESS_NOTE.get() {
             let regs = [context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rbp,
                 context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15];
-            let mut pages: Vec<usize> = regs.iter().map(|&r| r as usize)
-                .filter(|&r| (1usize << 32..1usize << 40).contains(&r)).map(|r| r & !0xffff).collect();
-            pages.sort_unstable();
-            pages.dedup();
-            for page in pages {
-                if let Some(n) = note(page) {
-                    line(format!("  page {page:#x}: {n}"));
+            // Each distinct register value in the title range, not its page's start: the note's
+            // bytes and its DirectStorage comparison (`dstorage::kept`) are those the code read.
+            let mut at: Vec<usize> = regs.iter().map(|&r| r as usize)
+                .filter(|&r| (1usize << 32..1usize << 40).contains(&r)).collect();
+            at.sort_unstable();
+            at.dedup();
+            for a in at {
+                if let Some(n) = note(a) {
+                    line(format!("  at {a:#x} (page {:#x}): {n}", a & !0xffff));
                 }
             }
         }
