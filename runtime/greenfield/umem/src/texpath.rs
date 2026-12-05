@@ -89,6 +89,16 @@ pub struct Tex {
     pub first_refused: u64,
     /// Pages of its range the ledger did not know at its last fill (unledgered or holes).
     pub pages_unknown: u32,
+    /// Fills that cannot be made for its shape (`Prepared::Never`), and times it left the write
+    /// watch without a fill (nothing brings it back).
+    pub never: u32,
+    pub unwatched: u32,
+    /// Its last fill, and the end of a DirectStorage request over its pages that came after it and
+    /// that no later fill read (0: none): bytes that landed after the contents were taken.
+    pub fill_last: u64,
+    pub late_bytes: u64,
+    /// Why it went (`Gone`), 0 while alive.
+    pub gone_why: u8,
     /// The scene change it was made in (0: none).
     pub episode: u32,
 }
@@ -333,6 +343,23 @@ pub enum Put {
     Timer,
     /// Invalidated: the title's pages under it changed.
     Invalidated,
+    /// No fill can be made for its shape.
+    Never,
+    /// It left the write watch without a fill.
+    Unwatched,
+}
+
+/// Why a texture's image went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// The title destroyed the resource (or the placed texture was superseded).
+    Destroyed = 1,
+    /// Let go idle (nothing named it; the texture budget was over its line).
+    Idle = 2,
+    /// Let go because its source memory had been unmapped for a while.
+    SourceGone = 3,
+    /// Dropped because the title pages under it changed (to be made again when named).
+    Stale = 4,
 }
 
 /// A fill of texture `id` was recorded (`partial`: from the part of its memory that is mapped).
@@ -357,6 +384,7 @@ pub fn filled(id: u64, partial: bool) {
         if t.fill_first == 0 {
             t.fill_first = now;
         }
+        (t.fill_last, t.late_bytes) = (now, 0);
         if !partial && t.fill_full == 0 {
             t.fill_full = now;
             if t.published != 0 {
@@ -390,6 +418,8 @@ pub fn put(id: u64, what: Put) {
                 Put::Ring => t.ring_waits += 1,
                 Put::Timer => t.timer_retries += 1,
                 Put::Invalidated => t.invalidated += 1,
+                Put::Never => t.never += 1,
+                Put::Unwatched => t.unwatched += 1,
             }
         });
     }
@@ -450,15 +480,51 @@ pub fn completed(serial: u64) {
     }
 }
 
-/// Texture `id` went.
+/// Texture `id` went: the title destroyed it (after [`gone_as`], nothing more).
 pub fn gone(id: u64) {
+    gone_as(id, Gone::Destroyed);
+}
+
+/// The image of texture `id` went for this reason.
+pub fn gone_as(id: u64, why: Gone) {
     if on() {
         with(|s| {
             if let Some(i) = s.live.remove(&id) {
-                s.texs[i].gone = now_us();
+                (s.texs[i].gone, s.texs[i].gone_why) = (now_us(), why as u8);
             }
         });
     }
+}
+
+/// For each live texture that holds contents: the end of the last DirectStorage request over its
+/// pages that came after its last fill and was not read by a fill (the page-time entries a fill
+/// reads are consumed, so what is left is unread).
+fn late_bytes() {
+    let live: Vec<(usize, u64, u64, u64)> = with(|s| s.live.values().map(|&i| (i, &s.texs[i])).filter(|(_, t)| t.fill_last != 0 && t.len != 0).map(|(i, t)| (i, t.addr, t.len, t.fill_last)).collect());
+    if live.is_empty() {
+        return;
+    }
+    // The ledger is asked outside this module's lock.
+    let numbers: Vec<Vec<(u64, Option<u64>)>> = {
+        let l = crate::ledger::lock();
+        live.iter().map(|&(_, addr, len, _)| pages_of(addr, len).map(|a| (a, l.shown_at(a).map(|p| p.0))).collect()).collect()
+    };
+    with(|s| {
+        for (&(i, _, _, fill_last), pages) in live.iter().zip(&numbers) {
+            let mut late = 0;
+            for &(addr, number) in pages {
+                let done = number.and_then(|n| s.by_number.get(&n)).map_or(0, |t| t.done).max(s.by_addr.get(&addr).map_or(0, |t| t.done));
+                if done > fill_last {
+                    late = late.max(done);
+                }
+            }
+            if let Some(t) = s.texs.get_mut(i) {
+                if t.fill_last == fill_last {
+                    t.late_bytes = late;
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -552,12 +618,66 @@ fn report(s: &State) -> String {
         let sum = |f: fn(&Tex) -> u32| of.iter().map(|t| u64::from(f(t))).sum::<u64>();
         let _ = writeln!(o, "  waits: {} refused, {} budget, {} unnamed, {} ring, {} timer retries, {} invalidations", sum(|t| t.refused), sum(|t| t.budget_waits), sum(|t| t.unnamed_waits), sum(|t| t.ring_waits), sum(|t| t.timer_retries), sum(|t| t.invalidated));
     }
-    let _ = writeln!(o, "\n## Textures\nid\taddr\tlen\tin_place\tepisode\tds_enqueued\tds_started\tds_done\tpages\tmade\tfill_first\tfill_full\tpublished\tuse_submitted\tuse_done\tgone\tfills\tpartial\trefused\tbudget_waits\tunnamed_waits\tring_waits\ttimer_retries\tinvalidated\tfirst_refused\tfirst_budget_wait\tpages_unknown");
+    // Black or partial now: alive, a slot shows it, never whole (docs/xuma/texture-latency.md 6).
+    let now = now_us();
+    let cause = |t: &Tex| -> &'static str {
+        if t.never > 0 {
+            "no fill can be made for its shape"
+        } else if t.fill_first != 0 {
+            "partial fill never completed"
+        } else if t.refused > 0 && t.timer_retries == 0 && t.invalidated == 0 {
+            "fill refused (memory not there), no retry came"
+        } else if t.refused > 0 {
+            "fill refused (memory not there), retried without success"
+        } else if t.budget_waits > 0 {
+            "put off by the refresh budget, never filled"
+        } else if t.unwatched > 0 {
+            "left the write watch without a fill"
+        } else if t.ring_waits > 0 || t.unnamed_waits > 0 {
+            "put off (fill ring full or unnamed), never filled"
+        } else {
+            "no fill attempted"
+        }
+    };
+    let black: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.published != 0 && t.fill_full == 0 && !t.in_place).collect();
+    let _ = writeln!(o, "\n## Alive, shown by a slot and never whole (black or partial now): {}", black.len());
+    let mut by_cause: Vec<(&'static str, usize, u64)> = Vec::new();
+    for t in &black {
+        let (c, age) = (cause(t), now.saturating_sub(t.published));
+        match by_cause.iter_mut().find(|e| e.0 == c) {
+            Some(e) => (e.1, e.2) = (e.1 + 1, e.2.max(age)),
+            None => by_cause.push((c, 1, age)),
+        }
+    }
+    for (c, n, age) in by_cause {
+        let _ = writeln!(o, "{c}: {n} (shown so for up to {} ms)", ms(age));
+    }
+    let late: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.late_bytes != 0).collect();
+    let _ = writeln!(o, "\n## Alive with contents taken before the last DirectStorage request over their pages ended, and not filled again: {} ({} of them in place: the pages are the image, no fill is owed)", late.len(), late.iter().filter(|t| t.in_place).count());
+    for t in late.iter().filter(|t| !t.in_place).take(64) {
+        let _ = writeln!(o, "{:#x} at {:#x}+{:#x}: last fill {} ms, bytes landed {} ms ({} ms later), {} fills, {} invalidations", t.id, t.addr, t.len, ms(t.fill_last), ms(t.late_bytes), ms(t.late_bytes - t.fill_last), t.fills, t.invalidated);
+    }
+    let went = |why: Gone| s.texs.iter().filter(|t| t.gone_why == why as u8).count();
+    // The last record of each id: an image that went was made again if a later record has its id.
+    let last: HashMap<u64, usize> = s.texs.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let again = |why: Gone| s.texs.iter().enumerate().filter(|(i, t)| t.gone_why == why as u8 && last.get(&t.id).is_some_and(|l| l > i)).count();
+    let _ = writeln!(
+        o,
+        "\n## Images gone: {} destroyed by the title; {} let go idle ({} made again); {} let go with their source unmapped ({} made again); {} dropped as their pages changed ({} made again)",
+        went(Gone::Destroyed),
+        went(Gone::Idle),
+        again(Gone::Idle),
+        went(Gone::SourceGone),
+        again(Gone::SourceGone),
+        went(Gone::Stale),
+        again(Gone::Stale)
+    );
+    let _ = writeln!(o, "\n## Textures\nid\taddr\tlen\tin_place\tepisode\tds_enqueued\tds_started\tds_done\tpages\tmade\tfill_first\tfill_full\tpublished\tuse_submitted\tuse_done\tgone\tfills\tpartial\trefused\tbudget_waits\tunnamed_waits\tring_waits\ttimer_retries\tinvalidated\tfirst_refused\tfirst_budget_wait\tpages_unknown\tnever\tunwatched\tfill_last\tlate_bytes\tgone_why");
     for t in &s.texs {
         let m = |us: u64| if us == 0 { "-".to_owned() } else { ms(us) };
         let _ = writeln!(
             o,
-            "{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             t.id,
             t.addr,
             t.len,
@@ -584,7 +704,12 @@ fn report(s: &State) -> String {
             t.invalidated,
             m(t.first_refused),
             m(t.first_budget_wait),
-            t.pages_unknown
+            t.pages_unknown,
+            t.never,
+            t.unwatched,
+            m(t.fill_last),
+            m(t.late_bytes),
+            t.gone_why
         );
     }
     o
@@ -597,6 +722,7 @@ pub fn summary() -> Option<String> {
     if !on() {
         return None;
     }
+    late_bytes();
     let (line, text) = with(|s| {
         if s.texs.len() == s.reported && s.await_done.is_empty() {
             return (None, None);

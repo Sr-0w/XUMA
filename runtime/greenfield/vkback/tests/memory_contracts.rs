@@ -566,12 +566,12 @@ fn t5_in_place_image_across_a_remap() {
     assert_eq!(unknown_now, unknown, "T5: a registration over unknown pages (rule 32)");
 }
 
-/// T5, the page recycler's order (console-semantics.md 1): the title shows P at its new address B
-/// **before** it unmaps the old address A. No unmap has happened when the Execute comes, yet P has
-/// a new user: the image over P at A must be gone before this Execute's work. (An unmap-driven rule
-/// would keep it.)
+/// T5, aliases (console-semantics.md 1; the title's queue-ordered page-mapping copies): the title
+/// shows page P at a second address B while A still shows it. The image over P at A is what A
+/// shows: it stays, through the alias being made and removed (vk149: a rule that dropped it there
+/// dropped and declined in-place images every frame). It goes when A itself is unmapped.
 #[test]
-fn t5_in_place_image_when_its_page_is_shown_elsewhere() {
+fn t5_in_place_image_keeps_through_an_alias_of_its_page() {
     let mut r = rig();
     if !r.mem.supports_host_alias() {
         panic!("T5: no host alias");
@@ -590,17 +590,25 @@ fn t5_in_place_image_when_its_page_is_shown_elsewhere() {
         r.end();
         return;
     }
-    let v = r.execute(|_| {});
-    r.wait(v);
-    assert_eq!(r.be().in_place_images(), 1, "an Execute with no change keeps the image");
+    let mut seen = Vec::new();
     title.map(b, 0); // the alias: P at B too
     let v = r.execute(|_| {});
     r.wait(v);
-    let (left, acted) = (r.be().in_place_images(), r.be().derived_acted());
+    seen.push(r.be().in_place_images());
+    title.unmap(b);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    seen.push(r.be().in_place_images());
+    title.map(b, 0);
+    title.unmap(a); // the title's own address goes: the image with it
+    let v = r.execute(|_| {});
+    r.wait(v);
+    seen.push(r.be().in_place_images());
+    let acted = r.be().derived_acted();
     let use_after_now = umem::loud::count(USE_AFTER);
     title.end();
     r.end();
-    assert_eq!((left, acted[0]), (0, 1), "T5 (C0, console-semantics.md 1): the image over a page the title showed at a new address was kept past the next Execute (images in place left, dropped)");
+    assert_eq!((seen, acted[0]), (vec![1, 1, 0], 1), "T5 (C1, C5): images in place after the alias was made, after it was removed, after the image's own address was unmapped; images dropped");
     assert_eq!(use_after_now, use_after, "T5: an invalidated object was used (rule 32)");
 }
 
@@ -709,15 +717,13 @@ fn t6_derived_objects_follow_the_stream_position() {
     // The title: A shows P2 from now on.
     title.unmap(canon);
     title.map(a, 1);
-    // E2: the texture is named again (a slot of it is resolved again, `superseded`): made alive
-    // where the image over P1 went.
-    let seq = r.event();
-    let info = ResourceInfo { desc: Some(r.textures.lock().unwrap()[&TEX].0), address: Some(a as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
+    // E2: the image over P1 goes at the Execute; the list names the texture, which is made again
+    // over the pages there now (the resource is the title's and lives on).
+    r.event();
     let last = {
         let be = r.be();
         be.derived_reach();
         let dropped = be.in_place_images() == 0;
-        be.create_object(&Object { id: TEX, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
         be.begin_list(LIST, ALLOCATOR, 0);
         reads(be, 2);
         be.end_list(LIST);

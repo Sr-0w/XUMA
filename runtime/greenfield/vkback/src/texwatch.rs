@@ -102,6 +102,8 @@ pub struct TexWatch {
     pub refresh_us: u64,
     pub refresh_bytes: u64,
     pub in_refresh: bool,
+    /// The last texture a refresh took in its turn (`refresh_order`: the next one goes on after it).
+    pub refresh_cursor: u64,
     /// Pending `UNDEFINED -> GENERAL` image transitions and clears queued for the setup command buffer.
     pub pending_img_barriers: Vec<(vk::Image, vk::ImageSubresourceRange)>,
     pub pending_img_clears: Vec<(vk::Image, vk::ImageSubresourceRange, bool)>,
@@ -145,6 +147,15 @@ pub enum Stale {
 /// boxon-gpu-vk's `PARTIAL_EVERY` (texture.rs: 30). A write report brings it to the next present
 /// (`Backoff::hurry`, boxon-gpu-vk's `BOXON_PARTIAL_WRITTEN=1`).
 pub const PARTIAL_EVERY: u64 = 30;
+
+/// The order in which a refresh takes the dirty textures a slot names (`ids`, with their forced
+/// flag): those never filled first (a slot shows them empty), then by id from the one after
+/// `cursor` (where the last refresh stopped) round to it. The per-present budget cuts the list, and
+/// the dirty set comes in id order: without the turn, textures written every frame took the budget
+/// every present and the ones behind them waited for as long as that lasted.
+pub fn refresh_order(ids: &mut [(u64, bool)], cursor: u64, never_filled: impl Fn(u64) -> bool) {
+    ids.sort_by_key(|&(id, _)| (!never_filled(id), id <= cursor, id));
+}
 
 fn pages(start: u64, len: u64) -> std::ops::Range<u64> {
     start / PAGE..(start + len.max(1)).div_ceil(PAGE)
@@ -707,6 +718,25 @@ mod tests {
         w.filled(1);
         assert_eq!(w.stale_report().1, [0, 0, 0]);
         assert_eq!(w.partial_fills, 2);
+    }
+
+    #[test]
+    fn a_refresh_takes_the_never_filled_first_and_then_its_turn() {
+        let mut ids: Vec<(u64, bool)> = [3, 5, 8, 13, 21].iter().map(|&i| (i, false)).collect();
+        // The last refresh stopped at 8 (the budget was spent); 5 was never filled.
+        refresh_order(&mut ids, 8, |id| id == 5);
+        assert_eq!(ids.iter().map(|i| i.0).collect::<Vec<_>>(), vec![5, 13, 21, 3, 8]);
+        // No texture is passed over for ever: with the cursor moving to where each refresh stops,
+        // every id comes first within one round.
+        let mut first = std::collections::BTreeSet::new();
+        let mut cursor = 0;
+        for _ in 0..5 {
+            let mut ids: Vec<(u64, bool)> = [3, 5, 8, 13, 21].iter().map(|&i| (i, false)).collect();
+            refresh_order(&mut ids, cursor, |_| false);
+            first.insert(ids[0].0);
+            cursor = ids[0].0; // a budget of one texture a present
+        }
+        assert_eq!(first.len(), 5);
     }
 
     #[test]

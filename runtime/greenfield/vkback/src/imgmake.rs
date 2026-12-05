@@ -354,11 +354,33 @@ impl VulkanBackend {
             self.write_null_slot(s);
             self.superseded.push(heap + u64::from(s) * 32);
         }
+        self.note(why, || format!("id {id:#x}"));
+        umem::texpath::gone_as(id, umem::texpath::Gone::Stale);
         if let Some(key) = self.placed_keys.remove(&id) {
+            // A placed texture: its key is forgotten; the slot read again makes a new one.
             self.placed_ids.remove(&key);
             self.placed_at.remove(&(key.0, id));
+            self.destroy_object(id);
+            return;
         }
-        self.note(why, || format!("id {id:#x}"));
-        self.destroy_object(id);
+        // The title's resource lives on: only our image of it goes. It stays a texture to make
+        // (`lazy`, as one let go idle), so that the slot read again, or a copy that names it, makes
+        // it over the pages there then. `destroy_object` forgot the resource for good here until
+        // 2026-12-06: the live loop makes an object once, at its creation event, so nothing made
+        // it again and its slots read null from then on (docs/xuma/texture-latency.md 6).
+        let Some(img) = self.images.remove(&id) else { return };
+        let key = self.tex_key_of(id);
+        self.lazy.insert(id, (img.desc, key));
+        self.unnamed.remove(&id);
+        let views = self.take_views(img.image);
+        self.retire_image(img, views, "image dropped as its title pages changed while descriptors show it");
+        if self.texw.watched(id) {
+            self.texw.remove(id);
+            self.texw.publish();
+        }
+        self.tex_keys.remove(&id);
+        self.fill_info.remove(&id);
+        self.texback_drop_job(id);
+        self.derived_texture_gone(id);
     }
 }

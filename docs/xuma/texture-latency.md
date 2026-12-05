@@ -119,3 +119,33 @@ Run with `XUMA_TEXPATH=1` and read `texpath.txt`:
   with stage 1-3 to see whether the bytes were late (the title's streaming) or the fill was;
 * stages 1-2 large: DirectStorage (workers, the 1.5 s polls above);
 * many `invalidated` per texture with as many fills: the whole-texture refill per arriving page.
+
+## 6. Black textures: the paths found in the code (2026-12-06)
+
+A black texture is the latency problem at its limit: a slot shows an image whose contents never
+came. Found by reading the code; **none is confirmed by a run yet**. "Instrument" says what
+`texpath.txt` shows for it (section "Alive, shown by a slot and never whole", by cause; the per-texture
+columns).
+
+| # | Path | Lasts | Instrument |
+|---|---|---|---|
+| 1 | **An object texture dropped by the renderer is never made again.** `drop_stale_texture` (in-place images whose pages changed, since pass C; copies standing in for one, M4) ended in `destroy_object`. The live loop makes an object once, at its creation event (`Live::known`), so nothing made it again: its slots read null from then on. The water's linear maps are such textures. | for ever | `gone_why` 4 ("dropped as their pages changed") and "made again" in the "Images gone" line. **Fixed here**: the image goes, the texture stays one to make (`lazy`), as when let go idle |
+| 2 | **Images in place dropped and declined in a loop** (M4 only). The registry invalidated the objects over a page when the page was shown at another address; the title aliases pages every frame (queue-ordered page-mapping copies). In-place images were dropped (6,536 in vk149), then declined as "pending", made as copies, dropped again. With path 1, every one that was an object texture stayed black. | every frame | `invalidated` per texture, `gone_why` 4. **Fixed here**: objects follow their own addresses, and a page mapped again at the same address is no change (memory-derived.md 1) |
+| 3 | **Starvation in the refresh.** The dirty set comes in id order and the per-present budget (4 ms, 64 MiB) cuts the list; the rest is put back. Textures written every frame take the budget every present, and the ones behind them (higher ids: the newest textures) wait for as long as that lasts. More refills (M4: 46,124 in vk149) mean more starvation. | as long as the load lasts | `budget_waits` high with `fill_full` empty; cause "put off by the refresh budget, never filled". **Fixed here**: never-filled textures first, then a turn that goes on where the last refresh stopped (`texwatch::refresh_order`) |
+| 4 | A refused first fill (memory not there) whose retry does not come: the texture left the write watch (`refresh_dirty` finds it without a key or without an image and removes its watch; `upload` returned without a key for a cause that is not `NotNow`). Nothing brings it back. | for ever | cause "left the write watch without a fill" (`unwatched`), added here |
+| 5 | A shape the GPU fill does not take (`Prepared::Never`: detile runs refused by the layout, runs past 4 GiB, no detile pass): cleared, never filled, a note in the log. | for ever | cause "no fill can be made for its shape" (`never`), added here |
+| 6 | A partial fill never completed: zeros for the pages not mapped; completed when a write or a page is reported, else every 30 presents (`PARTIAL_EVERY`), skipped while no more of it is mapped. For memory the ledger does not know, a page that arrives without a write report waits for the timer; if the texture is unnamed meanwhile it is deferred. | until its pages are reported | cause "partial fill never completed"; `pages_unknown` tells whether the ledger knew its pages |
+| 7 | Contents taken before the DirectStorage bytes landed, and no refill: the fill read the pages, the request ended later, and the write note did not mark the texture (not watched any more: `gpu_wrote` removed it; or the note named an address where the page was not shown yet and the later map was not reported). | for ever | section "Alive with contents taken before the last DirectStorage request over their pages ended" (`late_bytes`), added here |
+| 8 | A slot left null whose retry is dropped: `retry_dropped` ("slot to write again is no longer readable title memory", "names a destroyed resource"). | for ever | not in the instrument (slots are not textures); the notes are counted in the run log |
+| 9 | Evictions: `let_go_idle` (unnamed 4 frames and 1.5-5 s over the budget line) and `free_gone` (source unmapped 6 s) keep the texture in `lazy`; it is made and filled again when a slot names it. Black only for the time of that fill, unless path 3 or 4 follows. | one fill | `gone_why` 2 and 3 and "made again" |
+| 10 | An image in place over pages not written yet shows what the pages hold; the bytes are visible when they land. | until the bytes land | `late_bytes` on an in-place texture (no fill is owed) |
+
+What vk150's report (made before these additions) can tell: paths 3 and 6 (budget waits, partial
+fills, refusals and timer retries per texture, never whole), and how many invalidations each texture
+took. Not paths 1, 4, 5, 7 and 9: the columns `never`, `unwatched`, `late_bytes`, `gone_why` and the
+"black now" section come with this change.
+
+Not fixed here, by design of this stage: paths 4-8. Each needs its measurement first; none is to be
+fixed by a preload, a delay or a systematic refresh. For path 4 the fix is that a texture whose fill
+is owed never leaves the watch; for 6 and 7 that the copy follows its pages' generation and the
+request's completion (ledger and lease, M3), not a write note by address.

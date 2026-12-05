@@ -211,6 +211,9 @@ impl VulkanBackend {
                         self.note(what, || format!("{id:#x}: {}x{} fmt {} {:?}", d.width, d.height, d.format, info.source));
                         // Not now (part of its memory is not there yet): watched all the same and tried
                         // again (`refresh_dirty`), over the parts umem holds; without contents until then.
+                        if matches!(prepared, Prepared::Never) {
+                            umem::texpath::put(id, umem::texpath::Put::Never);
+                        }
                         if let Prepared::NotNow(held) = prepared {
                             umem::texpath::put(id, umem::texpath::Put::Refused);
                             if self.texw.watched(id) {
