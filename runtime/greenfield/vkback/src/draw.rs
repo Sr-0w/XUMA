@@ -46,6 +46,19 @@ impl crate::VulkanBackend {
         for (i, (c, slot)) in tr.roots.iter().enumerate() {
             let va = match (*c, *slot) {
                 ('s', 255) => self.strides.as_ref().map(|b| b.addr),
+                // Pass E: a lifted ray query's top level (hwrt.rs): the host structure of the console
+                // structure whose address the title's table holds there (the empty one until built).
+                ('s', s) if let Some(&(_, table, dword)) = tr.tlas.iter().find(|t| t.0 == s) => {
+                    let t = self.rec.root_table(stage, table).unwrap_or(0);
+                    let console = if t == 0 { 0 } else { self.view_addr.get(t + u64::from(dword) * 4) };
+                    match self.hwrt_tlas_address(console) {
+                        Some(a) => Some(a),
+                        None => {
+                            self.fail("ray query without hardware RT: its top level is address 0", || format!("s{s} table {table} dword {dword}"));
+                            None
+                        }
+                    }
+                }
                 _ => match self.rec.root_view(stage, *slot) {
                     Some(a) if *c == 'u' && { crate::cpuwrites::note(self.rec.cur_pipeline, a, 1, b'r'); false } => None,
                     Some(a) => match self.tm.as_ref().and_then(|t| t.device_address(a)) {

@@ -630,6 +630,12 @@ impl Live {
                 self.be.pf_count("execpar: fallback: res/pipe (count only)");
                 return None;
             }
+            // Pass E: a pipeline with lifted ray queries takes its top level from the hardware RT
+            // manager (`draw.rs` `push_one`), which the parallel recorders do not see: serial.
+            if self.be.built.get(&p).is_some_and(|b| b.trs.iter().any(|t| !t.tlas.is_empty())) {
+                self.be.pf_count("execpar: fallback: ray queries (count only)");
+                return None;
+            }
             if flags != 0 {
                 let Some(built) = self.be.built.get(&p) else {
                     self.be.pf_count("execpar: fallback: res/pipe (count only)");

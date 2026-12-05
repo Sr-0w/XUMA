@@ -49,6 +49,12 @@ pub struct Translated {
     /// (translate-dir's meta `kept_per_lane`, boxon-vkshader `HostShader::kept_per_lane`): counted
     /// when a pipeline is made with it (lib.rs, rule 32).
     pub kept_per_lane: Option<String>,
+    /// Pass E (`BOXON_HW_RT=1`): root acceleration-structure slots of lifted ray queries
+    /// (translate-dir's meta `ray_queries.tlas`, boxon-vkshader `RayQueries::tlas_srvs`):
+    /// `(tlas_root_slot, table_root_slot, table_dword)`. The TLAS slot is an 's' root; its push-block
+    /// address is the host top level of the console structure whose address is in the descriptor at
+    /// that dword of that table (`draw.rs` `push_one`).
+    pub tlas: Vec<(u32, u32, u32)>,
 }
 
 /// A program's wave sizes as dxil-spirv reports them (dxil-probe's `wave` and `hwave`, from
@@ -84,6 +90,16 @@ impl Waves {
     fn keep_in_meta(self, meta: &mut serde_json::Value) {
         meta["waves"] = serde_json::json!({ "wave": [self.min, self.max, self.preferred], "hwave": [self.heuristic_min, self.heuristic_max] });
     }
+}
+
+/// Pass E: the meta's `ray_queries.tlas` rows (none for a translation without lifted queries).
+fn tlas_of(meta: &serde_json::Value) -> Vec<(u32, u32, u32)> {
+    meta["ray_queries"]["tlas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r[0].as_u64()? as u32, r[1].as_u64()? as u32, r[2].as_u64()? as u32)))
+        .collect()
 }
 
 /// Push block base (words) of a console stage.
@@ -232,7 +248,7 @@ fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
             })
             .collect()
     });
-    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned) })
+    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned), tlas: tlas_of(&meta) })
 }
 
 /// The static samplers of a translation's meta (s0, s1, ... as translate-dir lists them).
