@@ -163,6 +163,8 @@ struct ListOut {
     clamp_tags: Vec<(u64, u64)>,
     note_agg: Vec<(&'static str, u64, String)>,
     fails: Vec<(&'static str, String)>,
+    /// The material tracker's captured ops, resolved in list order at the merge.
+    mt: Vec<crate::mattrack::Capture>,
 }
 
 pub(super) enum SlotPre {
@@ -420,8 +422,6 @@ impl Live {
             && (!self.be.marks_on || self.be.marks.len() >= MK_CAP as usize)
             && self.be.ts_n >= TS_CAP
             && self.be.watch.is_none()
-            // The material tracker sees draws recorded by the renderer (mattrack.rs).
-            && !umem::mattrack::on()
             && self.be.msdebug.is_none()
             && self.be.probe.is_none()
             && self.be.pending.is_empty()
@@ -1272,6 +1272,9 @@ impl Live {
                 self.be.ended.push(vcb);
             }
             self.be.draws += out.draws;
+            for c in out.mt.drain(..) {
+                self.be.mattrack_resolve(c);
+            }
             self.be.dispatches += out.dispatches;
             self.be.indirects += out.indirects;
             self.be.exact_copies += out.exact_copies;

@@ -175,7 +175,7 @@ Nothing below has been measured in a run. These are estimates from the code.
 | Mode | Per draw | Per present | Other |
 |---|---|---|---|
 | **Off** (default) | One `OnceLock<bool>` load at each of 4 hooks (`mattrack_call`, `mattrack_slots`, `op_of`, `mattrack_op`) | One load | None. The `FLAT_PAST` buffer grows by 256 KiB + 16 bytes (host-visible, always, like the page-usage bitmaps before it) |
-| **Light** | Copy of the call's slot reads; footprint learning (a linear search over at most 512 entries per read); one `slot_index` + `slot_img` + `images` lookup per footprint image entry; the ledger lock once per *new* page per present; one hash entry for the occurrence; a `Draw` pushed | One mutex for the whole frame's draws; classification at a few hash operations per bound texture; the report every 120 presents (O(sites + textures), written to disk) | **Parallel list recording is turned off** (`execpar` gate): the worker threads record draws without the renderer's `draw_call`. This costs the CPU time the parallel recording saves. A light run is a diagnostic run, not a measurement run. Estimate: 1-3 µs per draw, so 10-30 ms per frame at 10k draws. Not measured. |
+| **Light** | Copy of the call's slot reads; footprint learning (a linear search over at most 512 entries per read); one `slot_index` + `slot_img` + `images` lookup per footprint image entry; the ledger lock once per *new* page per present; one hash entry for the occurrence; a `Draw` pushed | One mutex for the whole frame's draws; classification at a few hash operations per bound texture; the report every 120 presents (O(sites + textures), written to disk) | Parallel list recording stays on: each worker captures its ops (a few vectors per op, `mattrack::capture`) and the renderer resolves them in list order at the merge, after the Execute's slots are written (what the submission reads). The resolve runs on the renderer thread, so its cost is not spread over the workers. A light run is a diagnostic run, not a measurement run. Estimate: 1-3 µs per draw on the renderer thread, so 10-30 ms per frame at 10k draws. Not measured. |
 | **Deep** (target) | Light, plus `deep_match` per draw and one formatted line per matching draw | Light | Lines bounded at 65,536 |
 | **Level 3, `XUMA_MATTRACK_SPV=1`** | GPU: per texel read, `waveIsFirstLane` (+ `waveReadLaneFirst` for a lane-varying index) and one `atomicOr` per wave and distinct index, on the host-visible `FLAT_PAST` buffer (PCIe atomics, as `BOXON_PAGE_USAGE` does) | Host: a 256 KiB scan and clear of the bitmap | **Re-bake**. Expected heavy in texture-bound passes (an atomic per wave per sample instruction). For diagnostic runs only; never measure frame time with it |
 | **Level 3, `=2`** | Level 1, plus a load of the watch word per marking lane, and on a hit an atomic add and a store | Watch read and re-armed | Re-bake (another translation key) |
@@ -264,9 +264,7 @@ emits.
 
 ## 10. Open questions and requests
 
-1. **To the lead (integration).** The execpar gate turns parallel list recording off when the
-   tracker is on. The alternative is to give the worker (`execworker.rs`) the same hook: it has a
-   snapshot of `slot_img` and the pipelines. That is a larger change to a hot file; say if wanted.
+1. **Done (lead, 2026-12-05).** The parallel list recorder is hooked (`execworker.rs` captures, `execpar.rs` resolves at the merge): the light mode no longer turns parallel recording off.
 2. **To the ledger's owner.** Commit regions in the ledger (memory-derived.md request 3). Until
    then, geometry in the title's virtual allocations is identified by address. The run line counts
    how often.
