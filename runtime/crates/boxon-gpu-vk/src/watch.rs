@@ -1825,7 +1825,7 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    live_note(at, len);
+    live_note_exact(at, len);
     // A placed texture there changes with no descriptor written.
 }
 
@@ -1923,7 +1923,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         return;
     }
     // vkback refills what it took from there, whatever the D3D12 path does.
-    live_note(at, len);
+    live_note_exact(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2187,7 +2187,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     // What vkback filled from there is stale.
-    live_note(at, len);
+    live_note_exact(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -2198,7 +2198,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     // What vkback filled from there is stale.
-    live_note(at, len);
+    live_note_exact(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -2317,8 +2317,8 @@ pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
-use live::{live_note, live_reopen};
-pub(crate) use live::{live_guard, live_take_written};
+use live::{live_note, live_note_exact, live_reopen};
+pub(crate) use live::{live_guard, live_take_exact, live_take_written};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.

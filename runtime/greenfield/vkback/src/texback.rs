@@ -277,6 +277,13 @@ mod tests {
     use frame::texture::{Source, TexKey, TextureInfo};
 
     #[test]
+    fn xor_depth_stays_host_rendered() {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 40, samples: 1, quality: 0, layout: 0x100 | 27, flags: 2 };
+        let info = TextureInfo::build(TexKey::Object(0x77e5_e3e0), desc, Some(0x1_0000_0000), None, 1).expect("texture info");
+        assert!(matches!(info.source, Source::None(_)), "{:?}", info.source);
+    }
+
+    #[test]
     fn kinds_are_the_water_maps() {
         let d = |width, height, format| ResourceDesc { dimension: 3, alignment: 0, width, height, depth_or_array: 1, mips: 1, format, samples: 1, quality: 0, layout: 0, flags: 4 };
         assert!(wanted(&d(256, 256, 41)));
@@ -290,7 +297,8 @@ mod tests {
         for (format, layout, flags) in [(41, 0x100 | 27, 4), (41, 0, 1 | 4), (16, 0x100 | 27, 4)] {
             let desc = ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format, samples: 1, quality: 0, layout, flags };
             let info = TextureInfo::build(TexKey::Object(0x77e5_e3e0), desc, Some(0x1_0000_0000), None, 1).expect("texture info");
-            assert!(matches!(info.source, Source::None(_)), "XOR GPU-written target must not stage CPU bytes in fill.rs: {:?}", info.source);
+            // CONTRACTS.md C1: a colour/UAV texture the GPU writes starts from its title memory.
+            assert!(matches!(info.source, Source::TitleMemory { address: 0x1_0000_0000, .. }), "XOR GPU-written colour/UAV starts from title memory: {:?}", info.source);
             let (addr, tiled_bytes) = texback_destination(&info).expect("XOR UAV texture still has title memory address");
             assert_eq!(addr, 0x1_0000_0000);
             let runs = info.detile_runs().expect("SW_64KB_R_X detile runs");

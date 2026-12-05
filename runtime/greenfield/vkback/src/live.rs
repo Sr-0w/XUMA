@@ -505,7 +505,13 @@ impl Live {
 
     fn event_inner(&mut self, e: Event<'_>) {
         if e.kind == vicrec::event::WRITTEN {
-            self.be.title_written(&crate::texwatch::parse_written(e.payload));
+            let all = crate::texwatch::parse_written_flagged(e.payload);
+            let plain: Vec<(u64, u64)> = all.iter().filter(|r| !r.2).map(|r| (r.0, r.1)).collect();
+            let exact: Vec<(u64, u64)> = all.iter().filter(|r| r.2).map(|r| (r.0, r.1)).collect();
+            self.be.title_written(&plain);
+            if !exact.is_empty() {
+                self.be.title_written_exact(&exact);
+            }
             return;
         }
         match e.parse() {

@@ -50,6 +50,26 @@ fn live_written() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The exact ranges among them: written by the kernel, DirectStorage or a remapping, byte for byte
+/// (not a guarded block a fault opened). vkback refills GPU-written textures only from these
+/// (CONTRACTS.md C1/C3: a texture the GPU writes is refilled when the title writes its memory, and
+/// only where it did).
+static LIVE_EXACT: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Notes `[at, at + len)` written byte for byte (see [`LIVE_EXACT`]).
+pub(super) fn live_note_exact(at: usize, len: usize) {
+    if len == 0 || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    LIVE_EXACT.lock().unwrap_or_else(|e| e.into_inner()).push((at, at.saturating_add(len)));
+    live_note(at, len);
+}
+
+/// The exact ranges noted since the last call (sent with the batch's WRITTEN event, flagged).
+pub(crate) fn live_take_exact() -> Vec<(usize, usize)> {
+    std::mem::take(&mut *LIVE_EXACT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 static LIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn live() -> std::sync::MutexGuard<'static, LiveGuards> {

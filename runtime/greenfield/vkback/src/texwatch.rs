@@ -48,6 +48,13 @@ struct Entry {
 
 #[derive(Default)]
 pub struct TexWatch {
+    /// Textures the GPU writes (render targets, UAVs): refilled only from exact writes of their
+    /// memory ([`TexWatch::written_exact`]), never from a guarded block (a page-granular fault could
+    /// undo GPU results not yet in title memory). CONTRACTS.md C1/C3.
+    pub exact_only: std::collections::HashSet<u64>,
+    /// GPU-written textures marked by exact writes (counter: the title writing what the GPU uses,
+    /// e.g. a streamed initial state).
+    pub exact_refills: u64,
     by_title: HashMap<u64, Vec<u64>>,
     by_dev: HashMap<u64, Vec<u64>>,
     of: HashMap<u64, Entry>,
@@ -207,6 +214,7 @@ impl TexWatch {
             unlink(&mut self.by_dev, a, n, id);
         }
         self.dirty.remove(&id);
+        self.exact_only.remove(&id);
         self.deferred.remove(&id);
         self.forced.remove(&id);
         self.retry.done(id);
@@ -353,7 +361,8 @@ impl TexWatch {
             self.reports.0 += 1;
             for p in pages(start, len) {
                 if let Some(v) = self.by_title.get(&p) {
-                    self.dirty.extend(v.iter().copied());
+                    let ex = &self.exact_only;
+                    self.dirty.extend(v.iter().copied().filter(|id| !ex.contains(id)));
                     if !self.timer.is_empty() {
                         for id in v {
                             self.timer.remove(id);
@@ -375,7 +384,8 @@ impl TexWatch {
                 let n = remaining.max(1).min(start + len - at);
                 for p in pages(dev, n) {
                     if let Some(v) = self.by_dev.get(&p) {
-                        self.dirty.extend(v.iter().copied());
+                        let ex = &self.exact_only;
+                        self.dirty.extend(v.iter().copied().filter(|id| !ex.contains(id)));
                         if !self.timer.is_empty() {
                             for id in v {
                                 self.timer.remove(id);
@@ -389,6 +399,42 @@ impl TexWatch {
         }
         let n = self.dirty.len() - before;
         self.reports.1 += n as u64;
+        n
+    }
+
+    /// Exact writes (`vicrec::event::WRITTEN_EXACT`): marks the [`TexWatch::exact_only`] textures
+    /// whose memory (title range, or a backing range through `locate`) they overlap byte for byte.
+    /// Returns how many were marked.
+    pub fn written_exact(&mut self, ranges: &[(u64, u64)], locate: impl Fn(u64) -> Option<(u64, u64)>) -> usize {
+        if self.exact_only.is_empty() {
+            return 0;
+        }
+        let overlaps = |a: u64, n: u64, r: (u64, u64)| a < r.0 + r.1 && r.0 < a + n;
+        let mut hit = vec![];
+        for &(start, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            for p in pages(start, len) {
+                for id in self.by_title.get(&p).into_iter().flatten() {
+                    if self.exact_only.contains(id) && self.of.get(id).is_some_and(|e| overlaps(start, len, e.title)) {
+                        hit.push(*id);
+                    }
+                }
+            }
+            if let Some((dev, _)) = locate(start) {
+                for p in pages(dev, len) {
+                    for id in self.by_dev.get(&p).into_iter().flatten() {
+                        if self.exact_only.contains(id) && self.of.get(id).is_some_and(|e| e.dev.iter().any(|&r| overlaps(dev, len, r))) {
+                            hit.push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        let n = hit.len();
+        self.exact_refills += n as u64;
+        self.dirty.extend(hit);
         n
     }
 
@@ -499,7 +545,17 @@ impl TexWatch {
 
 /// Parses a `WRITTEN` event's payload: (address u64, length u64) pairs.
 pub fn parse_written(p: &[u8]) -> Vec<(u64, u64)> {
-    p.chunks_exact(16).map(|c| (u64::from_le_bytes(c[..8].try_into().unwrap()), u64::from_le_bytes(c[8..].try_into().unwrap()))).collect()
+    parse_written_flagged(p).into_iter().filter(|r| !r.2).map(|(a, n, _)| (a, n)).collect()
+}
+
+/// The pairs with their exactness (`vicrec::event::WRITTEN_EXACT` on the length).
+pub fn parse_written_flagged(p: &[u8]) -> Vec<(u64, u64, bool)> {
+    p.chunks_exact(16)
+        .map(|c| {
+            let n = u64::from_le_bytes(c[8..].try_into().unwrap());
+            (u64::from_le_bytes(c[..8].try_into().unwrap()), n & !vicrec::event::WRITTEN_EXACT, n & vicrec::event::WRITTEN_EXACT != 0)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -574,6 +630,32 @@ mod tests {
         assert!(w.take_dirty().is_empty());
         assert_eq!(w.put_off, (2, 1, 1));
         assert_eq!(w.refused_now(), 0);
+    }
+
+    /// CONTRACTS.md C1/C3: a GPU-written texture is refilled by exact title writes over its bytes,
+    /// never by a guarded block nor an exact write elsewhere in the same page; the flags travel in
+    /// the WRITTEN payload.
+    #[test]
+    fn gpu_written_textures_refill_only_from_exact_overlapping_writes() {
+        let mut w = TexWatch::default();
+        w.add(1, (0x10_0000, 0x8000), vec![]);
+        w.exact_only.insert(1);
+        w.add(2, (0x10_8000, 0x8000), vec![]);
+        // A guarded block over both: only the ordinary texture.
+        w.written(&[(0x10_0000, PAGE)], |_| None);
+        assert_eq!(w.take_dirty(), vec![2]);
+        // Exact, same 64 KiB page, not over texture 1's bytes: nothing.
+        assert_eq!(w.written_exact(&[(0x10_9000, 0x100)], |_| None), 0);
+        // Exact over texture 1: marked.
+        assert_eq!(w.written_exact(&[(0x10_7ff0, 0x20)], |_| None), 1);
+        assert_eq!(w.take_dirty(), vec![1]);
+        let mut p = vec![];
+        for (a, n) in [(5u64, 6u64), (7, 8 | vicrec::event::WRITTEN_EXACT)] {
+            p.extend_from_slice(&a.to_le_bytes());
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        assert_eq!(parse_written_flagged(&p), vec![(5, 6, false), (7, 8, true)]);
+        assert_eq!(parse_written(&p), vec![(5, 6)]);
     }
 
     #[test]

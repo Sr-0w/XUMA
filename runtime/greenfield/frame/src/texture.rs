@@ -121,7 +121,6 @@ pub struct TextureInfo {
 }
 
 /// Resource flags the GPU writes through: render target, depth stencil, unordered access.
-const GPU_WRITTEN: u32 = 1 | 2 | 4;
 
 fn swizzle_of(desc: &ResourceDesc) -> Option<Swizzle> {
     const RENDER_TARGET: u32 = 1;
@@ -199,7 +198,11 @@ impl TextureInfo {
                 // from title memory, as `boxon-gpu` (`staging`: "host
                 // render targets never stage title data"). The others are filled like any swizzled
                 // texture where the layout has an address equation (`SW_64KB_R_X`, tiling.rs).
-                (Tiling::Xor(_), _, _) if desc.flags & GPU_WRITTEN != 0 => Source::None("render target or depth in an XOR swizzle mode: host-rendered, no contents recorded"),
+                // Depth in an XOR swizzle mode stays host-rendered (its compression and twins are
+                // vkback's). A colour render target or UAV starts from what title memory holds, as
+                // on the console where the memory is the texture (CONTRACTS.md C1): a streamed
+                // initial state (an ocean simulation's warm start) is not dropped.
+                (Tiling::Xor(_), _, _) if desc.flags & 2 != 0 => Source::None("depth in an XOR swizzle mode: host-rendered, no contents recorded"),
                 (Tiling::Xor(_), _, _) if !layout.as_ref().is_some_and(|t| t.planes[0].layout.addressable()) => Source::None("XOR swizzle mode without an address equation, not GPU-written: title contents not read"),
                 (Tiling::Unknown(_), _, _) => Source::None("unknown swizzle mode"),
                 (_, None, _) | (_, Some(0), _) => Source::None("no address (null placed view) and not in host.bin"),
@@ -552,7 +555,7 @@ mod tests {
     /// through the XOR equation, on the CPU and as GPU runs alike; a render target stays the host's;
     /// a mip chain (no equation) is named, not filled.
     #[test]
-    fn render_xor_textures_fill_from_title_memory_unless_gpu_written() {
+    fn render_xor_textures_fill_from_title_memory_unless_depth() {
         let desc = ResourceDesc { dimension: 3, alignment: 0, width: 513, height: 357, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0x100 | 27, flags: 0 };
         let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
         assert_eq!(info.tiling, Tiling::Xor(27));
@@ -569,8 +572,11 @@ mod tests {
             gpu[l as usize..][..n as usize].copy_from_slice(&tiled[t as usize..][..n as usize]);
         }
         assert_eq!(gpu, out);
+        // CONTRACTS.md C1: a colour render target starts from its title memory; depth stays host-rendered.
         let rt = TextureInfo::build(TexKey::Object(1), ResourceDesc { flags: 1, ..desc }, Some(0x10000), None, 0).unwrap();
-        assert!(matches!(rt.source, Source::None(w) if w.starts_with("render target")));
+        assert!(matches!(rt.source, Source::TitleMemory { .. }), "{:?}", rt.source);
+        let ds = TextureInfo::build(TexKey::Object(1), ResourceDesc { flags: 2, ..desc }, Some(0x10000), None, 0).unwrap();
+        assert!(matches!(ds.source, Source::None(w) if w.starts_with("depth")));
         let chain = TextureInfo::build(TexKey::Object(1), ResourceDesc { mips: 2, ..desc }, Some(0x10000), None, 0).unwrap();
         assert!(matches!(chain.source, Source::None(w) if w.starts_with("XOR swizzle mode without")));
     }

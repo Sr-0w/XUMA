@@ -13,16 +13,25 @@ impl VulkanBackend {
     pub(crate) fn watch_texture(&mut self, id: u64, img: &Img, info: &frame::texture::TextureInfo, pieces: Vec<(u64, u64)>) {
         const GPU_WRITTEN: u32 = 1 | 2 | 4;
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return };
-        if img.desc.flags & GPU_WRITTEN != 0 || self.tex_poll {
+        if self.tex_poll {
             return;
         }
+        // A texture the GPU writes (render target, UAV) keeps title memory as its truth too
+        // (CONTRACTS.md C1): what the title writes there byte for byte (DirectStorage, the kernel, a
+        // remapping) fills it again, as on the console where the memory is the texture. Only exact
+        // writes: a guarded block a fault opened could undo GPU results not yet in title memory.
+        let gpu = img.desc.flags & GPU_WRITTEN != 0;
         self.texw.add(id, (address, tiled_bytes), pieces);
+        if gpu {
+            self.texw.exact_only.insert(id);
+        }
         self.texw.publish();
     }
 
-    /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on.
+    /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on (a
+    /// GPU-written texture stays watched for exact title writes, `watch_texture`).
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
-        if self.texw.watched(id) {
+        if self.texw.watched(id) && !self.texw.exact_only.contains(&id) {
             self.texw.remove(id);
             self.texw.publish();
             self.tex_keys.remove(&id);
@@ -45,6 +54,18 @@ impl VulkanBackend {
             r
         });
         self.pf_add("tex:  of which backing lookups (umem state lock)", spent.get());
+    }
+
+    /// Live: title memory written byte for byte (`vicrec::event::WRITTEN_EXACT`): the GPU-written
+    /// textures over it are filled again before their next use.
+    pub fn title_written_exact(&mut self, ranges: &[(u64, u64)]) {
+        let tm = self.tm.as_ref();
+        let marked = self.texw.written_exact(ranges, |a| tm.and_then(|t| t.backing(a)));
+        // Before the next use: a GPU-written texture is read by the next lists that name it.
+        if marked > 0 {
+            let ids: Vec<u64> = self.texw.dirty.iter().copied().filter(|id| self.texw.exact_only.contains(id)).collect();
+            self.texw.forced.extend(ids);
+        }
     }
 
     /// A copy read `id`: idle from now on, not since its last slot went, and wakes any

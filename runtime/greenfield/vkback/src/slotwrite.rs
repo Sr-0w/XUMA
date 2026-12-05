@@ -1172,7 +1172,8 @@ mod tests {
         // slot shows all such a view has to show (a null descriptor; its address is in the tables).
         // 32 with vram-3's: a copy let go because its source went, whose memory is not back (`Exit::Retry`).
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
-        assert_eq!(returns, 35, "write_slot's returns changed: name the new exit and update this count");
+        // 36 with pass B's bisection exit (`VKB_DIRECT_NULL`: an entry descriptor left null).
+        assert_eq!(returns, 36, "write_slot's returns changed: name the new exit and update this count");
         assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
     }
 }

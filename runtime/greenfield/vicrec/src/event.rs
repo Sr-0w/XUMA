@@ -27,6 +27,10 @@ pub const SAME: u8 = 8;
 /// Live only (never in `events.bin`): title memory the PE side saw written (guard faults, the
 /// kernel's writes, remappings, DirectStorage): (address u64, length u64) pairs.
 pub const WRITTEN: u8 = 9;
+/// In a `WRITTEN` pair, this bit of the length marks a range written byte for byte (the kernel,
+/// DirectStorage, a remapping), not a guarded block a fault opened. Exact ranges also appear,
+/// unflagged and merged, among the others.
+pub const WRITTEN_EXACT: u64 = 1 << 63;
 /// Live only: the descriptor slot reads of one list call unit in one event, each 20 bytes as in a
 /// slot-read `MEMORY` payload (address u64, three words). One event per slot cost a header and a
 /// dispatch per read, ~300,000 a frame in the world.
