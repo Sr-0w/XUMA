@@ -138,17 +138,30 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   `wrote`). Consumers: vkback (`derived_reach`: copies, exact homes), later RT inputs.
 * **Check**: `umem/src/derived.rs` tests (a write tells the objects made from its bytes and leaves
   them valid; through an alias and by page number; at the owner's position; yields to a mapping
-  change). `vkback/tests/memory_contracts.rs`: `bytes_written_exactly_after_a_fill_reach_the_copy`,
+  change; a writer that is a derived object is not told of its own write).
+  `vkback/tests/memory_contracts.rs`: `bytes_written_exactly_after_a_fill_reach_the_copy`,
   `a_late_write_through_an_alias_or_a_page_list_reaches_the_copy`,
-  `a_refused_fill_follows_the_arrival_of_its_page`. STRICT: a use of a copy whose version is behind
-  after `derived_reach` is a rule-32 error (to add with 4's check at the slot write: today the
-  forced fill makes it so, the check does not exist yet).
-* **Gaps (today)**: GPU writes into title memory by the title's own shaders (unordered buffer
-  views, `cpuwrites::note`) are not reported; the guards report 64 KiB blocks; unledgered memory
-  (commit regions) is matched by address only, so a write through an alias of it is not seen
-  (request 3 of memory-derived.md); the event stream's `WRITTEN`/`WRITTEN_EXACT` notes still exist
-  beside `wrote` (boxon-gpu-vk) and are to be folded into it; `title_written` (guard reports) still
-  matches by page.
+  `a_gpu_write_into_title_memory_reaches_the_copy_made_from_it`,
+  `a_refused_fill_follows_the_arrival_of_its_page`,
+  `t6_behind_the_title_no_image_is_bound_over_pages_of_a_later_position`.
+  Run time, never silent (4): `derived_check_stale_uses`, after the refills of each Execute and
+  after a copy's own forced refill: a copy a descriptor shows, or the source of a copy being
+  recorded, still behind a reported write is the rule-32 error "derived: a texture copy used while
+  behind a reported write of its bytes" (an abort under `VKB_STRICT=1`). No synthetic test makes
+  it fire yet (every path the tests can drive fills the copy first).
+* **Writers that report today**: DirectStorage (address and page-list destinations, at the write);
+  the event stream's exact notes (kernel reads; `title_written_exact`, one path with the others
+  since 2026-12-06: the texture watch no longer matches them itself); the renderer's own writes at
+  the event being handled: buffer copies into title memory, labels, texture read-backs, write-backs
+  of GPU-written copies (the written texture's own copy is not told), exact-home write-backs.
+* **Gaps (today)**: stores by the title's shaders through unordered buffer views are not reported:
+  the renderer knows the view's range at the slot write, not which op stores through it (direct
+  descriptors: slot reads are left out), and reporting a whole view at every op would refill every
+  copy under it every frame; needed: the ops' unordered slots from the translator's reflection.
+  The guards report 64 KiB blocks and still go through `title_written` (budgeted, by page).
+  Unledgered memory (commit regions) is matched by address only, so a write through an alias of it
+  is not seen (request 3 of memory-derived.md). The descriptor republication of a dropped placed
+  texture (`retry_slots`) has no synthetic test.
 
 Changes proposed to the other contracts:
 * **C0**: add "the generation is identity only: it says nothing about content (C8)" and "an alias

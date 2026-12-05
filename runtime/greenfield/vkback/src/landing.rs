@@ -150,6 +150,7 @@ impl VulkanBackend {
         let Some(cb) = self.cb else { return };
         let n: u64 = if bits == 64 { 8 } else { 4 };
         crate::cpuwrites::note(0, address, n, b'l');
+        self.derived_gpu_wrote(address, n, None);
         let bytes = value.to_le_bytes();
         let Some(d) = self.tm.as_ref().and_then(|t| t.locate_span(address, n)) else {
             let tl = umem::timeline::hole("label write into no title memory", address);

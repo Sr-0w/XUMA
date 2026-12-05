@@ -58,6 +58,10 @@ pub(crate) struct Owners {
     pub(crate) acted: [u64; 7],
     /// Writes of their bytes told (contract C8): copies marked for a fill, exact homes for a copy.
     pub(crate) content: [u64; 2],
+    /// Copies behind a reported write (C8.4): told and not filled since. A use of one is a rule-32
+    /// error (`derived_check_stale_uses`); `stale_said`: those already reported.
+    stale: HashSet<u64>,
+    stale_said: HashSet<u64>,
 }
 
 impl crate::VulkanBackend {
@@ -124,12 +128,52 @@ impl crate::VulkanBackend {
     /// Texture `id` is destroyed: its registrations end (the image in place ends with `forget_in_place`).
     pub(crate) fn derived_texture_gone(&mut self, id: u64) {
         umem::texpath::gone(id);
+        self.derived.stale.remove(&id);
+        self.derived.stale_said.remove(&id);
         self.derived.behind.remove(&id);
         if let Some(did) = self.derived.copies.remove(&id) {
             self.derived_drop(did);
         }
         if let Some(did) = self.derived.write_backs.remove(&id) {
             self.derived_drop(did);
+        }
+    }
+
+    /// A fill of texture copy `id` was recorded (`partial`: zeros where its memory is not mapped,
+    /// which is the title's streaming, not staleness): it holds the bytes reported so far.
+    pub(crate) fn derived_copy_filled(&mut self, id: u64, partial: bool) {
+        self.derived.stale.remove(&id);
+        self.derived.stale_said.remove(&id);
+        umem::texpath::filled(id, partial);
+    }
+
+    /// The renderer writes title memory itself in the work being recorded (a copy into a buffer, a
+    /// label, a texture read back or written back, an exact home written back): contract C8, the
+    /// bytes are reported at the event being handled, so that every other object made from them is
+    /// brought up to date before the work of the next Execute (which runs after this write on the
+    /// queue). `own`: the texture whose write-back this is, which holds the bytes and is not told.
+    pub(crate) fn derived_gpu_wrote(&mut self, addr: u64, len: u64, own: Option<u64>) {
+        let except = own.and_then(|id| self.derived.copies.get(&id).copied());
+        umem::derived::wrote_at(addr, len, self.cur_seq, except);
+    }
+
+    /// Contract C8.4, never silent: after the refills of an Execute (and after a copy's own forced
+    /// refill), a copy still behind a reported write that a descriptor shows (or that `used` names:
+    /// the source of a copy being recorded) is about to be used with older bytes than the title's.
+    pub(crate) fn derived_check_stale_uses(&mut self, used: Option<u64>) {
+        if self.derived.stale.is_empty() {
+            return;
+        }
+        let behind: Vec<u64> = match used {
+            Some(id) => self.derived.stale.contains(&id).then_some(id).into_iter().collect(),
+            None => self.derived.stale.iter().copied().filter(|id| self.naming.contains_key(id)).collect(),
+        };
+        for id in behind {
+            if self.derived.stale_said.insert(id) {
+                let (seq, serial) = (self.cur_seq, self.serial);
+                let state = (self.texw.watched(id), self.texw.dirty.contains(&id), self.texw.is_partial(id));
+                self.fail("derived: a texture copy used while behind a reported write of its bytes", || format!("texture {id:#x} at event {seq}, serial {serial}: watched {}, still dirty {}, partial {}", state.0, state.1, state.2));
+            }
         }
     }
 
@@ -155,7 +199,11 @@ impl crate::VulkanBackend {
                 match self.derived.by_id.get(&inv.id).copied() {
                     Some(Owner::Copy(id)) if self.texw.watched(id) => {
                         self.derived.content[0] += 1;
+                        self.derived.stale.insert(id);
                         umem::texpath::put(id, umem::texpath::Put::Written);
+                        if self.texw.exact_only.contains(&id) {
+                            self.texw.exact_refills += 1;
+                        }
                         self.texw.dirty.insert(id);
                         // The bytes are there for the work submitted after the write (C3): a copy a
                         // slot shows, or one the GPU writes, is filled ahead of the next lists; one

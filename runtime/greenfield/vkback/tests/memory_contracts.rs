@@ -402,6 +402,9 @@ struct Rig {
     _guard: MutexGuard<'static, ()>,
 }
 
+/// The sequence number of the last event any rig of this process handled.
+static STREAM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn rig() -> Rig {
     let guard = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     // The game's pipeline cache is not this test's to load or to write back (`VulkanBackend`'s
@@ -431,7 +434,9 @@ fn rig() -> Rig {
         let (desc, address) = *known.lock().unwrap().get(id)?;
         frame::texture::TextureInfo::build(*k, desc, Some(address), None, 0).map(|i| (i, None))
     }));
-    Rig { be: Some(be), mem, textures, seq: 0, dir, _guard: guard }
+    // One title stream for the process (the registry's position is the process's, as in the game):
+    // a rig goes on from the last event of the one before it.
+    Rig { be: Some(be), mem, textures, seq: STREAM_SEQ.load(std::sync::atomic::Ordering::Acquire), dir, _guard: guard }
 }
 
 impl Rig {
@@ -443,6 +448,7 @@ impl Rig {
     fn event(&mut self) -> u64 {
         self.seq += 1;
         let seq = self.seq;
+        STREAM_SEQ.store(seq, std::sync::atomic::Ordering::Release);
         self.be().tick(seq);
         seq
     }
@@ -749,6 +755,114 @@ fn a_late_write_through_an_alias_or_a_page_list_reaches_the_copy() {
     assert_eq!(alias.0, 0, "C8/C1: a write through another address of its page did not reach the copy ({alias:x?})");
     assert_eq!(by_number.0, 0, "C8: a write by page number did not reach the copy ({by_number:x?})");
     assert_eq!((quiet.0, fills_after), (0, fills), "no write: the copy is right and nothing was marked");
+}
+
+const STALE_USE: &str = "derived: a texture copy used while behind a reported write of its bytes";
+
+/// Contract C8, the renderer's own writes: a list copies bytes **on the GPU** into title memory a
+/// texture copy was made from (no CPU write, no DirectStorage, no mapping change). The copy must
+/// hold them when a later list reads it, and no use of a copy behind a write is reported (C8.4).
+#[test]
+fn a_gpu_write_into_title_memory_reaches_the_copy_made_from_it() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    let stale_uses = umem::loud::count(STALE_USE);
+    const TEX: u64 = 0x1007;
+    const OUT: u64 = 0x2009;
+    const AT_A: u64 = 0x200a;
+    const SRC: u64 = 0x200b;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 0); // a copy: nothing at A yet
+    title.map(a, 0);
+    r.buffer(AT_A, a, IMG_BYTES);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0x7700_0000);
+    fill_words(c, IMG_WORDS, 0x7800_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    let first = read(&mut r, 0x7700_0000);
+    // The title's list copies C's bytes over A's on the GPU.
+    let v = r.execute(|be| be.copy_buffer_region(AT_A, 0, SRC, 0, IMG_BYTES));
+    r.wait(v);
+    let after = read(&mut r, 0x7800_0000);
+    let stale_uses_now = umem::loud::count(STALE_USE);
+    title.end();
+    r.end();
+    assert_eq!(first.0, 0, "the copy was not filled from its page in the first place: the test's setup is wrong ({first:x?})");
+    assert_eq!(after.0, 0, "C8: a GPU copy into the title memory of a texture copy did not reach it ({after:x?})");
+    assert_eq!(stale_uses_now, stale_uses, "C8.4: a copy was used behind a reported write");
+}
+
+/// The title's event stream position for the ledger's transitions in this test binary (`ledger::
+/// set_stream_source`: the title side registers its own in the game): events the title has sent.
+static TITLE_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn title_sent() -> u64 {
+    TITLE_SENT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// T6, the renderer **behind** the title (study 2.7): the title has sent the texture's creation
+/// and Execute E1, then remaps A from P1 to P2 on the CPU, then sends E2; the renderer handles the
+/// three events afterwards. What M4 owns of it: at the creation and at E1 the memory at A is not
+/// that position's (the remap is ahead), so no image is bound in place there (a copy stands in);
+/// at E2 the change is reached, the stand-in goes and the texture is made in place over P2, which
+/// E2's list reads. (What E1 reads through the title window is umem's stream-ordered rebind, M2:
+/// not asserted here.)
+#[test]
+fn t6_behind_the_title_no_image_is_bound_over_pages_of_a_later_position() {
+    use std::sync::atomic::Ordering::Release;
+    let mut r = rig();
+    if !r.mem.supports_host_alias() {
+        panic!("T6: no host alias");
+    }
+    ledger::set_stream_source(title_sent);
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 2);
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, 0x7900_0000);
+    const TEX: u64 = 0x1008;
+    const OUT: u64 = 0x200c;
+    r.buffer(OUT, out, PAGE);
+    // The title: creation (event n+1) and E1 (n+2) sent, then the remap, then E2 (n+3). Events
+    // are numbered from 0 on the title's side: after event k it has sent k + 1.
+    let n = r.seq;
+    TITLE_SENT.store(n + 3, Release);
+    title.map(a, 1); // A shows P2 from stream position n + 3 on
+    fill_words(a, IMG_WORDS, 0x7a00_0000);
+    // The renderer, behind: the creation, then E1.
+    r.texture(TEX, a);
+    let at_creation = r.be().in_place_images();
+    let v = r.execute(|_| {});
+    r.wait(v);
+    let at_e1 = r.be().in_place_images();
+    // E2: the change is reached.
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let at_e2 = r.be().in_place_images();
+    let (wrong, first) = wrong_words(out, IMG_WORDS, 0x7a00_0000);
+    TITLE_SENT.store(0, Release);
+    title.end();
+    r.end();
+    if (at_creation, at_e1, at_e2) == (0, 0, 0) {
+        println!("  T6 behind: this driver does not take the in-place layout (nothing to tell apart)");
+        return;
+    }
+    assert_eq!((at_creation, at_e1), (0, 0), "T6 behind (C0, C5): an image was bound in place over pages the title maps after the event being handled (images in place at the creation, at E1)");
+    assert_eq!(at_e2, 1, "T6 behind: at the event after the remap the texture is not in place over the new page");
+    assert_eq!(wrong, 0, "T6 behind: E2 did not read the new page through the texture ({wrong} words; first {first:x?})");
 }
 
 /// T6 (C0 "a transaction takes effect for the GPU between the submissions that hold events before

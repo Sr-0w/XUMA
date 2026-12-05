@@ -817,6 +817,10 @@ impl VulkanBackend {
                 let m = std::sync::Arc::downgrade(&t.m);
                 umem::derived::set_unledgered_oracle(Some(Box::new(move |a| m.upgrade().is_some_and(|m| m.locate(a as usize).is_some()))));
             }
+            // The registry watches the ledger from the renderer's start, not from its first object: a
+            // change the title makes before the first registration, ahead of the events the renderer
+            // has handled, must be pending when that object is made (T6 behind the title).
+            umem::derived::advance(0);
             // Pass E: acceleration structures only with `BOXON_HW_RT=1` on a device umem made with them.
             let accel = (hwrt::requested() && d.keep.as_ref().is_some_and(|m| m.has_ray_tracing())).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
             let marker = crumbs::make(&d);
@@ -2999,6 +3003,7 @@ impl Backend for VulkanBackend {
                     self.fail("texture readback of unknown resources", || format!("{:#x} -> {:#x}", src.resource, dst.resource));
                     return;
                 };
+                self.derived_gpu_wrote(base + offset, u64::from(row_pitch) * u64::from(height.max(1)) * u64::from(depth.max(1)), None);
                 self.read_back(cb, src.resource, n, base + offset, (format, width, height, depth, row_pitch), (x, y, z), b);
             }
             (Subresource(dn), Subresource(sn)) => {

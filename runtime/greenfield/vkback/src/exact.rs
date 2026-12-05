@@ -424,6 +424,8 @@ impl VulkanBackend {
                 }
                 if key.kind == ExactKind::Unordered {
                     self.exact_back.push((base + off + s.rel_off, base + off + snap + s.rel_off, s.device_address, s.len));
+                    // Contract C8: what the op changes in the home goes back into these title bytes.
+                    self.derived_gpu_wrote(key.addr + s.rel_off, s.len, None);
                 }
             }
             self.exact_copies += 1;
