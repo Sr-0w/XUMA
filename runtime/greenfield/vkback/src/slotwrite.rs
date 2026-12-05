@@ -289,6 +289,26 @@ impl VulkanBackend {
             self.fail("slot beyond the descriptor array", || format!("{index}"));
             return Exit::Final("the slot's index is past the backend's descriptor array (cfg.heap_slots), whatever its words");
         }
+        // Pass B diagnostic (`VKB_DIRECT_NULL=cbv,srvbuf,uavbuf,srvtex,uavtex,struct,other`): a view-table
+        // entry's own descriptor of these classes is left null (reads 0, writes dropped), to find which
+        // class of directly read view faults the device (vk117/vk120/vk121 device loss).
+        if (crate::VIEWS_AT..crate::RAW_TWIN).contains(&index) {
+            if let Some(list) = direct_null() {
+                let class = match view {
+                    View::Constant { .. } => "cbv",
+                    View::Shader { desc: Some(d), .. } if d[1] == 1 => "srvbuf",
+                    View::Unordered { desc: Some(d), .. } if d[1] == 1 => "uavbuf",
+                    View::Shader { desc: Some(d), .. } if d[1] == viewdesc::SRV_STRUCTURE => "struct",
+                    View::Shader { .. } => "srvtex",
+                    View::Unordered { .. } => "uavtex",
+                    _ => "other",
+                };
+                if list.iter().any(|c| c == class) {
+                    self.write_null_slot(index);
+                    return Exit::Written;
+                }
+            }
+        }
         match view {
             View::Constant { address, size } => {
                 let _ = self.write_buffer(index, v.addr, 0, *address, u64::from(*size), 0, true, false, None, false);
@@ -1156,3 +1176,10 @@ mod tests {
         assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
     }
 }
+
+/// See `VKB_DIRECT_NULL` in `write_slot`.
+fn direct_null() -> Option<&'static Vec<String>> {
+    static L: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    L.get_or_init(|| std::env::var("VKB_DIRECT_NULL").ok().map(|v| v.split(',').map(|s| s.trim().to_owned()).collect())).as_ref()
+}
+

@@ -8645,7 +8645,18 @@ impl<'a> Lower<'a> {
         let inc = self.s.m.select(c, carry, one, zero);
         let hi = self.s.m.bin(c, Bin::Add, hi, inc);
         // No guarded blocks here (unlike `memory`): callers keep emitting into the block they are
-        // in. A heap lies inside the title window, so no past-the-window count is needed.
+        // in. But the same window bound as `memory`: an address past the title window (a heap or
+        // table outside it, a garbage offset) reads title address 0 (an unbound page: zeros, no
+        // record) instead of a raw device address past the window's buffers (GPU page fault:
+        // device loss vk117-vk123, with every entry descriptor null).
+        let c = self.cur;
+        let (k8, end) = (self.s.m.i32(0xFF), self.s.m.i32(1 << (super::shader::TITLE_ADDRESS_BITS - 32)));
+        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let inside = self.s.m.cmp(c, pred::IULT, high, end);
+        let inside_hi = self.s.m.cmp(c, pred::EQ, hi, high);
+        let inside = self.s.m.bin(c, Bin::And, inside, inside_hi);
+        let at = self.s.m.select(c, inside, at, zero);
+        let hi = self.s.m.select(c, inside, high, zero);
         let h = self.s.title_handle(if self.memory_read_only { 0 } else { 1 });
         self.s.hi_of.insert(at, hi);
         let w = self.raw_dwords(h, at, 3);
