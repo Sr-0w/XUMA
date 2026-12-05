@@ -1,5 +1,23 @@
 # Vulkan backend: state (read first after a compaction)
 
+
+**Night 2026-12-04/05 (read `runs/2026-12-05-night.md`):**
+* Pass B step 1 done (off by default, `BOXON_DIRECT_DESC=1`): shaders read the heap slot's record
+  and use one host descriptor per view-table entry (virtual index); CONSTANT views by address in the
+  scalar constant path. Full store translates (25,694; the same 195 geometry containers fail).
+  Validation run vk106. Step 2 (stop per-slot host work) needs the slot-read hooks (texback, depth
+  twins, exact copies) driven by use, not by slot reads: pass C design item.
+* Pass C fix: images bound in place are dropped when their title address is remapped/freed
+  (vk101: 6,126 stale in-place images, none written by the GPU).
+* G (intermittent crashes, ~1 in 2 runs; water loss independent of it): refuted GPU reads of unbound
+  pages, GPU by-address stores into the CPU heap, in-place image writes, early fences, DS notify
+  before write. Crash pages are physical pages just mapped and DirectStorage-filled; the title's
+  resource link step (FUN_14546a510) follows/writes pointers from loaded data. Next: bytes linked vs
+  file bytes; Ghidra on the loader. Instruments: `BOXON_PAGE_HISTORY`, `BOXON_CRASH_PAGES`,
+  `BOXON_PEEK`, store/last-writer marks (`BOXON_PAGE_USAGE` + `VKB_USAGE`), `UMEM_TIMELINE`.
+* Pass E: ~27 ms/frame is the title's software BVH traversal (top shaders); port of the D3D12 HWRT
+  (wt-hwrt hwrt.rs + rayquery.rs) to Vulkan is the next big lever (agent attempt stopped; to redo).
+
 **Plan (lead 2026-12-04 night, permanent): `docs/xuma/PLAN.md`, passes A-H.** A closed for now
 (off by default, `pass-a.md`); B direct descriptors is next. GPU baseline before B-H:
 `docs/xuma/profile-2026-12-04.md` (122/110 ms GPU at world entry, 80 ms compute, 13-16 ms
