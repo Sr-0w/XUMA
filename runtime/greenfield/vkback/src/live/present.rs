@@ -13,6 +13,13 @@ impl Live {
                     (self.log)(&line);
                 }
             }
+            // G: pages written by address, classed (CPU-only cached space, unmapped and what kind).
+            let stores = self.be.take_store_marks();
+            if let Some(tm) = self.be.tm.as_ref() {
+                if let Some(line) = crate::usage::gpu_stores(self.stats.presents, &stores, |p| tm.locate(p * crate::usage::PAGE).is_some()) {
+                    (self.log)(&line);
+                }
+            }
             crate::usage::shader_pages(&marks);
         }
         if let Some(line) = crate::usage::present() {

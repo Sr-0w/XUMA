@@ -148,6 +148,9 @@ fn load() -> Option<Client> {
         TITLE_VRAM_MAX / MIB
     );
     std::thread::Builder::new().name("umem-summary".into()).spawn(summary).ok();
+    if let Some(spec) = boxon_core::env::var("BOXON_PEEK") {
+        std::thread::Builder::new().name("title-peek".into()).spawn(move || peek(&spec)).ok();
+    }
     super::cpuprobe::start();
     Some(c)
 }
@@ -202,6 +205,54 @@ fn last_error(c: &Client) -> String {
     let mut buf = [0u8; 256];
     call(c, OP_LAST_ERROR, &[buf.as_mut_ptr() as u64, 256]);
     String::from_utf8_lossy(&buf[..buf.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned()
+}
+
+/// G investigation (`BOXON_PEEK=<hex address>:<hex length>[,...]`): every second, what title memory
+/// holds there as the title's CPU sees it: a hash, the 32-bit words that are not zero, and as floats
+/// the finite ones' min / max (NaN and infinite counted). Read with ReadProcessMemory (a range that
+/// is not mapped reads as "unreadable", no fault). Generic: the ranges come from the command line
+/// (e.g. a texture the GPU writes and the CPU reads, from vkback's texback notes).
+fn peek(spec: &str) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let ranges: Vec<(usize, usize)> = spec
+        .split(',')
+        .filter_map(|r| {
+            let (a, l) = r.split_once(':')?;
+            Some((usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, usize::from_str_radix(l.trim_start_matches("0x"), 16).ok()?))
+        })
+        .collect();
+    let mut buf = Vec::new();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        for &(at, len) in &ranges {
+            buf.resize(len, 0u8);
+            let mut got = 0usize;
+            // SAFETY: the kernel copies at most `len` bytes into `buf` and fails where nothing is mapped.
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), len, &mut got) };
+            if ok == 0 {
+                tracing::info!("peek {at:#x}+{len:#x}: unreadable (read {got} bytes)");
+                continue;
+            }
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            let (mut nonzero, mut nan, mut lo, mut hi) = (0usize, 0usize, f32::MAX, f32::MIN);
+            for w in buf.chunks_exact(4) {
+                let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                hash = (hash ^ u64::from(v)).wrapping_mul(0x100_0000_01b3);
+                if v != 0 {
+                    nonzero += 1;
+                }
+                let f = f32::from_bits(v);
+                if f.is_finite() {
+                    lo = lo.min(f);
+                    hi = hi.max(f);
+                } else {
+                    nan += 1;
+                }
+            }
+            tracing::info!("peek {at:#x}+{len:#x}: hash {hash:016x}, nonzero words {nonzero} of {}, non-finite {nan}, finite min {lo} max {hi}", len / 4);
+        }
+    }
 }
 
 fn summary() {

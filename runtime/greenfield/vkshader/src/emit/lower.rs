@@ -3665,7 +3665,9 @@ impl<'a> Lower<'a> {
             let low = self.s.m.bin(c, Bin::And, page, k31);
             let bit = self.s.m.bin(c, Bin::Shl, one, low);
             let wbyte = self.s.m.bin(c, Bin::Shl, word, k2);
-            let start = k(self, super::shader::PAGE_USAGE_AT);
+            // Stores mark a second bitmap right after the first (G: where the GPU writes by address).
+            let at_map = super::shader::PAGE_USAGE_AT + if store { super::shader::PAGE_USAGE_BYTES } else { 0 };
+            let start = k(self, at_map);
             let byte = self.s.m.bin(c, Bin::Add, wbyte, start);
             let (iu, or) = (self.s.m.undef(i32t), k(self, 2));
             self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[buf, or, byte, iu, iu, bit]);

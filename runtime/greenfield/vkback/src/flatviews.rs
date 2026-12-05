@@ -40,7 +40,8 @@ pub(crate) const FLAT_PAST_ENTRIES: u32 = 1024;
 /// Presents between two reports of the count (one line each, so the log stays small).
 const PAST_EVERY: u64 = 150;
 /// With the diagnostic page bitmap after the table (boxon-vkshader `PAGE_USAGE_AT`, `PAGE_USAGE_BYTES`).
-const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16 + PAGE_USAGE_BYTES;
+/// Two bitmaps: pages read by address, then pages written by address (G investigation).
+const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16 + 2 * PAGE_USAGE_BYTES;
 pub(crate) const PAGE_USAGE_AT: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3);
 /// Heap slots from `mem_base` on: the views, the null view and the count.
@@ -85,11 +86,20 @@ impl VulkanBackend {
     /// Diagnostic `BOXON_PAGE_USAGE=1`: the pages the shaders marked since the last present, taken and
     /// cleared (the marks of work still running land in the next frame's set).
     pub(crate) fn take_page_marks(&mut self) -> Vec<u64> {
+        self.take_marks_at(PAGE_USAGE_AT)
+    }
+
+    /// Pages the shaders wrote by address since the last take (second bitmap; G investigation).
+    pub(crate) fn take_store_marks(&mut self) -> Vec<u64> {
+        self.take_marks_at(PAGE_USAGE_AT + PAGE_USAGE_BYTES)
+    }
+
+    fn take_marks_at(&mut self, at: u64) -> Vec<u64> {
         let Some(p) = self.flat_past.as_ref().map(|b| b.ptr) else { return vec![] };
         let mut out = vec![];
         // SAFETY: host-visible and coherent, FLAT_PAST_BYTES long; the GPU only ors bits in.
         unsafe {
-            let words = p.add(PAGE_USAGE_AT as usize) as *mut u32;
+            let words = p.add(at as usize) as *mut u32;
             for w in 0..(PAGE_USAGE_BYTES / 4) as usize {
                 let v = std::ptr::read_volatile(words.add(w));
                 if v != 0 {

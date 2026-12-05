@@ -76,6 +76,38 @@ pub(crate) fn unbound_reads(present: u64, pages: &[u64]) -> Option<String> {
     ))
 }
 
+/// G investigation: pages the shaders wrote by address this frame. Classes: the console's cached
+/// CPU space (`0x1_0000_0000..0x7_0000_0000`, where the title's CPU heap lives), unmapped pages (with
+/// umem's timeline kind under UMEM_TIMELINE=1), others. Every new page of the first two classes is
+/// logged with its present; others are counted.
+pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bool) -> Option<String> {
+    static SEEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
+    static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    if pages.is_empty() {
+        return None;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    let mut shown = Vec::new();
+    for &p in pages {
+        let a = p * PAGE;
+        let cpu_space = (0x1_0000_0000..0x7_0000_0000).contains(&a);
+        let unmapped = !mapped(p);
+        let class = if unmapped { 0 } else if cpu_space { 1 } else { 2 };
+        COUNTS[class].fetch_add(1, Relaxed);
+        if class < 2 && seen.insert(p) && shown.len() < 16 {
+            let kind = if unmapped { umem::timeline::hole("shader write by address (page mark)", a) } else { String::new() };
+            shown.push(format!("{a:#x}{}{}", if cpu_space { " cpu-space" } else { "" }, if unmapped { format!(" UNMAPPED [{kind}]") } else { String::new() }));
+        }
+    }
+    if shown.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "  GPU writes by address (G): present {present}: {} pages this frame; so far unmapped {} cpu-space {} other {}; new: {}",
+        pages.len(), COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed), COUNTS[2].load(Relaxed), shown.join(" ")
+    ))
+}
+
 /// Pages the shaders marked by address this frame (`BOXON_PAGE_USAGE`), merged into the frame's set.
 pub(crate) fn shader_pages(pages: &[u64]) {
     if !*ON || pages.is_empty() {
