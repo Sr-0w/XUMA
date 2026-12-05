@@ -127,28 +127,64 @@ and the pushed address is the host top level's device address, or the empty top 
 ### Offline results (2026-12-05, store containers, 2682 compute)
 
 - `BOXON_HW_RT=1`: 2682 translate. Off: 2682, identical (DXIL and meta) to the base translator.
-- Programs with traversal loops: **64; lifted fully 49, partly 1, fell back 14**.
-  The 14 (all wave-shared pair loops, 4 to 36 each, e.g. 1250dc06, fb515ca9, ffd9788b) first
-  panicked in the bitcode writer: a live instruction read a phi of a lifted loop's skipped
-  blocks. `Module::unreached_read` now finds that and the lifted form is refused (reason
-  "a lifted ray query leaves a value of its loop in use"): they keep the software walk, which
-  misses every node with `BOXON_HW_RT=1`. **Open: their rays miss until the lift accounts for
-  that value** (fidelity loss on whatever those programs light; they must be identified in a
-  run, `BOXON_HW_RT_WHY=1`).
-  The partial one, a41f0b55: 9 of 12 wave-shared loops lifted, "bvh32: unrecognized live-out
-  value" (a phi the analysis does not account for: it keeps the walk, by the rules).
-  The three heaviest lift fully: f22a76fc (5 loops), 6d7fe774 (7), 3592426e (8).
+- Programs with traversal loops: **64; lifted fully 54, partly 3, fell back 7** (0b57596e;
+  was 49 / 1 / 14). The heaviest three lift fully: f22a76fc (5 loops), 6d7fe774 (7),
+  3592426e (8).
+- The 14 that fell back are all wave-shared walks (`image_bvh_intersect_ray`). Diagnosed with
+  `BOXON_HW_RT_WHY=2`: the loops themselves pass the analysis; the lowering then met lane-mask
+  joins at the loop's exit whose value on the loop edge is a mask the skipped loop blocks made
+  (EXEC, and registers the walk uses as scratch masks: `s_and_b32 s, s74, exec`,
+  `s_and_saveexec`, compares on its stack and node data). `Lower::lifted_exit_mask` gives
+  that edge EXEC as it came into the loop (the walk's back branch is the wave's), a mask the
+  walk does not change, no lanes for a register that may hold both a mask and a number at the
+  exit (not one virtual register live across it: the console compiler reuses a register only
+  once its value is dead) or for one nothing past the loop reads; otherwise the lift is
+  refused. 7 of the 14 now lift (5 fully: 43ce3255, 881646f6, a96bb7e1, b1e1f8b5, e9c39e7e;
+  partly: 1250dc06 33 of 36, 81378347 10 of 12, whose remaining loops have the older reason
+  "unrecognized live-out value", as a41f0b55 9 of 12).
+- **The 7 that still fall back** read, after the walk, a lane mask the walk itself computed,
+  in cross-lane code that combines a ray's results (`s_and_b32` of it with another mask, then
+  `v_cndmask_b32`; `v_readlane` of the hit distance at the first lane before it):
+  | program | register at the exit | what the walk leaves in it |
+  |---|---|---|
+  | 534b3645, fb515ca9 | S16, read by `v_cndmask_b32` | `s_and_saveexec` / `s_and_b32` of compares on node data (three masks, all made by the walk) |
+  | c2d3fdef, d50c03da | S64 / S55, read by `s_and_b32` | a mask the walk computes or the pre-loop mask (two different masks) |
+  | 7ec122fc | S57, read by `s_and_b32` | EXEC copied inside the walk (`s_mov_b32 s57, exec`) or a pre-loop mask |
+  | 9ad35778 | S54, read by `s_and_b32` | `s_lshl_b64` in the walk or `s_lshr_b64` before it (two shifts) |
+  | ffd9788b | S52, read by `s_and_b32` | `v_readfirstlane`, `v_readlane`, a literal, an `s_load_dword` |
+  Their per-lane value depends on which lanes were active at the walk's last pass through
+  that code: state of the console's traversal schedule that a `RayQuery` does not have. No
+  equivalent can be derived from the code alone without the meaning of these joins, so they
+  are refused, not guessed.
 - dxil-probe: 64 of 64 (the 50 lifted and the 14 that fall back) to SPIR-V.
 - RGA (`-s vulkan -c gfx1101`, the installed AMD driver): **64 of 64 build**. The 50 with
   lifted loops have the hardware node test `image_bvh64_intersect_ray` in their ISA (from
   `rayQueryProceedEXT`): f22a76fc 5 (5024 ISA lines), 6d7fe774 7 (13791), 3592426e 8 (9963).
   The 14 that fall back have none (their walk misses at once).
-- vkshader tests: 353 pass (rayquery_tests: 6 pass, 1 ignored needing a local cache).
+- RGA gfx1101 on the 7 newly lifted: all build; each has as many `image_bvh64_intersect_ray`
+  as lifted loops (1250dc06 33, 43ce3255 12, 81378347 10, 881646f6 4, a96bb7e1 4, b1e1f8b5 4,
+  e9c39e7e 12). dxil-probe: all to SPIR-V.
+- vkshader tests: 353 pass, 7 ignored (two need local title data:
+  `the_store_containers_lift_their_ray_queries` with `BOXON_RT_CONTAINERS`).
 
-### Open
+### Open: the 10 programs with loops left on the software walk
 
-- The 14 programs that fall back (above): root cause in `rayquery.rs`'s live-out accounting
-  for wave-shared pairs (a phi of the loop read after it).
+7 fall back whole, 3 keep 2 to 3 loops in software (loop analysis: "unrecognized live-out
+value", a phi of the loop read after it). With `BOXON_HW_RT=1` those walks miss every ray (the
+console structures are no longer written): **an RT feature disabled, so `BOXON_HW_RT=1` is not
+acceptable for a validation run until this is closed.** Proposed:
+1. **Per-query refusal** (translator, cheap): today one refused loop sends the whole program to
+   the software walk. Dropping only the offending query from the plan and lowering again lifts
+   every other loop of those programs.
+2. **Hybrid builder for what remains** (host): boxon-hle's `xboxbvh` keeps recording the host
+   builds and also forwards every call to the title's own `XboxBvhBuilder.dll`, so the console
+   structures are written as without the switch and the loops left in software walk real
+   structures (`BOXON_BVH_MISS` not forced for them). Cost: the builder's programs again (the
+   D3D12 tree measured ~13 ms of `CopyForBVHUpdate` alone in the dorm) and the remaining
+   software walks. Needs the loader to load the real DLL under the HLE module (a wrapper, not
+   a replacement). Only when some translated program keeps a software loop.
+3. Then, per shape, the analysis of what those exit masks mean (the cross-lane combine after
+   the walk), to lift them and drop the hybrid.
 
 ## How to enable
 
