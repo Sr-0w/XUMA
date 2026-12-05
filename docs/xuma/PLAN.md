@@ -55,6 +55,20 @@ investigations unless they block the architecture or compromise its integrity.
 * Always checked against the console video on visually equivalent shots (`vmatch.py`).
 * No scene- or title-specific corrections: fix the causes in the runtime and the translator.
 
+* **XUMA Material Tracker (lead, 2026-12-05)**: pass F rests on objective, reproducible data, not on
+  screenshots alone. `XUMA_TEXPATH` is extended from texture loading to effective use on meshes: per
+  identifiable mesh/instance (stable identity across recycled addresses), its textures, descriptors,
+  pages and generations; what is bound vs sampled vs contributing to visible pixels (never a claimed
+  semantic identity that is not accessible); mips where accessible; data -> published -> first use in
+  ms; a temporal anomaly classifier (late texture, disappear/reappear, unexpected descriptor change,
+  old generation after remap, in memory but absent, repeated invalidations) separated from legitimate
+  LOD/mip/material/animation/occlusion/pass changes. Three levels: draw/dispatch/indirect identity,
+  correlation with descriptors and the ledger, targeted SPIR-V instrumentation of sampled resources
+  (bindless included, compatible with the direct SPIR-V lowering). Off by default, light mode for all,
+  deep mode targetable; no per-pixel atomics, global sync or extra permanent copies. Design and status:
+  `material-tracker.md`. Targets: black and missing textures, wrong faces, flickering trees,
+  inconsistent materials, texturing delays after scene changes.
+
 ## G. Stability and memory integrity
 * Take up the documented intermittent memory corruptions (world-entry crashes vk86, vk91, vk92).
 * Root causes; all memory invariants, aliases, concurrent accesses, synchronisation.
