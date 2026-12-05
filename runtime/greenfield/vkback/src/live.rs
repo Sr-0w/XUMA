@@ -433,6 +433,10 @@ impl Live {
                 }
                 self.be.release_after_loss();
             }
+            // Nothing is derived from title memory any more; the ledger's transition stream is still
+            // drained (its one consumer), so it does not grow for the rest of the run.
+            umem::derived::advance(u64::MAX);
+            umem::derived::take_invalidated();
             self.answer_signals(d);
             self.busy_us += started.elapsed().as_micros() as u64;
             return;
@@ -663,9 +667,10 @@ impl Live {
                 // The slots boxon-gpu-vk brought its host heaps up to date with before the
                 // submission (`resync_title_writes`, slots picked by index: no table read names
                 // them), as the D3D12 path's sync_heaps does.
-                // Pass C: images bound in place over title memory remapped since the last Execute go
-                // before this submission's slots and lists use them.
-                self.be.title_unmapped();
+                // Stage M4: every object derived from title pages that changed before this event
+                // (images in place, texture copies, write-back jobs, exact homes, RT structures) is
+                // acted on before this submission's slots and lists use it.
+                self.be.derived_reach();
                 self.be.hwrt_execute_upkeep();
                 self.be.index_slots_begin();
                 self.slot_reads(slots, seq);
@@ -958,6 +963,9 @@ impl Live {
                         if !self.remap_front(q, wait) {
                             break;
                         }
+                        // Stage M4: the page-mapping copy changed title pages at this queue position;
+                        // the objects derived from them are acted on before the parts held behind it.
+                        self.be.derived_reach_after_copy();
                         moved = true;
                         continue;
                     }

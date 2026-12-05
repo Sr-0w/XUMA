@@ -13,6 +13,10 @@ impl VulkanBackend {
     pub(crate) fn watch_texture(&mut self, id: u64, img: &Img, info: &frame::texture::TextureInfo, pieces: Vec<(u64, u64)>) {
         const GPU_WRITTEN: u32 = 1 | 2 | 4;
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return };
+        // Stage M4: the copy is what these title pages hold; when the title shows other pages there
+        // (or these pages elsewhere) it is filled again from what the address shows then
+        // (`derived_reach`), whether the GPU writes it or not (C1: title memory is its truth).
+        self.derived_copy(id, (address, tiled_bytes));
         if self.tex_poll {
             return;
         }
@@ -181,6 +185,8 @@ impl VulkanBackend {
                             let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
                             let held: u64 = pieces.iter().map(|r| r.1).sum();
                             self.texw.set_dev(id, pieces);
+                            // Filled from the pages there now: registered again if they had changed.
+                            self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
                             self.pf("tex:  of which watch upkeep (set_dev)", t1);
                             if partial {
                                 let named = self.naming.contains_key(&id);
@@ -233,6 +239,7 @@ impl VulkanBackend {
                     match self.upload_info(&img, &info, &data) {
                         Ok(()) => {
                             self.tex_keys.insert(id, (k, hash_bytes(&data)));
+                            self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
                             self.refreshed.0 += 1;
                             self.refreshed.1 += data.len() as u64;
                             self.texw.refresh_bytes += data.len() as u64;

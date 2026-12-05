@@ -50,6 +50,7 @@ pub mod frec;
 pub mod slotcache;
 pub mod tick;
 mod exact;
+mod derived;
 pub(crate) mod hwrt;
 mod texcheck;
 mod flatviews;
@@ -406,14 +407,11 @@ pub struct VulkanBackend {
     /// How many addresses of `targets_at` name each id (`target_at`): `destroy_object` scans
     /// `targets_at` only for an id it holds.
     target_ids: HashMap<u64, u32>,
-    /// G investigation: images bound in place over title memory: (address, length, memory, offset,
-    /// unordered, already reported) by image (`imgmake.rs` `make_linear_in_place`, checked at presents).
-    pub(crate) in_place: HashMap<vk::Image, (u64, u64, vk::DeviceMemory, u64, bool, bool)>,
-    /// Pass C: the in-place images by title address (with `in_place`), for the unmapped ranges
-    /// umem reports (`drop_unmapped_in_place`).
-    pub(crate) in_place_at: std::collections::BTreeMap<u64, vk::Image>,
-    /// Pass C: in-place images dropped at Executes (`drop_unmapped_in_place`).
-    pub(crate) in_place_unmapped: u64,
+    /// Images bound in place over title memory: (address, length, unordered, registration) by image
+    /// (`imgmake.rs` `make_linear_in_place`; dropped when their pages change, `derived.rs`).
+    pub(crate) in_place: HashMap<vk::Image, (u64, u64, bool, umem::derived::DerivedId)>,
+    /// Stage M4: our objects derived from title memory, as owners of `umem::derived` registrations.
+    pub(crate) derived: derived::Owners,
     /// The keys of `attach_cache` by image, for `destroy_object`. `destroy_object` scanned every attachment
     /// view and every GPU-written texture's address for each object gone; superseded placed textures go by the
     /// thousand in the stream-in. These two indexes name what to remove; the same entries go. It was the A/B
@@ -810,6 +808,12 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
+            // Stage M4 adapter (umem derived.rs): title memory umem maps that the page ledger does not
+            // know yet (the title's virtual allocations) is accepted under derived objects.
+            if let Some(t) = &tm {
+                let m = std::sync::Arc::downgrade(&t.m);
+                umem::derived::set_unledgered_oracle(Some(Box::new(move |a| m.upgrade().is_some_and(|m| m.locate(a as usize).is_some()))));
+            }
             // Pass E: acceleration structures only with `BOXON_HW_RT=1` on a device umem made with them.
             let accel = (hwrt::requested() && d.keep.as_ref().is_some_and(|m| m.has_ray_tracing())).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
             let marker = crumbs::make(&d);
@@ -874,8 +878,7 @@ impl VulkanBackend {
                 targets_at: BTreeMap::new(),
                 target_ids: HashMap::new(),
                 in_place: HashMap::new(),
-                in_place_at: std::collections::BTreeMap::new(),
-                in_place_unmapped: 0,
+                derived: derived::Owners::default(),
                 attach_of: HashMap::new(),
                 placed_at: BTreeMap::new(),
                 held_from: HashMap::new(),
@@ -1454,8 +1457,12 @@ impl VulkanBackend {
             r.retire(done);
         }
         self.exact.retire(done);
+        self.derived_exact_gone();
         if let Some(h) = self.hwrt.as_mut() {
             h.retire(&self.d, done);
+            for id in h.inputs_done(done) {
+                self.derived_drop(id);
+            }
         }
         if let Some((_, r)) = self.run_ring.as_mut() {
             r.retire(done);
@@ -2581,6 +2588,7 @@ impl Backend for VulkanBackend {
         }
         self.twin_slots.retain(|_, v| v.0 != id);
         self.texback_gone(id);
+        self.derived_texture_gone(id);
         // (Scanned only for an id it holds, `target_ids`; every insert goes through `target_at`.)
         if self.target_ids.remove(&id).is_some() {
             self.targets_at.retain(|_, v| *v != id);

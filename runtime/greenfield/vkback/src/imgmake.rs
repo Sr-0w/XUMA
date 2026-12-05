@@ -16,6 +16,11 @@ impl VulkanBackend {
                 self.tex_in_place += 1; self.arena.made(img.image, self.last_draw_serial);
                 return Ok(img);
             }
+            // Declined because its pages change after the renderer's position: the copy made below
+            // goes at that change (derived.rs).
+            if std::mem::take(&mut self.derived.declined) {
+                self.derived_copy_behind(id);
+            }
         }
         let depth_cap = desc.flags & 2 != 0;
         let (fmt, bpp) = fmt::dxgi(desc.format, depth_cap).ok_or_else(|| format!("DXGI format {} unmapped", desc.format))?;
@@ -192,8 +197,19 @@ impl VulkanBackend {
         if tiled_bytes < pitch * u64::from(h) {
             return Ok(None);
         }
+        // Stage M4: the address is resolved now, on the CPU, where the title's remaps took effect at
+        // their calls. If the title changed these pages after the event being handled, the memory
+        // there now is not this event's: a copy (filled through the title window, whose rebinds are
+        // ordered with the submissions) stands in until event processing reaches the change.
+        let bytes = pitch * u64::from(h);
+        umem::derived::advance(self.cur_seq);
+        if umem::derived::pending_over(&[(address, bytes)]) {
+            self.note("linear texture not in place yet: its title pages change after the event being handled (a copy until then)", || format!("{w}x{h} fmt {} at {address:#x}+{bytes:#x}", desc.format));
+            self.derived.declined = true;
+            return Ok(None);
+        }
         // Pass A: bound in place, its pages stay in RAM (umem pins them); None if part of it is in VRAM.
-        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_in_place(address as usize, pitch * u64::from(h))) else { return Ok(None) };
+        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_in_place(address as usize, bytes)) else { return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return Ok(None);
@@ -237,9 +253,10 @@ impl VulkanBackend {
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
             })?;
             self.count_tiling(&info);
-            self.in_place.insert(image, (address, pitch * u64::from(h), mem, off, uav, false));
-            self.in_place_at.insert(address, image);
-            umem::watch_unmaps();
+            // The image is these pages (C1): it goes when the title shows other pages at the address
+            // or these pages elsewhere (derived.rs).
+            let registration = self.derived_register(umem::derived::Kind::InPlaceImage, &[(address, bytes)], crate::derived::Owner::InPlace(image), false);
+            self.in_place.insert(image, (address, bytes, uav, registration));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }
@@ -271,70 +288,6 @@ fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange) -> vk::I
 }
 
 impl VulkanBackend {
-    /// G investigation: every image bound in place whose title address is now backed by other
-    /// memory than the image's binding (the title remapped or freed it): the image writes (UAV) or
-    /// reads the old physical pages. One line per image, the first time; counts of all checked.
-    pub(crate) fn check_in_place(&mut self) -> Vec<String> {
-        let Some(tm) = self.tm.as_ref() else { return vec![] };
-        let mut out = vec![];
-        let mut stale = vec![];
-        if self.in_place_unmapped > 0 && self.frame_no % 300 == 0 {
-            out.push(format!("  in-place images dropped at Executes for unmapped/remapped title memory: {} so far", self.in_place_unmapped));
-        }
-        let live: usize = self.in_place.len();
-        for (image, (address, len, mem, off, uav, said)) in self.in_place.iter_mut() {
-            if *said {
-                continue;
-            }
-            let now = tm.m.memory_at(*address as usize);
-            if now != Some((*mem, *off)) {
-                *said = true;
-                stale.push(*image);
-                let tl = umem::timeline::hole("in-place image over title memory", *address);
-                out.push(format!(
-                    "  in-place image no longer over its title memory (G): image {:?} at {address:#x}+{len:#x} unordered {uav}: bound to {:?}+{off:#x}, title address now {:?} {tl} ({live} in-place images)",
-                    image, mem, now
-                ));
-            }
-        }
-        // Pass C: an image over title memory shows what the title's address shows now. One whose
-        // address was remapped or freed goes, as a superseded placed texture does (its slots null and
-        // re-resolved, its key forgotten): named again, it is made over the memory there now.
-        if inplace_drop() {
-            for image in stale {
-                self.drop_stale_in_place(image);
-            }
-        }
-        out
-    }
-
-    /// Pass C, at each Execute (before its slots are read): images bound in place over a title range
-    /// umem unmapped or remapped since the last call go now, before any list of this submission
-    /// uses them (`check_in_place` at presents stays as the check that none was missed).
-    /// Title ranges umem unmapped or remapped since the last call (`umem::take_unmapped`), drained
-    /// once and given to every object derived from title memory: in-place images and hardware RT
-    /// structures (CONTRACTS.md C5).
-    pub(crate) fn title_unmapped(&mut self) {
-        if self.in_place.is_empty() && self.hwrt.is_none() {
-            return;
-        }
-        let ranges = umem::take_unmapped();
-        if ranges.is_empty() {
-            return;
-        }
-        self.drop_unmapped_in_place(&ranges);
-        let serial = self.serial + 1;
-        if let Some(h) = self.hwrt.as_mut() {
-            h.forget_over(&ranges, serial);
-            // The forgotten top levels' table entries show the empty one before anything recorded
-            // from now on, in the submission their structures stay alive through (`graves`).
-            if let Some(cb) = self.cb {
-                let cb = self.pre_op(cb, "op: copy");
-                self.hwrt_publish_tops(cb);
-            }
-        }
-    }
-
     /// Pass E memory at each Execute: bottom levels due for compaction (`hwrt_compact_due`).
     pub(crate) fn hwrt_execute_upkeep(&mut self) {
         if self.hwrt.is_some()
@@ -345,42 +298,42 @@ impl VulkanBackend {
         }
     }
 
-    fn drop_unmapped_in_place(&mut self, ranges: &[(u64, u64)]) {
-        if self.in_place.is_empty() || !inplace_drop() {
-            return;
-        }
-        // The largest in-place image (bounds the look-back below each range's start).
-        const MOST: u64 = 64 << 20;
-        let mut hit = Vec::new();
-        for &(s, n) in ranges {
-            for (&at, &image) in self.in_place_at.range(s.saturating_sub(MOST)..s + n) {
-                if let Some(&(_, len, ..)) = self.in_place.get(&image) {
-                    if at + len > s {
-                        hit.push(image);
-                    }
-                }
-            }
-        }
-        hit.sort_unstable_by_key(|i| vk::Handle::as_raw(*i));
-        hit.dedup();
-        for image in hit {
-            self.in_place_unmapped += 1;
-            self.drop_stale_in_place(image);
-        }
+    /// Images bound in place over title memory now.
+    pub fn in_place_images(&self) -> usize {
+        self.in_place.len()
     }
 
-    /// An image bound in place leaves both registers (retired, destroyed or dropped).
+    /// An image bound in place leaves the register (retired, destroyed or dropped) and its
+    /// registration ends.
     pub(crate) fn forget_in_place(&mut self, image: vk::Image) {
-        if let Some((address, ..)) = self.in_place.remove(&image) {
-            if self.in_place_at.get(&address) == Some(&image) {
-                self.in_place_at.remove(&address);
-            }
+        if let Some((.., registration)) = self.in_place.remove(&image) {
+            self.derived_drop(registration);
         }
     }
 
-    fn drop_stale_in_place(&mut self, image: vk::Image) {
+    /// The work being recorded uses `image`: if it is bound in place, its pages must still be the
+    /// title's at that address (a rule-32 error otherwise: `umem::derived::check_use`).
+    pub(crate) fn in_place_use(&self, image: vk::Image, what: &str) {
+        if let Some(&(.., registration)) = self.in_place.get(&image) {
+            self.derived_use(registration, what);
+        }
+    }
+
+    /// Pass C, stage M4: an image over title memory shows what the title's address shows. The pages
+    /// under it changed (`derived_reach`): it goes, as a superseded placed texture does (its slots
+    /// null and re-resolved, its key forgotten); named again, it is made over the memory there then.
+    pub(crate) fn drop_stale_in_place(&mut self, image: vk::Image) {
         self.forget_in_place(image);
         let Some(id) = self.images.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id) else { return };
+        self.drop_stale_texture(id, "in-place image dropped: its title address was remapped or freed (made again over the memory there when named)");
+    }
+
+    /// Texture `id` no longer stands for its title memory: its slots read null and are resolved
+    /// again, its placed key is forgotten and the object goes; named again, it is made anew.
+    pub(crate) fn drop_stale_texture(&mut self, id: u64, why: &str) {
+        if !self.images.contains_key(&id) {
+            return;
+        }
         let heap = self.view_heaps.first().map_or(0, |&(s, _)| s);
         let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
         self.count_remade(crate::remade::Why::Supersede, slots.len());
@@ -393,15 +346,7 @@ impl VulkanBackend {
             self.placed_ids.remove(&key);
             self.placed_at.remove(&(key.0, id));
         }
-        self.note("in-place image dropped: its title address was remapped or freed (made again over the memory there when named)", || format!("id {id:#x}"));
+        self.note(why, || format!("id {id:#x}"));
         self.destroy_object(id);
     }
 }
-
-/// Pass C diagnostic switch (`VKB_INPLACE_DROP=0`: in-place images whose title memory changed are
-/// only reported, not dropped), to tell its effect from others (device loss study, 2026-12-05).
-fn inplace_drop() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VKB_INPLACE_DROP").map_or(true, |v| v != "0"))
-}
-

@@ -1052,6 +1052,12 @@ impl VulkanBackend {
 
     /// Slot `index` shows `new` now (None: no evictable image).
     pub(crate) fn slot_set(&mut self, index: u32, new: Option<u64>) {
+        // Rule 32 (stage M4): a slot shows an image bound in place only while its pages are the title's.
+        if !self.in_place.is_empty()
+            && let Some(image) = new.and_then(|id| self.images.get(&id)).map(|i| i.image)
+        {
+            self.in_place_use(image, "a descriptor slot showing an image bound in place");
+        }
         let old = self.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
         if old != 0 {
             if let Some(n) = self.naming.get_mut(&old) {

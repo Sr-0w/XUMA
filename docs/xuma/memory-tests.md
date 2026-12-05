@@ -101,3 +101,37 @@ Also failing on this machine in the older `umem/tests/sparse_mode.rs`: three 487
   check runs under the OS tracker's lock (a concurrent view transition was seen half done).
 * Open: `sparse_mode.rs` `the_title_window_holds_every_title_address_at_its_own_offset`
   (pre-existing).
+
+## M4 (derived objects), night 2026-12-05
+* T5 and T6 no longer run a model: `vkback/tests/memory_contracts.rs` makes a `VulkanBackend` as the
+  game does and drives its production entry points; the title's memory calls are made as xmem makes
+  them (ledger, then umem). Results (RX 7800 XT, release, `--test-threads=1`):
+  `t5_gate_an_image_in_place_is_the_title_page` pass; `t5_in_place_image_across_a_remap` pass (the
+  in-step write reaches A, then B is intact after the move; one image dropped; no rule-32 error of
+  the registry); `t5_in_place_image_when_its_page_is_shown_elsewhere` pass (the page recycler's
+  order: shown at B before A is unmapped); `t6_derived_objects_follow_the_stream_position` pass
+  (renderer in step: 4 of 4 reads see the right page). T13 unchanged (ignored model).
+* Not covered: T6 with the renderer behind the title (needs the stream-ordered rebind of the title
+  window, M2; the registry's part is unit-tested: `changes_wait_for_the_owners_position`), T6's RT
+  part on a GPU.
+* After the merge of M5 and the M1 fixes (82dc6ba1): umem lib 63 passed (13 of them
+  `derived::tests`); vkback lib 189 passed, 3 ignored; `budget_sites` passes (this stage adds no
+  allocation site); `memory_contracts` 4 passed, T13 ignored.
+  `vkback/tests/policy.rs`: `file_size`, `toggles_registered` and `list_commands_go_through_the_tape`
+  fail on files this stage did not grow or touch (lib.rs and umem lib.rs are shorter than on the base).
+  umem: `sparse_mode::the_title_window_holds_every_title_address_at_its_own_offset` and
+  `sparse_probe::sparse_window_aliases_title_pages` fail here and on `vulkan/xmem-windows` (015e230f)
+  alike. In one full-suite run `gpu::protect_and_noaccess_commit` (Windows error 87 from
+  `commit_prot`) and `sparse_mode::concurrent_views_keep_cpu_and_lookup_in_agreement` ("view range
+  reaches address space that is not reserved") failed too; three reruns of both suites passed them,
+  as one run on the base did: intermittent, in the reservation paths, not looked into here.
+* The rig sets `VKB_NO_PIPELINE_CACHE=1`. Its first runs did not, and each backend made by a test
+  loaded the game's pipeline cache and wrote it back when dropped (8 shards, 10006.1 MiB, rewritten
+  from the driver's own data through a temporary file and a rename; each rewrite was loaded whole by
+  the next test). Any test that makes a `VulkanBackend` needs that switch.
+
+## Validation criterion: texture latency at scene changes (lead, 2026-12-05)
+Textures appear late or stay at low detail for too long after scene changes. M4 and pass C acceptance
+require the per-texture path timeline (request, DS completion, pages, image, conversion/transfer,
+descriptor, first GPU use) to show where the extra latency is, and the fix to come from the
+architecture (no preloading, fixed delays or systematic refreshes). Tracked in texture-latency.md.

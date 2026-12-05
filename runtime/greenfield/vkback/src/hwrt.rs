@@ -149,7 +149,7 @@ pub(crate) struct Stats {
     pub postbuild: u64,
     pub bound: u64,
     pub bound_missing: u64,
-    /// Structures dropped because the title unmapped their memory (`forget_over`).
+    /// Structures dropped because the title pages of their console structure changed (`forget`).
     pub forgotten: u64,
     /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
     pub compacted: u64,
@@ -219,6 +219,10 @@ pub(crate) struct HwRt {
     qpool: vk::QueryPool,
     qnext: u32,
     scratch_align: u64,
+    /// Stage M4 (derived.rs): each console structure's registration over its title memory, with
+    /// its span; and the inputs of builds not yet completed, by the serial of their submission.
+    dests: HashMap<u64, (umem::derived::DerivedId, u64)>,
+    inputs: Vec<(u64, umem::derived::DerivedId)>,
     pub(crate) stats: Stats,
 }
 
@@ -246,7 +250,7 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, stats: Stats::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], stats: Stats::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -313,26 +317,50 @@ impl HwRt {
         Ok(HostAs { accel, buf, addr, top, updatable: false, built: 0, prims: vec![], keeps: vec![] })
     }
 
-    /// The title unmapped or remapped `ranges` (umem events, drained at each Execute): the host
-    /// structures of console structures there no longer exist for the title; they leave the map
-    /// (destroyed once retired and unreferenced, `graves`), and a top level's table entry shows
-    /// the empty top level from the next publication. A structure the title builds there again
-    /// is made anew. (CONTRACTS.md C5: derived objects follow the title's mappings.)
-    pub(crate) fn forget_over(&mut self, ranges: &[(u64, u64)], serial: u64) {
-        let gone: Vec<u64> = self.map.keys().copied().filter(|&k| ranges.iter().any(|&(s, n)| k >= s && k < s + n)).collect();
-        for k in gone {
-            if let Some(a) = self.map.remove(&k) {
-                if a.top {
-                    if let Some(e) = self.empty.as_ref() {
-                        self.pending_tops.push((k, e.addr));
-                    }
-                } else {
-                    self.version += 1;
-                }
-                self.stats.forgotten += 1;
-                self.graves.push((serial, a));
+    /// The title pages under the console structure at `dest` changed (its registration was
+    /// invalidated, derived.rs): its host structure no longer exists for the title; it leaves the
+    /// map (destroyed once retired and unreferenced, `graves`), and a top level's table entry shows
+    /// the empty top level from the next publication (true then). A structure the title builds
+    /// there again is made anew. (CONTRACTS.md C0/C5: derived objects follow the title's pages.)
+    pub(crate) fn forget(&mut self, dest: u64, serial: u64) -> bool {
+        self.dests.remove(&dest);
+        let Some(a) = self.map.remove(&dest) else { return false };
+        let top = a.top;
+        if top {
+            if let Some(e) = self.empty.as_ref() {
+                self.pending_tops.push((dest, e.addr));
             }
+        } else {
+            self.version += 1;
         }
+        self.stats.forgotten += 1;
+        self.graves.push((serial, a));
+        top
+    }
+
+    /// The registration of the console structure at `dest`, and its span.
+    pub(crate) fn dest_registration(&self, dest: u64) -> Option<(umem::derived::DerivedId, u64)> {
+        self.dests.get(&dest).copied()
+    }
+
+    pub(crate) fn set_dest_registration(&mut self, dest: u64, id: umem::derived::DerivedId, span: u64) {
+        self.dests.insert(dest, (id, span));
+    }
+
+    /// The inputs of the builds recorded for the submission of `serial` are registered as `id`.
+    pub(crate) fn input_registered(&mut self, serial: u64, id: umem::derived::DerivedId) {
+        self.inputs.push((serial, id));
+    }
+
+    /// An input registration ended (its pages changed: `derived_reach`).
+    pub(crate) fn input_gone(&mut self, id: umem::derived::DerivedId) {
+        self.inputs.retain(|i| i.1 != id);
+    }
+
+    /// The timeline passed `done`: the builds submitted up to it have read their geometry; a built
+    /// structure holds its own copy (as the console's does), so their input registrations end.
+    pub(crate) fn inputs_done(&mut self, done: u64) -> Vec<umem::derived::DerivedId> {
+        self.inputs.extract_if(.., |i| i.0 <= done).map(|i| i.1).collect()
     }
 
     /// The table entry of the console top level at `console` (vkshader `tlas_hash`, the same probes
@@ -387,7 +415,7 @@ impl HwRt {
         let (held, n, used, spare) = self.bytes();
         let s = &self.stats;
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten on unmap {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {})",
+            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {})",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -425,6 +453,8 @@ struct Planned {
     refit_of: Option<Arc<HostAs>>,
     /// A top level: the bottom levels its instance table names.
     keeps: Vec<Arc<HostAs>>,
+    /// The title memory the build reads (address, bytes): geometry, transforms, instances.
+    inputs: Vec<(u64, u64)>,
 }
 
 /// The device address of title address `va` through the title window.
@@ -444,8 +474,6 @@ impl VulkanBackend {
             match made {
                 Ok(h) => {
                     self.hwrt = Some(Box::new(h));
-                    // Structures follow the title's mappings (`forget_over`).
-                    umem::watch_unmaps();
                     self.hwrt_make_empty();
                 }
                 Err(e) => {
@@ -489,12 +517,28 @@ impl VulkanBackend {
         for b in bottoms.into_iter().chain(tops) {
             let placed = self.hwrt_plan(b, bias).and_then(|p| self.hwrt_place(p));
             match placed {
-                Ok(r) => records.push(r),
+                Ok(r) => {
+                    // The console structure lives in title memory at its destination: the host
+                    // structure follows those pages (derived.rs).
+                    self.hwrt_dest(r.0.build.dest, r.0.build.told.max(1));
+                    records.push(r)
+                }
                 Err(e) => self.fail("hardware RT build not made (dropped)", || e),
             }
         }
         if records.is_empty() {
             return;
+        }
+        // The geometry these builds read through the title window, registered until their
+        // submission completed (`HwRt::inputs_done`): a change of those pages before the builds
+        // were submitted is a rule-32 error (`derived_reach`). Over holes: an extent computed from
+        // counts and strides may run past the title's buffer by less than one element.
+        let inputs: Vec<(u64, u64)> = records.iter().flat_map(|r| r.0.inputs.iter().copied()).filter(|i| i.0 != 0 && i.1 != 0).collect();
+        if !inputs.is_empty() {
+            let id = self.derived_register(umem::derived::Kind::RtInput, &inputs, crate::derived::Owner::RtInput(serial), true);
+            if let Some(h) = self.hwrt.as_mut() {
+                h.input_registered(serial, id);
+            }
         }
         // Record: the preps, a barrier, bottom-level builds, a barrier, top-level builds, a barrier.
         self.end_pass(cb);
@@ -576,7 +620,7 @@ impl VulkanBackend {
         // SAFETY: `self.d` is not touched through `h` (a separate field).
         let d = unsafe { &*d };
         let mut flags = vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F);
-        let mut p = Planned { build: b, geoms: vec![], ranges: vec![], preps: vec![], leases: vec![], flags, refit_of: None, keeps: vec![] };
+        let mut p = Planned { build: b, geoms: vec![], ranges: vec![], preps: vec![], leases: vec![], flags, refit_of: None, keeps: vec![], inputs: vec![] };
         if p.build.is_top() {
             let n = p.build.num_descs;
             // The instance table: every bottom level, sorted by console address.
@@ -604,6 +648,7 @@ impl VulkanBackend {
             p.keeps = keeps.clone();
             let out = h.lease(d, u64::from(n.max(1)) * 64, false)?;
             if n > 0 && p.build.instances != 0 {
+                p.inputs.push((p.build.instances, u64::from(n) * 64));
                 p.preps.push(Prep { src: window(bias, p.build.instances), dst: out.addr, aux: table_addr, count: n, limit: entries, mode: mode::INSTANCES, fmt: 0 });
             }
             let n = if p.build.instances == 0 { 0 } else { n };
@@ -655,6 +700,7 @@ impl VulkanBackend {
                     }
                     let vb = h.lease(d, u64::from(vcount) * 12, false)?;
                     let stride = (g.vertex_stride() & 0x7FFF) as u32;
+                    p.inputs.push((g.vertex_buffer(), u64::from(vcount) * u64::from(stride.max(8))));
                     if kind == u32::MAX {
                         p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride.max(8), mode: mode::QUANT24, fmt: 0 });
                     } else {
@@ -662,6 +708,13 @@ impl VulkanBackend {
                     }
                     let mut indices = 0;
                     if let Some(m) = imode {
+                        // (A meshlet index stream's extent is its decoder's to know: its first page.)
+                        let index_bytes = match m {
+                            mode::IB16 => u64::from(icount) * 2,
+                            mode::IB32 => u64::from(icount) * 4,
+                            _ => 1,
+                        };
+                        p.inputs.push((g.index_buffer(), index_bytes));
                         let ib = h.lease(d, u64::from(tris) * 12, false)?;
                         p.preps.push(Prep { src: window(bias, g.index_buffer()), dst: ib.addr, aux: 0, count: tris, limit: vcount, mode: m, fmt: 0 });
                         indices = ib.addr;
@@ -669,6 +722,7 @@ impl VulkanBackend {
                     }
                     let mut transform = 0;
                     if g.transform() != 0 {
+                        p.inputs.push((g.transform(), 48));
                         let t = h.lease(d, 64, false)?;
                         p.preps.push(Prep { src: window(bias, g.transform()), dst: t.addr, aux: 0, count: 12, limit: 0, mode: mode::TRANSFORM, fmt: 0 });
                         transform = t.addr;
@@ -686,6 +740,7 @@ impl VulkanBackend {
                         p.ranges.push(range(0));
                         continue;
                     }
+                    p.inputs.push((start, count * stride));
                     p.geoms.push(crate::tape::AsGeom::Aabbs { flags: gflags, data: window(bias, start), stride });
                     p.ranges.push(range(count as u32));
                 }
@@ -800,6 +855,18 @@ impl VulkanBackend {
         Ok((p, dst, scratch_addr, mode, src))
     }
 
+    /// The console structure at `dest` (`span` bytes of title memory) has a host structure: its
+    /// registration over those pages, made if there is none (one invalidated left with `forget`).
+    fn hwrt_dest(&mut self, dest: u64, span: u64) {
+        if self.hwrt.as_ref().is_none_or(|h| h.dest_registration(dest).is_some()) {
+            return;
+        }
+        let id = self.derived_register(umem::derived::Kind::RtStructure, &[(dest, span)], crate::derived::Owner::RtStructure(dest), false);
+        if let Some(h) = self.hwrt.as_mut() {
+            h.set_dest_registration(dest, id, span);
+        }
+    }
+
     /// `Call::HwRtCopy`: the destination names the source's host structure (no GPU copy).
     pub(crate) fn hwrt_copy(&mut self, dest: u64, src: u64, mode: u32) {
         let serial = self.serial + 1;
@@ -825,6 +892,9 @@ impl VulkanBackend {
         if !top {
             h.version += 1;
         }
+        // The copy lives at `dest` with the source's span.
+        let span = h.dest_registration(src).map_or(1, |r| r.1);
+        self.hwrt_dest(dest, span);
         if top {
             if let Some(cb) = self.cb {
                 let cb = self.pre_op(cb, "op: copy");

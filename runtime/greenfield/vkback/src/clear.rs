@@ -130,6 +130,9 @@ impl crate::VulkanBackend {
             }
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
+        // Rule 32 (stage M4): a clear of an image bound in place writes title pages; the image was
+        // dropped before this event's work if those pages changed.
+        self.in_place_use(image, "a clear of an image bound in place");
         unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
         self.dirty = true;
         self.sync_op(|| format!("clear rtv {:#x}", t.resource));

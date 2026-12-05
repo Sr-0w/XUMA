@@ -70,6 +70,8 @@ pub(crate) struct Homes {
     due: Vec<Key>,
     /// Homes let go: (serial the timeline must pass, offset, span).
     later: Vec<(u64, u64, u64)>,
+    /// Keys whose home went since `take_gone` (their derived registrations end: derived.rs).
+    gone: Vec<Key>,
 }
 
 impl Homes {
@@ -106,6 +108,7 @@ impl Homes {
             self.homes.remove(&key);
             self.due.retain(|k| *k != key);
             self.later.push((serial, off, key.span()));
+            self.gone.push(key);
         }
     }
 
@@ -168,6 +171,19 @@ impl Homes {
         for h in self.homes.values_mut() {
             h.copied = u64::MAX;
         }
+    }
+
+    /// The title pages under `key` changed (derived.rs): its home is copied again at its next read,
+    /// whatever the sync epoch.
+    pub(crate) fn stale(&mut self, key: Key) {
+        if let Some(h) = self.homes.get_mut(&key) {
+            h.copied = u64::MAX;
+        }
+    }
+
+    /// The keys whose home went since the last call.
+    pub(crate) fn take_gone(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.gone)
     }
 
     /// The timeline passed `done`: homes let go before it are free again.
@@ -378,6 +394,8 @@ impl VulkanBackend {
                 self.fail("buffer view not on 4 bytes: title memory gone before its copy (stale copy read)", || format!("{:#x} {tl}", key.addr));
                 continue;
             }
+            // The home holds these pages' bytes from now on (stage M4): told when they change.
+            self.derived_exact(key);
             let snap = key.span() / 2;
             let plan_spans: Vec<(u64, u64)> = spans.iter().map(|s| (s.len, s.rel_off)).collect();
             if let Some((from, has_hole)) = exact_copy_plan(&plan_spans, key.len, key.bytes()) {

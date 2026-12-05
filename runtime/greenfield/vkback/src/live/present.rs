@@ -32,8 +32,11 @@ impl Live {
         if crate::direct_skip() && self.stats.presents % 300 == 0 {
             (self.log)(&format!("  pass B step 2: title view-heap slot reads left out (entry read directly): {} so far", super::slots::DIRECT_SKIPPED.load(std::sync::atomic::Ordering::Relaxed)));
         }
-        for line in self.be.check_in_place() {
-            (self.log)(&line);
+        self.be.derived_reach();
+        if self.stats.presents % 300 == 0 {
+            for line in self.be.derived_lines() {
+                (self.log)(&line);
+            }
         }
         if let Some(line) = crate::usage::present() {
             (self.log)(&line);

@@ -4,18 +4,28 @@
 //! Synthetic and title-independent. T5 and T6 need the GPU: never run them while a game run is in
 //! progress.
 //!
-//! What is real here and what is a model. Real: umem (`umem::Memory`, pools, views, the sparse
-//! title window, the unmap watch), vkback's device (`vkback::dev::Dev::from_umem`) and its one
-//! submission path (`Dev::submit` -> `dev::submit_on` -> `Memory::queue_submit`), and the Vulkan
-//! calls vkback makes for an image bound in place (the create info, memory and layout checks of
-//! `imgmake.rs::make_linear_in_place`) and for an unordered clear (`clear.rs`: a colour clear in
-//! `GENERAL`). A model: the renderer's stream processing (`Renderer` below), because
-//! `VulkanBackend` cannot be made without a capture, the shader tools and a live event stream, and
-//! its in-place and invalidation methods are `pub(crate)`. The model applies today's rule, read in
-//! `live.rs` (`Call::Execute`: `title_unmapped()` first, then the lists are recorded and
-//! submitted) and `imgmake.rs` (`drop_unmapped_in_place`, an image named again is made over the
-//! memory there now). Tests that depend on the model are `#[ignore]`d with that reason; run them
-//! with `--ignored`. The hook that would let them drive the real backend is in each reason.
+//! What is real here. umem (`umem::Memory`, pools, views, the sparse title window), the page ledger
+//! (`umem::ledger`) and the derived-object registry (`umem::derived`), and vkback's renderer itself:
+//! a `VulkanBackend` made as the game makes it (`VulkanBackend::with_dev` over a umem device and
+//! title memory, live) and driven through its production entry points: the `Backend` trait
+//! (`create_object`, `tick`, `begin_list`, `copy_texture_region`, `copy_buffer_region`, `end_list`,
+//! `submit`) and `derived_reach`, which the live loop calls at each Execute before the submission's
+//! slots and lists (`live.rs`). Nothing of the renderer is modelled.
+//!
+//! What stands in for another component. The title's memory calls: `Title` below does what xmem
+//! does for `XMemAllocatePhysicalPages` / `XMemMapPhysicalPages` / unmap (the ledger transaction
+//! and umem's view, in xmem's order), because boxon-hle is not a dependency of this crate. The live
+//! loop's event decoding: the tests call the backend as `live.rs` does for the events of their
+//! stream (an object made alive when an event names it, `tick` with the event's sequence number).
+//!
+//! T5's gate (`t5_gate_...`) keeps its own small harness: it checks a driver fact, below vkback.
+//!
+//! Not here yet: T6 with the renderer *behind* the title (the remap made on the CPU before the
+//! renderer handled the Execute sent before it). It needs `ledger::Transition::stream` and the
+//! stream-ordered rebind of the title window (M2); the registry's side of it is unit-tested in
+//! `umem/src/derived.rs` (`changes_wait_for_the_owners_position`). T6's RT part (a structure whose
+//! geometry is remapped) needs the ray-query device path and build records; the registry's rule for
+//! build inputs is in `hwrt.rs`/`derived.rs` and is not exercised on a GPU here.
 
 use ash::vk;
 use std::collections::BTreeMap;
@@ -113,8 +123,8 @@ fn wrong_words(at: usize, words: usize, tag: u32) -> (usize, Option<(usize, u32)
     (n, first)
 }
 
-/// The renderer as far as these tests need it: lists recorded, images bound in place over title
-/// memory, and the processing of an Execute with today's rule for derived objects.
+/// T5's gate only: command buffers and an image bound in place with vkback's create info, on
+/// vkback's device and submission path (the driver fact under `make_linear_in_place`).
 struct Renderer<'a> {
     h: &'a H,
     /// `VulkanBackend::serial`: the timeline value of the last submission.
@@ -126,15 +136,13 @@ struct Renderer<'a> {
     /// Setup commands of images made since the last Execute (`record_setup`), submitted ahead of its lists.
     setup: Vec<vk::CommandBuffer>,
     lists: Vec<vk::CommandBuffer>,
-    /// Ranges umem reported unmapped or remapped, as drained at Executes.
-    drained: Vec<(u64, u64)>,
 }
 
 impl<'a> Renderer<'a> {
     fn new(h: &'a H) -> Self {
         // The timeline goes on from where an earlier renderer on this device left it.
         let serial = unsafe { h.dev.dev.get_semaphore_counter_value(h.timeline) }.expect("the timeline's value");
-        Renderer { h, serial, in_place: BTreeMap::new(), retired: vec![], setup: vec![], lists: vec![], drained: vec![] }
+        Renderer { h, serial, in_place: BTreeMap::new(), retired: vec![], setup: vec![], lists: vec![] }
     }
 
     /// A recorded command buffer (not submitted): a title list as vkback holds it before its Execute.
@@ -197,24 +205,9 @@ impl<'a> Renderer<'a> {
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
             d.end_command_buffer(cb).unwrap();
             self.setup.push(cb);
-            umem::watch_unmaps();
             self.in_place.insert(address, (image, IMG_BYTES));
             Some(image)
         }
-    }
-
-    /// `title_unmapped` (imgmake.rs), today's rule: images bound in place over a title range umem
-    /// unmapped or remapped since the last call go.
-    fn title_unmapped(&mut self) {
-        let ranges = umem::take_unmapped();
-        for &(s, n) in &ranges {
-            let hit: Vec<u64> = self.in_place.range(s.saturating_sub(64 << 20)..s + n).filter(|&(&at, &(_, len))| at + len > s).map(|(&at, _)| at).collect();
-            for at in hit {
-                let (image, _) = self.in_place.remove(&at).unwrap();
-                self.retired.push(image);
-            }
-        }
-        self.drained.extend(ranges);
     }
 
     /// Submits the setup commands and `lists` as one submission (`Dev::submit`); its timeline value.
@@ -289,13 +282,6 @@ fn scene(h: &H) -> Scene {
     s
 }
 
-/// GPU work that takes a while (keeps a submission in flight): fills of the scratch range.
-fn busy(d: &ash::Device, cb: vk::CommandBuffer, win: vk::Buffer, s: &Scene, times: u32) {
-    for i in 0..times {
-        unsafe { d.cmd_fill_buffer(cb, win, s.scratch as u64, SCRATCH, i) };
-    }
-}
-
 /// T5, the fact it rests on (C1 "every view of a page, an image bound in place included, reads
 /// and writes that page"; study 2.6 "the in-place image is created without an external-memory
 /// chain while host-imported memory is bound to it: to be checked"): an image bound in place over
@@ -333,137 +319,382 @@ fn t5_gate_an_image_in_place_is_the_title_page() {
     h.mem.destroy_pool(s.pool).unwrap();
 }
 
+// ---------------------------------------------------------------------------------------------
+// T5, T6 on the renderer itself
+// ---------------------------------------------------------------------------------------------
+
+use frame::backend::Backend;
+use frame::d3d::{ResourceDesc, TexLoc, TexLocKind};
+use frame::objects::{Kind as ObjectKind, Object, ResourceInfo};
+use umem::ledger::{self, Backing};
+use vkback::VulkanBackend;
+
+/// DXGI_FORMAT_R8G8B8A8_UNORM.
+const RGBA8: u32 = 28;
+/// Object ids of the test stream.
+const QUEUE: u64 = 0x10;
+const LIST: u64 = 0x20;
+const ALLOCATOR: u64 = 0x21;
+
+const USE_AFTER: &str = "derived: use of an object after its title pages changed";
+const UNKNOWN_PAGES: &str = "derived: an object registered over title pages nobody knows";
+
+/// The title's physical pages and its mapping calls, as xmem makes them
+/// (`XMemAllocatePhysicalPages`: pages in the ledger, backed by a umem pool;
+/// `XMemMapPhysicalPages`: umem's view, then the ledger learns the address; unmap: the ledger, then
+/// umem's view goes).
+struct Title {
+    mem: Arc<Memory>,
+    pool: Pool,
+    /// The identity of this test's pages in the ledger (one per test: the ledger is the process's).
+    section: u64,
+    mapped: Vec<usize>,
+}
+
+impl Title {
+    fn new(mem: &Arc<Memory>, pages: u64) -> Title {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let section = (u64::from(std::process::id()) << 32) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pool = mem.create_pool(Kind::GttCached, (pages * PAGE).next_multiple_of(4 * MIB), 4 * MIB).unwrap();
+        ledger::lock().allocate(pages, |i| Backing::Section(section, i)).expect("the ledger takes the title's pages");
+        Title { mem: mem.clone(), pool, section, mapped: vec![] }
+    }
+
+    /// The title shows its page `index` at `at` (in place of what `at` showed).
+    fn map(&mut self, at: usize, index: u64) {
+        self.mem.pool_view(self.pool, index * PAGE, PAGE, at).unwrap();
+        ledger::lock().map_backing(at as u64, Backing::Section(self.section, index)).expect("the ledger maps the page");
+        if !self.mapped.contains(&at) {
+            self.mapped.push(at);
+        }
+    }
+
+    /// The title unmaps `at`.
+    fn unmap(&mut self, at: usize) {
+        ledger::lock().unmap(at as u64, PAGE).expect("the ledger unmaps the address");
+        self.mem.unview(at, PAGE).unwrap();
+        self.mapped.retain(|a| *a != at);
+    }
+
+    fn end(mut self) {
+        for at in std::mem::take(&mut self.mapped) {
+            self.unmap(at);
+        }
+        self.mem.destroy_pool(self.pool).unwrap();
+    }
+}
+
+/// vkback's renderer as the game makes it (vkback-bridge: `Dev::from_umem`, `TitleMemory::new`,
+/// `VulkanBackend::with_dev`, live), with the texture descriptions the live loop's provider would
+/// give for the objects of the test's stream.
+struct Rig {
+    be: Option<VulkanBackend>,
+    mem: Arc<Memory>,
+    textures: Arc<Mutex<std::collections::HashMap<u64, (ResourceDesc, u64)>>>,
+    /// The title's event stream position (the sequence number of the last event handled).
+    seq: u64,
+    dir: std::path::PathBuf,
+    _guard: MutexGuard<'static, ()>,
+}
+
+fn rig() -> Rig {
+    let guard = GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // The game's pipeline cache is not this test's to load or to write back (`VulkanBackend`'s
+    // drop saves it): the renderer's own switch, set before any backend exists and under the
+    // tests' lock.
+    // SAFETY: no other thread of this process reads the environment now (the GPU tests' lock is
+    // held and no backend, with its threads, exists yet).
+    unsafe { std::env::set_var("VKB_NO_PIPELINE_CACHE", "1") };
+    // The device as the renderer needs it (descriptor buffers and the rest: `full_features`).
+    let cfg = Config { chunk_size: 16 * MIB, vram_headroom: 256 * MIB, full_features: true, log: Arc::new(|s| println!("    [log] {s}")), ..Default::default() };
+    let mem = Arc::new(Memory::new(cfg).expect("Memory::new"));
+    mem.start_bind_sender();
+    let dev = Dev::from_umem(mem.clone()).expect("Dev::from_umem");
+    let tm = vkback::tmem::TitleMemory::new(mem.clone());
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("xuma-memory-contracts-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    // No shader of the title is used: the tools' places exist and stay empty.
+    let tools = vkback::shader::Tools::live(None, dir.join("tr.sqlite"), dir.join("translate"), dir.join("probe"));
+    let cfg = vkback::Config { tools, capture: dir.clone(), shaders: vec![], skip_upload: Default::default(), heap_slots: 4096, heap_addrs: Default::default() };
+    let mut be = VulkanBackend::with_dev(cfg, dev, Some(tm)).expect("VulkanBackend::with_dev");
+    be.live = true;
+    let textures: Arc<Mutex<std::collections::HashMap<u64, (ResourceDesc, u64)>>> = Arc::default();
+    let known = textures.clone();
+    be.set_texture_provider(Box::new(move |k| {
+        let frame::texture::TexKey::Object(id) = k else { return None };
+        let (desc, address) = *known.lock().unwrap().get(id)?;
+        frame::texture::TextureInfo::build(*k, desc, Some(address), None, 0).map(|i| (i, None))
+    }));
+    Rig { be: Some(be), mem, textures, seq: 0, dir, _guard: guard }
+}
+
+impl Rig {
+    fn be(&mut self) -> &mut VulkanBackend {
+        self.be.as_mut().unwrap()
+    }
+
+    /// The next event of the title's stream is handled.
+    fn event(&mut self) -> u64 {
+        self.seq += 1;
+        let seq = self.seq;
+        self.be().tick(seq);
+        seq
+    }
+
+    /// A linear 64x64 RGBA8 texture with unordered access whose memory is at `address` (an event
+    /// names it: made alive in the backend, `Live::obj`).
+    fn texture(&mut self, id: u64, address: usize) {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: 1, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags: 4 };
+        self.textures.lock().unwrap().insert(id, (desc, address as u64));
+        let seq = self.event();
+        let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
+        self.be().create_object(&Object { id, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
+    }
+
+    /// A buffer of `size` bytes at `address`.
+    fn buffer(&mut self, id: u64, address: usize, size: u64) {
+        let seq = self.event();
+        let info = ResourceInfo { desc: None, address: Some(address as u64), size, size_is_estimate: false, heap: None };
+        self.be().create_object(&Object { id, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
+    }
+
+    /// An Execute of one list whose calls are `record`, as `live.rs` handles it: derived objects
+    /// whose pages changed are acted on, then the list is recorded and the submission made. The
+    /// submission's timeline value.
+    fn execute(&mut self, record: impl FnOnce(&mut VulkanBackend)) -> u64 {
+        self.event();
+        let be = self.be();
+        be.derived_reach();
+        be.begin_list(LIST, ALLOCATOR, 0);
+        record(be);
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        be.submitted_serial()
+    }
+
+    fn wait(&mut self, serial: u64) {
+        let timeline = self.be().timeline();
+        unsafe { self.mem.device().wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[timeline]).values(&[serial]), 60_000_000_000) }.expect("the submission completed");
+    }
+
+    fn end(mut self) {
+        unsafe { self.mem.device().device_wait_idle().ok() };
+        drop(self.be.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+        // umem's sender thread upgrades its weak reference for a moment: wait until this is the last one.
+        while Arc::strong_count(&self.mem) > 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// The footprint of the test image in a buffer (256-byte rows).
+fn footprint(resource: u64, offset: u64) -> Option<TexLoc> {
+    Some(TexLoc { resource, what: TexLocKind::Placed { offset, format: RGBA8, width: SIDE, height: SIDE, depth: 1, row_pitch: SIDE * 4 } })
+}
+
+fn whole(resource: u64) -> Option<TexLoc> {
+    Some(TexLoc { resource, what: TexLocKind::Subresource(0) })
+}
+
 /// T5 (C0 "derived objects are invalidated at the transaction's position"; study 2.2 "an
 /// unordered-access write through an in-place image reaches the physical page even after the
-/// title gave the address other pages"): an unordered clear is recorded on an image bound in
-/// place over page P at address A. Before the list is executed the title unviews A, views P at B
-/// and writes a pattern there (P has a new owner). Then the Execute comes and the list is
-/// submitted. B's pattern must be intact: the clear was aimed at A, which no longer shows P.
-/// Expected to fail before M4: the image holds the physical memory, not the address; the drain at
-/// the Execute drops the image from the registers but the recorded clear still runs.
+/// title gave the address other pages"). A texture bound in place over page P at address A. A
+/// list writes it (a copy into the texture). Before the Execute the title unmaps A, maps P at B
+/// and writes a pattern there (P has a new owner). The Execute comes: B's pattern must be intact,
+/// because the image over P was invalidated at the unmap, before this Execute's work.
+/// First the same write in step, which must reach A: the test's own check that the write is real.
 #[test]
-#[ignore = "drives a model of vkback's Execute processing (live.rs: title_unmapped, then record and submit) on the real umem, device and submission path. Hook needed to run on the real backend: a test constructor of VulkanBackend over a umem device with no capture, and its in-place and Execute entry points reachable from a test (see the report)"]
 fn t5_in_place_image_across_a_remap() {
-    let h = harness();
-    if !h.mem.supports_host_alias() {
+    let mut r = rig();
+    if !r.mem.supports_host_alias() {
         panic!("T5: no host alias");
     }
-    let s = scene(&h);
-    let mut r = Renderer::new(&h);
-    h.mem.pool_view(s.pool, 0, PAGE, s.a).unwrap(); // A shows P
-    fill_words(s.a, IMG_WORDS, 0x5200_0000);
-    let Some(image) = r.image_at(s.a as u64) else {
-        println!("  T5 skipped: this driver does not take the in-place layout");
+    let w = window_low(64 * MIB);
+    let (a, b, c) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 4);
+    let (use_after, unknown) = (umem::loud::count(USE_AFTER), umem::loud::count(UNKNOWN_PAGES));
+    title.map(a, 0); // A shows P
+    title.map(c, 1); // the copy's source
+    fill_words(a, IMG_WORDS, 0x5200_0000);
+    fill_words(c, IMG_WORDS, 0x5300_0000);
+    const TEX: u64 = 0x1001;
+    const SRC: u64 = 0x2001;
+    r.texture(TEX, a);
+    r.buffer(SRC, c, IMG_BYTES);
+    if r.be().in_place_images() != 1 {
+        println!("  T5 skipped: this driver does not take the in-place layout (vkback fills a copy then)");
+        title.end();
+        r.end();
         return;
-    };
-    // The image exists on the GPU (its setup went with an earlier Execute).
-    let v = r.submit(&[]);
+    }
+    // In step: the list's write reaches the title's page through the image.
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
     r.wait(v);
-    // The title's list: an unordered clear of the image.
-    let list = r.record(|d, cb| unsafe { d.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 0.0] }, &[image_range()]) });
-    // The title moves P from A to B and writes it there.
-    h.mem.unview(s.a, PAGE).unwrap();
-    h.mem.pool_view(s.pool, 0, PAGE, s.b).unwrap();
-    fill_words(s.b, IMG_WORDS, 0x5500_0000);
-    // The Execute: today's rule, then the list goes to the GPU.
-    r.title_unmapped();
-    let told = r.drained.iter().any(|&(at, n)| at <= s.a as u64 && s.a as u64 + PAGE <= at + n);
-    let dropped = !r.in_place.contains_key(&(s.a as u64));
-    let v = r.submit(&[list]);
+    let (n, first) = wrong_words(a, IMG_WORDS, 0x5300_0000);
+    assert_eq!(n, 0, "T5: a copy into the in-place texture did not reach its title memory ({n} of {IMG_WORDS} words; first {first:x?}): the test's write is not real");
+    // The title moves P from A to B and writes it there; then the Execute of a list that writes
+    // the texture comes.
+    title.unmap(a);
+    title.map(b, 0);
+    fill_words(b, IMG_WORDS, 0x5500_0000);
+    fill_words(c, IMG_WORDS, 0x5600_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
     r.wait(v);
-    let (n, first) = wrong_words(s.b, IMG_WORDS, 0x5500_0000);
-    drop(r);
-    h.mem.destroy_pool(s.pool).unwrap();
-    assert_eq!(n, 0, "T5 (C0 derived objects, study 2.2): an unordered clear recorded on an in-place image over A before the title moved its page to B ran after the move and overwrote {n} of {IMG_WORDS} words of the pattern the new owner wrote at B (first (index, value) {first:x?}); umem reported the unmap of A at the Execute: {told}, image dropped from the registers then: {dropped}");
+    let (n, first) = wrong_words(b, IMG_WORDS, 0x5500_0000);
+    let (left, acted) = (r.be().in_place_images(), r.be().derived_acted());
+    let (use_after_now, unknown_now) = (umem::loud::count(USE_AFTER), umem::loud::count(UNKNOWN_PAGES));
+    title.end();
+    r.end();
+    assert_eq!(n, 0, "T5 (C0 derived objects, study 2.2): a write to an in-place texture over A, submitted after the title moved its page to B, overwrote {n} of {IMG_WORDS} words of the pattern the new owner wrote at B (first (index, value) {first:x?})");
+    assert_eq!((left, acted[0]), (0, 1), "T5: the image over the moved page was not dropped at the Execute (images in place left, dropped)");
+    assert_eq!(use_after_now, use_after, "T5: an invalidated object was used (rule 32)");
+    assert_eq!(unknown_now, unknown, "T5: a registration over unknown pages (rule 32)");
+}
+
+/// T5, the page recycler's order (console-semantics.md 1): the title shows P at its new address B
+/// **before** it unmaps the old address A. No unmap has happened when the Execute comes, yet P has
+/// a new user: the image over P at A must be gone before this Execute's work. (An unmap-driven rule
+/// would keep it.)
+#[test]
+fn t5_in_place_image_when_its_page_is_shown_elsewhere() {
+    let mut r = rig();
+    if !r.mem.supports_host_alias() {
+        panic!("T5: no host alias");
+    }
+    let w = window_low(64 * MIB);
+    let (a, b) = (w, w + 8 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    let use_after = umem::loud::count(USE_AFTER);
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, 0x5700_0000);
+    const TEX: u64 = 0x1002;
+    r.texture(TEX, a);
+    if r.be().in_place_images() != 1 {
+        println!("  T5 skipped: this driver does not take the in-place layout");
+        title.end();
+        r.end();
+        return;
+    }
+    let v = r.execute(|_| {});
+    r.wait(v);
+    assert_eq!(r.be().in_place_images(), 1, "an Execute with no change keeps the image");
+    title.map(b, 0); // the alias: P at B too
+    let v = r.execute(|_| {});
+    r.wait(v);
+    let (left, acted) = (r.be().in_place_images(), r.be().derived_acted());
+    let use_after_now = umem::loud::count(USE_AFTER);
+    title.end();
+    r.end();
+    assert_eq!((left, acted[0]), (0, 1), "T5 (C0, console-semantics.md 1): the image over a page the title showed at a new address was kept past the next Execute (images in place left, dropped)");
+    assert_eq!(use_after_now, use_after, "T5: an invalidated object was used (rule 32)");
 }
 
 /// T6 (C0 "a transaction takes effect for the GPU between the submissions that hold events before
 /// and after it; derived objects are invalidated at the transaction's position"; C5; study 2.3,
-/// 4.3): an image bound in place and a buffer view (the title window at the address, resolved at
-/// slot write: `locate_span`) over a title page at A. The title's stream is: Execute E1 (reads
-/// both), remap of A from page P1 to page P2, Execute E2 (reads both). E1 must see P1 through
-/// both objects and E2 must see P2.
-/// Two timings of the same stream:
-/// 1. the renderer in step with the title: E1 is submitted before the title's remap call;
-/// 2. the renderer behind the title (`Present` never blocks, study 2.7): the title's remap call
-///    happens on the CPU before the renderer has processed E1.
-/// Expected to fail before M2/M4 in timing 2: the remap is not a stream event, so E1, processed
-/// after it, finds the image dropped and made again over P2 and the window already rebound.
-/// Timing 1 rests on umem's order between a rebind and the work submitted before it (gate T2):
-/// where a rebind takes effect before that work has run, E1 reads P2 through the buffer view.
-/// The third derived object of the study's T6, an RT structure whose geometry inputs are
-/// remapped, is not built here (it needs the ray-query pipeline): specified in the report.
+/// 4.3), the renderer in step with the title: a texture bound in place and a buffer view over a
+/// title page at A. The stream: Execute E1 (reads both), remap of A from page P1 to page P2,
+/// Execute E2 (reads both). E1 must see P1 through both objects and E2 must see P2: the image over
+/// P1 is dropped at E2 and the texture, named again, is made over P2; the buffer view is the title
+/// window at A, rebound by umem behind E1's submission.
+/// (The renderer behind the title, and the RT part: see the file's note.)
 #[test]
-#[ignore = "drives a model of vkback's Execute processing (live.rs: title_unmapped, then record and submit; an in-place image named again is made over the memory there now) on the real umem, device and submission path. Hook needed: as for T5, plus a stream position on umem's remap calls (the M2 transaction interface)"]
 fn t6_derived_objects_follow_the_stream_position() {
-    let h = harness();
-    if !h.mem.supports_host_alias() {
+    let mut r = rig();
+    if !r.mem.supports_host_alias() {
         panic!("T6: no host alias");
     }
-    let s = scene(&h);
-    let mut bad = Vec::new();
-    for behind in [false, true] {
-        let mut r = Renderer::new(&h);
-        // P1 = pool page 0 at A; P2 = pool page 1, filled through the fixed view.
-        let _ = h.mem.unview(s.a, PAGE);
-        h.mem.pool_view(s.pool, 0, PAGE, s.a).unwrap();
-        let (x1, x2) = if behind { (0x6300_0000, 0x6400_0000) } else { (0x6100_0000, 0x6200_0000) };
-        fill_words(s.a, IMG_WORDS, x1);
-        fill_words(s.canon + PG, IMG_WORDS, x2);
-        unsafe { std::ptr::write_bytes(s.out as *mut u8, 0, 4 * PG) };
-        // The buffer view: resolved once, when the title wrote the slot.
-        let view = h.mem.locate_span(s.a, IMG_BYTES).expect("A is title memory");
-        let (win, out) = (h.win, s.out);
-        // What an Execute does in the renderer: today's rule for derived objects, the image named
-        // by the list (made if it is not there), the list recorded and submitted.
-        let execute = |r: &mut Renderer, slot: usize, wait_work: bool| -> Option<u64> {
-            r.title_unmapped();
-            let image = r.image_at(s.a as u64)?;
-            let l = r.record(|d, cb| {
-                if wait_work {
-                    busy(d, cb, win, &s, 24);
-                }
-                copy_image_out(d, cb, image, win, out + slot * PG);
-                unsafe { d.cmd_copy_buffer(cb, view.buffer, win, &[vk::BufferCopy { src_offset: view.offset, dst_offset: (out + (slot + 1) * PG) as u64, size: IMG_BYTES }]) };
-            });
-            Some(r.submit(&[l]))
-        };
-        let remap = || h.mem.pool_view(s.pool, PAGE, PAGE, s.a).unwrap();
-        let last = if behind {
-            // The title: E1 enqueued, remap (CPU-immediate), E2 enqueued. The renderer: E1, E2.
-            remap();
-            let Some(_) = execute(&mut r, 0, false) else {
-                println!("  T6 skipped: this driver does not take the in-place layout");
-                return;
-            };
-            execute(&mut r, 2, false).unwrap()
-        } else {
-            // E1 submitted (still running on the GPU), then the remap, then E2.
-            let Some(_) = execute(&mut r, 0, true) else {
-                println!("  T6 skipped: this driver does not take the in-place layout");
-                return;
-            };
-            remap();
-            execute(&mut r, 2, false).unwrap()
-        };
-        r.wait(last);
-        let timing = if behind { "renderer behind the title" } else { "renderer in step" };
-        for (slot, what, want, page) in [(0, "E1 (before the remap) through the in-place image", x1, "P1"), (1, "E1 (before the remap) through the buffer view", x1, "P1"), (2, "E2 (after the remap) through the in-place image", x2, "P2"), (3, "E2 (after the remap) through the buffer view", x2, "P2")] {
-            let (n, first) = wrong_words(s.out + slot * PG, IMG_WORDS, want);
-            if n > 0 {
-                let other = if want == x1 { x2 } else { x1 };
-                let saw = match first {
-                    Some((i, got)) if got == other | i as u32 => "the other page's bytes".to_string(),
-                    Some((i, got)) => format!("word {i} = {got:#x}"),
-                    None => String::new(),
-                };
-                bad.push(format!("{timing}: {what} did not read {page} ({n} of {IMG_WORDS} words; {saw})"));
-            }
-        }
-        drop(r);
+    let w = window_low(256 * MIB);
+    let (a, canon, out, scratch) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize, w + 64 * MIB as usize);
+    // Title pages: 0 = P1, 1 = P2, 2..6 = the read-back area.
+    let mut title = Title::new(&r.mem, 6);
+    // Busy work that keeps E1 in flight while the title remaps: 16 MiB of umem memory, copied.
+    let busy = r.mem.create_pool(Kind::GttCached, 2 * SCRATCH, 4 * MIB).unwrap();
+    r.mem.pool_view(busy, 0, 2 * SCRATCH, scratch).unwrap();
+    let (use_after, unknown) = (umem::loud::count(USE_AFTER), umem::loud::count(UNKNOWN_PAGES));
+    title.map(a, 0);
+    title.map(canon, 1);
+    for i in 0..4 {
+        title.map(out + i * PG, 2 + i as u64);
     }
-    h.mem.destroy_pool(s.pool).unwrap();
-    assert!(bad.is_empty(), "T6 (C0 stream order of transitions and derived objects, C5): {} of 8 reads saw the wrong page:\n  {}", bad.len(), bad.join("\n  "));
+    let (x1, x2) = (0x6100_0000, 0x6200_0000);
+    fill_words(a, IMG_WORDS, x1);
+    fill_words(canon, IMG_WORDS, x2);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, 4 * PG) };
+    const TEX: u64 = 0x1003;
+    const VIEW: u64 = 0x2003;
+    const OUT: u64 = 0x2004;
+    const BUSY: u64 = 0x2005;
+    r.texture(TEX, a);
+    r.buffer(VIEW, a, IMG_BYTES);
+    r.buffer(OUT, out, 4 * PAGE);
+    r.buffer(BUSY, scratch, 2 * SCRATCH);
+    if r.be().in_place_images() != 1 {
+        println!("  T6 skipped: this driver does not take the in-place layout");
+        r.mem.unview(scratch, 2 * SCRATCH).unwrap();
+        r.mem.destroy_pool(busy).unwrap();
+        title.end();
+        r.end();
+        return;
+    }
+    // What an Execute reads: the texture into slot `slot` of the read-back area, the buffer view
+    // into the next one.
+    let reads = |be: &mut VulkanBackend, slot: u64| {
+        be.copy_texture_region(footprint(OUT, slot * PAGE), 0, 0, 0, whole(TEX), None);
+        be.copy_buffer_region(OUT, (slot + 1) * PAGE, VIEW, 0, IMG_BYTES);
+    };
+    // E1, still running on the GPU when the title remaps.
+    r.execute(|be| {
+        for _ in 0..24 {
+            be.copy_buffer_region(BUSY, SCRATCH, BUSY, 0, SCRATCH);
+        }
+        reads(be, 0);
+    });
+    // The title: A shows P2 from now on.
+    title.unmap(canon);
+    title.map(a, 1);
+    // E2: the texture is named again (a slot of it is resolved again, `superseded`): made alive
+    // where the image over P1 went.
+    let seq = r.event();
+    let info = ResourceInfo { desc: Some(r.textures.lock().unwrap()[&TEX].0), address: Some(a as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
+    let last = {
+        let be = r.be();
+        be.derived_reach();
+        let dropped = be.in_place_images() == 0;
+        be.create_object(&Object { id: TEX, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
+        be.begin_list(LIST, ALLOCATOR, 0);
+        reads(be, 2);
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        assert!(dropped, "T6: the image over P1 was not dropped at E2");
+        be.submitted_serial()
+    };
+    r.wait(last);
+    let mut bad = Vec::new();
+    for (slot, what, want, page) in [(0, "E1 (before the remap) through the in-place image", x1, "P1"), (1, "E1 (before the remap) through the buffer view", x1, "P1"), (2, "E2 (after the remap) through the in-place image", x2, "P2"), (3, "E2 (after the remap) through the buffer view", x2, "P2")] {
+        let (n, first) = wrong_words(out + slot * PG, IMG_WORDS, want);
+        if n > 0 {
+            let other = if want == x1 { x2 } else { x1 };
+            let saw = match first {
+                Some((i, got)) if got == other | i as u32 => "the other page's bytes".to_string(),
+                Some((i, got)) => format!("word {i} = {got:#x}"),
+                None => String::new(),
+            };
+            bad.push(format!("{what} did not read {page} ({n} of {IMG_WORDS} words; {saw})"));
+        }
+    }
+    let (in_place, acted) = (r.be().in_place_images(), r.be().derived_acted());
+    let (use_after_now, unknown_now) = (umem::loud::count(USE_AFTER), umem::loud::count(UNKNOWN_PAGES));
+    unsafe { r.mem.device().device_wait_idle().ok() };
+    r.mem.unview(scratch, 2 * SCRATCH).unwrap();
+    r.mem.destroy_pool(busy).unwrap();
+    title.end();
+    r.end();
+    assert!(bad.is_empty(), "T6 (C0 stream order of transitions and derived objects, C5): {} of 4 reads saw the wrong page:\n  {}", bad.len(), bad.join("\n  "));
+    assert_eq!((in_place, acted[0]), (1, 1), "T6: one image dropped at the remap and one made over the new page (images in place, dropped)");
+    assert_eq!(use_after_now, use_after, "T6: an invalidated object was used (rule 32)");
+    assert_eq!(unknown_now, unknown, "T6: a registration over unknown pages (rule 32)");
 }
 
 // ---------------------------------------------------------------------------------------------

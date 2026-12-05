@@ -49,8 +49,11 @@ const KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16
 /// One texture's write-back, built on its first use and kept with the image.
 struct Job {
     image: vk::Image,
-    /// The title range's GPU address and length the job writes (rebuilt when it moves).
+    /// The title range's GPU address and length the job writes.
     dst: (u64, u64),
+    /// The job's registration over the title range it writes (stage M4, derived.rs): dropped when
+    /// those pages change, built again at its next use.
+    registration: umem::derived::DerivedId,
     /// Linear copy of the image (device local) and the swapped runs (host visible).
     lin: Buf,
     runs: Buf,
@@ -131,6 +134,12 @@ impl VulkanBackend {
     pub(crate) fn texback_gone(&mut self, id: u64) {
         self.texback.slots.retain(|_, v| *v != id);
         self.texback.written.retain(|v| *v != id);
+        self.texback_drop_job(id);
+    }
+
+    /// The job of texture `id` goes once the GPU is past it (the texture went, or the title pages
+    /// the job writes changed: `derived_reach`).
+    pub(crate) fn texback_drop_job(&mut self, id: u64) {
         if let Some(j) = self.texback.jobs.remove(&id) {
             self.inflight_temps.push((self.serial + 1, vec![j.lin, j.runs]));
         }
@@ -166,6 +175,8 @@ impl VulkanBackend {
             self.barrier_all(cb);
             for id in &ready {
                 let j = &self.texback.jobs[id];
+                // Rule 32: a job whose title pages changed was dropped before this event's work.
+                self.derived_use(j.registration, "a texture write-back into title memory");
                 self.vk.cmd_copy_image_to_buffer(cb, j.image, vk::ImageLayout::GENERAL, j.lin.buf, &j.regions);
             }
             let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
@@ -231,6 +242,7 @@ impl VulkanBackend {
         if let Some(old) = self.texback.jobs.remove(&id) {
             self.inflight_temps.push((self.serial + 1, vec![old.lin, old.runs]));
         }
+        let registration = self.derived_write_back(id, (address, tiled_bytes));
         let runs = match info.detile_runs() {
             Ok(r) if !r.is_empty() && r.iter().all(|r| r[0] % 4 == 0 && r[1] % 4 == 0 && r[2] % 4 == 0 && r[0] + r[2] <= tiled_bytes && r[1] < 1 << 32) => r,
             r => {
@@ -266,7 +278,7 @@ impl VulkanBackend {
             })
             .collect();
         let count = runs.len() as u32;
-        self.texback.jobs.insert(id, Job { image: img.image, dst, lin, runs: rb, count, regions });
+        self.texback.jobs.insert(id, Job { image: img.image, dst, registration, lin, runs: rb, count, regions });
         true
     }
 }

@@ -10,7 +10,7 @@ architecture). Today all of them live in the `umem` crate (the future `xuma-memo
 | 1 | Page ledger: `umem::ledger` | M1 (lead agent) | stable |
 | 2 | Transition stream: `ledger::Transition`, `watch_transitions`, `take_transitions` | M1/M2 (lead agent) | stable (stream position mapping: M2, see 6) |
 | 3 | GPU work states: `umem::inflight` (recorded / submitted / completed by serial) | M2 (lead agent) | seed; extended in M2 |
-| 4 | Derived objects: `umem::derived` | **M4 (Fable agent)** | to build |
+| 4 | Derived objects: `umem::derived` | **M4 (Fable agent)** | built on `xuma/m4-derived` ([memory-derived.md](memory-derived.md)): adapters for queue-ordered copies and for unledgered memory until 2 and 1 cover them |
 | 5 | Budget: `umem::budget` | **M5 (Opus agent)** | built (branch `xuma/m5-budget`) |
 | 6 | Stream positions, bind sequencing, leases | M2/M3 (lead agent) | in progress |
 
@@ -40,7 +40,9 @@ the stream for pages (the ledger knows pages); it accounts allocations at their 
 Submitted(serial)>`. Today a diagnostic (`XUMA_E4`); in M2 it becomes always-on and carries the page
 generation each access saw (so M4 can tell work recorded against an old generation).
 
-## 4. Derived objects (`umem/src/derived.rs`), M4, to build
+## 4. Derived objects (`umem/src/derived.rs`), M4
+Built (branch `xuma/m4-derived`); the calls as built, the owners in vkback, what was deleted and what
+the stage asks of interfaces 1 and 2 are in [memory-derived.md](memory-derived.md). The definition:
 Every object made from title pages that outlives one command (in-place images and their views,
 texture copies in the arena and their write-back, buffer views and descriptor records naming title
 memory, RT structures and the geometry they were built from, exact-home copies) is registered:

@@ -126,6 +126,15 @@ are deleted.
 | M4 | Derived objects on generations (in-place images, texture copies and their write-back, buffer views, RT inputs); watch moved into `xuma-memory` | C, E, B |
 | M5 | One budget; STRICT acceptance (owner check, poison binding, ledger vs OS); pass A may then be reopened on the ledger | D, H |
 
+**Validation criterion added (lead, 2026-12-05): texture latency at scene changes.** After a scene change
+textures take abnormally long to appear or to reach their expected detail. M4 and pass C are not
+validated until the latency of the whole texture path is measured and matches the console's behaviour:
+streaming request -> DirectStorage completion -> physical pages available -> Vulkan image made or
+invalidated -> conversion/transfer -> descriptor published -> first GPU use. Each stage is timestamped per
+texture (instrument `XUMA_TEXPATH`, docs/xuma/texture-latency.md), so the extra latency is located
+stage by stage. No artificial preloading, fixed delays or systematic refreshes: the fix comes from the
+memory architecture and the engine's own streaming behaviour.
+
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
 XUMA is one architecture we own end to end, not a pile of patches on Boxon/VKtory. Recent bugs

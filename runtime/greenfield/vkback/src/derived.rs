@@ -1,0 +1,241 @@
+//! The renderer's objects derived from title memory, as owners of `umem::derived` registrations
+//! (docs/xuma/memory-interfaces.md 4, contract C0, stage M4): which object each registration stands
+//! for, and what its owner does when the title's pages under it changed.
+//!
+//! One rule for all of them: the registry is told how far event processing is (`derived_reach`, at
+//! each Execute before its slots and lists, at each Present and page-mapping copy; `derived_register`
+//! before any registration), and an object whose pages changed before that position is acted on
+//! there, before anything of that event is recorded. Nothing here polls umem, compares mappings at
+//! presents or counts frames.
+//!
+//! | Object | Registered | When its pages changed |
+//! |---|---|---|
+//! | image bound in place (`imgmake.rs`) | at its binding | dropped; made again over the pages there when named |
+//! | texture copy (`refresh.rs`: every texture filled from title memory, GPU-written ones included) | at its fill | filled again from the pages there now (a GPU-written one ahead of the next lists) |
+//! | write-back job (`texback.rs`) | when built | dropped; built again at its next use |
+//! | exact home (`exact.rs`) | at its first slot | copied again at its next read, whatever the sync epoch |
+//! | RT structure (`hwrt.rs`), by its console address | when placed or copied | forgotten (the title's structure there is gone) |
+//! | RT build inputs (`hwrt.rs`) | at the build, until its submission completed | counted; a rule-32 error if the build was not submitted yet |
+//!
+//! Buffer views are not registered: a view is the title window at the view's address (contract C2:
+//! `bias + address`, stable for the process), so it keeps no resolution of pages; the views that
+//! are copies are the exact homes above.
+
+use crate::exact;
+use ash::vk;
+use std::collections::{HashMap, HashSet};
+use umem::derived::{DerivedId, Kind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    InPlace(vk::Image),
+    /// A texture copy, by texture id.
+    Copy(u64),
+    /// A write-back job, by texture id.
+    WriteBack(u64),
+    Exact(exact::Key),
+    /// An RT structure, by its console destination address.
+    RtStructure(u64),
+    /// The inputs of the RT builds recorded for the submission of this serial.
+    RtInput(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct Owners {
+    by_id: HashMap<DerivedId, Owner>,
+    copies: HashMap<u64, DerivedId>,
+    write_backs: HashMap<u64, DerivedId>,
+    exact: HashMap<exact::Key, DerivedId>,
+    /// Set by `make_linear_in_place` when it declined because the texture's pages change after the
+    /// renderer's position; taken by `make_image` for the copy it then makes (`behind`).
+    pub(crate) declined: bool,
+    /// Copies made where an image in place was due (see `declined`): dropped at the change, so that
+    /// the texture is made in place over the pages there when named again.
+    behind: HashSet<u64>,
+    /// Counters since the start: in-place images dropped, copies filled again, copies dropped for an
+    /// in-place image, write-back jobs dropped, exact homes copied again, RT structures forgotten,
+    /// RT builds whose inputs changed before their submission completed.
+    pub(crate) acted: [u64; 7],
+}
+
+impl crate::VulkanBackend {
+    /// Registers an object of ours made from `ranges` of title memory, at the renderer's position.
+    /// `holes`: the object may cover addresses that show nothing (a partly streamed texture, a view
+    /// past its memory); it is then told when something appears there.
+    pub(crate) fn derived_register(&mut self, kind: Kind, ranges: &[(u64, u64)], owner: Owner, holes: bool) -> DerivedId {
+        umem::derived::advance(self.cur_seq);
+        let id = if holes { umem::derived::register_over_holes(kind, ranges) } else { umem::derived::register(kind, ranges) };
+        self.derived.by_id.insert(id, owner);
+        id
+    }
+
+    /// The owner dropped the object.
+    pub(crate) fn derived_drop(&mut self, id: DerivedId) {
+        if self.derived.by_id.remove(&id).is_some() {
+            umem::derived::unregister(id);
+        }
+    }
+
+    /// The texture copy `id` is (again) what title memory at `range` holds: registered if it is not.
+    pub(crate) fn derived_copy(&mut self, id: u64, range: (u64, u64)) {
+        if range.1 == 0 || self.derived.copies.contains_key(&id) {
+            return;
+        }
+        let did = self.derived_register(Kind::TextureCopy, &[range], Owner::Copy(id), true);
+        self.derived.copies.insert(id, did);
+    }
+
+    /// The write-back job of texture `id` writes `range`: registered if it is not.
+    pub(crate) fn derived_write_back(&mut self, id: u64, range: (u64, u64)) -> DerivedId {
+        if let Some(&did) = self.derived.write_backs.get(&id) {
+            return did;
+        }
+        let did = self.derived_register(Kind::WriteBack, &[range], Owner::WriteBack(id), false);
+        self.derived.write_backs.insert(id, did);
+        did
+    }
+
+    /// The exact home of `key` holds title bytes: registered if it is not.
+    pub(crate) fn derived_exact(&mut self, key: exact::Key) {
+        if self.derived.exact.contains_key(&key) {
+            return;
+        }
+        let did = self.derived_register(Kind::ExactHome, &[(key.addr, key.len)], Owner::Exact(key), true);
+        self.derived.exact.insert(key, did);
+    }
+
+    /// Exact homes that went (`Homes::take_gone`): their registrations end.
+    pub(crate) fn derived_exact_gone(&mut self) {
+        for key in self.exact.take_gone() {
+            if let Some(did) = self.derived.exact.remove(&key) {
+                self.derived_drop(did);
+            }
+        }
+    }
+
+    /// The copy made for texture `id` stands where an image in place was due (`Owners::declined`).
+    pub(crate) fn derived_copy_behind(&mut self, id: u64) {
+        self.derived.behind.insert(id);
+    }
+
+    /// Texture `id` is destroyed: its registrations end (the image in place ends with `forget_in_place`).
+    pub(crate) fn derived_texture_gone(&mut self, id: u64) {
+        self.derived.behind.remove(&id);
+        if let Some(did) = self.derived.copies.remove(&id) {
+            self.derived_drop(did);
+        }
+        if let Some(did) = self.derived.write_backs.remove(&id) {
+            self.derived_drop(did);
+        }
+    }
+
+    /// The work being recorded uses the object: a rule-32 error if its pages changed (false then).
+    pub(crate) fn derived_use(&self, id: DerivedId, what: &str) -> bool {
+        umem::derived::check_use(id, what)
+    }
+
+    /// Event processing reached `cur_seq`: every object whose title pages changed before it is
+    /// acted on now, before anything of this event is recorded (module note). The live loop calls it
+    /// at each Execute, Present and page-mapping copy; whoever else drives the backend's entry
+    /// points does the same.
+    pub fn derived_reach(&mut self) {
+        umem::derived::advance(self.cur_seq);
+        let gone = umem::derived::take_invalidated();
+        if gone.is_empty() {
+            return;
+        }
+        let mut tops = false;
+        for inv in gone {
+            // (Not ours any more: dropped between its invalidation and now.)
+            let Some(owner) = self.derived.by_id.remove(&inv.id) else { continue };
+            umem::derived::unregister(inv.id);
+            match owner {
+                Owner::InPlace(image) => {
+                    self.derived.acted[0] += 1;
+                    self.drop_stale_in_place(image);
+                }
+                Owner::Copy(id) => {
+                    self.derived.copies.remove(&id);
+                    if self.derived.behind.remove(&id) {
+                        self.derived.acted[2] += 1;
+                        self.drop_stale_texture(id, "texture copy dropped: its title pages changed and an image in place is due (made again when named)");
+                    } else if self.texw.watched(id) {
+                        // What the address shows now is the texture: filled again (registered again
+                        // by that fill), with the refills' own order and budget (`refresh_dirty`). A
+                        // texture the GPU writes goes first, ahead of the next lists that name it,
+                        // as for an exact write of its memory (`title_written_exact`).
+                        self.derived.acted[1] += 1;
+                        self.texw.dirty.insert(id);
+                        if self.texw.exact_only.contains(&id) {
+                            self.texw.forced.insert(id);
+                        }
+                    }
+                }
+                Owner::WriteBack(id) => {
+                    self.derived.write_backs.remove(&id);
+                    self.derived.acted[3] += 1;
+                    self.texback_drop_job(id);
+                }
+                Owner::Exact(key) => {
+                    self.derived.exact.remove(&key);
+                    self.derived.acted[4] += 1;
+                    self.exact.stale(key);
+                }
+                Owner::RtStructure(dest) => {
+                    self.derived.acted[5] += 1;
+                    let serial = self.serial + 1;
+                    if let Some(h) = self.hwrt.as_mut() {
+                        tops |= h.forget(dest, serial);
+                    }
+                }
+                Owner::RtInput(serial) => {
+                    self.derived.acted[6] += 1;
+                    if let Some(h) = self.hwrt.as_mut() {
+                        h.input_gone(inv.id);
+                    }
+                    // A build is the work of its Execute: one submitted before the change read its
+                    // geometry in order (the rebind waits for it, umem binds). One still recorded
+                    // only would read the pages there now (study 2.3 path 1).
+                    let submitted = self.serial;
+                    if serial > submitted {
+                        self.fail("hardware RT: the geometry of a build changed before the build was submitted", || format!("build of serial {serial} (last submitted {submitted}), transition {} at stream {}", inv.seq, inv.stream));
+                    }
+                }
+            }
+        }
+        // The forgotten top levels' table entries show the empty one before anything recorded from
+        // now on, in the submission their structures stay alive through (`graves`).
+        if tops && let Some(cb) = self.cb {
+            let cb = self.pre_op(cb, "op: copy");
+            self.hwrt_publish_tops(cb);
+        }
+    }
+
+    /// A queue-ordered page-mapping copy is done: its transitions are applied now, at the copy's
+    /// queue position, before the parts held behind it are recorded (adapter: `apply_pending`).
+    pub(crate) fn derived_reach_after_copy(&mut self) {
+        umem::derived::apply_pending();
+        self.derived_reach();
+    }
+
+    /// What the owners did since the start (`Owners::acted`): in-place images dropped, copies filled
+    /// again, copies dropped for an image in place, write-back jobs dropped, exact homes copied
+    /// again, RT structures forgotten, RT builds whose inputs changed before completion.
+    pub fn derived_acted(&self) -> [u64; 7] {
+        self.derived.acted
+    }
+
+    /// The stats lines: the registry's (objects by kind, changes pending, the adapter's share) and
+    /// what the owners did.
+    pub(crate) fn derived_lines(&self) -> Vec<String> {
+        let Some(line) = umem::derived::report() else { return vec![] };
+        let a = self.derived.acted;
+        vec![
+            line,
+            format!(
+                "  derived objects acted on: {} in-place images dropped, {} copies filled again, {} copies dropped for an image in place, {} write-back jobs dropped, {} exact homes copied again, {} RT structures forgotten, {} RT builds with inputs changed before completion",
+                a[0], a[1], a[2], a[3], a[4], a[5], a[6]
+            ),
+        ]
+    }
+}

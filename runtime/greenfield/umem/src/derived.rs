@@ -1,0 +1,817 @@
+//! Derived objects (docs/xuma/memory-interfaces.md 4, contract C0; stage M4 of the memory redesign):
+//! every object made from title pages that outlives one command (an image bound in place, a texture
+//! copy and its write-back, a buffer view or descriptor record naming title memory, an exact-home
+//! copy, an RT structure and the geometry it is built from) is registered here with the pages it was
+//! made from, and learns from here, and only from here, that those pages changed.
+//!
+//! * [`register`] snapshots each page's `(number, gen)` from the ledger.
+//! * The registry is the one consumer of the ledger's transition stream (`watch_transitions`,
+//!   `take_transitions`). A transition names an address and a page: every object registered over that
+//!   address **or over that page at another address** is invalid from the transition's `seq` on (a
+//!   page the title shows somewhere else has a new user there: console-semantics.md 1, the page
+//!   recycler's transient aliases).
+//! * Positions. A transition carries the title's stream position (`Transition::stream`: the number
+//!   of events the title had sent to the renderer at the change; events are numbered from 0, so
+//!   the events sent before a change at `S` are `0..S` and the first one after it is number `S`).
+//!   The owner tells which event it is about to handle ([`advance`]): a transition at `S` is
+//!   applied once that event's number is `S` or more, so an object is valid for the work of the
+//!   events below `S` and invalid for the work of event `S` and later ones. Until it is applied a transition is *pending*; [`pending_over`] tells an owner that
+//!   resolves an address now (the CPU's view, already changed) that the pages there are not those of
+//!   its position.
+//! * [`take_invalidated`] gives the owner the objects that became invalid, with the `seq` and stream
+//!   position; [`unregister`] ends an object.
+//! * Rule 32 (never silent): the use of an object after its invalidation ([`check_use`]), a
+//!   registration over pages nobody knows.
+//!
+//! Lock order: the registry's lock, then the ledger's (never the reverse; the ledger never calls
+//! here). Nothing here calls Vulkan or the OS.
+//!
+//! Adapters, to be replaced by the ledger's owner (M1/M2; listed in docs/xuma/memory-derived.md):
+//! * [`apply_pending`]: the changes of a queue-ordered page-mapping copy are applied when the copy
+//!   is done, whatever their stamp.
+//! * *Unledgered* title memory: the ledger knows the title's physical pages only; memory umem maps
+//!   for the title's virtual allocations is not in it yet. Such pages are accepted when the oracle
+//!   ([`set_unledgered_oracle`]) says umem maps them, and their changes come from umem's own unmap
+//!   path ([`unledgered_unmapped`]), which has no stream position (position 0: applied at the next
+//!   [`advance`] or registration).
+
+use crate::ledger::{self, Ledger, PAGE};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+/// The name of one registered object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DerivedId(u64);
+
+/// What an object is (reports, error texts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// An image bound in place over title memory.
+    InPlaceImage,
+    /// A texture of ours filled from title memory (arena or own memory).
+    TextureCopy,
+    /// The write-back of a GPU-written texture copy into title memory.
+    WriteBack,
+    /// A buffer view or descriptor record that keeps a resolution of title memory.
+    BufferView,
+    /// An exact-home copy of an unaligned buffer view.
+    ExactHome,
+    /// An RT structure, by the title memory its console structure lives in.
+    RtStructure,
+    /// The geometry (vertices, indices, instances) an RT build reads.
+    RtInput,
+}
+
+const KINDS: [Kind; 7] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput];
+
+impl Kind {
+    fn index(self) -> usize {
+        KINDS.iter().position(|k| *k == self).expect("listed")
+    }
+}
+
+/// One object became invalid: at which transition, and at which position of the title's stream
+/// (0: a change without a position, in the past of every event).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invalidation {
+    pub id: DerivedId,
+    pub kind: Kind,
+    pub seq: u64,
+    pub stream: u64,
+}
+
+/// What an address showed when an object was registered over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// A page of the ledger, with its generation.
+    Page { number: u64, gen: u32 },
+    /// Title memory umem maps that the ledger does not know yet (adapter, module note).
+    Unledgered,
+    /// Nothing anybody knows (a rule-32 error at registration).
+    Unknown,
+}
+
+struct Object {
+    kind: Kind,
+    /// Page-aligned title addresses and what each showed.
+    pages: Vec<(u64, Seen)>,
+    invalid: Option<(u64, u64)>,
+}
+
+/// A change not yet reached by the owner's position.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    seq: u64,
+    stream: u64,
+    addr: u64,
+    len: u64,
+    /// The page the change names (`None`: an unledgered range).
+    page: Option<(u64, u32, ledger::TransitionKind)>,
+}
+
+/// Counters, since the start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub registered: [u64; 7],
+    pub invalidated: [u64; 7],
+    /// Pages registered that the ledger does not know and umem maps (adapter).
+    pub unledgered_pages: u64,
+    pub transitions: u64,
+    pub unledgered_changes: u64,
+    /// Registrations made while a change over their pages was pending.
+    pub registered_behind: u64,
+    /// Registrations over pages nobody knows (each a rule-32 error).
+    pub unknown_registrations: u64,
+}
+
+#[derive(Default)]
+pub struct Registry {
+    next: u64,
+    objects: HashMap<u64, Object>,
+    by_addr: HashMap<u64, Vec<u64>>,
+    by_number: HashMap<u64, Vec<u64>>,
+    pending: VecDeque<Pending>,
+    /// The owner's position (the number of the event it handles): every change whose stream
+    /// position is not above it is applied.
+    position: u64,
+    out: Vec<Invalidation>,
+    stats: Stats,
+}
+
+fn pages_of(ranges: &[(u64, u64)]) -> impl Iterator<Item = u64> + '_ {
+    ranges.iter().filter(|r| r.1 > 0).flat_map(|&(addr, len)| {
+        let first = addr & !(PAGE - 1);
+        let last = (addr + len - 1) & !(PAGE - 1);
+        (first..=last).step_by(PAGE as usize)
+    })
+}
+
+fn unlink(map: &mut HashMap<u64, Vec<u64>>, key: u64, id: u64) {
+    if let Some(v) = map.get_mut(&key) {
+        v.retain(|x| *x != id);
+        if v.is_empty() {
+            map.remove(&key);
+        }
+    }
+}
+
+impl Registry {
+    pub fn new() -> Registry {
+        Registry::default()
+    }
+
+    /// The ledger's transitions since the last call join the pending changes.
+    fn drain(&mut self, ledger: &mut Ledger) {
+        for t in ledger.take_transitions() {
+            self.stats.transitions += 1;
+            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)) });
+        }
+    }
+
+    /// What `addr` (page-aligned) showed at the owner's position: the ledger's answer now, undone by
+    /// the first pending change at that address.
+    fn seen(&self, ledger: &Ledger, addr: u64, unledgered: &dyn Fn(u64) -> bool) -> Seen {
+        for p in &self.pending {
+            if p.addr <= addr && addr < p.addr + p.len {
+                match p.page {
+                    // Hidden first: the address showed that page, one generation earlier.
+                    Some((number, gen, ledger::TransitionKind::Hidden)) => return Seen::Page { number, gen: gen.wrapping_sub(1) },
+                    // Shown first: nothing of the ledger's was there.
+                    Some((_, _, ledger::TransitionKind::Shown)) => return Seen::Unknown,
+                    // An unledgered range unmapped later: it was mapped at the position.
+                    None => return Seen::Unledgered,
+                }
+            }
+        }
+        match ledger.shown_at(addr) {
+            Some((number, page)) => Seen::Page { number, gen: page.gen },
+            None if unledgered(addr) => Seen::Unledgered,
+            None => Seen::Unknown,
+        }
+    }
+
+    /// Registers an object made from `ranges` (title address, length) at the owner's position.
+    /// Pages nobody knows are a rule-32 error; the object is registered all the same, so that a
+    /// later change there still reaches its owner.
+    pub fn register(&mut self, ledger: &mut Ledger, kind: Kind, ranges: &[(u64, u64)], unledgered: &dyn Fn(u64) -> bool) -> DerivedId {
+        self.register_with(ledger, kind, ranges, unledgered, false)
+    }
+
+    /// [`Self::register`] for an object that may cover addresses showing nothing (a partly streamed
+    /// texture, a view running past its memory): no error for those; the object is told when
+    /// something appears there, as for any other change.
+    pub fn register_over_holes(&mut self, ledger: &mut Ledger, kind: Kind, ranges: &[(u64, u64)], unledgered: &dyn Fn(u64) -> bool) -> DerivedId {
+        self.register_with(ledger, kind, ranges, unledgered, true)
+    }
+
+    fn register_with(&mut self, ledger: &mut Ledger, kind: Kind, ranges: &[(u64, u64)], unledgered: &dyn Fn(u64) -> bool, holes: bool) -> DerivedId {
+        // Every change before the owner's position is in this object's past.
+        self.advance(ledger, self.position);
+        self.next += 1;
+        let id = self.next;
+        let mut pages: Vec<(u64, Seen)> = Vec::new();
+        for addr in pages_of(ranges) {
+            if pages.iter().any(|p| p.0 == addr) {
+                continue;
+            }
+            pages.push((addr, self.seen(ledger, addr, unledgered)));
+        }
+        let unknown: Vec<u64> = pages.iter().filter(|p| p.1 == Seen::Unknown).map(|p| p.0).collect();
+        if !unknown.is_empty() && !holes {
+            self.stats.unknown_registrations += 1;
+            crate::loud::fail("derived: an object registered over title pages nobody knows", || {
+                let shown: Vec<String> = unknown.iter().take(8).map(|a| format!("{a:#x}")).collect();
+                format!("{kind:?} over {ranges:x?}: {} of {} pages unknown to the ledger and to umem ({}{})", unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
+            });
+        }
+        if self.pending.iter().any(|p| pages.iter().any(|&(a, seen)| (p.addr <= a && a < p.addr + p.len) || matches!((p.page, seen), (Some((n, ..)), Seen::Page { number, .. }) if n == number))) {
+            self.stats.registered_behind += 1;
+        }
+        for &(addr, seen) in &pages {
+            self.by_addr.entry(addr).or_default().push(id);
+            match seen {
+                Seen::Page { number, .. } => {
+                    let v = self.by_number.entry(number).or_default();
+                    if !v.contains(&id) {
+                        v.push(id);
+                    }
+                }
+                Seen::Unledgered => self.stats.unledgered_pages += 1,
+                Seen::Unknown => {}
+            }
+        }
+        self.stats.registered[kind.index()] += 1;
+        self.objects.insert(id, Object { kind, pages, invalid: None });
+        DerivedId(id)
+    }
+
+    /// Whether a change over `ranges` (their addresses, or the pages they show now at any address)
+    /// is pending: the pages the ledger shows there now are not those of the owner's position.
+    pub fn pending_over(&mut self, ledger: &mut Ledger, ranges: &[(u64, u64)]) -> bool {
+        self.advance(ledger, self.position);
+        if self.pending.is_empty() {
+            return false;
+        }
+        pages_of(ranges).any(|a| {
+            let number = ledger.shown_at(a).map(|(n, _)| n);
+            self.pending.iter().any(|p| (p.addr <= a && a < p.addr + p.len) || (number.is_some() && p.page.map(|x| x.0) == number))
+        })
+    }
+
+    /// The owner is about to handle event number `position` of the title's stream: every change made
+    /// before that event was sent (stream position `<= position`) is applied, in order. A position
+    /// never goes back: a smaller one applies what is before the position reached so far.
+    pub fn advance(&mut self, ledger: &mut Ledger, position: u64) {
+        self.drain(ledger);
+        self.position = self.position.max(position);
+        // In order: a change waits behind an earlier one that is not reached yet (positions never
+        // decrease along the stream; one without a position, 0, goes with its predecessors).
+        while let Some(p) = self.pending.front().copied() {
+            if p.stream > self.position {
+                break;
+            }
+            self.pending.pop_front();
+            self.apply(p);
+        }
+    }
+
+    /// ADAPTER (module note): every change recorded so far is applied whatever its position. For
+    /// the changes of a queue-ordered page-mapping copy, which the ledger stamps with the events
+    /// sent when the copy is applied, not with the copy's own event: the work held behind the copy
+    /// is recorded right after it and must see them. Goes when those transitions carry the copy's
+    /// position.
+    pub fn apply_pending(&mut self, ledger: &mut Ledger) {
+        self.drain(ledger);
+        while let Some(p) = self.pending.pop_front() {
+            self.apply(p);
+        }
+    }
+
+    fn apply(&mut self, p: Pending) {
+        let mut hit: Vec<u64> = Vec::new();
+        match p.page {
+            Some((number, ..)) => {
+                if let Some(v) = self.by_addr.get(&p.addr) {
+                    hit.extend(v);
+                }
+                if let Some(v) = self.by_number.get(&number) {
+                    hit.extend(v);
+                }
+            }
+            None => {
+                self.stats.unledgered_changes += 1;
+                // Only pages registered as unledgered: where the ledger knows the page, the ledger says.
+                for a in pages_of(&[(p.addr, p.len)]) {
+                    if let Some(v) = self.by_addr.get(&a) {
+                        hit.extend(v.iter().filter(|id| self.objects.get(id).is_some_and(|o| o.pages.iter().any(|&(pa, seen)| pa == a && seen == Seen::Unledgered))));
+                    }
+                }
+            }
+        }
+        hit.sort_unstable();
+        hit.dedup();
+        for id in hit {
+            let Some(o) = self.objects.get_mut(&id) else { continue };
+            if o.invalid.is_none() {
+                o.invalid = Some((p.seq, p.stream));
+                self.stats.invalidated[o.kind.index()] += 1;
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq: p.seq, stream: p.stream });
+            }
+        }
+    }
+
+    /// The objects that became invalid since the last call, in the order of their transitions.
+    pub fn take_invalidated(&mut self) -> Vec<Invalidation> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// The owner dropped the object. Unknown ids are our own bookkeeping broken (rule 32c).
+    pub fn unregister(&mut self, id: DerivedId) {
+        let Some(o) = self.objects.remove(&id.0) else {
+            crate::loud::invariant("derived: unregister of an object that is not registered", || format!("{id:?}"));
+            return;
+        };
+        for (addr, seen) in o.pages {
+            unlink(&mut self.by_addr, addr, id.0);
+            if let Seen::Page { number, .. } = seen {
+                unlink(&mut self.by_number, number, id.0);
+            }
+        }
+        self.out.retain(|i| i.id != id);
+    }
+
+    /// Whether the object may be used by the work at the owner's position. Using one whose pages
+    /// changed is a rule-32 error (`what` names the use).
+    pub fn check_use(&self, id: DerivedId, what: &str) -> bool {
+        match self.objects.get(&id.0) {
+            Some(Object { invalid: None, .. }) => true,
+            Some(o) => {
+                let (seq, stream) = o.invalid.expect("matched");
+                crate::loud::fail("derived: use of an object after its title pages changed", || format!("{:?} {id:?} used by {what}: invalid since transition {seq} (stream {stream}), owner position {}; first page {:x?}", o.kind, self.position, o.pages.first()));
+                false
+            }
+            None => {
+                crate::loud::invariant("derived: use of an object that is not registered", || format!("{id:?} used by {what}"));
+                false
+            }
+        }
+    }
+
+    /// Whether the object is registered and valid, without any error (owners' own queries).
+    pub fn is_valid(&self, id: DerivedId) -> bool {
+        self.objects.get(&id.0).is_some_and(|o| o.invalid.is_none())
+    }
+
+    /// An unledgered range (module note) stopped showing what it showed: `seq` is the ledger's last
+    /// transition, which orders it among them.
+    pub fn unledgered_unmapped(&mut self, seq: u64, addr: u64, len: u64) {
+        self.pending.push_back(Pending { seq, stream: 0, addr, len, page: None });
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Objects registered now, and changes pending.
+    pub fn len(&self) -> (usize, usize) {
+        (self.objects.len(), self.pending.len())
+    }
+
+    /// The registry's own invariants (tests): both indexes name registered objects and every object
+    /// is indexed at each of its pages.
+    pub fn check(&self) -> Result<(), String> {
+        for (what, map) in [("address", &self.by_addr), ("number", &self.by_number)] {
+            for (k, ids) in map {
+                if ids.is_empty() {
+                    return Err(format!("empty {what} entry {k:#x}"));
+                }
+                if let Some(id) = ids.iter().find(|id| !self.objects.contains_key(id)) {
+                    return Err(format!("{what} {k:#x} names object {id}, which is not registered"));
+                }
+            }
+        }
+        for (id, o) in &self.objects {
+            for &(addr, seen) in &o.pages {
+                if !self.by_addr.get(&addr).is_some_and(|v| v.contains(id)) {
+                    return Err(format!("object {id} not indexed at {addr:#x}"));
+                }
+                if let Seen::Page { number, .. } = seen {
+                    if !self.by_number.get(&number).is_some_and(|v| v.contains(id)) {
+                        return Err(format!("object {id} not indexed at page {number:#x}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The process's registry (over the process's ledger)
+// ---------------------------------------------------------------------------------------------
+
+struct Global {
+    registry: Registry,
+    watching: bool,
+}
+
+static GLOBAL: Mutex<Option<Global>> = Mutex::new(None);
+/// Set once a registry exists: umem's unmap path reports unledgered ranges only then.
+static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Unledgered ranges umem unmapped (noted under umem's own locks: only queued here).
+static UNLEDGERED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+type Oracle = Box<dyn Fn(u64) -> bool + Send + Sync>;
+static ORACLE: std::sync::RwLock<Option<Oracle>> = std::sync::RwLock::new(None);
+
+fn with<R>(f: impl FnOnce(&mut Registry, &mut Ledger) -> R) -> R {
+    let mut g = GLOBAL.lock().unwrap_or_else(|p| p.into_inner());
+    let g = g.get_or_insert_with(|| Global { registry: Registry::new(), watching: false });
+    let mut ledger = ledger::lock();
+    if !g.watching {
+        // The one consumer of the transition stream (interface 2).
+        ledger.watch_transitions();
+        g.watching = true;
+        ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let noted = std::mem::take(&mut *UNLEDGERED.lock().unwrap_or_else(|p| p.into_inner()));
+    if !noted.is_empty() {
+        // Transitions recorded before these notes were taken go first.
+        g.registry.drain(&mut ledger);
+        let seq = ledger.seq();
+        for (addr, len) in noted {
+            g.registry.unledgered_unmapped(seq, addr, len);
+        }
+    }
+    f(&mut g.registry, &mut ledger)
+}
+
+/// ADAPTER (module note): tells whether umem maps title address `addr` although the ledger does not
+/// know its page. Set by the renderer with its `Memory`; goes when the ledger covers all title memory.
+pub fn set_unledgered_oracle(f: Option<Oracle>) {
+    *ORACLE.write().unwrap_or_else(|p| p.into_inner()) = f;
+}
+
+/// ADAPTER (module note): umem unmapped or replaced `[addr, addr + len)`. Called from umem's unmap
+/// path under its locks: only queued.
+pub(crate) fn unledgered_unmapped(addr: u64, len: u64) {
+    if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        UNLEDGERED.lock().unwrap_or_else(|p| p.into_inner()).push((addr, len));
+    }
+}
+
+/// See [`Registry::register`].
+pub fn register(kind: Kind, ranges: &[(u64, u64)]) -> DerivedId {
+    let oracle = ORACLE.read().unwrap_or_else(|p| p.into_inner());
+    let unledgered = |a: u64| oracle.as_ref().is_some_and(|f| f(a));
+    with(|r, l| r.register(l, kind, ranges, &unledgered))
+}
+
+/// See [`Registry::register_over_holes`].
+pub fn register_over_holes(kind: Kind, ranges: &[(u64, u64)]) -> DerivedId {
+    let oracle = ORACLE.read().unwrap_or_else(|p| p.into_inner());
+    let unledgered = |a: u64| oracle.as_ref().is_some_and(|f| f(a));
+    with(|r, l| r.register_over_holes(l, kind, ranges, &unledgered))
+}
+
+/// See [`Registry::pending_over`].
+pub fn pending_over(ranges: &[(u64, u64)]) -> bool {
+    with(|r, l| r.pending_over(l, ranges))
+}
+
+/// See [`Registry::advance`].
+pub fn advance(position: u64) {
+    with(|r, l| r.advance(l, position))
+}
+
+/// See [`Registry::apply_pending`].
+pub fn apply_pending() {
+    with(|r, l| r.apply_pending(l))
+}
+
+/// See [`Registry::take_invalidated`].
+pub fn take_invalidated() -> Vec<Invalidation> {
+    with(|r, _| r.take_invalidated())
+}
+
+/// See [`Registry::unregister`].
+pub fn unregister(id: DerivedId) {
+    with(|r, _| r.unregister(id))
+}
+
+/// See [`Registry::check_use`].
+pub fn check_use(id: DerivedId, what: &str) -> bool {
+    with(|r, _| r.check_use(id, what))
+}
+
+/// See [`Registry::is_valid`].
+pub fn is_valid(id: DerivedId) -> bool {
+    with(|r, _| r.is_valid(id))
+}
+
+/// One line for the renderer's stats: objects by kind (registered / invalidated since the start),
+/// those alive, changes pending, and the adapter's share.
+pub fn report() -> Option<String> {
+    let g = GLOBAL.lock().unwrap_or_else(|p| p.into_inner());
+    let g = g.as_ref()?;
+    let s = g.registry.stats();
+    let kinds: Vec<String> = KINDS.iter().filter(|k| s.registered[k.index()] > 0).map(|k| format!("{k:?} {}/{}", s.registered[k.index()], s.invalidated[k.index()])).collect();
+    let (alive, pending) = g.registry.len();
+    Some(format!(
+        "  derived objects (registered/invalidated): {}; {alive} alive, {pending} changes pending, {} transitions, {} registered behind a pending change; unledgered (adapter): {} pages, {} changes",
+        if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") },
+        s.transitions,
+        s.registered_behind,
+        s.unledgered_pages,
+        s.unledgered_changes
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{Backing, FRAMES};
+
+    fn pool(i: u64) -> Backing {
+        Backing::Pool(i * PAGE)
+    }
+    const NONE: &dyn Fn(u64) -> bool = &|_| false;
+    const A: u64 = 0x10_0000_0000;
+    const B: u64 = 0x20_0000_0000;
+
+    /// A ledger with `n` pages mapped at `A` on, watched.
+    fn setup(n: u64) -> (Ledger, Registry, Vec<u64>) {
+        let mut l = Ledger::new();
+        l.watch_transitions();
+        let first = l.allocate(n, pool).unwrap();
+        let numbers: Vec<u64> = (0..n).map(|i| first + i * FRAMES).collect();
+        l.map(A, &numbers).unwrap();
+        let mut r = Registry::new();
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty());
+        (l, r, numbers)
+    }
+
+    fn ids(v: &[Invalidation]) -> Vec<DerivedId> {
+        v.iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn an_unmap_invalidates_the_objects_over_it_at_its_seq() {
+        let (mut l, mut r, _) = setup(4);
+        let over0 = r.register(&mut l, Kind::InPlaceImage, &[(A + 0x100, 0x4000)], NONE);
+        let over12 = r.register(&mut l, Kind::TextureCopy, &[(A + PAGE, 2 * PAGE)], NONE);
+        let over3 = r.register(&mut l, Kind::BufferView, &[(A + 3 * PAGE + 8, 16)], NONE);
+        l.unmap(A + 2 * PAGE, PAGE).unwrap();
+        let seq = l.seq();
+        r.advance(&mut l, 0);
+        let got = r.take_invalidated();
+        assert_eq!(ids(&got), vec![over12]);
+        assert_eq!((got[0].seq, got[0].kind), (seq, Kind::TextureCopy));
+        assert!(r.is_valid(over0) && r.is_valid(over3) && !r.is_valid(over12));
+        assert!(r.take_invalidated().is_empty(), "told once");
+        r.check().unwrap();
+    }
+
+    #[test]
+    fn a_remap_in_place_invalidates_once_at_the_first_transition() {
+        let (mut l, mut r, n) = setup(2);
+        let o = r.register(&mut l, Kind::InPlaceImage, &[(A, PAGE)], NONE);
+        let before = l.seq();
+        l.map(A, &[n[1]]).unwrap(); // hides n[0] at A, shows n[1] there (and n[1] stays at A + PAGE)
+        r.advance(&mut l, 0);
+        let got = r.take_invalidated();
+        assert_eq!(ids(&got), vec![o]);
+        assert_eq!(got[0].seq, before + 1, "the hide of the old page, not the later show");
+    }
+
+    /// console-semantics.md 1: the page recycler shows a page at its new address before it unmaps
+    /// the old one. An object over the old address is invalid from the new view on (the page has a
+    /// new user), not only from the unmap.
+    #[test]
+    fn a_page_shown_elsewhere_invalidates_the_objects_over_it() {
+        let (mut l, mut r, n) = setup(1);
+        let o = r.register(&mut l, Kind::WriteBack, &[(A, 0x1000)], NONE);
+        l.map(B, &[n[0]]).unwrap();
+        let shown = l.seq();
+        r.advance(&mut l, 0);
+        let got = r.take_invalidated();
+        assert_eq!((ids(&got), got[0].seq), (vec![o], shown));
+        l.unmap(A, PAGE).unwrap();
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty(), "already invalid");
+    }
+
+    #[test]
+    fn generations_are_snapshotted_at_registration() {
+        let (mut l, mut r, n) = setup(1);
+        let o = r.register(&mut l, Kind::TextureCopy, &[(A, PAGE)], NONE);
+        let gen = l.page(n[0]).unwrap().gen;
+        assert_eq!(r.objects[&o.0].pages, vec![(A, Seen::Page { number: n[0], gen })]);
+        // An object registered after a change is not hit by it.
+        l.map(B, &[n[0]]).unwrap();
+        let later = r.register(&mut l, Kind::TextureCopy, &[(B, PAGE)], NONE);
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![o]);
+        assert!(r.is_valid(later));
+        assert_eq!(r.objects[&later.0].pages[0].1, Seen::Page { number: n[0], gen: gen + 1 });
+    }
+
+    #[test]
+    fn use_after_invalidation_is_a_rule_32_error() {
+        let (mut l, mut r, _) = setup(1);
+        let o = r.register(&mut l, Kind::InPlaceImage, &[(A, PAGE)], NONE);
+        let kind = "derived: use of an object after its title pages changed";
+        let before = crate::loud::count(kind);
+        assert!(r.check_use(o, "a test"));
+        assert_eq!(crate::loud::count(kind), before);
+        l.unmap(A, PAGE).unwrap();
+        // Not applied yet: the owner's work is still before the change.
+        assert!(r.check_use(o, "a test"));
+        r.advance(&mut l, 0);
+        if !crate::loud::strict() {
+            assert!(!r.check_use(o, "a test"));
+            assert_eq!(crate::loud::count(kind), before + 1, "only this test uses an invalidated object");
+        }
+    }
+
+    #[test]
+    fn a_registration_over_unknown_pages_is_a_rule_32_error_and_still_follows_changes() {
+        let (mut l, mut r, n) = setup(1);
+        let kind = "derived: an object registered over title pages nobody knows";
+        let before = crate::loud::count(kind);
+        if crate::loud::strict() {
+            return;
+        }
+        let o = r.register(&mut l, Kind::BufferView, &[(B, 2 * PAGE)], NONE);
+        // (The process's count is shared with the tests running beside this one.)
+        assert!(crate::loud::count(kind) > before, "said aloud");
+        assert_eq!(r.stats().unknown_registrations, 1);
+        // The title maps a page there: what the object was made from (nothing) changed.
+        l.map(B + PAGE, &[n[0]]).unwrap();
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![o]);
+        r.check().unwrap();
+    }
+
+    #[test]
+    fn an_object_over_holes_is_told_when_something_appears_there() {
+        let (mut l, mut r, n) = setup(2);
+        // A texture whose second page is not streamed in yet.
+        l.unmap(A + PAGE, PAGE).unwrap();
+        let o = r.register_over_holes(&mut l, Kind::TextureCopy, &[(A, 2 * PAGE)], NONE);
+        assert_eq!(r.stats().unknown_registrations, 0, "no error: holes are this object's to have");
+        l.map(A + PAGE, &[n[1]]).unwrap();
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![o]);
+    }
+
+    #[test]
+    fn unregistered_objects_are_not_told_and_leave_the_indexes() {
+        let (mut l, mut r, _) = setup(2);
+        let a = r.register(&mut l, Kind::ExactHome, &[(A, 2 * PAGE)], NONE);
+        let b = r.register(&mut l, Kind::ExactHome, &[(A, 2 * PAGE)], NONE);
+        r.unregister(a);
+        r.check().unwrap();
+        l.unmap(A, 2 * PAGE).unwrap();
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![b]);
+        // Unregistered between its invalidation and the owner's take: not told.
+        let c = r.register(&mut l, Kind::ExactHome, &[(B, 16)], &|_| true);
+        r.unledgered_unmapped(l.seq(), B, PAGE);
+        r.advance(&mut l, 0);
+        r.unregister(c);
+        assert!(r.take_invalidated().is_empty());
+        r.unregister(b);
+        assert_eq!(r.len().0, 0);
+        assert!(r.by_addr.is_empty() && r.by_number.is_empty());
+    }
+
+    #[test]
+    fn unledgered_memory_follows_umems_unmaps_only_where_the_ledger_knows_nothing() {
+        let (mut l, mut r, _) = setup(1);
+        let mapped = |a: u64| (B..B + 4 * PAGE).contains(&a);
+        let commit = r.register(&mut l, Kind::TextureCopy, &[(B + PAGE, PAGE + 4)], &mapped);
+        let page = r.register(&mut l, Kind::TextureCopy, &[(A, PAGE)], &mapped);
+        assert_eq!(r.stats().unledgered_pages, 2);
+        // umem unmaps a range over both: the ledger's page is the ledger's to report.
+        r.unledgered_unmapped(l.seq(), A, PAGE);
+        r.unledgered_unmapped(l.seq(), B, PAGE);
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty(), "neither the ledger's page nor an untouched unledgered one");
+        r.unledgered_unmapped(l.seq(), B + 2 * PAGE, PAGE);
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![commit]);
+        assert!(r.is_valid(page));
+    }
+
+    /// Stream positions: a change at stream S (S events sent before it: 0..S) is applied when the
+    /// owner handles event S or a later one.
+    #[test]
+    fn changes_wait_for_the_owners_position() {
+        let (mut l, mut r, n) = setup(2);
+        let o = r.register(&mut l, Kind::InPlaceImage, &[(A, PAGE)], NONE);
+        // The title, ahead of the renderer: events 0..=7 sent, then the remap.
+        l.unmap(A, PAGE).unwrap();
+        r.drain(&mut l);
+        for p in r.pending.iter_mut() {
+            p.stream = 8;
+        }
+        r.advance(&mut l, 7);
+        assert!(r.take_invalidated().is_empty(), "event 7 precedes the change: its work sees the old page");
+        assert!(r.check_use(o, "event 7"));
+        assert!(r.pending_over(&mut l, &[(A, 16)]), "the address shows other pages now than at the owner's position");
+        assert!(!r.pending_over(&mut l, &[(A + PAGE, 16)]));
+        // An object made now for event 7's work is made from the old page, and goes with it.
+        let late = r.register(&mut l, Kind::TextureCopy, &[(A, PAGE)], NONE);
+        assert!(matches!(r.objects[&late.0].pages[0].1, Seen::Page { number, .. } if number == n[0]), "the page of the position, not the ledger's now");
+        assert_eq!(r.stats().registered_behind, 1);
+        r.advance(&mut l, 8);
+        let got = r.take_invalidated();
+        assert_eq!(ids(&got), vec![o, late]);
+        assert_eq!(got[0].stream, 8);
+        assert!(!r.pending_over(&mut l, &[(A, 16)]));
+    }
+
+    #[test]
+    fn a_queue_ordered_copy_applies_what_is_pending() {
+        let (mut l, mut r, _) = setup(1);
+        let o = r.register(&mut l, Kind::InPlaceImage, &[(A, PAGE)], NONE);
+        l.unmap(A, PAGE).unwrap();
+        r.drain(&mut l);
+        r.pending[0].stream = 900; // stamped with the events sent when the remapper applied it
+        r.advance(&mut l, 10);
+        assert!(r.take_invalidated().is_empty());
+        r.apply_pending(&mut l);
+        assert_eq!(ids(&r.take_invalidated()), vec![o]);
+    }
+
+    #[test]
+    fn changes_are_applied_in_order_behind_one_not_reached() {
+        let (mut l, mut r, _) = setup(2);
+        let first = r.register(&mut l, Kind::BufferView, &[(A, 8)], NONE);
+        let second = r.register(&mut l, Kind::BufferView, &[(A + PAGE, 8)], NONE);
+        l.unmap(A, PAGE).unwrap();
+        l.unmap(A + PAGE, PAGE).unwrap();
+        r.drain(&mut l);
+        r.pending[0].stream = 6;
+        r.pending[1].stream = 0; // no position: goes with its predecessors
+        r.advance(&mut l, 5);
+        assert!(r.take_invalidated().is_empty());
+        r.advance(&mut l, 6);
+        assert_eq!(ids(&r.take_invalidated()), vec![first, second]);
+    }
+
+    /// Random maps, unmaps and registrations against a model: an object is invalid exactly when a
+    /// transition named one of its addresses or one of its pages after its registration.
+    #[test]
+    fn random_operations_match_the_model() {
+        let mut l = Ledger::new();
+        l.watch_transitions();
+        let first = l.allocate(24, pool).unwrap();
+        let mut r = Registry::new();
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        // Model: per object, its pages (addr, number) and whether it should be invalid.
+        let mut model: Vec<(DerivedId, Vec<(u64, Option<u64>)>, bool)> = Vec::new();
+        for _ in 0..6000 {
+            match rnd(4) {
+                0 | 1 => {
+                    let (addr, n) = (A + rnd(32) * PAGE, first + rnd(24) * FRAMES);
+                    l.map(addr, &[n]).unwrap();
+                }
+                2 => {
+                    l.unmap(A + rnd(32) * PAGE, (1 + rnd(2)) * PAGE).unwrap();
+                }
+                _ => {
+                    let (addr, pages) = (A + rnd(32) * PAGE, 1 + rnd(3));
+                    let known = (0..pages).all(|i| l.shown_at(addr + i * PAGE).is_some());
+                    let id = if known { r.register(&mut l, Kind::TextureCopy, &[(addr + 4, pages * PAGE - 8)], NONE) } else { r.register_over_holes(&mut l, Kind::TextureCopy, &[(addr + 4, pages * PAGE - 8)], NONE) };
+                    model.push((id, (0..pages).map(|i| (addr + i * PAGE, l.shown_at(addr + i * PAGE).map(|p| p.0))).collect(), false));
+                }
+            }
+            for t in l.take_transitions() {
+                for m in model.iter_mut() {
+                    if m.1.iter().any(|&(a, n)| a == t.addr || n == Some(t.number)) {
+                        m.2 = true;
+                    }
+                }
+                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)) });
+            }
+            r.advance(&mut l, 0);
+            if rnd(16) == 0 && !model.is_empty() {
+                let m = model.swap_remove(rnd(model.len() as u64) as usize);
+                r.unregister(m.0);
+            }
+        }
+        r.check().unwrap();
+        for (id, pages, invalid) in &model {
+            assert_eq!(!r.is_valid(*id), *invalid, "{id:?} over {pages:x?}");
+        }
+        assert!(model.iter().any(|m| m.2) && model.iter().any(|m| !m.2));
+    }
+}
