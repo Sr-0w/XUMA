@@ -576,6 +576,12 @@ impl Tracker {
             Put::Timer => t.waits[4] += 1,
             Put::Never => t.unfillable[0] += 1,
             Put::Unwatched => t.unfillable[1] += 1,
+            // A reported write reached it (C8): its copy is behind until refilled; not an anomaly by itself.
+            Put::Written => {
+                if !t.in_place && t.filled && t.stale_since == 0 {
+                    t.stale_since = now;
+                }
+            }
         }
     }
 
