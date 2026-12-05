@@ -486,7 +486,10 @@ impl VmTracker {
             off,
             len,
             MEM_REPLACE_PLACEHOLDER,
-            prot_flags(prot),
+            // Mapped read-write, then given its protection: a view mapped no-access takes no access as
+            // its maximum, and opening it later fails (Windows error 87; the title commits no-access
+            // and opens later, memory-tests.md).
+            PAGE_READWRITE,
             null_mut(),
             0,
         );
@@ -497,6 +500,15 @@ impl VmTracker {
             }
             self.insert_placeholder_and_coalesce(dst, dst + len, alloc_base);
             return Err(err);
+        }
+        if prot != Prot::ReadWrite {
+            let mut old: PAGE_PROTECTION_FLAGS = 0;
+            if VirtualProtect(dst as *const c_void, len, prot_flags(prot), &mut old) == 0 {
+                let err = os_err();
+                let _ = UnmapViewOfFile2(GetCurrentProcess(), res, MEM_PRESERVE_PLACEHOLDER);
+                self.insert_placeholder_and_coalesce(dst, dst + len, alloc_base);
+                return Err(err);
+            }
         }
         self.views.insert(
             dst,
@@ -829,6 +841,9 @@ pub(crate) fn check_cpu_view_range(addr: usize, len: u64, off: u64) -> Result<()
     // our reserved address space (a placeholder, or a view or private memory standing in one). A range
     // reaching free address space is refused before any page is unmapped or any book changes.
     let end = addr.checked_add(usize::try_from(len).map_err(|_| Error::Invalid("length overflow"))?).ok_or(Error::Invalid("address overflow"))?;
+    // Under the tracker's lock, which every mapping change holds: another thread's transition of a
+    // view (unmapped to a placeholder, then mapped) is never seen half done.
+    let _tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
     let mut at = addr;
     while at < end {
         // SAFETY: plain query of our own address space.

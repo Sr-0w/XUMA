@@ -96,7 +96,8 @@ Also failing on this machine in the older `umem/tests/sparse_mode.rs`: three 487
 * Commits reap retired memory first (C4: what the GPU finished with is reusable before the commit
   chooses where it goes); `Memory::collect_retired()` frees it on demand (M5 under pressure); tests
   written before Retiring wait for the unbinding flush instead of expecting reuse at once.
-* Open (to fix in M1 cleanup): `gpu.rs` `protect_and_noaccess_commit`: raising a view committed as
-  no-access to read-write fails with Windows error 87 (pre-existing; the title commits no-access and
-  opens later, so it matters); `sparse_mode.rs` `the_title_window_holds_every_title_address_at_its_own_offset`
+* Fixed: views are mapped read-write and then given their protection (a view mapped no-access took
+  no access as its maximum: opening it failed with Windows error 87; `gpu.rs` 12/12). The reserved-range
+  check runs under the OS tracker's lock (a concurrent view transition was seen half done).
+* Open: `sparse_mode.rs` `the_title_window_holds_every_title_address_at_its_own_offset`
   (pre-existing).
