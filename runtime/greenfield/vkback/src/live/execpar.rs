@@ -184,7 +184,9 @@ unsafe impl Sync for SlotScanSnap<'_> {}
 
 #[inline]
 fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<Option<(crate::exact::Key, u64)>> {
-    if idx >= be.cfg.heap_slots {
+    // Pass B step 2: a view-table entry's own index (virtual slot) is a slot like the title's.
+    let entry = crate::direct_skip() && (crate::VIEWS_AT..crate::RAW_TWIN).contains(&idx);
+    if idx >= be.cfg.heap_slots && !entry {
         return None;
     }
     if !be.read_hooks.contains(idx) {
@@ -220,6 +222,7 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
     let (fstart, fbytes, fslice) = (snap.fast_start, snap.fast_bytes, snap.fast);
     let sn = slots.len();
     let mut has_exact = false;
+    let skip = crate::direct_skip();
     for i in 0..sn {
         if i + 12 < sn {
             let na = unsafe { slots.get_unchecked(i + 12).addr };
@@ -239,6 +242,18 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
             return SlotPre::Impure;
         }
         let off = r.addr.wrapping_sub(fstart);
+        // Pass B step 2: a title slot naming a view-table entry is not written; its hooks are the
+        // entry's (virtual index).
+        if skip && off < fbytes && (off & 31) == 0 {
+            if let Some(e) = crate::direct_entry(r.words) {
+                match be_idx_hit_for_stage1(snap.be, crate::VIEWS_AT + e) {
+                    Some(Some(_)) => has_exact = true,
+                    Some(None) => {}
+                    None => return SlotPre::Impure,
+                }
+                continue;
+            }
+        }
         if off < fbytes && (off & 31) == 0 {
             let sidx = (off >> 5) as u32;
             let e = unsafe { *fslice.get_unchecked(sidx as usize) };
@@ -260,7 +275,10 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
     let mut exact = Vec::new();
     for &cidx in &cl.slot_calls {
         for r in &calls[cidx as usize].slots {
-            let sidx = ((r.addr - fstart) >> 5) as u32;
+            let sidx = match crate::direct_entry(r.words) {
+                Some(e) if skip => crate::VIEWS_AT + e,
+                _ => ((r.addr - fstart) >> 5) as u32,
+            };
             if let Some(Some((key, koff))) = be_idx_hit_for_stage1(snap.be, sidx) {
                 exact.push((cidx, sidx, key, koff));
             }

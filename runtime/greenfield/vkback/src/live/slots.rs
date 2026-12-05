@@ -541,6 +541,8 @@ impl Live {
             let mut fast_aside = self.be.can_fast_aside_buf();
             let n = slots.len();
             let mut hits = 0u64;
+            let skip = crate::direct_skip();
+            let virt_lo = crate::VIRT_SLOTS - u64::from(crate::VIEWS_AT) * 32;
             for i in 0..n {
                 if i + 12 < n {
                     let next_addr = unsafe { slots.get_unchecked(i + 12).addr };
@@ -550,6 +552,21 @@ impl Live {
                     }
                 }
                 let r = unsafe { slots.get_unchecked(i) };
+                // Pass B step 2: a title view-heap slot naming a view-table entry is not written;
+                // an in-list read runs the hooks on the entry's own index.
+                if skip {
+                    let a = r.addr & !DEDUPED;
+                    if let Some(e) = crate::direct_entry(r.words) {
+                        if a < virt_lo && self.be.slot_index(a).is_some() {
+                            let vi = crate::VIEWS_AT + e;
+                            if !index_slots && self.be.read_hooks.contains(vi) {
+                                self.be.slot_read_at_index(crate::VIRT_SLOTS + u64::from(e) * 32, vi);
+                            }
+                            DIRECT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
                 if r.addr & DEDUPED == 0 {
                     let cw = cache_words_for(r.words);
                     let (hit, fidx) = self.slot_cache.fast_holds(r.addr, cw);
@@ -1057,3 +1074,6 @@ mod tests {
         assert!(!cache.fast_holds(a_fast, cache_words_for([VIEW_TAG, 7, 1])).0);
     }
 }
+
+/// Pass B step 2: title view-heap slot reads left out (their entry is read directly), since start.
+pub(crate) static DIRECT_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

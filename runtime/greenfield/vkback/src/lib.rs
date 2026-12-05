@@ -159,6 +159,21 @@ pub const VIEWS_AT: u32 = 0x14_0000;
 pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT;
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
 
+/// Pass B step 2 (`BOXON_DIRECT_SKIP=1`, with `BOXON_DIRECT_DESC=1`; vkback only, no translation
+/// change): a title heap slot holding a view-table entry's record is not written (direct shaders
+/// read the entry's own descriptor); its in-list reads run the slot hooks on the entry's index.
+pub fn direct_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| direct_desc() && std::env::var("BOXON_DIRECT_SKIP").is_ok_and(|v| v == "1"))
+}
+
+/// Pass B: the view-table entry a slot's record words name, if the shaders reach it directly
+/// (tag, kind 0, inside the virtual range): the same test as vkshader's `heap_index`.
+#[inline(always)]
+pub fn direct_entry(words: [u32; 3]) -> Option<u32> {
+    (words[0] == frame::views::VIEW_TAG && words[2] >> 30 == 0 && words[1] < VIEW_ENTRIES).then_some(words[1])
+}
+
 /// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, as vkshader `direct_desc`).
 pub fn direct_desc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

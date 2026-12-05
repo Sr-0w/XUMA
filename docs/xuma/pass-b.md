@@ -88,3 +88,14 @@ before a game run.
 * Tests (2026-12-05): vkshader lib tests 347 passed, 0 failed, 5 ignored (release), with pass B step 1
   and the G page marks in the tree. Full-store direct translation: 25,694 translated, the same 195
   geometry containers refused as without it.
+
+## Step 2 implemented (vkback only, `BOXON_DIRECT_SKIP=1` with `BOXON_DIRECT_DESC=1`, off)
+* A title view-heap slot read whose record names a view-table entry the shaders reach directly
+  (`direct_entry`: tag, kind 0, `i < VIEW_ENTRIES`; the same test as vkshader's `heap_index`) is no
+  longer resolved or written, in the serial slot path (`live/slots.rs`) and in the parallel lists'
+  precheck (`live/execpar.rs`); an in-list read runs the slot hooks (texback, depth twins, exact
+  copies) on the entry's own index `VIEWS_AT + i`, set when its virtual slot was written. Sampler
+  heap slots and every other record kind keep the slot path. Counter line every 300 presents.
+* No translation change: A/B against step 1 on the same pipeline cache.
+* Left for step 3: the PE side still compares heap pages and sends those slots (9.6 ms/frame of
+  its sync); PLACED views (largest share) still per slot (by address with a GPU shape table).
