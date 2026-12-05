@@ -146,6 +146,8 @@ pub(crate) struct Stats {
     pub postbuild: u64,
     pub bound: u64,
     pub bound_missing: u64,
+    /// Structures dropped because the title unmapped their memory (`forget_over`).
+    pub forgotten: u64,
 }
 
 /// The smallest lease handed out.
@@ -272,6 +274,28 @@ impl HwRt {
         Ok(HostAs { accel, buf, addr, top, updatable: false, prims: vec![], keeps: vec![] })
     }
 
+    /// The title unmapped or remapped `ranges` (umem events, drained at each Execute): the host
+    /// structures of console structures there no longer exist for the title; they leave the map
+    /// (destroyed once retired and unreferenced, `graves`), and a top level's table entry shows
+    /// the empty top level from the next publication. A structure the title builds there again
+    /// is made anew. (CONTRACTS.md C5: derived objects follow the title's mappings.)
+    pub(crate) fn forget_over(&mut self, ranges: &[(u64, u64)], serial: u64) {
+        let gone: Vec<u64> = self.map.keys().copied().filter(|&k| ranges.iter().any(|&(s, n)| k >= s && k < s + n)).collect();
+        for k in gone {
+            if let Some(a) = self.map.remove(&k) {
+                if a.top {
+                    if let Some(e) = self.empty.as_ref() {
+                        self.pending_tops.push((k, e.addr));
+                    }
+                } else {
+                    self.version += 1;
+                }
+                self.stats.forgotten += 1;
+                self.graves.push((serial, a));
+            }
+        }
+    }
+
     /// The table entry of the console top level at `console` (vkshader `tlas_hash`, the same probes
     /// as the lifted query's), taken if new; `None` when its probes are all taken by others.
     fn tlas_entry(&mut self, console: u64) -> Option<u32> {
@@ -319,7 +343,7 @@ impl HwRt {
         let (held, n, used, spare) = self.bytes();
         let s = &self.stats;
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {})",
+            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten on unmap {}",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -333,6 +357,7 @@ impl HwRt {
             s.postbuild,
             s.bound,
             s.bound_missing,
+            s.forgotten,
         )
     }
 }
@@ -369,6 +394,8 @@ impl VulkanBackend {
             match made {
                 Ok(h) => {
                     self.hwrt = Some(Box::new(h));
+                    // Structures follow the title's mappings (`forget_over`).
+                    umem::watch_unmaps();
                     self.hwrt_make_empty();
                 }
                 Err(e) => {

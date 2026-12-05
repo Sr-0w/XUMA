@@ -665,7 +665,7 @@ impl Live {
                 // them), as the D3D12 path's sync_heaps does.
                 // Pass C: images bound in place over title memory remapped since the last Execute go
                 // before this submission's slots and lists use them.
-                self.be.drop_unmapped_in_place();
+                self.be.title_unmapped();
                 self.be.index_slots_begin();
                 self.slot_reads(slots, seq);
                 // Slots written again from title memory (`Live::retry_slot_reads`).

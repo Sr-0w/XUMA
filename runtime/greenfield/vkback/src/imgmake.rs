@@ -311,18 +311,38 @@ impl VulkanBackend {
     /// Pass C, at each Execute (before its slots are read): images bound in place over a title range
     /// umem unmapped or remapped since the last call go now, before any list of this submission
     /// uses them (`check_in_place` at presents stays as the check that none was missed).
-    pub(crate) fn drop_unmapped_in_place(&mut self) {
-        if self.in_place.is_empty() || !inplace_drop() {
+    /// Title ranges umem unmapped or remapped since the last call (`umem::take_unmapped`), drained
+    /// once and given to every object derived from title memory: in-place images and hardware RT
+    /// structures (CONTRACTS.md C5).
+    pub(crate) fn title_unmapped(&mut self) {
+        if self.in_place.is_empty() && self.hwrt.is_none() {
             return;
         }
         let ranges = umem::take_unmapped();
         if ranges.is_empty() {
             return;
         }
+        self.drop_unmapped_in_place(&ranges);
+        let serial = self.serial + 1;
+        if let Some(h) = self.hwrt.as_mut() {
+            h.forget_over(&ranges, serial);
+            // The forgotten top levels' table entries show the empty one before anything recorded
+            // from now on, in the submission their structures stay alive through (`graves`).
+            if let Some(cb) = self.cb {
+                let cb = self.pre_op(cb, "op: copy");
+                self.hwrt_publish_tops(cb);
+            }
+        }
+    }
+
+    fn drop_unmapped_in_place(&mut self, ranges: &[(u64, u64)]) {
+        if self.in_place.is_empty() || !inplace_drop() {
+            return;
+        }
         // The largest in-place image (bounds the look-back below each range's start).
         const MOST: u64 = 64 << 20;
         let mut hit = Vec::new();
-        for (s, n) in ranges {
+        for &(s, n) in ranges {
             for (&at, &image) in self.in_place_at.range(s.saturating_sub(MOST)..s + n) {
                 if let Some(&(_, len, ..)) = self.in_place.get(&image) {
                     if at + len > s {
