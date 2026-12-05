@@ -108,7 +108,7 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
         os: OS,
         hosting_os: OS,
         family: text("Xbox"),
-        form: text(boxon_gpu::console::current().name()),
+        form: text(boxon_gpu_vk::console::current().name()),
     };
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
@@ -140,7 +140,7 @@ mod device_type {
 
     use std::ffi::c_void;
 
-    use boxon_gpu::console::{self, Console};
+    use boxon_gpu_vk::console::{self, Console};
 
     use crate::modules::files::host;
     use crate::{HleModule, hle_export};

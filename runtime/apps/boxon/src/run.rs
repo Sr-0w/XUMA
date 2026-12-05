@@ -20,14 +20,10 @@ pub fn run(
 
     // A target binary that relaunched itself: the old process must be gone first.
     boxon_hle::modules::lifecycle::wait_for_previous();
-    if boxon_hle::is_vulkan_backend() {
-        #[cfg(windows)]
-        boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
-    }
+    #[cfg(windows)]
+    boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
+
     let cfg = boxon_core::Config::load()?;
-    if !boxon_hle::is_vulkan_backend() {
-        boxon_hle::modules::xmem::register_page_gen_oracle();
-    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = boxon_loader::prepare(&original)?;
     // Large PE images can be hundreds of MiB: drop the raw copy immediately.
@@ -57,15 +53,12 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     let shader_dir = cfg.cache_subdir("shaders")?;
-    if boxon_hle::is_vulkan_backend() {
-        boxon_hle::modules::vk_hle::d3d12x::use_shader_cache(shader_dir);
-        // Every shader and pipeline compiled before the title's code runs, loading screen up.
-        if execute {
-            crate::precompile::run(title_dir)?;
-        }
-    } else {
-        boxon_hle::modules::d3d12x::use_shader_cache(shader_dir);
+    boxon_hle::modules::vk_hle::d3d12x::use_shader_cache(shader_dir);
+    // Every shader and pipeline compiled before the title's code runs, loading screen up.
+    if execute {
+        crate::precompile::run(title_dir)?;
     }
+
     let image = boxon_loader::load(&prepared, &images)?;
     drop(prepared);
     let image_size = image.info().size_of_image as usize;
@@ -156,7 +149,7 @@ pub fn run(
     boxon_hle::runtime::set_command_line(&format!("G:\\{exe_name}"), title_args);
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     #[cfg(windows)]
-    if execute && boxon_hle::is_vulkan_backend() {
+    if execute {
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { boxon_loader::write_sites::apply_asked(&image_name, image.base(), image_size) };
     }

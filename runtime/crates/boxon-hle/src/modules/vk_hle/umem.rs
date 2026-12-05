@@ -85,15 +85,14 @@ fn enabled_for(vulkan_backend: bool, umem_enabled_unless_zero: bool) -> bool {
     vulkan_backend && umem_enabled_unless_zero
 }
 
-/// Whether title GPU memory is umem's: active when Vulkan backend is selected (`BOXON_UMEM=0` disables).
+/// Whether title GPU memory is umem's (`BOXON_UMEM=0` disables). Unit tests have no device and so
+/// no umem: there xmem takes its section path.
 pub(crate) fn enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        enabled_for(
-            crate::is_vulkan_backend(),
-            boxon_core::env::enabled_unless_zero("BOXON_UMEM"),
-        )
-    })
+    *ON.get_or_init(|| enabled_for(true, boxon_core::env::enabled_unless_zero("BOXON_UMEM")))
 }
 
 

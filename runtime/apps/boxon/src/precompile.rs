@@ -132,7 +132,7 @@ fn steps(title_dir: &Path) -> Result<()> {
             });
             for (i, src) in sources.iter().enumerate() {
                 if let Some(bytes) = src.bytes()
-                    && let Ok(c) = boxon_shader::Container::parse(&bytes)
+                    && let Ok(c) = boxon_vkshader::Container::parse(&bytes)
                 {
                     crate::shader::export_container(&dir, &bytes, &c)?;
                 }

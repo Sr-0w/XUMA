@@ -18,9 +18,8 @@ boxon-core.workspace = true
 boxon-pe.workspace = true
 boxon-loader.workspace = true
 boxon-hle.workspace = true
-boxon-gpu.workspace = true
 boxon-gpu-vk = { workspace = true, features = ["vklive"] }
-boxon-shader = { workspace = true, features = ["host"] }
+boxon-vkshader.workspace = true
 boxon-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
@@ -38,7 +37,6 @@ diagnostics = [
     "boxon-core/diagnostics",
     "boxon-hle/diagnostics",
     "boxon-loader/diagnostics",
-    "boxon-shader/diagnostics",
     "boxon-gpu-vk/diagnostics",
 ]
 

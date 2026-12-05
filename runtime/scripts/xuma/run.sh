@@ -24,7 +24,7 @@ commit() { powershell -NoProfile -c "[math]::Round((Get-Counter '\Memory\Committ
 echo "commit before $(commit) GB" > $D/commit.txt
 EXE=${BOXON_EXE:-$HERE/../../target/release/boxon.exe}
 bash $HERE/stalldump.sh $D "$(dirname "$EXE")" &
-cd $D; NO_COLOR=1 BOXON_KEYS=$KEYS BOXON_BACKEND=vulkan RUST_LOG=info timeout $SECS "$EXE" run "$T" --execute > out.log 2> err.log
+cd $D; NO_COLOR=1 BOXON_KEYS=$KEYS RUST_LOG=info timeout $SECS "$EXE" run "$T" --execute > out.log 2> err.log
 echo "exit $?" > $D/exit.txt
 (sleep 30; echo "commit after $(commit) GB" >> $D/commit.txt) &
 sleep 20; taskkill //F //IM RadeonDeveloperPanelCLI.exe >/dev/null 2>&1; taskkill //F //IM RadeonDeveloperService.exe >/dev/null 2>&1

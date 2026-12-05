@@ -10,8 +10,6 @@ mod run;
 mod shader;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod title_patch;
-mod translate;
-mod warm;
 
 use std::path::PathBuf;
 
@@ -75,55 +73,6 @@ enum Command {
         /// before a run).
         #[arg(long)]
         export: Option<PathBuf>,
-    },
-    /// Run every shader found (containers, SGD5 files) through the
-    /// translator and report what it cannot handle yet.
-    Translate {
-        paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`BOXON_DXIL`,
-        /// else the newest Windows SDK's).
-        #[arg(long)]
-        validate: bool,
-        /// Also create a host D3D12 pipeline for each emitted shader
-        /// (translated for this host's wave sizes unless --host-lanes says).
-        #[arg(long)]
-        pipelines: bool,
-        /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
-        /// NVIDIA, 32-64 for AMD RDNA): shaders that need another wave size
-        /// are listed as failures. Default: any wave size.
-        #[arg(long, value_name = "MIN-MAX", value_parser = parse_lanes)]
-        host_lanes: Option<(u32, u32)>,
-        /// Print one line per program and outcome.
-        #[arg(long)]
-        list: bool,
-        /// Worker threads (default: every logical core).
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// Write translated shaders to the on-disk shader cache.
-        #[arg(long)]
-        cache: bool,
-        /// Override shader cache directory (defaults to configured shaders cache dir).
-        #[arg(long)]
-        cache_dir: Option<PathBuf>,
-        /// Disable native 16-bit shader ops when populating the offline cache.
-        #[arg(long)]
-        no_native16: bool,
-        /// Use 1,000,000 view slots (PORTABLE_VIEWS) instead of VIEW_SLOTS when caching offline.
-        #[arg(long)]
-        portable_views: bool,
-    },
-    /// Compile host D3D12 pipelines ahead of time from saved usage recipes.
-    Warm {
-        paths: Vec<PathBuf>,
-        /// Warm only pipelines recorded in used-pipelines.bin by an earlier run.
-        #[arg(long)]
-        used: bool,
-        /// Override shader cache directory (defaults to configured shaders cache dir).
-        #[arg(long)]
-        shader_cache_dir: Option<PathBuf>,
-        /// Override pipeline cache directory (defaults to configured pipelines cache dir).
-        #[arg(long)]
-        pipeline_cache_dir: Option<PathBuf>,
     },
     /// Compile every shader and pipeline of a title before running it (Vulkan backend), with the
     /// loading screen: what `run --execute` does first.
@@ -208,35 +157,6 @@ fn main() -> Result<()> {
             disasm,
             export,
         } => shader::run(paths, verbose || disasm, disasm, export),
-        Command::Translate {
-            paths,
-            validate,
-            pipelines,
-            list,
-            jobs,
-            host_lanes,
-            cache,
-            cache_dir,
-            no_native16,
-            portable_views,
-        } => translate::run(
-            paths,
-            validate,
-            pipelines,
-            list,
-            jobs,
-            host_lanes,
-            cache,
-            cache_dir,
-            no_native16,
-            portable_views,
-        ),
-        Command::Warm {
-            paths,
-            used,
-            shader_cache_dir,
-            pipeline_cache_dir,
-        } => warm::run(paths, used, shader_cache_dir, pipeline_cache_dir),
         Command::Run {
             exe,
             unimplemented,

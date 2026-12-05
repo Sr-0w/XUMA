@@ -596,94 +596,66 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    if crate::is_vulkan_backend() {
-        if super::vk_hle::xmem::gpu_only_touched(buffer as usize, len as usize) {
-            crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
-                format!("ReadFile into {:#x}, {len} bytes", buffer as usize)
-            });
-        }
-        // Pass A: a synchronous read over VRAM-homed pages lands aside, then by page home.
-        if overlapped.is_null() && over_vram_home(buffer as usize, len as usize) {
-            // Aligned as the title's own buffer is to a sector (an unbuffered handle refuses others:
-            // vk81's load waited on a read that failed with an unaligned buffer).
-            let align = 1usize << (buffer as usize).trailing_zeros().min(16).max(4);
-            let layout = std::alloc::Layout::from_size_align((len as usize).max(1), align.max(4096)).unwrap();
-            // SAFETY: a fresh allocation of `layout`, freed below.
-            let tmp = unsafe { std::alloc::alloc(layout) };
-            let mut got = 0u32;
-            let ok = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-                file, tmp, len, &mut got, std::ptr::null_mut(),
-            );
-            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            if ok != 0 {
-                // SAFETY: `got` bytes the read filled.
-                write_by_home(buffer as usize, unsafe { std::slice::from_raw_parts(tmp, got as usize) });
-            }
-            // SAFETY: allocated above with `layout`.
-            unsafe { std::alloc::dealloc(tmp, layout) };
-            if !read.is_null() {
-                // SAFETY: the title's out parameter.
-                unsafe { read.write(got) };
-            }
-            unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
-            return ok;
-        }
-        let writing = boxon_gpu_vk::kernel_writing(buffer as usize, len as usize);
-        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-            file, buffer, len, read, overlapped,
+    if super::vk_hle::xmem::gpu_only_touched(buffer as usize, len as usize) {
+        crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
+            format!("ReadFile into {:#x}, {len} bytes", buffer as usize)
+        });
+    }
+    // Pass A: a synchronous read over VRAM-homed pages lands aside, then by page home.
+    if overlapped.is_null() && over_vram_home(buffer as usize, len as usize) {
+        // Aligned as the title's own buffer is to a sector (an unbuffered handle refuses others:
+        // vk81's load waited on a read that failed with an unaligned buffer).
+        let align = 1usize << (buffer as usize).trailing_zeros().min(16).max(4);
+        let layout = std::alloc::Layout::from_size_align((len as usize).max(1), align.max(4096)).unwrap();
+        // SAFETY: a fresh allocation of `layout`, freed below.
+        let tmp = unsafe { std::alloc::alloc(layout) };
+        let mut got = 0u32;
+        let ok = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, tmp, len, &mut got, std::ptr::null_mut(),
         );
-        // SAFETY: plain GetLastError/SetLastError preserve host status across drop(writing).
         let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        drop(writing);
+        if ok != 0 {
+            // SAFETY: `got` bytes the read filled.
+            write_by_home(buffer as usize, unsafe { std::slice::from_raw_parts(tmp, got as usize) });
+        }
+        // SAFETY: allocated above with `layout`.
+        unsafe { std::alloc::dealloc(tmp, layout) };
+        if !read.is_null() {
+            // SAFETY: the title's out parameter.
+            unsafe { read.write(got) };
+        }
         unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
-        return done;
+        return ok;
     }
-    let guarded = super::xmem::may_be_guarded_view(buffer as usize, len as usize);
-    if guarded {
-        boxon_gpu::kernel_will_write(buffer as usize, len as usize);
-    }
-    let ok = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+    let writing = boxon_gpu_vk::kernel_writing(buffer as usize, len as usize);
+    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
-    if guarded && overlapped.is_null() {
-        boxon_gpu::kernel_did_write(buffer as usize, len as usize);
-    }
-    ok
+    // SAFETY: plain GetLastError/SetLastError preserve host status across drop(writing).
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    drop(writing);
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    done
 }
 
 /// The host CRT reads large requests straight into the caller's buffer.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let total = size.saturating_mul(count);
-    if crate::is_vulkan_backend() {
-        if super::vk_hle::xmem::gpu_only_touched(buffer as usize, total) {
-            crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
-                format!("fread into {:#x}, {total} bytes", buffer as usize)
-            });
-        }
-        if over_vram_home(buffer as usize, total) && size > 0 {
-            let mut tmp = vec![0u8; total];
-            let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-                tmp.as_mut_ptr(), size, count, stream,
-            );
-            write_by_home(buffer as usize, &tmp[..(n * size).min(total)]);
-            return n;
-        }
-        let _writing = boxon_gpu_vk::kernel_writing(buffer as usize, total);
-        return host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-            buffer, size, count, stream,
+    if super::vk_hle::xmem::gpu_only_touched(buffer as usize, total) {
+        crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
+            format!("fread into {:#x}, {total} bytes", buffer as usize)
+        });
+    }
+    if over_vram_home(buffer as usize, total) && size > 0 {
+        let mut tmp = vec![0u8; total];
+        let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
+            tmp.as_mut_ptr(), size, count, stream,
         );
+        write_by_home(buffer as usize, &tmp[..(n * size).min(total)]);
+        return n;
     }
-    let guarded = super::xmem::may_be_guarded_view(buffer as usize, total);
-    if guarded {
-        boxon_gpu::kernel_will_write(buffer as usize, total);
-    }
-    let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
-    );
-    if guarded {
-        boxon_gpu::kernel_did_write(buffer as usize, total);
-    }
-    n
+    let _writing = boxon_gpu_vk::kernel_writing(buffer as usize, total);
+    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(buffer, size, count, stream)
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
