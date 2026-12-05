@@ -74,6 +74,11 @@ investigations unless they block the architecture or compromise its integrity.
 * Caches, pipelines, temporary allocations, remaining streaming.
 * Prioritise by measured impact on the critical path; reproducible A/B; no graphical, functional
   or memory regression. Continue until the final goal.
+* Shader chain (study `shader-chain-study.md`, 2026-12-05): a second backend, our IR and lowering ->
+  SPIR-V directly (no DXIL, no dxil-spirv), compute shaders first; PoC on six of the costliest
+  programs against the DXIL chain (bit-exact, spirv-val, RGA ISA, GPU time A/B). Starts with the
+  shader work of H, or earlier if a defect is traced to dxil-spirv or a second dxil-spirv patch is
+  needed. Prerequisite now: a Vulkan execution harness for translated shaders (contract C7).
 
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
