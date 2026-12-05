@@ -167,24 +167,57 @@ and the pushed address is the host top level's device address, or the empty top 
 - vkshader tests: 353 pass, 7 ignored (two need local title data:
   `the_store_containers_lift_their_ray_queries` with `BOXON_RT_CONTAINERS`).
 
-### Open: the 10 programs with loops left on the software walk
+### Per-query refusal and the hybrid builder (2026-12-05)
 
-7 fall back whole, 3 keep 2 to 3 loops in software (loop analysis: "unrecognized live-out
-value", a phi of the loop read after it). With `BOXON_HW_RT=1` those walks miss every ray (the
-console structures are no longer written): **an RT feature disabled, so `BOXON_HW_RT=1` is not
-acceptable for a validation run until this is closed.** Proposed:
-1. **Per-query refusal** (translator, cheap): today one refused loop sends the whole program to
-   the software walk. Dropping only the offending query from the plan and lowering again lifts
-   every other loop of those programs.
-2. **Hybrid builder for what remains** (host): boxon-hle's `xboxbvh` keeps recording the host
-   builds and also forwards every call to the title's own `XboxBvhBuilder.dll`, so the console
-   structures are written as without the switch and the loops left in software walk real
-   structures (`BOXON_BVH_MISS` not forced for them). Cost: the builder's programs again (the
-   D3D12 tree measured ~13 ms of `CopyForBVHUpdate` alone in the dorm) and the remaining
-   software walks. Needs the loader to load the real DLL under the HLE module (a wrapper, not
-   a replacement). Only when some translated program keeps a software loop.
-3. Then, per shape, the analysis of what those exit masks mean (the cross-lane combine after
-   the walk), to lift them and drop the hybrid.
+- **Per-query refusal** (69e73df7): a lifted query the lowering refuses (and names:
+  `rayquery::REFUSED_QUERY`) keeps its software walk; the plan is made again without it
+  (`analyze_excluding`) and every other loop of the program lifts. 64 trace programs:
+  **54 lifted fully, 10 partly, 0 fall back; 362 of 397 loops lifted, 35 on the software walk.**
+- **Hybrid builder** (`BOXON_HW_RT_BUILDER`, default `auto`): with `BOXON_HW_RT=1`, a loop left
+  unlifted is the software walk itself (not the forced miss), over console structures the
+  title's own builder writes:
+  - generic HLE wrapper (`boxon-hle` `registry::wraps` / `set_wrapped` / `wrapped`,
+    `modules::wrapping`): the app maps the title's copy of a DLL our module wraps (its imports
+    still bind to our exports) and hands it the DLL's exports of the names we serve;
+  - `vk_hle/xboxbvh.rs` forwards each of the 12 calls to the title's DLL as well as recording
+    the host builds; the title's answers stand (prebuild sizes, postbuild writes, HRESULTs;
+    our records then carry no postbuild answers);
+  - the decision (`boxon-gpu-vk` `hwrt::builder_forwarding`, once, at the builder's
+    construction): `1` always, `0` never (then unlifted loops miss: not for validation),
+    `auto` forwards unless this translator build is known to leave no software loop:
+    `boxon translate --warm` writes `hwrt-complete-<build>.txt` in the shader cache folder
+    after translating the whole store, and every translation keeping a software loop is noted
+    in `hwrt-software-<build>.txt`; complete and none noted: the title's builder is not called;
+  - cost in the "hardware RT:" line: dispatches of the title's builder programs since the start
+    (the D3D12 tree measured ~13 ms of `CopyForBVHUpdate` alone in the dorm). `BOXON_HW_RT_BUILDER`
+    is a translation switch (in both cache keys).
+
+### Open: the 10 programs with loops on the software walk (the path to drop the hybrid)
+
+Per program, loops left (found - lifted) and why:
+
+| program | loops left | reason |
+|---|---|---|
+| 1250dc06 | 3 of 36 | loop analysis: unrecognized live-out (a phi of the loop, V74, read after it) |
+| 81378347 | 2 of 12 | loop analysis: unrecognized live-out (V72) |
+| a41f0b55 | 3 of 12 | loop analysis: unrecognized live-out (V75) |
+| 534b3645 | 2 of 12 | exit mask S16 read after the walk (`v_cndmask_b32`): three masks the walk makes |
+| fb515ca9 | 5 of 36 | the same shape (S16) |
+| c2d3fdef | 3 of 12 | exit mask S64 read by `s_and_b32`: a walk mask or the pre-loop mask |
+| d50c03da | 3 of 6 | the same shape (S55) |
+| 7ec122fc | 5 of 18 | exit mask S57: EXEC copied inside the walk or a pre-loop mask |
+| 9ad35778 | 1 of 6 | exit register S54: `s_lshl_b64` in the walk or `s_lshr_b64` before it |
+| ffd9788b | 8 of 36 | exit register S52: `v_readfirstlane` / `v_readlane` / literal / `s_load_dword` |
+
+The common shape (seen in a96bb7e1 before it lifted, and in these): after the wave-shared walk
+the program combines a ray's results across lanes: `s_and_b32 s, s76, exec` / `s_ff1_i32_b32`
+picks a lane, `v_readlane_b32` its hit distance, `v_cmp_eq_f32` against each lane's, then
+`s_and_b32` of that with a mask the walk left (lanes that were in a branch of the walk's last
+pass: `s_and_saveexec` after compares on node and stack data), and `v_cndmask_b32` selects
+values with it. To lift those loops: find what the walk's last-pass masks mean for the
+combine (likely "lanes whose candidate came from this half of the pair"), give them from the
+`RayQuery`'s committed state, and teach the loop analysis the three live-out phis. Then the
+hybrid builder is not called (`auto`).
 
 ## How to enable
 
@@ -193,6 +226,7 @@ BOXON_HW_RT=1            # everything of pass E (off by default)
 BOXON_HW_RT_LIFT=0       # diagnostic: structures built, no loop lifted (every ray misses)
 BOXON_HW_RT_WHY=1        # log why a loop is not lifted (=2: more)
 BOXON_HW_RT_REFIT=1      # refit dynamic BLASes instead of building them whole
+BOXON_HW_RT_BUILDER=auto # the title's builder too where loops stay on the software walk (1 always, 0 never)
 ```
 
 ## How to validate offline
