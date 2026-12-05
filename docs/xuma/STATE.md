@@ -92,7 +92,7 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
 4. Runs vk17/vk18 (2026-12-04 12:00-12:10): Press A passed, loading screen ("Compiling shaders
    4/5") at a steady 30 fps; `vk-store warm` + `bake-pipelines` before each run (19099 shaders,
    155 pipelines; scratchpad `vkrun.sh`).
-5. dxil-spirv option `DXIL_SPV_OPTION_WIDE_ROOT_SPACE` (`dxil-spirv-wide-root.patch`, on b540c8a):
+5. dxil-spirv option `DXIL_SPV_OPTION_WIDE_ROOT_SPACE` (`runtime/third_party/dxil-spirv/xuma.patch`, on b540c8a):
    BDA root descriptors of one register space take a 64-bit byte offset (coordinate 0 = low
    bits, 1 = high bits) for raw loads/stores, atomics and cmpxchg. Builds; not yet used by
    vkshader. It is how by-address accesses become `root + title` with no flat views.
