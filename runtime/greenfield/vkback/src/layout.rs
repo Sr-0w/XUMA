@@ -14,19 +14,75 @@ pub struct Layout {
     pub pipe: vk::PipelineLayout,
 }
 
+/// Set 0, the resource heap: its bindings' types, in binding order. **The contract with the shader
+/// side** (dxil-probe, `tools/probe.cpp` `SET_RES`/`B_*`): a translated shader may only use the
+/// (set, binding) pairs [`declared`] gives; [`check_spirv`] refuses a pipeline that uses another
+/// (an undeclared binding is an invalid pipeline: the AMD Windows driver crashed on one, 2026-12-05).
+pub const SET0: [vk::DescriptorType; 7] = [
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
+    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+    vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::STORAGE_BUFFER,
+    vk::DescriptorType::UNIFORM_BUFFER,
+];
+/// Set 1: the sampler heap (binding 0). Set 2: the pipeline's static samplers s0..s8.
+pub const STATIC_SAMPLERS: u32 = 9;
+
+/// Whether the layout declares (set, binding).
+pub fn declared(set: u32, binding: u32) -> bool {
+    match set {
+        0 => (binding as usize) < SET0.len(),
+        1 => binding == 0,
+        2 => binding < STATIC_SAMPLERS,
+        _ => false,
+    }
+}
+
+/// The (set, binding) pairs a SPIR-V module decorates (`OpDecorate` DescriptorSet and Binding on
+/// the same id; a Binding without a DescriptorSet is set 0).
+pub fn spirv_bindings(words: &[u32]) -> Vec<(u32, u32)> {
+    use std::collections::BTreeMap;
+    let mut sets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut binds: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut i = 5;
+    while i < words.len() {
+        let w = words[i];
+        let (n, op) = ((w >> 16) as usize, w & 0xffff);
+        if n == 0 {
+            break;
+        }
+        // OpDecorate (71): target, decoration, literal. DescriptorSet = 34, Binding = 33.
+        if op == 71 && n >= 4 && i + 3 < words.len() {
+            match words[i + 2] {
+                34 => {
+                    sets.insert(words[i + 1], words[i + 3]);
+                }
+                33 => {
+                    binds.insert(words[i + 1], words[i + 3]);
+                }
+                _ => {}
+            }
+        }
+        i += n;
+    }
+    binds.iter().map(|(id, b)| (sets.get(id).copied().unwrap_or(0), *b)).collect()
+}
+
+/// `Err` naming the first (set, binding) the module uses that the layout does not declare.
+pub fn check_spirv(words: &[u32]) -> Result<(), String> {
+    match spirv_bindings(words).into_iter().find(|&(s, b)| !declared(s, b)) {
+        Some((s, b)) => Err(format!("shader uses set {s} binding {b}, which the pipeline layout does not declare")),
+        None => Ok(()),
+    }
+}
+
 /// Makes the layout for a heap of `heap_slots` view slots.
 pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
     let e = |x: vk::Result| format!("vulkan: {x}");
     let all = vk::ShaderStageFlags::ALL;
-    let ty = [
-        vk::DescriptorType::SAMPLED_IMAGE,
-        vk::DescriptorType::STORAGE_IMAGE,
-        vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-        vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-        vk::DescriptorType::STORAGE_BUFFER,
-        vk::DescriptorType::STORAGE_BUFFER,
-        vk::DescriptorType::UNIFORM_BUFFER,
-    ];
+    let ty = SET0;
     let counts = crate::desc_counts(heap_slots);
     let b0: Vec<_> = ty
         .iter()
@@ -54,7 +110,7 @@ pub fn with_samplers(d: &Dev, sets: [vk::DescriptorSetLayout; 2], descs: &[Optio
     for q in descs {
         samplers.push(sampler(d, q.as_ref())?);
     }
-    let b2: Vec<_> = (0..9)
+    let b2: Vec<_> = (0..STATIC_SAMPLERS)
         .map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::SAMPLER).stage_flags(vk::ShaderStageFlags::ALL).immutable_samplers(std::slice::from_ref(&samplers[i as usize])))
         .collect();
     // SAFETY: plain object creation on a live device; the create infos and samplers outlive the calls.
@@ -151,4 +207,50 @@ pub fn sampler(d: &Dev, q: Option<&SamplerDesc>) -> Result<vk::Sampler, String> 
     }
     // SAFETY: plain object creation; the chained structs outlive the call.
     unsafe { d.dev.create_sampler(&ci, None) }.map_err(|e| format!("sampler: {e}"))
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    /// A module header and `OpDecorate %id DescriptorSet set` / `Binding b` for each pair.
+    fn module(pairs: &[(u32, u32)]) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
+        for (k, &(s, b)) in pairs.iter().enumerate() {
+            let id = 10 + k as u32;
+            w.extend([4 << 16 | 71, id, 34, s]);
+            w.extend([4 << 16 | 71, id, 33, b]);
+        }
+        w
+    }
+
+    #[test]
+    fn declared_bindings_pass_and_undeclared_ones_are_refused() {
+        assert!(check_spirv(&module(&[(0, 0), (0, 6), (1, 0), (2, 8)])).is_ok());
+        // dxil-probe's B_RTAS (set 0 binding 7) and SET_META (set 3): not in the layout.
+        assert!(check_spirv(&module(&[(0, 7)])).unwrap_err().contains("set 0 binding 7"));
+        assert!(check_spirv(&module(&[(3, 0)])).is_err());
+        assert!(check_spirv(&module(&[(2, 9)])).is_err());
+    }
+
+    /// `VKB_SPIRV_DIR=<dir of .spv>`: every module there checked against the layout (e.g.
+    /// `vk-xlcost --isa` output). Skipped without the variable.
+    #[test]
+    fn translated_corpus_uses_only_declared_bindings() {
+        let Ok(dir) = std::env::var("VKB_SPIRV_DIR") else { return };
+        let mut bad = vec![];
+        let mut n = 0;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "spv") {
+                let b = std::fs::read(&p).unwrap();
+                let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                n += 1;
+                if let Err(why) = check_spirv(&w) {
+                    bad.push(format!("{}: {why}", p.display()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {n} modules break the layout contract:\n{}", bad.len(), bad.join("\n"));
+    }
 }

@@ -247,6 +247,14 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
                     return Err(e);
                 }
             };
+            // The layout contract (layout.rs): a module using a binding the layout does not declare is an
+            // invalid pipeline (undefined behaviour; a driver crash on AMD Windows): refused, loudly.
+            if let Err(why) = crate::layout::check_spirv(&code) {
+                for m in modules {
+                    dev.destroy_shader_module(m, None);
+                }
+                return Err(why);
+            }
             // Globally coherent accesses run in the device scope, as on the console (coherent.rs).
             crate::coherent::device_scope(&mut code);
             // Dual-source blending: SV_Target1 is blend source 1 (dualsrc.rs, vkd3d-proton state.c:3154).
