@@ -28,6 +28,9 @@ pub enum Backing {
     Pool(u64),
     /// A section of its own (identity of the section, page index in it).
     Section(u64, u64),
+    /// A page of a umem chunk committed for one of the title's virtual allocations (chunk id, byte
+    /// offset in the chunk): memory-ledger.md 6. Its number is internal (above the title's numbers).
+    Chunk(u32, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +99,8 @@ pub struct Ledger {
     /// Backing -> page number (one backing is one page: C0's single physical identity).
     by_backing: HashMap<Backing, u64>,
     next: u64,
+    /// The next internal number (committed virtual memory's pages; never handed to the title).
+    next_internal: u64,
     /// Transitions not yet taken by their consumer (`take_transitions`), recorded only while one is
     /// registered (`watch_transitions`).
     transitions: Vec<Transition>,
@@ -151,7 +156,7 @@ pub fn lock() -> std::sync::MutexGuard<'static, Ledger> {
 
 impl Ledger {
     pub fn new() -> Ledger {
-        Ledger { next: FIRST_NUMBER, ..Default::default() }
+        Ledger { next: FIRST_NUMBER, next_internal: NUMBER_LIMIT, ..Default::default() }
     }
 
     /// `n` new pages backed by `backing(i)`: their numbers, `FRAMES` apart, in one run.
@@ -334,6 +339,25 @@ impl Ledger {
         Ok(gone)
     }
 
+    /// A page of committed virtual memory shown at `at` (memory-ledger.md 6): made the first time its
+    /// backing is shown, with an internal number; shown at one more address when it is already known.
+    pub fn show_committed(&mut self, at: u64, backing: Backing) -> Result<Vec<Backing>, Refusal> {
+        if !self.by_backing.contains_key(&backing) {
+            let number = self.next_internal;
+            self.next_internal += FRAMES;
+            self.by_backing.insert(backing, number);
+            self.pages.insert(number, Page { backing, state: State::Owned, gen: 0, views: Vec::new(), allocation: number });
+        }
+        self.map_backing(at, backing)
+    }
+
+    /// The committed memory behind these backings is given back (a decommit or release): pages shown
+    /// nowhere go, the others when their last view goes.
+    pub fn free_committed(&mut self, backings: &[Backing]) -> Vec<Backing> {
+        let numbers: Vec<u64> = backings.iter().filter_map(|b| self.by_backing.get(b).copied()).collect();
+        self.free(&numbers).unwrap_or_default()
+    }
+
     /// The page number of a backing.
     pub fn number_of(&self, backing: Backing) -> Option<u64> {
         self.by_backing.get(&backing).copied()
@@ -476,6 +500,22 @@ mod tests {
         assert_eq!(t.iter().map(|t| (t.addr, t.kind)).collect::<Vec<_>>(), vec![(0x9001_0000, TransitionKind::Shown), (0x9000_0000, TransitionKind::Hidden)]);
         assert!(t[0].seq < t[1].seq && t[0].gen < t[1].gen);
         assert_eq!(t[1].gen, l.page(n).unwrap().gen);
+    }
+
+    #[test]
+    fn committed_pages_have_internal_numbers_and_aliases() {
+        let mut l = Ledger::new();
+        let b = Backing::Chunk(7, 3 * PAGE);
+        l.show_committed(0x40_0000_0000, b).unwrap();
+        l.show_committed(0x50_0000_0000, b).unwrap();
+        let (n, p) = l.shown_at(0x50_0000_0000).unwrap();
+        assert!(n >= NUMBER_LIMIT, "an internal number, never one of the title's");
+        assert_eq!(p.views, vec![0x40_0000_0000, 0x50_0000_0000]);
+        assert!(l.free_committed(&[b]).is_empty(), "still shown: freed when its last view goes");
+        l.unmap(0x40_0000_0000, PAGE).unwrap();
+        assert_eq!(l.unmap(0x50_0000_0000, PAGE).unwrap(), vec![b]);
+        assert!(l.is_empty());
+        l.check().unwrap();
     }
 
     #[test]

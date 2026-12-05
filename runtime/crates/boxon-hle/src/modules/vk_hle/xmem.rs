@@ -818,6 +818,8 @@ impl Sections {
                 let index = ((offset - first) / PAGE as u64) as usize;
                 (index < section.pages).then(|| Slice { section: section.clone(), index })
             }
+            // Committed virtual memory (umem's pages, memory-ledger.md 6): no section of the title's.
+            umem::ledger::Backing::Chunk(..) => None,
         }
     }
 
@@ -828,6 +830,7 @@ impl Sections {
         for &b in gone {
             let id = match b {
                 umem::ledger::Backing::Section(id, _) => Some(id),
+                umem::ledger::Backing::Chunk(..) => None,
                 umem::ledger::Backing::Pool(offset) => self.by_pool.range(..=offset).next_back().map(|(_, &id)| id),
             };
             let Some(id) = id else { continue };

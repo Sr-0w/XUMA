@@ -1201,6 +1201,12 @@ impl Memory {
 
     unsafe fn free_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
         self.unbind_stale(st, id, off, off + len);
+        // Its pages leave the ledger as committed memory given back (shown nowhere: gone; still shown
+        // through a view: when that view goes).
+        {
+            let backings: Vec<ledger::Backing> = (0..len.div_ceil(ledger::PAGE)).map(|k| ledger::Backing::Chunk(id, off + k * ledger::PAGE)).collect();
+            ledger::lock().free_committed(&backings);
+        }
         // Not reusable yet (C4): GPU work recorded or submitted before this free may still read the
         // piece through its old binding or through the chunk's memory. It returns to the free list in
         // `reap`, once the unbinding flush ran and the reader passed every value recorded so far.
@@ -1302,6 +1308,19 @@ impl Memory {
         }
         st.blocks.get_mut(&block).unwrap().mappings.insert(start);
         self.check_reach(st, start, len);
+        // Committed virtual memory goes into the page ledger here (memory-ledger.md 6); pool pages
+        // are the title's physical pages, which xmem records (their single writer).
+        if !st.pools.values().any(|p| p.block == block) {
+            let mut ledger = ledger::lock();
+            let mut k = 0;
+            while k < len {
+                if let Err(e) = ledger.show_committed(start as u64 + k, ledger::Backing::Chunk(chunk, chunk_off + k)) {
+                    crate::loud::fail("umem: the page ledger refused committed memory", || format!("{:#x}: {e:?}", start as u64 + k));
+                    break;
+                }
+                k += ledger::PAGE;
+            }
+        }
         Ok(())
     }
 
@@ -1324,6 +1343,13 @@ impl Memory {
             let m = st.maps.remove(&ms).unwrap();
             if let Some(set) = st.chunk_maps.get_mut(&m.chunk) {
                 set.remove(&(m.chunk_off, ms));
+            }
+            if !st.pools.values().any(|p| p.block == m.block) {
+                // Committed virtual memory leaves the ledger's views (memory-ledger.md 6).
+                let (from, to) = (ms.max(s) as u64, (ms + m.len as usize).min(e) as u64);
+                if let Err(e) = ledger::lock().unmap(from & !(ledger::PAGE - 1), (to - (from & !(ledger::PAGE - 1))).div_ceil(ledger::PAGE) * ledger::PAGE) {
+                    crate::loud::fail("umem: the page ledger refused an unmap of committed memory", || format!("{from:#x}..{to:#x}: {e:?}"));
+                }
             }
             { let _l = crate::span!("book lookup remove"); for &(r, rs, rl) in &m.recs { self.lookup.remove(r, rs, rl); } }
             st.blocks.get_mut(&m.block).unwrap().mappings.remove(&ms);
