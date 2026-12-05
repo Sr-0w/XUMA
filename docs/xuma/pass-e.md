@@ -139,9 +139,10 @@ and the pushed address is the host top level's device address, or the empty top 
   value" (a phi the analysis does not account for: it keeps the walk, by the rules).
   The three heaviest lift fully: f22a76fc (5 loops), 6d7fe774 (7), 3592426e (8).
 - dxil-probe: 64 of 64 (the 50 lifted and the 14 that fall back) to SPIR-V.
-- RGA (`-s vulkan -c gfx1101`, the installed AMD driver): the 12 first all build; f22a76fc
-  builds and its ISA has 5 `image_bvh64_intersect_ray` (the hardware node test, from
-  `rayQueryProceedEXT`), in 5024 lines. Full run to redo (interrupted).
+- RGA (`-s vulkan -c gfx1101`, the installed AMD driver): **64 of 64 build**. The 50 with
+  lifted loops have the hardware node test `image_bvh64_intersect_ray` in their ISA (from
+  `rayQueryProceedEXT`): f22a76fc 5 (5024 ISA lines), 6d7fe774 7 (13791), 3592426e 8 (9963).
+  The 14 that fall back have none (their walk misses at once).
 - vkshader tests: 353 pass (rayquery_tests: 6 pass, 1 ignored needing a local cache).
 
 ### Open
