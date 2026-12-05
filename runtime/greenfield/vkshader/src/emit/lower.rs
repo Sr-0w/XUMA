@@ -423,6 +423,9 @@ struct Lower<'a> {
     /// The heap index each heap handle was made with, and whether it differs between lanes
     /// (material tracker level 3, [`Lower::mark_sampled`]).
     handle_index: HashMap<V, (V, bool)>,
+    /// Marks of the image instruction being lowered (heap index, per lane, guard), emitted when
+    /// it is done ([`Lower::emit_marks`]): its lowering keeps values of the block it started in.
+    pending_marks: Vec<(V, bool, Option<V>)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2240,6 +2243,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             handle_index: HashMap::new(),
+            pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -5666,14 +5670,28 @@ impl<'a> Lower<'a> {
     /// lane also compares the index with the host's watched one (`MATTRACK_WATCH_AT`): a hit
     /// counts and leaves this shader's container id. Nothing when the switch is off, nor for a
     /// handle not made from the heap (root views, constant descriptors), nor for an index at or
-    /// past the raw twins (buffers). Goes on in another block.
+    /// past the raw twins (buffers). Noted here, emitted after the instruction
+    /// ([`Lower::emit_marks`]).
     fn mark_sampled(&mut self, h: V, guard: Option<V>) {
-        use super::shader::{FLAT_PAST, MATTRACK_SAMPLED_AT, MATTRACK_WATCH_AT, USER_MEMORY_BASE};
-        let level = super::shader::mattrack_spv();
-        if level == 0 {
+        if super::shader::mattrack_spv() == 0 {
             return;
         }
-        let Some(&(index, per_lane)) = self.handle_index.get(&h) else { return };
+        if let Some(&(index, per_lane)) = self.handle_index.get(&h) {
+            self.pending_marks.push((index, per_lane, guard));
+        }
+    }
+
+    /// The marks [`Lower::mark_sampled`] noted for the image instruction just lowered. Goes on in
+    /// another block.
+    fn emit_marks(&mut self, marks: Vec<(V, bool, Option<V>)>) {
+        for (index, per_lane, guard) in marks {
+            self.emit_mark(index, per_lane, guard);
+        }
+    }
+
+    fn emit_mark(&mut self, index: V, per_lane: bool, guard: Option<V>) {
+        use super::shader::{FLAT_PAST, MATTRACK_SAMPLED_AT, MATTRACK_WATCH_AT, USER_MEMORY_BASE};
+        let level = super::shader::mattrack_spv();
         let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // Only the lanes that read run the marking (a real branch: inside it the first active
@@ -6684,7 +6702,14 @@ impl<'a> Lower<'a> {
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
             }
-            Fields::Image { .. } => self.image(inst, b, i),
+            Fields::Image { .. } => {
+                let r = self.image(inst, b, i);
+                let marks = std::mem::take(&mut self.pending_marks);
+                if r.is_ok() {
+                    self.emit_marks(marks);
+                }
+                r
+            }
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),

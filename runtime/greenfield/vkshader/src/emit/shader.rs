@@ -151,12 +151,22 @@ pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
 /// `XUMA_MATTRACK_SPV`: 0 (off, unset), 1 (texel reads mark their heap slot), 2 (and the watched
 /// slot counts its hits). In the translation fingerprint (`translation_fingerprint`).
 pub fn mattrack_spv() -> u8 {
+    #[cfg(test)]
+    if let Some(level) = MATTRACK_HERE.get() {
+        return level;
+    }
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| match std::env::var("XUMA_MATTRACK_SPV").as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
         _ => 0,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mattrack_spv`] for a test's thread alone (as [`VIEW_LIMIT_HERE`]).
+    pub(crate) static MATTRACK_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether translations mark the pages they read by address (`BOXON_PAGE_USAGE=1`; part of the

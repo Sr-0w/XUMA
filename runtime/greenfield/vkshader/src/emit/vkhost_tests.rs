@@ -137,10 +137,24 @@ impl<'a> Vulkan<'a> {
         self.dispatch_at(d, &[], 0)
     }
 
+    /// Material tracker level 3: `d` run with the watch on heap index `watch` (`u32::MAX`: none);
+    /// the heap indices the texel reads marked, the watch's hits and last shader id.
+    pub(super) fn dispatch_marks(&self, d: &Dispatch, watch: u32) -> Result<(Vec<u32>, u32, u32), String> {
+        self.host().set_watch(watch);
+        let r = self.run(d, &[], 0);
+        self.host().set_watch(u32::MAX);
+        let ran = r?;
+        Ok((ran.sampled, ran.watch_hits, ran.watch_shader))
+    }
+
     /// [`Vulkan::dispatch`] with title memory written before it (`memory`: title address,
     /// dwords; the rest of the window is zero) and the host word `USER_DISPATCH_THREADS_X`
     /// (`threads_x`, 0 = all), which the D3D12 host takes as a user word.
     pub(super) fn dispatch_at(&self, d: &Dispatch, memory: &[(u64, &[u32])], threads_x: u32) -> Result<Vec<Vec<u32>>, String> {
+        self.run(d, memory, threads_x).map(|ran| ran.uavs)
+    }
+
+    fn run(&self, d: &Dispatch, memory: &[(u64, &[u32])], threads_x: u32) -> Result<shtest::Ran, String> {
         let (d3d12, vk) = (&self.shader.d3d12, self.shader.vulkan.as_ref().map_err(Clone::clone)?);
         let compute = self.compute.as_ref().expect("pipeline");
         // The D3D12 root signature's parameters (`root_signature_for`): 0 the user data, then the
@@ -196,7 +210,7 @@ impl<'a> Vulkan<'a> {
         if ran.past_window != 0 {
             return Err(format!("{} accesses by address past the title window", ran.past_window));
         }
-        Ok(ran.uavs)
+        Ok(ran)
     }
 }
 
