@@ -90,6 +90,18 @@ impl Dev {
             if has_pex {
                 f2 = f2.push_next(&mut pexf);
             }
+            // Pass E (`BOXON_HW_RT=1`): ray queries and acceleration structures, as umem's
+            // full_features device enables them, so offline tools (vk-xlcost) compile the lifted
+            // traversal loops (SPV_KHR_ray_query) on the same device features as a run.
+            let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let has_rt = umem::hw_rt_requested()
+                && has_ext(&instance, phys, ash::khr::acceleration_structure::NAME)
+                && has_ext(&instance, phys, ash::khr::ray_query::NAME)
+                && has_ext(&instance, phys, ash::khr::deferred_host_operations::NAME);
+            if has_rt {
+                f2 = f2.push_next(&mut accel_f).push_next(&mut rq_f);
+            }
             instance.get_physical_device_features2(phys, &mut f2);
             // Kept on: robustBufferAccess2 requires it (as umem's full_features device, which notes why).
             let prio = [1.0f32];
@@ -100,6 +112,11 @@ impl Dev {
             }
             if has_pex {
                 exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
+            if has_rt {
+                exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                exts.push(ash::khr::ray_query::NAME.as_ptr());
+                exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
             }
             let ci = vk::DeviceCreateInfo::default().queue_create_infos(&q).enabled_extension_names(&exts).push_next(&mut f2);
             let dev = instance.create_device(phys, &ci, None).map_err(e)?;
