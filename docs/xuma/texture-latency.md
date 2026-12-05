@@ -149,3 +149,30 @@ Not fixed here, by design of this stage: paths 4-8. Each needs its measurement f
 fixed by a preload, a delay or a systematic refresh. For path 4 the fix is that a texture whose fill
 is owed never leaves the watch; for 6 and 7 that the copy follows its pages' generation and the
 request's completion (ledger and lease, M3), not a write note by address.
+
+## 7. vk151: what the three anomalies are (2026-12-06)
+
+From the report's per-texture lines (`vk151-texpath.txt`) and the code.
+
+| Anomaly in the report | What the lines say | What it is |
+|---|---|---|
+| 487 "no fill attempted" | all placed, all with no title range (`len` 0), no refusal, no "never" | textures with no contents in title memory to fill from (`Source::None`): render targets, depth, multisampled, and the swizzle modes we do not read. The first three owe no fill (the instrument now leaves GPU-written textures out and names the reason for the others); a non-GPU-written texture in a mode we cannot read is a real, permanent black, counted by reason from now on. **Not confirmed which**: the run predates the `gpu_written` and `no_source` columns |
+| 263 "partial fill never completed" | `pages_unknown` is most of each texture's pages; fills are repeated partial fills; thousands of budget waits each | mostly the title's own partial streaming (it has not mapped the larger levels: deliberate, not stale). The defect beside it: each of these was put off by the refresh budget thousands of times (41.8 M deferrals in the run): a fill owed because pages arrived waited behind the budget |
+| 61 (672 mid-run) "contents taken before the last DirectStorage request ended" | many with 0 invalidations; several per 64 KiB page | two things. The instrument matched by page, so a neighbour's request counted (now by bytes). And the real gap: a byte-exact write marked GPU-written textures only (`TexWatch::written_exact`); an ordinary copy was refilled only if a guard over its block was armed when the write came. **Content had no owner** (C8) |
+| 6,235 "dropped as their pages changed, 0 made again" | all placed, all in place, 1 KiB typical, 6,225 never made again at their address, all shown by a slot | "made again" counted by id, and a placed texture made again has a new id (now counted by address). The real gap: their slots were handed to `superseded`, which waits for the title to write the slot again; the title's descriptor had not changed, so the slot read null from then on. **A dropped object had no way back** (life cycle) |
+
+The common gap: identity had an authority (the ledger, M1-M4); content and life cycle had none
+(ARCHITECTURE.md 9, CONTRACTS.md C8).
+
+## 8. What was changed for it
+
+* `umem::derived`: `wrote` / `wrote_pages` (content, by bytes, through every view of the page, at
+  the stream position); `Cause::{Mapping, Content}`; a content version per object.
+* `dstorage.rs`: a request reports its bytes at the write (address or page list).
+* vkback: `derived_reach` marks a copy told of a write for a fill, forced when a slot shows it or
+  the GPU writes it; exact homes are copied again. `TexWatch::written_bytes`: the event stream's
+  exact notes reach ordinary textures too, by bytes. `drop_stale_texture`: slots go to `retry_slots`
+  (read again from title memory at the next Execute); object textures stay in `lazy`.
+* Not done: descriptor republication has no synthetic test (it needs a descriptor heap and placed
+  views in the rig); GPU writes by the title's shaders into title memory are not reported; the
+  STRICT check of C8.4; refills by written range.

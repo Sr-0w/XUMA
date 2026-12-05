@@ -45,14 +45,20 @@ pub enum Dest<'a> {
 }
 
 /// Event times of one page (0: none).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PageTimes {
     /// The enqueue and start of the first request over it since it was last consumed by a fill,
     /// and the end of the last one.
     enqueued: u64,
     started: u64,
     done: u64,
+    /// The requests over it since then: (request number, enqueued, done, the title bytes written:
+    /// address and length, 0 and 0 for a page list), at most `PAGE_REQUESTS`.
+    requests: Vec<(u32, u64, u64, u64, u64)>,
 }
+
+/// Requests kept per page between two fills (more are counted through the first ones' times only).
+const PAGE_REQUESTS: usize = 8;
 
 /// One texture's path.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -99,6 +105,25 @@ pub struct Tex {
     pub late_bytes: u64,
     /// Why it went (`Gone`), 0 while alive.
     pub gone_why: u8,
+    /// Its DirectStorage requests, to tell the title's own pacing from our queue: how many; when
+    /// the last one was enqueued (the first: `ds_enqueued`); the largest time between two
+    /// consecutive requests the title issued for it; the largest and the summed enqueue -> done
+    /// of its requests.
+    pub ds_requests: u32,
+    pub ds_last_enqueued: u64,
+    pub ds_gap_max: u64,
+    pub ds_delay_max: u64,
+    pub ds_delay_sum: u64,
+    /// The GPU writes it (render target, depth, unordered access), and why it has no contents in
+    /// title memory to fill from ("" when it has): no fill is owed to the first kind.
+    pub gpu_written: bool,
+    pub no_source: &'static str,
+    /// Bytes that landed after a fill and were read by a later one: how many times, and the
+    /// longest time from their landing to that fill (the copy showed the older bytes meanwhile).
+    pub stale_refills: u32,
+    pub stale_max: u64,
+    /// Times it was told that bytes it was made from were written (contract C8).
+    pub written: u32,
     /// The scene change it was made in (0: none).
     pub episode: u32,
 }
@@ -160,9 +185,11 @@ struct State {
     /// Records published with all contents whose first submission is not made / not completed yet.
     await_submit: Vec<usize>,
     await_done: Vec<usize>,
-    /// DirectStorage requests: (queue, read) latencies in microseconds, and their count and bytes.
-    ds: Vec<(u32, u32)>,
+    /// DirectStorage requests: (queue, read) latencies in microseconds and the queue's priority
+    /// class (0 low, 1 normal, 2 high), and their count and bytes.
+    ds: Vec<(u32, u32, u8)>,
     ds_bytes: u64,
+    next_request: u32,
     /// Creation times of the last second (burst detection) and the scene changes so far.
     recent: std::collections::VecDeque<u64>,
     episodes: Vec<Episode>,
@@ -187,11 +214,17 @@ fn pages_of(addr: u64, len: u64) -> impl Iterator<Item = u64> {
 const TABLE_MOST: usize = 1 << 20;
 
 impl State {
-    fn ds(&mut self, enqueued: u64, started: u64, done: u64, dest: &Dest, bytes: u64) {
+    fn ds(&mut self, enqueued: u64, started: u64, done: u64, dest: &Dest, bytes: u64, class: usize) {
         if enqueued != 0 {
-            self.ds.push((started.saturating_sub(enqueued).min(u32::MAX as u64) as u32, done.saturating_sub(started).min(u32::MAX as u64) as u32));
+            self.ds.push((started.saturating_sub(enqueued).min(u32::MAX as u64) as u32, done.saturating_sub(started).min(u32::MAX as u64) as u32, class.min(2) as u8));
         }
         self.ds_bytes += bytes;
+        self.next_request = self.next_request.wrapping_add(1);
+        let bytes_at = match dest {
+            Dest::Range(addr, len) => (*addr, *len),
+            Dest::Pages(_) => (0, 0),
+        };
+        let request = (self.next_request, if enqueued != 0 { enqueued } else { started }, done, bytes_at.0, bytes_at.1);
         let mark = |m: &mut HashMap<u64, PageTimes>, key: u64| {
             if m.len() >= TABLE_MOST {
                 m.clear();
@@ -202,6 +235,9 @@ impl State {
                 e.started = started;
             }
             e.done = done;
+            if e.requests.len() < PAGE_REQUESTS {
+                e.requests.push(request);
+            }
         };
         match dest {
             Dest::Range(addr, len) => pages_of(*addr, *len).for_each(|a| mark(&mut self.by_addr, a)),
@@ -249,14 +285,16 @@ impl State {
 
     /// The event times of the pages under texture `i`'s range, from the ledger's answer for each
     /// address (taken by the caller, outside this lock's users' order: `numbers`).
-    fn page_times(&mut self, i: usize, numbers: &[(u64, Option<u64>)]) {
+    fn page_times(&mut self, i: usize, numbers: &[(u64, Option<u64>)], now: u64) {
         let (mut enq, mut started, mut done, mut shown, mut unknown) = (0u64, 0u64, 0u64, 0u64, 0u32);
+        let mut requests: Vec<(u32, u64, u64, u64, u64)> = Vec::new();
         for &(addr, number) in numbers {
             let times = [number.and_then(|n| self.by_number.remove(&n)), self.by_addr.remove(&addr)];
             for t in times.into_iter().flatten() {
                 enq = if enq == 0 { t.enqueued } else { enq.min(t.enqueued) };
                 started = if started == 0 { t.started } else { started.min(t.started) };
                 done = done.max(t.done);
+                requests.extend(t.requests);
             }
             shown = shown.max(self.shown.get(&addr).copied().unwrap_or(0));
             unknown += u32::from(number.is_none());
@@ -268,6 +306,30 @@ impl State {
         t.ds_done = t.ds_done.max(done);
         t.pages = t.pages.max(shown);
         t.pages_unknown = unknown;
+        // Its requests (one request over several of its pages counts once), in the order the title
+        // issued them: the gaps between them are the title's pacing, each one's enqueue -> done is ours.
+        requests.sort_unstable_by_key(|r| (r.1, r.0));
+        requests.dedup_by_key(|r| r.0);
+        // Only the requests whose bytes are this texture's (a page holds several small textures).
+        let (addr, len) = (t.addr, t.len);
+        requests.retain(|r| r.4 == 0 || (r.3 < addr + len && addr < r.3 + r.4));
+        // Bytes that landed after its last fill: this fill reads them; the copy was stale since.
+        if t.fill_last != 0 {
+            if let Some(first) = requests.iter().filter(|r| r.2 > t.fill_last).map(|r| r.2).min() {
+                t.stale_refills += 1;
+                t.stale_max = t.stale_max.max(now.saturating_sub(first));
+            }
+        }
+        for (_, enqueued, done, ..) in requests {
+            if t.ds_last_enqueued != 0 {
+                t.ds_gap_max = t.ds_gap_max.max(enqueued.saturating_sub(t.ds_last_enqueued));
+            }
+            t.ds_last_enqueued = t.ds_last_enqueued.max(enqueued);
+            t.ds_requests += 1;
+            let delay = done.saturating_sub(enqueued);
+            t.ds_delay_max = t.ds_delay_max.max(delay);
+            t.ds_delay_sum += delay;
+        }
     }
 }
 
@@ -277,13 +339,13 @@ impl State {
 
 /// DirectStorage: a request over `dest` of `bytes` bytes is done now; it was enqueued and started
 /// at these instants (`None`: not noted).
-pub fn ds_done(enqueued: Option<std::time::Instant>, started: std::time::Instant, dest: Dest, bytes: u64) {
+pub fn ds_done(enqueued: Option<std::time::Instant>, started: std::time::Instant, dest: Dest, bytes: u64, class: usize) {
     if !on() {
         return;
     }
     let now = now_us();
     let back = |t: std::time::Instant| now.saturating_sub(t.elapsed().as_micros() as u64).max(1);
-    with(|s| s.ds(enqueued.map_or(0, back), back(started), now, &dest, bytes));
+    with(|s| s.ds(enqueued.map_or(0, back), back(started), now, &dest, bytes, class));
 }
 
 /// The ledger shows a page at `addr` (from the derived registry, the transition stream's consumer).
@@ -299,8 +361,9 @@ pub(crate) fn page_shown(addr: u64) {
     }
 }
 
-/// The renderer made the Vulkan image of texture `id`.
-pub fn made(id: u64) {
+/// The renderer made the Vulkan image of texture `id` (`gpu_written`: a render target, depth or
+/// unordered-access texture).
+pub fn made(id: u64, gpu_written: bool) {
     if on() {
         crate::mattrack::tex_made(id);
         with(|s| {
@@ -310,7 +373,18 @@ pub fn made(id: u64) {
                     s.texs[i].gone = now_us();
                 }
             }
-            s.tex(id);
+            s.tex(id).gpu_written = gpu_written;
+        });
+    }
+}
+
+/// Texture `id` has no contents in title memory to fill from: why.
+pub fn no_source(id: u64, why: &'static str) {
+    if on() {
+        with(|s| {
+            if let Some(&i) = s.live.get(&id) {
+                s.texs[i].no_source = why;
+            }
         });
     }
 }
@@ -345,6 +419,8 @@ pub enum Put {
     Timer,
     /// Invalidated: the title's pages under it changed.
     Invalidated,
+    /// Bytes it was made from were written (contract C8).
+    Written,
     /// No fill can be made for its shape.
     Never,
     /// It left the write watch without a fill.
@@ -380,7 +456,7 @@ pub fn filled(id: u64, partial: bool) {
     };
     let now = now_us();
     with(|s| {
-        s.page_times(i, &numbers);
+        s.page_times(i, &numbers, now);
         let t = &mut s.texs[i];
         t.fills += 1;
         t.partial += u32::from(partial);
@@ -422,6 +498,7 @@ pub fn put(id: u64, what: Put) {
                 Put::Ring => t.ring_waits += 1,
                 Put::Timer => t.timer_retries += 1,
                 Put::Invalidated => t.invalidated += 1,
+                Put::Written => t.written += 1,
                 Put::Never => t.never += 1,
                 Put::Unwatched => t.unwatched += 1,
             }
@@ -518,10 +595,14 @@ fn late_bytes() {
     with(|s| {
         for (&(i, _, _, fill_last), pages) in live.iter().zip(&numbers) {
             let mut late = 0;
+            let (at, len) = s.texs.get(i).map_or((0, 0), |t| (t.addr, t.len));
             for &(addr, number) in pages {
-                let done = number.and_then(|n| s.by_number.get(&n)).map_or(0, |t| t.done).max(s.by_addr.get(&addr).map_or(0, |t| t.done));
-                if done > fill_last {
-                    late = late.max(done);
+                let tables = [number.and_then(|n| s.by_number.get(&n)), s.by_addr.get(&addr)];
+                for r in tables.into_iter().flatten().flat_map(|t| t.requests.iter()) {
+                    // The request's bytes are this texture's (a page holds several small textures).
+                    if r.2 > fill_last && (r.4 == 0 || (r.3 < at + len && at < r.3 + r.4)) {
+                        late = late.max(r.2);
+                    }
                 }
             }
             if let Some(t) = s.texs.get_mut(i) {
@@ -570,6 +651,28 @@ fn stage_samples<'a>(texs: impl Iterator<Item = &'a Tex>) -> [Vec<u64>; 8] {
     out
 }
 
+/// The title's own pacing against our queue, over the textures that had DirectStorage requests:
+/// how long the title took to issue a texture's requests (its progressive streaming of mip
+/// levels), against how long each request took from enqueue to done (our queue, read and decode).
+fn ds_split<'a>(texs: impl Iterator<Item = &'a Tex>, indent: &str) -> String {
+    use std::fmt::Write;
+    let of: Vec<&Tex> = texs.filter(|t| t.ds_requests > 0).collect();
+    let mut o = String::new();
+    let mut line = |what: &str, f: &dyn Fn(&Tex) -> u64| {
+        let mut v: Vec<u64> = of.iter().map(|t| f(t)).collect();
+        let _ = writeln!(o, "{indent}{what}: {}", spread_text(&mut v));
+    };
+    line("title: first request enqueued -> last request enqueued, per texture", &|t| t.ds_last_enqueued.saturating_sub(t.ds_enqueued));
+    line("title: largest time between two consecutive requests of a texture", &|t| t.ds_gap_max);
+    line("ours: largest enqueue -> done of one request of a texture", &|t| t.ds_delay_max);
+    line("ours: summed enqueue -> done of a texture's requests", &|t| t.ds_delay_sum);
+    let mut counts: Vec<u64> = of.iter().map(|t| u64::from(t.ds_requests) * 1000).collect();
+    if let Some((m, p, x)) = spread(&mut counts) {
+        let _ = writeln!(o, "{indent}requests per texture: median {} P95 {} max {} ({} textures with requests)", m / 1000, p / 1000, x / 1000, of.len());
+    }
+    o
+}
+
 fn report(s: &State) -> String {
     use std::fmt::Write;
     let mut o = String::new();
@@ -578,10 +681,17 @@ fn report(s: &State) -> String {
     let _ = writeln!(o, "\n## DirectStorage requests: {} noted, {:.1} MiB", s.ds.len(), s.ds_bytes as f64 / (1 << 20) as f64);
     let _ = writeln!(o, "queue (enqueued -> started): {}", spread_text(&mut q));
     let _ = writeln!(o, "read (started -> done): {}", spread_text(&mut r));
+    for (class, name) in ["low", "normal", "high"].iter().enumerate() {
+        let (mut q, mut r): (Vec<u64>, Vec<u64>) = s.ds.iter().filter(|d| usize::from(d.2) == class).map(|d| (u64::from(d.0), u64::from(d.1))).unzip();
+        if !q.is_empty() {
+            let _ = writeln!(o, "  {name} priority queues: queue {}; read {}", spread_text(&mut q), spread_text(&mut r));
+        }
+    }
     let _ = writeln!(o, "\n## Stages, all textures ({})", s.texs.len());
     for (k, mut v) in stage_samples(s.texs.iter()).into_iter().enumerate() {
         let _ = writeln!(o, "{}: {}", STAGES[k], spread_text(&mut v));
     }
+    let _ = write!(o, "{}", ds_split(s.texs.iter(), ""));
     let sum = |f: fn(&Tex) -> u32| s.texs.iter().map(|t| u64::from(f(t))).sum::<u64>();
     let _ = writeln!(
         o,
@@ -621,13 +731,16 @@ fn report(s: &State) -> String {
         for (k, mut v) in stage_samples(of.iter().copied()).into_iter().enumerate() {
             let _ = writeln!(o, "  {}: {}", STAGES[k], spread_text(&mut v));
         }
+        let _ = write!(o, "{}", ds_split(of.iter().copied(), "  "));
         let sum = |f: fn(&Tex) -> u32| of.iter().map(|t| u64::from(f(t))).sum::<u64>();
         let _ = writeln!(o, "  waits: {} refused, {} budget, {} unnamed, {} ring, {} timer retries, {} invalidations", sum(|t| t.refused), sum(|t| t.budget_waits), sum(|t| t.unnamed_waits), sum(|t| t.ring_waits), sum(|t| t.timer_retries), sum(|t| t.invalidated));
     }
     // Black or partial now: alive, a slot shows it, never whole (docs/xuma/texture-latency.md 6).
     let now = now_us();
     let cause = |t: &Tex| -> &'static str {
-        if t.never > 0 {
+        if !t.no_source.is_empty() {
+            t.no_source
+        } else if t.never > 0 {
             "no fill can be made for its shape"
         } else if t.fill_first != 0 {
             "partial fill never completed"
@@ -645,7 +758,8 @@ fn report(s: &State) -> String {
             "no fill attempted"
         }
     };
-    let black: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.published != 0 && t.fill_full == 0 && !t.in_place).collect();
+    // (Not those the GPU writes: their contents are what it rendered; no fill is owed.)
+    let black: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.published != 0 && t.fill_full == 0 && !t.in_place && !t.gpu_written).collect();
     let _ = writeln!(o, "\n## Alive, shown by a slot and never whole (black or partial now): {}", black.len());
     let mut by_cause: Vec<(&'static str, usize, u64)> = Vec::new();
     for t in &black {
@@ -663,6 +777,23 @@ fn report(s: &State) -> String {
     for t in late.iter().filter(|t| !t.in_place).take(64) {
         let _ = writeln!(o, "{:#x} at {:#x}+{:#x}: last fill {} ms, bytes landed {} ms ({} ms later), {} fills, {} invalidations", t.id, t.addr, t.len, ms(t.fill_last), ms(t.late_bytes), ms(t.late_bytes - t.fill_last), t.fills, t.invalidated);
     }
+    let mut stale: Vec<u64> = s.texs.iter().filter(|t| t.stale_refills > 0).map(|t| t.stale_max).collect();
+    let _ = writeln!(o, "\n## Bytes that landed after a fill, until the fill that read them (the copy showed older bytes): {}", spread_text(&mut stale));
+    // A placed texture made again has a new id: by its address.
+    let mut made_at: HashMap<u64, u64> = HashMap::new();
+    for t in s.texs.iter().filter(|t| t.addr != 0) {
+        let e = made_at.entry(t.addr).or_default();
+        *e = (*e).max(t.made);
+    }
+    let dropped: Vec<&Tex> = s.texs.iter().filter(|t| t.gone_why == Gone::Stale as u8).collect();
+    let _ = writeln!(
+        o,
+        "\n## Dropped as their pages changed: {} ({} in place, {} shown by a slot); a texture was made again at the same address for {}",
+        dropped.len(),
+        dropped.iter().filter(|t| t.in_place).count(),
+        dropped.iter().filter(|t| t.published != 0).count(),
+        dropped.iter().filter(|t| made_at.get(&t.addr).is_some_and(|&m| m >= t.gone)).count()
+    );
     let went = |why: Gone| s.texs.iter().filter(|t| t.gone_why == why as u8).count();
     // The last record of each id: an image that went was made again if a later record has its id.
     let last: HashMap<u64, usize> = s.texs.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
@@ -678,12 +809,12 @@ fn report(s: &State) -> String {
         went(Gone::Stale),
         again(Gone::Stale)
     );
-    let _ = writeln!(o, "\n## Textures\nid\taddr\tlen\tin_place\tepisode\tds_enqueued\tds_started\tds_done\tpages\tmade\tfill_first\tfill_full\tpublished\tuse_submitted\tuse_done\tgone\tfills\tpartial\trefused\tbudget_waits\tunnamed_waits\tring_waits\ttimer_retries\tinvalidated\tfirst_refused\tfirst_budget_wait\tpages_unknown\tnever\tunwatched\tfill_last\tlate_bytes\tgone_why");
+    let _ = writeln!(o, "\n## Textures\nid\taddr\tlen\tin_place\tepisode\tds_enqueued\tds_started\tds_done\tpages\tmade\tfill_first\tfill_full\tpublished\tuse_submitted\tuse_done\tgone\tfills\tpartial\trefused\tbudget_waits\tunnamed_waits\tring_waits\ttimer_retries\tinvalidated\tfirst_refused\tfirst_budget_wait\tpages_unknown\tnever\tunwatched\tfill_last\tlate_bytes\tgone_why\tds_requests\tds_last_enqueued\tds_gap_max\tds_delay_max\tds_delay_sum\tgpu_written\tstale_refills\tstale_max\tno_source");
     for t in &s.texs {
         let m = |us: u64| if us == 0 { "-".to_owned() } else { ms(us) };
         let _ = writeln!(
             o,
-            "{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             t.id,
             t.addr,
             t.len,
@@ -715,7 +846,16 @@ fn report(s: &State) -> String {
             t.unwatched,
             m(t.fill_last),
             m(t.late_bytes),
-            t.gone_why
+            t.gone_why,
+            t.ds_requests,
+            m(t.ds_last_enqueued),
+            ms(t.ds_gap_max),
+            ms(t.ds_delay_max),
+            ms(t.ds_delay_sum),
+            u8::from(t.gpu_written),
+            t.stale_refills,
+            ms(t.stale_max),
+            t.no_source
         );
     }
     o
@@ -798,15 +938,18 @@ mod tests {
     #[test]
     fn page_times_come_from_requests_by_number_and_by_address() {
         let mut s = State::default();
-        s.ds(100, 150, 400, &Dest::Pages(&[0x10_0000, 0x10_0010]), 2 * PAGE);
-        s.ds(300, 350, 900, &Dest::Range(0x5000_0000 + PAGE, 16), 16);
+        s.ds(100, 150, 400, &Dest::Pages(&[0x10_0000, 0x10_0010]), 2 * PAGE, 1);
+        s.ds(300, 350, 900, &Dest::Range(0x5000_0000 + PAGE, 16), 16, 1);
         s.shown.insert(0x5000_0000, 500);
         s.live.insert(7, 0);
         s.texs.push(tex(|t| (t.id, t.addr, t.len) = (7, 0x5000_0000, 3 * PAGE)));
         // The ledger's answer: the first two addresses show the two pages, the third nothing.
-        s.page_times(0, &[(0x5000_0000, Some(0x10_0000)), (0x5000_0000 + PAGE, Some(0x10_0010)), (0x5000_0000 + 2 * PAGE, None)]);
+        s.page_times(0, &[(0x5000_0000, Some(0x10_0000)), (0x5000_0000 + PAGE, Some(0x10_0010)), (0x5000_0000 + 2 * PAGE, None)], 1_000);
         let t = &s.texs[0];
         assert_eq!((t.ds_enqueued, t.ds_started, t.ds_done, t.pages, t.pages_unknown), (100, 150, 900, 500, 1));
+        // Two requests (the first over two of its pages counts once): the title issued them 200 us
+        // apart; they took 300 and 600 us from enqueue to done.
+        assert_eq!((t.ds_requests, t.ds_last_enqueued, t.ds_gap_max, t.ds_delay_max, t.ds_delay_sum), (2, 300, 200, 600, 900));
         assert!(s.by_number.is_empty() && s.by_addr.is_empty(), "consumed by the fill");
     }
 

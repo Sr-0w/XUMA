@@ -56,6 +56,8 @@ pub(crate) struct Owners {
     /// in-place image, write-back jobs dropped, exact homes copied again, RT structures forgotten,
     /// RT builds whose inputs changed before their submission completed.
     pub(crate) acted: [u64; 7],
+    /// Writes of their bytes told (contract C8): copies marked for a fill, exact homes for a copy.
+    pub(crate) content: [u64; 2],
 }
 
 impl crate::VulkanBackend {
@@ -148,6 +150,30 @@ impl crate::VulkanBackend {
         }
         let mut tops = false;
         for inv in gone {
+            // Content (contract C8): the object stays; what it holds is brought up to date.
+            if inv.cause == umem::derived::Cause::Content {
+                match self.derived.by_id.get(&inv.id).copied() {
+                    Some(Owner::Copy(id)) if self.texw.watched(id) => {
+                        self.derived.content[0] += 1;
+                        umem::texpath::put(id, umem::texpath::Put::Written);
+                        self.texw.dirty.insert(id);
+                        // The bytes are there for the work submitted after the write (C3): a copy a
+                        // slot shows, or one the GPU writes, is filled ahead of the next lists; one
+                        // nothing names, when it is named.
+                        if self.texw.exact_only.contains(&id) || self.naming.contains_key(&id) {
+                            self.texw.forced.insert(id);
+                        }
+                    }
+                    Some(Owner::Exact(key)) => {
+                        self.derived.content[1] += 1;
+                        self.exact.stale(key);
+                    }
+                    // An image in place is the bytes; a write-back job and an RT structure hold no
+                    // copy of them; a build in flight reads them in submission order.
+                    _ => {}
+                }
+                continue;
+            }
             // (Not ours any more: dropped between its invalidation and now.)
             let Some(owner) = self.derived.by_id.remove(&inv.id) else { continue };
             umem::derived::unregister(inv.id);
@@ -169,7 +195,9 @@ impl crate::VulkanBackend {
                         // as for an exact write of its memory (`title_written_exact`).
                         self.derived.acted[1] += 1;
                         self.texw.dirty.insert(id);
-                        if self.texw.exact_only.contains(&id) {
+                        // The title changed its pages (a map call, synchronous for the title): one
+                        // the GPU writes or a slot shows is filled ahead of the next lists.
+                        if self.texw.exact_only.contains(&id) || self.naming.contains_key(&id) {
                             self.texw.forced.insert(id);
                         }
                     }
@@ -226,6 +254,12 @@ impl crate::VulkanBackend {
     /// again, RT structures forgotten, RT builds whose inputs changed before completion.
     pub fn derived_acted(&self) -> [u64; 7] {
         self.derived.acted
+    }
+
+    /// Writes of their bytes told to the owners since the start (contract C8): copies marked for
+    /// a fill, exact homes marked for a copy.
+    pub fn derived_content(&self) -> [u64; 2] {
+        self.derived.content
     }
 
     /// The stats lines: the registry's (objects by kind, changes pending, the adapter's share) and

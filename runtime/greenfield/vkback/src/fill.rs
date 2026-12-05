@@ -261,6 +261,9 @@ impl VulkanBackend {
                     if self.live {
                         self.count_tiling(&info);
                     }
+                    if let frame::texture::Source::None(w) = info.source {
+                        umem::texpath::no_source(id, w);
+                    }
                     let why = match info.source {
                         frame::texture::Source::None(w) => w.split(':').next().unwrap_or(w).to_string(),
                         frame::texture::Source::TitleMemory { .. } => "title memory unreadable or unchanged".into(),

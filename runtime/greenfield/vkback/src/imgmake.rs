@@ -5,7 +5,7 @@ use crate::*;
 
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
-        umem::texpath::made(id);
+        umem::texpath::made(id, desc.flags & 7 != 0);
         let made = self.make_image_inner(desc, id, key);
         if made.is_err() {
             umem::texpath::gone(id);
@@ -352,7 +352,15 @@ impl VulkanBackend {
         for s in slots {
             self.slot_set(s, None);
             self.write_null_slot(s);
-            self.superseded.push(heap + u64::from(s) * 32);
+            // Read again from title memory at the next Execute and written again (`retry_slots`, as
+            // when an image is replaced by one with more levels): the title's descriptor did not
+            // change, only the pages under its texture did. Until 2026-12-06 these went to
+            // `superseded`, which waits for the title to write the slot again: it never does, and
+            // the slot read null from then on (docs/xuma/texture-latency.md 6, vk151: 6,225 of
+            // 6,235 dropped in-place textures never shown again).
+            let at = heap + u64::from(s) * 32;
+            self.uncache.push(at);
+            self.retry_slots.push(at);
         }
         self.note(why, || format!("id {id:#x}"));
         umem::texpath::gone_as(id, umem::texpath::Gone::Stale);
