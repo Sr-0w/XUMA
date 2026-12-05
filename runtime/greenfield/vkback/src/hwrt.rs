@@ -171,6 +171,13 @@ pub(crate) struct HwRt {
     graves: Vec<(u64, Arc<HostAs>)>,
     /// An empty top level: what a ray query reads where the title's is not built (every ray misses).
     empty: Option<Arc<HostAs>>,
+    /// The top-level table (vkshader shader.rs `TLAS_KEYS`): console top-level address -> entry,
+    /// entries taken (entry 0 is the empty top level's), and the tops built or copied since the
+    /// last publication, with whether entry 0 holds the empty one yet.
+    tlas_entries: HashMap<u64, u32>,
+    tlas_taken: Vec<bool>,
+    pending_tops: Vec<(u64, u64)>,
+    entry0: bool,
     scratch_align: u64,
     pub(crate) stats: Stats,
 }
@@ -196,7 +203,9 @@ impl HwRt {
         let lease_use = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
         let heaps = [BufHeap::new(lease_use, false, 64 << 20), BufHeap::new(lease_use, true, 64 << 20)];
         let store = BufHeap::new(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, 256 << 20);
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, scratch_align, stats: Stats::default() })
+        let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
+        tlas_taken[0] = true;
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, scratch_align, stats: Stats::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -261,6 +270,28 @@ impl HwRt {
         };
         let addr = unsafe { self.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
         Ok(HostAs { accel, buf, addr, top, updatable: false, prims: vec![], keeps: vec![] })
+    }
+
+    /// The table entry of the console top level at `console` (vkshader `tlas_hash`, the same probes
+    /// as the lifted query's), taken if new; `None` when its probes are all taken by others.
+    fn tlas_entry(&mut self, console: u64) -> Option<u32> {
+        use boxon_vkshader::emit::{TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash};
+        if let Some(&e) = self.tlas_entries.get(&console) {
+            return Some(e);
+        }
+        let first = tlas_hash(console as u32, (console >> 32) as u32);
+        for k in 0..TLAS_PROBES {
+            let mut e = (first + k) & (TLAS_TABLE_ENTRIES - 1);
+            if e == 0 {
+                e = 1;
+            }
+            if !self.tlas_taken[e as usize] {
+                self.tlas_taken[e as usize] = true;
+                self.tlas_entries.insert(console, e);
+                return Some(e);
+            }
+        }
+        None
     }
 
     /// The host top level for the console structure at `console`: its device address, or the
@@ -429,6 +460,7 @@ impl VulkanBackend {
         }
         self.barrier_all(cb);
         self.dirty = true;
+        self.hwrt_publish_tops(cb);
         // Postbuild answers: the size told at prebuild (the title places its copies with it).
         let mut answers = vec![];
         for (p, ..) in &records {
@@ -664,6 +696,9 @@ impl VulkanBackend {
             a.prims = counts.clone();
             a.keeps = std::mem::take(&mut p.keeps);
             let accel = a.accel;
+            if top {
+                h.pending_tops.push((dest, a.addr));
+            }
             if let Some(old) = h.map.insert(dest, Arc::new(a)) {
                 h.graves.push((serial, old));
             }
@@ -691,12 +726,65 @@ impl VulkanBackend {
             return;
         };
         let top = a.top;
+        if top {
+            h.pending_tops.push((dest, a.addr));
+        }
         if let Some(old) = h.map.insert(dest, a) {
             h.graves.push((serial, old));
         }
         if !top {
             h.version += 1;
         }
+        if top {
+            if let Some(cb) = self.cb {
+                let cb = self.pre_op(cb, "op: copy");
+                self.hwrt_publish_tops(cb);
+            }
+        }
+    }
+
+    /// Writes the top levels built or copied since the last call into the top-level table (keys in
+    /// t255 at `TLAS_KEYS`, host addresses in `tlas_addrs`), and the empty top level at entry 0 once,
+    /// in command order, then a barrier: a lifted query recorded after this reads them
+    /// (CONTRACTS.md C5/C7). A table whose probes are all taken is a loud error (the query reads
+    /// the empty top level: its rays miss).
+    pub(crate) fn hwrt_publish_tops(&mut self, cb: vk::CommandBuffer) {
+        let (Some(st), Some(tb)) = (self.strides.as_ref().map(|b| b.buf), self.tlas_addrs.as_ref().map(|b| b.buf)) else { return };
+        let Some(h) = self.hwrt.as_mut() else { return };
+        let mut writes: Vec<(u32, u64, u64)> = vec![];
+        if !h.entry0 {
+            if let Some(e) = h.empty.as_ref() {
+                writes.push((0, 0, e.addr));
+                h.entry0 = true;
+            }
+        }
+        let mut full = vec![];
+        for (console, addr) in std::mem::take(&mut h.pending_tops) {
+            match h.tlas_entry(console) {
+                Some(e) => writes.push((e, console, addr)),
+                None => full.push(console),
+            }
+        }
+        for c in full {
+            self.fail("hardware RT top-level table full (its queries read the empty top level)", || format!("{c:#x}"));
+        }
+        if writes.is_empty() {
+            return;
+        }
+        let keys = u64::from(boxon_vkshader::emit::TLAS_KEYS);
+        for (e, console, addr) in writes {
+            let at = u64::from(e) * 8;
+            unsafe {
+                if e != 0 {
+                    self.vk.cmd_fill_buffer(cb, st, keys + at, 4, console as u32);
+                    self.vk.cmd_fill_buffer(cb, st, keys + at + 4, 4, (console >> 32) as u32);
+                }
+                self.vk.cmd_fill_buffer(cb, tb, at, 4, addr as u32);
+                self.vk.cmd_fill_buffer(cb, tb, at + 4, 4, (addr >> 32) as u32);
+            }
+        }
+        self.barrier_all(cb);
+        self.dirty = true;
     }
 
     /// The host top level's device address for the console structure at `console` (the root

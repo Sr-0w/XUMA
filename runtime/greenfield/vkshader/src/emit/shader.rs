@@ -48,8 +48,30 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Read by a program that takes the address out of a descriptor it picks
 /// at a computed index and walks the memory behind it.
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
+/// Pass E: where the [`SLOT_STRIDES`] buffer's third table begins (bytes): the keys of the
+/// host's top-level table, an open-addressing table of [`TLAS_TABLE_ENTRIES`] entries of two dwords,
+/// each the title address of a console top-level structure the host built (low 32 bits first; 0 =
+/// empty). A lifted ray query whose structure comes from a heap descriptor reads that descriptor's
+/// address from [`VIEW_ADDRESSES`], finds it here (probes from [`tlas_hash`], at most
+/// [`TLAS_PROBES`]) and names entry `j` of the heap's acceleration-structure array (set 0 binding 7:
+/// one storage buffer of [`TLAS_TABLE_ENTRIES`] host device addresses, entry 0 the empty top level,
+/// what a key not found gives). vkback `hwrt.rs` keeps both tables in submission order.
+pub const TLAS_KEYS: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// Entries of the top-level table (a power of two; entry 0 is never a key's).
+pub const TLAS_TABLE_ENTRIES: u32 = 1 << 12;
+/// Entries a lookup probes from the key's hash before it gives entry 0.
+pub const TLAS_PROBES: u32 = 8;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+pub const SLOT_STRIDES_BYTES: u32 = TLAS_KEYS + TLAS_TABLE_ENTRIES * 8;
+
+/// The first entry a lookup of the top-level structure at title address `lo | hi << 32` probes
+/// (then `+1`, wrapping, skipping entry 0). The same function on both sides (the translator emits
+/// it; vkback `hwrt.rs` inserts with it).
+pub const fn tlas_hash(lo: u32, hi: u32) -> u32 {
+    let h = (lo >> 8).wrapping_mul(0x9E37_79B1) ^ hi.wrapping_mul(0x85EB_CA6B);
+    let s = (h >> 20) & (TLAS_TABLE_ENTRIES - 1);
+    if s == 0 { 1 } else { s }
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,

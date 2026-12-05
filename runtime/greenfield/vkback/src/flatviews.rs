@@ -99,6 +99,16 @@ impl VulkanBackend {
     }
 
     /// The last shader (container id bytes, a prefix of its hash) that wrote page `page` by address.
+    /// The last writer id of `page` (see [`Self::page_writer`]).
+    pub(crate) fn page_writer_id(&self, page: u64) -> Option<u32> {
+        let p = self.flat_past.as_ref().map(|b| b.ptr)?;
+        if page >= PAGE_WRITER_BYTES / 4 {
+            return None;
+        }
+        // SAFETY: as `page_writer`.
+        Some(unsafe { std::ptr::read_volatile((p.add((PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES) as usize) as *const u32).add(page as usize)) })
+    }
+
     pub(crate) fn page_writer(&self, page: u64) -> Option<String> {
         let p = self.flat_past.as_ref().map(|b| b.ptr)?;
         if page >= PAGE_WRITER_BYTES / 4 {

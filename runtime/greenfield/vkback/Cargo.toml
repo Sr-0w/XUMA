@@ -6,6 +6,9 @@ description = "Vulkan backend for the frame replayer (shaders via dxil-spirv)"
 publish = false
 
 [dependencies]
+# The translator's conventions (t255 tables, the top-level table, record format), imported, not
+# copied (docs/xuma/CONTRACTS.md C7).
+boxon-vkshader = { path = "../vkshader" }
 frame = { path = "../frame" }
 # The tex-diff differential (src/bin/vk-texdiff.rs) mirrors the D3D12 path over boxon-formats.
 boxon-formats = { path = "../../crates/boxon-formats" }
@@ -35,5 +38,3 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
-# Only for the check that the t255 layout matches the translator (tests::slot_tables_match_the_translator).
-boxon-vkshader = { path = "../vkshader" }

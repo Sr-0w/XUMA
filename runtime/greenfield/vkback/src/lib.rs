@@ -507,6 +507,9 @@ pub struct VulkanBackend {
     /// Our root buffers: the stride table (t255) and a zeroed buffer.
     pub(crate) zero_buf: Option<Buf>,
     pub(crate) strides: Option<Buf>,
+    /// Pass E: the host top levels' device addresses by table entry (set 0 binding 7, `layout::SET0_RTAS`;
+    /// keys in t255 at `TLAS_KEYS`), kept by hwrt.rs in submission order.
+    pub(crate) tlas_addrs: Option<Buf>,
     /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
     sentinel: Option<(Buf, Buf)>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
@@ -914,6 +917,7 @@ impl VulkanBackend {
                 min_lod_views: 0,
                 zero_buf: None,
                 strides: None,
+                tlas_addrs: None,
                 sentinel: None,
                 buffers: HashMap::new(),
                 view_addr: Default::default(),
@@ -1095,6 +1099,16 @@ impl VulkanBackend {
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
         let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
+        // Pass E: the heap RTAS buffer and its descriptor at set 0 binding 7 (written once; entries in
+        // command order by hwrt.rs). Entry 0 is the empty top level once hardware RT makes it.
+        let tb = self.d.buffer(u64::from(boxon_vkshader::emit::TLAS_TABLE_ENTRIES) * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, tb.buf, 0, vk::WHOLE_SIZE, 0) })?;
+        let blob = self.buf_blob(4, tb.addr, tb.size, vk::Format::UNDEFINED);
+        let off = unsafe { self.dbx.get_descriptor_set_layout_binding_offset(self.set_layouts[0], crate::layout::SET0_RTAS) };
+        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.stage.ptr, blob.len()) };
+        let (sb, db, n) = (self.stage.buf, self.dbuf0.buf, blob.len() as u64);
+        self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: off, size: n }]) })?;
+        self.tlas_addrs = Some(tb);
         let bar = crate::envc!("VKB_ROOT_VRAM").map_or(true, |v| v != "0");
         let scratch = (bar.then(|| self.d.buffer_bar(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).ok()).flatten()).map_or_else(|| self.d.buffer(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true), Ok)?;
         self.scratch = Some(scratch);
@@ -2400,9 +2414,10 @@ fn aspect_of(f: vk::Format, all: bool) -> vk::ImageAspectFlags {
 /// other view). Shaders that pick a buffer view at a computed index and walk the memory behind it
 /// read its address from the second table. vkback had only the first (8 MiB): those reads went past
 /// the buffer's end.
-const SLOT_STRIDES_COUNT: u64 = 1 << 21;
-const VIEW_ADDRESSES: u64 = SLOT_STRIDES_COUNT * 4;
-const SLOT_STRIDES_BYTES: u64 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// The layout is the translator's, imported (CONTRACTS.md C7: one definition).
+const SLOT_STRIDES_COUNT: u64 = boxon_vkshader::emit::SLOT_STRIDES_COUNT as u64;
+const VIEW_ADDRESSES: u64 = boxon_vkshader::emit::VIEW_ADDRESSES as u64;
+const SLOT_STRIDES_BYTES: u64 = boxon_vkshader::emit::SLOT_STRIDES_BYTES as u64;
 
 /// Why `view_range` has no range: the two causes end differently (`slotwrite::Exit`), and were one
 /// `None` counted as "view dimension not supported" until 2026-11-28 (audit A2).

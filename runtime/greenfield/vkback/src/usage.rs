@@ -165,3 +165,63 @@ pub(crate) fn present() -> Option<String> {
         )
     })
 }
+
+/// `VKB_WATCH_WRITER=<writer id, 8 hex digits>` (with `VKB_USAGE=1` and a translation with
+/// `BOXON_PAGE_USAGE=1`): every 30 presents, for up to 4 pages that shader stored into by address
+/// this present, 32 bytes at the page's start as the title's CPU sees them (its own address) and as
+/// umem's backing holds them (what the GPU wrote): equal and zero = nothing written upstream, equal
+/// and non-zero = the CPU sees the GPU's result, different = a coherence violation (CONTRACTS.md
+/// C1/C3). Measures the water read-back chain (`CS_BatchReadback`, runs/2026-12-05-night.md).
+pub(crate) fn watch_writer() -> Option<u32> {
+    static W: LazyLock<Option<u32>> = LazyLock::new(|| std::env::var("VKB_WATCH_WRITER").ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()));
+    *W
+}
+
+/// See [`watch_writer`]: the lines for this present (`writer(page)` the page's last writer id,
+/// `backing(addr, out)` umem's read).
+pub(crate) fn writer_pages(present: u64, pages: &[u64], writer: impl Fn(u64) -> Option<u32>, backing: impl Fn(u64, &mut [u8]) -> bool) -> Vec<String> {
+    let Some(id) = watch_writer() else { return vec![] };
+    if present % 30 != 0 {
+        return vec![];
+    }
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut out = vec![];
+    for &p in pages.iter().filter(|&&p| writer(p) == Some(id)).take(4) {
+        let at = p * PAGE;
+        let mut back = [0u8; 32];
+        let b = if backing(at, &mut back) { hex(&back) } else { "n/a".into() };
+        let cpu = if cpu_readable(at as usize, 32) {
+            // SAFETY: readable just now (VirtualQuery); the title's own address in this process.
+            hex(unsafe { std::slice::from_raw_parts(at as *const u8, 32) })
+        } else {
+            "not mapped for the CPU".into()
+        };
+        let verdict = if cpu == b { if back.iter().all(|&x| x == 0) { "EQUAL, ZERO" } else { "EQUAL" } } else { "DIFFERENT" };
+        out.push(format!("  writer {id:08x} page {at:#x} at present {present}: CPU {cpu} | backing {b} ({verdict})"));
+    }
+    out
+}
+
+/// Whether `[at, at + len)` is committed and readable in this process (Windows; elsewhere: no).
+fn cpu_readable(at: usize, len: usize) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery};
+        let mut a = at;
+        while a < at + len {
+            // SAFETY: plain query of our own address space.
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let n = unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+            if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY) == 0 {
+                return false;
+            }
+            a = mbi.BaseAddress as usize + mbi.RegionSize;
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (at, len);
+        false
+    }
+}

@@ -20,6 +20,9 @@ impl Live {
                 if let Some(line) = crate::usage::gpu_stores(self.stats.presents, &stores, |p| tm.locate(p * crate::usage::PAGE).is_some(), |p| be.page_writer(p)) {
                     (self.log)(&line);
                 }
+                for line in crate::usage::writer_pages(self.stats.presents, &stores, |p| be.page_writer_id(p), |a, out| tm.m.read_backing(a as usize, out).is_ok()) {
+                    (self.log)(&line);
+                }
             }
             crate::usage::shader_pages(&marks);
         }

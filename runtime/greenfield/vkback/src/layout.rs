@@ -27,13 +27,17 @@ pub const SET0: [vk::DescriptorType; 7] = [
     vk::DescriptorType::STORAGE_BUFFER,
     vk::DescriptorType::UNIFORM_BUFFER,
 ];
+/// Set 0 binding 7: the heap's acceleration-structure array as dxil-spirv reads it (`RTASHeap`, one
+/// storage buffer of host top-level device addresses indexed by the lifted query's lookup: vkback
+/// `tlas_addrs`, hwrt.rs; vkshader shader.rs `TLAS_KEYS`). dxil-probe binds heap RTAS there as SSBO.
+pub const SET0_RTAS: u32 = 7;
 /// Set 1: the sampler heap (binding 0). Set 2: the pipeline's static samplers s0..s8.
 pub const STATIC_SAMPLERS: u32 = 9;
 
 /// Whether the layout declares (set, binding).
 pub fn declared(set: u32, binding: u32) -> bool {
     match set {
-        0 => (binding as usize) < SET0.len(),
+        0 => (binding as usize) < SET0.len() || binding == SET0_RTAS,
         1 => binding == 0,
         2 => binding < STATIC_SAMPLERS,
         _ => false,
@@ -88,6 +92,7 @@ pub fn make(d: &Dev, heap_slots: u32) -> Result<Layout, String> {
         .iter()
         .enumerate()
         .map(|(i, t)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(*t).descriptor_count(counts[i]).stage_flags(all))
+        .chain(std::iter::once(vk::DescriptorSetLayoutBinding::default().binding(SET0_RTAS).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(all)))
         .collect();
     // SAFETY: plain object creation on a live device; the create infos outlive the calls.
     unsafe {
@@ -227,8 +232,9 @@ mod contract_tests {
     #[test]
     fn declared_bindings_pass_and_undeclared_ones_are_refused() {
         assert!(check_spirv(&module(&[(0, 0), (0, 6), (1, 0), (2, 8)])).is_ok());
-        // dxil-probe's B_RTAS (set 0 binding 7) and SET_META (set 3): not in the layout.
-        assert!(check_spirv(&module(&[(0, 7)])).unwrap_err().contains("set 0 binding 7"));
+        // Set 0 binding 7 is the heap RTAS buffer; binding 8 and dxil-probe's SET_META (set 3) are not.
+        assert!(check_spirv(&module(&[(0, 7)])).is_ok());
+        assert!(check_spirv(&module(&[(0, 8)])).unwrap_err().contains("set 0 binding 8"));
         assert!(check_spirv(&module(&[(3, 0)])).is_err());
         assert!(check_spirv(&module(&[(2, 9)])).is_err());
     }

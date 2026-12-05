@@ -92,7 +92,9 @@ static dxil_spv_bool srv_cb(void *u, const dxil_spv_d3d_binding *b, dxil_spv_srv
 	case DXIL_SPV_RESOURCE_KIND_TYPED_BUFFER:
 		heap_bind(&v, SET_RES, B_UTB, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_TEXEL_BUFFER); break;
 	case DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE:
-		heap_bind(&v, SET_RES, B_RTAS, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY); break;
+		// One storage buffer of host top-level device addresses (dxil-spirv's RTASHeap), indexed by the
+		// lifted query's table lookup: vkback layout.rs SET0_RTAS, hwrt.rs tlas_addrs (pass E).
+		heap_bind(&v, SET_RES, B_RTAS, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO); break;
 	default: heap_bind(&v, SET_RES, B_SAMPLED, DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY); break;
 	}
 	return DXIL_SPV_TRUE;

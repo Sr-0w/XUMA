@@ -26,14 +26,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
+use super::super::bitcode::Attr;
 use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
-/// Whether the runtime binds structures read from `ResourceDescriptorHeap[]` (a GPU table from
-/// console structure addresses to host ones). Not yet: such queries keep the software walk.
-const HEAP_TLAS_BOUND: bool = false;
+/// Whether the runtime binds structures read from `ResourceDescriptorHeap[]`: yes, through the
+/// host's top-level table (`TLAS_KEYS` in shader.rs, set 0 binding 7 in vkback layout.rs).
+const HEAP_TLAS_BOUND: bool = true;
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
@@ -6846,8 +6847,61 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
+                // The heap descriptor holds the console structure's address; the host keeps it per
+                // slot in `VIEW_ADDRESSES` and its top levels in the key table (`TLAS_KEYS`):
+                // entry `j` of the heap's structure array (set 0 binding 7) is the host structure,
+                // entry 0 the empty one (shader.rs `TLAS_KEYS`; vkback hwrt.rs).
+                use super::super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, TLAS_KEYS, TLAS_PROBES, TLAS_TABLE_ENTRIES, VIEW_ADDRESSES};
+                let h = self.s.root_srv_handle(SLOT_STRIDES);
+                let i32t = self.s.t.i32;
+                let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+                let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, last]);
+                let three = self.s.m.i32(3);
+                let at = self.s.m.bin(c, Bin::Shl, slot, three);
+                let base = self.s.m.i32(VIEW_ADDRESSES);
+                let at = self.s.m.bin(c, Bin::Add, at, base);
+                let w = self.raw_dwords(h, at, 2);
+                let (lo, hi) = (w[0], w[1]);
+                // tlas_hash: ((lo >> 8) * 0x9E3779B1 ^ hi * 0x85EBCA6B) >> 20 & (N - 1), 0 -> 1.
+                let k8 = self.s.m.i32(8);
+                let a = self.s.m.bin(c, Bin::LShr, lo, k8);
+                let m1 = self.s.m.i32(0x9E37_79B1);
+                let a = self.s.m.bin(c, Bin::Mul, a, m1);
+                let m2 = self.s.m.i32(0x85EB_CA6B);
+                let b = self.s.m.bin(c, Bin::Mul, hi, m2);
+                let hv = self.s.m.bin(c, Bin::Xor, a, b);
+                let k20 = self.s.m.i32(20);
+                let hv = self.s.m.bin(c, Bin::LShr, hv, k20);
+                let mask = self.s.m.i32(TLAS_TABLE_ENTRIES - 1);
+                let first = self.s.m.bin(c, Bin::And, hv, mask);
+                let zero = self.s.m.i32(0);
+                let one = self.s.m.i32(1);
+                let is0 = self.s.m.cmp(c, pred::EQ, first, zero);
+                let first = self.s.m.select(c, is0, one, first);
+                // The probes, last to first, so the first match wins; none: entry 0.
+                let keys = self.s.m.i32(TLAS_KEYS);
+                let mut pick = zero;
+                for k in (0..TLAS_PROBES).rev() {
+                    let kk = self.s.m.i32(k);
+                    let e = self.s.m.bin(c, Bin::Add, first, kk);
+                    let e = self.s.m.bin(c, Bin::And, e, mask);
+                    let e0 = self.s.m.cmp(c, pred::EQ, e, zero);
+                    let e = self.s.m.select(c, e0, one, e);
+                    let off = self.s.m.bin(c, Bin::Shl, e, three);
+                    let off = self.s.m.bin(c, Bin::Add, off, keys);
+                    let kw = self.raw_dwords(h, off, 2);
+                    let el = self.s.m.cmp(c, pred::EQ, kw[0], lo);
+                    let eh = self.s.m.cmp(c, pred::EQ, kw[1], hi);
+                    let hit = self.s.m.bin(c, Bin::And, el, eh);
+                    pick = self.s.m.select(c, hit, e, pick);
+                }
+                // An address of 0 (no structure in that slot): entry 0, the empty top level.
+                let lz = self.s.m.cmp(c, pred::EQ, lo, zero);
+                let hz = self.s.m.cmp(c, pred::EQ, hi, zero);
+                let null = self.s.m.bin(c, Bin::And, lz, hz);
+                let pick = self.s.m.select(c, null, zero, pick);
                 // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
-                self.s.heap_handle(c, idx, false, false, (16, 0))
+                self.s.heap_handle(c, pick, false, false, (16, 0))
             }
         };
 
