@@ -1645,3 +1645,28 @@ fn no_gpu_range(start: u64, len: u64) -> bool {
     });
     r.is_some_and(|(lo, hi)| start >= lo && start + len <= hi)
 }
+
+/// G investigation: vkback's per-page table of the last shader that stored by address (one dword per
+/// 64 KiB title page: the container id, a prefix of the shader hash; `BOXON_PAGE_USAGE=1` shaders),
+/// published here so the crash report names the last GPU writer of the pages it looks at.
+static GPU_WRITERS: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static GPU_WRITERS_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`GPU_WRITERS`]: the table (host-visible, coherent, lives as long as the renderer).
+pub fn set_gpu_writer_table(at: *mut u32, pages: u64) {
+    GPU_WRITERS_LEN.store(pages, std::sync::atomic::Ordering::Relaxed);
+    GPU_WRITERS.store(at, std::sync::atomic::Ordering::Release);
+}
+
+/// The last shader (container id) that stored by address into the 64 KiB page of title address
+/// `addr`, if the table is there and the page was ever written so.
+pub fn last_gpu_writer(addr: u64) -> Option<u32> {
+    let t = GPU_WRITERS.load(std::sync::atomic::Ordering::Acquire);
+    let page = addr >> 16;
+    if t.is_null() || page >= GPU_WRITERS_LEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: published by vkback with its length; host-visible memory that stays mapped.
+    let id = unsafe { std::ptr::read_volatile(t.add(page as usize)) };
+    (id != 0).then_some(id)
+}

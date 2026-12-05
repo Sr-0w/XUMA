@@ -1427,7 +1427,9 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
             (Some(x), Some(y)) => if x == y { "same bytes" } else { "OTHER bytes" },
             _ => "bytes n/a",
         };
-        format!("{a:#x}{} [{title}; {os}]", if gpu_only_space(a, PAGE) { "(gpu)" } else { "" })
+        // G: the last shader that stored by address into the page at this address (BOXON_PAGE_USAGE runs).
+        let w = boxon_gpu_vk::last_gpu_writer(a as u64).map_or(String::new(), |id| format!("; last GPU store by shader {}", id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        format!("{a:#x}{} [{title}; {os}{w}]", if gpu_only_space(a, PAGE) { "(gpu)" } else { "" })
     }).collect();
     list.sort();
     let bytes = if gpu_only_space(at, PAGE) {

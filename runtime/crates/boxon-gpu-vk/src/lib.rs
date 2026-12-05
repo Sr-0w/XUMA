@@ -163,7 +163,7 @@ pub fn count_page_ops(which: usize, n: u64) {
 /// the write watch hears of it as of the runtime's own view changes.
 /// Pass A: HLE writes into pages whose home is VRAM (umem `home_write_*`).
 #[cfg(windows)]
-pub use umem::{home_is_vram_va, home_write_pool, home_write_va, homes_any_moved};
+pub use umem::{home_is_vram_va, home_write_pool, home_write_va, homes_any_moved, last_gpu_writer};
 
 #[cfg(windows)]
 pub fn install_umem_space_hook(f: fn(usize) -> u8) {

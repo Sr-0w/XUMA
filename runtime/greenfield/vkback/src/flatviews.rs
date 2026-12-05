@@ -74,6 +74,8 @@ impl VulkanBackend {
                 unsafe { std::ptr::write_bytes(b.ptr, 0, FLAT_PAST_BYTES as usize) };
                 let blob = self.buf_blob(5, b.addr, FLAT_PAST_BYTES, vk::Format::UNDEFINED);
                 self.queue_desc(5, base + FLAT_PAST, &blob);
+                // SAFETY: inside the buffer, which lives as long as the renderer.
+                umem::set_gpu_writer_table(unsafe { b.ptr.add((PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES) as usize) } as *mut u32, PAGE_WRITER_BYTES / 4);
                 self.flat_past = Some(b);
             }
             Err(e) => self.fail("no past-the-window count buffer: such accesses go uncounted", || e),
