@@ -1271,6 +1271,7 @@ impl Memory {
             }
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
+            note_unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
             if unbind {
                 let (from, to) = (ms.max(s), me.min(e));
                 if st.lazy_now {
@@ -1670,3 +1671,26 @@ pub fn last_gpu_writer(addr: u64) -> Option<u32> {
     let id = unsafe { std::ptr::read_volatile(t.add(page as usize)) };
     (id != 0).then_some(id)
 }
+
+/// Pass C: title ranges unmapped (or replaced by another mapping) since the last
+/// [`take_unmapped`], for a consumer that keeps objects bound to the old memory (vkback's images
+/// bound in place). Only gathered once someone asked ([`watch_unmaps`]).
+static UNMAPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNMAPS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_unmapped(start: u64, len: u64) {
+    if UNMAPS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        UNMAPS.lock().unwrap_or_else(|p| p.into_inner()).push((start, len));
+    }
+}
+
+/// See [`UNMAPS`]: from now on, unmapped title ranges are gathered.
+pub fn watch_unmaps() {
+    UNMAPS_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`UNMAPS`]: the ranges unmapped since the last call.
+pub fn take_unmapped() -> Vec<(u64, u64)> {
+    std::mem::take(&mut *UNMAPS.lock().unwrap_or_else(|p| p.into_inner()))
+}
+

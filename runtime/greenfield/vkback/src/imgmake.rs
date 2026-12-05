@@ -238,6 +238,8 @@ impl VulkanBackend {
             })?;
             self.count_tiling(&info);
             self.in_place.insert(image, (address, pitch * u64::from(h), mem, off, uav, false));
+            self.in_place_at.insert(address, image);
+            umem::watch_unmaps();
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }
@@ -276,6 +278,9 @@ impl VulkanBackend {
         let Some(tm) = self.tm.as_ref() else { return vec![] };
         let mut out = vec![];
         let mut stale = vec![];
+        if self.in_place_unmapped > 0 && self.frame_no % 300 == 0 {
+            out.push(format!("  in-place images dropped at Executes for unmapped/remapped title memory: {} so far", self.in_place_unmapped));
+        }
         let live: usize = self.in_place.len();
         for (image, (address, len, mem, off, uav, said)) in self.in_place.iter_mut() {
             if *said {
@@ -301,8 +306,48 @@ impl VulkanBackend {
         out
     }
 
+    /// Pass C, at each Execute (before its slots are read): images bound in place over a title range
+    /// umem unmapped or remapped since the last call go now, before any list of this submission
+    /// uses them (`check_in_place` at presents stays as the check that none was missed).
+    pub(crate) fn drop_unmapped_in_place(&mut self) {
+        if self.in_place.is_empty() {
+            return;
+        }
+        let ranges = umem::take_unmapped();
+        if ranges.is_empty() {
+            return;
+        }
+        // The largest in-place image (bounds the look-back below each range's start).
+        const MOST: u64 = 64 << 20;
+        let mut hit = Vec::new();
+        for (s, n) in ranges {
+            for (&at, &image) in self.in_place_at.range(s.saturating_sub(MOST)..s + n) {
+                if let Some(&(_, len, ..)) = self.in_place.get(&image) {
+                    if at + len > s {
+                        hit.push(image);
+                    }
+                }
+            }
+        }
+        hit.sort_unstable_by_key(|i| vk::Handle::as_raw(*i));
+        hit.dedup();
+        for image in hit {
+            self.in_place_unmapped += 1;
+            self.drop_stale_in_place(image);
+        }
+    }
+
+    /// An image bound in place leaves both registers (retired, destroyed or dropped).
+    pub(crate) fn forget_in_place(&mut self, image: vk::Image) {
+        if let Some((address, ..)) = self.in_place.remove(&image) {
+            if self.in_place_at.get(&address) == Some(&image) {
+                self.in_place_at.remove(&address);
+            }
+        }
+    }
+
     fn drop_stale_in_place(&mut self, image: vk::Image) {
-        self.in_place.remove(&image);
+        self.forget_in_place(image);
         let Some(id) = self.images.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id) else { return };
         let heap = self.view_heaps.first().map_or(0, |&(s, _)| s);
         let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
