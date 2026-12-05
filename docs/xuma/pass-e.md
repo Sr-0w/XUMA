@@ -173,6 +173,9 @@ and the pushed address is the host top level's device address, or the empty top 
   `rayquery::REFUSED_QUERY`) keeps its software walk; the plan is made again without it
   (`analyze_excluding`) and every other loop of the program lifts. 64 trace programs:
   **54 lifted fully, 10 partly, 0 fall back; 362 of 397 loops lifted, 35 on the software walk.**
+  dxil-probe: the 10 partial programs to SPIR-V; RGA gfx1101: all 10 build, each with exactly
+  as many `image_bvh64_intersect_ray` as lifted loops. Off: the 64 translate byte for byte as
+  the base translator.
 - **Hybrid builder** (`BOXON_HW_RT_BUILDER`, default `auto`): with `BOXON_HW_RT=1`, a loop left
   unlifted is the software walk itself (not the forced miss), over console structures the
   title's own builder writes:
