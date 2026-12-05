@@ -294,6 +294,22 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
         Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program"),
         Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
+    // vkback: the same DXIL through dxil-probe (the structure as a root view address), the
+    // pipeline on the device as a run makes it. The device has ray queries with `BOXON_HW_RT=1`
+    // only (as a run's), set for the test process.
+    if std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "1") {
+        let both = super::vkhost_tests::Both { d3d12: cs.clone(), vulkan: Ok(cs.clone()) };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        match super::vkhost_tests::Vulkan::new(&both) {
+            Some(_) => eprintln!("vulkan: the RayQuery pipeline made"),
+            None => eprintln!("no Vulkan test host; pipeline not made there"),
+        }
+    } else {
+        eprintln!("vulkan: BOXON_HW_RT=1 not set (the device has no ray queries without it); not made");
+    }
+    if !super::vkhost_tests::d3d12_on() {
+        return;
+    }
     let host = super::host::Host::new(true).expect("WARP");
     let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: the query writes the structure of the given size.

@@ -22,7 +22,10 @@
 //! What stands in for the run: the title window is one host-visible buffer whose device address is
 //! the probe's `--title-base` (title address `a` is byte `a` of it, [`TITLE_WINDOW`] bytes; umem's
 //! sparse window in a run); heap slot `i` is view `i` of the dispatch (the title's heap in a run);
-//! the past-the-window counter is a small buffer at `MEM_BASE + FLAT_PAST`.
+//! buffer views (SRVs and UAVs) are title memory, in the window from [`VIEWS_AT`], as a run's are;
+//! the stride table (root `t255`, vkback's `strides`: bytes per element and title address per slot)
+//! is filled from the views unless the test gives its own; the past-the-window counter is a small
+//! buffer at `MEM_BASE + FLAT_PAST`.
 //!
 //! Host words a level-1 program cannot have a meaning for (the title address in a table's buffer
 //! view, 0x101/0x102; a root view's title address, 0x104/0x105) are refused, not invented (AGENTS.md
@@ -45,6 +48,12 @@ const PAST_BYTES: u64 = {
     // (vkshader `PAGE_USAGE_AT` and two bitmaps of `PAGE_USAGE_BYTES`, reads and stores)
     (FLAT_PAST_TABLE + FLAT_PAST_ENTRIES * 16) as u64 + 2 * (1u64 << (TITLE_ADDRESS_BITS - 16 - 3))
 };
+/// Where buffer views live in the title window: a run's buffer views are title memory, so their
+/// title addresses (the stride table's, `VIEW_ADDRESSES`) are where their bytes are. A dispatch's
+/// `memory` stays below.
+pub const VIEWS_AT: u64 = 8 << 20;
+/// The stride table (root SRV `t255`, vkshader `SLOT_STRIDES`) as vkback keeps it.
+const STRIDES_BYTES: u64 = boxon_vkshader::emit::SLOT_STRIDES_BYTES as u64;
 /// How long a dispatch may run before it counts as a GPU hang.
 const TIMEOUT_NS: u64 = 20_000_000_000;
 
@@ -134,6 +143,7 @@ pub struct Host {
     smp: Buf,
     window: Buf,
     past: Buf,
+    strides: Buf,
     probe: PathBuf,
     tmp: PathBuf,
     made: u64,
@@ -193,8 +203,11 @@ impl Host {
             let smp = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT, true)?;
             std::ptr::write_bytes(res.ptr, 0, size0 as usize);
             std::ptr::write_bytes(smp.ptr, 0, (2048 * sampler_size) as usize);
-            let window = d.buffer(TITLE_WINDOW, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+            // Buffer views live in it (`VIEWS_AT`), typed ones too.
+            let window = d.buffer(TITLE_WINDOW, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
             let past = d.buffer_readback(PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let strides = d.buffer(STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+            std::ptr::write_bytes(strides.ptr, 0, STRIDES_BYTES as usize);
             let null: [Blob; 7] = std::array::from_fn(|b| match b {
                 0 | 1 => {
                     let ty = if b == 0 { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
@@ -208,7 +221,7 @@ impl Host {
             });
             let tmp = std::env::temp_dir().join(format!("xuma-shtest-{}", std::process::id()));
             std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let h = Host { cnt: crate::desc_counts(0), d, layout, dbx, dsz, boff, null, sampler_size, res, smp, window, past, probe, tmp, made: 0 };
+            let h = Host { cnt: crate::desc_counts(0), d, layout, dbx, dsz, boff, null, sampler_size, res, smp, window, past, strides, probe, tmp, made: 0 };
             // Every slot a level-1 program can reach starts null (zeros need not be a null
             // descriptor), as the run's null fill leaves the heap: the views' slots below
             // `MEM_BASE`'s, the null slot the translator clamps to, and the twins of both.
@@ -254,6 +267,21 @@ impl Host {
             if b == 4 || b == 5 {
                 self.desc(b, i + RAW_TWIN, &blob);
             }
+        }
+    }
+
+    /// Slot `i`'s stride table entries (`bufview.rs` `write_buffer_view`): the bytes per element
+    /// (1 raw, the stride of a structured view, a typed view's bytes and `fmt::view_kind`; 0 none)
+    /// and the view's title address (0 for a constant view or an image).
+    fn stride_entry(&self, i: u32, entry: u32, addr: u64) {
+        use boxon_vkshader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+        if i >= SLOT_STRIDES_COUNT {
+            return;
+        }
+        // SAFETY: inside the mapped stride table (`i` below its count).
+        unsafe {
+            self.strides.ptr.cast::<u32>().add(i as usize).write(entry);
+            self.strides.ptr.add(VIEW_ADDRESSES as usize + 8 * i as usize).cast::<u64>().write_unaligned(addr);
         }
     }
 
@@ -383,8 +411,8 @@ impl Host {
             std::ptr::write_bytes(self.past.ptr, 0, PAST_BYTES as usize);
         }
         for (addr, data) in x.memory {
-            if addr % 4 != 0 || addr + data.len() as u64 * 4 > TITLE_WINDOW {
-                return Err(format!("title memory {addr:#x} + {} dwords outside the window", data.len()));
+            if addr % 4 != 0 || addr + data.len() as u64 * 4 > VIEWS_AT {
+                return Err(format!("title memory {addr:#x} + {} dwords outside the window below its views ({VIEWS_AT:#x})", data.len()));
             }
             // SAFETY: inside the mapped window.
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.window.ptr.add(*addr as usize).cast::<u32>(), data.len()) };
@@ -392,7 +420,14 @@ impl Host {
         // Root views: host-visible buffers of their dwords, by address in the push block.
         let mut root_addr = vec![];
         for &(cl, slot) in &c.tr.roots {
-            let data = x.roots.iter().find(|r| r.0 == (cl, slot)).map(|r| r.1).ok_or_else(|| format!("root view {cl}{slot} not given"))?;
+            let Some(data) = x.roots.iter().find(|r| r.0 == (cl, slot)).map(|r| r.1) else {
+                // The host's own: the stride table vkback keeps (`draw.rs`), filled below from the views.
+                if (cl, u32::from(boxon_vkshader::emit::SLOT_STRIDES)) == ('s', slot) {
+                    root_addr.push(self.strides.addr);
+                    continue;
+                }
+                return Err(format!("root view {cl}{slot} not given"));
+            };
             let b = k.host_buf(d, data, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
             root_addr.push(b);
         }
@@ -405,6 +440,17 @@ impl Host {
         }
         // (heap slot, readback): what to read after the dispatch.
         let mut reads: Vec<Read> = vec![];
+        // Buffer views in the title window from `VIEWS_AT` (on 256 bytes).
+        let mut next = VIEWS_AT;
+        let mut place = |bytes: u64| -> Result<(u64, *mut u8), String> {
+            let at = next;
+            next = (at + bytes.max(16)).next_multiple_of(256);
+            if next > TITLE_WINDOW {
+                return Err(format!("buffer views past the title window ({next:#x})"));
+            }
+            // SAFETY: inside the mapped window.
+            Ok((self.window.addr + at, unsafe { self.window.ptr.add(at as usize) }))
+        };
         for (i, v) in x.views.iter().enumerate() {
             let i = i as u32;
             k.slots.push(i);
@@ -426,22 +472,22 @@ impl Host {
                     k.bufs.push(rb);
                 }
                 View::RawUav(n) | View::HalfUav(n) => {
-                    let (bytes, texel) = match *v {
-                        View::HalfUav(e) => (u64::from(e) * 8, Some(vk::Format::R16G16B16A16_SFLOAT)),
-                        _ => (u64::from(n) * 4, None),
+                    let (bytes, texel, entry) = match *v {
+                        // R16G16B16A16_FLOAT (DXGI 10)
+                        View::HalfUav(e) => (u64::from(e) * 8, Some(vk::Format::R16G16B16A16_SFLOAT), 8 | crate::fmt::view_kind(10)),
+                        _ => (u64::from(n) * 4, None, 1),
                     };
-                    let b = d.buffer_readback(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER)?;
-                    // SAFETY: mapped, `bytes` long.
-                    unsafe { std::ptr::write_bytes(b.ptr, 0, bytes as usize) };
-                    let ssbo = buf_blob(&self.dbx, &self.dsz, 4, b.addr, bytes, vk::Format::UNDEFINED);
+                    // In the window, which is zeroed: read back from there.
+                    let (addr, ptr) = place(bytes)?;
+                    let ssbo = buf_blob(&self.dbx, &self.dsz, 4, addr, bytes, vk::Format::UNDEFINED);
                     for (bind, at) in [(5, i), (4, i), (4, i + RAW_TWIN), (5, i + RAW_TWIN)] {
                         self.desc(bind, at, &ssbo);
                     }
                     if let Some(f) = texel {
-                        self.desc(3, i, &buf_blob(&self.dbx, &self.dsz, 3, b.addr, bytes, f));
+                        self.desc(3, i, &buf_blob(&self.dbx, &self.dsz, 3, addr, bytes, f));
                     }
-                    reads.push(Read::Buffer(b.ptr.cast::<u32>(), (bytes / 4) as usize));
-                    k.bufs.push(b);
+                    self.stride_entry(i, entry, addr - self.window.addr);
+                    reads.push(Read::Buffer(ptr.cast::<u32>(), (bytes / 4) as usize));
                 }
                 View::Cbv(data) => {
                     let (addr, bytes) = k.host_buf_sized(d, data, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER)?;
@@ -450,7 +496,18 @@ impl Host {
                     self.desc(4, i + RAW_TWIN, &buf_blob(&self.dbx, &self.dsz, 4, addr, bytes, vk::Format::UNDEFINED));
                 }
                 View::Buffer { data, stride } => {
-                    let (addr, bytes) = k.host_buf_sized(d, data, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER)?;
+                    let bytes = ((data.len() * 4) as u64).next_multiple_of(16).max(16);
+                    let (addr, ptr) = place(bytes)?;
+                    // SAFETY: inside the mapped window, `bytes` long.
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u32>(), data.len()) };
+                    let entry = match stride {
+                        Stride::Raw => 1,
+                        Stride::Structured(s) => s,
+                        // R32G32B32A32_FLOAT (DXGI 2)
+                        Stride::Typed => 16 | crate::fmt::view_kind(2),
+                        Stride::Format(f, b) => b | crate::fmt::view_kind(f),
+                    };
+                    self.stride_entry(i, entry, addr - self.window.addr);
                     let ssbo = buf_blob(&self.dbx, &self.dsz, 4, addr, bytes, vk::Format::UNDEFINED);
                     self.desc(4, i, &ssbo);
                     self.desc(4, i + RAW_TWIN, &ssbo);
@@ -701,6 +758,7 @@ impl Keep {
         }
         for &i in &self.slots {
             h.null_slot(i);
+            h.stride_entry(i, 0, 0);
         }
         let d = &h.d;
         // SAFETY: the submission that used them completed.
