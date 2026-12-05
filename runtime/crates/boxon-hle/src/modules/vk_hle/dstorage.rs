@@ -1377,6 +1377,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                 None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
             })?;
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
+            if request.options & PAGE_DESTINATION == 0 {
+                kept::keep(request.destination as usize, &plain[..n], size);
+            }
             Ok(n)
         })
     })();
@@ -2706,5 +2709,97 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+}
+
+/// Corruption G (`BOXON_DS_KEEP=<MiB>`, diagnostics, off by default): the bytes each decoded
+/// address request wrote, newest kept up to MiB in total. At a crash, `note` compares them with what
+/// the memory holds now: the same bytes mean the title used the file's data as written (a pointer
+/// in it was never linked, or the file holds it); other bytes mean a later write (the title's own
+/// link step, or a corruption), and the crash address says which bytes.
+pub(crate) mod kept {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+
+    struct Entry {
+        at: usize,
+        /// Destination size asked (a stream may end short: `bytes.len() < size`).
+        size: usize,
+        when: std::time::Instant,
+        seq: u64,
+        bytes: Box<[u8]>,
+    }
+
+    struct Ring {
+        list: VecDeque<Entry>,
+        total: usize,
+        cap: usize,
+        seq: u64,
+        short: u64,
+    }
+
+    fn ring() -> Option<&'static Mutex<Ring>> {
+        static R: OnceLock<Option<Mutex<Ring>>> = OnceLock::new();
+        R.get_or_init(|| {
+            let mib: usize = std::env::var("BOXON_DS_KEEP").ok()?.parse().ok()?;
+            tracing::info!(mib, "dstorage: keeping the bytes of address requests for crash comparison");
+            Some(Mutex::new(Ring { list: VecDeque::new(), total: 0, cap: mib << 20, seq: 0, short: 0 }))
+        })
+        .as_ref()
+    }
+
+    pub(super) fn keep(at: usize, bytes: &[u8], size: usize) {
+        let Some(r) = ring() else { return };
+        let mut r = r.lock().unwrap_or_else(|p| p.into_inner());
+        r.seq += 1;
+        if bytes.len() < size {
+            r.short += 1;
+            let n = r.short;
+            if n <= 20 || n.is_power_of_two() {
+                tracing::warn!(n, at = format_args!("{at:#x}"), written = bytes.len(), size, "dstorage: zlib stream ended short of its destination (the tail keeps older bytes)");
+            }
+        }
+        let seq = r.seq;
+        r.total += bytes.len();
+        r.list.push_back(Entry { at, size, when: std::time::Instant::now(), seq, bytes: bytes.into() });
+        while r.total > r.cap {
+            let Some(e) = r.list.pop_front() else { break };
+            r.total -= e.bytes.len();
+        }
+    }
+
+    /// The newest kept request over `at`: when it wrote, the bytes it wrote at `at` against the
+    /// memory's now, and how many 256-byte blocks of its range differ now.
+    pub(crate) fn note(at: usize, readable: impl Fn(usize, usize) -> bool) -> Option<String> {
+        let r = ring()?.try_lock().ok()?;
+        let e = r.list.iter().rev().find(|e| at >= e.at && at < e.at + e.size)?;
+        let ago = e.when.elapsed().as_millis();
+        let off = at - e.at;
+        if off >= e.bytes.len() {
+            return Some(format!(" | DS #{} wrote [{:#x}+{:#x}) {ago} ms ago, stream ENDED SHORT at +{:#x}: crash byte +{off:#x} not written by it", e.seq, e.at, e.size, e.bytes.len()));
+        }
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let k = (e.bytes.len() - off).min(16);
+        let was = hex(&e.bytes[off..off + k]);
+        let now = if readable(at, k) {
+            // SAFETY: committed and readable just now (`readable`).
+            hex(unsafe { std::slice::from_raw_parts(at as *const u8, k) })
+        } else {
+            "n/a".into()
+        };
+        let mut changed = 0;
+        let mut blocks = 0;
+        if readable(e.at, e.bytes.len()) {
+            for (i, b) in e.bytes.chunks(256).enumerate() {
+                blocks += 1;
+                // SAFETY: as above, the whole range.
+                let m = unsafe { std::slice::from_raw_parts((e.at + i * 256) as *const u8, b.len()) };
+                if m != b {
+                    changed += 1;
+                }
+            }
+        }
+        let same = if was == now { "SAME" } else { "CHANGED" };
+        Some(format!(" | DS #{} wrote [{:#x}+{:#x}) {ago} ms ago: at crash address DS {was} now {now} ({same}); {changed} of {blocks} 256-byte blocks changed since", e.seq, e.at, e.bytes.len()))
     }
 }

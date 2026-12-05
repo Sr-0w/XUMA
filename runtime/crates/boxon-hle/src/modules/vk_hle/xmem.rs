@@ -1454,8 +1454,28 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     let pending = pending_seq
         .map_or(String::new(), |seq| format!(" | PENDING REMAP seq {seq}"));
     let hist = history::describe(at & !(PAGE - 1), Some((Arc::as_ptr(&slice.section) as usize, slice.index)));
-    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}{hist}", Arc::as_ptr(&slice.section) as usize, slice.index,
+    let kept = super::dstorage::kept::note(at, readable_now).unwrap_or_default();
+    Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}{hist}{kept}", Arc::as_ptr(&slice.section) as usize, slice.index,
         pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
+}
+
+/// Whether `[at, at + len)` is committed and readable now, region by region (crash reports).
+fn readable_now(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery};
+    if gpu_only_space(at, len.max(1)) {
+        return false;
+    }
+    let mut a = at;
+    while a < at + len {
+        // SAFETY: plain query of our own address space.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(a as *const c_void, &mut mbi, size_of_val(&mbi)) };
+        if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_READONLY | PAGE_READWRITE) == 0 {
+            return false;
+        }
+        a = mbi.BaseAddress as usize + mbi.RegionSize;
+    }
+    true
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
