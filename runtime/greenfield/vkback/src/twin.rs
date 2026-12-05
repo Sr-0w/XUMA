@@ -124,9 +124,9 @@ impl VulkanBackend {
                     return None;
                 };
                 let _ = self.d.dev.bind_image_memory(image, mem, 0);
-                let Ok(buf) = self.d.buffer(off.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
+                let Ok(buf) = self.d.buffer(umem::budget::Account::TextureCopy, off.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
                     self.d.dev.destroy_image(image, None);
-                    self.d.dev.free_memory(mem, None);
+                    umem::budget::free_memory(&self.d.dev, mem);
                     return None;
                 };
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);

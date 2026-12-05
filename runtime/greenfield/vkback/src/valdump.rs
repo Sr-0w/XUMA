@@ -61,7 +61,7 @@ fn spec() -> Option<(&'static str, (u32, u32))> {
 pub fn init(d: &crate::dev::Dev) {
     DUMP.get_or_init(|| {
         let (prefix, size) = spec()?;
-        let b = match d.buffer_readback(BYTES, ash::vk::BufferUsageFlags::STORAGE_BUFFER) {
+        let b = match d.buffer_readback(umem::budget::Account::Other("value dump"), BYTES, ash::vk::BufferUsageFlags::STORAGE_BUFFER) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("vkback valdump: no buffer ({e}), off");

@@ -230,6 +230,24 @@ impl VulkanBackend {
         format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
     }
 
+    /// The budget line (umem's budget, interface 5): the fragmentation of the renderer's
+    /// suballocators (arena, hwrt heaps) and umem's chunks pushed first, the device's limits read
+    /// again. None when the device has no books.
+    pub fn budget_line(&self) -> Option<String> {
+        let books = umem::budget::for_device(self.d.dev.handle())?;
+        books.note_fragments("vkback arena", umem::budget::Account::TextureCopy, self.arena.fragments());
+        if let Some(h) = self.hwrt.as_ref() {
+            for (source, heap) in h.budget_heaps() {
+                books.note_fragments(source, heap.account(), heap.fragments());
+            }
+        }
+        if let Some(t) = self.tm.as_ref() {
+            t.m.note_budget_fragments();
+        }
+        books.refresh_limits();
+        Some(books.report().to_string())
+    }
+
     /// Gives the command pool's free list back once a second (`retire`).
     pub(crate) fn trim_pool(&mut self) {
         // Freed command buffers go to the pool's free list with their command-stream memory, which

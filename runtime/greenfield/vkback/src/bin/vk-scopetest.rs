@@ -34,9 +34,9 @@ fn main() -> Result<(), String> {
     let e = |x: vk::Result| x.to_string();
     unsafe {
         let bytes = u64::from(leaves) * 2 * 4;
-        let nodes = d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-        let counters = d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-        let result = d.buffer(64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+        let nodes = d.buffer(umem::budget::Account::Other("scope test"), bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+        let counters = d.buffer(umem::budget::Account::Other("scope test"), bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+        let result = d.buffer(umem::budget::Account::Other("scope test"), 64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
         let bind = |i: u32| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE);
         let binds = [bind(0), bind(1), bind(2), bind(3)];
         let dsl = d.dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None).map_err(e)?;

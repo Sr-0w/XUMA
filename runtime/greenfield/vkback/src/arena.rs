@@ -99,10 +99,10 @@ impl Maker {
             .spawn(move || {
                 for ty in asked {
                     let _tag = umem::memreport::tag("vkback arena block");
-                    let m = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }.ok();
+                    let m = umem::budget::allocate_memory(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy).ok();
                     if done.send((ty, m)).is_err() {
                         if let Some(m) = m {
-                            unsafe { dev.free_memory(m, None) };
+                            umem::budget::free_memory(&dev, m);
                         }
                         return;
                     }
@@ -127,6 +127,15 @@ impl Arena {
     /// Blocks held and bytes free in them (diagnostics).
     pub fn usage(&self) -> (usize, u64) {
         (self.blocks(), self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.free.values().sum::<u64>()).sum())
+    }
+
+    /// Free bytes in partly used blocks (the budget's fragmentation report).
+    pub fn fragments(&self) -> umem::budget::Fragments {
+        let mut f = umem::budget::Fragments::default();
+        for b in self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()) {
+            f.add_unit(block(), b.free.values().sum());
+        }
+        f
     }
 
     /// The free bytes of the blocks whose memory type `keep` takes.
@@ -318,7 +327,7 @@ impl Arena {
 
     fn new_block(&mut self, dev: &ash::Device, ty: u32, ready: u64) -> bool {
         let _tag = umem::memreport::tag("vkback arena block");
-        let Ok(memory) = (unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), None) }) else {
+        let Ok(memory) = umem::budget::allocate_memory(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy) else {
             return false;
         };
         self.push_block(memory, ty, ready);
@@ -335,7 +344,7 @@ impl Arena {
     /// if a block of that type was allocated within the last 2 s). Tombstones freed slots so
     /// existing `Piece.0` indices remain stable. Returns how many blocks were freed.
     pub fn reclaim_empty(&mut self, dev: &ash::Device, done: u64) -> usize {
-        self.reclaim_empty_with(done, |m| unsafe { dev.free_memory(m, None) })
+        self.reclaim_empty_with(done, |m| umem::budget::free_memory(dev, m))
     }
 
     fn reclaim_empty_with(&mut self, done: u64, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
@@ -375,14 +384,14 @@ impl Arena {
             }
             while let Ok((_, m)) = mk.made.try_recv() {
                 if let Some(m) = m {
-                    unsafe { dev.free_memory(m, None) };
+                    umem::budget::free_memory(dev, m);
                 }
             }
         }
         self.pending.clear();
         for b in self.blocks.drain(..) {
             if b.memory != vk::DeviceMemory::null() {
-                unsafe { dev.free_memory(b.memory, None) };
+                umem::budget::free_memory(dev, b.memory);
             }
         }
     }
@@ -484,7 +493,7 @@ impl crate::VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let mem = {
             let _tag = umem::memreport::tag_default("vkback image own memory");
-            self.d.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?
+            self.d.alloc(umem::budget::Account::TextureCopy, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?
         };
         self.pf("img:    of which memory of its own (vkAllocateMemory)", t0);
         if self.live {

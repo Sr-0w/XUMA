@@ -214,7 +214,7 @@ impl crate::VulkanBackend {
             };
             let n = len.min(loc.remaining) & !3;
             let committed = self.tm.as_ref().is_some_and(|t| t.is_committed(a, n));
-            let Ok(hb) = self.d.buffer(n, vk::BufferUsageFlags::TRANSFER_DST, true) else { continue };
+            let Ok(hb) = self.d.buffer(umem::budget::Account::Other("op watch"), n, vk::BufferUsageFlags::TRANSFER_DST, true) else { continue };
             let r = self.d.one_shot(|cb| unsafe { self.vk.cmd_copy_buffer(cb, loc.buffer, hb.buf, &[vk::BufferCopy { src_offset: loc.offset, dst_offset: 0, size: n }]) });
             let gpu = unsafe { std::slice::from_raw_parts(hb.ptr as *const u32, (n / 4) as usize) }.to_vec();
             self.d.free_buf(hb);

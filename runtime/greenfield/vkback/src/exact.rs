@@ -308,7 +308,7 @@ impl VulkanBackend {
                 | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC;
-            match self.d.buffer(SIZE, usage, false) {
+            match self.d.buffer(umem::budget::Account::Other("exact copies"), SIZE, usage, false) {
                 Ok(b) => self.exact_buf = Some(b),
                 Err(e) => {
                     self.fail("buffer view not on 4 bytes: no buffer for copies (null)", || e);

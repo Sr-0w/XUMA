@@ -75,14 +75,14 @@ impl Drop for ReadBuf {
         // No submission uses it any more: a recorded copy holds an Arc until its fence was seen done.
         unsafe {
             self.dev.destroy_buffer(self.buf.buf, None);
-            self.dev.free_memory(self.buf.mem, None);
+            umem::budget::free_memory(&self.dev, self.buf.mem);
         }
     }
 }
 
 impl ReadBuf {
     pub(super) fn new(d: &crate::dev::Dev, size: u64) -> Result<Arc<ReadBuf>, String> {
-        let buf = d.buffer_readback(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let buf = d.buffer_readback(umem::budget::Account::Other("present"), size, vk::BufferUsageFlags::TRANSFER_DST)?;
         Ok(Arc::new(ReadBuf { buf, dev: d.dev.clone(), busy: false.into() }))
     }
 

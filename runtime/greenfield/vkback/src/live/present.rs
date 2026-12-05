@@ -117,6 +117,9 @@ impl Live {
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
             (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
+            if let Some(line) = self.be.budget_line() {
+                (self.log)(&format!("  {line}"));
+            }
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pstate.report()));
             if let Some(h) = self.be.hwrt.as_ref() {
                 (self.log)(&format!("  {}; the title's own builder (hybrid): {} dispatches since the start", h.line(), self.be.hwrt_builder_dispatches));

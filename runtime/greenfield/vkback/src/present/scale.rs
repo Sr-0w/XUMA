@@ -156,7 +156,7 @@ impl Scale {
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC);
                 let image = d.dev.create_image(&ci, None).map_err(|e| format!("present scale image: {e}"))?;
-                let mem = match d.alloc(d.dev.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
+                let mem = match d.alloc(umem::budget::Account::Other("present"), d.dev.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
                     Ok(m) => m,
                     Err(e) => {
                         d.dev.destroy_image(image, None);
@@ -172,7 +172,7 @@ impl Scale {
                     Ok(v) => v,
                     Err(e) => {
                         d.dev.destroy_image(image, None);
-                        d.dev.free_memory(mem, None);
+                        umem::budget::free_memory(&d.dev, mem);
                         return Err(e);
                     }
                 };
@@ -267,7 +267,7 @@ impl Scale {
             unsafe {
                 self.dev.destroy_image_view(i.view, None);
                 self.dev.destroy_image(i.image, None);
-                self.dev.free_memory(i.mem, None);
+                umem::budget::free_memory(&self.dev, i.mem);
             }
         }
     }

@@ -85,7 +85,7 @@ impl VulkanBackend {
 
     /// Mip 0, layer 0 of one aspect of `image` (in GENERAL), after all work submitted so far.
     fn read_aspect(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, w: u32, h: u32, size: u64) -> Result<Vec<u8>, String> {
-        let st = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        let st = self.d.buffer(umem::budget::Account::Other("dump"), size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });

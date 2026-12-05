@@ -199,14 +199,14 @@ impl Host {
             let sampler_size = props.sampler_descriptor_size as u64;
             // Host visible: the descriptors of a dispatch are written before it is recorded and
             // after the previous one completed (a run writes through staging copies in command order).
-            let res = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT, true)?;
-            let smp = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT, true)?;
+            let res = d.buffer(umem::budget::Account::Other("shader test"), size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT, true)?;
+            let smp = d.buffer(umem::budget::Account::Other("shader test"), 2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT, true)?;
             std::ptr::write_bytes(res.ptr, 0, size0 as usize);
             std::ptr::write_bytes(smp.ptr, 0, (2048 * sampler_size) as usize);
             // Buffer views live in it (`VIEWS_AT`), typed ones too.
-            let window = d.buffer(TITLE_WINDOW, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
-            let past = d.buffer_readback(PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-            let strides = d.buffer(STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+            let window = d.buffer(umem::budget::Account::Other("shader test"), TITLE_WINDOW, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
+            let past = d.buffer_readback(umem::budget::Account::Other("shader test"), PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let strides = d.buffer(umem::budget::Account::Other("shader test"), STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
             std::ptr::write_bytes(strides.ptr, 0, STRIDES_BYTES as usize);
             let null: [Blob; 7] = std::array::from_fn(|b| match b {
                 0 | 1 => {
@@ -467,7 +467,7 @@ impl Host {
                     let (fmt, words) = if matches!(v, View::TextureUav(..)) { (vk::Format::R32G32B32A32_SFLOAT, 4) } else { (vk::Format::R32_UINT, 1) };
                     let img = k.image(d, cb, fmt, w, h, 1, 1, false, None)?;
                     self.desc(1, i, &self.img_blob(1, img));
-                    let rb = d.buffer_readback(u64::from(w * h * words) * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
+                    let rb = d.buffer_readback(umem::budget::Account::Other("shader test"), u64::from(w * h * words) * 4, vk::BufferUsageFlags::TRANSFER_DST)?;
                     reads.push(Read::Image(k.images.last().unwrap().0, w, h, rb.buf, rb.ptr.cast::<u32>(), (w * h * words) as usize));
                     k.bufs.push(rb);
                 }
@@ -671,7 +671,7 @@ impl Keep {
     /// As [`Keep::host_buf`], with the bytes the view covers (the data rounded up to 16 bytes).
     fn host_buf_sized(&mut self, d: &Dev, data: &[u32], usage: vk::BufferUsageFlags) -> Result<(u64, u64), String> {
         let bytes = ((data.len() * 4) as u64).next_multiple_of(16).max(16);
-        let b = d.buffer(bytes, usage, true)?;
+        let b = d.buffer(umem::budget::Account::Other("shader test"), bytes, usage, true)?;
         // SAFETY: mapped, at least `data` long.
         unsafe {
             std::ptr::write_bytes(b.ptr, 0, bytes as usize);
@@ -703,7 +703,7 @@ impl Keep {
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             let img = d.dev.create_image(&ci, None).map_err(vkerr)?;
             let req = d.dev.get_image_memory_requirements(img);
-            let mem = match d.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
+            let mem = match d.alloc(umem::budget::Account::Other("shader test"), req, vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
                 Ok(m) => m,
                 Err(e) => {
                     d.dev.destroy_image(img, None);
@@ -738,7 +738,7 @@ impl Keep {
                         );
                         words.extend(level.iter().flat_map(|p| p.map(f32::to_bits)));
                     }
-                    let stage = d.buffer((words.len() * 4) as u64, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+                    let stage = d.buffer(umem::budget::Account::Other("shader test"), (words.len() * 4) as u64, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
                     std::ptr::copy_nonoverlapping(words.as_ptr(), stage.ptr.cast::<u32>(), words.len());
                     d.dev.cmd_copy_buffer_to_image(cb, stage.buf, img, vk::ImageLayout::GENERAL, &regions);
                     self.bufs.push(stage);
@@ -775,7 +775,7 @@ impl Keep {
             for (img, view, mem) in self.images {
                 d.dev.destroy_image_view(view, None);
                 d.dev.destroy_image(img, None);
-                d.dev.free_memory(mem, None);
+                umem::budget::free_memory(&d.dev, mem);
             }
         }
         for b in self.bufs {
