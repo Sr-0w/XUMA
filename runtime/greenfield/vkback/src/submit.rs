@@ -102,6 +102,7 @@ impl VulkanBackend {
     /// chunk's unbinding flush runs (umem binds.rs, devlost-3).
     pub(crate) fn bump_serial(&mut self) {
         self.serial += 1;
+        umem::inflight::seal(self.serial);
         if let Some(m) = &self.d.keep {
             m.reader_reserve(self.serial + 1);
         }

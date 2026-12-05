@@ -6,6 +6,7 @@
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
 pub mod freelist;
+pub mod inflight;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).

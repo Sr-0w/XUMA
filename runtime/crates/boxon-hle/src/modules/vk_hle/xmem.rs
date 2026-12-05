@@ -3080,6 +3080,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    gpu_work_check("unmap", base, len);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -3292,7 +3293,23 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
+/// M0 instrument E4 (memory-architecture-study.md 3.5, `XUMA_E4=1`): the title changes pages that its
+/// own GPU work, recorded or submitted and not completed, still names. Counted; the first lines and
+/// then powers of two are logged with the work's state.
+fn gpu_work_check(what: &'static str, base: usize, len: usize) {
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    if let Some(state) = boxon_gpu_vk::gpu_work_over(base as u64, len as u64) {
+        let n = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 50 || n.is_power_of_two() {
+            tracing::warn!(n, what, at = format_args!("{base:#x}"), len, state, "xmem: the title changes pages its unfinished GPU work names (E4)");
+        }
+    }
+}
+
 pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if size != 0 {
+        gpu_work_check(if kind & MEM_RELEASE != 0 { "release" } else { "decommit" }, address as usize, size);
+    }
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     const MEM_DECOMMIT: u32 = 0x4000;
