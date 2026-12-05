@@ -306,7 +306,7 @@ pub(crate) fn forget(resource: usize) {
         #[cfg(all(windows, feature = "vklive"))]
         live_forget(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips. Reused only after it cools (`Views::cooling`).
+        // `forget` of that resource skips. Reused once the GPU completed its frame (`Views::release_cooled`).
         let now = crate::queue::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         views.cooling.push_back((now, i));
     }
@@ -952,13 +952,24 @@ fn live_shape(at: u32, (unordered, resource, rest): &Shape) {
     crate::record::view_table(Entry::ViewShape, &[&at as &dyn Arg, &bytes]);
 }
 
+/// At each present: the freed view-table entries whose readers completed on the GPU are released
+/// (`Views::release_cooled`).
+pub(crate) fn release_cooled_views() {
+    views::VIEWS.write().unwrap_or_else(|e| e.into_inner()).release_cooled();
+}
+
 /// Live: entry `i` was freed; records naming it at an older generation are stale.
 #[cfg(all(windows, feature = "vklive"))]
 fn live_forget(i: u32, generation: u32) {
     use crate::record::{Arg, Entry};
     crate::record::view_table(Entry::ViewForget, &[&i as &dyn Arg, &generation]);
+}
+
+/// A freed entry no GPU work can read any more (`Views::release_cooled`): its virtual slot shows
+/// nothing from now on (null), as a slot naming no view.
+#[cfg(all(windows, feature = "vklive"))]
+pub(super) fn live_release(i: u32) {
     if direct_desc() && i < boxon_vkshader::emit::VIEW_ENTRIES {
-        // The entry's virtual slot shows nothing any more (null), as a slot naming no view.
         crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [0, 0, 0]);
     }
 }

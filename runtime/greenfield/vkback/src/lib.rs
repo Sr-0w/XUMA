@@ -341,6 +341,9 @@ pub struct VulkanBackend {
     pub(crate) dirty: bool,
     timeline: vk::Semaphore,
     pub(crate) serial: u64,
+    /// Title frames ended and the serial their work goes with at the latest (`note_frame_end`);
+    /// published to umem as each completes (`retire`, CONTRACTS.md C4).
+    pub(crate) frame_ends: std::collections::VecDeque<(u64, u64)>,
     /// Last submitted batch serial that recorded command lists / read `dbuf0` (excludes setup-only flushes).
     pub(crate) last_draw_serial: u64,
     /// Highest observed completed value of `timeline` (`refresh_done_serial`).
@@ -828,6 +831,7 @@ impl VulkanBackend {
                 dirty: true,
                 timeline,
                 serial: 0,
+                frame_ends: std::collections::VecDeque::new(),
                 last_draw_serial: 0,
                 done_serial: 0,
                 inflight: vec![],
@@ -1390,8 +1394,17 @@ impl VulkanBackend {
     }
 
     /// Frees command buffers of finished batches.
+    /// Title frame `frame` ended: its work goes with the serial after the current one at the latest.
+    pub(crate) fn note_frame_end(&mut self, frame: u64) {
+        self.frame_ends.push_back((frame, self.serial + 1));
+    }
+
     fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        while self.frame_ends.front().is_some_and(|&(_, s)| s <= done) {
+            let (f, _) = self.frame_ends.pop_front().unwrap();
+            umem::set_gpu_done_frame(f);
+        }
         self.lat_collect(done);
         self.fill_clock_collect(done);
         let mut keep = vec![];

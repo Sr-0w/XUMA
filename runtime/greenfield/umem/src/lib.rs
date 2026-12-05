@@ -1732,6 +1732,21 @@ pub fn take_unmapped() -> Vec<(u64, u64)> {
     std::mem::take(&mut *UNMAPS.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
+/// The title frame (present count) whose GPU work has completed, as the renderer last saw its
+/// timeline (`set_gpu_done_frame`): what the PE side waits for before reusing anything the GPU may
+/// still read (CONTRACTS.md C4: reuse after GPU completion, never after a frame count). 0 = none.
+static GPU_DONE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The renderer: every submission up to the end of title frame `frame` has completed.
+pub fn set_gpu_done_frame(frame: u64) {
+    GPU_DONE_FRAME.fetch_max(frame, std::sync::atomic::Ordering::Release);
+}
+
+/// The last title frame whose GPU work has completed (0: none yet).
+pub fn gpu_done_frame() -> u64 {
+    GPU_DONE_FRAME.load(std::sync::atomic::Ordering::Acquire)
+}
+
 static BUFFER_MARKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `VKB_BREADCRUMB=1`: GPU breadcrumbs (diagnostics, off by default). Read once.

@@ -56,9 +56,6 @@ pub(super) static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views
     shape_index: std::collections::BTreeMap::new(),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
-/// Presents a freed view-table entry waits before reuse (frames the GPU may still be running, with
-/// margin for the renderer's lag).
-pub(super) const COOL_FRAMES: u64 = 8;
 
 /// The tag word of a view record (`VIEW_TAG`), for the standalone binding.
 pub(crate) fn view_tag() -> u32 {
@@ -205,6 +202,21 @@ impl Views {
         Some(View::Placed(unordered, resource, desc))
     }
 
+    /// Freed entries whose last possible reader completed on the GPU (CONTRACTS.md C4): an entry
+    /// freed during title frame `at` may be read by work up to that frame's end (present `at + 1`),
+    /// so it is released once the renderer reports frame `at + 1` done (`umem::gpu_done_frame`),
+    /// never after a count of presents. Its virtual slot is nulled then, not at the forget: work
+    /// already submitted keeps reading the view it was recorded with.
+    pub(crate) fn release_cooled(&mut self) {
+        let done = umem::gpu_done_frame();
+        while self.cooling.front().is_some_and(|&(at, _)| done > at) {
+            let (_, i) = self.cooling.pop_front().unwrap();
+            #[cfg(all(windows, feature = "vklive"))]
+            live_release(i);
+            self.free.push(i);
+        }
+    }
+
     /// The record words of `view` as a table entry, if it has one.
     pub(super) fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -214,12 +226,7 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     pub(super) fn entry(&mut self, view: View) -> [u32; 2] {
-        // Freed entries become reusable once they have cooled for COOL_FRAMES presents.
-        let now = crate::queue::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        while self.cooling.front().is_some_and(|&(at, _)| now >= at + COOL_FRAMES) {
-            let (_, i) = self.cooling.pop_front().unwrap();
-            self.free.push(i);
-        }
+        self.release_cooled();
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -313,3 +320,30 @@ pub(super) fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// CONTRACTS.md C4: an entry freed during title frame `at` stays out of reuse until the
+    /// renderer reports frame `at + 1` done on the GPU, whatever the number of presents.
+    #[test]
+    fn a_freed_entry_is_reused_only_after_its_frame_completed_on_the_gpu() {
+        let mut v = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            cooling: std::collections::VecDeque::new(),
+            shapes: Vec::new(),
+            shape_index: std::collections::BTreeMap::new(),
+        };
+        v.cooling.push_back((1_000_000, 3));
+        umem::set_gpu_done_frame(1_000_000);
+        v.release_cooled();
+        assert!(v.free.is_empty(), "frame 1,000,000's own work may still read it");
+        umem::set_gpu_done_frame(1_000_001);
+        v.release_cooled();
+        assert_eq!(v.free, vec![3]);
+    }
+}

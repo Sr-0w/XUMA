@@ -772,6 +772,7 @@ impl Live {
                 }
                 let t0 = crate::tick::Tick::now();
                 self.present(resources);
+                self.be.note_frame_end(self.stats.presents);
                 self.be.pf("present: total of present()", t0);
                 crate::lat::ev("shown", self.stats.presents, 0);
                 let t0 = crate::tick::Tick::now();
