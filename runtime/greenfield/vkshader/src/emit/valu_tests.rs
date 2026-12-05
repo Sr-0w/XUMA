@@ -2331,45 +2331,49 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         code,
     };
 
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let st = structure::structure(&p).expect("structure");
-    let res =
-        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
-    let io = io::raise(&p, &native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-    })
-    .expect("lower");
+    // Lowered for the D3D12 host and for vkback ([`both`]).
+    let shader = both(|| {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
 
-    let shader = HostShader {
-        ray_queries: Default::default(),
-        stage: HwStage::Cs,
-        dxil: lowered.dxil,
-        user_data: lowered.user_data,
-        samplers: lowered.samplers,
-        static_samplers: Vec::new(),
-        root_cbvs: lowered.root_cbvs,
-        root_srvs: lowered.root_srvs,
-        root_uavs: lowered.root_uavs,
-        root_indexed_views: Vec::new(),
-        kept_per_lane: None,
-    };
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+        let shader = HostShader {
+            ray_queries: Default::default(),
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: Vec::new(),
+            kept_per_lane: None,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    });
 
     let cases: &[(f64, f32)] = &[(1.25, 5.0), (-0.75, -3.0)];
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    for (label, warp) in [("hardware", false), ("warp", true)] {
+    for (label, warp) in [("hardware", false), ("warp", true)].into_iter().filter(|_| d3d12_on()) {
         let Ok(host) = Host::new(warp) else {
             continue;
         };
@@ -2412,6 +2416,20 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
                 out[0][0],
                 want.to_bits(),
             );
+        }
+    }
+    if let Some(vk) = Vulkan::new(&shader) {
+        for &(x, want) in cases {
+            let b = x.to_bits();
+            let out = vk
+                .dispatch(&Dispatch {
+                    roots: vec![(0, Root::Constants(user_data(&shader, [b as u32, (b >> 32) as u32, 0, 0])))],
+                    views: &[View::RawUav(1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                })
+                .unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+            assert_eq!(out[0][0], want.to_bits(), "vulkan: wave f64 sum({x}) = {:#010x}, want {:#010x}", out[0][0], want.to_bits());
         }
     }
 }
@@ -2729,4 +2747,366 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
             );
         });
     }
+}
+
+// Edge cases per instruction family (docs/xuma/shader-harness.md): the families the redesigned
+// lowering (PLAN.md, architecture C: EXEC-aligned regions, scalar control flow kept, finiteness
+// analysis of legacy multiplies) changes, as bit-exact references on every backend before it.
+
+/// Inline constant `n` (0..=64) as a source operand.
+const fn int(n: u8) -> u16 {
+    128 + n as u16
+}
+
+/// The literal-constant source operand (the literal follows the instruction).
+const LITERAL: u16 = 255;
+const EXEC_LO: u8 = 126;
+const VCC_LO: u8 = 106;
+
+/// VOPC `op vcc_lo, src0, vsrc1` (`v_cmpx_*` write EXEC).
+const fn vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+    0x7C00_0000 | (op as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+/// SOP1 `op sdst, ssrc0`.
+const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
+}
+
+/// SOPC `op ssrc0, ssrc1`.
+const fn sopc(op: u8, src0: u8, src1: u8) -> u32 {
+    0xBF00_0000 | (op as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+}
+
+/// SOPP `op simm16` (branches: dwords from the next instruction).
+const fn sopp(op: u8, simm: i32) -> u32 {
+    0xBF80_0000 | (op as u32) << 16 | (simm as u32 & 0xFFFF)
+}
+
+const S_BRANCH: u8 = 2;
+const S_CBRANCH_SCC0: u8 = 4;
+const S_CBRANCH_SCC1: u8 = 5;
+const S_CBRANCH_EXECZ: u8 = 8;
+const S_CBRANCH_EXECNZ: u8 = 9;
+const S_AND_SAVEEXEC_B32: u8 = 0x3C;
+
+/// MUBUF `op vdata, vaddr, s[8:11], 0 offen offset:off` (a store, or an atomic without return).
+const fn mubuf_offen(op: u8, vdata: u8, vaddr: u8, off: u16) -> [u32; 2] {
+    [0x38 << 26 | (op as u32) << 18 | 1 << 12 | (off as u32 & 0xFFF), 0x80 << 24 | 2 << 16 | (vdata as u32) << 8 | vaddr as u32]
+}
+
+const BUFFER_STORE_DWORD: u8 = 0x1C;
+
+/// `buffer_store_dword vdata, vaddr, s[8:11], 0 offen offset:4`: dword `1 + t` of the UAV for a
+/// lane whose `vaddr` is `4 t` (dword 0 is the store every lane makes at the end, of v0).
+const fn store_lane(vdata: u8, vaddr: u8) -> [u32; 2] {
+    mubuf_offen(BUFFER_STORE_DWORD, vdata, vaddr, 4)
+}
+
+/// `v_lshlrev_b32 v{dst}, 2, v0`: the lane's byte offset.
+const fn lane_offset(dst: u8) -> u32 {
+    vop2(0x1A, dst, int(2), 0)
+}
+
+/// `v_mov_b32 v0, 0`: what every lane stores at dword 0 at the end.
+const V0_ZERO: u32 = vop1(0x001, 0, int(0));
+
+/// Same bits, or both NaN.
+fn same_float(got: u32, want: u32) -> bool {
+    got == want || f32::from_bits(got).is_nan() && f32::from_bits(want).is_nan()
+}
+
+/// `v_mul_legacy_f32` (VOP2, VOP3, VOP3 with neg and abs) and `v_mac_legacy_f32` (RDNA 2: fused,
+/// `v_fmac_legacy_f32`) of operands the program reads at run time: DX9's rule, a zero factor of
+/// either sign gives +0 whatever the other is, infinity and NaN included; other products are
+/// IEEE's. (A factor the lowering proves finite, a constant, is outside this reference: the RDNA
+/// form multiplies plainly there and may give -0, see `rdna_forms_give_what_the_spelled_out_ones_give`.)
+#[test]
+fn legacy_multiply_zero_times_anything_is_plus_zero() {
+    let f = f32::to_bits;
+    let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let values = [0.0f32, -0.0, 1.0, -1.0, 2.5, -0.75, 3e38, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(0xFFC0_0001)];
+    let mut cases = Vec::new();
+    for &a in &values {
+        for &b in &values {
+            cases.push([f(a), f(b), 0, 0]);
+        }
+    }
+    let forms: [(&str, Vec<u32>, fn(f32, f32) -> (f32, f32)); 4] = [
+        ("v_mul_legacy_f32 (VOP2)", vec![vop2(0x07, 0, vgpr(1), 2)], |a, b| (a, b)),
+        ("v_mul_legacy_f32 (VOP3)", vop3(0x107, 0, vgpr(1), vgpr(2), 0).to_vec(), |a, b| (a, b)),
+        ("v_mul_legacy_f32 -a", vop3_mod(0x107, 0, vgpr(1), vgpr(2), 0, 0, 1, 0, false).to_vec(), |a, b| (-a, b)),
+        ("v_mul_legacy_f32 |b|", vop3_mod(0x107, 0, vgpr(1), vgpr(2), 0, 2, 0, 0, false).to_vec(), |a, b| (a, b.abs())),
+    ];
+    for (name, body, operands) in forms {
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &cases, |backend, _, inp, got| {
+            let (a, b) = operands(f32::from_bits(inp[0]), f32::from_bits(inp[1]));
+            let want = f(legacy(a, b));
+            assert!(same_float(got, want), "{backend}: {name} of {a:?}, {b:?}: {got:#010x} ({}), want {want:#010x}", f32::from_bits(got));
+        });
+    }
+    // v0 = c; v_mac_legacy_f32 v0, v1, v2. Products exact here (no subnormals: the sources are
+    // flushed), so fused and unfused agree.
+    let values = [0.0f32, -0.0, 1.0, -1.0, 2.5, -0.75, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut cases = Vec::new();
+    for &a in &values {
+        for &b in &values {
+            for c in [1.5f32, -0.0] {
+                cases.push([f(a), f(b), f(c), 0]);
+            }
+        }
+    }
+    let mac = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), vop2(0x06, 0, vgpr(1), 2)]);
+    run_cases(&mac, &cases, |backend, _, inp, got| {
+        let [a, b, c] = [inp[0], inp[1], inp[2]].map(f32::from_bits);
+        let want = f(legacy(a, b) + c);
+        // The D3D12 hardware adapter's compiler (AMD) folds the lowering's `+0 + c` to `c`, so a
+        // -0 addend after a zero factor comes back -0 there; IEEE's +0 + -0 is +0, which the
+        // Vulkan chain gives (SignedZeroInfNanPreserve). A D3D12 host fact, tolerated there only.
+        if backend == "hardware" && want == 0 && got == 0x8000_0000 && c == 0.0 {
+            eprintln!("hardware: v_mac_legacy_f32 {a:?} * {b:?} + -0 gave -0 (the D3D12 compiler's fold)");
+            return;
+        }
+        assert!(same_float(got, want), "{backend}: v_mac_legacy_f32 {a:?} * {b:?} + {c:?}: {got:#010x} ({}), want {want:#010x}", f32::from_bits(got));
+    });
+}
+
+/// 32 lanes, nested EXEC regions (`s_and_saveexec` / `s_cbranch_execz` / EXEC restore), empty
+/// ones included: `v = t + 1000; if (t < s0) { v += 100; if (t odd) v <<= 1; v += s1 }`; then a
+/// loop each lane leaves on its own (`s_and_b32 exec` / `s_cbranch_execnz`), `(t & 7) + 1` rounds
+/// of `w += 3`. Lane t stores both.
+#[test]
+fn exec_masked_regions_and_a_divergent_loop_give_each_lane_its_own() {
+    let mut inner = vec![
+        vop2(0x1B, 6, int(1), 0),  // v_and_b32 v6, 1, v0
+        vopc(0xC5, int(0), 6),     // v_cmp_ne_u32 vcc, 0, v6
+        sop1(S_AND_SAVEEXEC_B32, 14, VCC_LO),
+    ];
+    let doubled = [vop2(0x1A, 5, int(1), 5)]; // v_lshlrev_b32 v5, 1, v5
+    inner.push(sopp(S_CBRANCH_EXECZ, doubled.len() as i32));
+    inner.extend(doubled);
+    inner.push(sop1(0x03, EXEC_LO, 14)); // s_mov_b32 exec_lo, s14
+    inner.push(vop2(0x25, 5, sgpr(1), 5)); // v_add_nc_u32 v5, s1, v5
+    let mut body = vec![
+        vop2(0x25, 5, LITERAL, 0), 1000, // v_add_nc_u32 v5, 1000, v0
+        vopc(0xC4, sgpr(0), 0),          // v_cmp_gt_u32 vcc, s0, v0
+        sop1(S_AND_SAVEEXEC_B32, 13, VCC_LO),
+    ];
+    let mut region = vec![vop2(0x25, 5, LITERAL, 5), 100]; // v_add_nc_u32 v5, 100, v5
+    region.extend(inner);
+    body.push(sopp(S_CBRANCH_EXECZ, region.len() as i32));
+    body.extend(region);
+    body.push(sop1(0x03, EXEC_LO, 13));
+    // the loop: v7 = 0, v6 = (t & 7) + 1, s13 = exec
+    body.extend([
+        vop1(0x001, 7, int(0)),
+        vop2(0x1B, 6, int(7), 0),
+        vop2(0x25, 6, int(1), 6),
+        sop1(0x03, 13, EXEC_LO),
+    ]);
+    let round = [
+        vop2(0x25, 7, int(3), 7),       // v_add_nc_u32 v7, 3, v7
+        vop2(0x27, 6, int(1), 6),       // v_subrev_nc_u32 v6, 1, v6
+        vopc(0xC5, int(0), 6),          // v_cmp_ne_u32 vcc, 0, v6
+        sop2(14, EXEC_LO, EXEC_LO, VCC_LO), // s_and_b32 exec_lo, exec_lo, vcc_lo
+    ];
+    body.extend(round);
+    body.push(sopp(S_CBRANCH_EXECNZ, -(round.len() as i32 + 1)));
+    body.push(sop1(0x03, EXEC_LO, 13));
+    body.push(lane_offset(6));
+    body.extend(store_lane(5, 6));
+    body.push(vop2(0x25, 6, LITERAL, 6)); // v6 += 128: dword 33 + t
+    body.push(128);
+    body.extend(store_lane(7, 6));
+    body.push(V0_ZERO);
+    let shader = build_cs(&body, 32, 0);
+    let cases: Vec<[u32; 4]> = [0u32, 1, 2, 17, 31, 32, 100].iter().map(|&s0| [s0, 7, 0, 0]).collect();
+    run_buffer_cases_on(&shader, &cases, &[("hardware", false)], 65, |backend, _, inp, out| {
+        for t in 0..32u32 {
+            let mut v = t + 1000;
+            if t < inp[0] {
+                v += 100;
+                if t & 1 == 1 {
+                    v <<= 1;
+                }
+                v += inp[1];
+            }
+            assert_eq!(out[1 + t as usize], v, "{backend}: s0 = {}, lane {t}: the regions", inp[0]);
+            assert_eq!(out[33 + t as usize], 3 * ((t & 7) + 1), "{backend}: lane {t}: the loop");
+        }
+    });
+}
+
+/// Scalar control flow: `s6 = s0 > s1 ? s2 : s3` by `s_cmp` / `s_cbranch_scc0` / `s_branch`,
+/// then a scalar loop `for (n = s0 & 15; n != 0; n--) s7 += n` (n in s16) (`s_cbranch_scc1` out, `s_branch`
+/// back), and `v0 = s6 ^ s7`.
+#[test]
+fn scalar_branches_and_a_scalar_loop_take_the_consoles_path() {
+    let mut body = vec![sopc(8, 0, 1)]; // s_cmp_gt_u32 s0, s1
+    let then = [s_mov_b32(6, 2)];
+    let otherwise = [s_mov_b32(6, 3)];
+    body.push(sopp(S_CBRANCH_SCC0, then.len() as i32 + 1));
+    body.extend(then);
+    body.push(sopp(S_BRANCH, otherwise.len() as i32));
+    body.extend(otherwise);
+    body.extend([
+        s_mov_b32(7, 0x80),             // s7 = 0
+        sop2(14, 16, 0, int(15) as u8), // s_and_b32 s16, s0, 15
+    ]);
+    let step = [
+        sop2(0, 7, 7, 16),             // s_add_u32 s7, s7, s16
+        sop2(1, 16, 16, int(1) as u8), // s_sub_u32 s16, s16, 1
+    ];
+    // loop: s_cmp_eq_u32 s16, 0; s_cbranch_scc1 done; step; s_branch loop
+    body.push(sopc(6, 16, 0x80));
+    body.push(sopp(S_CBRANCH_SCC1, step.len() as i32 + 1));
+    body.extend(step);
+    body.push(sopp(S_BRANCH, -(step.len() as i32 + 3)));
+    body.push(sop2(18, 6, 6, 7)); // s_xor_b32 s6, s6, s7
+    body.push(vop1(0x001, 0, sgpr(6)));
+    let shader = build_valu_cs(&body);
+    let mut cases = Vec::new();
+    for s0 in [0u32, 1, 5, 15, 16, 0xFFFF_FFFF, 0x8000_0007] {
+        for s1 in [0u32, 5, 0xFFFF_FFFF] {
+            cases.push([s0, s1, 0x1111_0000, 0x2222_0000]);
+        }
+    }
+    run_cases(&shader, &cases, |backend, _, inp, got| {
+        let pick = if inp[0] > inp[1] { inp[2] } else { inp[3] };
+        let n = inp[0] & 15;
+        let want = pick ^ (n * (n + 1) / 2);
+        assert_eq!(got, want, "{backend}: s0 = {:#x}, s1 = {:#x}", inp[0], inp[1]);
+    });
+}
+
+const DS_ADD_U32: u8 = 0x00;
+const DS_MAX_U32: u8 = 0x08;
+const DS_OR_B32: u8 = 0x0A;
+
+/// 64 threads (two console waves of 32), LDS across waves: lane t writes `3 t + s0` at LDS[t],
+/// barrier, reads LDS[63 - t]; then every lane adds `t + 1`, takes the max with `7 t` and ORs
+/// `1 << (t & 31)` into three dwords zeroed before a barrier, and reads them after another.
+#[test]
+fn lds_exchange_and_lds_atomics_across_waves() {
+    let mut body = vec![
+        lane_offset(5),
+        vop2(0x0B, 6, int(3), 0),       // v_mul_u32_u24 v6, 3, v0
+        vop2(0x25, 6, sgpr(0), 6),      // v_add_nc_u32 v6, s0, v6
+    ];
+    body.extend(ds(DS_WRITE_B32, 0, 5, 6));
+    // v7 = 256 (the three dwords' address), v1 = 0: zeroed by every lane
+    body.extend([vop1(0x001, 7, LITERAL), 256, vop1(0x001, 1, int(0)), vop1(0x001, 2, LITERAL), 260, vop1(0x001, 3, LITERAL), 264]);
+    body.extend(ds(DS_WRITE_B32, 0, 7, 1));
+    body.extend(ds(DS_WRITE_B32, 0, 2, 1));
+    body.extend(ds(DS_WRITE_B32, 0, 3, 1));
+    body.push(S_BARRIER);
+    body.push(vop2(0x26, 4, int(63), 0)); // v_sub_nc_u32 v4, 63, v0
+    body.push(vop2(0x1A, 4, int(2), 4));  // v_lshlrev_b32 v4, 2, v4
+    body.extend(ds(DS_READ_B32, 6, 4, 0));
+    body.extend(store_lane(6, 5));
+    body.push(vop2(0x25, 6, int(1), 0)); // v6 = t + 1
+    body.extend(ds(DS_ADD_U32, 0, 7, 6));
+    body.push(vop2(0x0B, 6, int(7), 0)); // v6 = 7 t
+    body.extend(ds(DS_MAX_U32, 0, 2, 6));
+    body.push(vop1(0x001, 6, int(1)));
+    body.push(vop2(0x1A, 6, vgpr(0), 6)); // v6 = 1 << (t & 31)
+    body.extend(ds(DS_OR_B32, 0, 3, 6));
+    body.push(S_BARRIER);
+    body.push(vop1(0x001, 1, int(0)));
+    for (k, addr) in [7u8, 2, 3].into_iter().enumerate() {
+        body.extend(ds(DS_READ_B32, 6, addr, 0));
+        body.extend(mubuf_offen(BUFFER_STORE_DWORD, 6, 1, 4 * (65 + k as u16)));
+    }
+    body.push(V0_ZERO);
+    let shader = build_cs(&body, 64, 512);
+    run_buffer_cases_on(&shader, &[[11, 0, 0, 0]], &[("hardware", false), ("warp", true)], 68, |backend, _, inp, out| {
+        for t in 0..64u32 {
+            assert_eq!(out[1 + t as usize], 3 * (63 - t) + inp[0], "{backend}: lane {t} read LDS[{}]", 63 - t);
+        }
+        assert_eq!(out[65..68], [64 * 65 / 2, 7 * 63, u32::MAX], "{backend}: ds_add_u32, ds_max_u32, ds_or_b32");
+    });
+}
+
+/// 64 threads, buffer atomics without return on dwords of a zeroed UAV: add 1, umax `5 t`, or
+/// `1 << (t & 31)`, xor `t + 1`, smin `t - 20`, smax `t - 40` (from 0: 23); and an add of 1 by the odd lanes
+/// alone (`v_cmpx`). (`buffer_atomic_sub`, `inc` and `dec` the lowering refuses: not here.)
+#[test]
+fn buffer_atomics_from_every_lane_and_from_an_exec_mask() {
+    let mut body = vec![vop1(0x001, 5, int(0)), vop1(0x001, 7, int(1)), vop1(0x001, 6, int(1))];
+    body.extend(mubuf_offen(0x32, 6, 5, 4)); // add
+    body.push(vop2(0x0B, 6, int(5), 0));
+    body.extend(mubuf_offen(0x38, 6, 5, 8)); // umax
+    body.push(vop2(0x1A, 6, vgpr(0), 7));
+    body.extend(mubuf_offen(0x3A, 6, 5, 12)); // or
+    body.push(vop2(0x25, 6, int(1), 0));
+    body.extend(mubuf_offen(0x3B, 6, 5, 16)); // xor
+    body.extend([vop1(0x001, 4, int(20)), vop2(0x26, 6, vgpr(0), 4)]); // v6 = t - 20
+    body.extend(mubuf_offen(0x35, 6, 5, 20)); // smin
+    body.extend([vop1(0x001, 4, LITERAL), 40, vop2(0x26, 6, vgpr(0), 4)]); // v6 = t - 40
+    body.extend(mubuf_offen(0x37, 6, 5, 24)); // smax
+    body.extend([sop1(0x03, 13, EXEC_LO), vop2(0x1B, 6, int(1), 0), vopc(0xD5, int(0), 6)]); // v_cmpx_ne_u32 exec, 0, t & 1
+    body.extend(mubuf_offen(0x32, 7, 5, 28)); // add 1
+    body.push(sop1(0x03, EXEC_LO, 13));
+    body.push(V0_ZERO);
+    let shader = build_cs(&body, 64, 0);
+    run_buffer_cases_on(&shader, &[[0; 4]], &[("hardware", false), ("warp", true)], 8, |backend, _, _, out| {
+        let xor = (1..=64u32).fold(0, |x, v| x ^ v);
+        assert_eq!(out[1..8], [64, 5 * 63, u32::MAX, xor, (-20i32) as u32, 23, 32], "{backend}: add, umax, or, xor, smin, smax, add under EXEC");
+    });
+}
+
+/// 32 lanes, wave operations under a partial EXEC (`exec_lo &= s0`): `v_mbcnt_lo` of EXEC (the
+/// active lanes below), `s_bcnt1` of EXEC, `v_readfirstlane` and `s_ff1` (the first active lane);
+/// then, under the whole EXEC, DPP `row_mirror` and DPP8 reversing each 8 lanes. Lane t stores
+/// what it saw.
+#[test]
+fn wave_operations_under_a_partial_exec_and_lane_moves() {
+    let mut body = vec![lane_offset(4), sop1(S_AND_SAVEEXEC_B32, 13, 0)];
+    let mut region = vec![];
+    region.extend(vop3(0x365, 5, EXEC_LO as u16, int(0), 0)); // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+    region.extend([
+        sop1(0x0F, 6, EXEC_LO),            // s_bcnt1_i32_b32 s6, exec_lo
+        vop1(0x002, 7, vgpr(0)),           // v_readfirstlane_b32 s7, v0
+        sop1(0x13, 16, EXEC_LO),           // s_ff1_i32_b32 s16, exec_lo
+        sop2(30, 6, 6, int(8) as u8),      // s_lshl_b32 s6, s6, 8
+        sop2(30, 7, 7, int(16) as u8),     // s_lshl_b32 s7, s7, 16
+        sop2(30, 16, 16, int(24) as u8),   // s_lshl_b32 s16, s16, 24
+        sop2(16, 6, 6, 7),                 // s_or_b32 s6, s6, s7
+        sop2(16, 6, 6, 16),                // s_or_b32 s6, s6, s16
+        vop2(0x1C, 5, sgpr(6), 5),         // v_or_b32 v5, s6, v5
+    ]);
+    region.extend(store_lane(5, 4));
+    body.push(sopp(S_CBRANCH_EXECZ, region.len() as i32));
+    body.extend(region);
+    body.push(sop1(0x03, EXEC_LO, 13));
+    // v5 = v0 row_mirror; v6 = v0 dpp8 [7,6,5,4,3,2,1,0]
+    body.extend([vop1(0x001, 5, 0xFA), (0x140 << 8) | (1 << 19) | (0xF << 24) | (0xF << 28)]);
+    let reverse = (0..8u32).fold(0, |s, i| s | (7 - i) << (3 * i));
+    body.extend([vop1(0x001, 6, 0xE9), reverse << 8]);
+    body.push(vop2(0x1A, 6, int(8), 6));
+    body.push(vop2(0x1C, 5, vgpr(5), 6));
+    body.push(vop2(0x25, 4, LITERAL, 4));
+    body.push(128);
+    body.extend(store_lane(5, 4));
+    body.push(V0_ZERO);
+    let shader = build_cs(&body, 32, 0);
+    let masks = [u32::MAX, 0x8000_0001, 0x5555_5555, 0xFFFF_0000, 0x0000_0100, 0];
+    let cases: Vec<[u32; 4]> = masks.iter().map(|&m| [m, 0, 0, 0]).collect();
+    run_buffer_cases_on(&shader, &cases, &[("hardware", false)], 65, |backend, _, inp, out| {
+        let mask = inp[0];
+        for t in 0..32u32 {
+            let want = if mask >> t & 1 == 0 {
+                0
+            } else {
+                let below = (mask & ((1u32 << t) - 1)).count_ones();
+                let first = mask.trailing_zeros();
+                below | mask.count_ones() << 8 | first << 16 | first << 24
+            };
+            assert_eq!(out[1 + t as usize], want, "{backend}: EXEC {mask:#010x}, lane {t}");
+            let mirror = (t & !15) | (15 - (t & 15));
+            let rev = (t & !7) | (7 - (t & 7));
+            assert_eq!(out[33 + t as usize], mirror | rev << 8, "{backend}: lane {t}: row_mirror, dpp8");
+        }
+    });
 }

@@ -127,21 +127,25 @@ fn tables_at_zero(shader: &HostShader) -> Vec<u32> {
 }
 
 /// [`run`] on the D3D12 hosts, then on the Vulkan test host ("vulkan").
-fn run_both(shader: &Both, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+pub(super) fn run_both(shader: &Both, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
     let mut out = if d3d12_on() { run(shader, views) } else { Vec::new() };
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(vk) = Vulkan::new(shader) {
-        let words = vk
-            .dispatch(&Dispatch {
-                roots: vec![(0, Root::Constants(tables_at_zero(shader)))],
-                views,
-                samplers: &point_clamp(),
-                groups: [1, 1, 1],
-            })
-            .unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
-        out.push(("vulkan", words[0].clone()));
-    }
+    out.extend(run_vulkan(shader, views).map(|words| ("vulkan", words)));
     out
+}
+
+/// As [`run`], on the Vulkan test host alone (`None`: that backend is off or absent).
+pub(super) fn run_vulkan(shader: &Both, views: &[View]) -> Option<Vec<u32>> {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let vk = Vulkan::new(shader)?;
+    let words = vk
+        .dispatch(&Dispatch {
+            roots: vec![(0, Root::Constants(tables_at_zero(shader)))],
+            views,
+            samplers: &point_clamp(),
+            groups: [1, 1, 1],
+        })
+        .unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+    Some(words[0].clone())
 }
 
 /// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the

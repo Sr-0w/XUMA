@@ -4,7 +4,8 @@
 //! on the host GPU and WARP.
 
 use super::host::{Stride, View};
-use super::waterfall_tests::run;
+use super::vkhost_tests::{Both, both, d3d12_on};
+use super::waterfall_tests::{run, run_both, run_vulkan};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -104,6 +105,11 @@ const STORE: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// [`build`] for the D3D12 host and for vkback ([`both`]); the program must translate.
+fn build_both(words: &[u32], srv: (u8, u32)) -> Both {
+    both(|| build(words, srv).expect("translates"))
+}
+
 /// `GetDimensions` of a texture as the console compiler expands it, from
 /// the descriptor in s[8:15]: width in s4, height in s5, base level in s6.
 const SIZES: &[u32] = &[
@@ -145,14 +151,14 @@ const COUNT: &[u32] = &[
 #[test]
 fn the_size_of_a_heap_texture_nothing_reads() {
     let words = [TABLE, FROM_HEAP, SIZES, STORE].concat();
-    let shader = build(&words, (8, 0)).expect("translates");
+    let shader = build_both(&words, (8, 0));
     let (one, texels) = ([[0.0; 4]; 1], [[0.0; 4]; 15]);
     let views = [
         View::Texture(1, 1, &one),
         View::Texture(5, 3, &texels),
         View::RawUav(2),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_both(&shader, &views) {
         assert_eq!(got[..2], [5, 3], "{label}");
     }
 }
@@ -181,7 +187,7 @@ fn sizes_of_a_volume_or_an_array_stay_untranslated() {
 #[test]
 fn the_record_count_of_a_structured_buffer_nothing_reads() {
     let words = [TABLE, COUNT, STORE].concat();
-    let shader = build(&words, (4, 16)).expect("translates");
+    let shader = build_both(&words, (4, 16));
     let (data, texel) = ([0u32; 12], [[0.0; 4]; 1]);
     // The runtime makes structured views raw.
     let views = [
@@ -192,7 +198,7 @@ fn the_record_count_of_a_structured_buffer_nothing_reads() {
         View::Texture(1, 1, &texel),
         View::RawUav(2),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_both(&shader, &views) {
         assert_eq!(got[..2], [3, 0], "{label}");
     }
     // A stride of 4 or less may be a typed view's component count.
@@ -211,7 +217,7 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
         0x7E0A_0505, // v_readfirstlane_b32 s5, v5
     ];
     let words = [TABLE, COUNT, &load, STORE].concat();
-    let shader = build(&words, (4, 16)).expect("translates");
+    let shader = build_both(&words, (4, 16));
     let (mut data, texel) = ([0u32; 12], [[0.0; 4]; 1]);
     data[0] = 77;
     let views = [
@@ -222,7 +228,7 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
         View::Texture(1, 1, &texel),
         View::RawUav(2),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_both(&shader, &views) {
         assert_eq!(got[..2], [3, 77], "{label}");
     }
 }
@@ -251,16 +257,17 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
         ];
         build(&[TABLE, &words, STORE].concat(), (8, 0))
     };
+    let program_both = |store: [u32; 2], value: u32| both(|| program(store, value).expect("translates"));
     // image_store v3, v[0:1], s[8:15] dmask:0x1 2D, with and without d16
     for store in [[0xF020_1108, 0x0002_0300], [0xF020_1108, 0x8002_0300]] {
-        let shader = program(store, 0x7E06_0289).expect("translates"); // v3 = 9
+        let shader = program_both(store, 0x7E06_0289); // v3 = 9
         let texel = [[0.0; 4]; 1];
         let views = [
             View::UintTextureUav(1, 1),
             View::Texture(1, 1, &texel),
             View::RawUav(2),
         ];
-        for (label, got) in run(&shader, &views) {
+        for (label, got) in run_both(&shader, &views) {
             assert_eq!(got[0], 10, "{label}");
         }
     }
@@ -284,7 +291,7 @@ fn a_buffer_loaded_past_the_cache_is_coherent() {
             0x7E08_0503, // v_readfirstlane_b32 s4, v3
             0xBE85_0380, // s_mov_b32 s5, 0
         ];
-        build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates")
+        both(|| build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates"))
     };
     let (plain, coherent) = (program(0xE030_0008), program(0xE030_C008));
     // the annotations of the store's and the load's handles
@@ -296,7 +303,7 @@ fn a_buffer_loaded_past_the_cache_is_coherent() {
         View::RawUav(3),
     ];
     for shader in [&plain, &coherent] {
-        for (label, got) in run(shader, &views) {
+        for (label, got) in run_both(shader, &views) {
             assert_eq!(got[..3], [11, 0, 11], "{label}");
         }
     }
@@ -342,8 +349,19 @@ fn a_picked_buffer_is_read_at_its_raw_twin() {
         super::shader::RAW_VIEWS_HERE.set(Some(first));
         let shader = build(&program(at), (8, 0)).expect("translates");
         super::shader::RAW_VIEWS_HERE.set(None);
-        for (label, got) in run(&shader, &views(first != 0)) {
-            assert_eq!(got[..2], [0, expected], "{label}: twins from {first}, byte {at}");
+        if d3d12_on() {
+            for (label, got) in run(&shader, &views(first != 0)) {
+                assert_eq!(got[..2], [0, expected], "{label}: twins from {first}, byte {at}");
+            }
+        }
+    }
+    // vkback: every buffer's twin is the host's raw view of the same buffer, at `RAW_TWIN + slot`
+    // (`descjob`), so the picked buffer's own bytes are read; past the views the slot's twin is
+    // null and reads zeros (the null slot the translator clamps to is far above).
+    for (at, expected) in [(32, 2), (32 * 1000, 0)] {
+        let shader = both(|| build(&program(at), (8, 0)).expect("translates"));
+        if let Some(got) = run_vulkan(&shader, &views(false)) {
+            assert_eq!(got[..2], [0, expected], "vulkan: byte {at}");
         }
     }
 }
@@ -367,7 +385,15 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     super::shader::RAW_VIEWS_HERE.set(None);
     let other = || View::Texture(1, 1, &texel);
     let views = [raw(&title), other(), other(), other(), raw(&twin), other(), View::RawUav(2)];
-    for (label, got) in run(&shader, &views) {
-        assert_eq!(got[..2], [0, 6], "{label}");
+    if d3d12_on() {
+        for (label, got) in run(&shader, &views) {
+            assert_eq!(got[..2], [0, 6], "{label}");
+        }
+    }
+    // vkback: the twin is the host's raw view of the table's buffer itself.
+    let shader = both(|| build(&words, (4, 0)).expect("translates"));
+    let views = [raw(&title), other(), View::RawUav(2)];
+    if let Some(got) = run_vulkan(&shader, &views) {
+        assert_eq!(got[..2], [0, 2], "vulkan");
     }
 }

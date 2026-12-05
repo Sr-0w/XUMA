@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::host::{Draw, Host, Root};
+use super::vkhost_tests::{Backends, Refused, Vulkan, both};
 use super::{HostShader, RootType, translate};
 
 const RS: &str = "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), \
@@ -997,13 +998,6 @@ fn float_semantics_are_the_consoles() {
         eprintln!("no console compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
-        Ok(host) => host,
-        Err(e) => {
-            eprintln!("no SM 6.6 device ({e}); skipped");
-            return;
-        }
-    };
     let dir = std::env::temp_dir().join(format!("boxon-float-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = r#"[RootSignature(RS)] [numthreads(4, 1, 1)]
@@ -1018,8 +1012,8 @@ fn float_semantics_are_the_consoles() {
                     : i == 2 ? k.w - 3.14159274 : k.w + 1.57079637;
             outb.Store(64 + 4 * i, asuint(i == 3 ? cos(r) : sin(r)));
         }"#;
-    let cs = translate(&compile(&console, &dir, src, "cs", "cs_6_5")).unwrap();
-    let (root, pso) = host.compute_pipeline(&cs).unwrap();
+    let console_cs = compile(&console, &dir, src, "cs", "cs_6_5");
+    let cs = both(|| translate(&console_cs).unwrap());
     // 1e30, NaN, 3.5, 0.
     let k = [1e30f32.to_bits(), 0x7FC0_0000, 3.5f32.to_bits(), 0];
     let views = [
@@ -1031,46 +1025,46 @@ fn float_semantics_are_the_consoles() {
         View::RawUav(20),
         View::TextureUav(1, 1),
     ];
-    let out = host
-        .dispatch(
-            &root,
-            &pso,
-            &Dispatch {
-                roots: vec![(0, Root::Constants(user_data(&cs, &k)))],
-                views: &views,
-                samplers: &[],
-                groups: [1, 1, 1],
-            },
-        )
-        .unwrap();
+    let ran = Backends::on(&cs, &[("hardware", false)], Refused::Fails).each(&Dispatch {
+        roots: vec![(0, Root::Constants(user_data(&cs, &k)))],
+        views: &views,
+        samplers: &[],
+        groups: [1, 1, 1],
+    });
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(
-        out[0][..16],
-        [
-            0x7FFF_FFFF,
-            0x8000_0000,
-            0,
-            3, // int
-            u32::MAX,
-            0,
-            0,
-            3, // uint
-            0,
-            0,
-            0,
-            0, // x * 0, NaN included
-            0x3F7F_FFFF,
-            0.5f32.to_bits(),
-            0x3F7F_FFFF,
-            0.75f32.to_bits(), // frac
-        ]
-    );
-    // sin(pi), sin(-pi) and cos(pi/2): the compiler turns radians into
-    // exactly 0.5, -0.5 and 0.25 turns.
-    assert_eq!([out[0][16], out[0][18], out[0][19]], [0, 0, 0]);
-    // An ordinary angle is untouched: sin(1 rad).
-    let one = f32::from_bits(out[0][17]);
-    assert!((one - 0.841_470_96).abs() < 1e-4, "{one}");
+    if ran.is_empty() {
+        eprintln!("no SM 6.6 device or Vulkan host; skipped");
+    }
+    for (label, out) in ran {
+        assert_eq!(
+            out[0][..16],
+            [
+                0x7FFF_FFFF,
+                0x8000_0000,
+                0,
+                3, // int
+                u32::MAX,
+                0,
+                0,
+                3, // uint
+                0,
+                0,
+                0,
+                0, // x * 0, NaN included
+                0x3F7F_FFFF,
+                0.5f32.to_bits(),
+                0x3F7F_FFFF,
+                0.75f32.to_bits(), // frac
+            ],
+            "{label}"
+        );
+        // sin(pi), sin(-pi) and cos(pi/2): the compiler turns radians into
+        // exactly 0.5, -0.5 and 0.25 turns.
+        assert_eq!([out[0][16], out[0][18], out[0][19]], [0, 0, 0], "{label}");
+        // An ordinary angle is untouched: sin(1 rad).
+        let one = f32::from_bits(out[0][17]);
+        assert!((one - 0.841_470_96).abs() < 1e-4, "{label}: {one}");
+    }
 }
 
 /// Equal bits, both zero (the console's legacy multiply gives +0 where PC
@@ -1204,6 +1198,9 @@ fn translated_compute_matches_pc() {
                 continue;
             }
         };
+        // The same container translated with vkback's conventions, run on the Vulkan test host
+        // and compared with the PC program on D3D12 as ours is.
+        let cs_both = both(|| translate(&console_cs).unwrap_or_else(|e| panic!("{name}: {e}")));
         if let Ok(out) = crate::env_var("BOXON_EMIT_DUMP") {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.cs.dxil"), &cs_c.dxil).unwrap();
@@ -1246,6 +1243,19 @@ fn translated_compute_matches_pc() {
             continue;
         }
         let ours = ours.unwrap();
+        let vulkan = {
+            let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            Vulkan::new(&cs_both).map(|vk| {
+                let mut roots = vec![(0, Root::Constants(user_data(&cs_both, &k)))];
+                let mut root_views: Vec<(u8, bool)> = cs_both.root_cbvs.iter().map(|&s| (s, false)).collect();
+                root_views.extend(cs_both.root_srvs.iter().map(|&s| (s, true)));
+                root_views.sort_unstable();
+                for (n, (_, srv)) in root_views.into_iter().enumerate() {
+                    roots.push((1 + n as u32, Root::View { srv, data: if srv { root_srv.clone() } else { root_cbv.clone() } }));
+                }
+                vk.dispatch(&dispatch(roots)).unwrap_or_else(|e| panic!("{name}: vulkan: {e}"))
+            })
+        };
         let cs_p = compile(&pc, &dir, src, "cs", "cs_6_5");
         // SAFETY: the PC container carries its root signature.
         let root_p: ID3D12RootSignature =
@@ -1279,19 +1289,21 @@ fn translated_compute_matches_pc() {
                 ]),
             )
             .unwrap();
-        let mismatch = ours
-            .iter()
-            .flatten()
-            .zip(theirs.iter().flatten())
-            .enumerate()
-            .find(|(_, (a, b))| !close(**a, **b));
-        match mismatch {
-            None => eprintln!("{name}: equal"),
-            Some((at, (a, b))) => failures.push(format!(
-                "{name}: word {at}: {a:#x} ({}) vs {b:#x} ({})",
-                f32::from_bits(*a),
-                f32::from_bits(*b)
-            )),
+        for (label, ours) in std::iter::once(("d3d12", &ours)).chain(vulkan.as_ref().map(|v| ("vulkan", v))) {
+            let mismatch = ours
+                .iter()
+                .flatten()
+                .zip(theirs.iter().flatten())
+                .enumerate()
+                .find(|(_, (a, b))| !close(**a, **b));
+            match mismatch {
+                None => eprintln!("{name} ({label}): equal"),
+                Some((at, (a, b))) => failures.push(format!(
+                    "{name} ({label}): word {at}: {a:#x} ({}) vs {b:#x} ({})",
+                    f32::from_bits(*a),
+                    f32::from_bits(*b)
+                )),
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

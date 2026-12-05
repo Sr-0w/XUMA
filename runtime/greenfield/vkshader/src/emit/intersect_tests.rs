@@ -17,6 +17,7 @@
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::lower::intersect::TEST_MEMORY;
+use super::vkhost_tests::{Backends, Refused, Vulkan, both, d3d12_on};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -501,12 +502,44 @@ impl Drop for Memory {
     }
 }
 
-/// Runs every batch on the hardware adapter and WARP and compares with
-/// the reference. `pointers` is what node pointers count from, in bytes
-/// before the first node.
-fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
-    let (shader, res) = build(wide, descriptor).expect("the program lowers");
-    assert_eq!(res.bvh.len(), 1);
+/// Where the nodes are, and how the program names them.
+#[derive(Clone, Copy)]
+enum Place {
+    /// In a buffer of the host's, the table's descriptor; pointers from the buffer's start.
+    Table,
+    /// In title memory at a base: one descriptor for all of memory (sorted boxes), the
+    /// structure's address folded into a 64-bit pointer.
+    Whole,
+    /// In title memory at a base: the structure's address in the descriptor (in 256-byte
+    /// units, 40 bits), a 32-bit pointer from there.
+    Descriptor,
+}
+
+impl Place {
+    /// The descriptor of the nodes at `base` (where the buffer starts), and what node pointers
+    /// count from (bytes before the first node).
+    fn at(self, base: u64, sort: bool) -> (Descriptor, u64) {
+        let structure = base + u64::from(NODES);
+        match self {
+            Place::Table => (Descriptor::Table, u64::from(NODES)),
+            Place::Whole => (WHOLE, structure),
+            Place::Descriptor => (
+                Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32 | if sort { bvh::BOX_SORT } else { 0 }),
+                0,
+            ),
+        }
+    }
+}
+
+/// Where the Vulkan test host's title window holds the buffer of a [`Place`] in title memory
+/// (on 256 bytes, inside the window).
+const VULKAN_BASE: u64 = 0x10_0000;
+
+/// Runs every batch on the hardware adapter and WARP and compares with the reference: the nodes
+/// at `base` (title memory under the tests' stand-in `TEST_MEMORY`). Then on the Vulkan test
+/// host, where title memory is the title window: the buffer is also written there at
+/// [`VULKAN_BASE`] and the program reads it by address as a run's do (no stand-in).
+fn run(wide: bool, place: Place, base: u64, sort: bool) {
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
     // proves little.
@@ -543,57 +576,71 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
             .any(|c| expected(&scene, c, true) != expected(&scene, c, false)),
         "no case tells sorted from unsorted"
     );
+    let check = |label: &str, b: usize, batch: &[Case], out: &[u32]| {
+        for t in 0..THREADS as usize {
+            let case = batch.get(t).copied().flatten();
+            let want = match batch.get(t) {
+                Some(c) => expected(&scene, c, sort),
+                // A thread past the batch: its record is zeros, so it
+                // is masked out.
+                None => BEFORE,
+            };
+            let got = &out[4 * t..4 * t + 4];
+            assert_eq!(
+                got,
+                want,
+                "{label}, batch {b} thread {t}: {case:x?}\n got {:x?} = {:?}\nwant {:x?} = {:?}",
+                got,
+                got.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(),
+                want,
+                want.map(f32::from_bits),
+            );
+        }
+    };
+    fn dispatch<'a>(views: &'a [View<'a>]) -> Dispatch<'a> {
+        Dispatch { roots: vec![(0, Root::Constants(vec![0; 5]))], views, samplers: &[], groups: [1, 1, 1] }
+    }
+    let mut ran = 0;
+    if d3d12_on() {
+        let (descriptor, pointers) = place.at(base, sort);
+        let _memory = (!matches!(place, Place::Table)).then(|| Memory::at(base));
+        let (shader, res) = build(wide, descriptor).expect("the program lowers");
+        assert_eq!(res.bvh.len(), 1);
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            for (b, batch) in batches.iter().enumerate() {
+                let data = buffer(&scene, batch, pointers);
+                let views = [View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(4 * THREADS)];
+                let out = host
+                    .dispatch(&root, &pso, &dispatch(&views))
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                check(label, b, batch, &out[0]);
+            }
+            ran += 1;
+        }
+    }
+    let at = if matches!(place, Place::Table) { 0 } else { VULKAN_BASE };
+    let (descriptor, pointers) = place.at(at, sort);
+    let shader = both(|| build(wide, descriptor).expect("the program lowers").0);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = host
-            .compute_pipeline(&shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+    if let Some(vk) = Vulkan::new(&shader) {
         for (b, batch) in batches.iter().enumerate() {
             let data = buffer(&scene, batch, pointers);
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants(vec![0; 5]))],
-                        views: &[
-                            View::Buffer {
-                                data: &data,
-                                stride: Stride::Raw,
-                            },
-                            View::RawUav(4 * THREADS),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            for t in 0..THREADS as usize {
-                let case = batch.get(t).copied().flatten();
-                let want = match batch.get(t) {
-                    Some(c) => expected(&scene, c, sort),
-                    // A thread past the batch: its record is zeros, so it
-                    // is masked out.
-                    None => BEFORE,
-                };
-                let got = &out[0][4 * t..4 * t + 4];
-                assert_eq!(
-                    got,
-                    want,
-                    "{label}, batch {b} thread {t}: {case:x?}\n got {:x?} = {:?}\nwant {:x?} = {:?}",
-                    got,
-                    got.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(),
-                    want,
-                    want.map(f32::from_bits),
-                );
-            }
+            let memory: &[(u64, &[u32])] = if at == 0 { &[] } else { &[(at, &data)] };
+            let views = [View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(4 * THREADS)];
+            let out = vk.dispatch_at(&dispatch(&views), memory, 0).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+            check("vulkan", b, batch, &out[0]);
         }
         ran += 1;
     }
@@ -603,7 +650,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
 #[test]
 fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     // Pointers count from the buffer's start.
-    run(true, Descriptor::Table, u64::from(NODES), true);
+    run(true, Place::Table, 0, true);
     assert_eq!(
         build(true, Descriptor::Table).unwrap().1.bvh[0].1,
         BvhNodes::Resource
@@ -612,7 +659,7 @@ fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
 
 #[test]
 fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
-    run(false, Descriptor::Table, u64::from(NODES), true);
+    run(false, Place::Table, 0, true);
 }
 
 /// Where the tests' title memory puts the buffer: past 4 GiB, on 256 bytes.
@@ -622,26 +669,18 @@ const BASE: u64 = 0x12_3456_7800;
 fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's way: one descriptor for all of memory, the structure's
     // address folded into a 64-bit pointer.
-    let _memory = Memory::at(BASE);
-    run(true, WHOLE, BASE + u64::from(NODES), true);
+    run(true, Place::Whole, BASE, true);
 }
 
 #[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
-    // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with
-    // an address past 2^40 bytes, and without box sorting.
+    // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here (D3D12)
+    // with an address past 2^40 bytes, and without box sorting.
     let base = 0x312_3456_7800u64;
-    let structure = base + u64::from(NODES);
-    let _memory = Memory::at(base);
-    let descriptor = Descriptor::Numbers((structure >> 8) as u32, (structure >> 40) as u32);
-    run(false, descriptor, 0, false);
+    run(false, Place::Descriptor, base, false);
     // And sorted.
-    let descriptor = Descriptor::Numbers(
-        (structure >> 8) as u32,
-        (structure >> 40) as u32 | bvh::BOX_SORT,
-    );
-    run(false, descriptor, 0, true);
+    run(false, Place::Descriptor, base, true);
 }
 
 #[test]
@@ -727,7 +766,7 @@ fn a_picked_views_address_comes_from_the_hosts_table() {
         0x8003_0115, // buffer_store_dwordx2 v[1:2], v21, s[12:15], 0 offen
         0xBF81_0000, // s_endpgm
     ];
-    let (shader, _) = build_compute_shader(&native(&words)).expect("the program lowers");
+    let shader = both(|| build_compute_shader(&native(&words)).expect("the program lowers").0);
     assert!(shader.root_srvs.contains(&SLOT_STRIDES), "{:?}", shader.root_srvs);
     assert!(
         !shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_VIEW_ADDRESS)),
@@ -738,45 +777,21 @@ fn a_picked_views_address_comes_from_the_hosts_table() {
     // Slot 2, the one picked; slot 0 as a decoy.
     table[at..at + 2].copy_from_slice(&[0xdead_0000, 0xdd]);
     table[at + 4..at + 6].copy_from_slice(&[0x1234_5600, 0x42]);
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut ran = 0;
-    for (label, warp) in [("hardware", false), ("warp", true)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = host
-            .compute_pipeline(&shader)
-            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
-        let decoy = [7u32; 4];
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    // s0: the picked view's place in the table (slot 2).
-                    roots: vec![
-                        (0, Root::Constants(vec![2, 0, 0, 0, 0])),
-                        (1, Root::View { srv: true, data: table.clone() }),
-                    ],
-                    views: &[
-                        View::Buffer { data: &decoy, stride: Stride::Raw },
-                        View::RawUav(8 * THREADS),
-                        View::Buffer { data: &decoy, stride: Stride::Raw },
-                    ],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+    let decoy = [7u32; 4];
+    let backends = Backends::new(&shader);
+    let ran = backends.each(&Dispatch {
+        // s0: the picked view's place in the table (slot 2).
+        roots: vec![(0, Root::Constants(vec![2, 0, 0, 0, 0])), (1, Root::View { srv: true, data: table.clone() })],
+        views: &[View::Buffer { data: &decoy, stride: Stride::Raw }, View::RawUav(8 * THREADS), View::Buffer { data: &decoy, stride: Stride::Raw }],
+        samplers: &[],
+        groups: [1, 1, 1],
+    });
+    for (label, out) in &ran {
         for t in 0..THREADS as usize {
             assert_eq!(out[0][2 * t..2 * t + 2], [0x1234_5600, 0x42], "{label} thread {t}");
         }
-        ran += 1;
     }
-    assert!(ran > 0, "no SM 6.6 device available");
+    assert!(!ran.is_empty(), "no SM 6.6 device available");
 }
 
 /// A register that holds a lane mask on one path and a number on the other
@@ -812,50 +827,30 @@ fn mask_operations_on_a_joined_number_give_the_number() {
         Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, lower::MASK_ELSEWHERE),
         other => panic!("{:?}", other.map(|_| ())),
     }
-    let (shader, _) = lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words)))
-        .expect("the program lowers");
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let shader = both(|| lower::with_mask_ops_on_numbers(|| build_compute_shader(&native(&words))).expect("the program lowers").0);
     // The hardware device only: the program declares the console's 32
     // lanes (its wave operations), which WARP does not take.
+    let backends = Backends::on(&shader, &[("hardware", false)], Refused::Skipped);
+    let unused = [0u32; 4];
     let mut ran = 0;
-    for (label, warp) in [("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {label} device; skipped");
-            continue;
-        };
-        let (root, pso) = match host.compute_pipeline(&shader) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("the {label} device does not take this program (waves of 64?): {e}; not run");
-                continue;
-            }
-        };
-        let unused = [0u32; 4];
-        for (constants, want) in [
-            // The mask's path: lanes 0-23 as the number.
-            ([0, 0x1234_5678, 0x0100_0000], 0x01FF_00FF),
-            // The number's path.
-            ([1, 0x1234_5678, 0x0100_0000], 0x0134_0079),
-        ] {
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &Dispatch {
-                        roots: vec![(0, Root::Constants([&constants[..], &[0, 0]].concat()))],
-                        views: &[View::Buffer { data: &unused, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
-                        samplers: &[],
-                        groups: [1, 1, 1],
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+    for (constants, want) in [
+        // The mask's path: lanes 0-23 as the number.
+        ([0, 0x1234_5678, 0x0100_0000], 0x01FF_00FF),
+        // The number's path.
+        ([1, 0x1234_5678, 0x0100_0000], 0x0134_0079),
+    ] {
+        let out = backends.each(&Dispatch {
+            roots: vec![(0, Root::Constants([&constants[..], &[0, 0]].concat()))],
+            views: &[View::Buffer { data: &unused, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        });
+        for (label, out) in &out {
             for t in 0..THREADS as usize {
                 assert_eq!(out[0][t], want, "{label} {constants:x?} thread {t}");
             }
         }
-        ran += 1;
+        ran += out.len();
     }
     if ran == 0 {
         eprintln!("not run on a device; lowered only");

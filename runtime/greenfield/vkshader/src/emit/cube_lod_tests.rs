@@ -1,7 +1,8 @@
 //! Cube samples with gradients select their level by the footprint.
 
-use super::host::{Dispatch, Host, Root, View};
+use super::host::{Dispatch, Root, View};
 use super::intersect_tests::build_compute_shader;
+use super::vkhost_tests::{Backends, Refused, both};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -92,7 +93,7 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         }),
         code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
     };
-    let (shader, _) = build_compute_shader(&native).unwrap();
+    let shader = both(|| build_compute_shader(&native).unwrap().0);
     let texels: Vec<_> = (0..6)
         .flat_map(|_| {
             (0..MIPS).flat_map(|mip| std::iter::repeat_n([f32::from(mip); 4], (SIZE >> mip).pow(2)))
@@ -107,30 +108,14 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         MaxAnisotropy: 1,
         ..Default::default()
     };
-    for (name, warp) in [("WARP", true), ("hardware", false)] {
-        let Ok(host) = Host::new(warp) else {
-            eprintln!("no SM 6.6 {name} device; skipped");
-            continue;
-        };
-        let (root, pso) = host.compute_pipeline(&shader).unwrap();
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(
-                        0,
-                        Root::Constants(vec![0; shader.user_data_dwords() as usize]),
-                    )],
-                    views: &[
-                        View::Cube(SIZE as u32, MIPS, &texels),
-                        View::RawUav(cases.len() as u32),
-                    ],
-                    samplers: &[sampler],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap();
+    let backends = Backends::on(&shader, &[("WARP", true), ("hardware", false)], Refused::Fails);
+    let ran = backends.each(&Dispatch {
+        roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+        views: &[View::Cube(SIZE as u32, MIPS, &texels), View::RawUav(cases.len() as u32)],
+        samplers: &[sampler],
+        groups: [1, 1, 1],
+    });
+    for (name, out) in ran {
         let levels: Vec<_> = out[0].iter().copied().map(f32::from_bits).collect();
         let expected = cases.map(|(_, _, _, mip)| mip);
         assert_eq!(levels.as_slice(), expected, "{name}");

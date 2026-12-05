@@ -1,6 +1,7 @@
 //! Synthetic row permutations on hosts supporting waves of at least 32 lanes.
 
 use super::host::{Dispatch, Host, Root, View};
+use super::vkhost_tests::{Vulkan, both, d3d12_on, host_wave};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -147,7 +148,7 @@ fn permlane_rows_and_inactive_sources() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
-    for (backend, warp) in [("hardware", false), ("WARP", true)] {
+    for (backend, warp) in [("hardware", false), ("WARP", true)].into_iter().filter(|_| d3d12_on()) {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {backend}; skipped");
             continue;
@@ -190,14 +191,8 @@ fn permlane_rows_and_inactive_sources() {
                             .expect("lower permlane");
                             let (root, pso) =
                                 host.compute_pipeline(&shader).expect("permlane pipeline");
-                            for selectors in [
-                                [0x7654_3210u32, 0xFEDC_BA98], // identity
-                                [0x89AB_CDEF, 0x0123_4567],    // reverse
-                                [0, 0],                        // broadcast lane 0
-                                [u32::MAX, u32::MAX],          // broadcast lane 15
-                                [0xF10E_2D3C, 0x4B5A_6978],    // arbitrary; both selector words
-                            ] {
-                                for mask in [u32::MAX, 0x5555_5555, 0xFFFF_0000, 1, 0] {
+                            for selectors in SELECTORS {
+                                for mask in MASKS {
                                     let constants = [selectors[0], selectors[1], mask, mask];
                                     let mut ud = vec![0; shader.user_data_dwords() as usize];
                                     for u in &shader.user_data {
@@ -219,28 +214,7 @@ fn permlane_rows_and_inactive_sources() {
                                             },
                                         )
                                         .expect("dispatch permlane");
-                                    for t in 0..THREADS {
-                                        let pos = t % 16;
-                                        let packed =
-                                            u64::from(selectors[0]) | u64::from(selectors[1]) << 32;
-                                        let pick = (packed >> (4 * pos)) as u32 & 15;
-                                        let src = ((t & !15) ^ if cross { 16 } else { 0 }) | pick;
-                                        let old = if alias { BASE + t } else { OLD };
-                                        let want = if mask >> (t % 32) & 1 == 0 {
-                                            old
-                                        } else if fi || mask >> (src % 32) & 1 != 0 {
-                                            BASE + src
-                                        } else if bc {
-                                            0
-                                        } else {
-                                            old
-                                        };
-                                        let got = out[0][t as usize];
-                                        assert_eq!(
-                                            got, want,
-                                            "{backend} wave64={wave64} cross={cross} fi={fi} bc={bc} alias={alias} selectors={selectors:x?} mask={mask:x} lane={t}"
-                                        );
-                                    }
+                                    check(backend, &out[0], [wave64, cross, fi, bc, alias], selectors, mask);
                                 }
                             }
                         }
@@ -250,7 +224,71 @@ fn permlane_rows_and_inactive_sources() {
         }
         eprintln!("permlane: all row and EXEC cases passed on {backend}");
     }
+    // The Vulkan test host: lowered with vkback's conventions (host waves of 64, the pipeline at
+    // the console's wave size).
+    let flags = [false, true];
+    for wave64 in flags {
+        for cross in flags {
+            for fi in flags {
+                for bc in flags {
+                    for alias in flags {
+                        let shader = both(|| lowered(&native(cross, fi, bc, alias, wave64), host_wave(64)).expect("lower permlane"));
+                        let Some(vk) = Vulkan::new(&shader) else {
+                            break;
+                        };
+                        for selectors in SELECTORS {
+                            for mask in MASKS {
+                                let constants = [selectors[0], selectors[1], mask, mask];
+                                let mut ud = vec![0; shader.user_data_dwords() as usize];
+                                for u in &shader.user_data {
+                                    ud[u.index as usize] = if u.root == RootType::Constants { constants[u.dword as usize] } else { 0 };
+                                }
+                                let out = vk
+                                    .dispatch(&Dispatch { roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(THREADS)], samplers: &[], groups: [1, 1, 1] })
+                                    .unwrap_or_else(|e| panic!("vulkan: dispatch permlane: {e}"));
+                                check("vulkan", &out[0], [wave64, cross, fi, bc, alias], selectors, mask);
+                            }
+                        }
+                        ran += 1;
+                    }
+                }
+            }
+        }
+    }
     if ran == 0 {
         eprintln!("no SM 6.6 device with 32-lane rows; GPU checks skipped");
+    }
+}
+
+const SELECTORS: [[u32; 2]; 5] = [
+    [0x7654_3210, 0xFEDC_BA98], // identity
+    [0x89AB_CDEF, 0x0123_4567], // reverse
+    [0, 0],                     // broadcast lane 0
+    [u32::MAX, u32::MAX],       // broadcast lane 15
+    [0xF10E_2D3C, 0x4B5A_6978], // arbitrary; both selector words
+];
+const MASKS: [u32; 5] = [u32::MAX, 0x5555_5555, 0xFFFF_0000, 1, 0];
+
+/// What each thread stores, as RDNA2 runs `v_permlane[x]16_b32` (`flags`: wave64, cross, fi, bc,
+/// alias; EXEC is `mask` in each 32-lane half).
+fn check(backend: &str, out: &[u32], flags: [bool; 5], selectors: [u32; 2], mask: u32) {
+    let [wave64, cross, fi, bc, alias] = flags;
+    for t in 0..THREADS {
+        let pos = t % 16;
+        let packed = u64::from(selectors[0]) | u64::from(selectors[1]) << 32;
+        let pick = (packed >> (4 * pos)) as u32 & 15;
+        let src = ((t & !15) ^ if cross { 16 } else { 0 }) | pick;
+        let old = if alias { BASE + t } else { OLD };
+        let want = if mask >> (t % 32) & 1 == 0 {
+            old
+        } else if fi || mask >> (src % 32) & 1 != 0 {
+            BASE + src
+        } else if bc {
+            0
+        } else {
+            old
+        };
+        let got = out[t as usize];
+        assert_eq!(got, want, "{backend} wave64={wave64} cross={cross} fi={fi} bc={bc} alias={alias} selectors={selectors:x?} mask={mask:x} lane={t}");
     }
 }
