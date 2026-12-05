@@ -83,9 +83,12 @@ pub(crate) fn unbound_reads(present: u64, pages: &[u64]) -> Option<String> {
 pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bool, writer: impl Fn(u64) -> Option<String>) -> Option<String> {
     static SEEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
     static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LAST: AtomicU64 = AtomicU64::new(0);
     if pages.is_empty() {
         return None;
     }
+    // Every 300 presents a line with the totals, so an empty class is a measured zero.
+    let periodic = present / 300 != LAST.swap(present / 300, Relaxed);
     let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
     let mut shown = Vec::new();
     for &p in pages {
@@ -100,7 +103,7 @@ pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bo
             shown.push(format!("{a:#x}{}{}{by}", if cpu_space { " cpu-space" } else { "" }, if unmapped { format!(" UNMAPPED [{kind}]") } else { String::new() }));
         }
     }
-    if shown.is_empty() {
+    if shown.is_empty() && !periodic {
         return None;
     }
     Some(format!(
