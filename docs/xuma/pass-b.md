@@ -85,3 +85,6 @@ before a game run.
   in direct mode running.
 * Step 2: stop sending/writing TABLE (and nulled) heap slots once the slot-read hooks are keyed by
   image instead of slot; PLACED buffers by address with a GPU shape table; then the PE heap sync goes.
+* Tests (2026-12-05): vkshader lib tests 347 passed, 0 failed, 5 ignored (release), with pass B step 1
+  and the G page marks in the tree. Full-store direct translation: 25,694 translated, the same 195
+  geometry containers refused as without it.
