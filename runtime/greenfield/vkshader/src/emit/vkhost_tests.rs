@@ -249,6 +249,15 @@ impl<'a> Backends<'a> {
     }
 
     pub(super) fn on(shader: &'a Both, devices: &[(&'static str, bool)], refused: Refused) -> Self {
+        Self::with(shader, devices, refused, devices.iter().any(|&(_, warp)| !warp))
+    }
+
+    /// As [`Backends::on`], and the Vulkan test host even when `devices` is WARP alone.
+    pub(super) fn and_vulkan(shader: &'a Both, devices: &[(&'static str, bool)], refused: Refused) -> Self {
+        Self::with(shader, devices, refused, true)
+    }
+
+    fn with(shader: &'a Both, devices: &[(&'static str, bool)], refused: Refused, vulkan: bool) -> Self {
         let one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut d3d12 = Vec::new();
         for &(label, warp) in devices.iter().filter(|_| d3d12_on()) {
@@ -265,7 +274,7 @@ impl<'a> Backends<'a> {
                 Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
             }
         }
-        let vulkan = if devices.iter().any(|&(_, warp)| !warp) { Vulkan::new(shader) } else { None };
+        let vulkan = if vulkan { Vulkan::new(shader) } else { None };
         Backends { d3d12, vulkan, _one: one }
     }
 
