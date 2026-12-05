@@ -48,50 +48,70 @@ push block and `OpConvertUToAccelerationStructureKHR` (`dxil_resources.cpp`
 **So binding a TLAS is writing its device address into the root slot of the push block:
 no descriptor set, no change in the descriptor code (pass B's area).**
 
-### 3. HLE: XboxBvhBuilder (to do, step 1)
+### 3. HLE: XboxBvhBuilder (done, step 1)
 
-`runtime/crates/boxon-hle`: a module serving `xboxbvhbuilder.dll` with the DLL's 12 C++
-exports (reference `xboxbvh.rs`), registered only with `BOXON_HW_RT=1` (and the Vulkan
-backend). With it the title's DLL is never loaded, its 52 builder programs never run (no
-`Entry::PipelineBuilder` pipelines). Each call is recorded into the title's command-list
-event stream as a new `record.rs` `Entry` (appended numbers), with the build descriptions
-(inputs, geometry descs, instance desc addresses, postbuild descs) copied at record time;
-`vicrec`/vkback `frame::decode` gets the matching `Call`. Prebuild sizes are answered on the
-title thread, as the reference does (`prebuild_info`, `told_size`: a conservative size that
-the title then allocates; the host's real size lives in the host AS).
+`boxon-hle` `vk_hle/xboxbvh.rs` serves `xboxbvhbuilder.dll` with the DLL's 12 C++ exports,
+registered only with `BOXON_HW_RT=1` on the Vulkan backend (`modules::all`). The title's DLL
+is then never loaded and its 52 builder programs never run (no `Entry::PipelineBuilder`
+pipelines). `boxon-gpu-vk` `hwrt.rs` holds the DLL's ABI structures and records:
+- `Entry::HwRtBuild` (50, a list call): one record of bytes (`encode_builds`, parsed by
+  `frame::hwrt::parse_builds`) with every build of the call, each with its console dest and
+  source, inputs, told size, the geometry descriptions as the title gave them (a null slot of
+  the array-of-pointers layout kept as kind 0xffff so `GeometryIndex` stays the title's), and
+  its postbuild requests. Copied at record time.
+- `Entry::HwRtCopy` (51): dest, source, mode.
+- Rehydrations (the shipped packed static structures) are recorded as bottom-level builds
+  from their source geometry (the reference's approach; the packed bytes are not read).
+- Prebuild and postbuild sizes: a deterministic estimate (256 + 128 bytes a primitive or
+  instance), at least 256 and a multiple of 256 (#3706). They only place the title's own
+  allocations: the host holds the structures, nothing of the title's structure memory is
+  read or written on this path.
 
-### 4. vkback: acceleration structures (to do, step 2)
+### 4. vkback: acceleration structures (done, step 2)
 
-New module `greenfield/vkback/src/hwrt.rs`, replaying the recorded calls in list order:
-- BLAS/TLAS by `vkCmdBuildAccelerationStructuresKHR`, keyed by the console destination VA;
-  host AS storage in device-local buffers accounted as derived data (size logged: pass D).
-- Inputs by device address through the title window (`umem::BIAS_REQUEST` + title address):
-  no copy of title memory, except the reference's sanitising copies (#3706): indices clamped
-  (a vertex at or past `VertexCount` -> `0,0,0`), positions not finite or farther than 1e10
-  -> NaN (inactive triangle); a geometry that cannot be given stays as an inactive one so
-  `GeometryIndex` is the title's. Meshlet index format 53 and quantised 24-bit vertices 16
-  decoded as the reference does.
-- Scratch and instance memory from a lease pool, reused after the submission's fence.
-- TLAS instances: the console instance (128 bytes, BLAS address in 256-byte units) is
-  rewritten on the GPU to `VkAccelerationStructureInstanceKHR` with the host BLAS device
-  address from a lookup table (reference `REMAP_HLSL`, ported to GLSL, compiled by glslc at
-  build time as vkback's other shaders).
-- Refits (`PERFORM_UPDATE`) only with `BOXON_HW_RT_REFIT=1` (reference default: built whole).
-- Rehydration of the shipped packed static structures: the reference rebuilds them from their
-  source geometry descriptions (`rehydrate_batched2`); same here.
-- Eviction when the title frees memory (`title_memory_freed` from the xmem free path), LRU
-  under a BLAS memory budget; a TLAS keeps the BLASes it may name until rebuilt.
-- Device: umem's `full_features` device enables `VK_KHR_acceleration_structure`,
-  `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and the features only with
-  `BOXON_HW_RT=1` and when `rtcaps` says the device has them (RX 7800 XT: yes).
+`greenfield/vkback/src/hwrt.rs` (`HwRt`, made at the first build; `live.rs` runs
+`Call::HwRtBuild` / `Call::HwRtCopy` in list order; lists with them stay on the serial path:
+`liststage` sends unknown entries there):
+- Each build is planned then placed in turn (a top level's instance table names the bottom
+  levels placed before it in the same call); then recorded: the prep dispatches, a barrier,
+  the bottom-level builds, a barrier, the top-level builds, a barrier; then the postbuild
+  answers (`write_label`: the told size; serialisation: told size and 0).
+- `vkCmdBuildAccelerationStructuresKHR` goes through the tape (`tape.rs` `Op::BuildAs`,
+  `record_as_build`; `Fns::accel`), so taped lists replay it on the recording threads.
+- Host structure keyed by the console destination address; rebuilt in place when only the
+  map holds it and it is big enough, else a new one (the old one in `graves` until the
+  timeline passes and no top level holds it; its storage goes to a pool for the next).
+- Inputs (`shaders/hwrt_prep.comp`, read through the title window, `bias + title address`):
+  16/32-bit indices clamped to 32-bit ones, the title's meshlet indices (format 53) decoded,
+  positions of every vertex format the console builder takes (float32 2/3 components,
+  float16, unorm/snorm 16 and 8, 10-10-10-2) to float3 with far/non-finite -> NaN, the
+  title's quantised positions (format 16) decoded, a transform copied 16-byte aligned. AABBs
+  are read in place (8-aligned, stride a multiple of 8; otherwise an empty geometry). A
+  geometry whose format is not taken, null, or of the other type than the structure's stays
+  as an empty geometry (counted).
+- Top levels: the 64-byte D3D12 instance descriptions are copied with the bottom-level
+  console address replaced by the host one from a sorted table (binary search on the card;
+  absent: address 0, an inactive instance). The table is rebuilt only when a bottom level
+  changed (`version`), and the top level keeps the bottom levels of its table alive.
+- Scratch, prep outputs, instance copies, tables: leases from a pool, given back after the
+  submission's serial (`retire`), spare bounded (256 MiB).
+- Refits only with `BOXON_HW_RT_REFIT=1` and when the source is updatable with the same
+  primitive counts; otherwise built whole (`PERFORM_UPDATE` stripped).
+- Copies: the destination names the source's host structure (no GPU copy).
+- Device: umem's full-features device enables `VK_KHR_acceleration_structure`,
+  `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and their features only with
+  `BOXON_HW_RT=1` (`umem::hw_rt_requested`, `Memory::has_ray_tracing`).
+- Memory: the report line every window, "hardware RT: N structures X MiB (derived), leases
+  ... builds ... empty geometries ... top levels bound (missing)".
 
-### 5. Binding (to do, step 3)
+### 5. Binding (done, step 3)
 
-At a dispatch of a pipeline whose translation has `ray_queries.tlas_srvs`, vkback reads the
-console buffer descriptor (table root slot, dword), takes the console TLAS address from it,
-looks up the host TLAS and writes `vkGetAccelerationStructureDeviceAddressKHR` into the
-push-block root slot of `tlas_root_slot`. No host TLAS for that address: the address of an
-empty TLAS built once (never 0).
+`draw.rs` `push_one`: for an `s` root that is one of the translation's `tlas` rows (meta
+`ray_queries.tlas`, `shader.rs` `Translated::tlas`), the console address is the view address
+of the slot at `root_table(table_slot) + dword * 4` (`view_addr`, as user words 0x101/0x102),
+and the pushed address is the host top level's device address, or the empty top level's
+(built once at the manager's creation) when the title's is not built. The parallel recorders
+(`execpar`) send a list with such a pipeline to the serial path.
 
 ## Status
 
@@ -101,8 +121,8 @@ empty TLAS built once (never 0).
 | switch in cache keys | done: `BOXON_HW_RT`, `BOXON_HW_RT_LIFT`, `BOXON_BVH_MISS` in vkshader's `translation_fingerprint` (build.rs collects them) and boxon-gpu-vk `shader_cache` |
 | translate-dir meta `ray_queries` + `ray_queries.tsv` | done |
 | HLE builder + list records | done, a37fb3e7 (`Entry::HwRtBuild` 50, `HwRtCopy` 51; frame `hwrt.rs` parser) |
-| vkback AS manager | to do |
-| TLAS binding | to do |
+| vkback AS manager | done (compiles; not run in game) |
+| TLAS binding | done (compiles; not run in game) |
 
 ### Offline results (2026-12-05, store containers, 2682 compute)
 
@@ -118,7 +138,7 @@ empty TLAS built once (never 0).
   The partial one, a41f0b55: 9 of 12 wave-shared loops lifted, "bvh32: unrecognized live-out
   value" (a phi the analysis does not account for: it keeps the walk, by the rules).
   The three heaviest lift fully: f22a76fc (5 loops), 6d7fe774 (7), 3592426e (8).
-- dxil-probe: 50 of 50 to SPIR-V.
+- dxil-probe: 64 of 64 (the 50 lifted and the 14 that fall back) to SPIR-V.
 - RGA (`-s vulkan -c gfx1101`, the installed AMD driver): the 12 first all build; f22a76fc
   builds and its ISA has 5 `image_bvh64_intersect_ray` (the hardware node test, from
   `rayQueryProceedEXT`), in 5024 lines. Full run to redo (interrupted).
@@ -147,6 +167,30 @@ dxil-probe <out>/CS/<h>.dxil <h>.spv --push-base 0 --user-dwords N --title-base 
 C:\Tools\rga\rga.exe -s vulkan -c gfx1101 --comp <h>.spv --isa <h>.isa
 ```
 
-## How to test in game (when steps 1-3 are in)
+## What remains before an in-game test
 
-To be written with the host side.
+- Nothing blocks a first run: everything compiles, off by default.
+- Not ported from the reference (documented gaps): eviction when the title frees memory
+  (structures stay until rebuilt or replaced at the same address; memory is in the report
+  line), the per-frame BLAS budget/backlog and the BLAS memory budget with LRU, compaction
+  (a copy aliases), DRED-style markers.
+- The 14 programs that fall back (their rays miss with the switch on).
+- No vkback test runs a build on the GPU yet (the prep shader and the builds are only
+  compiled; vkback tests cover the push block and the formats).
+
+## How to test in game
+
+1. `BOXON_HW_RT=1` (with the bench save, fullscreen, as every run). First run: also
+   `BOXON_HW_RT_WHY=1` to log the loops not lifted. Shader cache: the switch is in the key,
+   so the trace programs translate again (lifted) on first use.
+2. Check in the log: "HLE XboxBvhBuilder constructed (pass E ...)", no
+   "hardware RT unavailable", and the "hardware RT:" report line (structures, builds bottom/
+   top, empty geometries, top levels bound vs missing). Missing should fall to ~0 once the
+   world is in.
+3. Look for rule-32 lines with "hardware RT" (records that do not parse, structures not made).
+4. Picture against the console video (`vmatch.py`): interiors lit, shadows of lamps and sun,
+   reflections. Compare with `BOXON_HW_RT_LIFT=0` (structures built, every ray misses) to see
+   what the lifted traversal gives.
+5. GPU profile: f22a76fc, 6d7fe774, 3592426e should drop from ~25 ms to a few ms.
+6. A device loss: run again with `BOXON_HW_RT_LIFT=0`; if it stays, it is in the structure
+   work (builds, preps), if it goes, in the lifted traversal.
