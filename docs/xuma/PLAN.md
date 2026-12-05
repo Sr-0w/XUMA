@@ -93,3 +93,10 @@ investigations unless they block the architecture or compromise its integrity.
 * No progress after three attempts or 30 minutes: stop, document, change approach.
 * Never repeat a run without a new hypothesis, change or measurement goal; no long benchmark
   campaigns per minor change; use build/bake/benchmark time for independent work.
+
+## Cost note (2026-12-05)
+Every translator change (or a new translation switch value such as `BOXON_DIRECT_DESC`,
+`BOXON_HW_RT`) re-bakes ~540k driver pipelines: ~2-2.5 h on this machine (the driver's own cache keeps
+partial progress across restarts). Group translator changes and switch variants before a
+validation run; runtime-only switches (`BOXON_DIRECT_SKIP`, `UMEM_*`, `BOXON_PAGE_HISTORY`, logs)
+reuse the cache.
