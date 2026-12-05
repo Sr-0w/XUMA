@@ -284,6 +284,9 @@ pub struct TexState {
     inval_since_fill: bool,
     /// Fills refused, put off by the budget, put off unnamed, by a full ring, retries by timer.
     pub waits: [u32; 5],
+    /// No fill can be made for its shape (`Put::Never`), or it left the write watch unfilled
+    /// (`Put::Unwatched`): it stays empty until something else changes (texture-latency.md 6).
+    pub unfillable: [u32; 2],
     /// The first page's (number, generation) at the last fill, and how often it differed from the
     /// fill before (the texture was filled from other pages).
     pub backing: Option<(u64, u32)>,
@@ -565,6 +568,8 @@ impl Tracker {
             Put::Unnamed => t.waits[2] += 1,
             Put::Ring => t.waits[3] += 1,
             Put::Timer => t.waits[4] += 1,
+            Put::Never => t.unfillable[0] += 1,
+            Put::Unwatched => t.unfillable[1] += 1,
         }
     }
 
