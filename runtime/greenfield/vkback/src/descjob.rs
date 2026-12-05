@@ -167,6 +167,7 @@ impl Ctx {
         if !crate::desccheck::check_slot(binding, index, self.cnt[binding as usize]) {
             return;
         }
+        crate::note_virtual_desc(index);
         out(0, self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize], blob);
     }
 

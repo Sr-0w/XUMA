@@ -174,6 +174,18 @@ pub fn direct_entry(words: [u32; 3]) -> Option<u32> {
     (words[0] == frame::views::VIEW_TAG && words[2] >> 30 == 0 && words[1] < VIEW_ENTRIES).then_some(words[1])
 }
 
+/// Pass B diagnostic: descriptor writes at view-table entry indices (`VIEWS_AT..RAW_TWIN`, and their
+/// raw twins), since start; logged with the step-2 line.
+pub static VIRTUAL_DESC_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+pub fn note_virtual_desc(index: u32) {
+    let i = if index >= RAW_TWIN { index - RAW_TWIN } else { index };
+    if i >= VIEWS_AT && i < RAW_TWIN {
+        VIRTUAL_DESC_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, as vkshader `direct_desc`).
 pub fn direct_desc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1170,6 +1182,7 @@ impl VulkanBackend {
             return;
         }
         self.non_null_slots.insert(if index >= RAW_TWIN { index - RAW_TWIN } else { index });
+        note_virtual_desc(index);
         let (buf, off) = (self.dbuf0.buf, self.desc_off(binding, index));
         self.queue_write(buf, off, blob);
     }

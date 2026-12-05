@@ -185,8 +185,7 @@ unsafe impl Sync for SlotScanSnap<'_> {}
 #[inline]
 fn be_idx_hit_for_stage1(be: &crate::VulkanBackend, idx: u32) -> Option<Option<(crate::exact::Key, u64)>> {
     // Pass B step 2: a view-table entry's own index (virtual slot) is a slot like the title's.
-    let entry = crate::direct_skip() && (crate::VIEWS_AT..crate::RAW_TWIN).contains(&idx);
-    if idx >= be.cfg.heap_slots && !entry {
+    if !be.slot_in_arrays(idx) {
         return None;
     }
     if !be.read_hooks.contains(idx) {
@@ -453,7 +452,7 @@ impl Live {
 
     #[inline]
     fn idx_pure_for_stage1(&self, idx: u32) -> bool {
-        idx < self.be.cfg.heap_slots
+        self.be.slot_in_arrays(idx)
             && (!self.be.read_hooks.contains(idx) || self.be.slot_hook_is_clean_depth_srv(idx))
     }
 

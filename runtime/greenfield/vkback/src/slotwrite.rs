@@ -100,6 +100,13 @@ impl VulkanBackend {
         Some(((addr - s) >> 5) as u32)
     }
 
+    /// Whether a view index has descriptors: a title heap slot, or (pass B, direct descriptors) a
+    /// view-table entry's own index (`VIEWS_AT..RAW_TWIN`, below the raw twins).
+    #[inline(always)]
+    pub(crate) fn slot_in_arrays(&self, index: u32) -> bool {
+        index < self.cfg.heap_slots || (crate::direct_desc() && (crate::VIEWS_AT..crate::RAW_TWIN).contains(&index))
+    }
+
     pub(crate) fn rebuild_view_heaps(&mut self) {
         self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
         self.hot_counts.clear_view_heap();
@@ -278,7 +285,7 @@ impl VulkanBackend {
         if self.watch.is_some() || crate::envc!("VKB_WATCH_SHADER").is_ok() {
             self.slot_dbg.insert(index, format!("{:?}", view).chars().take(400).collect());
         }
-        if index >= self.cfg.heap_slots {
+        if !self.slot_in_arrays(index) {
             self.fail("slot beyond the descriptor array", || format!("{index}"));
             return Exit::Final("the slot's index is past the backend's descriptor array (cfg.heap_slots), whatever its words");
         }
@@ -646,7 +653,7 @@ impl VulkanBackend {
             Some(i) => i,
             None => self.slot_index(addr)?,
         };
-        if index >= self.cfg.heap_slots {
+        if !self.slot_in_arrays(index) {
             return None;
         }
         if self.precise && !self.direct {
@@ -768,7 +775,7 @@ impl VulkanBackend {
         len: u64,
         entry: u32,
     ) -> bool {
-        if index >= self.cfg.heap_slots
+        if !self.slot_in_arrays(index)
             || u64::from(index) >= SLOT_STRIDES_COUNT
             || self.image_slots.contains(index)
             || self.read_hooks.contains(index)
@@ -857,7 +864,7 @@ impl VulkanBackend {
             return None;
         }
         let index = fast_idx.or_else(|| self.slot_index(addr))?;
-        if index >= self.cfg.heap_slots {
+        if !self.slot_in_arrays(index) {
             return None;
         }
         let &img = self.images.get(&resource)?;
