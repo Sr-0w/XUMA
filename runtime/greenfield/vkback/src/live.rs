@@ -56,7 +56,7 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
 }
 
 /// The mark on a slot read the PE side left out (boxon-gpu-vk `record::DEDUPED`).
-const DEDUPED: u64 = 1 << 63;
+pub(crate) const DEDUPED: u64 = 1 << 63;
 
 /// A list call's arguments: inline up to 40 bytes (most calls), so a stored call is no heap
 /// allocation and a list's calls sit together in memory when it is replayed.
@@ -1131,6 +1131,7 @@ impl Live {
         for (i, with_slots) in picks {
             let c = &calls[i];
             let seq = c.seq;
+            self.be.mattrack_call();
             if self.trace.is_none() {
                 self.be.tick(seq);
                 if with_slots {

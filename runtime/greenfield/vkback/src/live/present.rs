@@ -39,6 +39,10 @@ impl Live {
         {
             (self.log)(&line);
         }
+        // `XUMA_MATTRACK`: the frame's draws to the material tracker; its line every 120 presents.
+        if let Some(line) = self.be.mattrack_present(self.stats.presents) {
+            (self.log)(&line);
+        }
         if self.stats.presents % 300 == 0 {
             for line in self.be.derived_lines() {
                 (self.log)(&line);
