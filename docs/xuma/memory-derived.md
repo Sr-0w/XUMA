@@ -22,11 +22,18 @@ consumer of the ledger's transition stream (`watch_transitions`, `take_transitio
 | `report()` | one stats line: objects by kind, changes pending, the adapter's share |
 
 Rules:
-* **What invalidates.** A transition names an address and a page. Every object registered over that
-  address, **or over that page at another address**, is invalid from the transition's `seq`. The
-  second half is what the title's page recycler needs (console-semantics.md 1): it shows a page at
-  its new address before it unmaps the old one, so an unmap-driven rule keeps an image or a
-  write-back aimed at a page that already has a new user.
+* **What invalidates.** An object stands for what its own **addresses** show (C1, C5). It is
+  invalid when, after the transitions applied together (those before the owner's position), one of
+  its addresses shows another page than at its registration, nothing any more, something where it
+  showed nothing, or a page the title freed. A page mapped again at the same address between two
+  positions is no change, and a view of the page made or removed at another address is none either.
+  (Until 2026-12-06 a page shown elsewhere invalidated the objects over it, for the title's page
+  recycler, console-semantics.md 1. The title aliases pages every frame, so images in place were
+  dropped and declined in a loop: vk149, texture-latency.md 6. What the recycler case needs is that
+  no writer of ours aims at the old address after the title stopped using it; the writers are the
+  title's own lists and our HLE writers, which hold leases, M3. One limit: a page number given to a
+  new allocation and mapped at the same address within one batch reads as unchanged; the ledger
+  reuses numbers only after 2^21 pages were allocated.)
 * **Positions.** `Transition::stream` is the number of events the title had sent at the change;
   events are numbered from 0 (boxon-gpu-vk `vklive::write*`: an event's number is the counter before
   it), so the events before a change at `S` are `0..S` and event `S` is the first one after it. A

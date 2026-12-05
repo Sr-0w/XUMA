@@ -112,6 +112,11 @@ impl VulkanBackend {
                 self.texw.deferred.insert(id);
             }
         }
+        // No texture waits behind the same ones present after present (the dirty set comes in id
+        // order and the budget cuts the list): those never filled go first, then the turn goes on
+        // from where the last refresh stopped (`texwatch::refresh_order`).
+        let unfilled: std::collections::HashSet<u64> = normal.iter().map(|n| n.0).filter(|id| self.tex_keys.get(id).is_some_and(|k| k.1 == GPU_UNFILLED)).collect();
+        crate::texwatch::refresh_order(&mut normal, self.texw.refresh_cursor, |id| unfilled.contains(&id));
         active.extend(normal);
         if active.is_empty() {
             return;
@@ -134,9 +139,13 @@ impl VulkanBackend {
                 break;
             }
             let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
+                umem::texpath::put(id, umem::texpath::Put::Unwatched);
                 self.texw.remove(id);
                 continue;
             };
+            if !is_forced {
+                self.texw.refresh_cursor = id;
+            }
             if old == GPU_UNFILLED {
                 // Its first fill was refused for now: the whole first fill again (`upload`: the
                 // provider's description, the levels held, the watch). Refused again, it keeps
@@ -152,6 +161,7 @@ impl VulkanBackend {
                     self.texw.refresh_bytes += crate::img_bytes(&img);
                     self.note("texture filled at a retry of its first fill (its memory was not all there before)", || format!("{id:#x}"));
                 } else if !self.tex_keys.contains_key(&id) {
+                    umem::texpath::put(id, umem::texpath::Put::Unwatched);
                     self.texw.remove(id);
                 }
                 continue;
@@ -238,7 +248,10 @@ impl VulkanBackend {
                         }
                         // For good: a texture filled once whose shape the pass no longer takes cannot
                         // happen by reading (the shape is the kept description's); counted if it does.
-                        Ok(fill::Prepared::Never) => self.note("texture refill refused for good (stale, no retry)", || format!("{id:#x}")),
+                        Ok(fill::Prepared::Never) => {
+                            umem::texpath::put(id, umem::texpath::Put::Never);
+                            self.note("texture refill refused for good (stale, no retry)", || format!("{id:#x}"));
+                        }
                         Err(e) => {
                             self.note("texture refill failed: a buffer could not be made (tried again later)", || format!("{id:#x}: {e}"));
                             self.texw.refused(id);

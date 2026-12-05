@@ -164,6 +164,8 @@ impl VulkanBackend {
             to_free -= img_bytes(&img) as i64;
             let key = self.tex_key_of(id);
             self.lazy.insert(id, (img.desc, key));
+            umem::texpath::gone_as(id, umem::texpath::Gone::Idle);
+            self.derived_texture_gone(id);
             let views = self.take_views(img.image);
             self.retire_image(img, views, "image let go idle while descriptors show it");
             if self.texw.watched(id) {

@@ -6,10 +6,15 @@
 //!
 //! * [`register`] snapshots each page's `(number, gen)` from the ledger.
 //! * The registry is the one consumer of the ledger's transition stream (`watch_transitions`,
-//!   `take_transitions`). A transition names an address and a page: every object registered over that
-//!   address **or over that page at another address** is invalid from the transition's `seq` on (a
-//!   page the title shows somewhere else has a new user there: console-semantics.md 1, the page
-//!   recycler's transient aliases).
+//!   `take_transitions`). An object stands for what its **addresses** show (C1, C5: the mapping
+//!   address -> page). It is invalid when, after the transitions applied together, one of its
+//!   addresses shows another page than at its registration, nothing any more, something where it
+//!   showed nothing, or a page the title freed. Not when the same page is shown again at the same
+//!   address (unmapped and mapped again between two of the owner's positions), and not when the
+//!   page gains or loses a view at another address: neither changes what the object is made from.
+//!   (Until 2026-12-06 a page shown elsewhere invalidated the objects over it, for the title's
+//!   page recycler. The title aliases pages every frame, queue-ordered page-mapping copies
+//!   included, so images in place were dropped and declined in a loop: vk149.)
 //! * Positions. A transition carries the title's stream position (`Transition::stream`: the number
 //!   of events the title had sent to the renderer at the change; events are numbered from 0, so
 //!   the events sent before a change at `S` are `0..S` and the first one after it is number `S`).
@@ -129,7 +134,6 @@ pub struct Registry {
     next: u64,
     objects: HashMap<u64, Object>,
     by_addr: HashMap<u64, Vec<u64>>,
-    by_number: HashMap<u64, Vec<u64>>,
     pending: VecDeque<Pending>,
     /// The owner's position (the number of the event it handles): every change whose stream
     /// position is not above it is applied.
@@ -229,20 +233,13 @@ impl Registry {
                 format!("{kind:?} over {ranges:x?}: {} of {} pages unknown to the ledger and to umem ({}{})", unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
             });
         }
-        if self.pending.iter().any(|p| pages.iter().any(|&(a, seen)| (p.addr <= a && a < p.addr + p.len) || matches!((p.page, seen), (Some((n, ..)), Seen::Page { number, .. }) if n == number))) {
+        if self.pending.iter().any(|p| pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
             self.stats.registered_behind += 1;
         }
         for &(addr, seen) in &pages {
             self.by_addr.entry(addr).or_default().push(id);
-            match seen {
-                Seen::Page { number, .. } => {
-                    let v = self.by_number.entry(number).or_default();
-                    if !v.contains(&id) {
-                        v.push(id);
-                    }
-                }
-                Seen::Unledgered => self.stats.unledgered_pages += 1,
-                Seen::Unknown => {}
+            if seen == Seen::Unledgered {
+                self.stats.unledgered_pages += 1;
             }
         }
         self.stats.registered[kind.index()] += 1;
@@ -257,10 +254,7 @@ impl Registry {
         if self.pending.is_empty() {
             return false;
         }
-        pages_of(ranges).any(|a| {
-            let number = ledger.shown_at(a).map(|(n, _)| n);
-            self.pending.iter().any(|p| (p.addr <= a && a < p.addr + p.len) || (number.is_some() && p.page.map(|x| x.0) == number))
-        })
+        pages_of(ranges).any(|a| self.pending.iter().any(|p| p.addr <= a && a < p.addr + p.len))
     }
 
     /// The owner is about to handle event number `position` of the title's stream: every change made
@@ -271,13 +265,15 @@ impl Registry {
         self.position = self.position.max(position);
         // In order: a change waits behind an earlier one that is not reached yet (positions never
         // decrease along the stream; one without a position, 0, goes with its predecessors).
+        let mut batch = Vec::new();
         while let Some(p) = self.pending.front().copied() {
             if p.stream > self.position {
                 break;
             }
             self.pending.pop_front();
-            self.apply(p);
+            batch.push(p);
         }
+        self.apply(&batch);
     }
 
     /// ADAPTER (module note): every change recorded so far is applied whatever its position. For
@@ -287,40 +283,65 @@ impl Registry {
     /// position.
     pub fn apply_pending(&mut self, ledger: &mut Ledger) {
         self.drain(ledger);
-        while let Some(p) = self.pending.pop_front() {
-            self.apply(p);
-        }
+        let batch: Vec<Pending> = self.pending.drain(..).collect();
+        self.apply(&batch);
     }
 
-    fn apply(&mut self, p: Pending) {
-        let mut hit: Vec<u64> = Vec::new();
-        match p.page {
-            Some((number, ..)) => {
-                if let Some(v) = self.by_addr.get(&p.addr) {
-                    hit.extend(v);
+    /// The changes of `batch` took effect together, as far as the owner is concerned (they all lie
+    /// before its position): an object is invalid if one of its addresses does not show afterwards
+    /// what it showed at the object's registration (module note).
+    fn apply(&mut self, batch: &[Pending]) {
+        if batch.is_empty() {
+            return;
+        }
+        // Per address touched: what it shows after the batch (`None`: nothing), whether that page was
+        // freed by the title, and the last change there.
+        let mut after: HashMap<u64, (Option<u64>, bool, u64, u64)> = HashMap::new();
+        let mut gone: Vec<(u64, u64, u64)> = Vec::new();
+        for p in batch {
+            match p.page {
+                Some((number, _, kind)) => {
+                    let now = match kind {
+                        ledger::TransitionKind::Shown => (Some(number), false),
+                        ledger::TransitionKind::Hidden => (None, false),
+                        ledger::TransitionKind::Freed => (Some(number), true),
+                    };
+                    after.insert(p.addr, (now.0, now.1, p.seq, p.stream));
                 }
-                if let Some(v) = self.by_number.get(&number) {
-                    hit.extend(v);
-                }
-            }
-            None => {
-                self.stats.unledgered_changes += 1;
-                // Only pages registered as unledgered: where the ledger knows the page, the ledger says.
-                for a in pages_of(&[(p.addr, p.len)]) {
-                    if let Some(v) = self.by_addr.get(&a) {
-                        hit.extend(v.iter().filter(|id| self.objects.get(id).is_some_and(|o| o.pages.iter().any(|&(pa, seen)| pa == a && seen == Seen::Unledgered))));
+                None => {
+                    self.stats.unledgered_changes += 1;
+                    // Only pages registered as unledgered: where the ledger knows the page, the ledger says.
+                    for a in pages_of(&[(p.addr, p.len)]) {
+                        if let Some(v) = self.by_addr.get(&a) {
+                            gone.extend(v.iter().filter(|id| self.objects.get(id).is_some_and(|o| o.pages.iter().any(|&(pa, seen)| pa == a && seen == Seen::Unledgered))).map(|&id| (p.seq, p.stream, id)));
+                        }
                     }
                 }
             }
         }
-        hit.sort_unstable();
-        hit.dedup();
-        for id in hit {
+        for (addr, (now, freed, seq, stream)) in after {
+            let Some(ids) = self.by_addr.get(&addr) else { continue };
+            for &id in ids {
+                let Some(seen) = self.objects.get(&id).and_then(|o| o.pages.iter().find(|p| p.0 == addr)).map(|p| p.1) else { continue };
+                let changed = match (seen, now) {
+                    (Seen::Page { number, .. }, Some(n)) => n != number || freed,
+                    (Seen::Page { .. }, None) => true,
+                    (Seen::Unknown | Seen::Unledgered, Some(_)) => true,
+                    (Seen::Unknown | Seen::Unledgered, None) => false,
+                };
+                if changed {
+                    gone.push((seq, stream, id));
+                }
+            }
+        }
+        // In the order of the transitions (an object goes at the first one that changed it).
+        gone.sort_unstable();
+        for (seq, stream, id) in gone {
             let Some(o) = self.objects.get_mut(&id) else { continue };
             if o.invalid.is_none() {
-                o.invalid = Some((p.seq, p.stream));
+                o.invalid = Some((seq, stream));
                 self.stats.invalidated[o.kind.index()] += 1;
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq: p.seq, stream: p.stream });
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream });
             }
         }
     }
@@ -336,11 +357,8 @@ impl Registry {
             crate::loud::invariant("derived: unregister of an object that is not registered", || format!("{id:?}"));
             return;
         };
-        for (addr, seen) in o.pages {
+        for (addr, _) in o.pages {
             unlink(&mut self.by_addr, addr, id.0);
-            if let Seen::Page { number, .. } = seen {
-                unlink(&mut self.by_number, number, id.0);
-            }
         }
         self.out.retain(|i| i.id != id);
     }
@@ -385,25 +403,18 @@ impl Registry {
     /// The registry's own invariants (tests): both indexes name registered objects and every object
     /// is indexed at each of its pages.
     pub fn check(&self) -> Result<(), String> {
-        for (what, map) in [("address", &self.by_addr), ("number", &self.by_number)] {
-            for (k, ids) in map {
-                if ids.is_empty() {
-                    return Err(format!("empty {what} entry {k:#x}"));
-                }
-                if let Some(id) = ids.iter().find(|id| !self.objects.contains_key(id)) {
-                    return Err(format!("{what} {k:#x} names object {id}, which is not registered"));
-                }
+        for (k, ids) in &self.by_addr {
+            if ids.is_empty() {
+                return Err(format!("empty address entry {k:#x}"));
+            }
+            if let Some(id) = ids.iter().find(|id| !self.objects.contains_key(id)) {
+                return Err(format!("address {k:#x} names object {id}, which is not registered"));
             }
         }
         for (id, o) in &self.objects {
-            for &(addr, seen) in &o.pages {
+            for &(addr, _) in &o.pages {
                 if !self.by_addr.get(&addr).is_some_and(|v| v.contains(id)) {
                     return Err(format!("object {id} not indexed at {addr:#x}"));
-                }
-                if let Seen::Page { number, .. } = seen {
-                    if !self.by_number.get(&number).is_some_and(|v| v.contains(id)) {
-                        return Err(format!("object {id} not indexed at page {number:#x}"));
-                    }
                 }
             }
         }
@@ -578,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remap_in_place_invalidates_once_at_the_first_transition() {
+    fn a_remap_to_another_page_invalidates_once() {
         let (mut l, mut r, n) = setup(2);
         let o = r.register(&mut l, Kind::InPlaceImage, &[(A, PAGE)], NONE);
         let before = l.seq();
@@ -586,24 +597,63 @@ mod tests {
         r.advance(&mut l, 0);
         let got = r.take_invalidated();
         assert_eq!(ids(&got), vec![o]);
-        assert_eq!(got[0].seq, before + 1, "the hide of the old page, not the later show");
+        assert_eq!(got[0].seq, before + 2, "the transition that left another page at the address");
     }
 
-    /// console-semantics.md 1: the page recycler shows a page at its new address before it unmaps
-    /// the old one. An object over the old address is invalid from the new view on (the page has a
-    /// new user), not only from the unmap.
+    /// The same page unmapped and mapped again at the same address, between two positions of the
+    /// owner: the address shows what the object was made from. (The ledger records a hide and a
+    /// show for every map call, whatever was there.)
     #[test]
-    fn a_page_shown_elsewhere_invalidates_the_objects_over_it() {
-        let (mut l, mut r, n) = setup(1);
-        let o = r.register(&mut l, Kind::WriteBack, &[(A, 0x1000)], NONE);
-        l.map(B, &[n[0]]).unwrap();
-        let shown = l.seq();
+    fn the_same_page_mapped_again_at_its_address_changes_nothing() {
+        let (mut l, mut r, n) = setup(2);
+        let image = r.register(&mut l, Kind::InPlaceImage, &[(A, 2 * PAGE)], NONE);
+        l.map(A, &[n[0], n[1]]).unwrap();
+        l.unmap(A + PAGE, PAGE).unwrap();
+        l.map(A + PAGE, &[n[1]]).unwrap();
         r.advance(&mut l, 0);
-        let got = r.take_invalidated();
-        assert_eq!((ids(&got), got[0].seq), (vec![o], shown));
+        assert!(r.take_invalidated().is_empty());
+        assert!(r.check_use(image, "a test"));
+        // Unmapped at one position and mapped again at a later one: gone in between.
         l.unmap(A, PAGE).unwrap();
         r.advance(&mut l, 0);
-        assert!(r.take_invalidated().is_empty(), "already invalid");
+        l.map(A, &[n[0]]).unwrap();
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![image]);
+    }
+
+    #[test]
+    fn a_page_freed_by_the_title_invalidates_the_objects_over_its_addresses() {
+        let (mut l, mut r, n) = setup(2);
+        let freed = r.register(&mut l, Kind::TextureCopy, &[(A, PAGE)], NONE);
+        let kept = r.register(&mut l, Kind::TextureCopy, &[(A + PAGE, PAGE)], NONE);
+        l.free(&[n[0]]).unwrap();
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![freed]);
+        assert!(r.is_valid(kept));
+    }
+
+    /// The title shows pages at several addresses (the page recycler's transient aliases,
+    /// console-semantics.md 1; queue-ordered page-mapping copies every frame). An object stands for
+    /// what its own address shows: a view of its page elsewhere, made or removed, leaves it valid;
+    /// it goes when its address is unmapped. (vk149: with the other rule, images in place were
+    /// dropped and declined in a loop.)
+    #[test]
+    fn a_page_shown_elsewhere_leaves_the_objects_over_it_valid() {
+        let (mut l, mut r, n) = setup(1);
+        let o = r.register(&mut l, Kind::InPlaceImage, &[(A, 0x1000)], NONE);
+        l.map(B, &[n[0]]).unwrap();
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty());
+        assert!(!r.pending_over(&mut l, &[(A, 0x1000)]));
+        l.unmap(B, PAGE).unwrap();
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty(), "the alias went: the address still shows the page");
+        l.map(B, &[n[0]]).unwrap();
+        l.unmap(A, PAGE).unwrap();
+        let hidden = l.seq();
+        r.advance(&mut l, 0);
+        let got = r.take_invalidated();
+        assert_eq!((ids(&got), got[0].seq), (vec![o], hidden));
     }
 
     #[test]
@@ -616,8 +666,8 @@ mod tests {
         l.map(B, &[n[0]]).unwrap();
         let later = r.register(&mut l, Kind::TextureCopy, &[(B, PAGE)], NONE);
         r.advance(&mut l, 0);
-        assert_eq!(ids(&r.take_invalidated()), vec![o]);
-        assert!(r.is_valid(later));
+        assert!(r.take_invalidated().is_empty());
+        assert!(r.is_valid(later) && r.is_valid(o));
         assert_eq!(r.objects[&later.0].pages[0].1, Seen::Page { number: n[0], gen: gen + 1 });
     }
 
@@ -688,7 +738,7 @@ mod tests {
         assert!(r.take_invalidated().is_empty());
         r.unregister(b);
         assert_eq!(r.len().0, 0);
-        assert!(r.by_addr.is_empty() && r.by_number.is_empty());
+        assert!(r.by_addr.is_empty());
     }
 
     #[test]
@@ -766,8 +816,9 @@ mod tests {
         assert_eq!(ids(&r.take_invalidated()), vec![first, second]);
     }
 
-    /// Random maps, unmaps and registrations against a model: an object is invalid exactly when a
-    /// transition named one of its addresses or one of its pages after its registration.
+    /// Random maps, unmaps and registrations against a model: an object is invalid exactly when,
+    /// after an operation, one of its addresses the operation touched does not show the page it
+    /// showed at the object's registration.
     #[test]
     fn random_operations_match_the_model() {
         let mut l = Ledger::new();
@@ -801,7 +852,7 @@ mod tests {
             }
             for t in l.take_transitions() {
                 for m in model.iter_mut() {
-                    if m.1.iter().any(|&(a, n)| a == t.addr || n == Some(t.number)) {
+                    if m.1.iter().any(|&(a, n)| a == t.addr && l.shown_at(a).map(|p| p.0) != n) {
                         m.2 = true;
                     }
                 }
