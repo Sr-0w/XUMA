@@ -132,6 +132,33 @@ pub const SLOT_TLAS_BASE: u8 = 230;
 /// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
 pub const SLOT_TLAS_MAX: u8 = 241;
 
+/// Bytes of the last-writer table after the two page bitmaps (one dword per 64 KiB page; vkback
+/// `PAGE_WRITER_BYTES`).
+pub const PAGE_WRITER_BYTES: u32 = 4 << (TITLE_ADDRESS_BITS - 16);
+/// Material tracker level 3 (`XUMA_MATTRACK_SPV`, docs/xuma/material-tracker.md section 8), in the
+/// past-the-window buffer after the last-writer table: a watch header of four dwords (the host heap
+/// index watched, `u32::MAX` for none; hits; the last hitting shader's container id; unused), then
+/// one bit per host heap index below the raw twins that a texel read used (vkback `flatviews.rs`
+/// `SAMPLED_WATCH_AT`, `SAMPLED_AT`, `SAMPLED_BYTES`, checked by its tests). **The interface any
+/// lowering keeps** (the DXIL path here, a direct SPIR-V lowering later): every texel read
+/// (sample, gather, load; not a size or level-of-detail query) through a descriptor taken from the
+/// heap marks the host index the descriptor was read at, under the reading lanes' guard, with at
+/// most one atomic per distinct index per wave.
+pub const MATTRACK_WATCH_AT: u32 = PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
+pub const MATTRACK_SAMPLED_AT: u32 = MATTRACK_WATCH_AT + 16;
+pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
+
+/// `XUMA_MATTRACK_SPV`: 0 (off, unset), 1 (texel reads mark their heap slot), 2 (and the watched
+/// slot counts its hits). In the translation fingerprint (`translation_fingerprint`).
+pub fn mattrack_spv() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("XUMA_MATTRACK_SPV").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
 /// Whether translations mark the pages they read by address (`BOXON_PAGE_USAGE=1`; part of the
 /// translation cache key, boxon-gpu-vk shader_cache.rs).
 pub fn page_usage() -> bool {

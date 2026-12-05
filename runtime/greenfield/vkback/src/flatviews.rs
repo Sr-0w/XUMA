@@ -209,4 +209,18 @@ mod tests {
         assert_eq!(FLAT_PAST_TABLE, e::FLAT_PAST_TABLE);
         assert_eq!(FLAT_PAST_ENTRIES, e::FLAT_PAST_ENTRIES);
     }
+
+    /// The material tracker's level 3 (docs/xuma/material-tracker.md section 8): the bitmap and
+    /// the watch header are where the translations mark them, inside the buffer.
+    #[test]
+    fn mattrack_marks_match_the_translator() {
+        use boxon_vkshader::emit as e;
+        assert_eq!(PAGE_USAGE_AT, u64::from(e::PAGE_USAGE_AT));
+        assert_eq!(PAGE_USAGE_BYTES, u64::from(e::PAGE_USAGE_BYTES));
+        assert_eq!(PAGE_WRITER_BYTES, u64::from(e::PAGE_WRITER_BYTES));
+        assert_eq!(SAMPLED_WATCH_AT, u64::from(e::MATTRACK_WATCH_AT));
+        assert_eq!(SAMPLED_AT, u64::from(e::MATTRACK_SAMPLED_AT));
+        assert_eq!(SAMPLED_BYTES, u64::from(e::MATTRACK_SAMPLED_BYTES));
+        assert!(SAMPLED_AT + SAMPLED_BYTES <= FLAT_PAST_BYTES);
+    }
 }

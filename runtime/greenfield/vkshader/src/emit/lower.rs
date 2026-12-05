@@ -420,6 +420,9 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// The heap index each heap handle was made with, and whether it differs between lanes
+    /// (material tracker level 3, [`Lower::mark_sampled`]).
+    handle_index: HashMap<V, (V, bool)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2236,6 +2239,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            handle_index: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -5653,6 +5657,74 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Material tracker level 3 (`XUMA_MATTRACK_SPV`, docs/xuma/material-tracker.md section 8):
+    /// a texel read through heap handle `h` by the lanes where `guard` holds marks the host heap
+    /// index the handle was made with, one bit in the bitmap after the last-writer table of the
+    /// past-the-window buffer (`shader.rs` `MATTRACK_SAMPLED_AT`), which the host takes and clears
+    /// each present. One atomic or per wave for an index the lanes share (the first active lane),
+    /// one per lane whose index differs from the first lane's otherwise. At level 2 the marking
+    /// lane also compares the index with the host's watched one (`MATTRACK_WATCH_AT`): a hit
+    /// counts and leaves this shader's container id. Nothing when the switch is off, nor for a
+    /// handle not made from the heap (root views, constant descriptors), nor for an index at or
+    /// past the raw twins (buffers). Goes on in another block.
+    fn mark_sampled(&mut self, h: V, guard: Option<V>) {
+        use super::shader::{FLAT_PAST, MATTRACK_SAMPLED_AT, MATTRACK_WATCH_AT, USER_MEMORY_BASE};
+        let level = super::shader::mattrack_spv();
+        if level == 0 {
+            return;
+        }
+        let Some(&(index, per_lane)) = self.handle_index.get(&h) else { return };
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // Only the lanes that read run the marking (a real branch: inside it the first active
+        // lane is a reading lane).
+        let reading = self.begin_guarded(guard);
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        let mut mark = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        if per_lane {
+            let lead = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index]);
+            let other = self.s.m.cmp(c, pred::NE, index, lead);
+            mark = self.s.m.bin(c, Bin::Or, mark, other);
+        }
+        let limit = k(self, super::lower::VKBACK_RAW_VIEWS);
+        let below = self.s.m.cmp(c, pred::IULT, index, limit);
+        mark = self.s.m.bin(c, Bin::And, mark, below);
+        let marking = self.begin_guarded(Some(mark));
+        let c = self.cur;
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let past_slot = k(self, FLAT_PAST);
+        let at = self.s.m.bin(c, Bin::Add, base, past_slot);
+        let buf = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
+        let (k5, k31, k2, one) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1));
+        let word = self.s.m.bin(c, Bin::LShr, index, k5);
+        let low = self.s.m.bin(c, Bin::And, index, k31);
+        let bit = self.s.m.bin(c, Bin::Shl, one, low);
+        let wbyte = self.s.m.bin(c, Bin::Shl, word, k2);
+        let start = k(self, MATTRACK_SAMPLED_AT);
+        let byte = self.s.m.bin(c, Bin::Add, wbyte, start);
+        let (iu, or) = (self.s.m.undef(i32t), k(self, 2));
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[buf, or, byte, iu, iu, bit]);
+        if level >= 2 {
+            let (watch, four, mask1) = (k(self, MATTRACK_WATCH_AT), k(self, 4), self.s.m.i8(1));
+            let fu = self.s.m.undef(i32t);
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[buf, watch, fu, mask1, four]);
+            let x = self.s.m.extract(c, r, 0);
+            let watched = self.as_int(x);
+            let hit = self.s.m.cmp(c, pred::EQ, index, watched);
+            let counting = self.begin_guarded(Some(hit));
+            let c = self.cur;
+            let (zero, hits_at, id_at) = (k(self, 0), k(self, MATTRACK_WATCH_AT + 4), k(self, MATTRACK_WATCH_AT + 8));
+            self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[buf, zero, hits_at, iu, iu, one]);
+            let idv = k(self, super::container_id());
+            let void = self.s.t.void;
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[buf, id_at, iu, idv, iu, iu, iu, mask1, four]);
+            self.end_guarded(counting, &[]);
+        }
+        self.end_guarded(marking, &[]);
+        self.end_guarded(reading, &[]);
+    }
+
     /// Starts code only the lanes where `guard` holds run (a store under a
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
@@ -8555,6 +8627,7 @@ impl<'a> Lower<'a> {
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
                 self.handles.insert(key, h);
+                self.handle_index.insert(h, (index, per_lane));
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
@@ -8601,7 +8674,9 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.handle_index.insert(h, (index, false));
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8620,7 +8695,9 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.handle_index.insert(h, (index, false));
+                Ok(h)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -8628,7 +8705,9 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                self.handle_index.insert(h, (index, true));
+                Ok(h)
             }
         }
     }
@@ -12630,6 +12709,10 @@ impl<'a> Lower<'a> {
             return Err("sampling a UAV");
         }
         let h = self.handle(site, src, false, props)?;
+        // Material tracker level 3: a texel read (not a level-of-detail query) marks its slot.
+        if !uav && op != 81 {
+            self.mark_sampled(h, guard);
+        }
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
