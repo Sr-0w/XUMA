@@ -26,7 +26,10 @@ architecture). Today all of them live in the `umem` crate (the future `xuma-memo
   knows its information is stale when they differ.
 
 ## 2. Transition stream (`ledger::Transition`), stable
-`Transition { seq, addr, number, backing, gen, kind: Shown | Hidden }`, in `seq` order, kept once a
+`Transition { seq, stream, addr, number, backing, gen, kind: Shown | Hidden }`; `stream` is the title's
+event stream position at the change (events sent to the renderer so far, boxon-gpu-vk
+`record::stream_position`): work from events after it sees the change, the renderer acts on it when its
+event processing reaches that position (M2), in `seq` order, kept once a
 consumer called `watch_transitions()`, drained with `take_transitions()`. **One consumer**: the
 derived-object registry (4), which fans out to its subscribers. Budget accounting (5) does not use
 the stream for pages (the ledger knows pages); it accounts allocations at their sources.

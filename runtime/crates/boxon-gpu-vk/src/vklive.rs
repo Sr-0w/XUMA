@@ -317,6 +317,9 @@ pub(crate) fn write_packed(packed: &[u8], count: usize, sequence: &AtomicU64) {
 /// [`write`], with `then` called with the last event's sequence number under the buffer's lock,
 /// before the batch can reach the unix side (the remap registration, `crate::maporder`).
 pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Option<&mut dyn FnMut(u64)>) {
+    // The page ledger stamps its transitions with the event stream position (M2, memory-interfaces.md 6).
+    static STREAM: std::sync::Once = std::sync::Once::new();
+    STREAM.call_once(|| umem::ledger::set_stream_source(crate::record::stream_position));
     let mut b = lock_counted(&BUF, 0);
     let mut queue_call = false;
     let mut last = 0;

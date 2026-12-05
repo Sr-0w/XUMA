@@ -249,6 +249,12 @@ impl Arg for Bytes {
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// The title's event stream position: events sent to the renderer so far (the page ledger stamps its
+/// transitions with it, umem `ledger::set_stream_source`).
+pub(crate) fn stream_position() -> u64 {
+    SEQUENCE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 
 
 

@@ -56,6 +56,10 @@ pub struct Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transition {
     pub seq: u64,
+    /// The title's event stream position at the change (`set_stream_source`: the number of events
+    /// the title had sent to the renderer). Work from events after it sees the change; work from
+    /// events up to it was issued before it (M2: the position a consumer acts at).
+    pub stream: u64,
     pub addr: u64,
     pub number: u64,
     pub backing: Backing,
@@ -94,6 +98,14 @@ pub struct Ledger {
     transitions: Vec<Transition>,
     watching: bool,
     seq: u64,
+}
+
+static STREAM: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+/// The title's event stream position, as the GPU side counts it (boxon-gpu-vk registers it once):
+/// stamped on every transition (M2, memory-interfaces.md 6).
+pub fn set_stream_source(f: fn() -> u64) {
+    let _ = STREAM.set(f);
 }
 
 /// The process's ledger (the memory authority; xmem writes through it).
@@ -249,7 +261,8 @@ impl Ledger {
     fn record(&mut self, addr: u64, number: u64, backing: Backing, gen: u32, kind: TransitionKind) {
         self.seq += 1;
         if self.watching {
-            self.transitions.push(Transition { seq: self.seq, addr, number, backing, gen, kind });
+            let stream = STREAM.get().map_or(0, |f| f());
+            self.transitions.push(Transition { seq: self.seq, stream, addr, number, backing, gen, kind });
         }
     }
 
