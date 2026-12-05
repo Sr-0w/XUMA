@@ -597,6 +597,17 @@ impl Memory {
                 }
                 let infos: Vec<_> = b.groups.iter().map(|(buf, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*buf).binds(v)).collect();
                 let (sig, svals) = ([o.tl], [b.n]);
+                // The AMD Windows driver applies a sparse bind's effect without waiting for the bind's
+                // wait semaphores (only its signal waits): gate test T2 found binds landing under work
+                // submitted before them (docs/xuma/memory-tests.md). The batch's dependencies are met on
+                // the CPU first, on the sender thread only (never a title thread): per batch, on the
+                // exact values it needs, not a global wait. The GPU waits stay for drivers that honour them.
+                if !b.waits.is_empty() && std::thread::current().name() == Some("umem-binds") {
+                    let r = unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&b.waits).values(&b.wvals), 10_000_000_000) };
+                    if r.is_err() {
+                        crate::loud::fail("umem binds: a batch's dependencies were not met within 10 s", || format!("batch {}: {r:?}", b.n));
+                    }
+                }
                 let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
                 let bi = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).buffer_binds(&infos).signal_semaphores(&sig).push_next(&mut tsi)];
                 let r = {

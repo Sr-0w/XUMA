@@ -86,6 +86,9 @@ through M5's validation without a new go at each step.
 Kept: the Windows/Vulkan primitives (one section per pool chunk, 64 KiB views, sparse title window,
 host import), **subject to the gate tests T1 (alias coherence under import) and T2 (rebind order
 under load)**; if they fail on this driver, strategy C is reopened.
+**Gates passed 2026-12-05** (memory-tests.md): T1 as is; T2 once umem's bind sender meets each
+batch's dependencies on the CPU (the AMD Windows driver applies sparse binds ahead of their wait
+semaphores). The primitives are kept.
 
 Directives:
 * **One memory authority** (`xuma-memory`'s page ledger, contract C0); the former sources of truth

@@ -218,6 +218,7 @@ fn kinds_and_memory_without_the_state_lock() {
 #[test]
 fn an_unbind_waits_for_reads_in_flight() {
     let h = harness(cfg());
+    h.mem.start_bind_sender(); // production's ordering path (binds.rs: the sender meets batch dependencies)
     let d = h.mem.device().clone();
     let w = window_low(64 * MIB);
     let tl = |v| unsafe {

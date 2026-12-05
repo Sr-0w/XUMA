@@ -122,6 +122,9 @@ fn t1_alias_coherence_under_import() {
 #[test]
 fn t2_rebind_order_under_load() {
     let h = harness(small_cfg());
+    // As in production (vkback-bridge): binds go out on umem's sender thread, which meets each batch's
+    // dependencies before vkQueueBindSparse (binds.rs).
+    h.mem.start_bind_sender();
     if !h.mem.supports_host_alias() {
         panic!("T2 gate: no host alias");
     }
@@ -185,6 +188,9 @@ fn t2_rebind_order_under_load() {
 #[test]
 fn t3_recorded_then_remapped_then_submitted() {
     let h = harness(small_cfg());
+    // As in production (vkback-bridge): binds go out on umem's sender thread, which meets each batch's
+    // dependencies before vkQueueBindSparse (binds.rs).
+    h.mem.start_bind_sender();
     if !h.mem.supports_host_alias() {
         panic!("T3: no host alias");
     }
@@ -225,6 +231,9 @@ fn t3_recorded_then_remapped_then_submitted() {
 #[test]
 fn t7_reuse_with_work_in_flight() {
     let h = harness(small_cfg());
+    // As in production (vkback-bridge): binds go out on umem's sender thread, which meets each batch's
+    // dependencies before vkQueueBindSparse (binds.rs).
+    h.mem.start_bind_sender();
     let d = h.mem.device().clone();
     let reader = timeline(&d, 0);
     let gate = timeline(&d, 0);

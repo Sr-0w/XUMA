@@ -1,5 +1,16 @@
 # Memory contract tests T1-T13: status (2026-12-05)
 
+**Update (evening): both gates pass.** The 487 refusal is fixed (`take_placeholder` takes the
+placeholder's start from `AllocationBase`, 754ee40c). The AMD Windows driver was shown to apply a
+sparse bind's effect without waiting for its wait semaphores (T2: 5-9 of 64 pages wrong without a CPU
+wait, 0 with it, 7 of 7 runs): umem's bind sender thread now meets each batch's dependencies on the CPU
+before `vkQueueBindSparse` (per batch, exact values, never on a title thread). T2 passes 5/5,
+`an_unbind_waits_for_reads_in_flight` passes; T4's submit race passes most runs (its deterministic form,
+the window between `bind_wait` and `reader_submitted`, is M2's sequencer). **The primitives are kept**
+(PLAN.md gate). Still failing as expected: T4 window (M2), T7 (M2 Retiring), T10 midway (M1 failure
+paths), T5/T6/T13 models (M4/M3), T8.2-8.4 (M3); and `the_title_window_holds_every_title_address_at_its_own_offset`
+(pre-existing, to look at).
+
 Synthetic, title-independent tests of the memory redesign (PLAN.md "Memory redesign M0-M5",
 CONTRACTS.md C0, memory-architecture-study.md 6.1). They need the GPU: never run them during a game
 run. Files: `umem/tests/contracts.rs` (T1, T2, T3, T7), `umem/tests/contracts_ext.rs` (T4, T9-T12),
