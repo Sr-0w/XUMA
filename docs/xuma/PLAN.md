@@ -74,11 +74,7 @@ investigations unless they block the architecture or compromise its integrity.
 * Caches, pipelines, temporary allocations, remaining streaming.
 * Prioritise by measured impact on the critical path; reproducible A/B; no graphical, functional
   or memory regression. Continue until the final goal.
-* Shader chain (study `shader-chain-study.md`, 2026-12-05): a second backend, our IR and lowering ->
-  SPIR-V directly (no DXIL, no dxil-spirv), compute shaders first; PoC on six of the costliest
-  programs against the DXIL chain (bit-exact, spirv-val, RGA ISA, GPU time A/B). Starts with the
-  shader work of H, or earlier if a defect is traced to dxil-spirv or a second dxil-spirv patch is
-  needed. Prerequisite now: a Vulkan execution harness for translated shaders (contract C7).
+* Shader chain: see the transversal "Shader lowering (C)" item below (moved before F).
 
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
@@ -116,6 +112,18 @@ A-H (not as a separate endless project):
    architecture: done in grouped steps.
 Every refactor is grouped with the pass it belongs to. The /goal rules (secondary leads, 3
 attempts or 30 min, STRICT validation, console comparisons) still apply.
+
+## Shader lowering redesign (architecture C, study `shader-chain-study.md` section 8, 2026-12-05)
+The x2.2 instruction overhead comes mostly from our lowering, not from DXIL: legacy multiplies
+(~2.8k per heavy shader), per-instruction lane guards as selects, SGPRs at the 107 cap with heavy
+spills, diagnostic address checks in production shaders. A lowering redesigned for Vulkan and RDNA
+(EXEC-aligned `if` regions, wave-level uniform control flow and scalar SGPRs kept, finiteness
+analysis for legacy multiplies, no production diagnostics) with a direct SPIR-V backend could take
+the heavy compute ratio from ~2.06 to ~1.3-1.5 (estimate). Steps: (1) a Vulkan execution harness
+for translated shaders (bit-exact A vs C, contract C7); (2) offline PoC A / A+ (new lowering in
+DXIL) / C on a5dcdb5a, a47d0bb7, 2dc364df, e8c96235, c4183d3c, f22a76fc, 6d7fe774; criteria:
+bit-exact, spirv-val, wave32 ISA, SGPR under the cap, >= 25% fewer instructions, then in-game GPU
+A/B; (3) if retained, implement between E's validation and F's acceptance.
 
 ## Permanent methodology (every pass)
 * Grouped structural changes, not a series of micro-fixes.
