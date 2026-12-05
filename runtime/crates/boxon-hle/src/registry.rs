@@ -47,6 +47,37 @@ pub fn registry() -> &'static [HleModule] {
     &REGISTRY
 }
 
+/// DLLs a module of ours serves while the title's own copy stays loaded behind it (a wrapper):
+/// the title's imports bind to our exports, which may call the title's DLL's own
+/// ([`wrapped`]). Generic: a module asks for it in `modules::wrapping`.
+static WRAPPING: LazyLock<Vec<&'static str>> = LazyLock::new(modules::wrapping);
+/// The wrapped DLLs' own exports, by DLL (lower case) and name, once the app mapped them.
+static WRAPPED: std::sync::Mutex<Vec<(String, Vec<(String, usize)>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether our module of `dll` wraps the title's copy (the app maps it as a title DLL too).
+pub fn wraps(dll: &str) -> bool {
+    WRAPPING.iter().any(|d| d.eq_ignore_ascii_case(dll))
+}
+
+/// The names our modules export for `dll` (what to resolve in the title's copy).
+pub fn exports_of(dll: &str) -> Vec<&'static str> {
+    registry().iter().filter(|m| m.serves(dll)).flat_map(|m| m.exports.iter().map(|e| e.name)).collect()
+}
+
+/// The app mapped the title's copy of wrapped `dll`: its exports of those names.
+pub fn set_wrapped(dll: &str, exports: Vec<(String, usize)>) {
+    tracing::info!(dll, resolved = exports.len(), "HLE wrapper: the title's own DLL is loaded behind our module");
+    let mut w = WRAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|(d, _)| !d.eq_ignore_ascii_case(dll));
+    w.push((dll.to_ascii_lowercase(), exports));
+}
+
+/// The title's own export `name` of wrapped `dll`, if the app mapped it.
+pub fn wrapped(dll: &str, name: &str) -> Option<usize> {
+    let w = WRAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    w.iter().find(|(d, _)| d.eq_ignore_ascii_case(dll))?.1.iter().find(|(n, _)| n == name).map(|e| e.1)
+}
+
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
     registry()
         .iter()

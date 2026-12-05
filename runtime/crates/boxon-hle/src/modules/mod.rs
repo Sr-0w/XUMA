@@ -50,6 +50,16 @@ pub mod xuser;
 
 use crate::HleModule;
 
+/// DLLs whose module wraps the title's own copy (`registry::wraps`): pass E's hybrid builder
+/// keeps the title's `XboxBvhBuilder.dll` behind ours while it may be needed.
+pub(crate) fn wrapping() -> Vec<&'static str> {
+    let mut w = Vec::new();
+    if crate::is_vulkan_backend() && boxon_gpu_vk::hwrt::builder_allowed() {
+        w.push("xboxbvhbuilder.dll");
+    }
+    w
+}
+
 pub(crate) fn all() -> Vec<HleModule> {
     let vulkan = crate::is_vulkan_backend();
     let mut all = vec![

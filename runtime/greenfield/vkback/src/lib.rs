@@ -325,6 +325,8 @@ pub struct VulkanBackend {
     pub(crate) hwrt: Option<Box<hwrt::HwRt>>,
     /// Pass E: the manager could not be made (said once).
     pub(crate) hwrt_refused: bool,
+    /// Pass E: dispatches of the title's own structure builder since the start (the hybrid builder).
+    pub(crate) hwrt_builder_dispatches: u64,
     /// Objects destroyed once the timeline passes the serial (the last batch that may use them):
     /// images of destroyed resources and their views.
     retired: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>,
@@ -799,6 +801,7 @@ impl VulkanBackend {
                 graveyard: vec![],
                 hwrt: None,
                 hwrt_refused: false,
+                hwrt_builder_dispatches: 0,
                 retired: vec![],
                 attach_cache: HashMap::new(),
                 arena: Default::default(),
@@ -3133,6 +3136,10 @@ impl Backend for VulkanBackend {
     }
 
     fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        // Pass E: the title's own structure builder still running (the hybrid builder): its cost.
+        if self.hwrt.is_some() && self.builders.contains(&self.rec.cur_pipeline) {
+            self.hwrt_builder_dispatches += 1;
+        }
         self.dispatch_call(Some((x, y, z)), None);
     }
 }

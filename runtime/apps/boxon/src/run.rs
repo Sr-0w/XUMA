@@ -127,6 +127,7 @@ pub fn run(
         println!("title dll      {name} at {:#x}", dll.base());
         boxon_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
+    hand_wrapped(&dlls);
 
     let policy = match unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
@@ -549,7 +550,25 @@ fn timers(base: usize, size: usize, frame_rate: Option<&boxon_game::FrameRateSpe
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &boxon_hle::HostPolicy, dll: &str) -> bool {
-    !host.allows(dll) && !boxon_hle::registry().iter().any(|m| m.serves(dll))
+    // (a DLL our module wraps is mapped too: our exports may call its own)
+    !host.allows(dll) && (boxon_hle::wraps(dll) || !boxon_hle::registry().iter().any(|m| m.serves(dll)))
+}
+
+/// Hands the title's copy of each DLL our modules wrap (`boxon_hle::wraps`) its exports.
+fn hand_wrapped(dlls: &[(String, boxon_loader::LoadedImage)]) {
+    for (name, dll) in dlls {
+        if !boxon_hle::wraps(name) {
+            continue;
+        }
+        let exports = boxon_hle::exports_of(name)
+            .into_iter()
+            .filter_map(|n| {
+                let symbol = boxon_pe::ImportSymbol::Name { hint: 0, name: n.into() };
+                dll.export_symbol(&symbol).map(|a| (n.to_owned(), a))
+            })
+            .collect();
+        boxon_hle::set_wrapped(name, exports);
+    }
 }
 
 /// Target DLLs loaded dynamically (`LoadLibrary`) that nothing imports directly,

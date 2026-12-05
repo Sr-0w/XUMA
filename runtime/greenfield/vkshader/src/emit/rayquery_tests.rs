@@ -84,7 +84,15 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
         lowered(&words).0
     };
     assert_ne!(missed, off, "the miss form is not the walk");
-    assert_eq!(on, missed, "the program falls back to the software walk's miss form");
+    // With the title's builder kept (the hybrid builder, the default): the walk itself.
+    assert_eq!(on, off, "the program keeps the software walk");
+    // Without it (`BOXON_HW_RT_BUILDER=0`): the walk's miss form.
+    let on_alone = {
+        let _g = HwRt::on(true);
+        let _b = NoBuilder::on();
+        lowered(&words).0
+    };
+    assert_eq!(on_alone, missed, "the program falls back to the software walk's miss form");
 }
 
 /// `BOXON_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
@@ -92,6 +100,7 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
 /// form, both node-test forms.
 #[test]
 fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
+    let _b = NoBuilder::on();
     for wide in [true, false] {
         let words = program(wide, WHOLE);
         let missed = {
@@ -109,6 +118,39 @@ fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
         assert_eq!(rq.lifted, [0, 0], "wide={wide}: nothing lifted");
         assert!(rq.tlas_srvs.is_empty(), "wide={wide}: no structure bound");
         assert_eq!(unlifted, missed, "wide={wide}: the fallback-miss form");
+    }
+}
+
+/// `TEST_NO_BUILDER` set for the scope (as `BOXON_HW_RT_BUILDER=0`).
+struct NoBuilder(bool);
+
+impl NoBuilder {
+    fn on() -> Self {
+        Self(super::lower::intersect::TEST_NO_BUILDER.replace(true))
+    }
+}
+
+impl Drop for NoBuilder {
+    fn drop(&mut self) {
+        super::lower::intersect::TEST_NO_BUILDER.set(self.0);
+    }
+}
+
+/// With hardware ray tracing and the title's builder kept for the loops left unlifted (the
+/// hybrid builder, the default), such a loop is the software walk itself, as without the switch.
+#[test]
+fn with_hardware_ray_tracing_and_the_title_builder_the_fallback_is_the_walk() {
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        let walk = {
+            let _g = HwRt::on(false);
+            lowered(&words).0
+        };
+        let _g = HwRt::on(true);
+        assert!(!super::bvh_miss(), "wide={wide}: the walk, not the miss");
+        let (fallback, rq) = lowered(&words);
+        assert_eq!(rq.lifted, [0, 0], "wide={wide}: not lifted, so the fallback");
+        assert_eq!(fallback, walk, "wide={wide}: the software walk");
     }
 }
 
@@ -133,7 +175,8 @@ impl Drop for Miss {
 /// switch unset), or it would walk memory nobody filled (#3706: a device
 /// removal after about 100 s). Both node-test forms.
 #[test]
-fn with_hardware_ray_tracing_the_fallback_misses_even_with_bvh_miss_0() {
+fn with_hardware_ray_tracing_and_no_title_builder_the_fallback_misses_even_with_bvh_miss_0() {
+    let _b = NoBuilder::on();
     for wide in [true, false] {
         let words = program(wide, WHOLE);
         assert!(!super::lower::intersect::TEST_MISS.get());

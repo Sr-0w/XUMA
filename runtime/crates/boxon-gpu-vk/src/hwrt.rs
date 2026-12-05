@@ -42,6 +42,119 @@ pub fn requested() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// The hybrid builder: the title's own builder kept for loops left on the software walk
+// ---------------------------------------------------------------------------
+
+/// Translated programs that keep a traversal loop on the software walk (the translator could
+/// not lift it equivalently), by container hash, since the start.
+static SOFTWARE: std::sync::Mutex<Option<std::collections::HashSet<[u8; 16]>>> = std::sync::Mutex::new(None);
+/// Their number (also in [`calls`]' report).
+static SOFTWARE_PROGRAMS: AtomicU64 = AtomicU64::new(0);
+/// The shader cache's folder: where the notes of earlier runs and warm-ups are.
+static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub(crate) fn use_dir(dir: &std::path::Path) {
+    let _ = DIR.set(dir.to_path_buf());
+}
+
+fn note_path(kind: &str) -> Option<std::path::PathBuf> {
+    Some(DIR.get()?.join(format!("hwrt-{kind}-{}.txt", crate::shader_cache::build_hex())))
+}
+
+/// A translation was made or served: with `BOXON_HW_RT=1`, one that keeps a loop on the
+/// software walk is counted and noted in the cache folder (for the next runs' decision).
+pub(crate) fn note_translation(container: &[u8], shader: &boxon_vkshader::emit::HostShader) {
+    let q = &shader.ray_queries;
+    if !boxon_vkshader::emit::hw_rt() || q.found() <= q.lifted() {
+        return;
+    }
+    let hash: [u8; 16] = blake3::hash(container).as_bytes()[..16].try_into().unwrap();
+    let mut set = SOFTWARE.lock().unwrap_or_else(|e| e.into_inner());
+    if !set.get_or_insert_with(Default::default).insert(hash) {
+        return;
+    }
+    SOFTWARE_PROGRAMS.fetch_add(1, Relaxed);
+    if FORWARDING.get() == Some(&false) {
+        tracing::error!(
+            software = q.found() - q.lifted(),
+            "hardware RT: a program keeps loops on the software walk while the title's builder is off (its rays read structures nobody wrote)"
+        );
+    }
+    if let Some(p) = note_path("software") {
+        let line: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let known = std::fs::read_to_string(&p).unwrap_or_default();
+        if !known.lines().any(|l| l == line) {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+}
+
+/// `boxon translate --warm` translated every container of the store with this build: the notes
+/// in the cache folder now list every program that keeps a software loop (none, or some).
+pub fn note_scan_complete() {
+    if let Some(p) = note_path("complete") {
+        let _ = std::fs::write(p, SOFTWARE_PROGRAMS.load(Relaxed).to_string());
+    }
+}
+
+/// Builder calls forwarded to the title's DLL (the hybrid builder) since the start.
+static FORWARDED: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_forwarded() {
+    FORWARDED.fetch_add(1, Relaxed);
+}
+
+/// Builder calls forwarded to the title's DLL since the start.
+pub fn forwarded() -> u64 {
+    FORWARDED.load(Relaxed)
+}
+
+/// Programs with software loops seen since the start.
+pub fn software_programs() -> u64 {
+    SOFTWARE_PROGRAMS.load(Relaxed)
+}
+
+static FORWARDING: OnceLock<bool> = OnceLock::new();
+
+/// Whether the title's own builder may be needed at all: `BOXON_HW_RT=1` and
+/// `BOXON_HW_RT_BUILDER` not `0` (boxon-hle then keeps the title's DLL loaded behind its module).
+pub fn builder_allowed() -> bool {
+    requested() && !boxon_core::env::var("BOXON_HW_RT_BUILDER").is_some_and(|v| v == "0")
+}
+
+/// Whether boxon-hle's `xboxbvh` forwards the title's builder calls to the title's DLL as well
+/// (the hybrid builder), decided once, at the builder's construction: `BOXON_HW_RT_BUILDER=1`
+/// always, `0` never; unset or `auto`, unless this translator build is known to leave no loop on
+/// the software walk (a complete warm-up of the store noted none, and none was seen since). The
+/// title's builder is then the console structures' only writer, as without the switch, and the
+/// loops left unlifted walk them (boxon-vkshader `intersect::hw_rt_builder`).
+pub fn builder_forwarding() -> bool {
+    *FORWARDING.get_or_init(|| {
+        let mode = boxon_core::env::var("BOXON_HW_RT_BUILDER").unwrap_or_default();
+        let forward = match mode.as_str() {
+            "0" => false,
+            "1" => true,
+            _ => {
+                let complete = note_path("complete").is_some_and(|p| p.is_file());
+                let listed = note_path("software").and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| t.lines().any(|l| !l.is_empty()));
+                !(complete && !listed && SOFTWARE_PROGRAMS.load(Relaxed) == 0)
+            }
+        };
+        tracing::info!(
+            forward,
+            mode = %mode,
+            software_programs = SOFTWARE_PROGRAMS.load(Relaxed),
+            "hardware RT: the title's own structure builder {}",
+            if forward { "runs too (loops left on the software walk, or not known to be none)" } else { "is not called" }
+        );
+        forward
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The DLL's ABI (D3D12 DXR structures as the console GDK lays them out)
 // ---------------------------------------------------------------------------
 
@@ -277,6 +390,14 @@ fn record_builds(list: *const (), builds: &[Build]) {
     if builds.is_empty() {
         return;
     }
+    // With the title's builder running too, its own answers stand (its structures, its sizes).
+    let stripped: Vec<Build>;
+    let builds = if FORWARDING.get() == Some(&true) {
+        stripped = builds.iter().map(|b| Build { postbuild: Vec::new(), ..b.clone() }).collect();
+        &stripped[..]
+    } else {
+        builds
+    };
     let tlas = builds.iter().filter(|b| b.inputs.kind == 0).count() as u64;
     CALLS[1].fetch_add(tlas, Relaxed);
     CALLS[2].fetch_add(builds.len() as u64 - tlas, Relaxed);

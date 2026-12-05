@@ -59,6 +59,7 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    crate::hwrt::use_dir(&dir);
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -128,6 +129,7 @@ fn build() -> [u8; 32] {
             // software walk's forced miss (boxon-vkshader `emit::hw_rt`).
             "BOXON_HW_RT",
             "BOXON_HW_RT_LIFT",
+            "BOXON_HW_RT_BUILDER",
             "BOXON_BVH_MISS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
@@ -157,10 +159,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     crate::pipeline::translator_settings();
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
     };
+    crate::hwrt::note_translation(container, &shader);
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
@@ -169,10 +172,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
-    }
+    }?;
+    crate::hwrt::note_translation(container, &shader);
+    Ok(shader)
+}
+
+/// The translator build's key in hex (the hardware RT notes in the cache folder are per build).
+pub(crate) fn build_hex() -> String {
+    build()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The cache entry's converter: the build and the container in, the

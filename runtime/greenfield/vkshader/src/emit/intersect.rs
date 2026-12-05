@@ -41,6 +41,9 @@ thread_local! {
     /// ([`bvh_miss`]).
     pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The tests' way to translate as with `BOXON_HW_RT_BUILDER=0` ([`hw_rt_builder`]).
+    pub(in crate::emit) static TEST_NO_BUILDER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Where the instruction's node is.
@@ -77,14 +80,18 @@ pub(in crate::emit) fn bvh_miss() -> bool {
     if TEST_MISS.get() {
         return true;
     }
-    // With `BOXON_HW_RT=1` (`hw_rt`) the title's builder is ours and never
-    // runs: the console-format structures are never written, and a loop left
-    // unlifted that walked them would read memory nobody filled (garbage
-    // nodes, a walk that may not end: a device removal). So it always misses,
-    // whatever `BOXON_BVH_MISS` says (`victory-gpu`'s `hwrt::requested`
-    // says so once if `BOXON_BVH_MISS=0` was asked).
+    // With `BOXON_HW_RT=1` (`hw_rt`) a loop left unlifted walks the console
+    // structures the title's own builder writes: boxon-hle's `xboxbvh` forwards
+    // its calls to the title's DLL as well as building the host structures
+    // (the hybrid builder, boxon-gpu-vk `hwrt::builder_forwarding`). Only with
+    // `BOXON_HW_RT_BUILDER=0` is the title's builder never called: then the
+    // console structures are never written, and such a loop would read memory
+    // nobody filled (garbage nodes, a walk that may not end: a device removal),
+    // so it misses, whatever `BOXON_BVH_MISS` says.
     if crate::emit::hw_rt() {
-        return true;
+        if !hw_rt_builder() {
+            return true;
+        }
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Never while the title's own builder runs (BOXON_BVH_BUILDER=1, the F1
@@ -93,6 +100,19 @@ pub(in crate::emit) fn bvh_miss() -> bool {
         crate::env_var_os("BOXON_BVH_MISS").is_some_and(|v| v == "1")
             && !crate::env_var_os("BOXON_BVH_BUILDER").is_some_and(|v| v == "1")
     })
+}
+
+/// `BOXON_HW_RT_BUILDER` (with `BOXON_HW_RT=1`): unset, `auto` or `1`, the title's structure
+/// builder still runs where some translated program keeps a loop on the software walk (the
+/// hybrid builder, boxon-gpu-vk `hwrt::builder_forwarding`), so such a loop walks real
+/// structures; `0`, it never runs, and those loops miss every node. Part of the translation.
+pub(in crate::emit) fn hw_rt_builder() -> bool {
+    #[cfg(test)]
+    if TEST_NO_BUILDER.get() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::env_var_os("BOXON_HW_RT_BUILDER").is_some_and(|v| v == "0"))
 }
 
 impl<'a> Lower<'a> {
