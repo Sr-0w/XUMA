@@ -90,6 +90,52 @@ Three distinct states. They are never merged in the report.
   "texture id 0x..." (the renderer's id) and "site 0x..."; texpath's per-texture line
   (`texpath.txt`) has the same id with its title range.
 
+### 3.1 Proposal: the contribution probe (design (a), not built; lead, 2026-12-05)
+
+Chosen over (b) because it needs no re-bake, no per-pixel atomics and no permanent cost: it acts
+on one texture, for three frames, on demand. It is a diagnostic in the sense of AGENTS.md rule 5:
+it changes what one frame shows, so it has a named switch, is off by default, and logs when it acts.
+
+* **Switch.** `XUMA_MATTRACK=deep:tex=<id>,contrib=<present>`. At that present the renderer runs
+  the probe once on texture `<id>`. A level-3 watch on its slot may run at the same time.
+* **Marker.** An image with the same description as the target: dimensions, format, levels,
+  layers. Every level is cleared to a marker colour that is unlikely in the title's frames, with
+  `vkCmdClearColorImage`: saturated magenta, or for integer and depth-like formats a value at the
+  top of the range. It is a temporary object for the probe's three frames, not a copy of the
+  target.
+* **Frames.**
+  * N (the given present): drawn normally.
+  * N+1: every slot that shows the target shows the marker instead (`img_slots`, written through
+    the normal slot path), and the target's other slots are not touched.
+  * N+2: the slots are written back to the target.
+  * Each of the three presented images is read back once. That is three readbacks of the
+    swapchain image, in the present path, waited on that frame's own fence, with no global sync.
+* **Result.**
+  * A pixel *contributes* when frame N+1 differs from N **and** from N+2, while N and N+2 agree
+    within a tolerance. The agreement test removes motion and animation: what changes by itself
+    between N and N+2 is not counted.
+  * The report adds one `contrib` line: tex, frame, pixels contributing, pixels that moved by
+    themselves (N vs N+2), the bounding box of the contributing pixels, and the sites that bound
+    the texture in N+1 (from the light mode's history).
+  * The three frames are written as PNG beside the report for the lead's visual check (cropped to
+    the render, as published images are).
+* **What it cannot say.**
+  * A texture whose effect is hidden by the marker's own value (a mask read as 0 or 1) may show no
+    difference.
+  * A texture read only by passes whose output never reaches the frame (shadow maps of objects off
+    screen) contributes 0 in that frame, which is correct for that frame and nothing more.
+* **Cost.** Three frames of slot rewrites for one texture, one marker image, three swapchain
+  readbacks (about 15 MB each at 2560x1440 RGBA8) and their comparison on the CPU (tens of ms,
+  once). Nothing when the key is absent.
+* **To build.**
+  * the marker image and its clears (a texture made by the renderer, not from title memory: not
+    registered with the derived registry);
+  * a hook in the slot path that substitutes and restores, keyed on the probe's three presents;
+  * a swapchain readback in `present.rs`;
+  * the comparison and the report line.
+
+  Estimate: one vkback module plus small hooks; no translator change.
+
 ## 4. Texture state and generations (level 2)
 
 texpath's hooks (`made`, `range`, `filled`, `put`, `published`, `gone`) forward each event to
@@ -255,11 +301,19 @@ emits.
   * slot reads fall in the closest table;
   * geometry identity follows pages, not addresses (moved, recycled, reallocated);
   * hash stability.
+* vkshader `waterfall_tests.rs` (`mattrack_*`, the Vulkan test host of
+  [shader-harness.md](shader-harness.md), RX 7800 XT): the level-3 translation on the GPU.
+  * Texel reads with per-lane indices (if/else arms, per-lane offsets, a waterfall narrowed by
+    `v_cmpx`) mark exactly heap indices 0 and 1.
+  * Buffer loads mark nothing.
+  * Level 2's watch on slot 1 counts hits and keeps the container id; on an unread slot it
+    counts none.
+  * The first version emitted the marks in the middle of the image instruction's lowering. It
+    broke the bitcode ("forward reference outside a phi"), and these cases found it. Marks are now
+    emitted after the instruction.
 * Not done:
   * a GPU test that records real draws through `VulkanBackend::draw_call` (it needs translated
     pipelines in the rig);
-  * the level-3 translator path on a GPU (it needs the re-bake, or a shader-harness case:
-    [shader-harness.md](shader-harness.md));
   * any game run.
 
 ## 10. Open questions and requests
@@ -273,8 +327,10 @@ emits.
    image positions from buffers without guessing. The PE side has it (`t.used`). This changes the
    event format.
 4. **To the translator's owner.** Level 3's commit re-bakes, so it should go with the next grouped
-   translator change. A shader-harness case for `mark_sampled` (one sampled, one non-uniform, one
-   guarded lane) should come with it.
+   translator change. Its shader-harness cases are in `waterfall_tests.rs` (`mattrack_*`, on the
+   Vulkan test host). They cover per-lane indices from if/else arms, per-lane offsets and a
+   waterfall narrowed by `v_cmpx` (guarded lanes); buffer loads left unmarked; and the level-2
+   watch.
 5. Is the occurrence ordinal good enough for instancing in the title's main passes? The first run
    will tell, from the swap rate on sites with occurrence > 0.
-6. Contribution (section 3): which of (a) or (b) the lead wants, if any.
+6. Contribution: the lead chose (a), written as a proposal (section 3.1); not built.
