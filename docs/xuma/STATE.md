@@ -2,7 +2,18 @@
 
 
 
-**Morning 2026-12-05 (latest):**
+**Late morning 2026-12-05 (latest):**
+* Pass E: the vk129 bake crash (amdvlk64 +0x1116e8) was ours: lifted queries whose TLAS comes
+  from the descriptor heap made dxil-spirv's bindless AS array (set 0 binding 7), absent from the
+  runtime layout (found with spirv-reduce). Those 12 queries now keep the software walk
+  (`HEAP_TLAS_BOUND`, pass-e.md open item); 64/64 lifted programs compile on the driver (49 full,
+  15 partly). vk-xlcost's device enables ray query with the switch (fc503346). vk130 = bake + first
+  in-game HW RT run.
+* GPU breadcrumbs (`VKB_BREADCRUMB=1`, f0c29b84): VK_AMD_buffer_marker around every live
+  draw/dispatch; at a device loss, the ops started and not finished (pipeline, kind, present). Next
+  direct-mode run (pass B device loss) uses it; boxon.exe to rebuild after vk130.
+
+**Morning 2026-12-05:**
 * Pass E merged into `vulkan/xmem-windows` (be634605, off by default): 54 of 64 trace programs fully
   lifted, 10 partly, 0 fall back; the 35 software loops walk real structures (hybrid builder: the
   title's XboxBvhBuilder still called). Full store translates with BOXON_HW_RT=1 (195 geometry
