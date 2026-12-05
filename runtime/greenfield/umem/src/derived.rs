@@ -164,6 +164,9 @@ impl Registry {
     fn drain(&mut self, ledger: &mut Ledger) {
         for t in ledger.take_transitions() {
             self.stats.transitions += 1;
+            if t.kind == ledger::TransitionKind::Shown {
+                crate::texpath::page_shown(t.addr);
+            }
             self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)) });
         }
     }

@@ -108,6 +108,7 @@ impl VulkanBackend {
             } else if self.naming.contains_key(&id) {
                 normal.push((id, false));
             } else {
+                umem::texpath::put(id, umem::texpath::Put::Unnamed);
                 self.texw.deferred.insert(id);
             }
         }
@@ -125,7 +126,11 @@ impl VulkanBackend {
         while let Some((id, is_forced)) = ids.next() {
             if !is_forced && self.texw.refresh_over_budget_with(self.frame_no, t0.elapsed().as_micros() as u64, byte_limit, limit_us) {
                 self.texw.dirty.insert(id);
-                self.texw.dirty.extend(ids.map(|(i, _)| i));
+                umem::texpath::put(id, umem::texpath::Put::Budget);
+                for (rest, _) in ids.by_ref() {
+                    umem::texpath::put(rest, umem::texpath::Put::Budget);
+                    self.texw.dirty.insert(rest);
+                }
                 break;
             }
             let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
@@ -156,6 +161,9 @@ impl VulkanBackend {
             let kept = if old == GPU_FILLED { self.fill_info.get(&id).cloned() } else { None };
             // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
             let timer = self.texw.by_timer(id);
+            if timer {
+                umem::texpath::put(id, umem::texpath::Put::Timer);
+            }
             if let (true, Some(info)) = (timer, kept.as_ref()) {
                 let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
                 if self.texw.partial_unchanged(id, held) {
@@ -187,6 +195,7 @@ impl VulkanBackend {
                             self.texw.set_dev(id, pieces);
                             // Filled from the pages there now: registered again if they had changed.
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
+                            umem::texpath::filled(id, partial);
                             self.pf("tex:  of which watch upkeep (set_dev)", t1);
                             if partial {
                                 let named = self.naming.contains_key(&id);
@@ -203,6 +212,7 @@ impl VulkanBackend {
                         // The fill ring is full: this one and the rest of the list stay dirty for the next
                         // call (the GPU frees the ring meanwhile); they keep their last contents.
                         Ok(fill::Prepared::Busy) => {
+                            umem::texpath::put(id, umem::texpath::Put::Ring);
                             self.note("texture refills put off: the fill ring is full (the rest of the list at the next refresh)", || format!("{id:#x}, {} more", ids.len()));
                             self.texw.dirty.insert(id);
                             if is_forced {
@@ -216,6 +226,11 @@ impl VulkanBackend {
                             }
                         }
                         Ok(fill::Prepared::NotNow(held)) => {
+                            umem::texpath::put(id, umem::texpath::Put::Refused);
+                            // Subscribed to its pages again (stage M4; its registration went with the
+                            // invalidation that brought this try): the page that arrives brings the
+                            // next one, not only the retry timer.
+                            self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
                             self.texw.set_dev(id, held);
                             self.texw.stale_mark(id, crate::texwatch::Stale::Old);
                             let what = if fill::partial_fill_on() { "texture refill put off: none of its memory is mapped (streamed out; the last fill kept, tried again later)" } else { "texture refill refused for now: stale until its memory is all there (tried again later)" };
@@ -240,6 +255,7 @@ impl VulkanBackend {
                         Ok(()) => {
                             self.tex_keys.insert(id, (k, hash_bytes(&data)));
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
+                            umem::texpath::filled(id, false);
                             self.refreshed.0 += 1;
                             self.refreshed.1 += data.len() as u64;
                             self.texw.refresh_bytes += data.len() as u64;

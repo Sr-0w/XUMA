@@ -161,7 +161,11 @@ impl VulkanBackend {
                         self.tex_keys.insert(id, (k, hash_bytes(&data)));
                         self.watch_texture(id, img, &info, vec![]);
                     }
-                    return self.upload_info(img, &info, &data);
+                    let r = self.upload_info(img, &info, &data);
+                    if r.is_ok() {
+                        umem::texpath::filled(id, false);
+                    }
+                    return r;
                 }
                 Some((mut info, None)) if self.live && matches!(info.source, frame::texture::Source::TitleMemory { .. }) => {
                     // A retry of a first fill refused before (`refresh_dirty`, the texture is watched
@@ -177,6 +181,7 @@ impl VulkanBackend {
                     let forced = self.texw.forced.remove(&id);
                     let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0 && !self.tex_poll;
                     if speculative && (again || self.texw.refresh_over_budget(self.frame_no, 0)) {
+                        umem::texpath::put(id, umem::texpath::Put::Budget);
                         self.defer_first_fill(id, img, k, &info);
                         return Ok(());
                     }
@@ -197,6 +202,7 @@ impl VulkanBackend {
                             self.d.free_buf(t);
                         }
                         if matches!(prepared, Prepared::Busy) && speculative {
+                            umem::texpath::put(id, umem::texpath::Put::Ring);
                             self.defer_first_fill(id, img, k, &info);
                             return Ok(());
                         }
@@ -206,7 +212,11 @@ impl VulkanBackend {
                         // Not now (part of its memory is not there yet): watched all the same and tried
                         // again (`refresh_dirty`), over the parts umem holds; without contents until then.
                         if let Prepared::NotNow(held) = prepared {
+                            umem::texpath::put(id, umem::texpath::Put::Refused);
                             if self.texw.watched(id) {
+                                // Still subscribed to its pages (stage M4): the page that arrives
+                                // brings the next try, not only the retry timer.
+                                self.derived_copy(id, (address_of(&info), tiled_of(&info)));
                                 self.texw.set_dev(id, held);
                             } else {
                                 self.watch_texture(id, img, &info, held);
@@ -234,6 +244,7 @@ impl VulkanBackend {
                     if !self.texw.in_refresh {
                         self.texw.refresh_record(self.frame_no, t_fill.elapsed().as_micros() as u64, info.contents_bytes);
                     }
+                    umem::texpath::filled(id, partial);
                     if partial {
                         // Zeros where its memory is not mapped yet: read again as pages come (`TexWatch::partial`).
                         let held = self.tm.as_ref().map_or(0, |t| t.backing_held(address_of(&info), tiled_of(&info)).iter().map(|r| r.1).sum());

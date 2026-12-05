@@ -1422,6 +1422,7 @@ impl VulkanBackend {
     fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         umem::inflight::retire(done);
+        umem::texpath::completed(done);
         umem::budget::retire(self.d.dev.handle(), done);
         while self.frame_ends.front().is_some_and(|&(_, s)| s <= done) {
             let (f, _) = self.frame_ends.pop_front().unwrap();

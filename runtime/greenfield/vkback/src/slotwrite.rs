@@ -1058,6 +1058,9 @@ impl VulkanBackend {
         {
             self.in_place_use(image, "a descriptor slot showing an image bound in place");
         }
+        if let Some(id) = new {
+            umem::texpath::published(id);
+        }
         let old = self.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
         if old != 0 {
             if let Some(n) = self.naming.get_mut(&old) {

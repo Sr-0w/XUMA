@@ -742,6 +742,19 @@ fn work(scheduler: &'static Scheduler) {
         if result.is_ok() && let Some((s, e)) = destination_range(&job.request) {
             super::e1watch::after_ds_write(s, e - s);
         }
+        // `XUMA_TEXPATH=1` (umem texpath.rs): when this request was enqueued, started and done, by
+        // the addresses or the page numbers it wrote.
+        if result.is_ok() && umem::texpath::on() {
+            let bytes = u64::from(job.request.destination_size);
+            match destination_range(&job.request) {
+                Some((s, e)) => umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Range(s as u64, (e - s) as u64), bytes),
+                None => {
+                    let offset = (job.request.page_offset & 0xffff) as usize;
+                    let pages = read_list(job.request.destination.cast(), offset, job.request.destination_size as usize);
+                    umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Pages(&pages), bytes);
+                }
+            }
+        }
         walls_request(&job.request, &result, started);
         if let Some(traced) = traced {
             traced.end(&job, &result);
@@ -1074,7 +1087,7 @@ impl Note {
 
     fn enqueued_times(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || umem::texpath::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),

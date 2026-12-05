@@ -1,0 +1,121 @@
+# Texture latency at scene changes: the path, its instrument, its waits (2026-12-05)
+
+Validation criterion of M4 and pass C (PLAN.md): after a scene change textures take abnormally long
+to appear or to reach their detail. This file says what a texture goes through between the title's
+streaming request and its first use on the GPU, how each stage is timed (`XUMA_TEXPATH=1`), what each
+stage should cost by design, and which waits on the path depend on a timer, a frame count or a budget
+instead of on the thing they wait for. No measurement of a game run is in this file yet: the
+instrument was built and unit-tested offline; the numbers come with the first run that sets the switch.
+
+## 1. The path
+
+| # | Stage | Where | Real dependency |
+|---|---|---|---|
+| 1 | The title enqueues DirectStorage requests for the texture's bytes | boxon-hle `dstorage.rs` `enqueue_request` | the title |
+| 2 | A worker starts the request, reads, decompresses, writes the destination | `dstorage.rs` `work` / `execute` | a free worker, the file, M3's order between overlapping requests |
+| 3 | The title's pages are shown at the texture's addresses | xmem -> `umem::ledger` (`Shown` transitions) | the title's map calls |
+| 4 | The Vulkan image is made, or an existing one is invalidated | vkback `make_image` (at creation, at a slot naming a placed texture, or lazily when there is room), `derived_reach` | the event that names the texture; room in the texture budget |
+| 5 | Conversion or transfer: the fill from title memory (detile on the GPU into an arena image), refills | vkback `fill.rs` `upload`, `refresh.rs` `refresh_dirty` | the bytes being in the pages (2, 3); the fill ring; the refresh budget |
+| 6 | A descriptor slot shows the image | vkback `slotwrite.rs` `slot_set` | the title writing the slot; the slot read at an Execute |
+| 7 | First effective GPU use | the first submission made after 5 and 6, and its completion | the title's Execute, the GPU |
+
+An image bound in place over its pages (linear textures, `make_linear_in_place`) has no stage 5: the
+pages are the image.
+
+## 2. The instrument (`XUMA_TEXPATH=1`, `umem/src/texpath.rs`)
+
+Off by default; each hook costs one load of a `OnceLock<bool>` then. When on: one mutex, a few hash
+lookups per event, and the ledger's lock once per fill.
+
+**Keying across layers.** The renderer names a texture by id and knows its title range: the range of
+its derived registration (`umem::derived`, stage M4). DirectStorage names bytes by title address or by
+the title's physical page numbers; the ledger names pages by number and address. The instrument keeps
+*times of events* per 64 KiB page, by page number and by address (first request enqueued and started,
+last request done; last time the ledger showed it), never which page is where. When the renderer
+records a fill, the pages under the texture's range are asked of the ledger (the one authority, C0)
+and their event times are read and consumed. No page fact is mirrored; the page-time tables are
+bounded (2^20 entries, dropped wholesale past that).
+
+**Hooks.**
+
+| Time | Hook | Site |
+|---|---|---|
+| `ds_enqueued`, `ds_started`, `ds_done` | `texpath::ds_done(enqueued, started, dest, bytes)` | `dstorage.rs` `work`, after `execute` (the request's note keeps its enqueue instant when the switch is on) |
+| `pages` | `texpath::page_shown(addr)` | `umem::derived` when it drains a `Shown` transition (the stream's one consumer) |
+| `made` | `texpath::made(id)` | `make_image` |
+| the range, `in_place` | `texpath::range(id, addr, len, in_place)` | `derived_copy`, in-place binding |
+| `fill_first`, `fill_full`, fills, partial fills | `texpath::filled(id, partial)` | `upload`, `refresh_dirty` (GPU and CPU fills) |
+| refusals, budget waits, unnamed waits, full fill ring, retries by timer alone, invalidations | `texpath::put(id, Put::..)` | the branch of `upload` / `refresh_dirty` / `derived_reach` that takes each |
+| `published` | `texpath::published(id)` | `slot_set` |
+| `use_submitted`, `use_done` | `texpath::submitted(serial)`, `completed(serial)` | `bump_serial`, `retire` |
+| `gone` | `texpath::gone(id)` | `destroy_object`, a failed `make_image` |
+
+Stage 7 is an approximation, said here once: the first submission made after the texture was both
+published and whole may sample it; whether a draw of that submission really does is not tracked
+(that would need per-draw descriptor reads).
+
+**Latencies reported** (median, P95, max over textures; and over DirectStorage requests):
+1. ds queue: enqueued -> started;
+2. ds read: started -> done;
+3. data -> pages shown: ds done -> last page shown (0 when the pages were shown first);
+4. **data ready -> all contents filled**: from the later of (last request done, last page shown,
+   image made) to the first fill of all of its memory: the renderer's share, where timers, budgets
+   and refusals act;
+5. image made -> first fill recorded;
+6. **shown without all contents**: published -> all contents filled (the visible symptom: a slot
+   shows an image that is empty, partial or stale);
+7. all contents and published -> first submission completed;
+8. the whole path.
+
+**Scene changes.** A burst of 48 new textures within one second opens a scene change (the textures
+of that second join it); it stays open while bursts keep coming within 2 s. Per scene change: its
+textures, how long until 50 %, 95 % and all of them reached a completed submission with all contents,
+the eight latencies over its textures, and its waits by kind.
+
+**Output.** Every 120 presents the run log gets
+`texture path (XUMA_TEXPATH): N textures (+new), S scene changes, R DS requests; whole path median/P95/max; slowest stage "..." median/P95/max`
+and the full report is rewritten to `XUMA_TEXPATH_FILE` (default `texpath.txt` in the working
+directory, which is the run's folder under `run.sh`): DirectStorage latencies, stages over all
+textures, waits by kind, each scene change, then one line per texture with all its times and counts.
+
+## 3. What each stage should cost by design, and the waits that are not dependencies
+
+"Tick" below is a present (`VulkanBackend::frame_no`): at 30 fps, 33 ms; in a loading scene, whatever
+a frame takes then.
+
+| Stage | By design | Waits on a timer, frame count or budget (file:what) | Verdict |
+|---|---|---|---|
+| 1-2 DS | queue: until a worker is free; read: I/O + decompression | `dstorage.rs` `page_list`: polls every 1 ms up to **1.5 s** for a page list "not filled in yet"; `write_physical` retries with sleeps 2..128 ms, 12 times (**~1.5 s**) | Polling in place of the ledger: both wait for the title's pages to be known or mapped, which is a ledger transition. To replace by a wait on the page's `Shown` (M3 lease owner) |
+| 2 -> 5 notice | the renderer learns the bytes are there | write notes ride the event stream at the head of the next batch that ends with a queue call (`boxon-gpu-vk vklive.rs`); guard "rest" **3 ms** (`watch.rs`, `BOXON_GUARD_REST`) | One batch of latency by design; the rest is a timer |
+| 4 image made | at the event that names it | lazy creation when "no room": `room_for_textures` answer cached **100 ms**, target bytes cached **1 s** (`residency.rs:82,105`); speculative placed images paced per present (`index_placed_over_budget`, `paced_slots`) | Cached answers and a per-present pace: a texture named at a scene change can wait for the cache to expire or for its turn. Suspect |
+| 5 first fill | once, when the bytes are in the pages | speculative first fills are deferred when the per-present refresh budget is spent (`upload`: `refresh_over_budget`); a refused fill (memory not there) is retried by `backoff`: after 1, 2, 4 ... **64 presents** (`backoff.rs` `MAX_WAIT`: 2 s at 30 fps, more in a slow scene) | The backoff waits a number of presents for pages to arrive. With M4 the copy is registered over its (partly missing) pages, so the page that arrives invalidates it and the try comes at the next present. The timer stays as a fallback only for memory the ledger does not know (memory-derived.md, request 3) |
+| 5 partial fill | zeros for the missing part, completed when the pages arrive | `PARTIAL_EVERY` = **30 presents** between two reads of a partly mapped texture "while no write is reported"; `partial_unchanged` skips a read when no more of it is mapped | Same defect and same replacement: the registration over holes. The 30-present read is then redundant for ledger pages |
+| 5 refill | when its memory was written or its pages changed | the refresh budget: **4 ms** of recording and **64 MiB** per present (`VKB_REFRESH_MS`, `VKB_REFRESH_MB`, `texwatch::refresh_limits`); what is left stays dirty for the next present; forced fills (a copy reads it, a GPU-written texture) ignore it | A budget that throttles fills: at a scene change with hundreds of textures to (re)fill it sets a floor of (bytes / 64 MiB) presents. Prime suspect for "detail arrives late"; to be judged on the instrument's `budget_waits` and stage 4 |
+| 5 refill | | dirty textures no slot names are deferred until a slot names them or a copy reads them (`deferred`, `wake_deferred`) | A real dependency (use). Not a defect |
+| 5 refill | | the fill ring is full (`Prepared::Busy`): this one and the rest wait for the next refresh | A real dependency (GPU progress) if the ring's size is right; `ring_waits` tells |
+| 5 invalidation | one refill when the pages under a copy change | M4: every `Shown` under a registered copy invalidates it; a texture streamed in over several Executes is refilled whole each time a page arrives (as it was with the PE side's "a page mapped is a write" notes, which still come too) | An invalidation that refills more than needed: the refill should read the pages that changed. To fix with dirty state per subresource or per page range (study 4.6); not done here |
+| 6 descriptor | at the slot write | slots left null for a cause that can pass are retried by the same `backoff` (1..64 presents) (`slotwrite::Exit::Retry`, `take_retry_slots`); slots "refused for want of texture room" wait for room | The retry timer again; the dependency is the image being made (room) or the memory being there |
+| 4/5 churn | none | a copy whose source's first page has been unmapped **6 s** goes (`srclife.rs` `GONE_MS`); unnamed textures idle **4 frames and 5 s** are let go (`residency.rs:151`) | Time-based eviction: after a scene change the textures of the previous scene go by the clock, and the ones needed again are made and filled again. The dependency is the budget (M5) and the pages' generation (M4) |
+
+## 4. Fix made in this stage
+
+* A copy whose fill was refused (memory not there) stays registered over its pages
+  (`fill.rs`, `refresh.rs`: `derived_copy` in the `NotNow` branches). A page shown there invalidates
+  it, which marks it dirty; `TexWatch::take_dirty` brings its retry to the next present instead of the
+  backoff's 1..64. Partial fills were registered already (M4). Test:
+  `vkback/tests/memory_contracts.rs` `a_refused_fill_follows_the_arrival_of_its_page`.
+* Not changed without a measurement: the refresh budget, the pacing of speculative images, the
+  eviction clocks. Nothing is preloaded, delayed or refreshed systematically.
+
+## 5. What a run should show
+
+Run with `XUMA_TEXPATH=1` and read `texpath.txt`:
+* stage 4 ("data ready -> all contents filled") large with `budget_waits` high: the refresh budget is
+  the floor; the fix is to order fills by what is shown and to size the budget on the GPU's real
+  progress, not a constant per present;
+* stage 4 large with `refused` and `timer_retries` high and `pages_unknown` > 0: the texture's memory
+  is not in the ledger (commit regions), the timers still act: request 3 of memory-derived.md;
+* stage 6 ("shown without all contents") large: descriptors are published before contents; compare
+  with stage 1-3 to see whether the bytes were late (the title's streaming) or the fill was;
+* stages 1-2 large: DirectStorage (workers, the 1.5 s polls above);
+* many `invalidated` per texture with as many fills: the whole-texture refill per arriving page.

@@ -103,6 +103,7 @@ impl VulkanBackend {
     pub(crate) fn bump_serial(&mut self) {
         self.serial += 1;
         umem::inflight::seal(self.serial);
+        umem::texpath::submitted(self.serial);
         if let Some(m) = &self.d.keep {
             m.reader_reserve(self.serial + 1);
         }
