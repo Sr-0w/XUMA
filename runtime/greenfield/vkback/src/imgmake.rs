@@ -237,6 +237,7 @@ impl VulkanBackend {
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
             })?;
             self.count_tiling(&info);
+            self.in_place.insert(image, (address, pitch * u64::from(h), mem, off, uav, false));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }
@@ -266,3 +267,30 @@ fn img_init_barrier(image: vk::Image, range: vk::ImageSubresourceRange) -> vk::I
         .image(image)
         .subresource_range(range)
 }
+
+impl VulkanBackend {
+    /// G investigation: every image bound in place whose title address is now backed by other
+    /// memory than the image's binding (the title remapped or freed it): the image writes (UAV) or
+    /// reads the old physical pages. One line per image, the first time; counts of all checked.
+    pub(crate) fn check_in_place(&mut self) -> Vec<String> {
+        let Some(tm) = self.tm.as_ref() else { return vec![] };
+        let mut out = vec![];
+        let live: usize = self.in_place.len();
+        for (image, (address, len, mem, off, uav, said)) in self.in_place.iter_mut() {
+            if *said {
+                continue;
+            }
+            let now = tm.m.memory_at(*address as usize);
+            if now != Some((*mem, *off)) {
+                *said = true;
+                let tl = umem::timeline::hole("in-place image over title memory", *address);
+                out.push(format!(
+                    "  in-place image no longer over its title memory (G): image {:?} at {address:#x}+{len:#x} unordered {uav}: bound to {:?}+{off:#x}, title address now {:?} {tl} ({live} in-place images)",
+                    image, mem, now
+                ));
+            }
+        }
+        out
+    }
+}
+

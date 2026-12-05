@@ -23,6 +23,9 @@ impl Live {
             }
             crate::usage::shader_pages(&marks);
         }
+        for line in self.be.check_in_place() {
+            (self.log)(&line);
+        }
         if let Some(line) = crate::usage::present() {
             (self.log)(&line);
         }

@@ -123,6 +123,7 @@ impl VulkanBackend {
                     self.shown.1.remove(&old);
                     // The last slot of an image kept for its slots (`retire_image`) shows something else.
                     if let Some((views, img)) = self.kept_shown.remove(&old) {
+                        self.in_place.remove(&img.image);
                         self.retired.push((self.serial + 1, views, Some(img)));
                     }
                 }
@@ -150,6 +151,7 @@ impl VulkanBackend {
             return;
         }
         // Recorded and not yet submitted work goes with the next serial at the latest.
+        self.in_place.remove(&img.image);
         self.retired.push((self.serial + 1, views, Some(img)));
     }
 

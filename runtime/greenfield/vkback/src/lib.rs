@@ -354,6 +354,9 @@ pub struct VulkanBackend {
     /// How many addresses of `targets_at` name each id (`target_at`): `destroy_object` scans
     /// `targets_at` only for an id it holds.
     target_ids: HashMap<u64, u32>,
+    /// G investigation: images bound in place over title memory: (address, length, memory, offset,
+    /// unordered, already reported) by image (`imgmake.rs` `make_linear_in_place`, checked at presents).
+    pub(crate) in_place: HashMap<vk::Image, (u64, u64, vk::DeviceMemory, u64, bool, bool)>,
     /// The keys of `attach_cache` by image, for `destroy_object`. `destroy_object` scanned every attachment
     /// view and every GPU-written texture's address for each object gone; superseded placed textures go by the
     /// thousand in the stream-in. These two indexes name what to remove; the same entries go. It was the A/B
@@ -802,6 +805,7 @@ impl VulkanBackend {
                 placed_next: 0,
                 targets_at: BTreeMap::new(),
                 target_ids: HashMap::new(),
+                in_place: HashMap::new(),
                 attach_of: HashMap::new(),
                 placed_at: BTreeMap::new(),
                 held_from: HashMap::new(),
@@ -2455,6 +2459,7 @@ impl Backend for VulkanBackend {
             static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *KEEP.get_or_init(|| crate::envc!("VKB_KEEP_DESTROYED").is_ok_and(|v| v == "1")) {
                 self.attach_views.extend(views);
+                self.in_place.remove(&img.image);
                 self.graveyard.push(img);
             } else {
                 self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
