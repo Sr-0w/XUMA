@@ -1,0 +1,794 @@
+//! Pass E, hardware ray tracing (`BOXON_HW_RT=1`, off by default): the title's ray-tracing
+//! structures as `VK_KHR_acceleration_structure` structures.
+//!
+//! boxon-hle serves the title's `XboxBvhBuilder.dll` (`vk_hle/xboxbvh.rs`); each build,
+//! rehydration and copy arrives here in the title's list order as `Call::HwRtBuild` /
+//! `Call::HwRtCopy` (boxon-gpu-vk `hwrt.rs` records, `frame::hwrt` parses). Each console
+//! structure, by its destination address, gets a host structure: its identity is the console
+//! address, the host structure is derived data (counted in [`HwRt::line`]). The traversal loops
+//! the translator lifted to `RayQuery` read the host top level through a root address
+//! ([`VulkanBackend::hwrt_tlas_address`]).
+//!
+//! What a build is given is made on the card from title memory read through the title window
+//! (`shaders/hwrt_prep.comp`), at every build: indices clamped (a triangle naming a vertex past
+//! the count becomes 0,0,0), positions to float3 with far or non-finite ones NaN (an inactive
+//! triangle), the title's meshlet indices and quantised positions decoded, a transform copied
+//! aligned, the top level's instances given the host bottom levels' addresses from a sorted
+//! table (an address with no host structure: an inactive instance). A geometry that cannot be
+//! given keeps its place as an empty one, so `GeometryIndex` stays the title's (#3706).
+//! These are leases, reused once the timeline passed the submission that used them; nothing of
+//! title memory has a second home.
+//!
+//! Refits (`PERFORM_UPDATE`) only with `BOXON_HW_RT_REFIT=1`, as the reference (skinned
+//! characters kept an older pose with refits); otherwise an update is built whole. A copy
+//! (compaction, clone) gives the destination the same host structure (no GPU copy); a later
+//! build of either makes it a structure of its own. A top level keeps the bottom levels it may
+//! name until it is built again.
+//!
+//! Ported from the Victory D3D12 tree (`victory-gpu` `hwrt.rs`), after
+//! SandBar-developer/VIctory-SandBar, Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0, 5f55bca8;
+//! original by dakisback2/VIctory-Nvidia-Linux ecc49d5b, 72f8316a (GPL-3.0).
+
+use crate::VulkanBackend;
+use crate::dev::{Buf, Dev};
+use crate::fx::HashMap;
+use ash::vk;
+use frame::hwrt::{Build, Geometry, NULL_GEOMETRY};
+use std::sync::Arc;
+
+/// `BOXON_HW_RT=1` (umem enables the device extensions with the same switch).
+pub fn requested() -> bool {
+    umem::hw_rt_requested()
+}
+
+/// `BOXON_HW_RT_REFIT=1`: dynamic bottom levels refitted when the title asks (off: built whole).
+fn refit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOXON_HW_RT_REFIT").is_ok_and(|v| v == "1"))
+}
+
+/// Console index formats (DXGI numbers).
+const IFMT_R16_UINT: u32 = 57;
+const IFMT_R32_UINT: u32 = 42;
+const IFMT_R32_TYPELESS: u32 = 39;
+/// The title's meshlet-compressed indices (`DXGI_FORMAT_R16_TYPELESS`).
+const IFMT_MESHLET: u32 = 53;
+/// The title's quantised 24-24-16 positions (`DXGI_FORMAT_R32G32_FLOAT`, 8 bytes a vertex).
+const VFMT_QUANT24: u32 = 16;
+
+/// How positions of a console vertex format are read (`hwrt_prep.comp` mode 3: the encoding in
+/// the low byte, the components above), `None` for a format the console builder does not take.
+pub(crate) fn vertex_kind(fmt: u32) -> Option<u32> {
+    let k = |enc: u32, comps: u32| Some(enc | comps << 8);
+    match fmt {
+        1 | 2 | 5 | 6 => k(0, 3),
+        15 => k(0, 2),
+        9 | 10 => k(1, 3),
+        33 | 34 => k(1, 2),
+        11 => k(2, 3),
+        35 => k(2, 2),
+        13 => k(3, 3),
+        37 => k(3, 2),
+        28 => k(4, 3),
+        49 => k(4, 2),
+        31 => k(5, 3),
+        51 => k(5, 2),
+        24 => k(6, 3),
+        _ => None,
+    }
+}
+
+/// `hwrt_prep.comp` modes.
+mod mode {
+    pub const IB16: u32 = 0;
+    pub const IB32: u32 = 1;
+    pub const MESHLET: u32 = 2;
+    pub const POSITIONS: u32 = 3;
+    pub const QUANT24: u32 = 4;
+    pub const TRANSFORM: u32 = 5;
+    pub const INSTANCES: u32 = 6;
+}
+
+/// One host acceleration structure.
+pub(crate) struct HostAs {
+    accel: vk::AccelerationStructureKHR,
+    buf: Buf,
+    /// Its device address (what a top level's instance or a ray query names).
+    addr: u64,
+    top: bool,
+    /// Built with `ALLOW_UPDATE`.
+    updatable: bool,
+    /// Primitives per geometry (what a refit must keep).
+    prims: Vec<u32>,
+    /// A top level: the bottom levels it may name (kept alive until it is built again).
+    keeps: Vec<Arc<HostAs>>,
+}
+
+/// One prep dispatch: the push block of `hwrt_prep.comp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Prep {
+    pub src: u64,
+    pub dst: u64,
+    pub aux: u64,
+    pub count: u32,
+    pub limit: u32,
+    pub mode: u32,
+    pub fmt: u32,
+}
+
+impl Prep {
+    pub(crate) fn bytes(&self) -> [u8; 40] {
+        let mut b = [0u8; 40];
+        b[0..8].copy_from_slice(&self.src.to_le_bytes());
+        b[8..16].copy_from_slice(&self.dst.to_le_bytes());
+        b[16..24].copy_from_slice(&self.aux.to_le_bytes());
+        b[24..28].copy_from_slice(&self.count.to_le_bytes());
+        b[28..32].copy_from_slice(&self.limit.to_le_bytes());
+        b[32..36].copy_from_slice(&self.mode.to_le_bytes());
+        b[36..40].copy_from_slice(&self.fmt.to_le_bytes());
+        b
+    }
+}
+
+/// Counters since the start: builds (bottom, top), refits, copies, rehydrations, geometries
+/// given empty (format not taken, null slot, misaligned), copies whose source had no host
+/// structure, postbuild answers, top levels bound, top levels missing at a bind.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Stats {
+    pub blas: u64,
+    pub tlas: u64,
+    pub refits: u64,
+    pub copies: u64,
+    pub rehydrated: u64,
+    pub empty_geometries: u64,
+    pub copy_missing: u64,
+    pub postbuild: u64,
+    pub bound: u64,
+    pub bound_missing: u64,
+}
+
+/// The smallest lease handed out.
+const LEASE_MIN: u64 = 64 << 10;
+/// Spare leases kept beyond those in use (bytes).
+const LEASE_SPARE: u64 = 256 << 20;
+
+/// The manager (one per renderer, made at the first call: `VulkanBackend::hwrt_mut`).
+pub(crate) struct HwRt {
+    accel: ash::khr::acceleration_structure::Device,
+    prep: (vk::Pipeline, vk::PipelineLayout),
+    /// Console destination address -> host structure.
+    map: HashMap<u64, Arc<HostAs>>,
+    /// Bumped at every change of a bottom level in `map` (the instance table's key).
+    version: u64,
+    /// The sorted instance table of `version`: (version, buffer, entries, the structures in it).
+    table: Option<(u64, Buf, u32, Vec<Arc<HostAs>>)>,
+    /// Leases in use until a serial, and free ones (device local, host visible).
+    leases: Vec<(u64, Buf, bool)>,
+    free: Vec<(Buf, bool)>,
+    /// Structures let go, destroyed once the timeline passed the serial and nothing holds them.
+    graves: Vec<(u64, Arc<HostAs>)>,
+    /// Storage of destroyed structures, for new ones (a dynamic bottom level is made again every
+    /// frame while a top level holds the old one: no allocation each time).
+    storage: Vec<Buf>,
+    /// An empty top level: what a ray query reads where the title's is not built (every ray misses).
+    empty: Option<Arc<HostAs>>,
+    scratch_align: u64,
+    pub(crate) stats: Stats,
+}
+
+impl HwRt {
+    /// The manager on `d`, `None` when the device has no acceleration structures (the caller
+    /// says so, loudly, once).
+    pub(crate) fn new(d: &Dev, accel: ash::khr::acceleration_structure::Device) -> Result<HwRt, String> {
+        let mut asp = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut asp);
+        unsafe { d.instance.get_physical_device_properties2(d.phys, &mut p2) };
+        let scratch_align = u64::from(asp.min_acceleration_structure_scratch_offset_alignment).max(256);
+        let prep = unsafe {
+            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/hwrt_prep.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let m = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
+            let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(40)];
+            let pl = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
+            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
+            let p = d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
+            d.dev.destroy_shader_module(m, None);
+            (p, pl)
+        };
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], free: vec![], graves: vec![], storage: vec![], empty: None, scratch_align, stats: Stats::default() })
+    }
+
+    /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
+    /// with [`Self::release`].
+    fn lease(&mut self, d: &Dev, size: u64, host: bool) -> Result<Buf, String> {
+        let size = size.max(LEASE_MIN).next_power_of_two();
+        if let Some(i) = self.free.iter().position(|(b, h)| *h == host && b.size >= size && b.size <= size * 2) {
+            return Ok(self.free.swap_remove(i).0);
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        d.buffer(size, usage, host)
+    }
+
+    /// `b` is in use until the timeline passes `serial`.
+    fn release(&mut self, b: Buf, host: bool, serial: u64) {
+        self.leases.push((serial, b, host));
+    }
+
+    /// The timeline passed `done`: leases and structures let go before it are free.
+    pub(crate) fn retire(&mut self, d: &Dev, done: u64) {
+        let mut keep = vec![];
+        for (s, b, h) in std::mem::take(&mut self.leases) {
+            if s <= done {
+                self.free.push((b, h));
+            } else {
+                keep.push((s, b, h));
+            }
+        }
+        self.leases = keep;
+        let mut spare: u64 = self.free.iter().map(|(b, _)| b.size).sum();
+        while spare > LEASE_SPARE {
+            let Some((b, _)) = self.free.pop() else { break };
+            spare -= b.size;
+            d.free_buf(b);
+        }
+        let mut keep = vec![];
+        for (s, a) in std::mem::take(&mut self.graves) {
+            if s <= done && Arc::strong_count(&a) == 1 {
+                if let Ok(a) = Arc::try_unwrap(a) {
+                    self.destroy(d, a);
+                }
+            } else {
+                keep.push((s, a));
+            }
+        }
+        self.graves = keep;
+    }
+
+    fn destroy(&mut self, d: &Dev, a: HostAs) {
+        unsafe { self.accel.destroy_acceleration_structure(a.accel, None) };
+        // Its storage serves a structure made later; beyond the spare budget it goes.
+        let spare: u64 = self.storage.iter().map(|b| b.size).sum();
+        if spare + a.buf.size <= LEASE_SPARE {
+            self.storage.push(a.buf);
+        } else {
+            d.free_buf(a.buf);
+        }
+        // Its bottom levels go with the last top level holding them (graves, in turn).
+        drop(a.keeps);
+    }
+
+    /// A host structure of `size` bytes and type `top`.
+    fn create(&mut self, d: &Dev, size: u64, top: bool) -> Result<HostAs, String> {
+        let size = size.next_multiple_of(256);
+        let buf = match self.storage.iter().position(|b| b.size >= size && b.size <= size * 2) {
+            Some(i) => self.storage.swap_remove(i),
+            None => d.buffer(size.next_power_of_two().max(LEASE_MIN), vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?,
+        };
+        let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
+        let ci = vk::AccelerationStructureCreateInfoKHR::default().buffer(buf.buf).size(size).ty(ty);
+        let accel = match unsafe { self.accel.create_acceleration_structure(&ci, None) } {
+            Ok(a) => a,
+            Err(e) => {
+                self.storage.push(buf);
+                return Err(format!("vkCreateAccelerationStructureKHR {size} B: {e}"));
+            }
+        };
+        let addr = unsafe { self.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
+        Ok(HostAs { accel, buf, addr, top, updatable: false, prims: vec![], keeps: vec![] })
+    }
+
+    /// The host top level for the console structure at `console`: its device address, or the
+    /// empty top level's (every ray misses) when it is not built.
+    pub(crate) fn tlas_address(&mut self, console: u64) -> Option<u64> {
+        if let Some(a) = self.map.get(&console).filter(|a| a.top) {
+            self.stats.bound += 1;
+            return Some(a.addr);
+        }
+        self.stats.bound_missing += 1;
+        self.empty.as_ref().map(|a| a.addr)
+    }
+
+    /// Bytes of host structures held (derived data), structures, leases in use and spare.
+    pub(crate) fn bytes(&self) -> (u64, usize, u64, u64) {
+        let held: u64 = self.map.values().map(|a| a.buf.size).sum::<u64>() + self.graves.iter().map(|(_, a)| a.buf.size).sum::<u64>();
+        let used: u64 = self.leases.iter().map(|(_, b, _)| b.size).sum();
+        let spare: u64 = self.free.iter().map(|(b, _)| b.size).sum::<u64>() + self.storage.iter().map(|b| b.size).sum::<u64>();
+        (held, self.map.len(), used, spare)
+    }
+
+    /// The log line (every report window): counters and memory.
+    pub(crate) fn line(&self) -> String {
+        let (held, n, used, spare) = self.bytes();
+        let s = &self.stats;
+        format!(
+            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {})",
+            held as f64 / 1048576.0,
+            used as f64 / 1048576.0,
+            spare as f64 / 1048576.0,
+            s.blas,
+            s.tlas,
+            s.refits,
+            s.rehydrated,
+            s.copies,
+            s.copy_missing,
+            s.empty_geometries,
+            s.postbuild,
+            s.bound,
+            s.bound_missing,
+        )
+    }
+}
+
+/// What a build is given, worked out before anything is recorded.
+struct Planned {
+    build: Build,
+    geoms: Vec<crate::tape::AsGeom>,
+    ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+    preps: Vec<Prep>,
+    /// Leases this build uses (device local unless the flag).
+    leases: Vec<(Buf, bool)>,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+    /// A refit of this host structure (`BOXON_HW_RT_REFIT=1`).
+    refit_of: Option<Arc<HostAs>>,
+    /// A top level: the bottom levels its instance table names.
+    keeps: Vec<Arc<HostAs>>,
+}
+
+/// The device address of title address `va` through the title window.
+fn window(bias: u64, va: u64) -> u64 {
+    bias.wrapping_add(va)
+}
+
+impl VulkanBackend {
+    /// The manager, made at the first call; `None` (said once, loudly) without the device
+    /// extensions.
+    pub(crate) fn hwrt_mut(&mut self) -> Option<&mut HwRt> {
+        if self.hwrt.is_none() && !self.hwrt_refused {
+            let made = match self.vk.f.accel.clone() {
+                Some(a) => HwRt::new(&self.d, a),
+                None => Err("BOXON_HW_RT=1 without VK_KHR_acceleration_structure + VK_KHR_ray_query on this device".into()),
+            };
+            match made {
+                Ok(h) => {
+                    self.hwrt = Some(Box::new(h));
+                    self.hwrt_make_empty();
+                }
+                Err(e) => {
+                    self.hwrt_refused = true;
+                    self.fail("hardware RT unavailable: the title's structures are not built (every lifted ray misses)", || e);
+                }
+            }
+        }
+        self.hwrt.as_deref_mut()
+    }
+
+    /// The title window's device address (title address 0), if there is one.
+    fn hwrt_bias(&self) -> Option<u64> {
+        self.tm.as_ref().and_then(|t| t.m.title_window()).map(|(_, da)| da)
+    }
+
+    /// `Call::HwRtBuild`: the builds of one call of the title's builder, in its order.
+    pub(crate) fn hwrt_build(&mut self, record: &[u8]) {
+        let builds = match frame::hwrt::parse_builds(record) {
+            Ok(b) => b,
+            Err(e) => {
+                self.fail("hardware RT build record does not parse (dropped)", || e);
+                return;
+            }
+        };
+        let Some(bias) = self.hwrt_bias() else {
+            self.fail("hardware RT without a title window: builds dropped", String::new);
+            return;
+        };
+        if self.hwrt_mut().is_none() {
+            return;
+        }
+        let Some(cb) = self.cb else { return };
+        let serial = self.serial + 1;
+        // Bottom levels first (their host structures exist once planned: a top level's
+        // instance table, planned after, names them), then the top levels.
+        let (bottoms, tops): (Vec<Build>, Vec<Build>) = builds.into_iter().partition(|b| !b.is_top());
+        // Each planned and placed in turn: a top level's instance table names the bottom levels
+        // placed before it in the same call.
+        let mut records = Vec::new();
+        for b in bottoms.into_iter().chain(tops) {
+            let placed = self.hwrt_plan(b, bias).and_then(|p| self.hwrt_place(p));
+            match placed {
+                Ok(r) => records.push(r),
+                Err(e) => self.fail("hardware RT build not made (dropped)", || e),
+            }
+        }
+        if records.is_empty() {
+            return;
+        }
+        // Record: the preps, a barrier, bottom-level builds, a barrier, top-level builds, a barrier.
+        self.end_pass(cb);
+        self.barrier_all(cb);
+        let cb = self.pre_op(cb, "op: copy");
+        self.bound.1[1] = vk::Pipeline::null();
+        self.bound.2[1] = vk::PipelineLayout::null();
+        let (pipe, layout) = self.hwrt.as_ref().map(|h| h.prep).unwrap();
+        let any_prep = records.iter().any(|r| !r.0.preps.is_empty());
+        if any_prep {
+            unsafe { self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe) };
+            for (p, ..) in &records {
+                for prep in &p.preps {
+                    unsafe {
+                        self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &prep.bytes());
+                        self.vk.cmd_dispatch(cb, prep.count.div_ceil(64).clamp(1, 65_535), 1, 1);
+                    }
+                }
+            }
+            self.barrier_all(cb);
+        }
+        let mut last_top = None;
+        for (p, dst, scratch, mode, src) in &records {
+            let top = p.build.is_top();
+            if last_top == Some(false) && top {
+                self.barrier_all(cb);
+            }
+            last_top = Some(top);
+            let b = crate::tape::AsBuild {
+                ty: if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL },
+                flags: p.flags,
+                mode: *mode,
+                src: *src,
+                dst: *dst,
+                scratch: *scratch,
+                geoms: p.geoms.clone(),
+                ranges: p.ranges.clone(),
+            };
+            unsafe { self.vk.cmd_build_as(cb, b) };
+        }
+        self.barrier_all(cb);
+        self.dirty = true;
+        // Postbuild answers: the size told at prebuild (the title places its copies with it).
+        let mut answers = vec![];
+        for (p, ..) in &records {
+            for &(address, kind) in &p.build.postbuild {
+                match kind {
+                    0 | 3 => answers.push((address, p.build.told)),
+                    2 => {
+                        answers.push((address, p.build.told));
+                        answers.push((address + 8, 0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Leases back after this submission.
+        let h = self.hwrt.as_mut().unwrap();
+        for (p, ..) in records {
+            for (b, host) in p.leases {
+                h.release(b, host, serial);
+            }
+        }
+        h.stats.postbuild += answers.len() as u64;
+        for (address, value) in answers {
+            self.write_label(address, value, 64);
+        }
+        self.sync_op(|| "hardware RT builds".to_owned());
+    }
+
+    /// What `b` is given: geometries with their prep dispatches, or the instance table.
+    fn hwrt_plan(&mut self, b: Build, bias: u64) -> Result<Planned, String> {
+        let refit = refit_enabled();
+        let d = &self.d as *const Dev;
+        let h = self.hwrt.as_mut().unwrap();
+        // SAFETY: `self.d` is not touched through `h` (a separate field).
+        let d = unsafe { &*d };
+        let mut flags = vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F);
+        let mut p = Planned { build: b, geoms: vec![], ranges: vec![], preps: vec![], leases: vec![], flags, refit_of: None, keeps: vec![] };
+        if p.build.is_top() {
+            let n = p.build.num_descs;
+            // The instance table: every bottom level, sorted by console address.
+            if h.table.as_ref().is_none_or(|t| t.0 != h.version) {
+                let mut rows: Vec<(u64, Arc<HostAs>)> = h.map.iter().filter(|(_, a)| !a.top).map(|(&k, a)| (k, a.clone())).collect();
+                rows.sort_by_key(|r| r.0);
+                let tb = h.lease(d, (rows.len() as u64 * 16).max(16), true)?;
+                for (i, (k, a)) in rows.iter().enumerate() {
+                    // SAFETY: host visible, mapped, 16 bytes an entry inside the lease.
+                    unsafe {
+                        let at = tb.ptr.add(i * 16) as *mut u64;
+                        at.write_unaligned(*k);
+                        at.add(1).write_unaligned(a.addr);
+                    }
+                }
+                if let Some((_, old, _, _)) = h.table.take() {
+                    // The old table may still be read by work in flight.
+                    h.release(old, true, self.serial + 1);
+                }
+                let entries = rows.len() as u32;
+                h.table = Some((h.version, tb, entries, rows.into_iter().map(|r| r.1).collect()));
+            }
+            let (_, tb, entries, keeps) = h.table.as_ref().unwrap();
+            let (table_addr, entries) = (tb.addr, *entries);
+            p.keeps = keeps.clone();
+            let out = h.lease(d, u64::from(n.max(1)) * 64, false)?;
+            if n > 0 && p.build.instances != 0 {
+                p.preps.push(Prep { src: window(bias, p.build.instances), dst: out.addr, aux: table_addr, count: n, limit: entries, mode: mode::INSTANCES, fmt: 0 });
+            }
+            let n = if p.build.instances == 0 { 0 } else { n };
+            p.geoms.push(crate::tape::AsGeom::Instances { flags: vk::GeometryFlagsKHR::empty(), data: out.addr });
+            p.ranges.push(vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n));
+            p.leases.push((out, false));
+            h.stats.tlas += 1;
+            p.flags = flags & !vk::BuildAccelerationStructureFlagsKHR::from_raw(0x20);
+            return Ok(p);
+        }
+        // A bottom level: an AABB one if any geometry is (Vulkan: one type per structure).
+        let aabbs = p.build.geometries.iter().any(|g| g.kind == 1);
+        let dummy = h.lease(d, LEASE_MIN, false)?;
+        let empty_geom = |aabbs: bool| {
+            if aabbs {
+                crate::tape::AsGeom::Aabbs { flags: vk::GeometryFlagsKHR::empty(), data: dummy.addr, stride: 24 }
+            } else {
+                crate::tape::AsGeom::Triangles { flags: vk::GeometryFlagsKHR::empty(), vertices: dummy.addr, stride: 12, max_vertex: 0, indices: 0, transform: 0 }
+            }
+        };
+        let geoms: Vec<Geometry> = p.build.geometries.clone();
+        for g in &geoms {
+            let gflags = vk::GeometryFlagsKHR::from_raw(g.flags & 0x3);
+            let range = |n: u32| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n);
+            match g.kind {
+                0 if !aabbs => {
+                    let (vcount, icount) = (g.vertex_count(), g.index_count());
+                    let tris = if icount > 0 { icount / 3 } else { vcount / 3 };
+                    let vfmt = g.vertex_format();
+                    let kind = if vfmt == VFMT_QUANT24 { Some(u32::MAX) } else { vertex_kind(vfmt) };
+                    let imode = match g.index_format() {
+                        _ if icount == 0 => Some(None),
+                        IFMT_R16_UINT => Some(Some(mode::IB16)),
+                        IFMT_R32_UINT | IFMT_R32_TYPELESS => Some(Some(mode::IB32)),
+                        IFMT_MESHLET => Some(Some(mode::MESHLET)),
+                        _ => None,
+                    };
+                    let (Some(kind), Some(imode)) = (kind, imode) else {
+                        h.stats.empty_geometries += 1;
+                        p.geoms.push(empty_geom(false));
+                        p.ranges.push(range(0));
+                        continue;
+                    };
+                    if vcount == 0 || tris == 0 || g.vertex_buffer() == 0 || (icount > 0 && g.index_buffer() == 0) {
+                        h.stats.empty_geometries += 1;
+                        p.geoms.push(empty_geom(false));
+                        p.ranges.push(range(0));
+                        continue;
+                    }
+                    let vb = h.lease(d, u64::from(vcount) * 12, false)?;
+                    let stride = (g.vertex_stride() & 0x7FFF) as u32;
+                    if kind == u32::MAX {
+                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride.max(8), mode: mode::QUANT24, fmt: 0 });
+                    } else {
+                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride, mode: mode::POSITIONS, fmt: kind });
+                    }
+                    let mut indices = 0;
+                    if let Some(m) = imode {
+                        let ib = h.lease(d, u64::from(tris) * 12, false)?;
+                        p.preps.push(Prep { src: window(bias, g.index_buffer()), dst: ib.addr, aux: 0, count: tris, limit: vcount, mode: m, fmt: 0 });
+                        indices = ib.addr;
+                        p.leases.push((ib, false));
+                    }
+                    let mut transform = 0;
+                    if g.transform() != 0 {
+                        let t = h.lease(d, 64, false)?;
+                        p.preps.push(Prep { src: window(bias, g.transform()), dst: t.addr, aux: 0, count: 12, limit: 0, mode: mode::TRANSFORM, fmt: 0 });
+                        transform = t.addr;
+                        p.leases.push((t, false));
+                    }
+                    p.geoms.push(crate::tape::AsGeom::Triangles { flags: gflags, vertices: vb.addr, stride: 12, max_vertex: vcount - 1, indices, transform });
+                    p.ranges.push(range(tris));
+                    p.leases.push((vb, false));
+                }
+                1 if aabbs => {
+                    let (count, start, stride) = g.aabbs();
+                    if count == 0 || start == 0 || start % 8 != 0 || stride < 24 || stride % 8 != 0 || count > u64::from(u32::MAX) {
+                        h.stats.empty_geometries += 1;
+                        p.geoms.push(empty_geom(true));
+                        p.ranges.push(range(0));
+                        continue;
+                    }
+                    p.geoms.push(crate::tape::AsGeom::Aabbs { flags: gflags, data: window(bias, start), stride });
+                    p.ranges.push(range(count as u32));
+                }
+                _ => {
+                    // A null slot, or a geometry of the other type than the structure's.
+                    if g.kind != NULL_GEOMETRY {
+                        h.stats.empty_geometries += 1;
+                    }
+                    p.geoms.push(empty_geom(aabbs));
+                    p.ranges.push(range(0));
+                }
+            }
+        }
+        p.leases.push((dummy, false));
+        // A refit where the title asks for one and the host structure can take it; otherwise
+        // the update is built whole.
+        let prims: Vec<u32> = p.ranges.iter().map(|r| r.primitive_count).collect();
+        if p.build.is_update() {
+            if refit
+                && let Some(src) = h.map.get(&p.build.source)
+                && src.updatable
+                && !src.top
+                && src.prims == prims
+            {
+                p.refit_of = Some(src.clone());
+                h.stats.refits += 1;
+            }
+            flags &= !vk::BuildAccelerationStructureFlagsKHR::from_raw(0x20);
+        }
+        if p.build.rehydrate {
+            h.stats.rehydrated += 1;
+        }
+        h.stats.blas += 1;
+        p.flags = flags;
+        Ok(p)
+    }
+
+    /// The host structure `p` builds into (made, or the one in place when it can take it), its
+    /// scratch, the mode and the source.
+    #[allow(clippy::type_complexity)]
+    fn hwrt_place(&mut self, mut p: Planned) -> Result<(Planned, vk::AccelerationStructureKHR, u64, vk::BuildAccelerationStructureModeKHR, vk::AccelerationStructureKHR), String> {
+        let d = &self.d as *const Dev;
+        let serial = self.serial + 1;
+        let h = self.hwrt.as_mut().unwrap();
+        // SAFETY: `self.d` is not touched through `h` (a separate field).
+        let d = unsafe { &*d };
+        let top = p.build.is_top();
+        let geoms: Vec<vk::AccelerationStructureGeometryKHR<'_>> = p.geoms.iter().map(crate::tape::AsGeom::vk).collect();
+        let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(ty).flags(p.flags).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&geoms);
+        let counts: Vec<u32> = p.ranges.iter().map(|r| r.primitive_count).collect();
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        unsafe { h.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &counts, &mut sizes) };
+        drop(geoms);
+        let (mode, src) = match &p.refit_of {
+            Some(s) => (vk::BuildAccelerationStructureModeKHR::UPDATE, s.accel),
+            None => (vk::BuildAccelerationStructureModeKHR::BUILD, vk::AccelerationStructureKHR::null()),
+        };
+        let scratch_need = if p.refit_of.is_some() { sizes.update_scratch_size } else { sizes.build_scratch_size };
+        let scratch = h.lease(d, scratch_need + h.scratch_align, false)?;
+        let scratch_addr = scratch.addr.next_multiple_of(h.scratch_align);
+        p.leases.push((scratch, false));
+        let dest = p.build.dest;
+        // In place: a refit into its own source, or a rebuild of a structure only the map holds
+        // that is big enough (no work in flight reads it out of order: one queue, barriers).
+        let reuse = match h.map.get(&dest) {
+            Some(a) if Arc::strong_count(a) == 1 && a.top == top && a.buf.size >= sizes.acceleration_structure_size => true,
+            Some(a) if p.refit_of.as_ref().is_some_and(|s| Arc::ptr_eq(s, a)) => true,
+            _ => false,
+        };
+        let updatable = p.flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE);
+        let dst = if reuse {
+            let a = h.map.get_mut(&dest).unwrap();
+            match Arc::get_mut(a) {
+                Some(m) => {
+                    m.updatable = updatable;
+                    m.prims = counts.clone();
+                    m.keeps = std::mem::take(&mut p.keeps);
+                    m.accel
+                }
+                // (a refit into its source while a top level holds it: in place, as asked)
+                None => a.accel,
+            }
+        } else {
+            let mut a = h.create(d, sizes.acceleration_structure_size, top)?;
+            a.updatable = updatable;
+            a.prims = counts.clone();
+            a.keeps = std::mem::take(&mut p.keeps);
+            let accel = a.accel;
+            if let Some(old) = h.map.insert(dest, Arc::new(a)) {
+                h.graves.push((serial, old));
+            }
+            accel
+        };
+        if !top {
+            h.version += 1;
+        }
+        Ok((p, dst, scratch_addr, mode, src))
+    }
+
+    /// `Call::HwRtCopy`: the destination names the source's host structure (no GPU copy).
+    pub(crate) fn hwrt_copy(&mut self, dest: u64, src: u64, mode: u32) {
+        let serial = self.serial + 1;
+        // D3D12 copy modes: 0 clone, 1 compact; 2 visualisation, 3 serialise, 4 deserialise are
+        // tools' modes no title path here takes.
+        if mode > 1 {
+            self.fail("hardware RT copy of a mode not taken (dropped)", || format!("mode {mode} {src:#x} -> {dest:#x}"));
+            return;
+        }
+        let Some(h) = self.hwrt_mut() else { return };
+        h.stats.copies += 1;
+        let Some(a) = h.map.get(&src).cloned() else {
+            h.stats.copy_missing += 1;
+            return;
+        };
+        let top = a.top;
+        if let Some(old) = h.map.insert(dest, a) {
+            h.graves.push((serial, old));
+        }
+        if !top {
+            h.version += 1;
+        }
+    }
+
+    /// The host top level's device address for the console structure at `console` (the root
+    /// address a lifted ray query reads), the empty top level's when it is not built (made at
+    /// the first need), `None` without hardware RT.
+    pub(crate) fn hwrt_tlas_address(&mut self, console: u64) -> Option<u64> {
+        self.hwrt_mut()?;
+        self.hwrt.as_mut()?.tlas_address(console)
+    }
+
+    /// The empty top level (zero instances), built once when the manager is made (a one-shot
+    /// submission, before any list of the title's uses it).
+    fn hwrt_make_empty(&mut self) {
+        let d = &self.d as *const Dev;
+        let h = self.hwrt.as_mut().unwrap();
+        // SAFETY: `self.d` is not touched through `h` (a separate field).
+        let d = unsafe { &*d };
+        let made = (|| -> Result<(HostAs, crate::tape::AsBuild, Vec<Buf>), String> {
+            let dummy = h.lease(d, LEASE_MIN, false)?;
+            let geom = crate::tape::AsGeom::Instances { flags: vk::GeometryFlagsKHR::empty(), data: dummy.addr };
+            let geoms = [geom.vk()];
+            let info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&geoms);
+            let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+            unsafe { h.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &[0], &mut sizes) };
+            let a = h.create(d, sizes.acceleration_structure_size.max(256), true)?;
+            let scratch = h.lease(d, sizes.build_scratch_size + h.scratch_align, false)?;
+            let b = crate::tape::AsBuild {
+                ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+                flags: vk::BuildAccelerationStructureFlagsKHR::empty(),
+                mode: vk::BuildAccelerationStructureModeKHR::BUILD,
+                src: vk::AccelerationStructureKHR::null(),
+                dst: a.accel,
+                scratch: scratch.addr.next_multiple_of(h.scratch_align),
+                geoms: vec![geom],
+                ranges: vec![vk::AccelerationStructureBuildRangeInfoKHR::default()],
+            };
+            Ok((a, b, vec![dummy, scratch]))
+        })();
+        let accel = h.accel.clone();
+        match made {
+            Ok((a, b, leases)) => {
+                let ran = self.one_shot_timed(|cb| unsafe { crate::tape::record_as_build(&accel, cb, &b) });
+                let h = self.hwrt.as_mut().unwrap();
+                for l in leases {
+                    // (the one-shot waited for the GPU)
+                    h.release(l, false, 0);
+                }
+                match ran {
+                    Ok(()) => h.empty = Some(Arc::new(a)),
+                    Err(e) => self.fail("hardware RT: no empty top level (lifted ray queries read address 0)", || e),
+                }
+            }
+            Err(e) => self.fail("hardware RT: no empty top level (lifted ray queries read address 0)", || e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_formats_the_console_builder_takes() {
+        assert_eq!(vertex_kind(6), Some(3 << 8));
+        assert_eq!(vertex_kind(2), Some(3 << 8), "float4: xyz");
+        assert_eq!(vertex_kind(10), Some(1 | 3 << 8));
+        assert_eq!(vertex_kind(37), Some(3 | 2 << 8));
+        assert_eq!(vertex_kind(24), Some(6 | 3 << 8));
+        assert_eq!(vertex_kind(VFMT_QUANT24), None, "decoded by its own mode");
+        assert_eq!(vertex_kind(87), None);
+    }
+
+    #[test]
+    fn the_prep_push_block_is_the_shaders() {
+        let p = Prep { src: 1, dst: 2, aux: 3, count: 4, limit: 5, mode: 6, fmt: 7 };
+        let b = p.bytes();
+        assert_eq!(&b[0..8], &1u64.to_le_bytes());
+        assert_eq!(&b[16..24], &3u64.to_le_bytes());
+        assert_eq!(&b[36..40], &7u32.to_le_bytes());
+    }
+}

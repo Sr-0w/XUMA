@@ -835,6 +835,18 @@ impl Memory {
                 // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
                 // (resource.c:8505-8540, without format).
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                // Pass E (`BOXON_HW_RT=1`, off by default): hardware ray tracing. Acceleration
+                // structures (built by vkback `hwrt.rs` from the title's builder calls) and ray queries
+                // (the translator's lifted traversal loops: SPV_KHR_ray_query). Only with the switch:
+                // off, the device is created as before.
+                let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                if hw_rt_requested() && has(ash::khr::acceleration_structure::NAME) && has(ash::khr::ray_query::NAME) && has(ash::khr::deferred_host_operations::NAME) {
+                    exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                    exts.push(ash::khr::ray_query::NAME.as_ptr());
+                    exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                    g2 = g2.push_next(&mut accel_f).push_next(&mut rq_f);
+                }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -993,6 +1005,26 @@ impl Memory {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
             unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
             f.custom_border_colors == vk::TRUE && f.custom_border_color_without_format == vk::TRUE
+        }
+    }
+
+    /// Pass E: VK_KHR_acceleration_structure and VK_KHR_ray_query enabled on the device
+    /// (`BOXON_HW_RT=1`, full_features, offered by it, and both features on).
+    pub fn has_ray_tracing(&self) -> bool {
+        if !(self.cfg.full_features && hw_rt_requested()) {
+            return false;
+        }
+        let offered = unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }.is_ok_and(|v| {
+            [ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME, ash::khr::deferred_host_operations::NAME]
+                .iter()
+                .all(|n| v.iter().any(|e| e.extension_name_as_c_str() == Ok(*n)))
+        });
+        offered && {
+            let mut a = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut r = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a).push_next(&mut r);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            a.acceleration_structure == vk::TRUE && r.ray_query == vk::TRUE
         }
     }
 
@@ -1669,4 +1701,10 @@ pub fn last_gpu_writer(addr: u64) -> Option<u32> {
     // SAFETY: published by vkback with its length; host-visible memory that stays mapped.
     let id = unsafe { std::ptr::read_volatile(t.add(page as usize)) };
     (id != 0).then_some(id)
+}
+
+/// Pass E: `BOXON_HW_RT=1` (hardware ray tracing; off by default). Read once.
+pub fn hw_rt_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "1"))
 }

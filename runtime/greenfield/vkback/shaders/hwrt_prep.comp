@@ -1,0 +1,227 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Pass E (`BOXON_HW_RT=1`, vkback `hwrt.rs`): what an acceleration-structure build is given, made
+// on the card from title memory read through the title window (the source addresses are window
+// device addresses), at every build and refit (#3706, after mrvdkpro/VIctory-NativeRT):
+//   0, 1  indices (16, 32 bits) to 32-bit ones; a triangle naming a vertex at or past the vertex
+//         count becomes 0,0,0 (it keeps its place: PrimitiveIndex stays the title's)
+//   2     the title's meshlet index buffer (index format 53) decoded, with the same rule
+//   3     positions of any vertex format the console builder takes, to float3; a component not
+//         finite or farther than 1e10 makes the vertex NaN (an inactive triangle)
+//   4     the title's quantised 24-24-16 positions (vertex format 16), header 32 bytes before
+//   5     a 3x4 transform (12 floats) copied to a 16-byte aligned place
+//   6     top-level instances: the console bottom-level address of each 64-byte instance
+//         replaced by the host structure's device address, from a sorted table (0: inactive)
+// Integer work on the bits only, so no compiler folds a NaN test away. Ported from the Victory
+// D3D12 tree (victory-gpu hwrt.rs SANITIZE_HLSL, DECODE_HLSL, REMAP_HLSL; after SandBar and
+// Leslie-d-a/VIctory-NVIDIA-HWRT, GPL-3.0).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Pairs { uvec2 p[]; };
+layout(push_constant) uniform P {
+    uint64_t src;   // source (any alignment: read by dwords from src & ~3)
+    uint64_t dst;   // destination (4-byte aligned)
+    uint64_t aux;   // mode 6: the table (pairs of u64: console address, host address), sorted
+    uint count;     // triangles, vertices, instances
+    uint limit;     // vertex count (indices), source stride (positions), table entries (6)
+    uint mode;
+    uint fmt;       // mode 3: vertex format code (hwrt.rs `VertexKind`); mode 2: 1 flips the winding
+} p;
+layout(local_size_x = 64) in;
+
+const uint FAR = 0x501502F9u;
+const uint NAN_BITS = 0x7FC00000u;
+
+uint word_at(uint64_t byte_addr) {
+    uint64_t a = byte_addr & ~uint64_t(3);
+    return Words(a).w[0];
+}
+uint u16_at(uint64_t byte_addr) {
+    uint w = word_at(byte_addr);
+    return (uint(byte_addr) & 2u) != 0u ? (w >> 16) : (w & 0xFFFFu);
+}
+uint u8_at(uint64_t byte_addr) {
+    return (word_at(byte_addr) >> ((uint(byte_addr) & 3u) * 8u)) & 0xFFu;
+}
+void store3(uint i, uvec3 v) {
+    Words d = Words(p.dst);
+    d.w[i * 3u] = v.x;
+    d.w[i * 3u + 1u] = v.y;
+    d.w[i * 3u + 2u] = v.z;
+}
+uvec3 sane_position(uvec3 bits) {
+    uvec3 m = bits & 0x7FFFFFFFu;
+    if (m.x > FAR || m.y > FAR || m.z > FAR) {
+        return uvec3(NAN_BITS);
+    }
+    return bits;
+}
+uvec3 sane_triangle(uvec3 t) {
+    if (t.x >= p.limit || t.y >= p.limit || t.z >= p.limit) {
+        return uvec3(0u);
+    }
+    return t;
+}
+float unorm(uint v, uint bits) { return float(v) / float((1u << bits) - 1u); }
+float snorm(uint v, uint bits) {
+    int s = int(v << (32u - bits)) >> (32u - bits);
+    return max(float(s) / float((1u << (bits - 1u)) - 1u), -1.0);
+}
+
+void indices(uint t) {
+    uvec3 tri;
+    if (p.mode == 1u) {
+        tri = uvec3(word_at(p.src + uint64_t(t) * 12u), word_at(p.src + uint64_t(t) * 12u + 4u), word_at(p.src + uint64_t(t) * 12u + 8u));
+    } else {
+        tri = uvec3(u16_at(p.src + uint64_t(t) * 6u), u16_at(p.src + uint64_t(t) * 6u + 2u), u16_at(p.src + uint64_t(t) * 6u + 4u));
+    }
+    store3(t, sane_triangle(tri));
+}
+
+// The meshlet index buffer (verified against XboxBvhBuilder.dll LoadTriangles in the reference):
+// word 0 & 0x1FFFF meshlets, word 1 packed triangles, 16-byte meshlet records from byte 12
+// (base vertex index ((m0 << 2) & 0x10000) | (m1 & 0xFFFF)), then 4-byte packed triangles
+// (7, 7, 7 local indices, 11-bit meshlet), then u16 vertex indices.
+void meshlet(uint t) {
+    uint64_t ib = p.src & ~uint64_t(3);
+    uint meshlets = word_at(ib) & 0x1FFFFu;
+    uint packed_count = word_at(ib + 4u);
+    uvec3 tri = uvec3(0u);
+    if (t < packed_count) {
+        uint64_t packed_off = 12u + uint64_t(meshlets) * 16u;
+        uint64_t vi_off = packed_off + uint64_t(packed_count) * 4u;
+        uint packed = word_at(ib + packed_off + uint64_t(t) * 4u);
+        uint i0 = packed & 0x7Fu;
+        uint i1 = (packed >> 7) & 0x7Fu;
+        uint i2 = (packed >> 14) & 0x7Fu;
+        uint id = (packed >> 21) & 0x7FFu;
+        if (id < meshlets) {
+            uint m0 = word_at(ib + 12u + uint64_t(id) * 16u);
+            uint m1 = word_at(ib + 16u + uint64_t(id) * 16u);
+            uint base_vi = ((m0 << 2) & 0x10000u) | (m1 & 0xFFFFu);
+            uint64_t at = ib + vi_off;
+            tri = uvec3(u16_at(at + uint64_t(base_vi + i0) * 2u), u16_at(at + uint64_t(base_vi + i1) * 2u), u16_at(at + uint64_t(base_vi + i2) * 2u));
+            if (p.fmt == 1u) {
+                tri = tri.zyx;
+            }
+            tri = sane_triangle(tri);
+        }
+    }
+    store3(t, tri);
+}
+
+// Vertex kinds (hwrt.rs `VertexKind`): low byte the encoding, bits 8.. the components (2 or 3).
+// 0 float32, 1 float16, 2 unorm16, 3 snorm16, 4 unorm8, 5 snorm8, 6 unorm 10-10-10-2.
+void positions(uint v) {
+    uint64_t at = p.src + uint64_t(v) * p.limit;
+    uint kind = p.fmt & 0xFFu;
+    uint comps = p.fmt >> 8;
+    vec3 f = vec3(0.0);
+    uvec3 bits;
+    if (kind == 0u) {
+        bits = uvec3(word_at(at), word_at(at + 4u), comps >= 3u ? word_at(at + 8u) : 0u);
+    } else {
+        if (kind == 1u) {
+            f = vec3(unpackHalf2x16(u16_at(at)).x, unpackHalf2x16(u16_at(at + 2u)).x, comps >= 3u ? unpackHalf2x16(u16_at(at + 4u)).x : 0.0);
+        } else if (kind == 2u) {
+            f = vec3(unorm(u16_at(at), 16u), unorm(u16_at(at + 2u), 16u), comps >= 3u ? unorm(u16_at(at + 4u), 16u) : 0.0);
+        } else if (kind == 3u) {
+            f = vec3(snorm(u16_at(at), 16u), snorm(u16_at(at + 2u), 16u), comps >= 3u ? snorm(u16_at(at + 4u), 16u) : 0.0);
+        } else if (kind == 4u) {
+            f = vec3(unorm(u8_at(at), 8u), unorm(u8_at(at + 1u), 8u), comps >= 3u ? unorm(u8_at(at + 2u), 8u) : 0.0);
+        } else if (kind == 5u) {
+            f = vec3(snorm(u8_at(at), 8u), snorm(u8_at(at + 1u), 8u), comps >= 3u ? snorm(u8_at(at + 2u), 8u) : 0.0);
+        } else {
+            uint w = word_at(at);
+            f = vec3(unorm(w & 0x3FFu, 10u), unorm((w >> 10) & 0x3FFu, 10u), unorm((w >> 20) & 0x3FFu, 10u));
+        }
+        bits = floatBitsToUint(f);
+    }
+    store3(v, sane_position(bits));
+}
+
+// Quantised positions: header at src - 32 (bias xyz, swizzle; scale xyz), 8 bytes a vertex.
+void quant24(uint v) {
+    uint64_t h = p.src - 32u;
+    uvec3 bias_bits = uvec3(word_at(h), word_at(h + 4u), word_at(h + 8u));
+    uint swizzle = word_at(h + 12u);
+    uvec3 scale_bits = uvec3(word_at(h + 16u), word_at(h + 20u), word_at(h + 24u));
+    uint64_t at = p.src + uint64_t(v) * max(p.limit, 8u);
+    uint w0 = word_at(at);
+    uint w1 = word_at(at + 4u);
+    uint q0 = w0 >> 8;
+    uint q1 = ((w1 & 0xFFFFu) << 8) | (w0 & 0xFFu);
+    uint q2 = w1 >> 16;
+    vec3 bias = uintBitsToFloat(bias_bits);
+    vec3 scale = uintBitsToFloat(scale_bits);
+    float a = fma(scale.x, float(q0), bias.x);
+    float b = fma(scale.y, float(q1), bias.y);
+    float c = fma(scale.z, float(q2), bias.z);
+    vec3 pos = swizzle == 0u ? vec3(c, b, a) : (swizzle == 1u ? vec3(b, c, a) : vec3(a, b, c));
+    uvec3 bits = sane_position(floatBitsToUint(pos));
+    uvec3 hb = bias_bits & 0x7FFFFFFFu;
+    uvec3 hs = scale_bits & 0x7FFFFFFFu;
+    if (hb.x >= 0x7F800000u || hb.y >= 0x7F800000u || hb.z >= 0x7F800000u || hs.x >= 0x7F800000u || hs.y >= 0x7F800000u || hs.z >= 0x7F800000u) {
+        bits = uvec3(NAN_BITS);
+    }
+    store3(v, bits);
+}
+
+void transform(uint i) {
+    if (i < 12u) {
+        Words(p.dst).w[i] = word_at(p.src + uint64_t(i) * 4u);
+    }
+}
+
+uint64_t host_of(uint64_t key) {
+    Pairs t = Pairs(p.aux);
+    uint lo = 0u;
+    uint hi = p.limit;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        uvec2 k = t.p[mid * 2u];
+        uint64_t km = uint64_t(k.x) | (uint64_t(k.y) << 32);
+        if (km < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < p.limit) {
+        uvec2 k = t.p[lo * 2u];
+        if ((uint64_t(k.x) | (uint64_t(k.y) << 32)) == key) {
+            uvec2 h = t.p[lo * 2u + 1u];
+            return uint64_t(h.x) | (uint64_t(h.y) << 32);
+        }
+    }
+    return 0ul;
+}
+
+// D3D12_RAYTRACING_INSTANCE_DESC and VkAccelerationStructureInstanceKHR share their layout
+// (3x4 transform, id:24 mask:8, contribution:24 flags:8 with the same flag bits, address).
+void instance(uint i) {
+    uint64_t at = p.src + uint64_t(i) * 64u;
+    Words d = Words(p.dst);
+    for (uint k = 0u; k < 14u; k++) {
+        d.w[i * 16u + k] = word_at(at + uint64_t(k) * 4u);
+    }
+    uint64_t key = uint64_t(word_at(at + 56u)) | (uint64_t(word_at(at + 60u)) << 32);
+    uint64_t host = key == 0ul ? 0ul : host_of(key);
+    d.w[i * 16u + 14u] = uint(host);
+    d.w[i * 16u + 15u] = uint(host >> 32);
+}
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < p.count; i += stride) {
+        switch (p.mode) {
+            case 0u:
+            case 1u: indices(i); break;
+            case 2u: meshlet(i); break;
+            case 3u: positions(i); break;
+            case 4u: quant24(i); break;
+            case 5u: transform(i); break;
+            default: instance(i); break;
+        }
+    }
+}

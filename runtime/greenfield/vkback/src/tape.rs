@@ -66,6 +66,80 @@ pub struct Fns {
     pub m5: Option<ash::khr::maintenance5::Device>,
     pub mesh: ash::ext::mesh_shader::Device,
     pub dbx: ash::ext::descriptor_buffer::Device,
+    /// `VK_KHR_acceleration_structure` (pass E, `BOXON_HW_RT=1` on a device that has it).
+    pub accel: Option<ash::khr::acceleration_structure::Device>,
+}
+
+/// One geometry of an acceleration-structure build, owned (pass E, `hwrt.rs`).
+#[derive(Clone, Copy, Debug)]
+pub enum AsGeom {
+    /// Triangles: float3 positions at `vertices` (`stride` bytes apart, `max_vertex` the highest
+    /// index), 32-bit indices at `indices` (0: none), a 3x4 transform at `transform` (0: none).
+    Triangles { flags: vk::GeometryFlagsKHR, vertices: u64, stride: u64, max_vertex: u32, indices: u64, transform: u64 },
+    Aabbs { flags: vk::GeometryFlagsKHR, data: u64, stride: u64 },
+    Instances { flags: vk::GeometryFlagsKHR, data: u64 },
+}
+
+/// One `vkCmdBuildAccelerationStructuresKHR` info with its geometries and ranges, owned.
+#[derive(Clone, Debug)]
+pub struct AsBuild {
+    pub ty: vk::AccelerationStructureTypeKHR,
+    pub flags: vk::BuildAccelerationStructureFlagsKHR,
+    pub mode: vk::BuildAccelerationStructureModeKHR,
+    pub src: vk::AccelerationStructureKHR,
+    pub dst: vk::AccelerationStructureKHR,
+    pub scratch: u64,
+    pub geoms: Vec<AsGeom>,
+    pub ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+}
+
+impl AsGeom {
+    /// The Vulkan geometry.
+    pub fn vk(&self) -> vk::AccelerationStructureGeometryKHR<'static> {
+        let a = |x: u64| vk::DeviceOrHostAddressConstKHR { device_address: x };
+        match *self {
+            AsGeom::Triangles { flags, vertices, stride, max_vertex, indices, transform } => {
+                let t = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                    .vertex_data(a(vertices))
+                    .vertex_stride(stride)
+                    .max_vertex(max_vertex)
+                    .index_type(if indices == 0 { vk::IndexType::NONE_KHR } else { vk::IndexType::UINT32 })
+                    .index_data(a(indices))
+                    .transform_data(a(transform));
+                vk::AccelerationStructureGeometryKHR::default()
+                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                    .flags(flags)
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: t })
+            }
+            AsGeom::Aabbs { flags, data, stride } => vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::AABBS)
+                .flags(flags)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: vk::AccelerationStructureGeometryAabbsDataKHR::default().data(a(data)).stride(stride) }),
+            AsGeom::Instances { flags, data } => vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                .flags(flags)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { instances: vk::AccelerationStructureGeometryInstancesDataKHR::default().array_of_pointers(false).data(a(data)) }),
+        }
+    }
+}
+
+/// Records `b` into the real command buffer `cb`.
+///
+/// # Safety
+/// `cb` is recording; every handle and address of `b` is alive until the GPU ran it.
+pub unsafe fn record_as_build(accel: &ash::khr::acceleration_structure::Device, cb: vk::CommandBuffer, b: &AsBuild) {
+    let geoms: Vec<vk::AccelerationStructureGeometryKHR<'_>> = b.geoms.iter().map(AsGeom::vk).collect();
+    let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        .ty(b.ty)
+        .flags(b.flags)
+        .mode(b.mode)
+        .src_acceleration_structure(b.src)
+        .dst_acceleration_structure(b.dst)
+        .geometries(&geoms)
+        .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch });
+    let ranges: &[vk::AccelerationStructureBuildRangeInfoKHR] = &b.ranges;
+    unsafe { accel.cmd_build_acceleration_structures(cb, std::slice::from_ref(&info), &[ranges]) };
 }
 
 /// A begin_rendering's info with its attachments owned.
@@ -128,6 +202,8 @@ pub enum Op {
     DepthWriteEnable(bool),
     PrimitiveTopology(vk::PrimitiveTopology),
     PrimitiveRestartEnable(bool),
+    /// Pass E: an acceleration-structure build (`record_as_build`).
+    BuildAs(Box<AsBuild>),
 }
 
 /// A command buffer's recorded commands.
@@ -613,6 +689,10 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            Op::BuildAs(b) => match &f.accel {
+                Some(a) => record_as_build(a, cb, b),
+                None => panic!("tape: an acceleration-structure build without VK_KHR_acceleration_structure"),
+            },
         }
     }
 }
@@ -752,6 +832,11 @@ impl Tape {
     }
     pub unsafe fn cmd_dispatch_indirect(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64) {
         direct_or_tape!(self, cb, self.f.dev.cmd_dispatch_indirect(cb, b, o), Op::DispatchIndirect(b, o))
+    }
+    /// Pass E: `vkCmdBuildAccelerationStructuresKHR` of one info (`record_as_build`).
+    pub unsafe fn cmd_build_as(&self, cb: vk::CommandBuffer, b: AsBuild) {
+        let Some(a) = &self.f.accel else { panic!("tape: an acceleration-structure build without VK_KHR_acceleration_structure") };
+        direct_or_tape!(self, cb, record_as_build(a, cb, &b), Op::BuildAs(Box::new(b)))
     }
     pub unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, s: u64, v: u32) {
         direct_or_tape!(self, cb, self.f.dev.cmd_fill_buffer(cb, b, o, s, v), Op::FillBuffer(b, o, s, v))
