@@ -222,6 +222,20 @@ combine (likely "lanes whose candidate came from this half of the pair"), give t
 `RayQuery`'s committed state, and teach the loop analysis the three live-out phis. Then the
 hybrid builder is not called (`auto`).
 
+### Open: structures read from the descriptor heap (5 more programs partly lifted)
+
+A query whose TLAS comes from `ResourceDescriptorHeap[]` (`TlasSource::Heap`) is refused
+(`HEAP_TLAS_BOUND = false` in rayquery.rs): 12 queries in 002e93a6, 07c93bfb, 0e64f14f, 96ccb14e,
+dbdbf362. Lifted, they became dxil-spirv's bindless acceleration-structure array (set 0,
+binding 7), which the runtime layout does not declare: the AMD Windows driver crashed at pipeline
+creation (vk129 bake, amdvlk64 +0x1116e8; found with spirv-reduce, 2026-12-05). To lift them: a
+GPU table from console structure address to host TLAS address (hwrt.rs fills it at each top-level
+build), the query loads the console descriptor's address from the heap and looks it up; then
+`HEAP_TLAS_BOUND = true`.
+
+Offline check of driver compiles: `BOXON_HW_RT=1 vk-xlcost <translate-dir out> <tsv> --only <hashes>`
+(its device enables ray query with the switch since fc503346); a crash is a segfault of vk-xlcost.
+
 ## How to enable
 
 ```
