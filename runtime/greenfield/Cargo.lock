@@ -55,6 +55,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror",
+ "vkback",
  "windows",
  "windows-sys",
  "zlib-rs",
