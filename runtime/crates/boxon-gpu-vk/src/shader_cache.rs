@@ -122,6 +122,7 @@ fn build() -> [u8; 32] {
             "BOXON_BVH_FENCES",
             "BOXON_BVH_BOUNDS",
             "BOXON_PAGE_USAGE",
+            "BOXON_DIRECT_DESC",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

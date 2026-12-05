@@ -63,3 +63,25 @@ Order: census first (which kinds the 72k/frame are, `BOXON_DESC_CENSUS=1`, run v
 CONSTANT + PLACED buffers (shader-only, no host change), then TABLE indexing, then retiring the
 slot pipeline. Each step translates all store containers offline (`translate-dir`, failures = 0)
 before a game run.
+
+## Step 1 implemented (2026-12-05, `BOXON_DIRECT_DESC=1`, off by default, in the shader cache key)
+* Census (vk94, gameplay, mirrored records per frame): nulled 17-22k, CONSTANT 12-15k, PLACED
+  16-35k, TABLE 15-17k.
+* Translator: `heap_index` (the one place every view-heap access gets its index: handles, raw twins,
+  t255 strides and view addresses) reads the slot's record from title memory (host words 0x107/0x108:
+  the heap start vkback subtracts; one guard-free raw load of 3 dwords) and, for a view-table entry
+  (tag "vVIE", kind 0, `i < VIEW_ENTRIES`), returns host index `VIEWS_AT + i` (0x140000 + i, between
+  the title's 1,245,184 slots and the raw twins at 2^21); otherwise the slot index as before.
+  Constant buffer views named whole (kind 1) are read by address with their size bound in the scalar
+  constant path (`constant_by_address`). Samplers unchanged.
+* PE: every view-table entry made sends one virtual slot read at `VIRT_SLOTS + 32 i`
+  (0x7e00_0000_0000) with its record; a forgotten entry sends a null one. vkback registers that range
+  as a view heap whose slot index is `VIEWS_AT + i`, so its existing slot pipeline writes the entry's
+  descriptors (view, raw twin, stride and address tables) once per entry.
+* Kept for now (step 2): the host still writes the title's heap slots as before, so mechanisms keyed
+  on slot reads (texback, depth twins, exact copies) keep working; PLACED views keep the slot path
+  (as entries they would never be freed: no resource object to forget them by).
+* Offline: the 53 heaviest compute shaders translate and compile (driver); full store translation
+  in direct mode running.
+* Step 2: stop sending/writing TABLE (and nulled) heap slots once the slot-read hooks are keyed by
+  image instead of slot; PLACED buffers by address with a GPU shape table; then the PE heap sync goes.

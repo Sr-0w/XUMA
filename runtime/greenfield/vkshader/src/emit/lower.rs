@@ -8600,14 +8600,34 @@ impl<'a> Lower<'a> {
         let addr = self.heap_byte(load, first)?;
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        if sampler || !super::shader::direct_desc() {
+            return Ok(slot);
+        }
+        // Pass B: the slot's record, read where the console reads its descriptor; a view-table entry
+        // (tag, kind 0) is found at its own host index, written once per entry; anything else (a
+        // constant buffer view named whole, a null slot) at the slot, as before.
+        let (tag, w0, w1) = self.slot_record3(load, first)?;
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (tagk, k30, zero) = (k(self, super::shader::VIEW_TAG_WORD), k(self, 30), k(self, 0));
+        let is_view = self.s.m.cmp(c, pred::EQ, tag, tagk);
+        let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
+        let is_entry = self.s.m.cmp(c, pred::EQ, kind, zero);
+        let entries = k(self, super::shader::VIEW_ENTRIES);
+        let fits = self.s.m.cmp(c, pred::IULT, w0, entries);
+        let both = self.s.m.bin(c, Bin::And, is_view, is_entry);
+        let take = self.s.m.bin(c, Bin::And, both, fits);
+        let base = k(self, super::shader::VIEWS_AT);
+        let virt = self.s.m.bin(c, Bin::Add, base, w0);
+        Ok(self.s.m.select(c, take, virt, slot))
     }
 
     /// Pass B ([`super::shader::direct_desc`]): the two record words after the tag of the heap slot
     /// the descriptor load `load` reads (boxon-gpu-vk `descriptor::record`: `[tag, w0, w1]`, the
     /// kind in `w1`'s top two bits), read from title memory at the slot's address, as the console
     /// reads its descriptor with `s_load` there. One scalar load when the address is uniform.
-    fn slot_record(&mut self, load: Site, first: u8) -> Result<(V, V), Why> {
+    fn slot_record3(&mut self, load: Site, first: u8) -> Result<(V, V, V), Why> {
         use super::shader::USER_HEAP_BASE;
         let byte = self.heap_byte(load, first)?;
         let lo = self.host_word(RootType::Other(USER_HEAP_BASE), 0, 0);
@@ -8618,10 +8638,17 @@ impl<'a> Lower<'a> {
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let inc = self.s.m.select(c, carry, one, zero);
         let hi = self.s.m.bin(c, Bin::Add, hi, inc);
-        let (h, title) = self.memory(at, hi, None, false);
-        let past_tag = self.title_plus(title, 4);
-        let w = self.raw_dwords(h, past_tag, 2);
-        Ok((w[0], w[1]))
+        // No guarded blocks here (unlike `memory`): callers keep emitting into the block they are
+        // in. A heap lies inside the title window, so no past-the-window count is needed.
+        let h = self.s.title_handle(if self.memory_read_only { 0 } else { 1 });
+        self.s.hi_of.insert(at, hi);
+        let w = self.raw_dwords(h, at, 3);
+        Ok((w[0], w[1], w[2]))
+    }
+
+    fn slot_record(&mut self, load: Site, first: u8) -> Result<(V, V), Why> {
+        let (_, w0, w1) = self.slot_record3(load, first)?;
+        Ok((w0, w1))
     }
 
     /// The heap byte offset (from the host's table word) the descriptor load `load` reads at.

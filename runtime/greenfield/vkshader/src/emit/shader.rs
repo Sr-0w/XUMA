@@ -144,9 +144,21 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console reads its descriptor (pass B, [`direct_desc`]).
 pub const USER_HEAP_BASE: u32 = 0x107;
 
-/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, off by default; work in progress: NOT yet in the
-/// translation cache key, boxon-gpu-vk shader_cache.rs, so never set it until the key entry is added
-/// with B's validation bake): shaders read the heap slot's record from title memory and decode it
+/// Pass B: where the host keeps the descriptor of view-table entry `i` (boxon-gpu-vk
+/// `descriptor::views`): heap index `VIEWS_AT + i`, above the title's heap slots (vkback
+/// `heap_slots` 1,245,184) and below the raw twins (`RAW_VIEWS`, 2^21). The host writes it once per
+/// entry, through the virtual slot at [`VIRT_SLOTS`] `+ 32 i`, not per heap slot write.
+pub const VIEWS_AT: u32 = 0x14_0000;
+/// Pass B: entries that fit between [`VIEWS_AT`] and the raw twins.
+pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT;
+/// Pass B: the address range of the virtual slots (one per view-table entry, 32 bytes apart); no
+/// title memory (above the 47-bit user space).
+pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
+/// The record tag (boxon-gpu-vk `descriptor::VIEW_TAG`, "vVIE").
+pub const VIEW_TAG_WORD: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, off by default; in the translation cache key, boxon-gpu-vk
+/// shader_cache.rs): shaders read the heap slot's record from title memory and decode it
 /// (docs/xuma/pass-b.md).
 pub fn direct_desc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

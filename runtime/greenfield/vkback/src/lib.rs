@@ -153,6 +153,18 @@ const GPU_UNFILLED: u64 = u64::MAX - 1;
 /// against `emit::VKBACK_RAW_VIEWS` by `t255_tests`).
 pub const RAW_TWIN: u32 = 1 << 21;
 
+/// Pass B (vkshader `VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`; checked by `t255_tests`): host index of
+/// view-table entry 0, how many entries fit, and the virtual slots' address range.
+pub const VIEWS_AT: u32 = 0x14_0000;
+pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT;
+pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
+
+/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, as vkshader `direct_desc`).
+pub fn direct_desc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BOXON_DIRECT_DESC").is_ok_and(|v| v == "1"))
+}
+
 /// Slots per resource-descriptor binding (set 0, bindings 0-6) for `heap_slots`: the layout, the null
 /// fill and the slot-range check (desccheck.rs) all read it.
 pub(crate) fn desc_counts(heap_slots: u32) -> [u32; 7] {
@@ -3317,6 +3329,9 @@ mod t255_tests {
         assert_eq!(super::VIEW_ADDRESSES, u64::from(VIEW_ADDRESSES));
         assert_eq!(super::SLOT_STRIDES_BYTES, u64::from(SLOT_STRIDES_BYTES));
         assert_eq!(super::RAW_TWIN, boxon_vkshader::emit::VKBACK_RAW_VIEWS);
+        assert_eq!(super::VIEWS_AT, boxon_vkshader::emit::VIEWS_AT);
+        assert_eq!(super::VIEW_ENTRIES, boxon_vkshader::emit::VIEW_ENTRIES);
+        assert_eq!(super::VIRT_SLOTS, boxon_vkshader::emit::VIRT_SLOTS);
     }
 }
 

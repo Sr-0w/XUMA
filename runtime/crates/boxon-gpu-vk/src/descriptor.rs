@@ -924,6 +924,18 @@ fn live_entry(i: u32, generation: u32, view: &View) {
     put_view(&mut b, view);
     let bytes = Bytes(b.as_ptr(), b.len());
     crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
+    // Pass B (`BOXON_DIRECT_DESC=1`): the entry's own descriptor, written once at its virtual slot
+    // (vkshader `VIRT_SLOTS`, host index `VIEWS_AT + i`): shaders read the slot's record and use it.
+    if direct_desc() && i < boxon_vkshader::emit::VIEW_ENTRIES {
+        crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [VIEW_TAG, i, generation]);
+    }
+}
+
+/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, vkshader `direct_desc`).
+#[cfg(all(windows, feature = "vklive"))]
+pub(crate) fn direct_desc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_DIRECT_DESC").is_some_and(|v| v == "1"))
 }
 
 /// Live: shape number `at` is `shape` (called under the table's lock).
@@ -942,4 +954,8 @@ fn live_shape(at: u32, (unordered, resource, rest): &Shape) {
 fn live_forget(i: u32, generation: u32) {
     use crate::record::{Arg, Entry};
     crate::record::view_table(Entry::ViewForget, &[&i as &dyn Arg, &generation]);
+    if direct_desc() && i < boxon_vkshader::emit::VIEW_ENTRIES {
+        // The entry's virtual slot shows nothing any more (null), as a slot naming no view.
+        crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [0, 0, 0]);
+    }
 }
