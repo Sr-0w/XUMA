@@ -154,3 +154,145 @@ pub fn window_low(len: u64) -> usize {
     }
     panic!("window_low: no free slot below {:#x} for len {len:#x}", 1usize << TITLE_ADDRESS_BITS);
 }
+
+// ---- Memory contract tests (tests/contracts_ext.rs; docs/xuma/memory-architecture-study.md 6.1) ----
+
+/// A small deterministic generator (no dependency): xorshift64*.
+pub struct XorShift(pub u64);
+impl XorShift {
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// A timeline semaphore at `v`.
+pub fn timeline_semaphore(d: &ash::Device, v: u64) -> vk::Semaphore {
+    let mut t = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(v);
+    unsafe { d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut t), None).unwrap() }
+}
+
+impl Harness {
+    /// Records `f` into a new command buffer (ended, not submitted): the "recorded" state of GPU work.
+    pub fn record<F: FnOnce(&ash::Device, vk::CommandBuffer)>(&self, f: F) -> vk::CommandBuffer {
+        let d = self.mem.device();
+        unsafe {
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)).unwrap()[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).unwrap();
+            f(d, cb);
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            d.end_command_buffer(cb).unwrap();
+            cb
+        }
+    }
+}
+
+/// Books against the OS (study 3.5 E6, test T11) for the 64 KiB page at title address `at`.
+/// The books are umem's two tables: the lock-free lookup (`backing_of`) and the state's mappings
+/// (`read_backing`, which reads the page they name through its chunk's canonical view). The OS is
+/// what is really mapped at `at`. `Ok(None)`: unmapped everywhere. `Ok(Some(backing))`: mapped,
+/// and all 64 KiB read at `at` are the bytes of the page the books name. `Err`: they disagree.
+/// Not for a page another thread is writing.
+pub fn books_vs_os(mem: &Memory, at: usize) -> std::result::Result<Option<u64>, String> {
+    const P: usize = 64 << 10;
+    let lookup = mem.backing_of(at).map(|b| b.0);
+    let mut canon = vec![0u8; P];
+    let maps = mem.read_backing(at, &mut canon).is_ok();
+    let os = readable(at);
+    match (lookup, maps, os) {
+        (None, false, false) => Ok(None),
+        (Some(b), true, true) => {
+            let cpu = unsafe { std::slice::from_raw_parts(at as *const u8, P) };
+            match cpu.iter().zip(&canon).position(|(x, y)| x != y) {
+                None => Ok(Some(b)),
+                Some(i) => {
+                    let w = |s: &[u8]| u32::from_le_bytes(s[i & !3..(i & !3) + 4].try_into().unwrap());
+                    Err(format!("{at:#x}: the books name backing {b:#x} but the OS shows other bytes there (first at +{i:#x}: address reads {:#010x}, the named page holds {:#010x})", w(cpu), w(&canon)))
+                }
+            }
+        }
+        _ => Err(format!("{at:#x}: lookup says {}, the state's mappings say {}, the OS has {}", if lookup.is_some() { "mapped" } else { "not mapped" }, if maps { "mapped" } else { "not mapped" }, if os { "a readable view" } else { "no view" })),
+    }
+}
+
+/// Access violations inside a watched run of 64 KiB pages, counted instead of ending the process
+/// (test T9): the faulting access is tried again until the page is back. Pages whose bit is set in
+/// `may_fault` are in transition (a fault there is the caller's own race, as on the console);
+/// a fault on any other page is the failure the test looks for.
+#[cfg(windows)]
+pub mod faults {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Threading::SwitchToThread;
+
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    static MAY_FAULT: AtomicU64 = AtomicU64::new(0);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    static ALLOWED: AtomicU64 = AtomicU64::new(0);
+    static FIRST_BAD: AtomicUsize = AtomicUsize::new(0);
+    /// A stable page that never comes back would retry for ever: past this the fault goes on to the process.
+    const GIVE_UP: u64 = 2_000_000;
+
+    unsafe extern "system" fn on_fault(p: *mut EXCEPTION_POINTERS) -> i32 {
+        let rec = &*(*p).ExceptionRecord;
+        if rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION {
+            return 0;
+        }
+        let addr = rec.ExceptionInformation[1];
+        let (base, n) = (BASE.load(Acquire), PAGES.load(Acquire));
+        if base == 0 || addr < base || addr >= base + (n << 16) {
+            return 0;
+        }
+        if MAY_FAULT.load(Acquire) >> ((addr - base) >> 16) & 1 == 1 {
+            ALLOWED.fetch_add(1, Relaxed);
+        } else {
+            if BAD.fetch_add(1, Relaxed) == 0 {
+                FIRST_BAD.store(addr, Release);
+            }
+            if BAD.load(Relaxed) > GIVE_UP {
+                return 0;
+            }
+        }
+        SwitchToThread();
+        -1 // EXCEPTION_CONTINUE_EXECUTION: the access runs again
+    }
+
+    pub struct Watch(*mut std::ffi::c_void);
+
+    /// Watches `pages` (at most 64) 64 KiB pages from `base`.
+    pub fn watch(base: usize, pages: usize, may_fault: u64) -> Watch {
+        assert!(pages <= 64);
+        BAD.store(0, Release);
+        ALLOWED.store(0, Release);
+        FIRST_BAD.store(0, Release);
+        MAY_FAULT.store(may_fault, Release);
+        PAGES.store(pages, Release);
+        BASE.store(base, Release);
+        Watch(unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) })
+    }
+
+    impl Watch {
+        pub fn set_may_fault(&self, mask: u64) {
+            MAY_FAULT.store(mask, Release);
+        }
+        /// (faults on stable pages, address of the first, faults on pages in transition)
+        pub fn counts(&self) -> (u64, usize, u64) {
+            (BAD.load(Acquire), FIRST_BAD.load(Acquire), ALLOWED.load(Acquire))
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            BASE.store(0, Release);
+            unsafe { RemoveVectoredExceptionHandler(self.0) };
+        }
+    }
+}

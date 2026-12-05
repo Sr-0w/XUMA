@@ -3004,3 +3004,4 @@ pub(crate) mod kept {
         Some(format!(" | DS #{} wrote [{:#x}+{:#x}) {ago} ms ago: at crash address DS {was} now {now} ({same}); {changed} of {blocks} 256-byte blocks changed since", e.seq, e.at, e.bytes.len()))
     }
 }
+#[cfg(test)] mod contract_tests;
