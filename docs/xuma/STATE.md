@@ -2,6 +2,10 @@
 
 
 
+**Lead directive 2026-12-05 (midday): XUMA as one coherent architecture** (PLAN.md, transversal
+section): audit -> `ARCHITECTURE.md`, contracts -> `CONTRACTS.md`, integration tests, XUMA naming;
+folded into the passes. In progress.
+
 **Late morning 2026-12-05 (latest):**
 * Pass E: the vk129 bake crash (amdvlk64 +0x1116e8) was ours: lifted queries whose TLAS comes
   from the descriptor heap made dxil-spirv's bindless AS array (set 0 binding 7), absent from the

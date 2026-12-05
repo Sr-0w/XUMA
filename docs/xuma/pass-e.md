@@ -233,6 +233,20 @@ GPU table from console structure address to host TLAS address (hwrt.rs fills it 
 build), the query loads the console descriptor's address from the heap and looks it up; then
 `HEAP_TLAS_BOUND = true`.
 
+Design (2026-12-05, all on the GPU; no CPU tracking of which slot holds a structure):
+1. The lifted query reads the console structure address of its heap slot from `VIEW_ADDRESSES`
+   (kept by vkback for every buffer view, as the by-address paths use it).
+2. It looks the address up in a small open-addressing table (`hwrt.rs`, N entries: keys = console
+   top-level addresses) reached by BDA through a new root (`s254`, as `s255` for the strides):
+   probe from `hash(addr) % N`, at most P probes; found -> entry j, not found -> entry 0.
+3. It calls the heap RTAS handle with index j. The probe maps heap RTAS to
+   `DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS` (raw VA, as vkd3d-proton binds heap
+   RTAS): dxil-spirv loads a u64 from an SSBO at set 0 binding 7 indexed by j and converts it
+   (`OpConvertUToAccelerationStructureKHR`). Binding 7 becomes that SSBO in the layout; its
+   entries are the host top levels' device addresses, entry 0 the empty top level.
+4. `hwrt.rs` updates key and address of an entry with `cmd_update_buffer` in the command stream
+   at each top-level build (GPU order: a query sees the table as of its place in the stream).
+
 Offline check of driver compiles: `BOXON_HW_RT=1 vk-xlcost <translate-dir out> <tsv> --only <hashes>`
 (its device enables ray query with the switch since fc503346); a crash is a segfault of vk-xlcost.
 

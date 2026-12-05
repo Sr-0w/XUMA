@@ -75,6 +75,43 @@ investigations unless they block the architecture or compromise its integrity.
 * Prioritise by measured impact on the critical path; reproducible A/B; no graphical, functional
   or memory regression. Continue until the final goal.
 
+## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
+
+XUMA is one architecture we own end to end, not a pile of patches on Boxon/VKtory. Recent bugs
+were mismatches between components (vkback refusing descriptor indices; translator bindings absent
+from the Vulkan layout; in-place images keeping a stale backing after a umem remap; resource
+lifetimes not coordinated), which hundreds of passing unit tests did not catch. So, inside passes
+A-H (not as a separate endless project):
+1. **Audit**: map every component (loader/HLE, GPU API translation, memory and mappings, streaming
+   and DirectStorage, Vulkan renderer, RDNA2->DXIL translator, dxil-spirv/SPIR-V, sync,
+   descriptors/resources/lifetimes, RT structures), its responsibilities, interfaces and direct and
+   transitive dependencies; list the inherited Boxon/VKtory assumptions that contradict the target.
+   Result: `ARCHITECTURE.md`.
+2. **Freedom to refactor**: any component or dependency may be changed, replaced or removed when
+   coherence needs it. Reason end to end (what the title expects -> what runs on the GPU). An
+   incompatible interface is redesigned with all its consumers, never wrapped in a compatibility
+   layer. What is coherent is reused, not rewritten for its own sake.
+3. **Explicit contracts** (`CONTRACTS.md`): physical/virtual identity of resources, CPU/GPU
+   addressing, ownership and visibility, lifetimes of allocations/descriptors/derived structures,
+   order of operations/remaps/submissions, sync and coherence guarantees, bindings/layouts shared
+   by translator and renderer. One definition per contract, in code where possible, used by every
+   side; no local reinterpretation.
+4. **Game-independent integration tests**: generated shaders vs the declared layouts; direct
+   descriptor reads and BDA; remaps and invalidation of dependent resources; reuse of allocations
+   and descriptors with GPU work in flight; BLAS/TLAS build, publication and use; CPU/GPU coherence
+   and asynchronous streaming. Each cross-component bug gets the test that would have caught it.
+5. **Ghidra** for what the engine expects (intermittent or contradictory behaviour): static
+   analysis confronted with measurements; no blind change, no diagnostic-switch sprawl.
+6. **XUMA identity**: crates, binaries, internal identifiers, env vars (`XUMA_` prefix), config/log/
+   cache paths, start-up and diagnostic messages, scripts, README become `xuma-*` (xuma, xuma-loader,
+   xuma-hle, xuma-memory, xuma-gpu, xuma-vulkan, xuma-shader, xuma-streaming, xuma-rt if it is a real
+   component, xuma-tools), adapted to the real code layout (no artificial modules). Third-party
+   names stay; every licence, copyright, attribution and provenance stays. The exe name keys the
+   GPU driver's caches: the rename is planned to avoid repeated precompiles. Not a priority over
+   architecture: done in grouped steps.
+Every refactor is grouped with the pass it belongs to. The /goal rules (secondary leads, 3
+attempts or 30 min, STRICT validation, console comparisons) still apply.
+
 ## Permanent methodology (every pass)
 * Grouped structural changes, not a series of micro-fixes.
 * Non-STRICT Native Only runs to inventory recoverable violations; group by root cause; one
