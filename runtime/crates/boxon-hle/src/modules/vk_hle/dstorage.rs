@@ -587,13 +587,16 @@ struct Lane {
 }
 
 impl Lane {
-    /// Whether the next read may start: its address destination overlaps no running read's.
-    fn front_free(&self) -> bool {
-        let Some((_, read)) = self.reads.front() else { return false };
-        match destination_range(&read.request) {
-            None => true,
-            Some((s, e)) => !self.writing.values().any(|&(ws, we)| ws < e && s < we),
+    /// The waiting read that may start next (its place in `reads`): the first, in queue order,
+    /// whose address destination overlaps neither a running read's nor an earlier waiting read's
+    /// (`admit::next_startable`). Until 2026-12-06 only the head was looked at: one read waiting
+    /// for bytes held every read behind it (docs/xuma/dstorage-latency.md).
+    fn startable(&self) -> Option<usize> {
+        if self.reads.is_empty() {
+            return None;
         }
+        let running: Vec<(usize, usize)> = self.writing.values().copied().collect();
+        admit::next_startable(self.reads.iter().map(|(_, read)| destination_range(&read.request)), &running)
     }
 }
 
@@ -614,6 +617,8 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    /// Its queue's priority class (0 low, 1 normal, 2 high).
+    class: usize,
     seq: u64,
     request: Request,
     note: Note,
@@ -721,6 +726,7 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 }
 
 pub(crate) mod stream_log;
+mod admit;
 use stream_log::{Stage, timed};
 
 /// A worker: runs the next read of the most deserving queue.
@@ -747,11 +753,11 @@ fn work(scheduler: &'static Scheduler) {
         if result.is_ok() && umem::texpath::on() {
             let bytes = u64::from(job.request.destination_size);
             match destination_range(&job.request) {
-                Some((s, e)) => umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Range(s as u64, (e - s) as u64), bytes),
+                Some((s, e)) => umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Range(s as u64, (e - s) as u64), bytes, job.class),
                 None => {
                     let offset = (job.request.page_offset & 0xffff) as usize;
                     let pages = read_list(job.request.destination.cast(), offset, job.request.destination_size as usize);
-                    umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Pages(&pages), bytes);
+                    umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Pages(&pages), bytes, job.class);
                 }
             }
         }
@@ -817,14 +823,14 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| l.front_free());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+        let busy = || self.lanes.iter().filter_map(|(id, l)| Some((id, l, l.startable()?)));
+        let (_, class) = busy().map(|(_, l, _)| (self.clock[l.class], l.class)).min()?;
+        let (_, _, id, at) = busy()
+            .filter(|(_, l, _)| l.class == class)
+            .filter_map(|(&id, l, at)| Some((l.clock, l.reads.get(at)?.0, id, at)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let &(seq, Read { request, note }) = lane.reads.get(at)?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
@@ -832,7 +838,7 @@ impl Lanes {
             stream_log::REFUSED.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        lane.reads.pop_front();
+        lane.reads.remove(at);
         lane.running.insert(seq);
         if let Some(r) = destination_range(&request) {
             lane.writing.insert(seq, r);
@@ -848,6 +854,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             note,
