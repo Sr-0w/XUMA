@@ -94,6 +94,7 @@ mod imgmake;
 mod xlate;
 pub mod shaderstore;
 pub mod shaderdb;
+pub mod shtest;
 
 use ash::vk;
 use dev::{Buf, Dev};

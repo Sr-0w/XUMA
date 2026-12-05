@@ -6,6 +6,7 @@
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::host::{Dispatch, Host, Root, Stride, View};
+use super::vkhost_tests::{Both, Vulkan, both, d3d12_on};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -14,8 +15,14 @@ use crate::{io, ir, resource, structure};
 
 /// Lowers a wave32 compute program of 32 threads with the table of views at
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
-/// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
-fn build(words: &[u32], buffers: bool) -> HostShader {
+/// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1, for the
+/// D3D12 host and for vkback ([`both`]).
+fn build(words: &[u32], buffers: bool) -> Both {
+    both(|| build_for_host(words, buffers))
+}
+
+/// [`build`] for one host: the process's (or the thread's) host settings.
+fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -96,11 +103,9 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     shader
 }
 
-/// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the
-/// hardware GPU and on WARP (each skipped without a device) and returns,
-/// per one that ran, the UAV's 32 dwords.
-pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
-    let samplers = [D3D12_SAMPLER_DESC {
+/// The sampler heap of these tests: one point sampler, clamped.
+fn point_clamp() -> [D3D12_SAMPLER_DESC; 1] {
+    [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -108,7 +113,42 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
         MaxAnisotropy: 1,
         MaxLOD: f32::MAX,
         ..Default::default()
-    }];
+    }]
+}
+
+/// The user data of `shader`: both tables start at heap index 0.
+fn tables_at_zero(shader: &HostShader) -> Vec<u32> {
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        assert_eq!(u.root, RootType::Table, "{u:?}");
+        ud[u.index as usize] = 0;
+    }
+    ud
+}
+
+/// [`run`] on the D3D12 hosts, then on the Vulkan test host ("vulkan").
+fn run_both(shader: &Both, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    let mut out = if d3d12_on() { run(shader, views) } else { Vec::new() };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(vk) = Vulkan::new(shader) {
+        let words = vk
+            .dispatch(&Dispatch {
+                roots: vec![(0, Root::Constants(tables_at_zero(shader)))],
+                views,
+                samplers: &point_clamp(),
+                groups: [1, 1, 1],
+            })
+            .unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+        out.push(("vulkan", words[0].clone()));
+    }
+    out
+}
+
+/// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the
+/// hardware GPU and on WARP (each skipped without a device) and returns,
+/// per one that ran, the UAV's 32 dwords.
+pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    let samplers = point_clamp();
     let mut out = Vec::new();
     // One GPU test at a time, with the VALU tests: in parallel on the
     // hardware adapter and WARP the test process sometimes died of an
@@ -129,11 +169,7 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
         };
         // Both tables start at heap index 0.
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            assert_eq!(u.root, RootType::Table, "{u:?}");
-            ud[u.index as usize] = 0;
-        }
+        let ud = tables_at_zero(shader);
         let words = host
             .dispatch(
                 &root,
@@ -153,7 +189,7 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
 
 /// The red channel each lane sampled from two 1x1 textures, red 1.0 at
 /// heap index 0 and 2.0 at 1.
-fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
+fn sampled(shader: &Both) -> Vec<(&'static str, Vec<f32>)> {
     let first = [[1.0f32, 0.0, 0.0, 1.0]];
     let second = [[2.0f32, 0.0, 0.0, 1.0]];
     let views = [
@@ -161,7 +197,7 @@ fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
         View::Texture(1, 1, &second),
         View::RawUav(32),
     ];
-    run(shader, &views)
+    run_both(shader, &views)
         .into_iter()
         .map(|(label, words)| (label, words.into_iter().map(f32::from_bits).collect()))
         .collect()
@@ -213,7 +249,7 @@ fn lanes_load_from_the_buffer_their_nested_arms_chose() {
         },
         View::RawUav(32),
     ];
-    for (label, got) in run(&shader, &views) {
+    for (label, got) in run_both(&shader, &views) {
         // Dword `lane` of the first buffer below 16, of the second from 16
         // to 23; lanes from 24 on load and store nothing.
         let want: Vec<u32> = (0..32)
@@ -305,6 +341,7 @@ fn immediate_sampler_chosen_by_control_flow() {
         words.extend_from_slice(&buf_store);
         words.push(0xBF81_0000); // s_endpgm
 
+        let make = || {
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
@@ -397,38 +434,41 @@ fn immediate_sampler_chosen_by_control_flow() {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
+        shader
+        };
+        let shader = both(make);
+        let user = |branch: u32| {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Table, 0) => 0,
+                    (RootType::Constants, 1) => branch,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            ud
+        };
+        let texels = [[1.0f32, 0.0, 0.0, 1.0]];
+        let views = [View::Texture(1, 1, &texels), View::Texture(1, 1, &texels), View::RawUav(1)];
 
         let _one = super::valu_tests::ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (label, warp) in [("hardware", false), ("warp", true)] {
+        for (label, warp) in [("hardware", false), ("warp", true)].into_iter().filter(|_| d3d12_on()) {
             let Ok(host) = Host::new(warp) else {
                 continue;
             };
             let (root, pso) = host
-                .compute_pipeline(&shader)
+                .compute_pipeline(&shader.d3d12)
                 .unwrap_or_else(|e| panic!("{case_name}/{label}: compute_pipeline failed: {e}"));
             for branch in [0u32, 1u32] {
-                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-                for u in &shader.user_data {
-                    ud[u.index as usize] = match (u.root, u.slot) {
-                        (RootType::Table, 0) => 0,
-                        (RootType::Constants, 1) => branch,
-                        other => panic!("unexpected user data {other:?}"),
-                    };
-                }
-                let texels = [[1.0f32, 0.0, 0.0, 1.0]];
                 let out = host
                     .dispatch(
                         &root,
                         &pso,
                         &Dispatch {
-                            roots: vec![(0, Root::Constants(ud))],
-                            views: &[
-                                View::Texture(1, 1, &texels),
-                                View::Texture(1, 1, &texels),
-                                View::RawUav(1),
-                            ],
+                            roots: vec![(0, Root::Constants(user(branch)))],
+                            views: &views,
                             samplers: &[],
                             groups: [1, 1, 1],
                         },
@@ -436,6 +476,14 @@ fn immediate_sampler_chosen_by_control_flow() {
                     .unwrap_or_else(|e| panic!("{case_name}/{label}: dispatch failed: {e}"));
                 let got = f32::from_bits(out[0][0]);
                 assert_eq!(got, 1.0, "{case_name}/{label} branch={branch}");
+            }
+        }
+        if let Some(vk) = Vulkan::new(&shader) {
+            for branch in [0u32, 1u32] {
+                let out = vk
+                    .dispatch(&Dispatch { roots: vec![(0, Root::Constants(user(branch)))], views: &views, samplers: &[], groups: [1, 1, 1] })
+                    .unwrap_or_else(|e| panic!("{case_name}/vulkan: dispatch failed: {e}"));
+                assert_eq!(f32::from_bits(out[0][0]), 1.0, "{case_name}/vulkan branch={branch}");
             }
         }
     }

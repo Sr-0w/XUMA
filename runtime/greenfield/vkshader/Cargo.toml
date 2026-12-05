@@ -30,6 +30,10 @@ windows = { version = "0.62.2", optional = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+# The Vulkan test host (`emit::vkhost_tests`, vkback `shtest`; docs/xuma/shader-harness.md level 1).
+# vkback depends on this crate: a dev-dependency cycle, which cargo allows (the tests' copy of this
+# crate is not vkback's, so only the DXIL and the translate-dir meta cross).
+vkback = { path = "../vkback" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

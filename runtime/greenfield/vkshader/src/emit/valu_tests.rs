@@ -7,6 +7,7 @@
 //! float atomics `ds_min_f32`/`ds_max_f32`.
 
 use super::host::{Dispatch, Host, Root, View};
+use super::vkhost_tests::{Both, Vulkan, both, d3d12_on};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -135,13 +136,19 @@ const fn vgpr(n: u8) -> u16 {
 /// Builds and lowers a 1-thread synthetic RDNA2 compute shader that receives
 /// 4 dwords of root constants in `s0..s3`, runs `body` (leaving its result in
 /// `v0`), and stores `v0` to dword 0 of the raw UAV at heap index 0.
-fn build_valu_cs(body: &[u32]) -> HostShader {
+fn build_valu_cs(body: &[u32]) -> Both {
     build_cs(body, 1, 0)
 }
 
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
-/// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
-fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+/// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512),
+/// lowered for the D3D12 host and for vkback ([`both`]).
+fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> Both {
+    both(|| lower_cs(body, threads, lds_bytes))
+}
+
+/// [`build_cs`] for one host: the process's (or the thread's) host settings.
+fn lower_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -244,10 +251,11 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 /// modules take this lock too.
 pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) for
-/// each 4-dword input set and invokes `check(backend, case_index, inputs, result_dword)`.
+/// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) and
+/// on the Vulkan test host ("vulkan") for each 4-dword input set and invokes
+/// `check(backend, case_index, inputs, result_dword)`.
 fn run_cases(
-    shader: &HostShader,
+    shader: &Both,
     cases: &[[u32; 4]],
     check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
@@ -255,7 +263,7 @@ fn run_cases(
 }
 
 fn run_cases_on(
-    shader: &HostShader,
+    shader: &Both,
     cases: &[[u32; 4]],
     devices: &[(&str, bool)],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
@@ -265,8 +273,24 @@ fn run_cases_on(
     });
 }
 
+/// The user data of `shader` for one case: the constants `s0..s3`, the
+/// table at heap index 0.
+fn user_data(shader: &HostShader, inputs: [u32; 4]) -> Vec<u32> {
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        ud[u.index as usize] = match (u.root, u.slot) {
+            (RootType::Constants, 0) => inputs[u.dword as usize],
+            (RootType::Table, 1) => 0,
+            other => panic!("unexpected user data {other:?}"),
+        };
+    }
+    ud
+}
+
+/// Runs on `devices` (D3D12), and on the Vulkan test host where `devices`
+/// has the hardware adapter (a case for WARP alone stays WARP's).
 fn run_buffer_cases_on(
-    shader: &HostShader,
+    shader: &Both,
     cases: &[[u32; 4]],
     devices: &[(&str, bool)],
     dwords: u32,
@@ -274,7 +298,7 @@ fn run_buffer_cases_on(
 ) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
-    for &(label, warp) in devices {
+    for &(label, warp) in devices.iter().filter(|_| d3d12_on()) {
         let host = match Host::new(warp) {
             Ok(host) => host,
             Err(e) => {
@@ -283,17 +307,10 @@ fn run_buffer_cases_on(
             }
         };
         let (root, pso) = host
-            .compute_pipeline(shader)
+            .compute_pipeline(&shader.d3d12)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
         for (i, &inputs) in cases.iter().enumerate() {
-            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-            for u in &shader.user_data {
-                ud[u.index as usize] = match (u.root, u.slot) {
-                    (RootType::Constants, 0) => inputs[u.dword as usize],
-                    (RootType::Table, 1) => 0,
-                    other => panic!("unexpected user data {other:?}"),
-                };
-            }
+            let ud = user_data(shader, inputs);
             let out = host
                 .dispatch(
                     &root,
@@ -307,6 +324,22 @@ fn run_buffer_cases_on(
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
             check(label, i, inputs, &out[0]);
+        }
+        ran += 1;
+    }
+    if devices.iter().any(|&(_, warp)| !warp)
+        && let Some(vk) = Vulkan::new(shader)
+    {
+        for (i, &inputs) in cases.iter().enumerate() {
+            let out = vk
+                .dispatch(&Dispatch {
+                    roots: vec![(0, Root::Constants(user_data(shader, inputs)))],
+                    views: &[View::RawUav(dwords)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                })
+                .unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+            check("vulkan", i, inputs, &out[0]);
         }
         ran += 1;
     }
@@ -482,7 +515,7 @@ const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
 
 /// Stores `v1` to the buffer, then reads it back into `v0` with the tbuffer
 /// load `op` in buffer format `format`.
-fn tbuffer_load_of_v1(op: u8, format: u8) -> HostShader {
+fn tbuffer_load_of_v1(op: u8, format: u8) -> Both {
     let mut body = buffer_store_dword(1, 8, 0).to_vec();
     body.extend(mtbuf(op, 0, 8, format));
     build_valu_cs(&body)
@@ -2449,22 +2482,23 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
     for (name, body, exact) in bodies {
-        let mut got: Vec<Vec<u32>> = Vec::new();
+        // Per backend ("hardware", "vulkan"): the results without and with the RDNA forms.
+        let mut got: std::collections::BTreeMap<String, [Vec<u32>; 2]> = Default::default();
         let mut written = Vec::new();
-        for bits in [0, super::rdna::ALL] {
+        for (k, bits) in [0, super::rdna::ALL].into_iter().enumerate() {
             lower::TEST_RDNA.set(Some(bits));
             let shader = build_valu_cs(&body);
             lower::TEST_RDNA.set(None);
             written.push(shader.dxil.clone());
-            let mut all = Vec::new();
-            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
-            got.push(all);
+            run_cases_on(&shader, &cases, &[("hardware", false)], |label, _, _, r| got.entry(label.to_owned()).or_default()[k].push(r));
         }
         assert_ne!(written[0], written[1], "{name}: written alike");
-        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
-            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
-            let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
-            assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
+        for (label, [without, with]) in &got {
+            for (case, (&was, &is)) in cases.iter().zip(without.iter().zip(with)) {
+                let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+                let same = was == is || x.is_nan() && y.is_nan() || !exact && x == 0.0 && y == 0.0;
+                assert!(same, "{label}: {name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
+            }
         }
     }
 }
@@ -2553,7 +2587,7 @@ fn every_f32_comparison_answers_nans_as_ieee() {
 
 /// SCC after the SOP2 `op s12, s0, s1`, read back into `v0` through
 /// `s_cselect_b32 s13, 1, 0`.
-fn scc_after(op: u8) -> HostShader {
+fn scc_after(op: u8) -> Both {
     build_valu_cs(&[
         sop2(op, 12, 0, 1),
         sop2(0x0A, 13, 129, 128), // s_cselect_b32 s13, 1, 0

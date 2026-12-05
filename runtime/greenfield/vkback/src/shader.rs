@@ -223,7 +223,7 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, Strin
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the
 /// shape translate-dir writes.
-fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
+pub(crate) fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
     let meta: serde_json::Value = serde_json::from_slice(meta).map_err(|e| format!("meta: {e}"))?;
     let (user_dwords, roots) = interface(&meta)?;
     let word = |u: &serde_json::Value, i: usize| u[i].as_u64().map(|v| v as u32).ok_or_else(|| format!("meta: user_data entry {u} is not four numbers"));

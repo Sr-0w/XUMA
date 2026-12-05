@@ -1581,6 +1581,32 @@ pub fn set_vkback_host() {
 /// Where vkback's raw twins of the views start ([`set_vkback_host`]; vkback `RAW_TWIN`).
 pub const VKBACK_RAW_VIEWS: u32 = 1 << 21;
 
+/// Runs `f` with [`set_vkback_host`]'s settings for this test thread alone (the process's settings
+/// stay those of the D3D12 host the other tests run on): the Vulkan test host (`vkhost_tests`).
+#[cfg(test)]
+pub(super) fn with_vkback_host<R>(f: impl FnOnce() -> R) -> R {
+    use super::shader::{RAW_VIEWS_HERE, VIEW_LIMIT_HERE};
+    // A setting the test made itself for its thread stays (e.g. `TEST_RDNA` to compare forms).
+    let was = (TEST_HOST_WAVE.get(), TEST_RDNA.get(), RAW_VIEWS_HERE.get(), VIEW_LIMIT_HERE.get());
+    TEST_HOST_WAVE.set(was.0.or(Some(64)));
+    TEST_RDNA.set(was.1.or(Some(super::rdna_float())));
+    RAW_VIEWS_HERE.set(was.2.or(Some(VKBACK_RAW_VIEWS)));
+    VIEW_LIMIT_HERE.set(was.3.or(Some(VKBACK_RAW_VIEWS - 1)));
+    // Restored on a panic too (a refused translation is a test's finding, not the thread's end).
+    struct Restore((Option<u32>, Option<u32>, Option<u32>, Option<u32>));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let (w, r, v, l) = self.0;
+            TEST_HOST_WAVE.set(w);
+            TEST_RDNA.set(r);
+            RAW_VIEWS_HERE.set(v);
+            VIEW_LIMIT_HERE.set(l);
+        }
+    }
+    let _restore = Restore(was);
+    f()
+}
+
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware

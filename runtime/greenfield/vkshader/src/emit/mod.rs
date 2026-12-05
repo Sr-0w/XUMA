@@ -101,6 +101,7 @@ mod memflat_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod meta;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -121,6 +122,8 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
+mod vkhost_tests;
+#[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
 
@@ -131,6 +134,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
+pub use meta::{stage_name, vkback_meta};
 pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, TLAS_KEYS, TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash,
