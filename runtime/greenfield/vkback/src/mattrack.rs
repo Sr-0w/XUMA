@@ -26,8 +26,12 @@
 //! only through a dynamic heap index (SM 6.6, bindless) is not in a table: level 3 sees it, this
 //! does not.
 //!
-//! Cost when off: one load of a `OnceLock<bool>` per hook. Lists are recorded on the renderer
-//! thread while the tracker is on (`execpar` gates the parallel list recording off).
+//! Parallel list recording (`execpar`): a worker captures each op from its own list state
+//! ([`capture`]: tables, the call's slot reads, geometry buffers, targets), and the renderer
+//! resolves the captures in list order at the merge ([`VulkanBackend::mattrack_resolve`]), after
+//! the pre-pass wrote every slot of the Execute: what a slot shows is what the submission reads.
+//!
+//! Cost when off: one load of a `OnceLock<bool>` per hook.
 
 use crate::{DrawCall, VulkanBackend};
 use frame::backend::Stage;
@@ -165,6 +169,59 @@ pub(crate) fn op_of(call: &DrawCall) -> Option<Op> {
     })
 }
 
+/// What the tracker needs of one recorded op, taken from the list's recording state alone (a
+/// parallel list worker has no access to the renderer's tables): resolved later, in list order,
+/// by [`VulkanBackend::mattrack_resolve`].
+pub(crate) struct Capture {
+    pipeline: u64,
+    dispatch: bool,
+    op: Op,
+    /// The bound tables the shaders read: (root slot, title address).
+    tables: Vec<(u32, u64)>,
+    /// The slot reads the PE side sent with the call.
+    reads: Vec<SlotRead>,
+    /// The geometry's buffers: index buffer (when read), first vertex buffer, root SRVs.
+    buffers: Vec<(u64, u64)>,
+    /// The render targets (colour, then depth).
+    targets: Vec<u64>,
+}
+
+/// [`Capture`] of the op `rec` records now; `None` when the tracker is off.
+pub(crate) fn capture(rec: &crate::listrec::ListRec, op: Option<Op>, dispatch: bool, trs: &[crate::shader::Translated], vb_slots: &[u32], reads: Vec<SlotRead>) -> Option<Capture> {
+    if !mt::on() {
+        return None;
+    }
+    let stage = if dispatch { Stage::Compute } else { Stage::Graphics };
+    let op = if dispatch { (mt::OpKind::Dispatch, [0; 3], false) } else { op? };
+    // The bound tables the shaders read (user words of root code 2).
+    let mut tables: Vec<(u32, u64)> = vec![];
+    for tr in trs {
+        for u in tr.user_words.iter().filter(|u| u.root == 2) {
+            if !tables.iter().any(|t| t.0 == u.slot) {
+                tables.push((u.slot, rec.root_table(stage, u.slot).unwrap_or(0)));
+            }
+        }
+    }
+    let mut buffers = vec![];
+    if op.2 && let Some(v) = rec.index_view {
+        buffers.push((v.address, u64::from(v.size)));
+    }
+    if !dispatch
+        && let Some(&s) = vb_slots.first()
+        && let Some(v) = rec.vertex_views.get(s as usize).copied().flatten()
+    {
+        buffers.push((v.address, u64::from(v.size)));
+    }
+    let srvs = trs.iter().flat_map(|t| t.roots.iter().filter(|r| r.0 == 's' && r.1 != 255 && !t.tlas.iter().any(|x| x.0 == r.1)).map(|r| r.1)).take(4);
+    for s in srvs {
+        if let Some(a) = rec.root_view(stage, s) {
+            buffers.push((a, 0));
+        }
+    }
+    let targets = if dispatch { vec![] } else { rec.targets.iter().map(|t| t.resource).chain(rec.depth_target.map(|t| t.resource)).collect() };
+    Some(Capture { pipeline: rec.cur_pipeline, dispatch, op, tables, reads, buffers, targets })
+}
+
 impl VulkanBackend {
     /// A list call starts (live: before its slot reads and the call itself).
     #[inline]
@@ -235,14 +292,10 @@ impl VulkanBackend {
         }
     }
 
-    fn mt_pass(&self, stage: Stage) -> u64 {
-        if matches!(stage, Stage::Compute) {
-            return 0;
-        }
+    fn mt_pass(&self, targets: &[u64]) -> u64 {
         let mut h = 0x5041_5353u64;
-        let targets = self.rec.targets.iter().map(|t| t.resource).chain(self.rec.depth_target.map(|t| t.resource));
         for r in targets {
-            h = match self.images.get(&r) {
+            h = match self.images.get(r) {
                 Some(i) => mix(mix(mix(h, i.fmt.as_raw() as u64), i.desc.width), u64::from(i.desc.height)),
                 None => mix(h, 0),
             };
@@ -251,36 +304,39 @@ impl VulkanBackend {
     }
 
     /// A draw, mesh dispatch, indirect draw (`op`, from [`op_of`]) or dispatch (`dispatch`) was
-    /// recorded with the bound pipeline's translations `trs`.
+    /// recorded by the renderer with the bound pipeline's translations `trs`: captured and resolved
+    /// at once.
     pub(crate) fn mattrack_op(&mut self, op: Option<Op>, dispatch: bool, trs: &[crate::shader::Translated], vb_slots: &[u32]) {
         if !mt::on() {
             return;
         }
-        let stage = if dispatch { Stage::Compute } else { Stage::Graphics };
-        let Some((kind, counts, indexed)) = (if dispatch { Some((mt::OpKind::Dispatch, [0; 3], false)) } else { op }) else { return };
-        let pipeline = self.rec.cur_pipeline;
-        let (shaders, keys) = self.mt_shaders(pipeline);
-        // The bound tables the shaders read (user words of root code 2).
-        let mut tables: Vec<(u32, u64)> = vec![];
-        for tr in trs {
-            for u in tr.user_words.iter().filter(|u| u.root == 2) {
-                if !tables.iter().any(|t| t.0 == u.slot) {
-                    tables.push((u.slot, self.rec.root_table(stage, u.slot).unwrap_or(0)));
-                }
-            }
+        let reads = if self.mattrack.stash_call == self.mattrack.call { std::mem::take(&mut self.mattrack.stash) } else { vec![] };
+        if let Some(c) = capture(&self.rec, op, dispatch, trs, vb_slots, reads) {
+            self.mattrack_resolve(c);
         }
-        // Learn from the reads that came with this call.
-        let reads: Vec<u64> = if self.mattrack.stash_call == self.mattrack.call { self.mattrack.stash.iter().map(|s| s.addr).collect() } else { vec![] };
+    }
+
+    /// Resolves a captured op against the renderer's state (on the renderer thread; a parallel list
+    /// recording's captures in list order at its merge): the footprint learned and applied, what the
+    /// slots show, the geometry's pages, the site.
+    pub(crate) fn mattrack_resolve(&mut self, c: Capture) {
+        let (kind, counts, _) = c.op;
+        for r in &c.reads {
+            self.mattrack.words_at.insert(r.addr, r.words);
+        }
+        let pipeline = c.pipeline;
+        let (shaders, keys) = self.mt_shaders(pipeline);
+        let reads: Vec<u64> = c.reads.iter().map(|r| r.addr).collect();
         let mut fp = self.mattrack.footprints.remove(&pipeline).unwrap_or_default();
         if fp.shaders != shaders {
             fp = Footprint { shaders, entries: vec![] };
         }
-        let missed = learn(&mut fp, &tables, &reads, |a| self.mt_slot(a).is_some_and(|(_, tex)| tex != 0));
+        let missed = learn(&mut fp, &c.tables, &reads, |a| self.mt_slot(a).is_some_and(|(_, tex)| tex != 0));
         self.mattrack.past_footprint += missed;
-        // What the slots at the learned places of the tables bound now show.
+        // What the slots at the learned places of the tables bound then show.
         let mut bound = Vec::new();
         for e in fp.entries.iter_mut() {
-            let Some(&(_, start)) = tables.iter().find(|t| t.0 == e.root) else { continue };
+            let Some(&(_, start)) = c.tables.iter().find(|t| t.0 == e.root) else { continue };
             if start == 0 {
                 continue;
             }
@@ -296,21 +352,10 @@ impl VulkanBackend {
         self.mattrack.footprints.insert(pipeline, fp);
         // The geometry.
         let (mut mem, mut gens, mut addrs) = (vec![], 0u64, vec![]);
-        if indexed && let Some(v) = self.rec.index_view {
-            self.mt_mem(v.address, u64::from(v.size), &mut mem, &mut gens, &mut addrs);
+        for &(a, len) in &c.buffers {
+            self.mt_mem(a, len, &mut mem, &mut gens, &mut addrs);
         }
-        if let Some(&s) = vb_slots.first()
-            && let Some(v) = self.rec.vertex_views.get(s as usize).copied().flatten()
-        {
-            self.mt_mem(v.address, u64::from(v.size), &mut mem, &mut gens, &mut addrs);
-        }
-        let srvs: Vec<u32> = trs.iter().flat_map(|t| t.roots.iter().filter(|r| r.0 == 's' && r.1 != 255 && !t.tlas.iter().any(|x| x.0 == r.1)).map(|r| r.1)).take(4).collect();
-        for s in srvs {
-            if let Some(a) = self.rec.root_view(stage, s) {
-                self.mt_mem(a, 0, &mut mem, &mut gens, &mut addrs);
-            }
-        }
-        let pass = self.mt_pass(stage);
+        let pass = if c.dispatch { 0 } else { self.mt_pass(&c.targets) };
         let geom = geometry_id(shaders, kind, counts, pass, &mem);
         let n = self.mattrack.occurrences.entry(geom).or_insert(0);
         let occurrence = *n;
