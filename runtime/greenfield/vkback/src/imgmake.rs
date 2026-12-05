@@ -300,8 +300,10 @@ impl VulkanBackend {
         // Pass C: an image over title memory shows what the title's address shows now. One whose
         // address was remapped or freed goes, as a superseded placed texture does (its slots null and
         // re-resolved, its key forgotten): named again, it is made over the memory there now.
-        for image in stale {
-            self.drop_stale_in_place(image);
+        if inplace_drop() {
+            for image in stale {
+                self.drop_stale_in_place(image);
+            }
         }
         out
     }
@@ -310,7 +312,7 @@ impl VulkanBackend {
     /// umem unmapped or remapped since the last call go now, before any list of this submission
     /// uses them (`check_in_place` at presents stays as the check that none was missed).
     pub(crate) fn drop_unmapped_in_place(&mut self) {
-        if self.in_place.is_empty() {
+        if self.in_place.is_empty() || !inplace_drop() {
             return;
         }
         let ranges = umem::take_unmapped();
@@ -364,5 +366,12 @@ impl VulkanBackend {
         self.note("in-place image dropped: its title address was remapped or freed (made again over the memory there when named)", || format!("id {id:#x}"));
         self.destroy_object(id);
     }
+}
+
+/// Pass C diagnostic switch (`VKB_INPLACE_DROP=0`: in-place images whose title memory changed are
+/// only reported, not dropped), to tell its effect from others (device loss study, 2026-12-05).
+fn inplace_drop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VKB_INPLACE_DROP").map_or(true, |v| v != "0"))
 }
 
