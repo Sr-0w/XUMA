@@ -1,5 +1,5 @@
 diff --git a/dxil_converter.cpp b/dxil_converter.cpp
-index 9ef03a6a..23d3b6f1 100644
+index 9ef03a6a..95816d36 100644
 --- a/dxil_converter.cpp
 +++ b/dxil_converter.cpp
 @@ -1540,6 +1540,7 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
@@ -18,7 +18,23 @@ index 9ef03a6a..23d3b6f1 100644
  			ref.coherent = globally_coherent;
  			ref.rov = is_rov;
  			ref.stride = stride;
-@@ -10173,6 +10175,16 @@ void Converter::Impl::set_option(const OptionBase &cap)
+@@ -7811,11 +7813,10 @@ bool Converter::Impl::emit_execution_modes_fp_denorm_rounding()
+ 		b.addExecutionMode(spirv_module.get_entry_function(), spv::ExecutionModeRoundingModeRTZ, 16);
+ 	}
+ 
+-	// We should use these globally, but don't want to invalidate all Fossilize archives just yet.
+-	bool preserve_nan_inf_signed_zero =
+-			module_is_dxilconv(bitcode_parser.get_module()) ||
+-			module_is_dxbc_spirv(bitcode_parser.get_module()) ||
+-			options.instruction_instrumentation.enabled;
++	// XUMA: always. The console's GPU keeps NaN, infinities and signed zeros (IEEE); without the
++	// declaration the driver may assume none and fold them away (v_sin(NaN) = 0, fract(+inf) < 1:
++	// found by XUMA's Vulkan test host, docs/xuma/shader-harness.md).
++	bool preserve_nan_inf_signed_zero = true;
+ 
+ 	// Only enable float controls2 path when really needed.
+ 	// It's overcomplicated for DXIL purposes.
+@@ -10173,6 +10174,16 @@ void Converter::Impl::set_option(const OptionBase &cap)
  		break;
  	}
  

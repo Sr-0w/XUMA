@@ -5,7 +5,8 @@ XUMA translates DXIL to SPIR-V with [dxil-spirv](https://github.com/HansKristian
 against the upstream commit in `BASE` (submodules at that commit's pins). The change: the wide
 root space (`DXIL_SPV_OPTION_WIDE_ROOT_SPACE`: title memory by 64-bit address through one root,
 for buffer loads/stores, atomic binop and cmpxchg), used by `boxon-vkshader`'s by-address code
-(CONTRACTS.md C2/C7).
+(CONTRACTS.md C2/C7); and every module declares `SignedZeroInfNanPreserve` (NaN, infinities and
+signed zeros kept, as on the console's GPU: found by the Vulkan test host, shader-harness.md).
 
 The tool XUMA runs is `dxil-probe` (`runtime/greenfield/vkback/tools/probe.cpp`), linked against
 this build and installed with `dxil-spirv-c-shared.dll` in `%USERPROFILE%\.local\share\boxon\vkback\`.
