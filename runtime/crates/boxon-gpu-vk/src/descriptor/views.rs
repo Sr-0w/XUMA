@@ -83,6 +83,17 @@ pub(super) type Shape = (bool, [u32; 14], [u32; 14]);
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `BOXON_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
+/// Pass B: placed views as table entries (`BOXON_DIRECT_DESC=1`).
+fn direct_placed() -> bool {
+    #[cfg(all(windows, feature = "vklive"))]
+    return super::direct_desc();
+    #[cfg(not(all(windows, feature = "vklive")))]
+    false
+}
+
+/// Pass B: placed views made table entries since the start.
+pub(crate) static PLACED_ENTRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_VIEW_INLINE"))
@@ -226,6 +237,31 @@ pub(super) fn words_for(view: View) -> [u32; 2] {
                 if let Some(words) = constant_words(*address, *size) {
                     NAMED_WHOLE[0].fetch_add(1, Relaxed);
                     return words;
+                }
+            }
+            View::Placed(unordered, resource, desc) if direct_placed() => {
+                // Pass B (direct descriptors): a placed view is a table entry too, keyed by its
+                // address and shape without the filler words (the title's stack garbage), so the
+                // shaders reach its own descriptor; entries live as long as the run (a view names
+                // an address, valid across remaps, as the console's descriptor). A full virtual
+                // range keeps the inline record (slot path).
+                let key = View::Placed(*unordered, crate::resource::without_filler(resource), *desc);
+                if let Some(words) = views_read().entry_of(&key) {
+                    return words;
+                }
+                let mut v = views_write();
+                if (v.list.len() as u32) < boxon_vkshader::emit::VIEW_ENTRIES || !v.free.is_empty() {
+                    PLACED_ENTRIES.fetch_add(1, Relaxed);
+                    return v.entry(key);
+                }
+                drop(v);
+                let (shape, address) = shape_of(*unordered, resource, desc);
+                if address >> PLACED_ADDRESS_BITS == 0 {
+                    let known = views_read().shape_index.get(&shape).copied();
+                    if let Some(shape) = known.or_else(|| views_write().shape(shape)) {
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        return placed_words(shape, address);
+                    }
                 }
             }
             View::Placed(unordered, resource, desc) => {

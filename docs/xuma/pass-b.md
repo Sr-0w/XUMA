@@ -102,3 +102,8 @@ before a game run.
 * Step 3 (part, PE): with `BOXON_DIRECT_SKIP=1` the heap sync no longer sends slots whose record
   names a directly read view-table entry (`descriptor/sync.rs`); in-list reads are still sent (they
   drive the hooks). The page comparison itself goes only when every kind is read directly.
+* Placed views (largest share): with `BOXON_DIRECT_DESC=1` a placed view is a view-table entry,
+  keyed by address and shape without filler words, so the direct path covers placed buffers and
+  textures alike (no shape table needed). Entries are never forgotten: a view names an address and
+  stays valid across remaps (texture refills are pass C's); a full virtual range keeps the inline
+  record and the slot path. Count in the census line.

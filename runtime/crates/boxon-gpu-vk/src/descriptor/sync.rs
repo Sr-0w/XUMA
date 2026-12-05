@@ -376,7 +376,11 @@ fn census_line(frames: f64) {
         .zip(CENSUS_NAMES)
         .map(|(c, name)| format!("{name} {:.0}", c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames))
         .collect();
-    tracing::info!("descriptor census (pass B): mirrored records per frame by kind: {}", parts.join(", "));
+    tracing::info!(
+        "descriptor census (pass B): mirrored records per frame by kind: {}; placed views made table entries so far {}",
+        parts.join(", "),
+        super::views::PLACED_ENTRIES.load(std::sync::atomic::Ordering::Relaxed)
+    );
 }
 
 /// Pages [`sync_heaps`] read in place of which a part could not be read,
