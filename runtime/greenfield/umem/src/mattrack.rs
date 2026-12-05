@@ -563,12 +563,6 @@ impl Tracker {
                     t.stale_since = now;
                 }
             }
-            // Bytes it was made from were written (C8): a copy shows the older ones until its fill.
-            Put::Written => {
-                if !t.in_place && t.filled && t.stale_since == 0 {
-                    t.stale_since = now;
-                }
-            }
             Put::Refused => t.waits[0] += 1,
             Put::Budget => t.waits[1] += 1,
             Put::Unnamed => t.waits[2] += 1,
