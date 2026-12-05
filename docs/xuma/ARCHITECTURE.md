@@ -93,3 +93,26 @@ Today (Boxon on Windows) every home is RAM: the GPU reads all title memory over 
 5. Hardware RT.
 6. Non-STRICT audit run, global analysis, grouped fixes, STRICT validation, PresentMon vs D3D12
    reference.
+
+## 8. Memory authority (redesign M0-M5, lead 2026-12-05)
+The sections above stay the target; the memory study (memory-architecture-study.md) showed the code
+did not hold them. The way to hold them is one authority:
+* **One page ledger** (`xuma-memory`, contract C0) is the only source of truth for physical pages:
+  state, owner, generation, views, leases. xmem translates title calls into ledger transactions and
+  keeps no mapping fact; umem's sections, views and sparse window are the executors; the former
+  tables (xmem physical/pages/shown, viewspace authority, per-allocation sections, gpu-vk range
+  tables, umemranges) are deleted.
+* **Transactions with a stream position**: every map/unmap/remap/decommit/free, on the CPU side and
+  as a GPU rebind, is ordered against the GPU work that uses the pages (recorded, submitted,
+  completed), by per-range dependencies, never a global wait. CopyPageMappings is one such
+  transaction with its source resolved at the call.
+* **Generations and leases prevent** conflicts: HLE writers (DirectStorage, kernel reads, timestamps)
+  hold range leases; transitions wait for or refuse them; GPU write references carry the generation
+  they were recorded against.
+* **Derived objects** (GPU-written textures and their write-back, in-place images, buffer views, RT
+  inputs) subscribe to page generations from the start.
+* **Progress signals mean progress**: fences, labels, DS statuses and Present cover their effects;
+  Present keeps the GPU within the console's swap depth.
+* **One budget** for pool pages, texture copies, RT structures, staging and scratch.
+* Gate: the primitives stay only if T1 (alias coherence under host import) and T2 (rebind order
+  under load) pass on the AMD driver.

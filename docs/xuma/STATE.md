@@ -1,5 +1,12 @@
 # Vulkan backend: state (read first after a compaction)
 
+**Evening 2026-12-05 (latest): memory redesign M0-M5 is the priority** (lead decision; PLAN.md
+section "Memory redesign M0-M5", CONTRACTS.md C0, ARCHITECTURE.md section 8). Study verdict: memory
+architecture not sound (memory-architecture-study.md). G is base-rate (vk140 = exact vk135 binary
+also crashes); vk141: RT compaction works (3.2 GiB saved, 5.67 GiB), 14.9 fps, no G, no water.
+M0 in progress: DS ledger (`BOXON_DS_LEDGER`, 57ba8795) + E3 order check (851d87f4), vk142 measuring;
+next: E1, E2, E4, E6 instruments and tests T1-T13 (T1/T2 gate the primitives).
+
 
 
 **Afternoon 2026-12-05 (latest):**

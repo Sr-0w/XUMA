@@ -5,6 +5,30 @@ check (a test or a run-time refusal) so that a mismatch is found without running
 as of 2026-12-05 (audit, [AUDIT-2026-12-05.md](AUDIT-2026-12-05.md); target [ARCHITECTURE.md](ARCHITECTURE.md)). "Gap" = a known violation, with the
 pass that removes it.
 
+**Audit 2026-12-05 ([memory-architecture-study.md](memory-architecture-study.md) 2.8):** C1, C3 and C4
+are not guaranteed by the code; C5 is incorrect as written (it delegates the guarantee to the
+title); C2 and C6 are incomplete; the page-state contract was missing (now C0). The memory
+redesign M0-M5 (PLAN.md) rewrites C1, C3-C6 around C0; their texts below stay until each stage
+lands.
+
+## C0. Page state (the memory authority) — lead 2026-12-05
+* **Contract**: every physical page of title memory has exactly one record in one ledger
+  (`xuma-memory`): state `Free -> Owned -> Retiring(serial) -> Free`, owner, generation, its views
+  (address, CPU, GPU) and the leases held on it. Every other component (xmem, umem binds, vkback,
+  DirectStorage, textures, RT) asks the ledger and changes pages only through ledger transactions;
+  no component keeps its own mapping fact. A transaction carries the title's stream position; it
+  takes effect for the CPU at the call (as on the console) only once no lease conflicts, and for the
+  GPU between the submissions that hold events before and after it. GPU work is tracked as
+  recorded, submitted and completed, each with the generation of the pages it names; a page leaves
+  `Retiring` only when the timeline passes every submission recorded before its last unmap.
+  Derived objects (GPU-written textures, in-place images, buffer views, RT structures) subscribe to
+  page generations and are invalidated at the transaction's position.
+* **Owner**: `xuma-memory` (to build, M1).
+* **Check**: synthetic tests T1-T13 (memory-architecture-study.md 6.1); in STRICT: owner check of
+  every GPU write at completion, poison binding of unbound pages, ledger vs OS comparison.
+* **Gaps (today)**: no such ledger: page identity is kept in eight tables under five namespaces,
+  without state or owner (study 2.1); M0-M5 builds it.
+
 ## C1. Physical identity of title memory
 * **Contract**: every title page has exactly one physical identity (a umem pool page); every view
   of it (CPU address, GPU window address, image bound in place, descriptor, derived structure)
@@ -89,3 +113,10 @@ pass that removes it.
 | remap under an image/descriptor/structure | C5 | to add |
 | BLAS/TLAS build, publish, query hit/miss | E | to add (structures now suballocated: bufheap.rs) |
 | streaming: status => bytes present; pending remap over a destination | C3, G | to add |
+
+Memory redesign tests T1-T13 (study 6.1; GPU needed, run only when no game run is in progress):
+T1 alias coherence under import (gate), T2 rebind order under load (gate), T3 recorded-not-submitted
+write across a remap, T4 submit race, T5 in-place image across a remap, T6 derived invalidation at
+stream position, T7 reuse with work in flight, T8 streaming order/status/file/entries, T9 concurrent
+reader during a transition, T10 failure paths, T11 ledger vs OS, T12 watch on every alias, T13
+Present back-pressure. Expected to fail on today's code: T3, T4, T5, T8.

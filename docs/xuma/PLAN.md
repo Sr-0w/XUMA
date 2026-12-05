@@ -76,6 +76,53 @@ investigations unless they block the architecture or compromise its integrity.
   or memory regression. Continue until the final goal.
 * Shader chain: see the transversal "Shader lowering (C)" item below (moved before F).
 
+## Memory redesign M0-M5 (lead, 2026-12-05): architectural priority
+Decision: strategy B of [memory-architecture-study.md](memory-architecture-study.md) (verdict: the
+memory architecture is not sound). M0-M5 is XUMA's architectural priority, **above finishing passes
+B, C, D, E and G**, and continues to M5 even if M0 finds G's cause. Independent work (the SPIR-V
+lowering preparation, section below) goes on in parallel without disturbing validations. Authorised
+through M5's validation without a new go at each step.
+
+Kept: the Windows/Vulkan primitives (one section per pool chunk, 64 KiB views, sparse title window,
+host import), **subject to the gate tests T1 (alias coherence under import) and T2 (rebind order
+under load)**; if they fail on this driver, strategy C is reopened.
+
+Directives:
+* **One memory authority** (`xuma-memory`'s page ledger, contract C0); the former sources of truth
+  are deleted, not kept beside it. Mirrors are allowed only during the migration, cross-checked,
+  and removed at the end of the stage that introduced them.
+* **Generations and leases prevent** corruption (a transition waits for, or refuses, a conflicting
+  holder), they do not only detect it after the fact.
+* **CPU transitions respect the GPU consumers' dependencies** too: ordering the sparse binds alone
+  is not enough. A CPU-side change of a page some recorded or submitted GPU work still uses is a
+  transaction with a stream position, like the rebind.
+* **Recorded, submitted and completed** are distinct states of GPU work in every interface, with the
+  mapping each one sees stated explicitly.
+* **Real guarantees verified**, not assumed: Windows (placeholders, section views, page protection),
+  Vulkan (sparse binding, queue order, host-pointer import, aliasing) and the AMD driver (import of
+  section views, coherence across aliases): each guarantee the design relies on has a test (T1, T2).
+* **Console semantics verified** (Ghidra + the title's call patterns) for XMem, CopyPageMappings,
+  DirectStorage and Present before their contracts are final.
+* **No systematic global GPU synchronisation**: precise dependencies and per-range transitions.
+* **Derived resources in the ledger from the start**: GPU-written textures, in-place images,
+  buffer views, RT inputs subscribe to page generations.
+* No legacy fallback, no silent corruption, no title-specific workaround; no diff-size or
+  legacy-preservation constraint.
+
+Method: (1) finish M0 and write the synthetic tests T1-T13 (study section 6.1); (2) implement M1-M5 in
+coherent architectural blocks; (3) each block passes its synthetic tests before any game run;
+(4) non-STRICT runs inventory recoverable violations, STRICT accepts; (5) the replaced mechanisms
+are deleted.
+
+| Stage | Content | Passes it serves |
+|---|---|---|
+| M0 | Instruments only (E1-E4, E6; E3 in the DS ledger 851d87f4); T1-T13 written, T3/T4/T5/T8 recorded as failing | G |
+| M1 | Page ledger (`xuma-memory`): states, owner, generation, views; xmem writes through it; old tables as cross-checked mirrors for one stage, then removed (redundant sections, viewspace authority, umemranges) | D |
+| M2 | Stream-ordered transactions for every map/unmap/remap/decommit/free (CPU side and GPU rebind), CopyPageMappings folded in, piece reuse through Retiring | D, G |
+| M3 | Leases (DirectStorage, kernel reads, timestamps, descriptor reads), DS order/file reference/status entries, progress contract and Present back-pressure | G |
+| M4 | Derived objects on generations (in-place images, texture copies and their write-back, buffer views, RT inputs); watch moved into `xuma-memory` | C, E, B |
+| M5 | One budget; STRICT acceptance (owner check, poison binding, ledger vs OS); pass A may then be reopened on the ledger | D, H |
+
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
 XUMA is one architecture we own end to end, not a pile of patches on Boxon/VKtory. Recent bugs
