@@ -1,5 +1,20 @@
 # Vulkan backend: state (read first after a compaction)
 
+**Night 2026-12-05/06 (latest): memory redesign M0-M5 in progress (priority).**
+* Gates T1/T2 passed (AMD driver applies sparse binds ahead of their wait semaphores: umem's bind sender
+  meets batch dependencies on the CPU). Primitives kept. Status of T1-T13: memory-tests.md.
+* M1: page ledger (umem ledger.rs, C0) owns page numbers and every view; xmem Pages/Shown/arrange
+  removed; views refused whole outside reserved space (T10); 487 fixes (placeholder start, protect per
+  allocation). Open: protect of a no-access view (error 87).
+* M2: bind CPU waits, submit_wait (T4), Retiring pieces (T7), commits reap retired memory, ledger
+  transitions with stream positions. Open: CopyPageMappings apply lag, inflight with generations.
+* M3: DS order / status uses / short output loud (T8), Present paced at depth 2 (gate fix 4d1db546).
+* M4: Fable agent on xuma/m4-derived (derived registry, consumers, heuristics deleted).
+* M5: merged (0e2cade5, Opus agent): umem budget.rs, every allocation booked, `budget:` line.
+* G at +0x5145304 (vk138/140/145): an unfixed byte-code program (fix-up FUN_145360920 ran before the DS
+  bytes or skipped them); E1 (XUMA_E1_PAGES) watches the pages; vk146/147/148 runs carry it.
+* Runs: vk147 15.9 fps, 0 rule-32, water, no G. Interfaces: memory-interfaces.md.
+
 **Evening 2026-12-05 (latest): memory redesign M0-M5 is the priority** (lead decision; PLAN.md
 section "Memory redesign M0-M5", CONTRACTS.md C0, ARCHITECTURE.md section 8). Study verdict: memory
 architecture not sound (memory-architecture-study.md). G is base-rate (vk140 = exact vk135 binary
