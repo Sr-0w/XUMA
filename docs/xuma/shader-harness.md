@@ -218,3 +218,35 @@ All pass on Vulkan and D3D12 (hardware and, where they run there, WARP).
 * Draw and mesh tests (`diff_tests`, `rect.rs`, `mod.rs` quad/edge tests): out of level 1's scope.
 * The C backend (direct SPIR-V) plugs into `Host::compute` beside dxil-probe; level 2 (dispatch
   replay) as planned above.
+
+## Translation batch 1 (branch `xuma/translation-batch-1`, waits for a scheduled re-bake)
+
+Grouped for one re-bake; not merged until the lead schedules it.
+* **Buffer atomics `sub`, `inc`, `dec`** (finding 3 above): `buffer_atomic_sub` is an add of the
+  negated data; `buffer_atomic_inc` / `_dec` (and `global_atomic_inc` / `_dec` over title memory,
+  refused before too) are RDNA's wrapping forms, which DXIL lacks, as a compare-exchange loop from
+  the dword's value (`Lower::buffer_wrap_atomic`; inc `mem >= data ? 0 : mem + 1`, dec
+  `mem == 0 || mem > data ? data : mem - 1`, unsigned); `glc` returns the old value. Tests
+  (valu_tests, CPU references, both hosts): `buffer_atomic_sub_inc_dec_return_the_old_value_and_wrap`
+  (13 (mem, data) pairs per op: wrap at 0, at `data`, at 2^32 - 1, above `data`) and
+  `buffer_atomic_inc_dec_wrap_under_contention` (64 lanes on one dword: the returned values are the
+  cycle's first 64 steps, in any order, and the end is where 64 steps lead).
+* **The three dispatch tests of `emit/mod.rs`** moved to `emit/scalar_div_tests.rs` and run on both
+  hosts (`scalar_buffer_loads_read_the_same_dwords_one_call_or_four`, WARP and Vulkan;
+  `valu_div_f32_sequence_executes_on_gpu`; the ignored `div_fixup_corner_program_executes_on_gpu`).
+  Later edits to them no longer change the source hash.
+* **Shader cache key** (vkback `shader::tools_fingerprint`): it hashed translate-dir.exe and
+  dxil-probe.exe, not `dxil-spirv-c-shared.dll`, which holds the translation; the
+  SignedZeroInfNanPreserve rebuild changed the DLL alone, so the key kept naming the old SPIR-V. The
+  key now includes the DLL beside the probe (`shader::probe_library`; Windows: the loader takes it
+  from there; the Unix build links it by rpath from its build tree), and a probe without it is
+  refused with an error naming the file (`the_translators_library_beside_the_probe_keys_the_cache`).
+  This changes the key once: the first run re-translates and re-bakes.
+* **Census tool** `valu_tests::the_store_census_of_atomics` (`--ignored`): counts each atomic in the
+  store's source programs. Run on the local store (2026-12-05, 26,140 programs, none unreadable):
+  **no** `buffer_atomic_sub`, `_inc`, `_dec`, `global_atomic_inc` / `_dec`, nor LDS `inc`/`dec`/`sub`.
+  Buffer atomics used: add 3,240 instructions in 608 containers, or 1,259/325, umin 402/371, umax
+  337/322, cmpswap 46/25, smax 28/7, smin 22/5, and 4/4, swap 1/1; global: fmax and fmin 129/7 each,
+  add 4/4, sub 4/4 (already lowered); image: umax 2,444/982, or 719/708, umin 707/701, add 11/11,
+  cmpswap 1/1. So the new lowering changes no translation of the current corpus (it closes a gap
+  for later content); this batch's re-bake comes from the cache key (the DLL) and the source hash.
