@@ -114,10 +114,11 @@ attempts or 30 min, STRICT validation, console comparisons) still apply.
 
 ## Permanent methodology (every pass)
 * Grouped structural changes, not a series of micro-fixes.
-* Non-STRICT Native Only runs to inventory recoverable violations; group by root cause; one
-  global fix; STRICT to validate coherence.
+* Non-STRICT Native Only runs (Vulkan backend, no `VKB_STRICT`) to inventory recoverable
+  violations (the run log's rule-32 counts); group by root cause; one global fix; STRICT
+  (`VKB_STRICT=1`: every rule-32 error aborts) to validate coherence.
 * Console / A / B comparisons on visually equivalent shots.
-* Reproducible fps, frame times (median, P95, P99) and GPU busy time (`pmcap.sh`, `pmstat.py`).
+* Reproducible fps, frame times (median, P95, P99) and GPU busy time (`runtime/scripts/xuma/pmcap.sh`, `pmstat.py`).
 * No gain at the cost of fidelity, stability or memory integrity.
 * No Legacy mechanism, silent workaround or title-specific solution.
 * Decisions, results, limits and deferred work documented here, in `STATE.md` and the pass
