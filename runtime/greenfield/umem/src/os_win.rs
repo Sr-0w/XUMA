@@ -388,9 +388,14 @@ impl VmTracker {
             Ok(mbi)
         };
         let first = query(dst)?;
-        let reg_s = first.BaseAddress as usize;
+        // The placeholder's start is its AllocationBase (each split placeholder is an allocation of its
+        // own); BaseAddress is only the queried page (tests/placeholder_probe.rs). Taking BaseAddress
+        // left a view that ends where its placeholder ends unsplit at the front: MapViewOfFile3 then
+        // failed with error 487 (memory-tests.md, T11).
+        let reg_s = first.AllocationBase as usize;
         let alloc_base = first.AllocationBase as usize;
-        let mut reg_e = reg_s.saturating_add(first.RegionSize);
+        // RegionSize counts from the queried page (BaseAddress), not from the placeholder's start.
+        let mut reg_e = (first.BaseAddress as usize).saturating_add(first.RegionSize);
         let mut pieces = 1;
         while reg_e < end {
             let next = query(reg_e)?;

@@ -1,0 +1,60 @@
+# Memory contract tests T1-T13: status (2026-12-05)
+
+Synthetic, title-independent tests of the memory redesign (PLAN.md "Memory redesign M0-M5",
+CONTRACTS.md C0, memory-architecture-study.md 6.1). They need the GPU: never run them during a game
+run. Files: `umem/tests/contracts.rs` (T1, T2, T3, T7), `umem/tests/contracts_ext.rs` (T4, T9-T12),
+`vkback/tests/memory_contracts.rs` (T5, T6, T13), `boxon-hle/src/modules/vk_hle/dstorage/contract_tests.rs` (T8).
+
+## Results on today's code (RX 7800 XT, AMD Windows driver, release)
+
+| Test | Result | Detail |
+|---|---|---|
+| T1 alias coherence under import (gate) | **pass** | two section views of one page, CPU and GPU through the window, 3000 random steps per memory kind |
+| T2 rebind order under load (gate) | **fails** | first on umem error 487 (below); with the slots mapped in order (probe `t2_probe_where_the_order_breaks`): 4-9 of 64 pages hold an older fill than the title's order gives; 0 when the CPU waits each submission or the bind timeline after each remap |
+| T3 recorded, remapped, submitted | **pass** | the write lands in the page A shows at execution (console semantics, memory-ledger.md 1) |
+| T4 submit window / submit race | fails | a rebind runs while a submission made before the remap is pending; 127-142 of 3000 submissions cut by a rebind |
+| T5 in-place image across a remap | fails (model, ignored) | the clear overwrote the pattern at B (4096 of 4096 words) |
+| T6 derived invalidation at stream position | fails (model, ignored) | 3 of 8 reads see the wrong page; RT part not written |
+| T7 reuse with work in flight | fails | the freed piece goes to a new owner while submitted work reads it (C4) |
+| T8.1 status => bytes present | pass | |
+| T8.2 overlapping requests in enqueue order | fails (ignored) | the older, slower request lands last |
+| T8.3 status entry reused while pending | fails (ignored) | entry 0 reads complete while none of the next request's bytes are written |
+| T8.4 short output never silent | fails (ignored) | success, 3096 tail bytes unchanged, nothing counted |
+| T9 concurrent reader during a transition (umem) | pass | 896,541 reads; 0 faults on stable neighbours |
+| T10 refused views / view failing midway | pass / **fails** | books name a backing whose bytes the OS does not show there |
+| T11 books against the OS | **fails** | umem refuses a valid view: Windows error 487 |
+| T12 protection per view (umem part) | pass | the gpu-vk watch part is specified only |
+| T13 Present back-pressure | fails (model, ignored) | 200 frames ahead for a bound of 2 |
+
+Also failing on this machine in the older `umem/tests/sparse_mode.rs`: three 487 cases,
+`an_unbind_waits_for_reads_in_flight` (the in-flight copy reads the new pages) and
+`the_title_window_holds_every_title_address_at_its_own_offset`.
+
+## Two findings that come first
+
+1. **umem refuses valid views (Windows error 487).** `os_win.rs::take_placeholder` uses
+   `VirtualQuery`'s `BaseAddress`, which is the queried page, not the placeholder's start
+   (`AllocationBase`/region start is needed): a view ending where its placeholder ends is not split
+   off and `MapViewOfFile3` fails. A memory-integrity defect (a refused view leaves the title's
+   address unmapped while the books may name it: T10/T11). Fixed first.
+2. **Gate T2 does not hold yet.** Rebinds take effect before work submitted earlier has run, though
+   the bind timeline's signal waits correctly; the existing `an_unbind_waits_for_reads_in_flight`
+   fails the same way. Either umem's wait wiring for `vkQueueBindSparse` or the driver applying the
+   bind's effect ahead of its wait semaphores. To separate: make the bind sender wait on the CPU for
+   the semaphores a batch must wait for before calling `vkQueueBindSparse` (a per-batch dependency,
+   not a global sync) and rerun T2 and the unbind test. If the driver ignores sparse-bind wait
+   semaphores, the sequencer (memory-ledger.md 3, step 4) must enforce order itself; strategy C is
+   reopened only if no ordering at all can be obtained.
+
+## Contradictions with the design documents (to fix in them)
+* T3 passes: CONTRACTS.md and PLAN.md still list it as expected to fail (memory-ledger.md 1 already
+  reversed it).
+* Study 4.8 "order between rebinds and GPU work fully achievable with semaphores": not on this driver
+  as measured (finding 2).
+* memory-ledger.md 1 row 1 says work "recorded or submitted earlier" translates through the new
+  tables; C0 and memory-ledger.md 3 step 4 order a rebind after earlier submissions. Settled: on the
+  console the GPU translates at execution, but the title only remaps what its finished work used
+  (E4 measures it); XUMA orders the rebind after submissions that precede it (C0), which equals the
+  console wherever the title follows its own rule, and is safe where it does not.
+* T8.1 passes; T9 passes at umem level (the 1.3 risk is in xmem's whole-view unmap and re-map).
+* T7 fails as the study predicted; it was missing from the expected-failure lists.
