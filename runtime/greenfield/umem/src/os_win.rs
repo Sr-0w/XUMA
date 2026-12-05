@@ -635,9 +635,22 @@ pub(crate) unsafe fn map_none(at: usize, len: u64) {
 
 pub(crate) unsafe fn protect_range(at: usize, len: usize, prot: Prot) -> Result<()> {
     let _t = crate::span!("sys VirtualProtect");
-    let mut old: PAGE_PROTECTION_FLAGS = 0;
-    if VirtualProtect(at as *const c_void, len, prot_flags(prot), &mut old) == 0 {
-        return Err(os_err());
+    // One VirtualProtect cannot span two allocations, and every 64 KiB view is one (`map_view`): the
+    // range is changed allocation by allocation (a single call over a run of views failed with
+    // Windows error 487: memory-tests.md).
+    let end = at.checked_add(len).ok_or(Error::Invalid("address overflow"))?;
+    let mut cur = at;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(cur as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+            return Err(os_err());
+        }
+        let piece_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(end);
+        let mut old: PAGE_PROTECTION_FLAGS = 0;
+        if VirtualProtect(cur as *const c_void, piece_end - cur, prot_flags(prot), &mut old) == 0 {
+            return Err(os_err());
+        }
+        cur = piece_end;
     }
     Ok(())
 }
@@ -810,7 +823,24 @@ pub(crate) fn is_committed_private(addr: usize, len: u64) -> bool {
 }
 
 pub(crate) fn check_cpu_view_range(addr: usize, len: u64, off: u64) -> Result<()> {
-    check_64k_aligned(addr, len, off)
+    check_64k_aligned(addr, len, off)?;
+    // A view call changes nothing unless it can map every page (C0; test T10): the whole range must be
+    // our reserved address space (a placeholder, or a view or private memory standing in one). A range
+    // reaching free address space is refused before any page is unmapped or any book changes.
+    let end = addr.checked_add(usize::try_from(len).map_err(|_| Error::Invalid("length overflow"))?).ok_or(Error::Invalid("address overflow"))?;
+    let mut at = addr;
+    while at < end {
+        // SAFETY: plain query of our own address space.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(at as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return Err(os_err());
+        }
+        if mbi.State == windows_sys::Win32::System::Memory::MEM_FREE {
+            return Err(Error::Invalid("view range reaches address space that is not reserved"));
+        }
+        at = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).max(at + 1);
+    }
+    Ok(())
 }
 
 pub(crate) fn needs_64k_suballoc() -> bool {

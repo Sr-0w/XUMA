@@ -87,3 +87,16 @@ Also failing on this machine in the older `umem/tests/sparse_mode.rs`: three 487
 * Known, not ours: `boxon-gpu-vk` `list::tests::dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording`
   fails in the full suite (also on the base) and passes alone: tests share the global draw counters;
   the test must be fixed to read its own counts.
+
+## M1 completion and umem fixes (late evening)
+* **T10 passes**: a view call is refused before any change when its range reaches address space that is
+  not reserved (`check_cpu_view_range` walks the regions), so books and OS agree after a refused call.
+* `protect_range` changes protection allocation by allocation: a single `VirtualProtect` over a run
+  of 64 KiB views failed with Windows error 487.
+* Commits reap retired memory first (C4: what the GPU finished with is reusable before the commit
+  chooses where it goes); `Memory::collect_retired()` frees it on demand (M5 under pressure); tests
+  written before Retiring wait for the unbinding flush instead of expecting reuse at once.
+* Open (to fix in M1 cleanup): `gpu.rs` `protect_and_noaccess_commit`: raising a view committed as
+  no-access to read-write fails with Windows error 87 (pre-existing; the title commits no-access and
+  opens later, so it matters); `sparse_mode.rs` `the_title_window_holds_every_title_address_at_its_own_offset`
+  (pre-existing).

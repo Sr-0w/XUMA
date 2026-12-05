@@ -200,6 +200,16 @@ fn gpu_address_of_boundaries() {
     for blk in [a, b, c] { h.mem.decommit(&blk).unwrap(); }
 }
 
+/// Lets retiring memory go (C4, M2): waits for the queued binds (the unbinding flush), then makes one
+/// mapping call at `scratch`, whose bookkeeping reaps what retired.
+fn retire_now(h: &Harness) {
+    assert!(h.mem.wait_binds(5_000_000_000));
+    h.mem.collect_retired();
+    // A freed chunk is buried until the flush that unbinds it ran: once more.
+    assert!(h.mem.wait_binds(5_000_000_000));
+    h.mem.collect_retired();
+}
+
 #[test]
 fn large_commit_extents_and_chunk_reuse() {
     let cfg = Config { max_bo: 8 * MIB, ..small_cfg() };
@@ -231,6 +241,8 @@ fn large_commit_extents_and_chunk_reuse() {
         let _ = l2;
     }
     h.mem.decommit(&big).unwrap();
+    // C4 (M2 Retiring): freed memory returns once its unbinding flush ran; a later mapping call reaps it.
+    retire_now(&h);
     assert_eq!(h.mem.budget(Kind::GttCached).used, 0);
     assert!(h.mem.budget(Kind::GttCached).held <= 16 * MIB, "dedicated chunks freed, at most one empty shared chunk kept");
 
@@ -278,6 +290,8 @@ fn vram_full_spills_to_gtt_write_combined() {
     // freeing VRAM makes it available again
     h.mem.decommit(&blocks[0]).unwrap();
     h.mem.decommit(&blocks[1]).unwrap();
+    // C4 (M2 Retiring): the VRAM is free once the unbinding flush ran.
+    assert!(h.mem.wait_binds(5_000_000_000));
     let again = h.mem.commit(Kind::Vram, w + 100 * MIB as usize, 4 * MIB).unwrap();
     assert_eq!(again.kind, Kind::Vram);
     println!("  budget: {:?}", h.mem.budget(Kind::Vram));

@@ -241,6 +241,12 @@ impl Memory {
         if !self.supports_host_alias() {
             return self.commit_private_placeholders(kind, requested, addr, len, prot);
         }
+        // Memory whose retirement is over (its unbinding flush ran, the reader passed: C4) is free
+        // again before this commit chooses where it goes.
+        {
+            let mut st = self.lock_state();
+            self.reap(&mut st);
+        }
         let PreparedCommit { kind_got, extents, id, handles, claim } = prepare_commit_extents(
             &self.state,
             &self.idle,

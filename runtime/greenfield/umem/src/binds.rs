@@ -764,6 +764,13 @@ impl Memory {
         }
     }
 
+    /// Frees what retired (pieces, chunks, device pages) whose unbinding flush ran and whose reader work
+    /// is done (C4). Mapping calls do it on their way; budgets call it under pressure (M5).
+    pub fn collect_retired(&self) {
+        let mut st = crate::lockwait::lock(&self.state).unwrap();
+        self.reap(&mut st);
+    }
+
     /// Chunks whose memory is kept for the GPU (`bury`), not freed yet (tests, diagnostics).
     pub fn buried(&self) -> usize { crate::lockwait::lock(&self.state).unwrap().graveyard.len() }
 
