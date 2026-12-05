@@ -31,6 +31,10 @@ use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
+/// Whether the runtime binds structures read from `ResourceDescriptorHeap[]` (a GPU table from
+/// console structure addresses to host ones). Not yet: such queries keep the software walk.
+const HEAP_TLAS_BOUND: bool = false;
+
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
     pub const NONE: u32 = 0x00;
@@ -1035,6 +1039,25 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
                     slot
                 };
                 TlasSource::RootTable { tlas_slot }
+            }
+            TlasKind::Heap { .. } if !HEAP_TLAS_BOUND => {
+                // A structure read from `ResourceDescriptorHeap[]` becomes dxil-spirv's bindless
+                // acceleration-structure array (set 0, binding 7), which the runtime's layout does
+                // not declare (vkback layout.rs: bindings 0-6): an invalid pipeline that the AMD
+                // Windows driver crashes on at creation (amdvlk64 32.0.32029 +0x1116e8). The host
+                // side has no heap of host structures either (a console descriptor holds the
+                // console structure's address; only root tables are resolved, `draw.rs`). So the
+                // query keeps the software walk until a GPU table maps console structure addresses
+                // to host ones.
+                plan.skipped(tag, "TLAS from a heap descriptor: no runtime binding");
+                if why {
+                    let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
+                    eprintln!(
+                        "HWRT-SKIP {tag} at B{}:{} ({off:#x}): TLAS from a heap descriptor (no runtime binding)",
+                        cand.bvh_site.0, cand.bvh_site.1
+                    );
+                }
+                continue;
             }
             TlasKind::Heap { const_off, dynamic } => {
                 fin.dead_sites.push((cand.tlas_info.load_site, 0));
