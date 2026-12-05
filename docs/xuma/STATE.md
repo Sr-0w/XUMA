@@ -2,6 +2,17 @@
 
 
 
+**Afternoon 2026-12-05 (latest):**
+* Contracts enforced in code: layout (check_spirv), C1 (GPU-written textures from title memory),
+  C4 (view-table reuse at GPU completion), heap RTAS binding (E), RT storage suballocated
+  (bufheap: 0 builds dropped in vk132, was 104k). dxil-spirv fork + probe build in
+  `runtime/third_party/dxil-spirv`. Run tools in `runtime/scripts/xuma/`.
+* Water still absent (vk130-vk132): not C1. The CPU learns water from a GPU height map read back
+  (`CS_BatchReadback`); far water drawn as a vertical wall. vk133 measures the read-back pages
+  (CPU view vs backing). G open (see night log).
+* Next after vk133: water from its data; then pass E loops (35 software loops in 10 programs),
+  pass D budget (7.5 GiB of RT structures), B step 2 CPU cost, naming step 1 (remove D3D12 path).
+
 **Lead directive 2026-12-05 (midday): XUMA as one coherent architecture** (PLAN.md, transversal
 section): audit -> `ARCHITECTURE.md`, contracts -> `CONTRACTS.md`, integration tests, XUMA naming;
 folded into the passes. In progress.
