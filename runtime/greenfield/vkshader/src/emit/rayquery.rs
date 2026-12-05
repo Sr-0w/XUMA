@@ -4752,6 +4752,59 @@ fn classify_live_outs(
                 }
             }
             eprintln!("  HWRT-WHY2 live-out {v:?} ({def_desc}) outside uses: {udesc:?}");
+            // The first explicit reads reached through phi chains outside the loop.
+            let mut seen = HashSet::new();
+            let mut work = vec![v];
+            let mut reads = vec![];
+            while let Some(x) = work.pop() {
+                if !seen.insert(x) || reads.len() >= 4 {
+                    continue;
+                }
+                for &u in ir.inst_uses.get(&x).into_iter().flatten() {
+                    if loop_blocks.contains(&u.0) || other_skipped.contains(&u.0) {
+                        continue;
+                    }
+                    let ui = ir.inst(u);
+                    if ui.reads.iter().any(|&(reg, rv)| rv == x && is_explicit_read(ui, reg)) {
+                        reads.push(format!("B{}:{} {:#x} {}", u.0, u.1, ui.machine.offset, ui.name()));
+                    }
+                }
+                for &(pb, pi) in ir.phi_uses.get(&x).into_iter().flatten() {
+                    if !loop_blocks.contains(&pb) && !other_skipped.contains(&pb) {
+                        work.push(p.blocks[pb].phis[pi].value);
+                    }
+                }
+            }
+            eprintln!("  HWRT-WHY2   reached reads: {reads:?}");
+            // Where the live-out comes from: a phi's arguments, two levels, with their definitions.
+            let describe = |x: Value| -> String {
+                match ir.def_inst.get(&x) {
+                    Some(&s) => format!("{x:?}=B{}:{} {:#x} {}", s.0, s.1, ir.inst(s).machine.offset, ir.inst(s).name()),
+                    None => match ir.def_phi.get(&x) {
+                        Some(&(b, pi)) => format!("{x:?}=phi B{b}:{pi} args {:?}", p.blocks[b].phis[pi].args),
+                        None => format!("{x:?}=?"),
+                    },
+                }
+            };
+            if let Some(&(b, pi)) = ir.def_phi.get(&v) {
+                for &arg in &p.blocks[b].phis[pi].args {
+                    eprintln!("  HWRT-WHY2   arg {}", describe(arg));
+                    if let Some(&(b2, pi2)) = ir.def_phi.get(&arg) {
+                        for &a2 in p.blocks[b2].phis[pi2].args.iter().take(4) {
+                            eprintln!("  HWRT-WHY2     arg {}", describe(a2));
+                            if let Some(&(b3, pi3)) = ir.def_phi.get(&a2) {
+                                for &a3 in p.blocks[b3].phis[pi3].args.iter().take(4) {
+                                    if ir.def_inst.contains_key(&a3) {
+                                        let s3 = ir.def_inst[&a3];
+                                        let i3 = ir.inst(s3);
+                                        eprintln!("  HWRT-WHY2       def {} reads {:?}", describe(a3), i3.reads.iter().map(|r| format!("{:?}", r.0)).collect::<Vec<_>>());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return Err(format!("unrecognized live-out value {v:?} ({def_desc})"));
     }

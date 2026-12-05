@@ -222,6 +222,14 @@ combine (likely "lanes whose candidate came from this half of the pair"), give t
 `RayQuery`'s committed state, and teach the loop analysis the three live-out phis. Then the
 hybrid builder is not called (`auto`).
 
+### The "unrecognized live-out" loops (1250dc06, 81378347, a41f0b55: 8 loops), 2026-12-05
+`BOXON_HW_RT_WHY=2` now prints, for such a value, the reads it reaches through phi chains outside
+the loop and the phi's arguments with their definitions. All 8: a loop-carried VGPR (v57-v75)
+whose header phi takes a pre-loop copy (`v_mov_b32` of another VGPR) and an update made inside the
+walk; after the loop it is read as a float (`v_mul_f32` / `v_mac_f32`). Likely an attribute
+captured when a hit is committed. To lift: find the update's block (the commit path) and give the
+value from the `RayQuery`'s committed state (a new `LiveOutKind`), as for t / barycentrics.
+
 ### Open: structures read from the descriptor heap (5 more programs partly lifted)
 
 A query whose TLAS comes from `ResourceDescriptorHeap[]` (`TlasSource::Heap`) is refused
