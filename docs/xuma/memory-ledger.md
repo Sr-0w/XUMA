@@ -81,3 +81,32 @@ A page leaves `Retiring` when the timeline passes every batch recorded before it
 
 M1: T10 (failure paths), T11 (books vs OS), T9 (concurrent reader) plus every existing umem test.
 M2: T2 (gate), T3, T4, T6, T7. M3: T8, T12, T13. M4: T5, T6. M5: all, in STRICT.
+
+## 6. Commit regions in the ledger (M1 completion, design 2026-12-06)
+
+Today the ledger knows the title's **physical pages** (XMemAllocatePhysicalPages, their views through
+xmem). The title's **committed virtual allocations** (`XMemVirtualAlloc` with commit, upload arenas:
+umem blocks made by `OP_COMMIT_ATTR`, hle `umem.rs` `commit_range`) are not in it: derived objects over
+them go through an adapter (`derived::set_unledgered_oracle`, `derived::unledgered_unmapped` called from
+umem's `carve_with`), matched by address only, so a write through an alias of committed memory, or a
+decommit seen only as an unmap, is not identity-exact. C0 requires one authority for every title page.
+
+Design:
+* **Identity**: a committed page's backing is `Backing::Chunk(chunk id, chunk offset)` (a new variant;
+  one page per backing as before). Its **number** comes from a separate range above the title's 21-bit
+  page numbers (`NUMBER_LIMIT` and up, never handed to the title), so the title's numbers stay intact.
+* **Owner**: umem, at the one place that books a block's mappings (`insert_mapping_with` for a block
+  that is not a pool view, and `carve_with`), records them in the ledger in the same step: commit ->
+  `allocate` + `map` per page; a partial decommit or an unview -> `unmap` of those addresses; a block's
+  release -> `free` (pages shown nowhere then). Pool views are **not** recorded there: xmem records them
+  (`views_shown`), the single writer of physical-page facts.
+* **Aliases**: a view of a committed block at a second address (umem `view`) is a `map_backing` of the
+  same backings: a write through either address reaches objects at both (C8 by bytes and views).
+* **Transitions**: the same stream (Shown / Hidden / Freed) with the stream position; the derived
+  registry then needs no oracle: `Seen::Unledgered`, `set_unledgered_oracle` and the `carve_with` hook
+  are deleted.
+* **Tests**: commit, view at a second address, write through it reaches a derived object at the first
+  (C8); partial decommit hides only those pages; release frees; T11 extended to compare the ledger with
+  umem's books for committed memory; the derived registry's unledgered tests rewritten to the ledger.
+* **Cost**: one ledger lock and a few hash updates per 64 KiB page at commit and decommit (the title
+  commits in large blocks; upload arenas once).
