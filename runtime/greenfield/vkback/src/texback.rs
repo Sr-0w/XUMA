@@ -242,6 +242,9 @@ impl VulkanBackend {
         // First use: what the console's tiling is (the question whether a linear image in place
         // would do, plan item 8).
         self.note("texback: texture written back (first use; tiling, address)", || format!("{} {:?} swizzle {:?} mips {} at {address:#x}+{tiled_bytes:#x}, {} runs", what(), info.tiling, info.swizzle, info.mips, runs.len()));
+        // G investigation: every written-back texture once, in full (the note keeps 9 samples), so the
+        // title memory the CPU reads can be watched (`BOXON_PEEK`).
+        eprintln!("texback: written back: {} at {address:#x}+{tiled_bytes:#x} {:?}", what(), info.tiling);
         let words: Vec<u32> = runs.iter().flat_map(|r| [r[1] as u32, r[0] as u32, r[2] as u32]).collect();
         let Ok(rb) = self.d.buffer(words.len() as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true) else { return false };
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };

@@ -3671,6 +3671,16 @@ impl<'a> Lower<'a> {
             let byte = self.s.m.bin(c, Bin::Add, wbyte, start);
             let (iu, or) = (self.s.m.undef(i32t), k(self, 2));
             self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[buf, or, byte, iu, iu, bit]);
+            if store {
+                // G: the last writer of each page (this shader's container id) in a table after
+                // both bitmaps, one dword per 64 KiB page.
+                let table = k(self, super::shader::PAGE_USAGE_AT + 2 * super::shader::PAGE_USAGE_BYTES);
+                let pbyte = self.s.m.bin(c, Bin::Shl, page, k2);
+                let at_w = self.s.m.bin(c, Bin::Add, pbyte, table);
+                let (idv, mask1, four) = (k(self, super::container_id()), self.s.m.i8(1), k(self, 4));
+                let void = self.s.t.void;
+                self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[buf, at_w, iu, idv, iu, iu, iu, mask1, four]);
+            }
             self.end_guarded(marking, &[]);
         }
         (h, lo)

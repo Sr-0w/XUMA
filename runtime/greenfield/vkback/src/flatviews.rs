@@ -41,7 +41,9 @@ pub(crate) const FLAT_PAST_ENTRIES: u32 = 1024;
 const PAST_EVERY: u64 = 150;
 /// With the diagnostic page bitmap after the table (boxon-vkshader `PAGE_USAGE_AT`, `PAGE_USAGE_BYTES`).
 /// Two bitmaps: pages read by address, then pages written by address (G investigation).
-const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16 + 2 * PAGE_USAGE_BYTES;
+/// Then the last writer of each page (a shader's container id, one dword per 64 KiB page).
+const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16 + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
+const PAGE_WRITER_BYTES: u64 = 4 << (umem::TITLE_ADDRESS_BITS - 16);
 pub(crate) const PAGE_USAGE_AT: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3);
 /// Heap slots from `mem_base` on: the views, the null view and the count.
@@ -92,6 +94,17 @@ impl VulkanBackend {
     /// Pages the shaders wrote by address since the last take (second bitmap; G investigation).
     pub(crate) fn take_store_marks(&mut self) -> Vec<u64> {
         self.take_marks_at(PAGE_USAGE_AT + PAGE_USAGE_BYTES)
+    }
+
+    /// The last shader (container id bytes, a prefix of its hash) that wrote page `page` by address.
+    pub(crate) fn page_writer(&self, page: u64) -> Option<String> {
+        let p = self.flat_past.as_ref().map(|b| b.ptr)?;
+        if page >= PAGE_WRITER_BYTES / 4 {
+            return None;
+        }
+        // SAFETY: host-visible, FLAT_PAST_BYTES long; a torn read only mislabels one page.
+        let id = unsafe { std::ptr::read_volatile((p.add((PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES) as usize) as *const u32).add(page as usize)) };
+        Some(id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     fn take_marks_at(&mut self, at: u64) -> Vec<u64> {

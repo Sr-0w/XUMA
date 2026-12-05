@@ -80,7 +80,7 @@ pub(crate) fn unbound_reads(present: u64, pages: &[u64]) -> Option<String> {
 /// CPU space (`0x1_0000_0000..0x7_0000_0000`, where the title's CPU heap lives), unmapped pages (with
 /// umem's timeline kind under UMEM_TIMELINE=1), others. Every new page of the first two classes is
 /// logged with its present; others are counted.
-pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bool) -> Option<String> {
+pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bool, writer: impl Fn(u64) -> Option<String>) -> Option<String> {
     static SEEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
     static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     if pages.is_empty() {
@@ -96,7 +96,8 @@ pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bo
         COUNTS[class].fetch_add(1, Relaxed);
         if class < 2 && seen.insert(p) && shown.len() < 16 {
             let kind = if unmapped { umem::timeline::hole("shader write by address (page mark)", a) } else { String::new() };
-            shown.push(format!("{a:#x}{}{}", if cpu_space { " cpu-space" } else { "" }, if unmapped { format!(" UNMAPPED [{kind}]") } else { String::new() }));
+            let by = writer(p).map_or(String::new(), |w| format!(" by shader {w}"));
+            shown.push(format!("{a:#x}{}{}{by}", if cpu_space { " cpu-space" } else { "" }, if unmapped { format!(" UNMAPPED [{kind}]") } else { String::new() }));
         }
     }
     if shown.is_empty() {
