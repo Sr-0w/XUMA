@@ -39,6 +39,8 @@ struct WorkerCtx<'a, 'b> {
     exact_due: Vec<(crate::exact::Key, u64)>,
     exact_copied: Vec<(crate::exact::Key, u64)>,
     clear_att: Option<u64>,
+    /// The material tracker's copy of the current call's slot reads (`XUMA_MATTRACK`).
+    mt_reads: Vec<SlotRead>,
 }
 
 impl<'a, 'b> WorkerCtx<'a, 'b> {
@@ -574,6 +576,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     }
 
     fn draw_call(&mut self, call: DrawCall) {
+        let mt_op = crate::mattrack::op_of(&call);
         let call_kind_mesh = matches!(call, DrawCall::Mesh { .. } | DrawCall::Indirect { kind: IndirectKind::DispatchMesh, .. });
         let id = self.rec.cur_pipeline;
         let (built_opt, g) = self.lookup_pipe(id);
@@ -765,6 +768,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         self.out.draws += 1;
         self.out.prev_pipe = id;
+        if let Some(c) = crate::mattrack::capture(self.rec, mt_op, false, trs, vb_slots, std::mem::take(&mut self.mt_reads)) {
+            self.out.mt.push(c);
+        }
     }
 
     fn dispatch_call(&mut self, direct: Option<(u32, u32, u32)>, indirect: Option<(vk::Buffer, u64)>) {
@@ -816,6 +822,9 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.record_pro_root_uavs(Stage::Compute, tr);
         self.out.dispatches += 1;
         self.out.prev_pipe = id;
+        if let Some(c) = crate::mattrack::capture(self.rec, None, true, tr, &[], std::mem::take(&mut self.mt_reads)) {
+            self.out.mt.push(c);
+        }
     }
 
     fn record_pro_root_uavs(&mut self, stage: Stage, trs: &[crate::shader::Translated]) {
@@ -1226,6 +1235,7 @@ pub(super) fn record_one_list(
         exact_due: Vec::new(),
         exact_copied: Vec::new(),
         clear_att: None,
+        mt_reads: Vec::new(),
     };
     let ops_cap = spec.calls.len().min(512);
     let (cb_idx, cb_handle) = w.open_local_cb_cap(ops_cap, ops_cap * 16);
@@ -1243,6 +1253,10 @@ pub(super) fn record_one_list(
             w.queue_exact_until(spec, call_idx);
         }
         w.out.ev_calls += 1;
+        if umem::mattrack::on() {
+            w.mt_reads.clear();
+            w.mt_reads.extend(c.slots.iter().filter(|r| r.addr & DEDUPED == 0).copied());
+        }
         let e = Entry::from_u16(c.entry).expect("validated in Stage 1");
         let mut a = frame::rd::Rd::new(&c.args);
         match e {
@@ -1619,6 +1633,7 @@ mod tests {
                 exact_due: Vec::new(),
                 exact_copied: Vec::new(),
                 clear_att: None,
+                mt_reads: Vec::new(),
             };
             let (idx, cb) = w.open_local_cb();
             w.cur_cb_idx = idx;
@@ -1712,6 +1727,7 @@ mod tests {
             exact_due: Vec::new(),
             exact_copied: Vec::new(),
             clear_att: None,
+            mt_reads: Vec::new(),
         };
         let (idx, cb) = w.open_local_cb();
         w.cur_cb_idx = idx;

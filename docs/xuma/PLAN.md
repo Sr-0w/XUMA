@@ -140,6 +140,22 @@ are deleted.
 | M4 | Derived objects on generations (in-place images, texture copies and their write-back, buffer views, RT inputs); watch moved into `xuma-memory` | C, E, B |
 | M5 | One budget; STRICT acceptance (owner check, poison binding, ledger vs OS); pass A may then be reopened on the ledger | D, H |
 
+**Coherence audit gate (lead, 2026-12-05, after vk151).** vk151's three anomalies (textures shown with
+no fill attempted; contents taken before late DirectStorage bytes and never refilled; images dropped on
+a page change and never made again) are treated as a possible common gap in the coherence
+architecture, not as three bugs. Three dimensions are kept apart: memory identity (ledger, backing,
+mappings, generations; an alias is not a content or owner change), content version and availability
+(every write source: DS, CPU, GPU, copies, remaps, write-back; a content version distinct from the
+mapping generation, at its stream position, without global sync or costly systematic watching), and
+the life cycle of derived resources (made is not ready; an invalidated resource keeps a logical identity
+for rebuilding; a relevant write triggers its dependents; a descriptor names the right resource in the
+right state at the right position). Deliberately partial or non-resident resources (console/engine
+rules) are not incoherent. Acceptance: the three anomalies reproduced by synthetic tests on production
+paths; writes through aliases, remaps, late DS writes, GPU writes; content change without mapping
+change; invalidation, rebuild and descriptor republication; renderer behind the stream; every real
+violation loud in STRICT. Goal: these bug classes impossible by construction. Primitives and ledger
+kept if sound; missing contracts completed (ARCHITECTURE.md, CONTRACTS.md updated with the audit).
+
 **Validation criterion added (lead, 2026-12-05): texture latency at scene changes.** After a scene change
 textures take abnormally long to appear or to reach their expected detail. M4 and pass C are not
 validated until the latency of the whole texture path is measured and matches the console's behaviour:

@@ -380,6 +380,7 @@ impl Live {
         if slots.is_empty() {
             return;
         }
+        self.be.mattrack_slots(slots);
         let t0 = crate::tick::Tick::now();
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
         let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
