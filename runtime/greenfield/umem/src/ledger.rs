@@ -1,0 +1,430 @@
+//! The page ledger (contract C0, docs/xuma/memory-ledger.md): the one authority on the title's
+//! physical pages. Stage M1 block 1: the data model and its invariants, without GPU or OS effects.
+//!
+//! A title page is named by the number the title holds (`XMemAllocatePhysicalPages`' numbers, which
+//! count 4 KiB frames: a 64 KiB page's number is a multiple of 16). The ledger gives those numbers
+//! out, knows each page's physical backing, its state, its generation and every title address that
+//! shows it. Addresses are keyed per 64 KiB page; a page may be shown at several addresses (the
+//! title's own aliases, docs/xuma/console-semantics.md section 1: a page back on the free list may be
+//! mapped at its new address before its old one is unmapped).
+//!
+//! Generations: bumped whenever the set of addresses showing a page, or its owner, changes. Work and
+//! derived objects record the generation they saw (stages M2, M4).
+use std::collections::{BTreeMap, HashMap};
+
+/// 64 KiB.
+pub const PAGE: u64 = 64 << 10;
+/// Page numbers count 4 KiB frames.
+pub const FRAMES: u64 = PAGE >> 12;
+/// The first number given out (0 stays unused, as the title passes 0 to clear an address).
+pub const FIRST_NUMBER: u64 = 0x10_0000;
+/// The title keeps 21 bits of `number >> 4`.
+pub const NUMBER_LIMIT: u64 = 1 << 25;
+
+/// Where a page's bytes are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Backing {
+    /// umem's title pool, at this byte offset.
+    Pool(u64),
+    /// A section of its own (identity of the section, page index in it).
+    Section(u64, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Allocated to the title.
+    Owned,
+    /// Freed by the title while still shown somewhere: becomes `Free` when its last view goes.
+    FreedShown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub backing: Backing,
+    pub state: State,
+    pub gen: u32,
+    /// Title addresses (page-aligned) that show it, in mapping order.
+    pub views: Vec<u64>,
+    /// The allocation it came from (first number of the call), for budgets and reports.
+    pub allocation: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    OutOfNumbers,
+    UnknownNumber(u64),
+    Unaligned(u64),
+    UnknownBacking(Backing),
+    /// A backing given to a page already (C0: one page per backing).
+    BackingTaken(Backing),
+}
+
+#[derive(Default)]
+pub struct Ledger {
+    pages: HashMap<u64, Page>,
+    /// Title address (page-aligned) -> page number. The one address index.
+    at: BTreeMap<u64, u64>,
+    /// Backing -> page number (one backing is one page: C0's single physical identity).
+    by_backing: HashMap<Backing, u64>,
+    next: u64,
+}
+
+/// The process's ledger (the memory authority; xmem writes through it).
+pub fn global() -> &'static std::sync::Mutex<Ledger> {
+    static L: std::sync::LazyLock<std::sync::Mutex<Ledger>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Ledger::new()));
+    &L
+}
+
+/// Locks the process's ledger.
+pub fn lock() -> std::sync::MutexGuard<'static, Ledger> {
+    global().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Ledger {
+    pub fn new() -> Ledger {
+        Ledger { next: FIRST_NUMBER, ..Default::default() }
+    }
+
+    /// `n` new pages backed by `backing(i)`: their numbers, `FRAMES` apart, in one run.
+    pub fn allocate(&mut self, n: u64, backing: impl Fn(u64) -> Backing) -> Result<u64, Refusal> {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..n {
+            let b = backing(i);
+            if self.by_backing.contains_key(&b) || !seen.insert(b) {
+                return Err(Refusal::BackingTaken(b));
+            }
+        }
+        let first = self.take(n)?;
+        for i in 0..n {
+            let number = first + i * FRAMES;
+            let b = backing(i);
+            self.by_backing.insert(b, number);
+            self.pages.insert(number, Page { backing: b, state: State::Owned, gen: 0, views: Vec::new(), allocation: first });
+        }
+        Ok(first)
+    }
+
+    fn take(&mut self, n: u64) -> Result<u64, Refusal> {
+        let len = n.checked_mul(FRAMES).ok_or(Refusal::OutOfNumbers)?;
+        if self.next.checked_add(len).is_some_and(|end| end <= NUMBER_LIMIT) {
+            let first = self.next;
+            self.next += len;
+            return Ok(first);
+        }
+        // Past the title's 21 bits: the lowest run of free numbers.
+        let mut used: Vec<u64> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        let mut start = FIRST_NUMBER;
+        for at in used.into_iter().chain([NUMBER_LIMIT]) {
+            if at >= start && at - start >= len {
+                return Ok(start);
+            }
+            start = start.max(at + FRAMES);
+        }
+        Err(Refusal::OutOfNumbers)
+    }
+
+    /// The title frees pages: those shown nowhere are gone, the others wait for their last view.
+    /// Returns the backings that became free.
+    pub fn free(&mut self, numbers: &[u64]) -> Result<Vec<Backing>, Refusal> {
+        if let Some(&bad) = numbers.iter().find(|n| !self.pages.contains_key(n)) {
+            return Err(Refusal::UnknownNumber(bad));
+        }
+        let mut gone = Vec::new();
+        for n in numbers {
+            let page = self.pages.get_mut(n).expect("checked");
+            page.gen = page.gen.wrapping_add(1);
+            if page.views.is_empty() {
+                gone.push(self.drop_page(*n));
+            } else {
+                page.state = State::FreedShown;
+            }
+        }
+        Ok(gone)
+    }
+
+    /// `numbers[i]` shown at `at + i * PAGE` (0: the address shows nothing), in place of what those
+    /// addresses showed. Nothing changes if a number is unknown. Returns the backings that became free
+    /// (pages freed earlier whose last view this removed).
+    pub fn map(&mut self, at: u64, numbers: &[u64]) -> Result<Vec<Backing>, Refusal> {
+        if at % PAGE != 0 {
+            return Err(Refusal::Unaligned(at));
+        }
+        if let Some(&bad) = numbers.iter().find(|&&n| n != 0 && !self.pages.get(&n).is_some_and(|p| p.state == State::Owned)) {
+            return Err(Refusal::UnknownNumber(bad));
+        }
+        let mut gone = Vec::new();
+        for (i, &n) in numbers.iter().enumerate() {
+            let addr = at + i as u64 * PAGE;
+            if let Some(b) = self.hide(addr) {
+                gone.push(b);
+            }
+            if n != 0 {
+                let page = self.pages.get_mut(&n).expect("checked");
+                page.views.push(addr);
+                page.gen = page.gen.wrapping_add(1);
+                self.at.insert(addr, n);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// `[at, at + len)` shows nothing any more (only these addresses: other views of the same pages stay).
+    pub fn unmap(&mut self, at: u64, len: u64) -> Result<Vec<Backing>, Refusal> {
+        if at % PAGE != 0 {
+            return Err(Refusal::Unaligned(at));
+        }
+        let mut gone = Vec::new();
+        let addrs: Vec<u64> = self.at.range(at..at + len.div_ceil(PAGE) * PAGE).map(|(&a, _)| a).collect();
+        for a in addrs {
+            if let Some(b) = self.hide(a) {
+                gone.push(b);
+            }
+        }
+        Ok(gone)
+    }
+
+    fn hide(&mut self, addr: u64) -> Option<Backing> {
+        let n = self.at.remove(&addr)?;
+        let page = self.pages.get_mut(&n).expect("index names a known page");
+        page.views.retain(|&v| v != addr);
+        page.gen = page.gen.wrapping_add(1);
+        if page.views.is_empty() && page.state == State::FreedShown {
+            return Some(self.drop_page(n));
+        }
+        None
+    }
+
+    fn drop_page(&mut self, n: u64) -> Backing {
+        let b = self.pages.remove(&n).expect("present").backing;
+        self.by_backing.remove(&b);
+        b
+    }
+
+    /// The page with this backing shown at `at` as well (in place of what `at` showed): the form the
+    /// mapping code uses, which knows backings (sections and pool offsets), not numbers. A page freed
+    /// by the title and still shown is shown at one more address too (the title's transient aliases).
+    pub fn map_backing(&mut self, at: u64, backing: Backing) -> Result<Vec<Backing>, Refusal> {
+        let n = *self.by_backing.get(&backing).ok_or(Refusal::UnknownBacking(backing))?;
+        if at % PAGE != 0 {
+            return Err(Refusal::Unaligned(at));
+        }
+        let mut gone = Vec::new();
+        if self.at.get(&at) == Some(&n) {
+            return Ok(gone);
+        }
+        if let Some(b) = self.hide(at) {
+            gone.push(b);
+        }
+        let page = self.pages.get_mut(&n).expect("indexed");
+        page.views.push(at);
+        page.gen = page.gen.wrapping_add(1);
+        self.at.insert(at, n);
+        Ok(gone)
+    }
+
+    /// The page number of a backing.
+    pub fn number_of(&self, backing: Backing) -> Option<u64> {
+        self.by_backing.get(&backing).copied()
+    }
+
+    /// The page number and backing shown at title address `addr` (any byte of the page).
+    pub fn shown_at(&self, addr: u64) -> Option<(u64, &Page)> {
+        let n = *self.at.get(&(addr & !(PAGE - 1)))?;
+        Some((n, &self.pages[&n]))
+    }
+
+    pub fn page(&self, number: u64) -> Option<&Page> {
+        self.pages.get(&number)
+    }
+
+    /// Pages known (allocated, or freed and still shown).
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Every invariant of C0's data model (tests; STRICT later): the address index and the pages'
+    /// view lists agree both ways; a freed page is shown somewhere; numbers are FRAMES-aligned.
+    pub fn check(&self) -> Result<(), String> {
+        for (&addr, &n) in &self.at {
+            let p = self.pages.get(&n).ok_or_else(|| format!("{addr:#x} names unknown page {n:#x}"))?;
+            if !p.views.contains(&addr) {
+                return Err(format!("{addr:#x} -> {n:#x}, but the page does not list it"));
+            }
+        }
+        if self.by_backing.len() != self.pages.len() {
+            return Err(format!("{} backings indexed for {} pages", self.by_backing.len(), self.pages.len()));
+        }
+        for (&n, p) in &self.pages {
+            if self.by_backing.get(&p.backing) != Some(&n) {
+                return Err(format!("page {n:#x}'s backing {:?} indexes {:?}", p.backing, self.by_backing.get(&p.backing)));
+            }
+            if n % FRAMES != 0 {
+                return Err(format!("number {n:#x} not a multiple of {FRAMES}"));
+            }
+            for &v in &p.views {
+                if self.at.get(&v) != Some(&n) {
+                    return Err(format!("page {n:#x} lists {v:#x}, which shows {:?}", self.at.get(&v)));
+                }
+            }
+            if p.state == State::FreedShown && p.views.is_empty() {
+                return Err(format!("page {n:#x} freed and shown nowhere, still kept"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(i: u64) -> Backing {
+        Backing::Pool(i * PAGE)
+    }
+
+    #[test]
+    fn allocate_map_unmap_free() {
+        let mut l = Ledger::new();
+        let first = l.allocate(4, pool).unwrap();
+        assert_eq!(first, FIRST_NUMBER);
+        let p: Vec<u64> = (0..4).map(|i| first + i * FRAMES).collect();
+        l.map(0x10_0000_0000, &p).unwrap();
+        assert_eq!(l.shown_at(0x10_0001_0004).unwrap().0, p[1]);
+        l.check().unwrap();
+        assert!(l.unmap(0x10_0000_0000, 2 * PAGE).unwrap().is_empty());
+        assert!(l.shown_at(0x10_0000_0000).is_none());
+        assert_eq!(l.shown_at(0x10_0002_0000).unwrap().0, p[2]);
+        assert_eq!(l.free(&p).unwrap(), vec![pool(0), pool(1)], "pages shown nowhere are free at once");
+        assert_eq!(l.len(), 2, "pages still shown wait for their last view");
+        let gone = l.unmap(0x10_0000_0000, 4 * PAGE).unwrap();
+        assert_eq!(gone, vec![pool(2), pool(3)]);
+        assert!(l.is_empty());
+        l.check().unwrap();
+    }
+
+    /// The title's page recycler (console-semantics.md 1): a page mapped at A goes back to the free list,
+    /// is mapped at B, and only then is A unmapped. B must keep it.
+    #[test]
+    fn transient_alias_then_old_address_unmapped() {
+        let mut l = Ledger::new();
+        let n = l.allocate(1, pool).unwrap();
+        let (a, b) = (0x20_0000_0000u64, 0x30_0000_0000u64);
+        l.map(a, &[n]).unwrap();
+        let g0 = l.page(n).unwrap().gen;
+        l.map(b, &[n]).unwrap();
+        assert_eq!(l.page(n).unwrap().views, vec![a, b]);
+        l.unmap(a, PAGE).unwrap();
+        assert_eq!(l.shown_at(b).unwrap().0, n, "unmapping the old address leaves the new one");
+        assert!(l.shown_at(a).is_none());
+        assert!(l.page(n).unwrap().gen > g0, "every view change is a new generation");
+        l.check().unwrap();
+    }
+
+    #[test]
+    fn mapping_over_an_address_replaces_only_it() {
+        let mut l = Ledger::new();
+        let first = l.allocate(2, pool).unwrap();
+        let (p, q) = (first, first + FRAMES);
+        l.map(0x1000_0000, &[p, p]).unwrap(); // one page at two addresses in one call: an alias
+        assert_eq!(l.page(p).unwrap().views.len(), 2);
+        l.map(0x1000_0000, &[q]).unwrap();
+        assert_eq!(l.shown_at(0x1000_0000).unwrap().0, q);
+        assert_eq!(l.page(p).unwrap().views, vec![0x1000_0000 + PAGE], "p keeps its other view");
+        l.check().unwrap();
+    }
+
+    #[test]
+    fn map_by_backing_and_freed_shown_pages() {
+        let mut l = Ledger::new();
+        let n = l.allocate(2, pool).unwrap();
+        l.map_backing(0x7000_0000, pool(1)).unwrap();
+        assert_eq!(l.shown_at(0x7000_0000).unwrap().0, n + FRAMES);
+        l.free(&[n + FRAMES]).unwrap();
+        // Freed and still shown: a second view of it is the title's transient alias (allowed).
+        l.map_backing(0x7001_0000, pool(1)).unwrap();
+        assert_eq!(l.unmap(0x7000_0000, 2 * PAGE).unwrap(), vec![pool(1)]);
+        assert_eq!(l.map_backing(0x7000_0000, pool(1)), Err(Refusal::UnknownBacking(pool(1))));
+        l.check().unwrap();
+    }
+
+    #[test]
+    fn one_page_per_backing() {
+        let mut l = Ledger::new();
+        l.allocate(2, pool).unwrap();
+        assert_eq!(l.allocate(1, pool), Err(Refusal::BackingTaken(pool(0))));
+        assert_eq!(l.allocate(2, |_| pool(9)), Err(Refusal::BackingTaken(pool(9))));
+        l.check().unwrap();
+    }
+
+    #[test]
+    fn unknown_or_freed_numbers_change_nothing() {
+        let mut l = Ledger::new();
+        let n = l.allocate(1, pool).unwrap();
+        l.map(0x4000_0000, &[n]).unwrap();
+        assert_eq!(l.map(0x5000_0000, &[n, 0x77 * FRAMES]), Err(Refusal::UnknownNumber(0x77 * FRAMES)));
+        assert!(l.shown_at(0x5000_0000).is_none(), "a refused call maps nothing, partial or otherwise");
+        l.free(&[n]).unwrap();
+        assert_eq!(l.map(0x6000_0000, &[n]), Err(Refusal::UnknownNumber(n)), "a freed page is not mapped again");
+        assert_eq!(l.unmap(0x4000_0001, PAGE), Err(Refusal::Unaligned(0x4000_0001)));
+        l.check().unwrap();
+    }
+
+    #[test]
+    fn numbers_past_the_title_bits_reuse_freed_runs() {
+        let mut l = Ledger::new();
+        l.next = NUMBER_LIMIT - 2 * FRAMES;
+        let a = l.allocate(2, pool).unwrap();
+        assert_eq!(a, NUMBER_LIMIT - 2 * FRAMES);
+        let b = l.allocate(1, |i| pool(10 + i)).unwrap();
+        assert_eq!(b, FIRST_NUMBER, "the lowest free run once the numbers are used up");
+        l.free(&[b]).unwrap();
+        assert_eq!(l.allocate(1, |i| pool(20 + i)).unwrap(), FIRST_NUMBER);
+    }
+
+    /// Random operations against the invariants.
+    #[test]
+    fn random_operations_keep_the_invariants() {
+        let mut l = Ledger::new();
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let mut owned: Vec<u64> = Vec::new();
+        let mut next_backing = 0u64;
+        for _ in 0..20_000 {
+            match rnd(5) {
+                0 => {
+                    let base = next_backing;
+                    let n = 1 + rnd(4);
+                    next_backing += n;
+                    let first = l.allocate(n, |i| pool(base + i)).unwrap();
+                    let page = l.page(first).unwrap().allocation;
+                    owned.extend((0..4).map(|i| page + i * FRAMES).filter(|n| l.page(*n).is_some_and(|p| p.state == State::Owned)));
+                    owned.sort_unstable();
+                    owned.dedup();
+                }
+                1 | 2 if !owned.is_empty() => {
+                    let n = owned[rnd(owned.len() as u64) as usize];
+                    l.map(0x1_0000_0000 + rnd(64) * PAGE, &[n]).unwrap();
+                }
+                3 => {
+                    l.unmap(0x1_0000_0000 + rnd(64) * PAGE, (1 + rnd(3)) * PAGE).unwrap();
+                }
+                _ if !owned.is_empty() => {
+                    let n = owned.swap_remove(rnd(owned.len() as u64) as usize);
+                    l.free(&[n]).unwrap();
+                }
+                _ => {}
+            }
+        }
+        l.check().unwrap();
+    }
+}

@@ -208,6 +208,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "umem",
  "windows",
  "windows-core",
  "windows-sys",

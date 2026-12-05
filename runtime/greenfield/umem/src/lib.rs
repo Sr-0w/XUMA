@@ -7,6 +7,7 @@
 
 pub mod freelist;
 pub mod inflight;
+pub mod ledger;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).
