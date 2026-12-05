@@ -1350,8 +1350,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        into_destination(request, size, |out| read_into(request, out).map(|()| size)).map_err(|hr| fail(hr, "copying"))?;
+        if kept::ledger_on() && request.options & PAGE_DESTINATION == 0 {
+            // The ledger's own copy of what the read put there: the file read again into RAM (the
+            // destination may be GPU memory, slow to read back).
+            let mut again = vec![0u8; size];
+            if read_into(request, &mut again).is_ok() {
+                let kind = if request.options & MEMORY_SOURCE != 0 { kept::Kind::Memory } else { kept::Kind::Raw };
+                kept::record(request.destination as usize, &again, kind);
+            }
+        }
+        return Ok(());
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let mut scratch = Scratch::take();
@@ -1379,6 +1388,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
             if request.options & PAGE_DESTINATION == 0 {
                 kept::keep(request.destination as usize, &plain[..n], size);
+                kept::record(request.destination as usize, &plain[..n], kept::Kind::Decoded(options));
             }
             Ok(n)
         })
@@ -2746,6 +2756,149 @@ pub(crate) mod kept {
             Some(Mutex::new(Ring { list: VecDeque::new(), total: 0, cap: mib << 20, seq: 0, short: 0 }))
         })
         .as_ref()
+    }
+
+    /// How a ledger record's bytes were made.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Kind {
+        Raw,
+        Memory,
+        /// zlib and/or BCPack (the request's options).
+        Decoded(u64),
+    }
+
+    /// One address request of the whole run (`BOXON_DS_LEDGER=<MiB of hashes>`): where it wrote, when,
+    /// and a hash of every 256-byte block it wrote, so a crash tells, for the exact bytes read, whether
+    /// DirectStorage wrote them, which request, and whether they changed since (no ring: kept until the
+    /// cap, then the oldest go).
+    struct Rec {
+        seq: u64,
+        len: usize,
+        when: std::time::Instant,
+        kind: Kind,
+        blocks: Box<[u32]>,
+    }
+
+    struct Ledger {
+        by_start: std::collections::BTreeMap<usize, Vec<Rec>>,
+        order: VecDeque<usize>,
+        bytes: usize,
+        cap: usize,
+        longest: usize,
+        seq: u64,
+    }
+
+    fn ledger() -> Option<&'static Mutex<Ledger>> {
+        static L: OnceLock<Option<Mutex<Ledger>>> = OnceLock::new();
+        L.get_or_init(|| {
+            let mib: usize = std::env::var("BOXON_DS_LEDGER").ok()?.parse().ok()?;
+            tracing::info!(mib, "dstorage: ledger of every address request (block hashes) for crash comparison");
+            Some(Mutex::new(Ledger {
+                by_start: Default::default(),
+                order: VecDeque::new(),
+                bytes: 0,
+                cap: mib << 20,
+                longest: 0,
+                seq: 0,
+            }))
+        })
+        .as_ref()
+    }
+
+    pub(super) fn ledger_on() -> bool {
+        ledger().is_some()
+    }
+
+    fn block_hash(b: &[u8]) -> u32 {
+        // FNV-1a over 8-byte words, then the tail: a diagnostic identity, not a security hash.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut words = b.chunks_exact(8);
+        for w in &mut words {
+            h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &x in words.remainder() {
+            h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h ^ (h >> 32)) as u32
+    }
+
+    pub(super) fn record(at: usize, bytes: &[u8], kind: Kind) {
+        let Some(l) = ledger() else { return };
+        let blocks: Box<[u32]> = bytes.chunks(256).map(block_hash).collect();
+        let mut l = l.lock().unwrap_or_else(|p| p.into_inner());
+        l.seq += 1;
+        let seq = l.seq;
+        l.bytes += blocks.len() * 4 + 64;
+        l.longest = l.longest.max(bytes.len());
+        l.by_start.entry(at).or_default().push(Rec { seq, len: bytes.len(), when: std::time::Instant::now(), kind, blocks });
+        l.order.push_back(at);
+        while l.bytes > l.cap {
+            let Some(old) = l.order.pop_front() else { break };
+            let mut freed = 0;
+            if let Some(v) = l.by_start.get_mut(&old) {
+                if !v.is_empty() {
+                    freed = v.remove(0).blocks.len() * 4 + 64;
+                }
+                if v.is_empty() {
+                    l.by_start.remove(&old);
+                }
+            }
+            l.bytes -= freed;
+        }
+    }
+
+    /// Every ledger request over `at` (newest first, at most 4): when, how, and whether the 256-byte
+    /// block holding `at`, and each block of the request's range, still hash as written.
+    pub(crate) fn ledger_note(at: usize, readable: impl Fn(usize, usize) -> bool) -> Option<String> {
+        let l = ledger()?.try_lock().ok()?;
+        let lo = at.saturating_sub(l.longest);
+        let mut hits: Vec<(usize, &Rec)> = l
+            .by_start
+            .range(lo..=at)
+            .flat_map(|(&s, v)| v.iter().map(move |r| (s, r)))
+            .filter(|(s, r)| at < s + r.len)
+            .collect();
+        if hits.is_empty() {
+            return Some(format!(" | DS ledger: no kept request wrote this byte ({} kept, #{} last)", l.order.len(), l.seq));
+        }
+        hits.sort_by_key(|(_, r)| std::cmp::Reverse(r.seq));
+        let mut out = format!(" | DS ledger: {} request(s) wrote this byte", hits.len());
+        for (s, r) in hits.into_iter().take(4) {
+            let i = (at - s) / 256;
+            let blk = s + i * 256;
+            let n = (r.len - i * 256).min(256);
+            let here = if readable(blk, n) {
+                // SAFETY: committed and readable just now (`readable`).
+                let now = block_hash(unsafe { std::slice::from_raw_parts(blk as *const u8, n) });
+                if now == r.blocks[i] { "SAME" } else { "CHANGED" }
+            } else {
+                "n/a"
+            };
+            let mut changed = 0;
+            if readable(s, r.len) {
+                for (j, h) in r.blocks.iter().enumerate() {
+                    let m = (r.len - j * 256).min(256);
+                    // SAFETY: as above, the whole range.
+                    if block_hash(unsafe { std::slice::from_raw_parts((s + j * 256) as *const u8, m) }) != *h {
+                        changed += 1;
+                    }
+                }
+            }
+            let kind = match r.kind {
+                Kind::Raw => "raw".to_string(),
+                Kind::Memory => "memory".to_string(),
+                Kind::Decoded(o) => format!("decoded {o:#x}"),
+            };
+            out += &format!(
+                "; #{} [{s:#x}+{:#x}) {kind} {} ms ago: block +{:#x} {here}, {changed} of {} blocks changed",
+                r.seq,
+                r.len,
+                r.when.elapsed().as_millis(),
+                i * 256,
+                r.blocks.len()
+            );
+        }
+        Some(out)
     }
 
     pub(super) fn keep(at: usize, bytes: &[u8], size: usize) {

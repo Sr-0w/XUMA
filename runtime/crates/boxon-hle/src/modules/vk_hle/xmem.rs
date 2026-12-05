@@ -1454,7 +1454,8 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     let pending = pending_seq
         .map_or(String::new(), |seq| format!(" | PENDING REMAP seq {seq}"));
     let hist = history::describe(at & !(PAGE - 1), Some((Arc::as_ptr(&slice.section) as usize, slice.index)));
-    let kept = super::dstorage::kept::note(at, readable_now).unwrap_or_default();
+    let mut kept = super::dstorage::kept::note(at, readable_now).unwrap_or_default();
+    kept += &super::dstorage::kept::ledger_note(at, readable_now).unwrap_or_default();
     Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}{hist}{kept}", Arc::as_ptr(&slice.section) as usize, slice.index,
         pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
 }
