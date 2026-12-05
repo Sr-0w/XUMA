@@ -78,6 +78,7 @@ impl crate::VulkanBackend {
 
     /// The texture copy `id` is (again) what title memory at `range` holds: registered if it is not.
     pub(crate) fn derived_copy(&mut self, id: u64, range: (u64, u64)) {
+        umem::texpath::range(id, range.0, range.1, false);
         if range.1 == 0 || self.derived.copies.contains_key(&id) {
             return;
         }
@@ -120,6 +121,7 @@ impl crate::VulkanBackend {
 
     /// Texture `id` is destroyed: its registrations end (the image in place ends with `forget_in_place`).
     pub(crate) fn derived_texture_gone(&mut self, id: u64) {
+        umem::texpath::gone(id);
         self.derived.behind.remove(&id);
         if let Some(did) = self.derived.copies.remove(&id) {
             self.derived_drop(did);
@@ -155,6 +157,7 @@ impl crate::VulkanBackend {
                     self.drop_stale_in_place(image);
                 }
                 Owner::Copy(id) => {
+                    umem::texpath::put(id, umem::texpath::Put::Invalidated);
                     self.derived.copies.remove(&id);
                     if self.derived.behind.remove(&id) {
                         self.derived.acted[2] += 1;

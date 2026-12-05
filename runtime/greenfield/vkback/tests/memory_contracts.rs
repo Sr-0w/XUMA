@@ -445,7 +445,12 @@ impl Rig {
     /// A linear 64x64 RGBA8 texture with unordered access whose memory is at `address` (an event
     /// names it: made alive in the backend, `Live::obj`).
     fn texture(&mut self, id: u64, address: usize) {
-        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: 1, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags: 4 };
+        self.texture_with(id, address, 4)
+    }
+
+    /// The same with the description's flags (4: unordered access; 0: a texture the title only reads).
+    fn texture_with(&mut self, id: u64, address: usize, flags: u32) {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: 1, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags };
         self.textures.lock().unwrap().insert(id, (desc, address as u64));
         let seq = self.event();
         let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
@@ -466,11 +471,19 @@ impl Rig {
         self.event();
         let be = self.be();
         be.derived_reach();
+        // Textures whose memory was written or whose pages changed: filled again ahead of the lists.
+        be.refresh_dirty();
         be.begin_list(LIST, ALLOCATOR, 0);
         record(be);
         be.end_list(LIST);
         be.submit(QUEUE, &[LIST]);
         be.submitted_serial()
+    }
+
+    /// A Present, as far as the renderer's clock goes (`live/present.rs`: the tick of its retries).
+    fn present(&mut self) {
+        self.event();
+        self.be().pipelines_at_present(&mut |_| {});
     }
 
     fn wait(&mut self, serial: u64) {
@@ -589,6 +602,48 @@ fn t5_in_place_image_when_its_page_is_shown_elsewhere() {
     r.end();
     assert_eq!((left, acted[0]), (0, 1), "T5 (C0, console-semantics.md 1): the image over a page the title showed at a new address was kept past the next Execute (images in place left, dropped)");
     assert_eq!(use_after_now, use_after, "T5: an invalidated object was used (rule 32)");
+}
+
+/// Texture latency (PLAN.md criterion, docs/xuma/texture-latency.md): a texture made while its
+/// memory is not there has its fill refused; the retries back off (1, 2, 4 ... presents). When the
+/// title's page arrives the fill must follow at the next present, because the copy is registered
+/// over its (missing) pages and the page shown invalidates it: the dependency, not the timer.
+#[test]
+fn a_refused_fill_follows_the_arrival_of_its_page() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(out, 1);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    const TEX: u64 = 0x1004;
+    const OUT: u64 = 0x2006;
+    r.buffer(OUT, out, PAGE);
+    // Nothing at A yet: no image in place, the first fill is refused.
+    r.texture_with(TEX, a, 0);
+    assert_eq!(r.be().in_place_images(), 0);
+    // Eight presents without its memory: the retries have backed off to several presents.
+    for _ in 0..8 {
+        let v = r.execute(|_| {});
+        r.wait(v);
+        r.present();
+    }
+    let before = r.be().derived_acted();
+    // The title's page arrives with its bytes.
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, 0x7100_0000);
+    // The next Execute learns it; one present later the fill is made; a list then reads the texture.
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let (n, first) = wrong_words(out, IMG_WORDS, 0x7100_0000);
+    let after = r.be().derived_acted();
+    title.end();
+    r.end();
+    assert_eq!(after[1], before[1] + 1, "the page's arrival did not invalidate the refused copy (copies filled again by a page change)");
+    assert_eq!(n, 0, "texture latency: one present after its page arrived the texture does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?}): its fill waited for a retry timer");
 }
 
 /// T6 (C0 "a transaction takes effect for the GPU between the submissions that hold events before

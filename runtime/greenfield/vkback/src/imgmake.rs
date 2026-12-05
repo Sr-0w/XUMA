@@ -5,6 +5,15 @@ use crate::*;
 
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
+        umem::texpath::made(id);
+        let made = self.make_image_inner(desc, id, key);
+        if made.is_err() {
+            umem::texpath::gone(id);
+        }
+        made
+    }
+
+    fn make_image_inner(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.life.next_in_gtt);
@@ -13,6 +22,9 @@ impl VulkanBackend {
             let made = self.make_linear_in_place(desc, k)?;
             self.pf("img:  linear in place (try)", t0);
             if let Some(img) = made {
+                if let Some(&(address, bytes, ..)) = self.in_place.get(&img.image) {
+                    umem::texpath::range(id, address, bytes, true);
+                }
                 self.tex_in_place += 1; self.arena.made(img.image, self.last_draw_serial);
                 return Ok(img);
             }

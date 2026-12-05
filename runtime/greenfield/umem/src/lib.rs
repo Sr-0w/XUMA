@@ -8,6 +8,7 @@
 pub mod budget;
 pub mod freelist;
 pub mod derived;
+pub mod texpath;
 pub mod inflight;
 pub mod ledger;
 pub mod lookup;

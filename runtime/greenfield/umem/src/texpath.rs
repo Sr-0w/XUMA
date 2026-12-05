@@ -1,0 +1,713 @@
+//! `XUMA_TEXPATH=1` (off by default): the path of every texture filled from title memory, stage
+//! by stage with timestamps, to tell which stage holds the time when textures appear late after a
+//! scene change (docs/xuma/texture-latency.md; PLAN.md, validation criterion of M4 and pass C).
+//!
+//! Layers and how a texture is keyed across them. The renderer names a texture by its id and knows
+//! its title range (the range its derived registration covers, `umem::derived`). DirectStorage
+//! names bytes by title address or by the title's physical page numbers, and the ledger names pages
+//! by number and address. The instrument keeps **times of events** per 64 KiB page, by page number
+//! and by address (when a request for it was enqueued, started and done; when the ledger showed
+//! it), and never which page is where: when the renderer reports a fill of a texture, the pages
+//! under its range are asked of the ledger (the one authority, contract C0) and their event times
+//! are read. No page fact is mirrored.
+//!
+//! Stages of one texture (microseconds since the process started; 0: not seen):
+//! `ds_enqueued` (first request over its pages) -> `ds_started` -> `ds_done` (last request done)
+//! -> `pages` (last page shown by the ledger) -> `made` (Vulkan image) -> `fill_first` (first fill
+//! recorded, perhaps partial) -> `fill_full` (first fill of all of its memory) -> `published`
+//! (first descriptor slot showing it) -> `use_submitted` / `use_done` (the first submission made
+//! after it was published with all its contents, and its completion on the GPU).
+//!
+//! Cost when off: one load of a `OnceLock<bool>` per hook. When on: one mutex, a few hash lookups
+//! per event, and the ledger's lock once per fill.
+
+use crate::ledger::PAGE;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// `XUMA_TEXPATH=1`, read once.
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_TEXPATH").is_ok_and(|v| v == "1"))
+}
+
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// What a DirectStorage request writes.
+pub enum Dest<'a> {
+    /// Title addresses.
+    Range(u64, u64),
+    /// The title's physical page numbers (the ledger's numbers).
+    Pages(&'a [usize]),
+}
+
+/// Event times of one page (0: none).
+#[derive(Clone, Copy, Default)]
+struct PageTimes {
+    /// The enqueue and start of the first request over it since it was last consumed by a fill,
+    /// and the end of the last one.
+    enqueued: u64,
+    started: u64,
+    done: u64,
+}
+
+/// One texture's path.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Tex {
+    pub id: u64,
+    pub addr: u64,
+    pub len: u64,
+    pub in_place: bool,
+    pub ds_enqueued: u64,
+    pub ds_started: u64,
+    pub ds_done: u64,
+    pub pages: u64,
+    pub made: u64,
+    pub fill_first: u64,
+    pub fill_full: u64,
+    pub published: u64,
+    pub use_serial: u64,
+    pub use_submitted: u64,
+    pub use_done: u64,
+    pub gone: u64,
+    /// Fills recorded, of those partial ones; fills refused (memory not there), put off by the
+    /// refresh budget, put off because nothing names it, put off because the fill ring was full;
+    /// retries that came by a timer alone; invalidations by a page change.
+    pub fills: u32,
+    pub partial: u32,
+    pub refused: u32,
+    pub budget_waits: u32,
+    pub unnamed_waits: u32,
+    pub ring_waits: u32,
+    pub timer_retries: u32,
+    pub invalidated: u32,
+    /// When it was first put off by the budget, and by a refusal (0: never).
+    pub first_budget_wait: u64,
+    pub first_refused: u64,
+    /// Pages of its range the ledger did not know at its last fill (unledgered or holes).
+    pub pages_unknown: u32,
+    /// The scene change it was made in (0: none).
+    pub episode: u32,
+}
+
+/// The stages reported, in order: name and how each is taken from a texture's times.
+pub const STAGES: [&str; 8] = [
+    "ds queue (enqueued -> started)",
+    "ds read (started -> done)",
+    "data -> pages shown (ds done -> last page shown; 0 when shown first)",
+    "data ready -> all contents filled (the renderer's share: timers, budgets, refusals)",
+    "image made -> first fill recorded",
+    "shown without all contents (published -> all contents filled)",
+    "all contents and published -> first submission completed",
+    "whole path (first request, or image made -> first submission completed)",
+];
+
+impl Tex {
+    /// When its bytes were in its pages: the later of the last request done and the last page shown.
+    fn ready(&self) -> u64 {
+        self.ds_done.max(self.pages)
+    }
+
+    /// The latency of each of `STAGES` in microseconds (`None`: a time it needs was not seen).
+    pub fn stages(&self) -> [Option<u64>; 8] {
+        let d = |a: u64, b: u64| (a != 0 && b != 0).then(|| b.saturating_sub(a));
+        let shown = self.published.max(self.fill_full);
+        [
+            d(self.ds_enqueued, self.ds_started),
+            d(self.ds_started, self.ds_done),
+            d(self.ds_done, self.pages),
+            if self.fill_full == 0 { None } else { Some(self.fill_full.saturating_sub(self.ready().max(self.made))) },
+            d(self.made, self.fill_first),
+            (self.published != 0 && self.fill_full != 0 && !self.in_place).then(|| self.fill_full.saturating_sub(self.published)),
+            (self.published != 0 && self.fill_full != 0 && self.use_done != 0).then(|| self.use_done.saturating_sub(shown)),
+            d(if self.ds_enqueued != 0 { self.ds_enqueued.min(self.made) } else { self.made }, self.use_done),
+        ]
+    }
+}
+
+/// A burst of new textures (a scene change): its start, its last burst second and its number.
+#[derive(Clone, Copy, Debug)]
+struct Episode {
+    start: u64,
+    last: u64,
+}
+
+/// New textures within one second that open a scene change, and the quiet time that closes it.
+const BURST: usize = 48;
+const QUIET_US: u64 = 2_000_000;
+
+#[derive(Default)]
+struct State {
+    by_number: HashMap<u64, PageTimes>,
+    by_addr: HashMap<u64, PageTimes>,
+    shown: HashMap<u64, u64>,
+    /// Every texture seen; `live` maps a renderer id to its current record.
+    texs: Vec<Tex>,
+    live: HashMap<u64, usize>,
+    /// Records published with all contents whose first submission is not made / not completed yet.
+    await_submit: Vec<usize>,
+    await_done: Vec<usize>,
+    /// DirectStorage requests: (queue, read) latencies in microseconds, and their count and bytes.
+    ds: Vec<(u32, u32)>,
+    ds_bytes: u64,
+    /// Creation times of the last second (burst detection) and the scene changes so far.
+    recent: std::collections::VecDeque<u64>,
+    episodes: Vec<Episode>,
+    reported: usize,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    f(g.get_or_insert_with(State::default))
+}
+
+fn pages_of(addr: u64, len: u64) -> impl Iterator<Item = u64> {
+    let first = addr & !(PAGE - 1);
+    let last = (addr + len.max(1) - 1) & !(PAGE - 1);
+    (first..=last).step_by(PAGE as usize)
+}
+
+/// A page-time table stays bounded: a run streams the same pages again and again, the entries are
+/// consumed by fills, and what no texture ever read is dropped wholesale.
+const TABLE_MOST: usize = 1 << 20;
+
+impl State {
+    fn ds(&mut self, enqueued: u64, started: u64, done: u64, dest: &Dest, bytes: u64) {
+        if enqueued != 0 {
+            self.ds.push((started.saturating_sub(enqueued).min(u32::MAX as u64) as u32, done.saturating_sub(started).min(u32::MAX as u64) as u32));
+        }
+        self.ds_bytes += bytes;
+        let mark = |m: &mut HashMap<u64, PageTimes>, key: u64| {
+            if m.len() >= TABLE_MOST {
+                m.clear();
+            }
+            let e = m.entry(key).or_default();
+            if e.enqueued == 0 {
+                e.enqueued = if enqueued != 0 { enqueued } else { started };
+                e.started = started;
+            }
+            e.done = done;
+        };
+        match dest {
+            Dest::Range(addr, len) => pages_of(*addr, *len).for_each(|a| mark(&mut self.by_addr, a)),
+            Dest::Pages(numbers) => numbers.iter().for_each(|&n| mark(&mut self.by_number, n as u64)),
+        }
+    }
+
+    fn tex(&mut self, id: u64) -> &mut Tex {
+        let i = match self.live.get(&id) {
+            Some(&i) => i,
+            None => {
+                let now = now_us();
+                let episode = self.episode(now);
+                self.texs.push(Tex { id, made: now, episode, ..Tex::default() });
+                self.live.insert(id, self.texs.len() - 1);
+                self.texs.len() - 1
+            }
+        };
+        &mut self.texs[i]
+    }
+
+    /// A texture is made at `now`: the scene change it belongs to (0: none), opening one at a burst.
+    fn episode(&mut self, now: u64) -> u32 {
+        while self.recent.front().is_some_and(|&t| now - t > 1_000_000) {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
+        let open = self.episodes.last().is_some_and(|e| now - e.last <= QUIET_US);
+        if self.recent.len() >= BURST {
+            if open {
+                self.episodes.last_mut().unwrap().last = now;
+            } else {
+                // The burst began with the oldest creation of this second: those join it.
+                let start = *self.recent.front().unwrap();
+                self.episodes.push(Episode { start, last: now });
+                let n = self.episodes.len() as u32;
+                for t in self.texs.iter_mut().rev().take_while(|t| t.made >= start) {
+                    t.episode = n;
+                }
+            }
+            return self.episodes.len() as u32;
+        }
+        if open { self.episodes.len() as u32 } else { 0 }
+    }
+
+    /// The event times of the pages under texture `i`'s range, from the ledger's answer for each
+    /// address (taken by the caller, outside this lock's users' order: `numbers`).
+    fn page_times(&mut self, i: usize, numbers: &[(u64, Option<u64>)]) {
+        let (mut enq, mut started, mut done, mut shown, mut unknown) = (0u64, 0u64, 0u64, 0u64, 0u32);
+        for &(addr, number) in numbers {
+            let times = [number.and_then(|n| self.by_number.remove(&n)), self.by_addr.remove(&addr)];
+            for t in times.into_iter().flatten() {
+                enq = if enq == 0 { t.enqueued } else { enq.min(t.enqueued) };
+                started = if started == 0 { t.started } else { started.min(t.started) };
+                done = done.max(t.done);
+            }
+            shown = shown.max(self.shown.get(&addr).copied().unwrap_or(0));
+            unknown += u32::from(number.is_none());
+        }
+        let t = &mut self.texs[i];
+        if t.ds_enqueued == 0 {
+            (t.ds_enqueued, t.ds_started) = (enq, started);
+        }
+        t.ds_done = t.ds_done.max(done);
+        t.pages = t.pages.max(shown);
+        t.pages_unknown = unknown;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------------------------
+
+/// DirectStorage: a request over `dest` of `bytes` bytes is done now; it was enqueued and started
+/// at these instants (`None`: not noted).
+pub fn ds_done(enqueued: Option<std::time::Instant>, started: std::time::Instant, dest: Dest, bytes: u64) {
+    if !on() {
+        return;
+    }
+    let now = now_us();
+    let back = |t: std::time::Instant| now.saturating_sub(t.elapsed().as_micros() as u64).max(1);
+    with(|s| s.ds(enqueued.map_or(0, back), back(started), now, &dest, bytes));
+}
+
+/// The ledger shows a page at `addr` (from the derived registry, the transition stream's consumer).
+pub(crate) fn page_shown(addr: u64) {
+    if on() {
+        let now = now_us();
+        with(|s| {
+            if s.shown.len() >= TABLE_MOST {
+                s.shown.clear();
+            }
+            s.shown.insert(addr, now);
+        });
+    }
+}
+
+/// The renderer made the Vulkan image of texture `id`.
+pub fn made(id: u64) {
+    if on() {
+        with(|s| {
+            // An id made again (dropped and named again) is a new path.
+            if let Some(i) = s.live.remove(&id) {
+                if s.texs[i].gone == 0 {
+                    s.texs[i].gone = now_us();
+                }
+            }
+            s.tex(id);
+        });
+    }
+}
+
+/// Texture `id` stands for title range `[addr, addr + len)` (its derived registration's range).
+pub fn range(id: u64, addr: u64, len: u64, in_place: bool) {
+    if on() {
+        with(|s| {
+            let t = s.tex(id);
+            (t.addr, t.len, t.in_place) = (addr, len, in_place);
+        });
+        if in_place {
+            // Bound over its pages: no conversion; its contents are the pages'.
+            filled(id, false);
+        }
+    }
+}
+
+/// What happened to a fill of a texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// Refused: (part of) its memory is not there.
+    Refused,
+    /// Put off by the per-present refresh budget.
+    Budget,
+    /// Put off: nothing names the texture.
+    Unnamed,
+    /// Put off: the fill ring is full.
+    Ring,
+    /// A retry that came due by a timer alone (no write, no page change).
+    Timer,
+    /// Invalidated: the title's pages under it changed.
+    Invalidated,
+}
+
+/// A fill of texture `id` was recorded (`partial`: from the part of its memory that is mapped).
+pub fn filled(id: u64, partial: bool) {
+    if !on() {
+        return;
+    }
+    let Some((i, addr, len)) = with(|s| s.live.get(&id).map(|&i| (i, s.texs[i].addr, s.texs[i].len))) else { return };
+    // The ledger is asked outside this module's lock (lock order: never the ledger under it).
+    let numbers: Vec<(u64, Option<u64>)> = if len == 0 {
+        vec![]
+    } else {
+        let l = crate::ledger::lock();
+        pages_of(addr, len).map(|a| (a, l.shown_at(a).map(|p| p.0))).collect()
+    };
+    let now = now_us();
+    with(|s| {
+        s.page_times(i, &numbers);
+        let t = &mut s.texs[i];
+        t.fills += 1;
+        t.partial += u32::from(partial);
+        if t.fill_first == 0 {
+            t.fill_first = now;
+        }
+        if !partial && t.fill_full == 0 {
+            t.fill_full = now;
+            if t.published != 0 {
+                s.await_submit.push(i);
+            }
+        }
+    });
+}
+
+/// A fill of texture `id` did not happen now, or the texture was invalidated.
+pub fn put(id: u64, what: Put) {
+    if on() {
+        with(|s| {
+            let Some(&i) = s.live.get(&id) else { return };
+            let now = now_us();
+            let t = &mut s.texs[i];
+            match what {
+                Put::Refused => {
+                    t.refused += 1;
+                    if t.first_refused == 0 {
+                        t.first_refused = now;
+                    }
+                }
+                Put::Budget => {
+                    t.budget_waits += 1;
+                    if t.first_budget_wait == 0 {
+                        t.first_budget_wait = now;
+                    }
+                }
+                Put::Unnamed => t.unnamed_waits += 1,
+                Put::Ring => t.ring_waits += 1,
+                Put::Timer => t.timer_retries += 1,
+                Put::Invalidated => t.invalidated += 1,
+            }
+        });
+    }
+}
+
+/// A descriptor slot shows texture `id` (the first one counts).
+pub fn published(id: u64) {
+    if on() {
+        with(|s| {
+            let Some(&i) = s.live.get(&id) else { return };
+            if s.texs[i].published == 0 {
+                s.texs[i].published = now_us();
+                if s.texs[i].fill_full != 0 {
+                    s.await_submit.push(i);
+                }
+            }
+        });
+    }
+}
+
+/// The renderer made the submission of timeline value `serial`: the first one after each texture
+/// was published with all its contents (it may sample it from now on).
+pub fn submitted(serial: u64) {
+    if on() {
+        with(|s| {
+            if s.await_submit.is_empty() {
+                return;
+            }
+            let now = now_us();
+            for i in std::mem::take(&mut s.await_submit) {
+                if s.texs[i].use_serial == 0 {
+                    (s.texs[i].use_serial, s.texs[i].use_submitted) = (serial, now);
+                    s.await_done.push(i);
+                }
+            }
+        });
+    }
+}
+
+/// The GPU completed every submission up to `serial`.
+pub fn completed(serial: u64) {
+    if on() {
+        with(|s| {
+            if s.await_done.is_empty() {
+                return;
+            }
+            let now = now_us();
+            let texs = &mut s.texs;
+            s.await_done.retain(|&i| {
+                if texs[i].use_serial <= serial {
+                    texs[i].use_done = now;
+                    false
+                } else {
+                    true
+                }
+            });
+        });
+    }
+}
+
+/// Texture `id` went.
+pub fn gone(id: u64) {
+    if on() {
+        with(|s| {
+            if let Some(i) = s.live.remove(&id) {
+                s.texs[i].gone = now_us();
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------------------------
+
+/// Median, 95th centile and largest of `v` (sorted in place); `None` when empty.
+fn spread(v: &mut [u64]) -> Option<(u64, u64, u64)> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    Some((at(0.5), at(0.95), v[v.len() - 1]))
+}
+
+fn ms(us: u64) -> String {
+    format!("{:.1}", us as f64 / 1e3)
+}
+
+fn spread_text(v: &mut [u64]) -> String {
+    match spread(v) {
+        Some((m, p, x)) => format!("n {} median {} P95 {} max {} ms", v.len(), ms(m), ms(p), ms(x)),
+        None => "n 0".to_owned(),
+    }
+}
+
+fn stage_samples<'a>(texs: impl Iterator<Item = &'a Tex>) -> [Vec<u64>; 8] {
+    let mut out: [Vec<u64>; 8] = Default::default();
+    for t in texs {
+        for (k, v) in t.stages().into_iter().enumerate() {
+            if let Some(v) = v {
+                out[k].push(v);
+            }
+        }
+    }
+    out
+}
+
+fn report(s: &State) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let _ = writeln!(o, "# XUMA_TEXPATH: the path of each texture filled from title memory (docs/xuma/texture-latency.md). Times in ms since the process started; latencies in ms.");
+    let (mut q, mut r): (Vec<u64>, Vec<u64>) = (s.ds.iter().map(|d| u64::from(d.0)).collect(), s.ds.iter().map(|d| u64::from(d.1)).collect());
+    let _ = writeln!(o, "\n## DirectStorage requests: {} noted, {:.1} MiB", s.ds.len(), s.ds_bytes as f64 / (1 << 20) as f64);
+    let _ = writeln!(o, "queue (enqueued -> started): {}", spread_text(&mut q));
+    let _ = writeln!(o, "read (started -> done): {}", spread_text(&mut r));
+    let _ = writeln!(o, "\n## Stages, all textures ({})", s.texs.len());
+    for (k, mut v) in stage_samples(s.texs.iter()).into_iter().enumerate() {
+        let _ = writeln!(o, "{}: {}", STAGES[k], spread_text(&mut v));
+    }
+    let sum = |f: fn(&Tex) -> u32| s.texs.iter().map(|t| u64::from(f(t))).sum::<u64>();
+    let _ = writeln!(
+        o,
+        "waits: {} fills refused (memory not there), {} put off by the refresh budget, {} put off unnamed, {} put off by a full fill ring, {} retries by timer alone, {} invalidations, {} fills ({} partial); {} textures never filled whole, {} never published, {} in place",
+        sum(|t| t.refused),
+        sum(|t| t.budget_waits),
+        sum(|t| t.unnamed_waits),
+        sum(|t| t.ring_waits),
+        sum(|t| t.timer_retries),
+        sum(|t| t.invalidated),
+        sum(|t| t.fills),
+        sum(|t| t.partial),
+        s.texs.iter().filter(|t| t.fill_full == 0).count(),
+        s.texs.iter().filter(|t| t.published == 0).count(),
+        s.texs.iter().filter(|t| t.in_place).count()
+    );
+    let _ = writeln!(o, "\n## Scene changes (a burst of {BURST} new textures within a second, until {} s without one): {}", QUIET_US / 1_000_000, s.episodes.len());
+    for (n, e) in s.episodes.iter().enumerate() {
+        let of: Vec<&Tex> = s.texs.iter().filter(|t| t.episode as usize == n + 1).collect();
+        // When each of its textures was first usable with all its contents, from the burst's start.
+        let mut shown: Vec<u64> = of.iter().filter(|t| t.use_done != 0).map(|t| t.use_done.saturating_sub(e.start)).collect();
+        shown.sort_unstable();
+        let reach = |q: f64| if shown.is_empty() { "-".to_owned() } else { ms(shown[((of.len() as f64 * q).ceil() as usize).clamp(1, shown.len()) - 1]) };
+        let _ = writeln!(
+            o,
+            "\nscene change {} at {} ms, bursts for {} ms: {} textures, {} reached a completed submission with all contents (50% after {} ms, 95% after {} ms, the last after {} ms), {} never filled whole",
+            n + 1,
+            ms(e.start),
+            ms(e.last - e.start),
+            of.len(),
+            shown.len(),
+            reach(0.5),
+            if shown.len() as f64 >= of.len() as f64 * 0.95 { reach(0.95) } else { "-".to_owned() },
+            if shown.len() == of.len() { reach(1.0) } else { "-".to_owned() },
+            of.iter().filter(|t| t.fill_full == 0).count()
+        );
+        for (k, mut v) in stage_samples(of.iter().copied()).into_iter().enumerate() {
+            let _ = writeln!(o, "  {}: {}", STAGES[k], spread_text(&mut v));
+        }
+        let sum = |f: fn(&Tex) -> u32| of.iter().map(|t| u64::from(f(t))).sum::<u64>();
+        let _ = writeln!(o, "  waits: {} refused, {} budget, {} unnamed, {} ring, {} timer retries, {} invalidations", sum(|t| t.refused), sum(|t| t.budget_waits), sum(|t| t.unnamed_waits), sum(|t| t.ring_waits), sum(|t| t.timer_retries), sum(|t| t.invalidated));
+    }
+    let _ = writeln!(o, "\n## Textures\nid\taddr\tlen\tin_place\tepisode\tds_enqueued\tds_started\tds_done\tpages\tmade\tfill_first\tfill_full\tpublished\tuse_submitted\tuse_done\tgone\tfills\tpartial\trefused\tbudget_waits\tunnamed_waits\tring_waits\ttimer_retries\tinvalidated\tfirst_refused\tfirst_budget_wait\tpages_unknown");
+    for t in &s.texs {
+        let m = |us: u64| if us == 0 { "-".to_owned() } else { ms(us) };
+        let _ = writeln!(
+            o,
+            "{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            t.id,
+            t.addr,
+            t.len,
+            u8::from(t.in_place),
+            t.episode,
+            m(t.ds_enqueued),
+            m(t.ds_started),
+            m(t.ds_done),
+            m(t.pages),
+            m(t.made),
+            m(t.fill_first),
+            m(t.fill_full),
+            m(t.published),
+            m(t.use_submitted),
+            m(t.use_done),
+            m(t.gone),
+            t.fills,
+            t.partial,
+            t.refused,
+            t.budget_waits,
+            t.unnamed_waits,
+            t.ring_waits,
+            t.timer_retries,
+            t.invalidated,
+            m(t.first_refused),
+            m(t.first_budget_wait),
+            t.pages_unknown
+        );
+    }
+    o
+}
+
+/// The run log's line (the textures seen since the last call and the stage that holds the most
+/// time), `None` when off or nothing new; the detailed report is written to `XUMA_TEXPATH_FILE`
+/// (default `texpath.txt` in the working directory, the run's folder) at each call.
+pub fn summary() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    let (line, text) = with(|s| {
+        if s.texs.len() == s.reported && s.await_done.is_empty() {
+            return (None, None);
+        }
+        let new = s.texs.len() - s.reported;
+        s.reported = s.texs.len();
+        let samples = stage_samples(s.texs.iter());
+        // The stage with the largest 95th centile among the per-texture stages (not the whole path).
+        let mut worst: Option<(usize, u64, u64, u64)> = None;
+        let mut parts = Vec::new();
+        for (k, mut v) in samples.into_iter().enumerate() {
+            if let Some((m, p, x)) = spread(&mut v) {
+                if k == 7 {
+                    parts.push(format!("whole path median {} P95 {} max {} ms", ms(m), ms(p), ms(x)));
+                } else if worst.is_none_or(|w| p > w.2) {
+                    worst = Some((k, m, p, x));
+                }
+            }
+        }
+        if let Some((k, m, p, x)) = worst {
+            parts.push(format!("slowest stage \"{}\" median {} P95 {} max {} ms", STAGES[k], ms(m), ms(p), ms(x)));
+        }
+        let line = format!("  texture path (XUMA_TEXPATH): {} textures (+{new}), {} scene changes, {} DS requests; {}", s.texs.len(), s.episodes.len(), s.ds.len(), parts.join("; "));
+        (Some(line), Some(report(s)))
+    });
+    if let Some(text) = text {
+        let path = std::env::var("XUMA_TEXPATH_FILE").unwrap_or_else(|_| "texpath.txt".to_owned());
+        if let Err(e) = std::fs::write(&path, text) {
+            crate::warn(&format!("texpath: the report could not be written to {path}: {e}"));
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tex(f: impl FnOnce(&mut Tex)) -> Tex {
+        let mut t = Tex::default();
+        f(&mut t);
+        t
+    }
+
+    #[test]
+    fn stages_are_taken_between_the_times_seen() {
+        let t = tex(|t| {
+            (t.ds_enqueued, t.ds_started, t.ds_done, t.pages) = (1_000, 3_000, 10_000, 4_000);
+            (t.made, t.fill_first, t.fill_full, t.published, t.use_done) = (12_000, 13_000, 40_000, 20_000, 55_000);
+        });
+        let s = t.stages();
+        assert_eq!(s[0], Some(2_000), "queue");
+        assert_eq!(s[1], Some(7_000), "read");
+        assert_eq!(s[2], Some(0), "the page was shown before the bytes came");
+        assert_eq!(s[3], Some(28_000), "from the later of data ready (10) and image made (12) to all contents (40)");
+        assert_eq!(s[4], Some(1_000));
+        assert_eq!(s[5], Some(20_000), "published at 20 with part of its contents, whole at 40");
+        assert_eq!(s[6], Some(15_000));
+        assert_eq!(s[7], Some(54_000));
+        // Never filled whole: the renderer's share and what follows are unknown, not 0.
+        let t = tex(|t| (t.made, t.fill_first, t.published) = (5, 9, 12));
+        let s = t.stages();
+        assert_eq!((s[3], s[5], s[6], s[7]), (None, None, None, None));
+        assert_eq!(s[4], Some(4));
+    }
+
+    #[test]
+    fn page_times_come_from_requests_by_number_and_by_address() {
+        let mut s = State::default();
+        s.ds(100, 150, 400, &Dest::Pages(&[0x10_0000, 0x10_0010]), 2 * PAGE);
+        s.ds(300, 350, 900, &Dest::Range(0x5000_0000 + PAGE, 16), 16);
+        s.shown.insert(0x5000_0000, 500);
+        s.live.insert(7, 0);
+        s.texs.push(tex(|t| (t.id, t.addr, t.len) = (7, 0x5000_0000, 3 * PAGE)));
+        // The ledger's answer: the first two addresses show the two pages, the third nothing.
+        s.page_times(0, &[(0x5000_0000, Some(0x10_0000)), (0x5000_0000 + PAGE, Some(0x10_0010)), (0x5000_0000 + 2 * PAGE, None)]);
+        let t = &s.texs[0];
+        assert_eq!((t.ds_enqueued, t.ds_started, t.ds_done, t.pages, t.pages_unknown), (100, 150, 900, 500, 1));
+        assert!(s.by_number.is_empty() && s.by_addr.is_empty(), "consumed by the fill");
+    }
+
+    #[test]
+    fn a_burst_of_new_textures_is_a_scene_change() {
+        let mut s = State::default();
+        let mut made = |s: &mut State, id: u64, at: u64| {
+            let e = s.episode(at);
+            s.texs.push(tex(|t| (t.id, t.made, t.episode) = (id, at, e)));
+        };
+        // A trickle: no scene change.
+        for i in 0..10 {
+            made(&mut s, i, 1 + i * 500_000);
+        }
+        assert!(s.episodes.is_empty() && s.texs.iter().all(|t| t.episode == 0));
+        // A burst: every texture of its second belongs to it, also those before the threshold.
+        for i in 0..(BURST as u64 + 5) {
+            made(&mut s, 100 + i, 20_000_000 + i * 1_000);
+        }
+        assert_eq!(s.episodes.len(), 1);
+        assert!(s.texs.iter().filter(|t| t.id >= 100).all(|t| t.episode == 1), "{:?}", s.texs.iter().filter(|t| t.id >= 100 && t.episode != 1).count());
+        // Stragglers within the quiet time join it; later ones do not.
+        made(&mut s, 200, 21_500_000);
+        made(&mut s, 201, 30_000_000);
+        assert_eq!((s.texs[s.texs.len() - 2].episode, s.texs[s.texs.len() - 1].episode), (1, 0));
+        let text = report(&s);
+        assert!(text.contains("scene change 1 at") && text.contains(&format!("{} textures", BURST + 6)), "{text}");
+    }
+
+    #[test]
+    fn spread_gives_median_p95_and_max() {
+        let mut v: Vec<u64> = (1..=100).collect();
+        assert_eq!(spread(&mut v), Some((51, 95, 100)));
+        assert_eq!(spread(&mut []), None);
+    }
+}
