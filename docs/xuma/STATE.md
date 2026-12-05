@@ -20,6 +20,12 @@
 * Pass B step 2/3 implemented (`BOXON_DIRECT_SKIP=1`, vkback + PE filter), placed views as table
   entries in direct mode; pass C in-place images invalidated at each Execute from umem unmap events.
   Validation run vk109 (direct mode, step 2 off).
+* Pass E host side ported on `vulkan/hwrt` (HEAD 92190c4d, `BOXON_HW_RT=1`, off; see that branch's
+  docs/xuma/pass-e.md): HLE XboxBvhBuilder -> list calls, vkback BLAS/TLAS (prep shader: index clamp,
+  meshlet/quant24 decode, instance remap), TLAS as root BDA. 50 of 64 trace programs lift (the three
+  heaviest included; ISA has image_bvh64_intersect_ray); **14 wave-shared pairs do not lift yet: with
+  HW RT on their rays would miss (forbidden): being fixed before any in-game test.** Not ported yet:
+  eviction on free, BLAS budget/LRU, compaction.
 * Pass E: ~27 ms/frame is the title's software BVH traversal (top shaders); port of the D3D12 HWRT
   (wt-hwrt hwrt.rs + rayquery.rs) to Vulkan is the next big lever (agent attempt stopped; to redo).
 
