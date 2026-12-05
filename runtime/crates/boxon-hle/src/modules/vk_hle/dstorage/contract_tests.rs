@@ -188,7 +188,6 @@ fn t8_a_status_observed_means_the_bytes_are_there() {
 /// second request's bytes at the start, the first's after them.
 /// Expected to fail before M3: the workers run both at once and the older, slower one lands last.
 #[test]
-#[ignore = "M3 (leases, DS order): expected to fail on today's code; run with --ignored"]
 fn t8_overlapping_requests_land_in_enqueue_order() {
     let first = noise(8 << 20, 11);
     let first_packed = compress_zlib(&first);
@@ -223,7 +222,6 @@ fn t8_overlapping_requests_land_in_enqueue_order() {
 /// enqueue was refused aloud (rule-32 kind [`STATUS_REUSED`]).
 /// Expected to fail before M3: the first status's flush completes the entry.
 #[test]
-#[ignore = "M3 (DS status entries): expected to fail on today's code; run with --ignored"]
 fn t8_a_status_entry_is_not_reused_while_pending() {
     let fast = noise(4096, 21);
     let slow = noise(8 << 20, 22);
@@ -255,7 +253,6 @@ fn t8_a_status_entry_is_not_reused_while_pending() {
 /// What the console does with such a request is still to be verified (memory-ledger.md section 1);
 /// this test states XUMA's side of it: never silent.
 #[test]
-#[ignore = "M3 (rule-32 short output): expected to fail on today's code; run with --ignored"]
 fn t8_short_output_is_never_silent() {
     let short = noise(1000, 31);
     let packed = compress_zlib(&short);

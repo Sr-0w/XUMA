@@ -9,6 +9,7 @@ pub mod xmem;
 
 #[cfg(windows)]
 pub(crate) mod cpuprobe;
+pub(crate) mod e1watch;
 #[cfg(windows)]
 pub(crate) mod memoutside;
 #[cfg(windows)]

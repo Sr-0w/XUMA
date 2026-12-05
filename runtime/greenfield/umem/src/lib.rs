@@ -1750,6 +1750,19 @@ pub fn take_unmapped() -> Vec<(u64, u64)> {
 /// still read (CONTRACTS.md C4: reuse after GPU completion, never after a frame count). 0 = none.
 static GPU_DONE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+static PACING_RENDERER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A renderer that publishes completed title frames (`set_gpu_done_frame`) runs: the title's Present is
+/// paced against it (contract C6). Set once by the renderer when it starts.
+pub fn register_frame_pacing_renderer() {
+    PACING_RENDERER.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a renderer publishes completed frames.
+pub fn frame_pacing_renderer() -> bool {
+    PACING_RENDERER.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The renderer: every submission up to the end of title frame `frame` has completed.
 pub fn set_gpu_done_frame(frame: u64) {
     GPU_DONE_FRAME.fetch_max(frame, std::sync::atomic::Ordering::Release);

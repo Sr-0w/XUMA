@@ -174,9 +174,11 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let uses = (0..capacity).map(|_| AtomicU32::new(0)).collect();
+    let failed = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray { entries, written, uses, failed },
     );
     put(out, array)
 }
@@ -466,6 +468,12 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    /// M3 (memory-architecture-study.md 2.4, test T8.3): enqueued uses of each entry not written yet.
+    /// An entry enqueued again while pending stays pending until its last use is written, so the
+    /// title never reads it complete while a request before that use is still landing.
+    uses: Box<[AtomicU32]>,
+    /// The first failure of an earlier use, carried to the last one.
+    failed: Box<[AtomicI32]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -570,8 +578,32 @@ struct Lane {
     reads: VecDeque<(u64, Read)>,
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
+    /// M3 (study 2.4, test T8.2): the address destinations running requests write, by sequence: a read
+    /// over bytes an earlier read of the queue still writes waits for it (requests of one queue land
+    /// in enqueue order where they overlap).
+    writing: BTreeMap<u64, (usize, usize)>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+}
+
+impl Lane {
+    /// Whether the next read may start: its address destination overlaps no running read's.
+    fn front_free(&self) -> bool {
+        let Some((_, read)) = self.reads.front() else { return false };
+        match destination_range(&read.request) {
+            None => true,
+            Some((s, e)) => !self.writing.values().any(|&(ws, we)| ws < e && s < we),
+        }
+    }
+}
+
+/// The bytes an address-destination request writes (None: page lists, which are not by address).
+fn destination_range(request: &Request) -> Option<(usize, usize)> {
+    if request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
+        return None;
+    }
+    let s = request.destination as usize;
+    Some((s, s + request.destination_size.max(request.source_size) as usize))
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -707,6 +739,9 @@ fn work(scheduler: &'static Scheduler) {
         kept::current(job.lane, job.seq);
         let result = execute(&job.request);
         reading.end();
+        if result.is_ok() && let Some((s, e)) = destination_range(&job.request) {
+            super::e1watch::after_ds_write(s, e - s);
+        }
         walls_request(&job.request, &result, started);
         if let Some(traced) = traced {
             traced.end(&job, &result);
@@ -715,7 +750,9 @@ fn work(scheduler: &'static Scheduler) {
         lanes = timed(Stage::Lock, || scheduler.lock());
         lanes.finish(&job, result);
         lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
+        // Staging freed, or a read that waited for this one's bytes (M3 order) may start now.
+        let waited = lanes.lanes.values().any(|l| !l.reads.is_empty());
+        if std::mem::take(&mut lanes.starved) | waited {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
@@ -767,7 +804,7 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
+        let busy = || self.lanes.iter().filter(|(_, l)| l.front_free());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
@@ -784,6 +821,9 @@ impl Lanes {
         }
         lane.reads.pop_front();
         lane.running.insert(seq);
+        if let Some(r) = destination_range(&request) {
+            lane.writing.insert(seq, r);
+        }
         self.staged += staging;
         let running = stream_log::RUNNING.fetch_add(1, Ordering::Relaxed);
         let waiting = stream_log::WAITING.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
@@ -810,6 +850,7 @@ impl Lanes {
         stream_log::STAGED.store(self.staged, Ordering::Relaxed);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
+            lane.writing.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -865,6 +906,7 @@ impl Lane {
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
+            writing: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
         }
@@ -894,9 +936,21 @@ impl Lane {
                 stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
                 status.written().store(at, Ordering::Relaxed);
             }
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            // SAFETY: we hold a reference to the array.
+            let state = &unsafe { &*status.array }.state;
+            let i = status.index as usize;
+            if let Some(hr) = first {
+                let _ = state.failed[i].compare_exchange(S_OK, hr, Ordering::AcqRel, Ordering::Acquire);
+            }
+            // Every status reaches the lanes through `enqueue_status`, which counts its use: a use not
+            // counted is a broken invariant, said aloud, and the entry is left as it is.
+            let prev = state.uses[i].fetch_sub(1, Ordering::AcqRel);
+            if prev == 0 {
+                state.uses[i].store(0, Ordering::Release);
+                crate::loud::fail("dstorage: a status entry written that no enqueue counted", || format!("entry {i}"));
+            } else if prev == 1 {
+                status.entry().store(state.failed[i].load(Ordering::Acquire), Ordering::Release);
+            }
         }
     }
 }
@@ -1232,6 +1286,17 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    // SAFETY: as above.
+    let state = &unsafe { &*array }.state;
+    if state.uses[index as usize].fetch_add(1, Ordering::AcqRel) > 0 {
+        static REUSED: AtomicU64 = AtomicU64::new(0);
+        let n = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 10 || n.is_power_of_two() {
+            tracing::info!(n, index, "dstorage: a status entry enqueued again while pending: it stays pending until its last use");
+        }
+    } else {
+        state.failed[index as usize].store(S_OK, Ordering::Relaxed);
+    }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
@@ -1351,6 +1416,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if request.source_size < request.destination_size {
+            crate::loud::fail("dstorage: a request wrote fewer bytes than its destination", || {
+                format!("raw source of {:#x} bytes for a destination of {:#x}: the tail keeps older bytes", request.source_size, request.destination_size)
+            });
+        }
         into_destination(request, size, |out| read_into(request, out).map(|()| size)).map_err(|hr| fail(hr, "copying"))?;
         if kept::ledger_on() && request.options & PAGE_DESTINATION == 0 {
             // The ledger's own copy of what the read put there: the file read again into RAM (the
@@ -1387,6 +1457,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                 None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
             })?;
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
+            if n < size {
+                crate::loud::fail("dstorage: a request wrote fewer bytes than its destination", || {
+                    format!("decoded stream of {n:#x} bytes for a destination of {size:#x} (options {options:#x}): the tail keeps older bytes")
+                });
+            }
             if request.options & PAGE_DESTINATION == 0 {
                 kept::keep(request.destination as usize, &plain[..n], size);
                 kept::record(request.destination as usize, &plain[..n], kept::Kind::Decoded(options));
@@ -2450,8 +2525,13 @@ mod tests {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
         let array = status_array(2).cast::<Instance<StatusArray>>();
-        let status = |index| {
+        // As `enqueue_status`: a reference, the entry's use counted, the entry pending.
+        let status = |index: u32| {
             add_ref_instance(array);
+            // SAFETY: an array we created.
+            let state = unsafe { &(*array).state };
+            state.uses[index as usize].fetch_add(1, Ordering::AcqRel);
+            state.entries[index as usize].store(E_PENDING, Ordering::Release);
             Command::Status(Status { array, index, enqueued: 0 })
         };
         read(&mut l, 0, 0, 16);
@@ -2459,10 +2539,6 @@ mod tests {
         l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(0));
         read(&mut l, 0, 0, 16);
         l.lanes.get_mut(&0).unwrap().unsubmitted.push(status(1));
-        // SAFETY: an array we created.
-        for entry in unsafe { &(*array).state.entries }.iter() {
-            entry.store(E_PENDING, Ordering::Release);
-        }
         l.submit(0, false);
         let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
         // The last read and the first finish; the second then fails.

@@ -805,6 +805,7 @@ impl VulkanBackend {
             // umem's sparse unbinds wait for this timeline at the last value submitted (`dev::submit_on`).
             if let Some(m) = &d.keep {
                 m.set_reader_timeline(timeline); m.reader_reserve(1); // work recorded before the first submission signals 1 (`bump_serial`)
+                umem::register_frame_pacing_renderer(); // it publishes completed frames (`retire`): Present is paced on it (C6)
             }
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];

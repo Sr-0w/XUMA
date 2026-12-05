@@ -74,3 +74,16 @@ Also failing on this machine in the older `umem/tests/sparse_mode.rs`: three 487
   console wherever the title follows its own rule, and is safe where it does not.
 * T8.1 passes; T9 passes at umem level (the 1.3 risk is in xmem's whole-view unmap and re-map).
 * T7 fails as the study predicted; it was missing from the expected-failure lists.
+
+## M3 (DirectStorage and Present), evening 2026-12-05
+* T8.2-T8.4 pass: overlapping address destinations of one queue run in enqueue order (a read waits
+  for running reads of its queue over the same bytes); a status entry enqueued again while pending
+  stays pending until its last use is written (its uses are counted at `enqueue_status`; a write no
+  enqueue counted is a rule-32 error, never absorbed); a request shorter than its destination is a
+  rule-32 error ("dstorage: a request wrote fewer bytes than its destination").
+* Present (C6): the title's Present waits until the renderer published the end of frame N-2
+  (`XUMA_PRESENT_DEPTH`, default 2, the console's depth still to verify) once a renderer registered
+  itself for frame pacing (`umem::register_frame_pacing_renderer`). T13's model is to be ported to it.
+* Known, not ours: `boxon-gpu-vk` `list::tests::dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording`
+  fails in the full suite (also on the base) and passes alone: tests share the global draw counters;
+  the test must be fixed to read its own counts.

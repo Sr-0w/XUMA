@@ -338,10 +338,56 @@ extern "system" fn present(
         }
     }
     let _ = (this, planes, plane_parameters);
+    #[cfg(windows)]
+    present_gate(frame);
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK
+}
+
+/// M3, contract C6 (memory-architecture-study.md 4.4, test T13): Present returns once the GPU has
+/// finished the frame `depth` frames back, as the console's swap chain holds the title: its per-frame
+/// memory (upload rings, constants, command memory) is reused on that rhythm. Without it the title ran
+/// up to hundreds of frames ahead of the GPU (live `lag_limit` = unlimited) and reused memory the GPU
+/// had not read yet. `XUMA_PRESENT_DEPTH` (default 2; the console's depth is still to verify,
+/// console-semantics.md 2); 0 turns the gate off (diagnostics only).
+#[cfg(windows)]
+fn present_gate(frame: u64) {
+    static DEPTH: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("XUMA_PRESENT_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+    });
+    let depth = *DEPTH;
+    if depth == 0 || frame <= depth {
+        return;
+    }
+    // Paced against the renderer that publishes completed frames (vkback registers itself); without
+    // one there is no GPU work to wait for.
+    if !umem::frame_pacing_renderer() {
+        return;
+    }
+    let want = frame - depth;
+    if umem::gpu_done_frame() >= want {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let _waited = crate::timeline::span("Present waits for the GPU (swap depth)");
+    while umem::gpu_done_frame() < want {
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            umem::loud::fail("present: the GPU did not finish a frame within 10 s", || {
+                format!("frame {frame} waits for frame {want}; done {}", umem::gpu_done_frame())
+            });
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    static WAITS: AtomicU64 = AtomicU64::new(0);
+    static WAITED_US: AtomicU64 = AtomicU64::new(0);
+    let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    let us = WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if n.is_power_of_two() && n >= 64 {
+        tracing::info!(waits = n, total_ms = us / 1000, depth, "present: the title waited for the GPU (swap depth)");
+    }
 }
 
 /// Diagnostics: the title's present is over.

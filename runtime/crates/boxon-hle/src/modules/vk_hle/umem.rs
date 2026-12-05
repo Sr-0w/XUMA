@@ -151,6 +151,7 @@ fn load() -> Option<Client> {
         std::thread::Builder::new().name("title-peek".into()).spawn(move || peek(&spec)).ok();
     }
     super::cpuprobe::start();
+    super::e1watch::start();
     Some(c)
 }
 
