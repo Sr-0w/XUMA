@@ -73,6 +73,9 @@ pub enum TransitionKind {
     Shown,
     /// The address stops showing the page.
     Hidden,
+    /// The title freed the page while this address still shows it (its owner changed: the title's
+    /// page recycler maps it elsewhere before unmapping it here, console-semantics.md 1).
+    Freed,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,6 +104,20 @@ pub struct Ledger {
 }
 
 static STREAM: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+static LAST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sequence number of the last transition, without the ledger's lock: a consumer that saw it
+/// already has nothing new to take (memory-interfaces.md 2).
+pub fn last_seq() -> u64 {
+    LAST_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The title's event stream position now (0 before the GPU side registered its source). A transition
+/// stamped `stream` = S came after the first S events (numbered 0..S): it applies to work from event S
+/// on (memory-interfaces.md 2).
+pub fn stream_position() -> u64 {
+    STREAM.get().map_or(0, |f| f())
+}
 
 /// The title's event stream position, as the GPU side counts it (boxon-gpu-vk registers it once):
 /// stamped on every transition (M2, memory-interfaces.md 6).
@@ -190,6 +207,10 @@ impl Ledger {
                 gone.push(self.drop_page(*n));
             } else {
                 page.state = State::FreedShown;
+                let (gen, backing, views) = (page.gen, page.backing, page.views.clone());
+                for v in views {
+                    self.record(v, *n, backing, gen, TransitionKind::Freed);
+                }
             }
         }
         Ok(gone)
@@ -260,8 +281,9 @@ impl Ledger {
 
     fn record(&mut self, addr: u64, number: u64, backing: Backing, gen: u32, kind: TransitionKind) {
         self.seq += 1;
+        LAST_SEQ.store(self.seq, std::sync::atomic::Ordering::Release);
         if self.watching {
-            let stream = STREAM.get().map_or(0, |f| f());
+            let stream = stream_position();
             self.transitions.push(Transition { seq: self.seq, stream, addr, number, backing, gen, kind });
         }
     }
@@ -270,6 +292,12 @@ impl Ledger {
     /// derived-object registry, M4).
     pub fn watch_transitions(&mut self) {
         self.watching = true;
+    }
+
+    /// No consumer any more (after a device loss): nothing is kept from now on.
+    pub fn unwatch_transitions(&mut self) {
+        self.watching = false;
+        self.transitions.clear();
     }
 
     /// The transitions since the last call, in order.

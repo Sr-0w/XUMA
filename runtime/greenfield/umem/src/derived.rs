@@ -175,7 +175,9 @@ impl Registry {
             if p.addr <= addr && addr < p.addr + p.len {
                 match p.page {
                     // Hidden first: the address showed that page, one generation earlier.
-                    Some((number, gen, ledger::TransitionKind::Hidden)) => return Seen::Page { number, gen: gen.wrapping_sub(1) },
+                    // Freed first (its owner changed, the address still shows it): the same page, one
+                    // generation earlier.
+                    Some((number, gen, ledger::TransitionKind::Hidden | ledger::TransitionKind::Freed)) => return Seen::Page { number, gen: gen.wrapping_sub(1) },
                     // Shown first: nothing of the ledger's was there.
                     Some((_, _, ledger::TransitionKind::Shown)) => return Seen::Unknown,
                     // An unledgered range unmapped later: it was mapped at the position.
