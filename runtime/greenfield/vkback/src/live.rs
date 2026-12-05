@@ -666,6 +666,7 @@ impl Live {
                 // Pass C: images bound in place over title memory remapped since the last Execute go
                 // before this submission's slots and lists use them.
                 self.be.title_unmapped();
+                self.be.hwrt_execute_upkeep();
                 self.be.index_slots_begin();
                 self.slot_reads(slots, seq);
                 // Slots written again from title memory (`Live::retry_slot_reads`).

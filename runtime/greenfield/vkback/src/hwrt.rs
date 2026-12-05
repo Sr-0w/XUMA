@@ -148,10 +148,30 @@ pub(crate) struct Stats {
     pub bound_missing: u64,
     /// Structures dropped because the title unmapped their memory (`forget_over`).
     pub forgotten: u64,
+    /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
+    pub compacted: u64,
+    pub compacted_saved: u64,
 }
 
 /// The smallest lease handed out.
 const LEASE_MIN: u64 = 64 << 10;
+
+/// Compacted-size queries kept in flight at most (a ring).
+const COMPACT_QUERIES: u32 = 8192;
+/// Frames a bottom level must keep unchanged before it is compacted: one rebuilt every frame (the
+/// title's dynamic geometry) is not worth a copy.
+const COMPACT_AFTER_FRAMES: u64 = 30;
+/// Compacted only when it saves at least this share of the structure.
+const COMPACT_MIN_SAVING: f64 = 0.15;
+
+/// A bottom level whose compacted size is being read (`VulkanBackend::hwrt_compact_due`).
+struct Compact {
+    key: u64,
+    a: std::sync::Weak<HostAs>,
+    query: u32,
+    serial: u64,
+    frame: u64,
+}
 
 /// The manager (one per renderer, made at the first call: `VulkanBackend::hwrt_mut`).
 pub(crate) struct HwRt {
@@ -180,6 +200,13 @@ pub(crate) struct HwRt {
     tlas_taken: Vec<bool>,
     pending_tops: Vec<(u64, u64)>,
     entry0: bool,
+    /// Compaction (pass D/E memory): bottom levels built with `ALLOW_COMPACTION` since the last
+    /// build call (console key, structure), their compacted-size queries in flight (`Compact`),
+    /// and the query pool (a ring of `COMPACT_QUERIES`).
+    fresh: Vec<(u64, std::sync::Weak<HostAs>)>,
+    compacts: std::collections::VecDeque<Compact>,
+    qpool: vk::QueryPool,
+    qnext: u32,
     scratch_align: u64,
     pub(crate) stats: Stats,
 }
@@ -207,7 +234,8 @@ impl HwRt {
         let store = BufHeap::new(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, 256 << 20);
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, scratch_align, stats: Stats::default() })
+        let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, stats: Stats::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -343,7 +371,7 @@ impl HwRt {
         let (held, n, used, spare) = self.bytes();
         let s = &self.stats;
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten on unmap {}",
+            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten on unmap {}, compacted {} ({:.1} MiB saved)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -358,6 +386,8 @@ impl HwRt {
             s.bound,
             s.bound_missing,
             s.forgotten,
+            s.compacted,
+            s.compacted_saved as f64 / 1048576.0,
         )
     }
 }
@@ -488,6 +518,7 @@ impl VulkanBackend {
         self.barrier_all(cb);
         self.dirty = true;
         self.hwrt_publish_tops(cb);
+        self.hwrt_query_compacted(cb);
         // Postbuild answers: the size told at prebuild (the title places its copies with it).
         let mut answers = vec![];
         for (p, ..) in &records {
@@ -667,6 +698,11 @@ impl VulkanBackend {
             h.stats.rehydrated += 1;
         }
         h.stats.blas += 1;
+        // A bottom level that is not updated in place may be compacted later (`hwrt_compact_due`):
+        // the flag only lets the driver keep what a compacted copy needs.
+        if !p.build.is_top() && !flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE) {
+            flags |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION;
+        }
         p.flags = flags;
         Ok(p)
     }
@@ -726,7 +762,12 @@ impl VulkanBackend {
             if top {
                 h.pending_tops.push((dest, a.addr));
             }
-            if let Some(old) = h.map.insert(dest, Arc::new(a)) {
+            let compactable = !top && p.flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION);
+            let a = Arc::new(a);
+            if compactable {
+                h.fresh.push((dest, Arc::downgrade(&a)));
+            }
+            if let Some(old) = h.map.insert(dest, a) {
                 h.graves.push((serial, old));
             }
             accel
@@ -768,6 +809,85 @@ impl VulkanBackend {
                 self.hwrt_publish_tops(cb);
             }
         }
+    }
+
+    /// The compacted sizes of the bottom levels just built, into the query ring (after the builds'
+    /// barrier, in the same command buffer).
+    fn hwrt_query_compacted(&mut self, cb: vk::CommandBuffer) {
+        let serial = self.serial + 1;
+        let frame = self.frame_no;
+        let Some(h) = self.hwrt.as_mut() else { return };
+        let fresh = std::mem::take(&mut h.fresh);
+        let pool = h.qpool;
+        let mut writes = vec![];
+        for (key, w) in fresh {
+            let Some(a) = w.upgrade() else { continue };
+            let query = h.qnext % COMPACT_QUERIES;
+            h.qnext = h.qnext.wrapping_add(1);
+            // The oldest query of the ring is given up when it is still waiting.
+            while h.compacts.len() >= COMPACT_QUERIES as usize {
+                h.compacts.pop_front();
+            }
+            writes.push((a.accel, query));
+            h.compacts.push_back(Compact { key, a: w, query, serial, frame });
+        }
+        for (accel, q) in writes {
+            unsafe {
+                self.vk.cmd_reset_query_pool(cb, pool, q, 1);
+                self.vk.cmd_as_compacted_size(cb, accel, pool, q);
+            }
+        }
+    }
+
+    /// Bottom levels that kept unchanged for `COMPACT_AFTER_FRAMES` frames and whose query the GPU
+    /// answered: those that save at least `COMPACT_MIN_SAVING` are copied compacted into a smaller
+    /// structure, which takes their place in the map (the old one goes to the graves; top levels
+    /// holding it keep it until they are rebuilt; the instance table follows `version`).
+    pub(crate) fn hwrt_compact_due(&mut self, cb: vk::CommandBuffer) {
+        let done = self.refresh_done_serial();
+        let (frame, serial) = (self.frame_no, self.serial + 1);
+        let d = &self.d as *const Dev;
+        let Some(h) = self.hwrt.as_mut() else { return };
+        // SAFETY: `self.d` is not touched through `h` (a separate field).
+        let d = unsafe { &*d };
+        let mut copies = vec![];
+        while let Some(c) = h.compacts.front() {
+            if c.serial > done || c.frame + COMPACT_AFTER_FRAMES > frame {
+                break;
+            }
+            let c = h.compacts.pop_front().unwrap();
+            let Some(a) = c.a.upgrade() else { continue };
+            if !h.map.get(&c.key).is_some_and(|m| Arc::ptr_eq(m, &a)) {
+                continue;
+            }
+            let mut size = [0u64; 1];
+            let got = unsafe { d.dev.get_query_pool_results(h.qpool, c.query, &mut size, vk::QueryResultFlags::TYPE_64) };
+            if got.is_err() || size[0] == 0 || (size[0] as f64) > a.buf.size as f64 * (1.0 - COMPACT_MIN_SAVING) {
+                continue;
+            }
+            let mut n = match h.create(d, size[0], false) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            n.updatable = false;
+            n.prims = a.prims.clone();
+            copies.push((a.accel, n.accel));
+            h.stats.compacted += 1;
+            h.stats.compacted_saved += a.buf.size.saturating_sub(n.buf.size);
+            let old = h.map.insert(c.key, Arc::new(n));
+            if let Some(old) = old {
+                h.graves.push((serial, old));
+            }
+            h.version += 1;
+        }
+        if copies.is_empty() {
+            return;
+        }
+        for (s, t) in copies {
+            unsafe { self.vk.cmd_copy_as_compact(cb, s, t) };
+        }
+        self.barrier_all(cb);
+        self.dirty = true;
     }
 
     /// Writes the top levels built or copied since the last call into the top-level table (keys in

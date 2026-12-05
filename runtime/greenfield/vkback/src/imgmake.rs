@@ -335,6 +335,16 @@ impl VulkanBackend {
         }
     }
 
+    /// Pass E memory at each Execute: bottom levels due for compaction (`hwrt_compact_due`).
+    pub(crate) fn hwrt_execute_upkeep(&mut self) {
+        if self.hwrt.is_some()
+            && let Some(cb) = self.cb
+        {
+            let cb = self.pre_op(cb, "op: copy");
+            self.hwrt_compact_due(cb);
+        }
+    }
+
     fn drop_unmapped_in_place(&mut self, ranges: &[(u64, u64)]) {
         if self.in_place.is_empty() || !inplace_drop() {
             return;

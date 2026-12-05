@@ -206,6 +206,10 @@ pub enum Op {
     PrimitiveRestartEnable(bool),
     /// Pass E: an acceleration-structure build (`record_as_build`).
     BuildAs(Box<AsBuild>),
+    /// Pass E: a structure's compacted size into a query (`vkCmdWriteAccelerationStructuresPropertiesKHR`).
+    AsCompactedSize(vk::AccelerationStructureKHR, vk::QueryPool, u32),
+    /// Pass E: a structure copied compacted into another (`vkCmdCopyAccelerationStructureKHR`).
+    CopyAsCompact(vk::AccelerationStructureKHR, vk::AccelerationStructureKHR),
     /// GPU breadcrumbs (`crumbs.rs`): op `seq` starts (top of pipe) / has finished (bottom of pipe).
     CrumbBegin(u32),
     CrumbEnd(u32),
@@ -694,6 +698,14 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            Op::AsCompactedSize(a, p, q) => match &f.accel {
+                Some(x) => x.cmd_write_acceleration_structures_properties(cb, std::slice::from_ref(a), vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, *p, *q),
+                None => panic!("tape: a compacted-size query without VK_KHR_acceleration_structure"),
+            },
+            Op::CopyAsCompact(s, t) => match &f.accel {
+                Some(x) => x.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(*s).dst(*t).mode(vk::CopyAccelerationStructureModeKHR::COMPACT)),
+                None => panic!("tape: a structure copy without VK_KHR_acceleration_structure"),
+            },
             Op::BuildAs(b) => match &f.accel {
                 Some(a) => record_as_build(a, cb, b),
                 None => panic!("tape: an acceleration-structure build without VK_KHR_acceleration_structure"),
@@ -852,6 +864,16 @@ impl Tape {
     pub unsafe fn cmd_build_as(&self, cb: vk::CommandBuffer, b: AsBuild) {
         let Some(a) = &self.f.accel else { panic!("tape: an acceleration-structure build without VK_KHR_acceleration_structure") };
         direct_or_tape!(self, cb, record_as_build(a, cb, &b), Op::BuildAs(Box::new(b)))
+    }
+    /// Pass E: `a`'s compacted size into query `q` of `p`.
+    pub unsafe fn cmd_as_compacted_size(&self, cb: vk::CommandBuffer, a: vk::AccelerationStructureKHR, p: vk::QueryPool, q: u32) {
+        let Some(x) = &self.f.accel else { panic!("tape: a compacted-size query without VK_KHR_acceleration_structure") };
+        direct_or_tape!(self, cb, x.cmd_write_acceleration_structures_properties(cb, std::slice::from_ref(&a), vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, p, q), Op::AsCompactedSize(a, p, q))
+    }
+    /// Pass E: `s` copied compacted into `t`.
+    pub unsafe fn cmd_copy_as_compact(&self, cb: vk::CommandBuffer, s: vk::AccelerationStructureKHR, t: vk::AccelerationStructureKHR) {
+        let Some(x) = &self.f.accel else { panic!("tape: a structure copy without VK_KHR_acceleration_structure") };
+        direct_or_tape!(self, cb, x.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(s).dst(t).mode(vk::CopyAccelerationStructureModeKHR::COMPACT)), Op::CopyAsCompact(s, t))
     }
     pub unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, s: u64, v: u32) {
         direct_or_tape!(self, cb, self.f.dev.cmd_fill_buffer(cb, b, o, s, v), Op::FillBuffer(b, o, s, v))
