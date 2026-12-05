@@ -275,6 +275,7 @@ impl VulkanBackend {
     pub(crate) fn check_in_place(&mut self) -> Vec<String> {
         let Some(tm) = self.tm.as_ref() else { return vec![] };
         let mut out = vec![];
+        let mut stale = vec![];
         let live: usize = self.in_place.len();
         for (image, (address, len, mem, off, uav, said)) in self.in_place.iter_mut() {
             if *said {
@@ -283,6 +284,7 @@ impl VulkanBackend {
             let now = tm.m.memory_at(*address as usize);
             if now != Some((*mem, *off)) {
                 *said = true;
+                stale.push(*image);
                 let tl = umem::timeline::hole("in-place image over title memory", *address);
                 out.push(format!(
                     "  in-place image no longer over its title memory (G): image {:?} at {address:#x}+{len:#x} unordered {uav}: bound to {:?}+{off:#x}, title address now {:?} {tl} ({live} in-place images)",
@@ -290,7 +292,32 @@ impl VulkanBackend {
                 ));
             }
         }
+        // Pass C: an image over title memory shows what the title's address shows now. One whose
+        // address was remapped or freed goes, as a superseded placed texture does (its slots null and
+        // re-resolved, its key forgotten): named again, it is made over the memory there now.
+        for image in stale {
+            self.drop_stale_in_place(image);
+        }
         out
+    }
+
+    fn drop_stale_in_place(&mut self, image: vk::Image) {
+        self.in_place.remove(&image);
+        let Some(id) = self.images.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id) else { return };
+        let heap = self.view_heaps.first().map_or(0, |&(s, _)| s);
+        let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
+        self.count_remade(crate::remade::Why::Supersede, slots.len());
+        for s in slots {
+            self.slot_set(s, None);
+            self.write_null_slot(s);
+            self.superseded.push(heap + u64::from(s) * 32);
+        }
+        if let Some(key) = self.placed_keys.remove(&id) {
+            self.placed_ids.remove(&key);
+            self.placed_at.remove(&(key.0, id));
+        }
+        self.note("in-place image dropped: its title address was remapped or freed (made again over the memory there when named)", || format!("id {id:#x}"));
+        self.destroy_object(id);
     }
 }
 
