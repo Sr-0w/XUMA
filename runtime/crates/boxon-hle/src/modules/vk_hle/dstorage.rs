@@ -748,17 +748,25 @@ fn work(scheduler: &'static Scheduler) {
         if result.is_ok() && let Some((s, e)) = destination_range(&job.request) {
             super::e1watch::after_ds_write(s, e - s);
         }
-        // `XUMA_TEXPATH=1` (umem texpath.rs): when this request was enqueued, started and done, by
-        // the addresses or the page numbers it wrote.
-        if result.is_ok() && umem::texpath::on() {
+        // Contract C8 (docs/xuma/CONTRACTS.md): the bytes are in the pages; every object derived from
+        // them (texture copies, exact homes) learns it here, at the write, by the bytes written and
+        // through every address that shows those pages (`umem::derived::wrote`). With them,
+        // `XUMA_TEXPATH=1` notes when the request was enqueued, started and done.
+        if result.is_ok() {
             let bytes = u64::from(job.request.destination_size);
             match destination_range(&job.request) {
-                Some((s, e)) => umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Range(s as u64, (e - s) as u64), bytes, job.class),
-                None => {
+                Some((s, e)) => {
+                    umem::derived::wrote(s as u64, (e - s) as u64);
+                    umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Range(s as u64, (e - s) as u64), bytes, job.class);
+                }
+                None if !job.request.destination.is_null() => {
                     let offset = (job.request.page_offset & 0xffff) as usize;
                     let pages = read_list(job.request.destination.cast(), offset, job.request.destination_size as usize);
+                    let numbers: Vec<u64> = pages.iter().map(|&p| p as u64).collect();
+                    umem::derived::wrote_pages(&numbers, offset as u64, bytes);
                     umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Pages(&pages), bytes, job.class);
                 }
+                None => {}
             }
         }
         walls_request(&job.request, &result, started);

@@ -103,6 +103,63 @@ lands.
 | VICREC event format | `vicrec` | to add: boxon-gpu-vk uses `vicrec` | 3 copies (record.rs, vicrec, vklive WRITTEN=9 and the WRITTEN_EXACT bit) |
 | dxil-spirv version | `runtime/third_party/dxil-spirv/` (xuma.patch on BASE, build script) | rebuild from the repo | (was outside the repo until 2026-12-05) |
 
+## C8. Content version of title memory (proposed, M4 audit 2026-12-06)
+Proposed after the audit of vk151's black textures (texture-latency.md 6-8). C0 answers "which page
+is at this address, and whose is it" (identity: owner, backing, mappings, generation). Nothing
+answered "are these bytes the ones this derived object was made from". That question was left to
+write notes with two channels, sender-side and receiver-side filters and 64 KiB matching, with no
+owner and no check; the three anomalies of vk151 are that gap, not three bugs.
+* **Contract**:
+  1. *Identity and content are two things.* A mapping change (C0 transition) changes what an address
+     shows. A write changes bytes without changing any mapping or generation. An alias made or
+     removed elsewhere changes neither for the objects at the other address.
+  2. *Every writer of title memory reports the bytes it wrote, when they are there*, to one place
+     (`umem::derived::wrote` / `wrote_pages`), with the title's stream position: DirectStorage and
+     kernel reads (at the write, in `dstorage.rs`), the CPU as far as the page guards see it (the
+     guards' block is the range), the renderer's own writes into title memory that other derived
+     objects may hold copies of (write-back of GPU-written copies, exact-home write-back, queue-
+     ordered page-mapping copies as their destination's content). A writer that cannot report is a
+     gap listed here, never a silent path.
+  3. *A write reaches every derived object made from those bytes*, by byte range (not by page:
+     small textures share a page) and **through every address that shows the page** (the ledger's
+     views: aliases, page lists by number).
+  4. *A derived object has a content version.* It counts the batches of writes told to it since
+     its registration. Its owner holds the version its copy was made from; the two differ exactly
+     while the copy is stale. An object whose copy is stale is brought up to date **before the first
+     work, at or after the write's stream position, that uses it** (a copy a descriptor shows, or one
+     the GPU writes: ahead of the next lists; one nothing names: when it is named). No budget, timer
+     or frame count stands between a reported write and that update; budgets apply only to page-
+     granular reports (guards), where the write may not concern the object at all.
+  5. *An object that is identity-invalid is not content-told*: it is dropped and made again (C5).
+  6. *Deliberately partial is not stale*: a texture whose memory the title has not mapped (holes)
+     or whose levels it has not requested is registered over holes; it is told when something
+     appears there (identity) and when bytes are written there (content), nothing else.
+* **Owner**: `umem::derived` (the registry: identity from the ledger's transitions, content from
+  `wrote`). Consumers: vkback (`derived_reach`: copies, exact homes), later RT inputs.
+* **Check**: `umem/src/derived.rs` tests (a write tells the objects made from its bytes and leaves
+  them valid; through an alias and by page number; at the owner's position; yields to a mapping
+  change). `vkback/tests/memory_contracts.rs`: `bytes_written_exactly_after_a_fill_reach_the_copy`,
+  `a_late_write_through_an_alias_or_a_page_list_reaches_the_copy`,
+  `a_refused_fill_follows_the_arrival_of_its_page`. STRICT: a use of a copy whose version is behind
+  after `derived_reach` is a rule-32 error (to add with 4's check at the slot write: today the
+  forced fill makes it so, the check does not exist yet).
+* **Gaps (today)**: GPU writes into title memory by the title's own shaders (unordered buffer
+  views, `cpuwrites::note`) are not reported; the guards report 64 KiB blocks; unledgered memory
+  (commit regions) is matched by address only, so a write through an alias of it is not seen
+  (request 3 of memory-derived.md); the event stream's `WRITTEN`/`WRITTEN_EXACT` notes still exist
+  beside `wrote` (boxon-gpu-vk) and are to be folded into it; `title_written` (guard reports) still
+  matches by page.
+
+Changes proposed to the other contracts:
+* **C0**: add "the generation is identity only: it says nothing about content (C8)" and "an alias
+  is not a change for the objects at another address of the page".
+* **C3**: replace "DirectStorage writes land in the page itself before the request's status/fence
+  is signalled" by "... and are reported to C8 before the status is written, so that every copy
+  made from those bytes is updated before work submitted after the status".
+* **C4**: add "a derived object dropped by the renderer keeps its logical identity (the title's
+  resource or placed view): it is made again when next named; the descriptors that showed it are
+  read again from title memory at the next Execute, not left null until the title rewrites them".
+
 ## Integration tests (game-independent), status
 | Test | Covers | Status |
 |---|---|---|

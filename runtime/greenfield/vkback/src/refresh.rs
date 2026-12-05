@@ -65,6 +65,16 @@ impl VulkanBackend {
     pub fn title_written_exact(&mut self, ranges: &[(u64, u64)]) {
         let tm = self.tm.as_ref();
         let marked = self.texw.written_exact(ranges, |a| tm.and_then(|t| t.backing(a)));
+        // The textures the GPU does not write, by the bytes written (C3: a DirectStorage write is in
+        // the page before its status says so, and the work submitted after it sees it). One a slot
+        // shows is filled again ahead of the next lists, outside the refresh budget, which is for
+        // the page-granular reports of the guards; one nothing names is filled when named.
+        let ordinary = self.texw.written_bytes(ranges, |a| tm.and_then(|t| t.backing(a)));
+        for id in ordinary {
+            if self.naming.contains_key(&id) {
+                self.texw.forced.insert(id);
+            }
+        }
         // Before the next use: a GPU-written texture is read by the next lists that name it.
         if marked > 0 {
             let ids: Vec<u64> = self.texw.dirty.iter().copied().filter(|id| self.texw.exact_only.contains(id)).collect();

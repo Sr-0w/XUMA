@@ -369,6 +369,11 @@ impl Title {
         }
     }
 
+    /// The ledger's number of the title's page `index`.
+    fn number(&self, index: u64) -> u64 {
+        ledger::lock().number_of(Backing::Section(self.section, index)).expect("a page of this title")
+    }
+
     /// The title unmaps `at`.
     fn unmap(&mut self, at: usize) {
         ledger::lock().unmap(at as u64, PAGE).expect("the ledger unmaps the address");
@@ -652,6 +657,98 @@ fn a_refused_fill_follows_the_arrival_of_its_page() {
     r.end();
     assert_eq!(after[1], before[1] + 1, "the page's arrival did not invalidate the refused copy (copies filled again by a page change)");
     assert_eq!(n, 0, "texture latency: one present after its page arrived the texture does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?}): its fill waited for a retry timer");
+}
+
+/// C3 ("DirectStorage writes land in the page before the request's status; work submitted after
+/// sees them") and docs/xuma/texture-latency.md 7: a copy filled from its pages, then bytes written
+/// there byte for byte (the live loop's `WRITTEN_EXACT` ranges: DirectStorage, the kernel), with
+/// no guard report beside it. The copy must hold the new bytes when a list next reads it. Before
+/// the fix an exact write marked GPU-written textures only: this copy kept the older bytes.
+#[test]
+fn bytes_written_exactly_after_a_fill_reach_the_copy() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(out, 1);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    const TEX: u64 = 0x1005;
+    const OUT: u64 = 0x2007;
+    r.buffer(OUT, out, PAGE);
+    // A copy (not an image in place): made while nothing is at A, filled when its page arrives.
+    r.texture_with(TEX, a, 0);
+    assert_eq!(r.be().in_place_images(), 0);
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, 0x7200_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let (first, _) = wrong_words(out, IMG_WORDS, 0x7200_0000);
+    // The streamed bytes land, and the write is reported exactly (no guard report).
+    fill_words(a, IMG_WORDS, 0x7300_0000);
+    r.event();
+    r.be().title_written_exact(&[(a as u64, IMG_BYTES)]);
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let (n, got) = wrong_words(out, IMG_WORDS, 0x7300_0000);
+    title.end();
+    r.end();
+    assert_eq!(first, 0, "the copy was not filled from its page in the first place ({first} words): the test's setup is wrong");
+    assert_eq!(n, 0, "C3: after an exact write of its memory the copy still holds older bytes ({n} of {IMG_WORDS} words; first {got:x?})");
+}
+
+/// Contract C8 (content, not identity) with C1 (aliases) and C3: a copy made from page P at A.
+/// DirectStorage then writes P, first through another address B that shows it, then by page
+/// number (a page list), and reports each write where it makes it (`umem::derived::wrote`,
+/// `wrote_pages`: what `dstorage.rs` calls when a request's bytes are there). No mapping changes,
+/// no guard reports, no note in the event stream. The copy must hold the bytes at the next list
+/// that reads it, each time. (vk151: copies filled before the last request over their pages ended
+/// kept the older bytes.)
+#[test]
+fn a_late_write_through_an_alias_or_a_page_list_reaches_the_copy() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, b, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(out, 1);
+    const TEX: u64 = 0x1006;
+    const OUT: u64 = 0x2008;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 0); // a copy: nothing at A yet
+    assert_eq!(r.be().in_place_images(), 0);
+    title.map(a, 0);
+    title.map(b, 0); // the same page at B
+    fill_words(a, IMG_WORDS, 0x7400_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    let first = read(&mut r, 0x7400_0000);
+    // A write through the alias, reported by the bytes written there.
+    fill_words(b, IMG_WORDS, 0x7500_0000);
+    umem::derived::wrote(b as u64, IMG_BYTES);
+    let alias = read(&mut r, 0x7500_0000);
+    // A write by page number (bytes 0.. of the page).
+    fill_words(b, IMG_WORDS, 0x7600_0000);
+    umem::derived::wrote_pages(&[title.number(0)], 0, IMG_BYTES);
+    let by_number = read(&mut r, 0x7600_0000);
+    // Nothing written: nothing is filled again.
+    let fills = r.be().derived_content();
+    let quiet = read(&mut r, 0x7600_0000);
+    let fills_after = r.be().derived_content();
+    title.end();
+    r.end();
+    assert_eq!(first.0, 0, "the copy was not filled from its page in the first place: the test's setup is wrong ({first:x?})");
+    assert_eq!(alias.0, 0, "C8/C1: a write through another address of its page did not reach the copy ({alias:x?})");
+    assert_eq!(by_number.0, 0, "C8: a write by page number did not reach the copy ({by_number:x?})");
+    assert_eq!((quiet.0, fills_after), (0, fills), "no write: the copy is right and nothing was marked");
 }
 
 /// T6 (C0 "a transaction takes effect for the GPU between the submissions that hold events before

@@ -83,6 +83,20 @@ pub struct Invalidation {
     pub kind: Kind,
     pub seq: u64,
     pub stream: u64,
+    pub cause: Cause,
+}
+
+/// Why an owner is told about one of its objects (contract C8, docs/xuma/CONTRACTS.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// **Identity**: one of its addresses shows something else. The object is invalid: its owner
+    /// drops it (and makes it again over what the address shows, when it is needed).
+    Mapping,
+    /// **Content**: bytes it was made from were written (same pages, same addresses). The object
+    /// stays registered and valid as an identity; what it holds is an older version, and its owner
+    /// brings it up to date (a copy is filled again; an image in place is the bytes and has
+    /// nothing to do). Told once per batch of changes, whatever the number of writes.
+    Content,
 }
 
 /// What an address showed when an object was registered over it.
@@ -98,6 +112,10 @@ enum Seen {
 
 struct Object {
     kind: Kind,
+    /// The title bytes it was made from (C8: a write is matched by bytes, not by page), and how
+    /// many batches of writes it was told of (its content version, counted from its registration).
+    ranges: Vec<(u64, u64)>,
+    content: u64,
     /// Page-aligned title addresses and what each showed.
     pages: Vec<(u64, Seen)>,
     invalid: Option<(u64, u64)>,
@@ -110,8 +128,10 @@ struct Pending {
     stream: u64,
     addr: u64,
     len: u64,
-    /// The page the change names (`None`: an unledgered range).
+    /// The page the change names (`None`: an unledgered range, or a write).
     page: Option<(u64, u32, ledger::TransitionKind)>,
+    /// A write of the bytes `[addr, addr + len)` (contract C8): content, not identity.
+    content: bool,
 }
 
 /// Counters, since the start.
@@ -127,6 +147,8 @@ pub struct Stats {
     pub registered_behind: u64,
     /// Registrations over pages nobody knows (each a rule-32 error).
     pub unknown_registrations: u64,
+    /// Writes of title bytes reported (C8).
+    pub content_changes: u64,
 }
 
 #[derive(Default)]
@@ -171,14 +193,14 @@ impl Registry {
             if t.kind == ledger::TransitionKind::Shown {
                 crate::texpath::page_shown(t.addr);
             }
-            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)) });
+            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false });
         }
     }
 
     /// What `addr` (page-aligned) showed at the owner's position: the ledger's answer now, undone by
     /// the first pending change at that address.
     fn seen(&self, ledger: &Ledger, addr: u64, unledgered: &dyn Fn(u64) -> bool) -> Seen {
-        for p in &self.pending {
+        for p in self.pending.iter().filter(|p| !p.content) {
             if p.addr <= addr && addr < p.addr + p.len {
                 match p.page {
                     // Hidden first: the address showed that page, one generation earlier.
@@ -233,7 +255,7 @@ impl Registry {
                 format!("{kind:?} over {ranges:x?}: {} of {} pages unknown to the ledger and to umem ({}{})", unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
             });
         }
-        if self.pending.iter().any(|p| pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
+        if self.pending.iter().any(|p| !p.content && pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
             self.stats.registered_behind += 1;
         }
         for &(addr, seen) in &pages {
@@ -243,7 +265,7 @@ impl Registry {
             }
         }
         self.stats.registered[kind.index()] += 1;
-        self.objects.insert(id, Object { kind, pages, invalid: None });
+        self.objects.insert(id, Object { kind, pages, ranges: ranges.iter().copied().filter(|r| r.1 > 0).collect(), content: 0, invalid: None });
         DerivedId(id)
     }
 
@@ -254,7 +276,7 @@ impl Registry {
         if self.pending.is_empty() {
             return false;
         }
-        pages_of(ranges).any(|a| self.pending.iter().any(|p| p.addr <= a && a < p.addr + p.len))
+        pages_of(ranges).any(|a| self.pending.iter().any(|p| !p.content && p.addr <= a && a < p.addr + p.len))
     }
 
     /// The owner is about to handle event number `position` of the title's stream: every change made
@@ -298,7 +320,19 @@ impl Registry {
         // freed by the title, and the last change there.
         let mut after: HashMap<u64, (Option<u64>, bool, u64, u64)> = HashMap::new();
         let mut gone: Vec<(u64, u64, u64)> = Vec::new();
+        let mut written: Vec<(u64, u64, u64)> = Vec::new();
         for p in batch {
+            if p.content {
+                self.stats.content_changes += 1;
+                for a in pages_of(&[(p.addr, p.len)]) {
+                    for id in self.by_addr.get(&a).into_iter().flatten() {
+                        if self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
+                            written.push((p.seq, p.stream, *id));
+                        }
+                    }
+                }
+                continue;
+            }
             match p.page {
                 Some((number, _, kind)) => {
                     let now = match kind {
@@ -334,6 +368,21 @@ impl Registry {
                 }
             }
         }
+        // Content: each object once per batch, at the first write that touched it; not for one that
+        // is (or becomes) invalid, whose owner drops it anyway.
+        written.sort_unstable();
+        let mut told: Vec<u64> = Vec::new();
+        for (seq, stream, id) in written {
+            if told.contains(&id) || gone.iter().any(|g| g.2 == id) {
+                continue;
+            }
+            let Some(o) = self.objects.get_mut(&id) else { continue };
+            if o.invalid.is_none() {
+                told.push(id);
+                o.content += 1;
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Content });
+            }
+        }
         // In the order of the transitions (an object goes at the first one that changed it).
         gone.sort_unstable();
         for (seq, stream, id) in gone {
@@ -341,7 +390,7 @@ impl Registry {
             if o.invalid.is_none() {
                 o.invalid = Some((seq, stream));
                 self.stats.invalidated[o.kind.index()] += 1;
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream });
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping });
             }
         }
     }
@@ -385,10 +434,61 @@ impl Registry {
         self.objects.get(&id.0).is_some_and(|o| o.invalid.is_none())
     }
 
+    /// Bytes of title memory were written (contract C8: every writer says so: DirectStorage, the
+    /// kernel, the CPU as far as the guards see it, the GPU's write-backs): `[addr, addr + len)`,
+    /// at stream position `stream`. Reaches the objects made from those bytes **through any
+    /// address that shows the same pages**: the ledger gives each page's views. `seq` orders it
+    /// among the transitions.
+    pub fn wrote(&mut self, ledger: &Ledger, addr: u64, len: u64, stream: u64) {
+        if len == 0 {
+            return;
+        }
+        let seq = ledger.seq();
+        let mut at = addr;
+        while at < addr + len {
+            let page = at & !(PAGE - 1);
+            let n = (page + PAGE - at).min(addr + len - at);
+            match ledger.shown_at(at) {
+                // The same bytes at every address the title sees the page at.
+                Some((_, p)) => {
+                    for &view in &p.views {
+                        self.pending.push_back(Pending { seq, stream, addr: view + (at - page), len: n, page: None, content: true });
+                    }
+                }
+                // Not a page of the ledger (unledgered memory, module note): by this address only.
+                None => self.pending.push_back(Pending { seq, stream, addr: at, len: n, page: None, content: true }),
+            }
+            at += n;
+        }
+    }
+
+    /// The same for a write into physical pages named by number (a DirectStorage page list):
+    /// bytes `[offset, offset + len)` of the run of pages `numbers`.
+    pub fn wrote_pages(&mut self, ledger: &Ledger, numbers: &[u64], offset: u64, len: u64, stream: u64) {
+        let seq = ledger.seq();
+        let (mut at, end) = (offset, offset + len);
+        while at < end {
+            let (i, within) = ((at / PAGE) as usize, at % PAGE);
+            let n = (PAGE - within).min(end - at);
+            if let Some(p) = numbers.get(i).and_then(|&number| ledger.page(number)) {
+                for &view in &p.views {
+                    self.pending.push_back(Pending { seq, stream, addr: view + within, len: n, page: None, content: true });
+                }
+            }
+            at += n;
+        }
+    }
+
+    /// How many batches of writes object `id` was told of since its registration (its content
+    /// version; `None`: not registered).
+    pub fn content_version(&self, id: DerivedId) -> Option<u64> {
+        self.objects.get(&id.0).map(|o| o.content)
+    }
+
     /// An unledgered range (module note) stopped showing what it showed: `seq` is the ledger's last
     /// transition, which orders it among them.
     pub fn unledgered_unmapped(&mut self, seq: u64, addr: u64, len: u64) {
-        self.pending.push_back(Pending { seq, stream: 0, addr, len, page: None });
+        self.pending.push_back(Pending { seq, stream: 0, addr, len, page: None, content: false });
     }
 
     pub fn stats(&self) -> Stats {
@@ -502,6 +602,23 @@ pub fn advance(position: u64) {
 /// See [`Registry::apply_pending`].
 pub fn apply_pending() {
     with(|r, l| r.apply_pending(l))
+}
+
+/// See [`Registry::wrote`]: a writer of title memory reports the bytes it wrote, when they are
+/// there. Stamped with the title's stream position now. Nothing is kept while no object exists.
+pub fn wrote(addr: u64, len: u64) {
+    if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        let stream = ledger::stream_position();
+        with(|r, l| r.wrote(l, addr, len, stream));
+    }
+}
+
+/// See [`Registry::wrote_pages`].
+pub fn wrote_pages(numbers: &[u64], offset: u64, len: u64) {
+    if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        let stream = ledger::stream_position();
+        with(|r, l| r.wrote_pages(l, numbers, offset, len, stream));
+    }
 }
 
 /// See [`Registry::take_invalidated`].
@@ -800,6 +917,67 @@ mod tests {
         assert_eq!(ids(&r.take_invalidated()), vec![o]);
     }
 
+    /// C8: a write changes content, not identity. The objects made from the written bytes are told
+    /// once, stay valid, and count a new content version; a neighbour in the same page is not told.
+    #[test]
+    fn a_write_tells_the_objects_made_from_its_bytes_and_leaves_them_valid() {
+        let (mut l, mut r, _) = setup(1);
+        let copy = r.register(&mut l, Kind::TextureCopy, &[(A + 0x2000, 0x2000)], NONE);
+        let neighbour = r.register(&mut l, Kind::TextureCopy, &[(A + 0x4000, 0x2000)], NONE);
+        r.wrote(&l, A + 0x2800, 0x100, 0);
+        r.wrote(&l, A + 0x3000, 0x100, 0);
+        r.advance(&mut l, 0);
+        let got = r.take_invalidated();
+        assert_eq!(got.iter().map(|i| (i.id, i.cause)).collect::<Vec<_>>(), vec![(copy, Cause::Content)], "once for the two writes");
+        assert!(r.is_valid(copy) && r.check_use(copy, "a test"));
+        assert_eq!((r.content_version(copy), r.content_version(neighbour)), (Some(1), Some(0)));
+        // No mapping changed: nothing more to tell.
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty());
+    }
+
+    /// C8 with C1: a write through one address of a page reaches the objects made from the same
+    /// bytes at the page's other addresses (the title's aliases, a DirectStorage page list).
+    #[test]
+    fn a_write_through_an_alias_or_by_page_number_reaches_the_objects_at_the_other_address() {
+        let (mut l, mut r, n) = setup(2);
+        l.map(B, &[n[0]]).unwrap(); // page 0 at A and at B
+        let at_a = r.register(&mut l, Kind::TextureCopy, &[(A + 0x100, 0x200)], NONE);
+        let other = r.register(&mut l, Kind::TextureCopy, &[(A + PAGE, 0x200)], NONE);
+        r.advance(&mut l, 0);
+        r.take_invalidated();
+        r.wrote(&l, B + 0x180, 0x10, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![at_a]);
+        // By page number: bytes 0x100.. of the run [page 1, page 0] are page 1's; then page 0's.
+        r.wrote_pages(&l, &[n[1], n[0]], 0x100, 0x80, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![other]);
+        r.wrote_pages(&l, &[n[1], n[0]], PAGE + 0x100, 0x80, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![at_a]);
+    }
+
+    /// C8 and stream positions: a write at stream S is told when the owner handles event S or a
+    /// later one (the renderer behind the title); an object dropped for its mapping in the same
+    /// batch is told of the mapping only.
+    #[test]
+    fn a_write_waits_for_the_owners_position_and_yields_to_a_mapping_change() {
+        let (mut l, mut r, _) = setup(2);
+        let copy = r.register(&mut l, Kind::TextureCopy, &[(A, 0x100)], NONE);
+        let moved = r.register(&mut l, Kind::TextureCopy, &[(A + PAGE, 0x100)], NONE);
+        r.wrote(&l, A, 0x10, 9);
+        r.wrote(&l, A + PAGE, 0x10, 9);
+        l.unmap(A + PAGE, PAGE).unwrap();
+        r.drain(&mut l);
+        r.pending.back_mut().unwrap().stream = 9;
+        r.advance(&mut l, 8);
+        assert!(r.take_invalidated().is_empty(), "event 8 was sent before the write");
+        r.advance(&mut l, 9);
+        let got: Vec<(DerivedId, Cause)> = r.take_invalidated().iter().map(|i| (i.id, i.cause)).collect();
+        assert_eq!(got, vec![(copy, Cause::Content), (moved, Cause::Mapping)]);
+    }
+
     #[test]
     fn changes_are_applied_in_order_behind_one_not_reached() {
         let (mut l, mut r, _) = setup(2);
@@ -856,7 +1034,7 @@ mod tests {
                         m.2 = true;
                     }
                 }
-                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)) });
+                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false });
             }
             r.advance(&mut l, 0);
             if rnd(16) == 0 && !model.is_empty() {

@@ -116,3 +116,25 @@ did not hold them. The way to hold them is one authority:
 * **One budget** for pool pages, texture copies, RT structures, staging and scratch.
 * Gate: the primitives stay only if T1 (alias coherence under host import) and T2 (rebind order
   under load) pass on the AMD driver.
+
+## 9. Coherence in three dimensions (proposed, M4 audit 2026-12-06)
+
+The audit of vk151 (texture-latency.md 6-8) found one gap behind its three anomalies: the
+architecture had an authority for **identity** and none for **content** or for the **life cycle** of
+what is derived from title memory.
+
+| Dimension | Question | Authority | Signal to derived objects |
+|---|---|---|---|
+| Identity | which page is at this address; whose is it | the page ledger (C0): owner, backing, views, generation | transitions, applied at the owner's stream position; an object is invalid when one of **its** addresses shows something else |
+| Content | are these bytes the ones this object was made from | the derived registry's content version (C8), fed by every writer | `wrote(bytes)`: the objects made from those bytes, through every view of the page, are told; they stay valid and are updated before their next use |
+| Life cycle | is this object ready, stale, dropped, to be made again | its owner (vkback), on the two signals above | made (not ready) -> filled at version v (ready) -> stale (content) -> filled again; or dropped (identity) with its logical identity kept -> made again when named, its descriptors read again |
+
+Rules that follow:
+* The ledger and the primitives stay as they are; the registry gains the content dimension. No new
+  table of page facts: a write is turned into the views of its pages by asking the ledger.
+* A descriptor shows an object only in the state "ready at the position being handled": a fill
+  owed because of a reported write or an arrived page is made ahead of the lists that use it, never
+  queued behind a budget.
+* Deliberately partial or non-resident (the title's own streaming: holes, levels not requested) is
+  a state of its own, not staleness.
+* What cannot be made coherent is said: a writer that does not report, a use of a stale copy.

@@ -149,6 +149,16 @@ texture (instrument `XUMA_TEXPATH`, docs/xuma/texture-latency.md), so the extra 
 stage by stage. No artificial preloading, fixed delays or systematic refreshes: the fix comes from the
 memory architecture and the engine's own streaming behaviour.
 
+**Proposed (M4 audit, 2026-12-06): stage M4b, content coherence (contract C8).** M4 gave derived
+objects identity (page generations). vk151 showed the missing half: content. Steps: (1) the
+registry's content dimension and DirectStorage reporting at the write (done on `xuma/texpath`);
+(2) every other writer reports through it: kernel reads, guard reports, the renderer's write-backs,
+page-mapping copies; the event stream's `WRITTEN` notes are folded into it and their filters deleted;
+(3) the STRICT check "no use of a copy behind its content version"; (4) commit regions in the ledger,
+so that aliases of unledgered memory are seen; (5) refills by written range instead of whole
+textures. Validation: the synthetic tests of C8, then `XUMA_TEXPATH` sections "black now", "bytes
+landed after a fill" and "dropped as their pages changed" at 0 for causes that are ours.
+
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
 XUMA is one architecture we own end to end, not a pile of patches on Boxon/VKtory. Recent bugs
