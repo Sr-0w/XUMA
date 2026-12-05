@@ -521,13 +521,20 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// The block holding instruction `i` (a phi or a body instruction), and its op (diagnostics).
+    pub(crate) fn where_is(&self, i: u32) -> (Option<usize>, String) {
+        let b = self.blocks.iter().position(|b| b.phis.contains(&i) || b.body.contains(&i));
+        (b, format!("{:?}", self.insts[i as usize].op))
+    }
+
     /// The first value read on a path that runs but made in a block that
-    /// never runs (no block reaches it from the entry), if any: the writer
-    /// drops such blocks, so the read would name nothing. A phi's incoming
-    /// value from a block that never runs is not a read (the edge is gone).
+    /// never runs (no block reaches it from the entry), if any, with the
+    /// instruction that reads it (`u32::MAX`: a branch): the writer drops
+    /// such blocks, so the read would name nothing. A phi's incoming value
+    /// from a block that never runs is not a read (the edge is gone).
     /// Pass E: a lifted ray query whose loop blocks are skipped must leave
     /// no such read behind (`lower.rs` refuses the lifted form then).
-    pub(crate) fn unreached_read(&self) -> Option<u32> {
+    pub(crate) fn unreached_read_by(&self) -> Option<(u32, u32)> {
         let n = self.blocks.len();
         if n == 0 {
             return None;
@@ -574,14 +581,14 @@ impl Module {
                         }
                     }),
                 }
-                if found.is_some() {
-                    return found;
+                if let Some(j) = found {
+                    return Some((i, j));
                 }
             }
             if let Some(Term::CondBr(c, ..)) = blk.term
                 && let Some(j) = gone(c)
             {
-                return Some(j);
+                return Some((u32::MAX, j));
             }
         }
         None

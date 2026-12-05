@@ -347,3 +347,45 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+/// Pass E, the store's containers (never in the repository):
+/// `BOXON_RT_CONTAINERS=<dir of compute-*.bin> cargo test -p boxon-vkshader --release rayquery_tests::the_store -- --ignored --nocapture`.
+/// Every program translates with hardware ray tracing (no panic: a lifted form the lowering
+/// cannot write is refused, never written), and none is refused for a lane mask its walk left at
+/// the exit that the lift gives (EXEC as it came in, a mask the walk does not change, a register
+/// the walk leaves undefined, one nothing reads: `Lower::lifted_exit_mask`). Prints the counts.
+#[test]
+#[ignore = "reads the title's shader containers (BOXON_RT_CONTAINERS)"]
+fn the_store_containers_lift_their_ray_queries() {
+    let Some(dir) = std::env::var_os("BOXON_RT_CONTAINERS") else {
+        eprintln!("BOXON_RT_CONTAINERS not set: skipped");
+        return;
+    };
+    let _g = HwRt::on(true);
+    let (mut programs, mut whole, mut partly, mut none) = (0, 0, 0, 0);
+    let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
+    for e in std::fs::read_dir(dir).expect("the containers").flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("compute-") && name.ends_with(".bin")) {
+            continue;
+        }
+        let bytes = std::fs::read(e.path()).expect("a container");
+        let hs = std::panic::catch_unwind(|| super::translate(&bytes)).unwrap_or_else(|_| panic!("{name}: the translation panicked"));
+        let Ok(hs) = hs else { continue };
+        let rq = &hs.ray_queries;
+        if rq.found() == 0 {
+            continue;
+        }
+        programs += 1;
+        match (rq.lifted(), rq.found()) {
+            (0, _) => none += 1,
+            (n, m) if n == m => whole += 1,
+            _ => partly += 1,
+        }
+        if let Some(why) = &rq.why {
+            assert!(!why.contains("leaves a value of its loop in use"), "{name}: {why}");
+            *reasons.entry(why.chars().take(80).collect()).or_default() += 1;
+        }
+    }
+    eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; {reasons:#?}");
+}
