@@ -33,6 +33,10 @@ pub(super) struct Views {
     /// Entries naming each resource.
     pub(super) by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     pub(super) free: Vec<u32>,
+    /// Entries freed at a present number, reusable only once the GPU cannot read their descriptor
+    /// any more (pass B: shaders read an entry's own descriptor, written in place; reusing it while
+    /// earlier frames' work is in flight hands that work another view: device loss, vk117).
+    pub(super) cooling: std::collections::VecDeque<(u64, u32)>,
     /// The shapes of views of placed memory, and where each is.
     pub(super) shapes: Vec<Shape>,
     pub(super) shape_index: std::collections::BTreeMap<Shape, u32>,
@@ -47,10 +51,14 @@ pub(super) static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    cooling: std::collections::VecDeque::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+/// Presents a freed view-table entry waits before reuse (frames the GPU may still be running, with
+/// margin for the renderer's lag).
+pub(super) const COOL_FRAMES: u64 = 8;
 
 /// The tag word of a view record (`VIEW_TAG`), for the standalone binding.
 pub(crate) fn view_tag() -> u32 {
@@ -206,6 +214,12 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     pub(super) fn entry(&mut self, view: View) -> [u32; 2] {
+        // Freed entries become reusable once they have cooled for COOL_FRAMES presents.
+        let now = crate::queue::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        while self.cooling.front().is_some_and(|&(at, _)| now >= at + COOL_FRAMES) {
+            let (_, i) = self.cooling.pop_front().unwrap();
+            self.free.push(i);
+        }
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {

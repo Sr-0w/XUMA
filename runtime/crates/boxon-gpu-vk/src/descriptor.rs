@@ -306,8 +306,9 @@ pub(crate) fn forget(resource: usize) {
         #[cfg(all(windows, feature = "vklive"))]
         live_forget(i, views.list[i as usize].1);
         // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
+        // `forget` of that resource skips. Reused only after it cools (`Views::cooling`).
+        let now = crate::queue::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        views.cooling.push_back((now, i));
     }
 }
 

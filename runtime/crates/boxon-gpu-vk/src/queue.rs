@@ -273,7 +273,7 @@ fn system_timestamp() -> u64 {
 }
 
 /// Frames presented so far.
-static FRAMES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 
 /// A present: recorded; vkback shows the first plane's first resource in the title's window.
