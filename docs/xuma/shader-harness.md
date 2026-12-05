@@ -16,6 +16,16 @@ the current memory architecture (capture to file removed 2026-11-29, record.rs h
    compared bit for bit, also against a CPU reference where the family has one. Lives in vkback
    (it owns the device, layout.rs, pipejob.rs), as `vk-shtest`.
 
+   Implementation path: the translator's semantic tests (~8.6k lines: valu, waterfall, permlane,
+   intersect, rayquery, cube_lod, probe, diff) all go through `emit::host` (`Host::new`,
+   `root_signature_for`, `compute_pipeline`, `dispatch(roots, views, samplers, groups)`), which is
+   D3D12 (types in the signatures: `ID3D12RootSignature`, `D3D12_SAMPLER_DESC`, `DXGI_FORMAT`). A
+   Vulkan host with the same interface (root signature -> vkback layout + push block, views ->
+   descriptor buffer / BDA, DXIL -> dxil-probe -> SPIR-V, later the SPIR-V backend) makes every
+   existing test run on the chain XUMA uses, and on both lowerings. vkshader dev-depends on vkback
+   for it (vkback depends on vkshader; a dev-dependency cycle is allowed). The tests translate with
+   the D3D12-host conventions today; on the Vulkan host they translate with `set_vkback_host()`.
+
 2. **Dispatch replay with real inputs** (the PoC shaders). A dispatch reads title memory by address
    anywhere, so a full memory snapshot is out of reach; the page-usage marks give exactly the pages
    one dispatch reads and writes (`BOXON_PAGE_USAGE=1` translation, `VKB_USAGE=1`: read and store
