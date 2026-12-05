@@ -5,7 +5,7 @@
 //! address with `mmap(MAP_FIXED | MAP_SHARED)` of the dma-buf fd, and visible
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
-mod freelist;
+pub mod freelist;
 pub mod lookup;
 mod bindlog;
 /// The bind log (`UMEM_BINDLOG`) for the renderer's own lines on the same clock (`bindlog_line`).

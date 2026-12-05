@@ -30,7 +30,8 @@
 //! original by dakisback2/VIctory-Nvidia-Linux ecc49d5b, 72f8316a (GPL-3.0).
 
 use crate::VulkanBackend;
-use crate::dev::{Buf, Dev};
+use crate::bufheap::{BufHeap, Sub};
+use crate::dev::Dev;
 use crate::fx::HashMap;
 use ash::vk;
 use frame::hwrt::{Build, Geometry, NULL_GEOMETRY};
@@ -92,7 +93,7 @@ mod mode {
 /// One host acceleration structure.
 pub(crate) struct HostAs {
     accel: vk::AccelerationStructureKHR,
-    buf: Buf,
+    buf: Sub,
     /// Its device address (what a top level's instance or a ray query names).
     addr: u64,
     top: bool,
@@ -149,8 +150,6 @@ pub(crate) struct Stats {
 
 /// The smallest lease handed out.
 const LEASE_MIN: u64 = 64 << 10;
-/// Spare leases kept beyond those in use (bytes).
-const LEASE_SPARE: u64 = 256 << 20;
 
 /// The manager (one per renderer, made at the first call: `VulkanBackend::hwrt_mut`).
 pub(crate) struct HwRt {
@@ -161,15 +160,15 @@ pub(crate) struct HwRt {
     /// Bumped at every change of a bottom level in `map` (the instance table's key).
     version: u64,
     /// The sorted instance table of `version`: (version, buffer, entries, the structures in it).
-    table: Option<(u64, Buf, u32, Vec<Arc<HostAs>>)>,
+    table: Option<(u64, Sub, u32, Vec<Arc<HostAs>>)>,
     /// Leases in use until a serial, and free ones (device local, host visible).
-    leases: Vec<(u64, Buf, bool)>,
-    free: Vec<(Buf, bool)>,
+    leases: Vec<(u64, Sub, bool)>,
+    /// Lease heaps: device local, host visible (`bufheap.rs`: one allocation per block).
+    heaps: [BufHeap; 2],
+    /// Acceleration-structure storage heap.
+    store: BufHeap,
     /// Structures let go, destroyed once the timeline passed the serial and nothing holds them.
     graves: Vec<(u64, Arc<HostAs>)>,
-    /// Storage of destroyed structures, for new ones (a dynamic bottom level is made again every
-    /// frame while a top level holds the old one: no allocation each time).
-    storage: Vec<Buf>,
     /// An empty top level: what a ray query reads where the title's is not built (every ray misses).
     empty: Option<Arc<HostAs>>,
     scratch_align: u64,
@@ -194,24 +193,20 @@ impl HwRt {
             d.dev.destroy_shader_module(m, None);
             (p, pl)
         };
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], free: vec![], graves: vec![], storage: vec![], empty: None, scratch_align, stats: Stats::default() })
+        let lease_use = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
+        let heaps = [BufHeap::new(lease_use, false, 64 << 20), BufHeap::new(lease_use, true, 64 << 20)];
+        let store = BufHeap::new(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, 256 << 20);
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, scratch_align, stats: Stats::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
-    /// with [`Self::release`].
-    fn lease(&mut self, d: &Dev, size: u64, host: bool) -> Result<Buf, String> {
-        let size = size.max(LEASE_MIN).next_power_of_two();
-        if let Some(i) = self.free.iter().position(|(b, h)| *h == host && b.size >= size && b.size <= size * 2) {
-            return Ok(self.free.swap_remove(i).0);
-        }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        d.buffer(size, usage, host)
+    /// with [`Self::release`]: a range of the lease heaps (`bufheap.rs`), not an allocation.
+    fn lease(&mut self, d: &Dev, size: u64, host: bool) -> Result<Sub, String> {
+        self.heaps[usize::from(host)].alloc(d, size.max(256), 256)
     }
 
     /// `b` is in use until the timeline passes `serial`.
-    fn release(&mut self, b: Buf, host: bool, serial: u64) {
+    fn release(&mut self, b: Sub, host: bool, serial: u64) {
         self.leases.push((serial, b, host));
     }
 
@@ -220,57 +215,47 @@ impl HwRt {
         let mut keep = vec![];
         for (s, b, h) in std::mem::take(&mut self.leases) {
             if s <= done {
-                self.free.push((b, h));
+                self.heaps[usize::from(h)].free(b);
             } else {
                 keep.push((s, b, h));
             }
         }
         self.leases = keep;
-        let mut spare: u64 = self.free.iter().map(|(b, _)| b.size).sum();
-        while spare > LEASE_SPARE {
-            let Some((b, _)) = self.free.pop() else { break };
-            spare -= b.size;
-            d.free_buf(b);
-        }
         let mut keep = vec![];
         for (s, a) in std::mem::take(&mut self.graves) {
             if s <= done && Arc::strong_count(&a) == 1 {
                 if let Ok(a) = Arc::try_unwrap(a) {
-                    self.destroy(d, a);
+                    self.destroy(a);
                 }
             } else {
                 keep.push((s, a));
             }
         }
         self.graves = keep;
+        // Empty blocks beyond one per heap go back to the driver.
+        for h in &mut self.heaps {
+            h.trim(d, 1);
+        }
+        self.store.trim(d, 1);
     }
 
-    fn destroy(&mut self, d: &Dev, a: HostAs) {
+    fn destroy(&mut self, a: HostAs) {
         unsafe { self.accel.destroy_acceleration_structure(a.accel, None) };
-        // Its storage serves a structure made later; beyond the spare budget it goes.
-        let spare: u64 = self.storage.iter().map(|b| b.size).sum();
-        if spare + a.buf.size <= LEASE_SPARE {
-            self.storage.push(a.buf);
-        } else {
-            d.free_buf(a.buf);
-        }
+        self.store.free(a.buf);
         // Its bottom levels go with the last top level holding them (graves, in turn).
         drop(a.keeps);
     }
 
-    /// A host structure of `size` bytes and type `top`.
+    /// A host structure of `size` bytes and type `top`, in the structure heap.
     fn create(&mut self, d: &Dev, size: u64, top: bool) -> Result<HostAs, String> {
         let size = size.next_multiple_of(256);
-        let buf = match self.storage.iter().position(|b| b.size >= size && b.size <= size * 2) {
-            Some(i) => self.storage.swap_remove(i),
-            None => d.buffer(size.next_power_of_two().max(LEASE_MIN), vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false)?,
-        };
+        let buf = self.store.alloc(d, size, 256)?;
         let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
-        let ci = vk::AccelerationStructureCreateInfoKHR::default().buffer(buf.buf).size(size).ty(ty);
+        let ci = vk::AccelerationStructureCreateInfoKHR::default().buffer(buf.buf).offset(buf.offset).size(size).ty(ty);
         let accel = match unsafe { self.accel.create_acceleration_structure(&ci, None) } {
             Ok(a) => a,
             Err(e) => {
-                self.storage.push(buf);
+                self.store.free(buf);
                 return Err(format!("vkCreateAccelerationStructureKHR {size} B: {e}"));
             }
         };
@@ -293,7 +278,8 @@ impl HwRt {
     pub(crate) fn bytes(&self) -> (u64, usize, u64, u64) {
         let held: u64 = self.map.values().map(|a| a.buf.size).sum::<u64>() + self.graves.iter().map(|(_, a)| a.buf.size).sum::<u64>();
         let used: u64 = self.leases.iter().map(|(_, b, _)| b.size).sum();
-        let spare: u64 = self.free.iter().map(|(b, _)| b.size).sum::<u64>() + self.storage.iter().map(|b| b.size).sum::<u64>();
+        // Blocks held beyond what is in use (leases and structures).
+        let spare: u64 = self.heaps.iter().chain(std::iter::once(&self.store)).map(|h| { let (_, held, inuse) = h.usage(); held - inuse }).sum();
         (held, self.map.len(), used, spare)
     }
 
@@ -327,7 +313,7 @@ struct Planned {
     ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
     preps: Vec<Prep>,
     /// Leases this build uses (device local unless the flag).
-    leases: Vec<(Buf, bool)>,
+    leases: Vec<(Sub, bool)>,
     flags: vk::BuildAccelerationStructureFlagsKHR,
     /// A refit of this host structure (`BOXON_HW_RT_REFIT=1`).
     refit_of: Option<Arc<HostAs>>,
@@ -728,7 +714,7 @@ impl VulkanBackend {
         let h = self.hwrt.as_mut().unwrap();
         // SAFETY: `self.d` is not touched through `h` (a separate field).
         let d = unsafe { &*d };
-        let made = (|| -> Result<(HostAs, crate::tape::AsBuild, Vec<Buf>), String> {
+        let made = (|| -> Result<(HostAs, crate::tape::AsBuild, Vec<Sub>), String> {
             let dummy = h.lease(d, LEASE_MIN, false)?;
             let geom = crate::tape::AsGeom::Instances { flags: vk::GeometryFlagsKHR::empty(), data: dummy.addr };
             let geoms = [geom.vk()];

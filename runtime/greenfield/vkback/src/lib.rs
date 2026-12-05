@@ -18,6 +18,7 @@ macro_rules! envc {
 pub mod collect;
 pub mod tape;
 pub mod crumbs;
+pub mod bufheap;
 mod cbpool;
 mod desccheck;
 pub mod dev;
