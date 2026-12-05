@@ -59,6 +59,7 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    crate::hwrt::use_dir(&dir);
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -123,6 +124,13 @@ fn build() -> [u8; 32] {
             "BOXON_BVH_BOUNDS",
             "BOXON_PAGE_USAGE",
             "BOXON_DIRECT_DESC",
+            // Pass E, hardware ray tracing: traversal loops lifted to
+            // `RayQuery` (`BOXON_HW_RT=1`), the lift diagnostic, and the
+            // software walk's forced miss (boxon-vkshader `emit::hw_rt`).
+            "BOXON_HW_RT",
+            "BOXON_HW_RT_LIFT",
+            "BOXON_HW_RT_BUILDER",
+            "BOXON_BVH_MISS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -151,10 +159,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     crate::pipeline::translator_settings();
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
     };
+    crate::hwrt::note_translation(container, &shader);
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
@@ -163,10 +172,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
-    }
+    }?;
+    crate::hwrt::note_translation(container, &shader);
+    Ok(shader)
+}
+
+/// The translator build's key in hex (the hardware RT notes in the cache folder are per build).
+pub(crate) fn build_hex() -> String {
+    build()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -300,6 +316,13 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
+/// With `BOXON_HW_RT=1`: the ray queries' record after the rest, none for
+/// a program without any (so the entries of every other one are as before).
+/// (Ported from the Victory D3D12 tree, after SandBar-developer/VIctory-SandBar.)
+fn has_ray_queries(q: &boxon_vkshader::emit::RayQueries) -> bool {
+    *q != boxon_vkshader::emit::RayQueries::default()
+}
+
 /// Little-endian words and length-prefixed lists, after the build of the
 /// translator that made the entry (`source`, length-prefixed).
 fn encode(s: &HostShader, source: &str) -> Vec<u8> {
@@ -357,6 +380,20 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         ] {
             word(&mut out, value);
         }
+    }
+    let q = &s.ray_queries;
+    if has_ray_queries(q) {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().unwrap_or("");
+        word(&mut out, why.len() as u32);
+        out.extend(why.as_bytes());
     }
     out
 }
@@ -428,6 +465,24 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut ray_queries = boxon_vkshader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(64) {
+            ray_queries.tlas_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -441,6 +496,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_indexed_views,
             // (the D3D12 path's cache keeps no such note: vkback reads translate-dir's meta)
             kept_per_lane: None,
+            ray_queries,
         },
         made_by,
     ))
@@ -478,6 +534,7 @@ mod tests {
                 shift: 5,
             }],
             kept_per_lane: None,
+            ray_queries: Default::default(),
         }
     }
 

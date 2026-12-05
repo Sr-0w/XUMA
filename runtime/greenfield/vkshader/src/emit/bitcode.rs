@@ -521,6 +521,79 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// The block holding instruction `i` (a phi or a body instruction), and its op (diagnostics).
+    pub(crate) fn where_is(&self, i: u32) -> (Option<usize>, String) {
+        let b = self.blocks.iter().position(|b| b.phis.contains(&i) || b.body.contains(&i));
+        (b, format!("{:?}", self.insts[i as usize].op))
+    }
+
+    /// The first value read on a path that runs but made in a block that
+    /// never runs (no block reaches it from the entry), if any, with the
+    /// instruction that reads it (`u32::MAX`: a branch): the writer drops
+    /// such blocks, so the read would name nothing. A phi's incoming value
+    /// from a block that never runs is not a read (the edge is gone).
+    /// Pass E: a lifted ray query whose loop blocks are skipped must leave
+    /// no such read behind (`lower.rs` refuses the lifted form then).
+    pub(crate) fn unreached_read_by(&self) -> Option<(u32, u32)> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return None;
+        }
+        let mut reached = vec![false; n];
+        let mut stack = vec![0usize];
+        reached[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !reached[s] {
+                    reached[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                home[i as usize] = b;
+            }
+        }
+        let gone = |v: V| match v {
+            V::Inst(j) => {
+                let h = home[j as usize];
+                (h == usize::MAX || !reached[h]).then_some(j)
+            }
+            _ => None,
+        };
+        for (b, blk) in self.blocks.iter().enumerate().filter(|&(b, _)| reached[b]) {
+            let _ = b;
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let mut found = None;
+                match &self.insts[i as usize].op {
+                    Op::Phi(incoming) => {
+                        for &(v, from) in incoming {
+                            if reached.get(from).copied().unwrap_or(false) && found.is_none() {
+                                found = gone(v);
+                            }
+                        }
+                    }
+                    op => for_each_operand(op, |v| {
+                        if found.is_none() {
+                            found = gone(v);
+                        }
+                    }),
+                }
+                if let Some(j) = found {
+                    return Some((i, j));
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term
+                && let Some(j) = gone(c)
+            {
+                return Some((u32::MAX, j));
+            }
+        }
+        None
+    }
+
     /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads

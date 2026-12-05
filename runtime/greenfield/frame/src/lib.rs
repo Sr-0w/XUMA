@@ -29,6 +29,7 @@ pub mod d3d;
 pub mod decode;
 pub mod gfx;
 pub mod hostbin;
+pub mod hwrt;
 pub mod indirect;
 pub mod issues;
 pub mod memrestore;

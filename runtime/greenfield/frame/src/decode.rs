@@ -126,6 +126,11 @@ pub enum Call<'a> {
     /// structure builder; its programs can store by address; the root parameters they read as root
     /// UAVs (a bit per slot). Records from before the last two read as (builder, builder, 0).
     PipelineBuilder { pipeline: u64, builder: bool },
+    /// Pass E (`BOXON_HW_RT=1`): the title's structure builds as boxon-gpu-vk `hwrt.rs` records
+    /// them, the record's bytes ([`crate::hwrt::parse_builds`]).
+    HwRtBuild(&'a [u8]),
+    /// Pass E: a structure copy (compaction, clone): console dest and source, the D3D12 mode.
+    HwRtCopy { dest: u64, src: u64, mode: u32 },
 }
 
 /// A decoded object creation's arguments.
@@ -309,6 +314,8 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         DepthBounds => Call::DepthBounds { min: a.f32(), max: a.f32() },
         Write32 => Call::Write32 { address: a.u64(), value: a.u32(), a: a.u32(), b: a.u32() },
         Write64 => Call::Write64 { address: a.u64(), value: a.u64(), a: a.u32(), b: a.u32() },
+        HwRtBuild => Call::HwRtBuild(a.bytes().unwrap_or(&[])),
+        HwRtCopy => Call::HwRtCopy { dest: a.u64(), src: a.u64(), mode: a.u32() },
         WaitValue => Call::WaitValue { address: a.u64(), op: a.u32(), value: a.u64() },
         WaitValue64 => Call::WaitValue64 { address: a.u64(), op: a.u32(), value: a.u64() },
         QueryMark => Call::QueryMark { heap: a.u64(), a: a.u32(), b: a.u32() },

@@ -1332,6 +1332,9 @@ impl Live {
                 }
                 Call::Sync { a, b, c, d } => be.sync(a, b, c, d),
                 Call::AllocateUpload { size, alignment, address } => be.allocate_upload(size, alignment, address),
+                // Pass E (`BOXON_HW_RT=1`): the title's structure builds and copies (hwrt.rs).
+                Call::HwRtBuild(record) => be.hwrt_build(record),
+                Call::HwRtCopy { dest, src, mode } => be.hwrt_copy(dest, src, mode),
                 other => {
                     // A list call this match does not run (rule 32: was a silent `_ => {}`).
                     be.fail("list call not handled by the live path (left out)", || {

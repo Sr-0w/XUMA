@@ -22,7 +22,7 @@ pub mod runtime;
 
 pub use boxon_gpu::console;
 pub use host::HostPolicy;
-pub use registry::{HleExport, HleModule, registry};
+pub use registry::{HleExport, HleModule, exports_of, registry, set_wrapped, wrapped, wraps};
 
 /// Returns `true` when direct Vulkan (`vkback` + `umem`) is selected via `BOXON_BACKEND=vulkan`.
 pub fn is_vulkan_backend() -> bool {

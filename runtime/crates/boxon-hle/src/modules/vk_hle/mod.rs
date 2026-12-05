@@ -1,6 +1,7 @@
 //! Vulkan (`vkback` + `umem`) console API modules, active when `BOXON_BACKEND=vulkan`.
 
 pub mod d3d12x;
+pub mod xboxbvh;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]

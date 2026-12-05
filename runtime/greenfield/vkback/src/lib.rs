@@ -48,6 +48,7 @@ pub mod frec;
 pub mod slotcache;
 pub mod tick;
 mod exact;
+pub(crate) mod hwrt;
 mod texcheck;
 mod flatviews;
 mod clear;
@@ -347,6 +348,12 @@ pub struct VulkanBackend {
     // objects
     pub(crate) images: HashMap<u64, Img>,
     graveyard: Vec<Img>,
+    /// Pass E (`BOXON_HW_RT=1`): the acceleration-structure manager, made at the first build.
+    pub(crate) hwrt: Option<Box<hwrt::HwRt>>,
+    /// Pass E: the manager could not be made (said once).
+    pub(crate) hwrt_refused: bool,
+    /// Pass E: dispatches of the title's own structure builder since the start (the hybrid builder).
+    pub(crate) hwrt_builder_dispatches: u64,
     /// Objects destroyed once the timeline passes the serial (the last batch that may use them):
     /// images of destroyed resources and their views.
     retired: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>,
@@ -793,7 +800,9 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone() }, d.pool, d.family);
+            // Pass E: acceleration structures only with `BOXON_HW_RT=1` on a device umem made with them.
+            let accel = (hwrt::requested() && d.keep.as_ref().is_some_and(|m| m.has_ray_tracing())).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), accel }, d.pool, d.family);
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -822,6 +831,9 @@ impl VulkanBackend {
                 samplers,
                 images: HashMap::new(),
                 graveyard: vec![],
+                hwrt: None,
+                hwrt_refused: false,
+                hwrt_builder_dispatches: 0,
                 retired: vec![],
                 attach_cache: HashMap::new(),
                 arena: Default::default(),
@@ -1407,6 +1419,9 @@ impl VulkanBackend {
             r.retire(done);
         }
         self.exact.retire(done);
+        if let Some(h) = self.hwrt.as_mut() {
+            h.retire(&self.d, done);
+        }
         if let Some((_, r)) = self.run_ring.as_mut() {
             r.retire(done);
         }
@@ -3156,6 +3171,10 @@ impl Backend for VulkanBackend {
     }
 
     fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        // Pass E: the title's own structure builder still running (the hybrid builder): its cost.
+        if self.hwrt.is_some() && self.builders.contains(&self.rec.cur_pipeline) {
+            self.hwrt_builder_dispatches += 1;
+        }
         self.dispatch_call(Some((x, y, z)), None);
     }
 }
