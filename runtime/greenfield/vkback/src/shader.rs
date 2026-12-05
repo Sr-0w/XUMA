@@ -172,22 +172,37 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries: one translator build.
-/// Part of the shader cache's key (`cache_folder`) and the key of the warm-up list
-/// (`warm::Warm::open`), so translations made by another build are not reused (they were, keyed
-/// by the loop limit alone: the "stale translator trap" in docs/learnings/live-bridge.md). `None`
-/// if either cannot be read.
-pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Path) -> Option<String> {
+/// The library that holds dxil-spirv (the DXIL -> SPIR-V translation itself) for `probe`: on
+/// Windows `dxil-spirv-c-shared.dll` beside dxil-probe.exe, which the loader takes first (the
+/// build script copies it there, runtime/third_party/dxil-spirv). `None` elsewhere: the Unix build
+/// links it by rpath from its own build tree (tools/build-dxil-probe.sh), not beside the probe.
+pub fn probe_library(probe: &std::path::Path) -> Option<std::path::PathBuf> {
+    cfg!(windows).then(|| probe.with_file_name("dxil-spirv-c-shared.dll"))
+}
+
+/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries and of dxil-spirv's library
+/// beside the probe ([`probe_library`]): one translator build. Part of the shader cache's key
+/// (`cache_folder`) and the key of the warm-up list (`warm::Warm::open`), so translations made by
+/// another build are not reused (they were, keyed by the loop limit alone: the "stale translator
+/// trap" in docs/learnings/live-bridge.md). The library holds the translation: until 2026-12-05 a
+/// rebuilt `dxil-spirv-c-shared.dll` (the SignedZeroInfNanPreserve fix) kept the key, so the cache
+/// served SPIR-V of the old one. `Err` names what cannot be read; a missing library is refused, not
+/// skipped (a key without it would let two translations share a cache).
+pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Path) -> Result<String, String> {
     let mut h = blake3::Hasher::new();
     for p in [translate_dir, probe] {
-        h.update(&std::fs::read(p).ok()?);
+        h.update(&std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?);
     }
-    Some(h.finalize().to_hex()[..16].to_owned())
+    if let Some(lib) = probe_library(probe) {
+        let bytes = std::fs::read(&lib).map_err(|e| format!("{}: {e} (dxil-spirv's library, which holds the translation, must be beside dxil-probe: runtime/third_party/dxil-spirv/build-dxil-probe.bat installs both)", lib.display()))?;
+        h.update(&bytes);
+    }
+    Ok(h.finalize().to_hex()[..16].to_owned())
 }
 
 /// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
 /// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
-/// and of the two tool binaries (`tools_fingerprint`). Also: the tools' build, for the log. It
+/// and of the two tool binaries and dxil-spirv's library (`tools_fingerprint`). Also: the tools' build, for the log. It
 /// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
 /// a folder of files until 2026-11-28, hence the function's name.
 ///
@@ -207,7 +222,7 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// before it). There is no key to fall back on that would not share a folder between translators,
 /// so the callers refuse to start.
 pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, String), String> {
-    let build = tools_fingerprint(translate_dir, probe).ok_or_else(|| format!("{} or {} cannot be read", translate_dir.display(), probe.display()))?;
+    let build = tools_fingerprint(translate_dir, probe)?;
     let o = Command::new(translate_dir).arg("--fingerprint").output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
     let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
