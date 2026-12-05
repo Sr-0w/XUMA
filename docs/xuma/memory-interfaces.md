@@ -26,13 +26,16 @@ architecture). Today all of them live in the `umem` crate (the future `xuma-memo
   knows its information is stale when they differ.
 
 ## 2. Transition stream (`ledger::Transition`), stable
-`Transition { seq, stream, addr, number, backing, gen, kind: Shown | Hidden }`; `stream` is the title's
-event stream position at the change (events sent to the renderer so far, boxon-gpu-vk
-`record::stream_position`): work from events after it sees the change, the renderer acts on it when its
-event processing reaches that position (M2), in `seq` order, kept once a
-consumer called `watch_transitions()`, drained with `take_transitions()`. **One consumer**: the
-derived-object registry (4), which fans out to its subscribers. Budget accounting (5) does not use
-the stream for pages (the ledger knows pages); it accounts allocations at their sources.
+`Transition { seq, stream, addr, number, backing, gen, kind: Shown | Hidden | Freed }`, in `seq` order,
+kept once a consumer called `watch_transitions()` (stopped by `unwatch_transitions()`, e.g. after a
+device loss), drained with `take_transitions()`. `last_seq()` reads the last `seq` without the lock (a
+consumer that saw it has nothing new). `Freed`: the title freed a page an address still shows (its owner
+changed; the page recycler maps it elsewhere before unmapping it here), one transition per view.
+**Stream position**: `stream` = S counts the events the title had sent when the change happened
+(events are numbered 0..S); the change applies to work from event S on, and work from events below S
+was issued before it (`ledger::stream_position()` is the current count). **One consumer**: the
+derived-object registry (4), which fans out to its subscribers. Budget accounting (5) does not use the
+stream for pages (the ledger knows pages); it accounts allocations at their sources.
 
 ## 3. GPU work states (`umem/src/inflight.rs`)
 `note(addr, len)` when the renderer sets up an access for recorded work; `seal(serial)` at

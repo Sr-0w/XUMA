@@ -861,7 +861,10 @@ impl VulkanBackend {
         if self.hwrt.as_ref().is_none_or(|h| h.dest_registration(dest).is_some()) {
             return;
         }
-        let id = self.derived_register(umem::derived::Kind::RtStructure, &[(dest, span)], crate::derived::Owner::RtStructure(dest), false);
+        // `span` is the build's size bound, above what the title maps for the structure (vk149: 16 builds
+        // over partly unmapped destinations): pages showing nothing are holes, and a page appearing there
+        // later invalidates the structure like any other change.
+        let id = self.derived_register(umem::derived::Kind::RtStructure, &[(dest, span)], crate::derived::Owner::RtStructure(dest), true);
         if let Some(h) = self.hwrt.as_mut() {
             h.set_dest_registration(dest, id, span);
         }
