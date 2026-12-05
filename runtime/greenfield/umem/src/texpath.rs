@@ -182,7 +182,7 @@ impl State {
             self.ds.push((started.saturating_sub(enqueued).min(u32::MAX as u64) as u32, done.saturating_sub(started).min(u32::MAX as u64) as u32));
         }
         self.ds_bytes += bytes;
-        let mut mark = |m: &mut HashMap<u64, PageTimes>, key: u64| {
+        let mark = |m: &mut HashMap<u64, PageTimes>, key: u64| {
             if m.len() >= TABLE_MOST {
                 m.clear();
             }
@@ -204,7 +204,8 @@ impl State {
             Some(&i) => i,
             None => {
                 let now = now_us();
-                self.texs.push(Tex { id, made: now, episode: self.episode(now), ..Tex::default() });
+                let episode = self.episode(now);
+                self.texs.push(Tex { id, made: now, episode, ..Tex::default() });
                 self.live.insert(id, self.texs.len() - 1);
                 self.texs.len() - 1
             }
