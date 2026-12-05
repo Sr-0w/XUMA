@@ -50,7 +50,17 @@ Open on XMem: the pools registered for collection (the list at 0x71b6420) and wh
 addresses (vk136-vk140) lie in them; which pages the title's pools take (the linear pool view at
 0xe5d910000 in vk138's crash note).
 
-## 2. CopyPageMappings, DirectStorage, Present
+## 2. The byte-code program fix-up (FUN_145360920), found by E1 (vk146)
+
+**Verified (static + run):** after DirectStorage writes a program resource, FUN_145360920 rewrites in
+place the opcode byte of every program word (`word >> 24`) through a translation function
+(FUN_145360ad0: file opcode -> run-time handler index, a table built when the handlers register) and
+remaps u16 operand indices (FUN_145360cf0). FUN_145141100 dispatches on that byte. A program whose
+words are not fixed up dispatches raw file opcodes to the wrong handlers (corruption G at `+0x5145304`,
+vk138/vk140/vk145). The title runs the fix-up once, after its load completes: **it relies on the
+completion signal meaning the bytes are in memory** (C3, DirectStorage status; M3 enforces it).
+
+## 3. CopyPageMappings, DirectStorage, Present
 
 Not established yet (next): the source resolution time of CopyPageMappings, the title's
 DirectStorage ordering assumptions (status use, overlapping destinations, entry reuse), and the
