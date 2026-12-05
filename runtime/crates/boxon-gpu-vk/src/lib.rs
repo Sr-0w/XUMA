@@ -22,6 +22,7 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
+pub mod hwrt;
 pub mod frame;
 #[cfg(windows)]
 mod sections;
