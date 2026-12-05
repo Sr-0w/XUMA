@@ -281,6 +281,11 @@ pub(crate) fn sync_heaps() {
             wait.append(&mut part.wait);
             if !part.loose.is_empty() {
                 census(&part.loose);
+                // Pass B step 3 (`BOXON_DIRECT_SKIP=1`): a heap slot that now names a view-table entry
+                // the shaders read directly is not sent (vkback would leave it out anyway).
+                if direct_skip() {
+                    part.loose.retain(|&(_, _, w)| !direct_entry(w));
+                }
                 loose_chunks.push(part.loose);
             }
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
@@ -319,6 +324,20 @@ pub(crate) fn sync_heaps() {
 static CENSUS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 const CENSUS_NAMES: [&str; 11] = ["none", "constant", "placed", "-", "table", "-", "-", "-", "-", "-", "-"];
+
+/// Pass B step 2/3 (vkback `direct_skip`): both switches.
+fn direct_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        boxon_core::env::var_os("BOXON_DIRECT_DESC").is_some_and(|v| v == "1") && boxon_core::env::var_os("BOXON_DIRECT_SKIP").is_some_and(|v| v == "1")
+    })
+}
+
+/// A record the shaders reach directly: tag, kind 0 (view-table entry) inside the virtual range
+/// (vkshader `heap_index`, vkback `direct_entry`).
+fn direct_entry(w: [u32; 3]) -> bool {
+    w[0] == crate::descriptor::VIEW_TAG && w[2] >> super::views::KIND_SHIFT == 0 && w[1] < boxon_vkshader::emit::VIEW_ENTRIES
+}
 
 fn census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

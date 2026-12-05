@@ -99,3 +99,6 @@ before a game run.
 * No translation change: A/B against step 1 on the same pipeline cache.
 * Left for step 3: the PE side still compares heap pages and sends those slots (9.6 ms/frame of
   its sync); PLACED views (largest share) still per slot (by address with a GPU shape table).
+* Step 3 (part, PE): with `BOXON_DIRECT_SKIP=1` the heap sync no longer sends slots whose record
+  names a directly read view-table entry (`descriptor/sync.rs`); in-list reads are still sent (they
+  drive the hooks). The page comparison itself goes only when every kind is read directly.
