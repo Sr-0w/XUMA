@@ -22,6 +22,19 @@ route is **a second backend behind the existing IR and lowering** (retarget the 
 module, not redesign the IR), **compute shaders first**, **started at pass H**, unless one of the
 triggers in section 7 fires earlier. The full recommendation is in section 7.
 
+**Update (same day, section 8, lowering performance):** the lead asked whether dropping DXIL lets us
+*redesign the lowering* (architecture C) and remove a significant part of the x2.2. Answer: **yes,
+the x2.2 can be reduced substantially, but by the lowering redesign, not by the format.** Per-lane
+guards as selects, SGPR pressure, in-shader address checks and the legacy-multiply expansion are
+the measurable sources; most of them can be removed in any output IR. Theoretical potential of C on
+the heavy non-RT compute shaders: host/console instruction ratio from ~2.0 (corrected for RDNA3
+`s_delay_alu`) to **~1.2-1.5 (estimate, not demonstrated)**. Two earlier statements are corrected:
+title loads are *not* split per dword in the final ISA (the driver merges them: 4.3), and the
+profile's RGA numbers were compiled at wave64 while those programs run at wave32 (section 8.1).
+Revised recommendation (8.7): skip B as a separate step; run an **offline A / A+ / C PoC now**
+(no bake, no game run); if it meets its thresholds, implement C (new lowering + SPIR-V backend
+together, compute first) **between pass E's closure and pass F's acceptance**, not at the end of H.
+
 ---
 
 ## 1. Audit of the existing chain
@@ -227,11 +240,11 @@ Attribution of the overhead (**estimate**, from the classes above and the loweri
 * **Waits and vector memory** (`s_waitcnt` x3-5, vmem 1.1-1.8x on the top 5, up to 4.8x on
   e8c96235): partly descriptor reads (pass B changes it), partly **title loads split per dword**:
   `opt::WIDE` is off by default (`opt.rs:56-70`; "the driver joins the loads" was measured on another
-  driver) and the wide-root patch disables dxil-spirv's vectorized path (`xuma.patch:177`). This is
-  the one large class where the **DXIL chain itself** plausibly costs ISA. In SPIR-V a console
-  `global_load_dwordx4` becomes one aligned `uvec4` load from one 64-bit pointer. It can also be
-  attacked inside the DXIL chain (turn `WIDE` on, extend the patch). **(estimate)** 0-10 % of
-  instructions on memory-heavy shaders, more in latency (fewer waits) than in count.
+  driver) and the wide-root patch disables dxil-spirv's vectorized path (`xuma.patch:177`).
+  **Correction (section 8.2, measured):** the final ISA does *not* keep them split: the AMD
+  compiler merges adjacent dwords (f22a76fc: console 5 `global_load_dwordx4`, host 55
+  `global_load_b128`; 82a2ad6d: 363 `buffer_load_dwordx4` vs 220 `b128` + 48 `b96` + 32 `b64`). The
+  vmem excess is elsewhere (descriptor fetches, extra checks). The DXIL chain costs little here.
 * **Format-specific small wins** with direct SPIR-V: `FMid3AMD` for `v_med3`, native float LDS
   min/max, clustered/rotate/swizzle subgroup ops for DPP and permlane, exact cache-control
   semantics. **(estimate)** a few percent on the shaders that use them, 0 elsewhere.
@@ -375,6 +388,9 @@ equal GPU time and the planned removal of dxil-spirv for all stages accepted as 
 
 ## 7. Recommendation
 
+> Revised by section 8.7 (lowering redesign C). This section stays as the answer for B, i.e. a
+> format change with the lowering kept as it is.
+
 **Do it later, under conditions. Do not do it now. Do not redesign the IR.**
 
 Reasons:
@@ -412,6 +428,351 @@ guards, `WIDE` loads) in the IR/lowering where both chains benefit.
 Then: compute-only PoC on the six shaders of 5.3, judged by the thresholds of 5.4; if met, migrate
 CS -> MS -> VS -> PS behind one fingerprint switch, one re-bake per family, and delete the DXIL path
 when the last family passes STRICT and the console comparison.
+
+## 8. Lowering performance: A vs B vs C (follow-up, 2026-12-05)
+
+* **A**: RDNA2 -> IR -> current lowering -> DXIL -> dxil-spirv -> SPIR-V (today).
+* **B**: RDNA2 -> IR -> current lowering -> SPIR-V (sections 1-7).
+* **C**: RDNA2 -> IR -> lowering redesigned for Vulkan on RDNA -> SPIR-V.
+* **A+** (control, added here): A with the format-independent parts of C. It separates what the
+  *format* gives from what the *lowering* gives.
+
+Data: RGA gfx1101 ISA and console GFX10 disassembly of the profile's top compute shaders (scratchpad
+`xlc/rga`, `xlc/con`), driver statistics from `vk-xlcost` at the run's subgroup size
+(`xlc/host.tsv`), counted offline with two small scripts (scratchpad `study/hist.py`,
+`study/legacy.py`). Only aggregate counts are reported (no title code). Code at `1630b610`.
+
+### 8.1 Measurement caveats to fix first
+
+1. **Wave size.** The nine shaders examined are console **wave32** programs (`wave64=false` in the
+   disassembly header, except c4183d3c), and the run makes them with `requiredSubgroupSize = 32`
+   (`host.tsv` column `subgroup`, `pipejob.rs:80-103`). RGA compiled their SPIR-V **without** a
+   subgroup size, i.e. at wave64. The host's `s_*_b64`, `saveexec_b64` and the SGPR spill traffic
+   in the profile's table are therefore inflated relative to the run. The 2.22 ratio is an upper
+   bound. A fair ISA comparison needs a wave32 compile (RGA with a pipeline-state file carrying the
+   subgroup size, **to verify that RGA honours it**, or the driver's own statistics only).
+2. **RDNA3 `s_delay_alu`.** RDNA3 emits `s_delay_alu` dependency hints that RDNA2 code does not
+   have. They are counted as instructions but are not translation overhead. On a5dcdb5a, scheduling
+   and no-op instructions are 452 on the console vs 5,143 on the host. Without them the
+   host/console ratio is **2.06**, not 2.28.
+
+### 8.2 Overhead sources, one by one
+
+Table of the measured excess (host - console, RGA wave64, so some scalar counts are upper bounds):
+
+| shader | console | host | `v_cndmask` | `v_cmp*` | SALU mask ops (`s_*` incl. b64) | waits | `v_readlane`/`v_writelane` | `v_readfirstlane` | VGPR c->h (driver, wave32) | SGPR c->h |
+|---|---|---|---|---|---|---|---|---|---|---|
+| f22a76fc | 3934 | 9157 | 230->875 | 352->790 | 652->1611 | 174->937 | 2->12 | 2->3 | 71->107 | 47->86 |
+| 6d7fe774 | 9416 | 20104 | 423->1578 | 706->1410 | 1534->3247 | 520->1941 | 4->408 | 83->41 | 86->124 | 92->107 |
+| 2dc364df | 1901 | 4290 | 96->502 | 89->328 | 172->534 | 95->440 | 0->0 | 3->5 | 64->95 | 82->94 |
+| a5dcdb5a | 19576 | 44584 | 644->5857 | 959->3324 | 2695->7062 | 1236->4856 | 190->2035 | 92->106 | 146->216 | 105->107 |
+| a47d0bb7 | 18233 | 38753 | 597->3508 | 833->3236 | 2453->6408 | 1189->4568 | 14->1024 | 68->102 | 128->156 | 96->107 |
+
+Console registers are the highest register index referenced in the disassembly, plus one. Host
+registers are `numUsedVgprs/Sgprs` from the real driver at wave32. 107 is the ceiling.
+
+Each source below is described with (1) why it exists, (2) whether it is intrinsic to translating
+machine code or inherited from DXIL, (3) whether another IR or a dedicated SPIR-V lowering removes
+it, (4) whether it is achievable in A, and (5) the gain.
+
+**S1. Legacy multiplies (`v_mul_legacy_f32`, `v_mac/fma_legacy_f32`).**
+(1) The console multiplies with the DX9 rule 0 x anything = 0 (2,763 in a5dcdb5a, 2,756 in
+a47d0bb7, 282 in 2dc364df). `legacy_mul` (`lower.rs:4848-4880`) emits a multiply plus, unless
+range facts prove it unnecessary (`bounded`, a finite non-zero constant, `a == b`), a min of
+absolute values, a compare and a select: 2-3 extra instructions each. `legacy_fmad`
+(`lower.rs:4898-4919`) emits a fused multiply-add plus two compares, an or, an add and a select.
+(2) Intrinsic. The operation exists on RDNA3 (`v_mul_dx9_zero_f32`), but **neither DXIL nor SPIR-V
+(core, KHR, or any `SPV_AMD_*` we know) can express it**, and the AMD compiler does not recognise
+the select pattern: 0 `dx9`/`legacy` instructions in every host ISA examined (measured).
+(3) No IR removes it by itself. A dedicated lowering can **prove more products exact**: the rule
+only matters when one factor is 0 and the other infinite or NaN. A forward finiteness analysis
+(values from unorm/snorm formats, `saturate`/clamp/`med3` with finite bounds, sin/cos, finite
+constants, `v_rcp` of a value proven non-zero...) extends today's local `bounded` check (12 bits of
+range). 17-19 % of these multiplies have a scalar operand (measured: 472 of 2,763; 535 of 2,756);
+there the zero test is uniform and can be hoisted to scalar code. Only 2-3 % sit in `pow`
+expansions (log -> multiply -> exp, measured), so idiom matching helps little.
+(4) Yes, entirely: the analysis is on our IR.
+(5) a5dcdb5a/a47d0bb7: ~5.5-8.3k instructions each, 22-33 % of their excess. **(estimate)** A
+finiteness analysis may prove 30-60 % of them, saving 2-5k each. The remainder is irreducible
+without driver support. A request to AMD for an extended instruction, or an LLPC pattern for the
+select form, is the only route to zero. That is outside our control and **outside SPIR-V-vs-DXIL**.
+
+**S2. Per-lane guards as selects (EXEC emulation).**
+(1) `structure.rs` gives each vector instruction a guard where it cannot prove that EXEC holds.
+`write_placed` (`lower.rs:5529-5547`) then lowers a guarded VGPR write to
+`select(guard, new, old)`, tagged `Tag::Guard`, which costs one `v_cndmask` per written dword. It
+keeps the old value live (VGPR pressure), and the guard boolean live (a lane mask: SGPR pressure).
+Only stores, atomics and side-effecting ops use real branches (`begin_guarded`, `lower.rs:5632`,
+25 call sites). On the console, EXEC masks the write for free.
+(2) Intrinsic in part: host lanes outside the console EXEC must not change. The *form*, a select
+per instruction, is ours. Neither DXIL nor dxil-spirv imposes it.
+(3) **Yes: region-based EXEC.** Group the runs of vector instructions under the same guard into one
+`if (guard) { ... }` region. The phi at the join is then lowered by the AMD compiler to an
+EXEC-masked write into the same register (no `v_cndmask` once coalesced), exactly what the console
+does with `s_and_saveexec` / restore. shadPS4 does this at the CFG level (`control_flow_graph.cpp`:
+`is_open_scope`/`is_close_scope` on `s_and_saveexec`, `v_cmpx`, EXEC restores;
+`SplitDivergenceScopes` makes each scope a block entered on `Execnz`). Our proof-based guard
+elimination stays; only the emission changes. Cost: more blocks, so structured CF and reconvergence
+must be right (S5).
+(4) Achievable in A as plain `if` blocks, but then the region shape goes through dxil-spirv's
+structurizer, and the new CFG shapes are exactly the kind that already hit its untested paths
+(`9b506ef7`). Cleaner in C, where we write the merge blocks.
+(5) `v_cndmask` excess not explained by S1: a5dcdb5a ~2.4k, 6d7fe774 ~1.1k, f22a76fc ~0.5k,
+a47d0bb7 ~0.1k, 2dc364df ~0.1k. Plus the compares and mask combinations that build guards (part
+of the `v_cmp` and SALU excess). **(estimate)** 60-90 % of that removable. Also lower VGPR pressure,
+because old values no longer stay live across guarded writes.
+
+**S3. SGPR pressure and SGPR spills to VGPR lanes.**
+(1) The driver reports 107 SGPRs (the ceiling) for 6 of the 9 shaders at wave32 (a seventh at 106). In the wave64 RGA
+compile, `v_writelane`/`v_readlane` (the LLVM AMDGPU spill of SGPRs into VGPR lanes) go from 190 to
+2,035 on a5dcdb5a and from 14 to 1,024 on a47d0bb7. The console fits in 105/96 SGPRs without
+them. The sources are live lane masks (guards, compare results kept for later guards, EXEC copies
+turned into booleans), 64-bit address and descriptor values, and the in-shader address checks (S6).
+(2) Ours: a consequence of S2/S6 and of how many booleans the structurisation keeps live.
+(3) Removing select-guards (S2) and the checks (S6) removes most live masks. In wave32 every mask is
+one SGPR, not two: C must compile and measure at the run's wave size. No IR-level "SGPR" annotation
+exists in SPIR-V or DXIL. The pressure can only be reduced by having fewer live uniform values.
+(4) Yes.
+(5) **(estimate)** Most of the lane-transfer excess (1-2k instructions on the two heaviest; at
+wave32 the measured number is unknown, see 8.1), plus the latency of spill traffic in loops.
+
+**S4. `v_readfirstlane` and waterfalls.**
+(1) Measured: **not** a major source. Host and console counts are close (a5dcdb5a 106 vs 92,
+a47d0bb7 102 vs 68, 6d7fe774 41 vs 83, e8c96235 168 vs 155). The console's own waterfall loops are
+recognised and lowered to per-lane (`NonUniform`) handles (`lower.rs:8524-8528`, 10210-10218,
+`resource::Waterfall`). `v_readfirstlane` lowers to `WaveReadLaneFirst`, or with a guard to ballot +
+two `firstbitlow` + `WaveReadLaneAt` (`lower.rs:5969-5994`). The two-host-wave exchange machinery
+(`lower.rs:10229-10287`) is not used on AMD (`set_host_max_wave(64)`, `lower.rs:1574`).
+(2)-(4) The guarded form could use `OpGroupNonUniformBroadcastFirst` inside the guard region (C, S2)
+instead of the ballot sequence. Same in DXIL with a region.
+(5) Small: tens of instructions per shader **(estimate)**. The "lane r/w" column in
+`profile-2026-12-04.md` is dominated by S3's spills, not by waterfalls.
+
+**S5. Uniformity loss at joins (scalar values that become per-lane).**
+(1) The structuriser turns the console's EXEC-based branches (`s_cbranch_execz`, `s_and_saveexec`)
+into per-lane branches on the lane's own bit (`structure.rs:1-16`). For the AMD compiler's
+uniformity analysis, a phi after a divergent branch is divergent. So a console SGPR value joined
+there (a descriptor index, a loop counter, a base address) becomes a VGPR value. It then gets
+`v_readfirstlane` before each scalar use, or a waterfall if used as a descriptor index without
+proof. The translator has its own uniformity analysis (`lane_uniform`, `lower.rs:964-1066`), but
+uses it only for the two-host-wave case (`lower.rs:2227`).
+(2) Ours: the console knows these values are uniform (they live in SGPRs). We drop that fact.
+(3) **Yes, and this is where C differs most.** On AMD, compute runs at the console's wave size
+(`pipejob.rs:80-103`), so **one host wave is exactly one console wave** for compute when the group
+size is a multiple of it (to make it a guarantee: `REQUIRE_FULL_SUBGROUPS`, not set today). The
+console's wave-level control flow is then valid host control flow. A console `s_cbranch_execz`
+becomes a **uniform** branch on `OpGroupNonUniformAny(lane_bit)`, whose result the compiler knows
+is uniform, with the per-lane region (S2) inside. Every SGPR value then stays in uniform control
+flow and therefore scalar. Where a join is still divergent, a console SGPR value can be re-asserted
+uniform with `OpGroupNonUniformBroadcastFirst` (exact: the console guarantees one value per wave).
+Supporting tools: `SPV_KHR_maximal_reconvergence` (enabled when present, `umem/src/lib.rs:815`),
+`VK_KHR_shader_subgroup_uniform_control_flow`. The SPIR-V `Uniform`/`UniformId` decoration exists,
+but whether the AMD compiler uses it is **unknown (to test in the PoC)**. Pixel shaders: host waves
+hold different pixels than console waves, so this applies only where the value is uniform by
+construction (constants, SCC branches). Today's per-lane form stays there.
+(4) Achievable in A (`WaveActiveAnyTrue`, `WaveReadLaneFirst`), but the wave-level branch structure
+must survive dxil-spirv's restructuring. C makes it explicit.
+(5) Hard to count from ISA alone: it shows up inside S3, the SALU and waits columns, and VGPR
+counts. **(estimate)** Part of the VGPR excess (a5dcdb5a 146->216) and most SGPR-to-VGPR traffic
+come back. Demonstrable only by the PoC.
+
+**S6. Address checks and diagnostics inside production shaders.**
+(1) Each by-address access (or run of loads) goes through `memory` (`lower.rs:3800-3890`): masks
+the high bits, compares with the window end, applies two selects, then runs a per-lane branch
+(`begin_guarded(past)`) holding two atomics and two stores that count past-the-window addresses
+per shader (`FLAT_PAST`, `FLAT_PAST_TABLE`). With `BOXON_PAGE_USAGE=1` it also marks pages. That is
+~6 ALU, one divergent branch (saveexec + exec restore) and two extra live values per access or run.
+(2) Ours (a rule 5/32 run-time check). ARCHITECTURE.md section 5 says "diagnostics are switches
+outside production shaders".
+(3)-(4) Remove from production translations in A as well as in C. Unbound pages already read 0
+through the sparse window (`feasibility.md`). The check becomes a STRICT/diagnostic translation
+switch.
+(5) **(estimate)** f22a76fc/6d7fe774 (by-address walkers; most of their loads are lifted away by
+pass E, the rest keep it): ~5-10 % of instructions on by-address-heavy shaders; fewer branches and
+live SGPRs.
+
+**S7. Waits (`s_waitcnt`) x3-5.**
+(1) More memory instructions in flight (S6 stores, descriptor fetches), and guard branches that
+break load clauses: the compiler waits before every branch region that uses a loaded value.
+(2)-(4) Consequence of S2/S6 and the descriptor path (pass B). Not format-specific.
+(5) **(estimate)** 30-50 % of the excess with S2 and S6 fixed. Matters more for time than for count.
+
+**S8. Loads and vector memory.**
+(1) `raw_dwords` (`lower.rs:7316-7338`) issues one call per dword unless `opt::WIDE` is on
+(`opt.rs:56-70`, off by default), and the wide-root patch disables dxil-spirv's vectorized
+access (`xuma.patch:177`).
+(2)-(5) **Measured: the final ISA merges them** (section 4.3 correction: hosts have *more*
+`b128` loads than consoles have `x4`). With PhysicalStorageBuffer pointers, C would emit one
+`Aligned` `uvec4` load per console x4 load (`OpLoad ... Aligned 4`, `Nontemporal` for `slc`). This
+removes a dependency on the compiler's merging but **no measured instruction gain**. Remaining vmem
+excess (e8c96235: 334 vs 69) is descriptor fetches. Pass B addresses that, not the format.
+
+**S9. Float semantics spelt out.**
+(1) `max_min` (`lower.rs:4618-4636`: -0 < +0, off on RDNA hosts via `rdna::MAX_MIN`), `med3`
+(`lower.rs:4755`), `fract`, `trig_turns`, LDS float min/max as a CAS loop (`lower.rs:6404-6430`,
+"DXIL has no float atomics on group-shared memory"), `ftz` (`lower.rs:4882`, 3 call sites; console
+MODE not modelled).
+(2) Mostly intrinsic. The LDS float atomics and `med3` spellings are DXIL-inherited.
+(3) C/SPIR-V: `FMid3AMD`/`FMin3AMD`/`FMax3AMD` (`SPV_AMD_shader_trinary_minmax`), float LDS
+min/max (`VK_EXT_shader_atomic_float2`, if its NaN/-0 rules match RDNA2: test with the existing
+`valu_tests` cases), per-entry denorm/rounding modes (`SPV_KHR_float_controls`:
+`DenormPreserve`/`DenormFlushToZero`/`RoundingModeRTE`, `float_controls2`) instead of `ftz` code.
+(4) No for these three. DXIL has only a coarse fp32 denorm mode.
+(5) Small on the measured shaders (med3 58 per heavy shader, max/min ~290 now native). Larger only
+on LDS-atomic-heavy passes **(estimate: <2 % overall)**.
+
+**S10. 16-bit and packed math.** None of the measured heavy shaders uses `v_pk_*` (0 on console and
+host). f16 instructions are few, except 6d7fe774's 171 host conversions (the software node test's
+half-precision node fields, gone where pass E lifts the loop). Native `Float16`/`Int16` in C is
+possible and as possible in A (SM 6.2 types). No measurable gain on today's top list.
+
+**S11. MAD/FMA.** FMA counts are at parity (a5dcdb5a 2,535 console vs 2,671 host;
+`FMad` -> `GLSL.std.450 Fma`). No gain.
+
+**S12. Descriptor transformations.** Descriptor index math, raw twins, slot strides
+(`heap_index`, `raw_twin`, `slot_stride`, `lower.rs:8620-9100`) and the per-type binding emulation
+(`layout.rs:20-28`). Pass B already moves this to direct record reads. C adds the option of one heap
+(`VK_EXT_descriptor_heap` / `SPV_EXT_descriptor_heap`, untyped heap indexing, **availability on this
+driver to verify**), which removes the per-type binding fan-out. Gain unknown until pass B's final
+form is measured.
+
+### 8.3 Registers and occupancy
+
+Waves per SIMD, wave32, from register counts only (**assumption**: RDNA2 1,024 VGPRs per lane slot
+per SIMD with granule 8; RDNA3 gfx1101 1,536 with granule 24; cap 16; LDS and barriers ignored):
+
+| shader | console VGPR -> waves | host VGPR -> waves |
+|---|---|---|
+| f22a76fc | 71 -> 14 | 107 -> 12 |
+| 6d7fe774 | 86 -> 11 | 124 -> 10 |
+| 2dc364df | 64 -> 16 | 95 -> 16 |
+| a5dcdb5a | 146 -> 6 | 216 -> 7 |
+| a47d0bb7 | 128 -> 8 | 156 -> 9 |
+| e8c96235 | 60 -> 16 | 168 -> 9 |
+
+RDNA3's larger register file absorbs most of the VGPR growth. Occupancy is a real loss only on some
+programs (e8c96235 16 -> 9). **Instruction count and latency (S1, S2, S3, S6, S7) matter more than
+occupancy** for the heavy list. SGPRs at the 107 ceiling (S3) are the register problem that
+matters.
+
+### 8.4 What shadPS4 and Mesa ACO do, and what fits
+
+* **shadPS4** ([shader_recompiler](https://github.com/shadps4-emu/shadPS4/tree/main/src/shader_recompiler)):
+  EXEC scopes become CFG regions (`frontend/control_flow_graph.cpp`: `MakeCondition` maps
+  `s_cbranch_execz/execnz` and `v_cmpx` to `Condition::Execz/Execnz`; `IgnoresExecMask` exempts
+  SALU, SMEM, `v_readlane`/`v_writelane`/`v_readfirstlane`; `SplitDivergenceScopes` turns
+  `s_and_saveexec` ... EXEC-restore scopes into a block entered on `Execnz`). Goto elimination to
+  structured CF (`frontend/structured_control_flow.cpp`: `GotoPass`, `EliminateAsConditional`,
+  `EliminateAsLoop`). IR passes in `ir/passes/` include `ssa_rewrite_pass.cpp`,
+  `readlane_elimination_pass.cpp` (resolves `ReadLane` of a constant lane through `WriteLane`
+  chains and phis), `inverse_ballot_elimination_pass.cpp`, `lower_wave64_pass.cpp`,
+  `resource_discover_pass.cpp`/`resource_patching_pass.cpp` (V#/T# tracking), and
+  `lower_buffer_format_to_raw.cpp`. Backend: SPIR-V through Sirit.
+  **Fits:** region-based EXEC (S2), scalar instructions kept outside EXEC regions, readlane/writelane
+  forwarding (relevant to wave.rs-type code), goto elimination as the structurizer technique.
+  **Does not fit as is:** its EXEC model relies on compiler idioms. Ours proves guards
+  (`structure.rs`), which is stronger and stays.
+* **Mesa ACO** (`src/amd/compiler/`, with NIR's `src/compiler/nir/nir_divergence_analysis.c`):
+  every SSA value has a divergence bit from NIR's analysis, and instruction selection
+  (`aco_instruction_selection*.cpp`) puts uniform values in SGPRs (`RegType::sgpr`) and divergent
+  ones in VGPRs. Booleans are lane masks in SGPRs, with dedicated phi lowering
+  (`aco_lower_phis.cpp`). Uniform control flow is tracked separately from divergent control flow,
+  and divergent `if`s are lowered with EXEC save/restore. Non-uniform descriptor access becomes
+  waterfall loops in NIR (`nir_lower_non_uniform_access`) only where the index is divergent. SGPR
+  spills go to VGPR lanes (`aco_spill.cpp`), the same mechanism as the LLVM AMDGPU `v_writelane`
+  spills we see. ACO is not the AMD Windows driver's compiler, but the AMD Windows driver's LLVM
+  backend works on the same model (a uniformity analysis decides SGPR vs VGPR).
+  **Fits:** the lesson that uniformity must be *visible in the control flow* the compiler sees (S5).
+  The compiler re-derives it, so a uniform value behind a divergent join is lost whatever the IR.
+  So C must hand the driver uniform branches where the console had them.
+
+### 8.5 Potential of C, separated by evidence level
+
+a5dcdb5a, as the example of the heavy non-RT compute family. Host 44,584 vs console 19,576.
+Excluding `s_delay_alu`/no-ops: 39,441 vs 19,124, ratio 2.06.
+
+| Source | Excess (host - console) | C removes | Evidence |
+|---|---|---|---|
+| S1 legacy multiplies | ~5.5-8.3k | 2-5k (finiteness proofs) | count demonstrable; removal estimate |
+| S2 select guards (+ guard compares/mask ops) | ~3-5k | 60-90 % | estimate |
+| S3 SGPR spills to VGPR lanes | ~1.8k (wave64 compile) | 50-100 % | wave32 value unknown |
+| S6 in-shader checks | part of SALU/VALU/branches | ~all | code demonstrable; count estimate |
+| S7 waits | ~3.6k | 30-50 % | estimate |
+| SALU/VALU rest (addresses, descriptor math, mask algebra) | ~4-6k | 20-50 % | estimate |
+
+Theoretical result **(estimate)**: about 9-18k of the ~20k excess removable, i.e. **ratio 2.06 ->
+~1.1-1.6, central ~1.3-1.5**. a47d0bb7 is similar (S1-dominated). f22a76fc/6d7fe774 are BVH walkers
+whose traversal is replaced by pass E's lifting. Their post-lift form must be re-measured before
+estimating. **Time** **(estimate)**: instruction reduction translates into time only on ALU-bound
+dispatches. If C reduced non-RT compute dispatch time by 15-35 %, that would be ~6-15 ms/frame of
+the ~40-50 ms of non-RT compute in `profile-2026-12-04.md`. **Nothing of this is demonstrated.**
+What is demonstrated: the counts in 8.2, that loads are already merged (S8), that waterfalls are not
+the issue (S4), the SGPR ceiling (S3), and that no SPIR-V route to `v_mul_dx9_zero` exists today
+(S1).
+
+Share of C's gain that needs SPIR-V rather than DXIL **(estimate)**: S1, S2, S3, S6, S7 and most of
+S5 are format-independent (A+ can have them). SPIR-V-only: trinary min/max, float LDS atomics,
+float controls, clustered/AMD subgroup ops, explicit merge/reconvergence control, a single
+descriptor heap. That is a few percent of instructions, plus **robustness of the region-based CF**,
+which A+ would push through dxil-spirv's structurizer.
+
+### 8.6 Comparative PoC: A / A+ / C (offline first)
+
+Scope: compute only. Shaders: a5dcdb5a, a47d0bb7 (S1/S2/S3-heavy), 2dc364df (image-heavy),
+e8c96235 (occupancy and descriptor-fetch case), c4183d3c (wave64 console program), and the **lifted**
+forms of f22a76fc and 6d7fe774 (pass E). No bake: only these shaders, compiled offline.
+
+Variants:
+* **A**: today's translation.
+* **A+**: today's chain with (i) region-based guards, (ii) wave-level uniform branches +
+  `WaveReadLaneFirst` re-assertion, (iii) no in-shader address checks, (iv) the finiteness analysis
+  for legacy multiplies. This is the lowering redesign emitted as DXIL.
+* **C**: the same lowering emitted directly as SPIR-V (minimal compute writer + structurizer for
+  the PoC's shapes), plus the SPIR-V-only items of S9.
+
+Measurements and decision criteria:
+1. **Validity**: `spirv-val` clean; `layout::check_spirv`; driver compile through `vk-xlcost`.
+2. **Functional equivalence**: bit-exact outputs of A vs A+ vs C on a Vulkan harness. This uses
+   `valu_tests`/`wave64_tests` programs first, then the PoC shaders on captured inputs
+   (`vk-replay`); any difference is investigated before counting gains.
+3. **ISA at the run's wave size** (8.1): instructions by class, VGPR/SGPR, `v_writelane`/
+   `v_readlane`, waits, occupancy. Driver statistics from `vk-xlcost` at wave32 as the reference
+   for registers.
+4. **GPU time** (only after 1-3 pass): one grouped in-game A/B with gpuprof on the bench save,
+   with the variant behind a translation switch, and console video comparison.
+
+Decision:
+* **C over A+** only if C is >= 5 % better in GPU time on the PoC set, or equal with the
+  maintenance case of sections 1-7 accepted.
+* **The redesign (A+ or C) at all** if the instruction ratio drops >= 25 % on a5dcdb5a/a47d0bb7
+  at wave32, or SGPRs fall below the ceiling with spills gone, with bit-exact outputs.
+* **Stop** if the bit-exact criterion cannot be met for region-based EXEC on retried (wave64)
+  forms.
+
+Effort **(estimate)**: A+ items (i)-(iv) 2-3 weeks. The C writer on top of them 2-3 weeks for
+compute (section 5.2).
+
+### 8.7 Where it belongs in A-H (revised)
+
+* The lowering redesign is now the **largest identified lever inside the translator**. Pass E
+  removes the BVH traversals (~25 ms). The non-RT compute that remains is mostly title math run
+  through our guards and expansions. Leaving it to the end of H means F's console comparisons and
+  H's profile would be done on a lowering that is then rewritten. PLAN.md: "do not optimise
+  components that a later pass will still change".
+* Proposal: (1) **now**: the offline PoC of 8.6 and the wave32 measurement fix of 8.1, both with no
+  bake and no game run, compatible with an in-progress diagnostic run (single RGA/xlcost compiles).
+  (2) After pass E is validated in game and pass B step 3 is settled (both change the lowering's
+  resource and RT paths): implement the chosen variant for compute, one re-bake, grouped with other
+  translator changes. (3) Then pass F's acceptance and the H profile are done on the new lowering.
+  Graphics stages follow in H.
+* B alone (format change, same lowering) is not worth a separate step. If the PoC picks C, the
+  SPIR-V backend of sections 1-7 comes with it. If it picks A+, DXIL stays until H, as in section 7.
+
+**Revised recommendation:** run the A / A+ / C PoC now, offline. Expect the x2.2 (2.06 corrected)
+to fall to ~1.3-1.5 on heavy non-RT compute through the lowering redesign (estimate). Expect a few
+percent more, and a cleaner CF/reconvergence model, from emitting SPIR-V directly. Place the
+implementation between E and F if the thresholds are met. Main risks: exactness of region-based
+EXEC and wave-level branches (bit-exact harness first), and the structurizer for new CF shapes.
 
 ## Sources
 
