@@ -15,6 +15,11 @@
   resource link step (FUN_14546a510) follows/writes pointers from loaded data. Next: bytes linked vs
   file bytes; Ghidra on the loader. Instruments: `BOXON_PAGE_HISTORY`, `BOXON_CRASH_PAGES`,
   `BOXON_PEEK`, store/last-writer marks (`BOXON_PAGE_USAGE` + `VKB_USAGE`), `UMEM_TIMELINE`.
+* Crash classes: +0x2215c35 (thread watchdog) and +0x23cf683 (main-loop watchdog) are 30 s STALLS
+  (vk92, vk93, vk108), not G. G = garbage/zero pointers in title objects (vk85, 86, 91, 95-105).
+* Pass B step 2/3 implemented (`BOXON_DIRECT_SKIP=1`, vkback + PE filter), placed views as table
+  entries in direct mode; pass C in-place images invalidated at each Execute from umem unmap events.
+  Validation run vk109 (direct mode, step 2 off).
 * Pass E: ~27 ms/frame is the title's software BVH traversal (top shaders); port of the D3D12 HWRT
   (wt-hwrt hwrt.rs + rayquery.rs) to Vulkan is the next big lever (agent attempt stopped; to redo).
 
