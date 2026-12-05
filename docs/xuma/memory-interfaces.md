@@ -1,0 +1,90 @@
+# Memory redesign: shared interfaces (2026-12-05)
+
+The interfaces every stage of the memory redesign (PLAN.md "Memory redesign M0-M5", CONTRACTS.md
+C0) builds on, fixed **before** M4 and M5 are developed in parallel, so that the pieces fit. One
+owner per interface; a change to one is agreed with its consumers first (AGENTS.md: one coherent
+architecture). Today all of them live in the `umem` crate (the future `xuma-memory`).
+
+| # | Interface | Owner (stage) | Status |
+|---|---|---|---|
+| 1 | Page ledger: `umem::ledger` | M1 (lead agent) | stable |
+| 2 | Transition stream: `ledger::Transition`, `watch_transitions`, `take_transitions` | M1/M2 (lead agent) | stable (stream position mapping: M2, see 6) |
+| 3 | GPU work states: `umem::inflight` (recorded / submitted / completed by serial) | M2 (lead agent) | seed; extended in M2 |
+| 4 | Derived objects: `umem::derived` | **M4 (Fable agent)** | to build |
+| 5 | Budget: `umem::budget` | **M5 (Opus agent)** | to build |
+| 6 | Stream positions, bind sequencing, leases | M2/M3 (lead agent) | in progress |
+
+## 1. Page ledger (`umem/src/ledger.rs`), stable
+* Identity: a title page **number** (multiple of 16 frames) and its **`Backing`**
+  (`Pool(offset)` | `Section(id, index)`); one page per backing (refused otherwise).
+* `Page { backing, state (Owned | FreedShown), gen: u32, views: Vec<u64>, allocation }`.
+* Queries: `shown_at(addr) -> Option<(number, &Page)>`, `page(number)`, `number_of(backing)`.
+* Changes go **only** through the ledger's own methods (`allocate`, `free`, `map`, `map_backing`,
+  `unmap`), called by xmem. Nobody else keeps a fact "which page is at which address".
+* Locking: `umem::ledger::lock()` (one mutex). Never call into Vulkan or the OS while holding it.
+* `gen` changes at every view or owner change of the page; a consumer that recorded `(number, gen)`
+  knows its information is stale when they differ.
+
+## 2. Transition stream (`ledger::Transition`), stable
+`Transition { seq, addr, number, backing, gen, kind: Shown | Hidden }`, in `seq` order, kept once a
+consumer called `watch_transitions()`, drained with `take_transitions()`. **One consumer**: the
+derived-object registry (4), which fans out to its subscribers. Budget accounting (5) does not use
+the stream for pages (the ledger knows pages); it accounts allocations at their sources.
+
+## 3. GPU work states (`umem/src/inflight.rs`)
+`note(addr, len)` when the renderer sets up an access for recorded work; `seal(serial)` at
+`bump_serial`; `retire(done)` when the timeline reaches `done`; `over(addr, len) -> Option<Recorded |
+Submitted(serial)>`. Today a diagnostic (`XUMA_E4`); in M2 it becomes always-on and carries the page
+generation each access saw (so M4 can tell work recorded against an old generation).
+
+## 4. Derived objects (`umem/src/derived.rs`), M4, to build
+Every object made from title pages that outlives one command (in-place images and their views,
+texture copies in the arena and their write-back, buffer views and descriptor records naming title
+memory, RT structures and the geometry they were built from, exact-home copies) is registered:
+* `register(kind, ranges: &[(addr, len)]) -> DerivedId`, snapshotting each page's `(number, gen)`
+  from the ledger at registration;
+* the registry drains the transition stream (2) and marks every object whose pages changed
+  **invalid at that transition's `seq`**; its owner learns it through `take_invalidated() ->
+  Vec<(DerivedId, seq)>` and acts at the matching position of its own work (M2 provides the mapping
+  `seq -> submission`; until then the owner acts before its next recording, never by polling or a
+  frame count);
+* `unregister(id)` when the owner drops the object;
+* rule-32 errors (never silent): use of an invalidated object, a registration over pages the ledger
+  does not know.
+The heuristics it replaces are deleted with it: `take_unmapped` polling, present-time in-place checks,
+`forget_over` on destinations only (RT inputs are subscribed too), frame/time-based texture idleness
+where it stands for "the pages changed".
+
+## 5. Budget (`umem/src/budget.rs`), M5, to build
+One account for all GPU-visible memory XUMA holds, tagged by owner:
+* `Account { PoolPages, Chunk(kind), TextureCopy, RtStructure, RtScratch, Staging, Upload,
+  Descriptor, Other(&'static str) }`;
+* `charge(account, bytes, kind) -> Result<Charge, BudgetError>` returns a `Charge` (RAII or explicit
+  `release`), `release` returns its bytes; a release **after GPU use** goes through the same
+  retirement as pages (`Retiring` until the reader timeline passes the recorded value: interface 3),
+  never at once;
+* limits per memory kind from the device's budget (VK_EXT_memory_budget) and the title's console
+  profile; exceeding a limit is a `BudgetError` the caller handles **without dropping work** (an
+  eviction it can justify, or a rule-32 error); no silent fallback to another memory kind unless the
+  placement policy (pass A, frozen) says so;
+* `report()`: per account, held / peak / fragmentation (free bytes in partially used chunks and
+  suballocators, `FreeList`, `bufheap`);
+* every allocation site reports to it (umem chunks and pools, vkback arena, bufheap, RT, staging and
+  upload rings, descriptor heaps); a test enumerates the allocation sites and fails if one is not
+  accounted.
+
+## 6. What the lead agent provides next (M2/M3), which 4 and 5 will use
+* `seq -> submission` mapping (stream positions), so invalidations and releases happen at the right
+  position, not at "the next recording".
+* Leases on title ranges for HLE writers (DirectStorage, kernel reads, timestamps).
+* `inflight` with generations (3).
+Until they land, 4 and 5 are built and tested against the interfaces above, and their call sites in
+the renderer act at "before the next recording" (which is never later than today's behaviour).
+
+## Rules for parallel work
+* Separate worktrees and branches; the lead agent integrates.
+* New modules first (`derived.rs`, `budget.rs`) with unit and synthetic tests; call-site changes in
+  shared files are small and grouped, so that merges stay simple.
+* No legacy fallback, no global GPU synchronisation, no loosened invariant to make a test pass
+  (CLAUDE.md, AGENTS.md). Tests go through the production entry points.
+* No heavy build or GPU test while `boxon.exe` runs (`tasklist | grep -i boxon.exe` first).

@@ -766,6 +766,10 @@ impl Live {
                 // The presenter's blit and vkQueuePresent follow the frame's work on the submission
                 // thread (`queue_call`); the renderer does not wait for it.
                 self.be.flush_held();
+                // The frame's setup work goes too: its end is then a serial already submitted, so the
+                // title's Present, paced on it (C6, boxon-gpu-vk `present_gate`), never waits for work
+                // only a later frame would submit (vk146: ten 10 s waits).
+                self.be.flush_setup();
                 self.stats.presents += 1;
                 crate::crumbs::set_present(self.stats.presents);
                 for &r in resources {

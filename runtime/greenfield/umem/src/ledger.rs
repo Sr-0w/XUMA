@@ -49,6 +49,28 @@ pub struct Page {
     pub allocation: u64,
 }
 
+/// One change of what a title address shows (C0, memory-interfaces.md 2): the stream every consumer of
+/// page identity (derived objects M4, budgets M5, GPU ordering M2) reads instead of keeping its own
+/// mapping facts. `seq` orders all transitions of the process; `gen` is the page's generation after
+/// the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub seq: u64,
+    pub addr: u64,
+    pub number: u64,
+    pub backing: Backing,
+    pub gen: u32,
+    pub kind: TransitionKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// The address shows the page from now on.
+    Shown,
+    /// The address stops showing the page.
+    Hidden,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     OutOfNumbers,
@@ -67,6 +89,11 @@ pub struct Ledger {
     /// Backing -> page number (one backing is one page: C0's single physical identity).
     by_backing: HashMap<Backing, u64>,
     next: u64,
+    /// Transitions not yet taken by their consumer (`take_transitions`), recorded only while one is
+    /// registered (`watch_transitions`).
+    transitions: Vec<Transition>,
+    watching: bool,
+    seq: u64,
 }
 
 /// The process's ledger (the memory authority; xmem writes through it).
@@ -176,7 +203,9 @@ impl Ledger {
                 let page = self.pages.get_mut(&n).expect("checked");
                 page.views.push(addr);
                 page.gen = page.gen.wrapping_add(1);
+                let (gen, backing) = (page.gen, page.backing);
                 self.at.insert(addr, n);
+                self.record(addr, n, backing, gen, TransitionKind::Shown);
             }
         }
         Ok(gone)
@@ -202,6 +231,9 @@ impl Ledger {
         let page = self.pages.get_mut(&n).expect("index names a known page");
         page.views.retain(|&v| v != addr);
         page.gen = page.gen.wrapping_add(1);
+        let (gen, backing) = (page.gen, page.backing);
+        self.record(addr, n, backing, gen, TransitionKind::Hidden);
+        let page = self.pages.get_mut(&n).expect("index names a known page");
         if page.views.is_empty() && page.state == State::FreedShown {
             return Some(self.drop_page(n));
         }
@@ -212,6 +244,29 @@ impl Ledger {
         let b = self.pages.remove(&n).expect("present").backing;
         self.by_backing.remove(&b);
         b
+    }
+
+    fn record(&mut self, addr: u64, number: u64, backing: Backing, gen: u32, kind: TransitionKind) {
+        self.seq += 1;
+        if self.watching {
+            self.transitions.push(Transition { seq: self.seq, addr, number, backing, gen, kind });
+        }
+    }
+
+    /// From now on transitions are kept for `take_transitions` (one consumer: the renderer's
+    /// derived-object registry, M4).
+    pub fn watch_transitions(&mut self) {
+        self.watching = true;
+    }
+
+    /// The transitions since the last call, in order.
+    pub fn take_transitions(&mut self) -> Vec<Transition> {
+        std::mem::take(&mut self.transitions)
+    }
+
+    /// The sequence number of the last transition (0: none).
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     /// The page with this backing shown at `at` as well (in place of what `at` showed): the form the
@@ -232,7 +287,9 @@ impl Ledger {
         let page = self.pages.get_mut(&n).expect("indexed");
         page.views.push(at);
         page.gen = page.gen.wrapping_add(1);
+        let gen = page.gen;
         self.at.insert(at, n);
+        self.record(at, n, backing, gen, TransitionKind::Shown);
         Ok(gone)
     }
 
@@ -363,6 +420,21 @@ mod tests {
         assert_eq!(l.unmap(0x7000_0000, 2 * PAGE).unwrap(), vec![pool(1)]);
         assert_eq!(l.map_backing(0x7000_0000, pool(1)), Err(Refusal::UnknownBacking(pool(1))));
         l.check().unwrap();
+    }
+
+    #[test]
+    fn transitions_are_recorded_in_order_once_watched() {
+        let mut l = Ledger::new();
+        let n = l.allocate(1, pool).unwrap();
+        l.map(0x9000_0000, &[n]).unwrap();
+        assert!(l.take_transitions().is_empty(), "nothing kept before a consumer watches");
+        l.watch_transitions();
+        l.map_backing(0x9001_0000, pool(0)).unwrap();
+        l.unmap(0x9000_0000, PAGE).unwrap();
+        let t = l.take_transitions();
+        assert_eq!(t.iter().map(|t| (t.addr, t.kind)).collect::<Vec<_>>(), vec![(0x9001_0000, TransitionKind::Shown), (0x9000_0000, TransitionKind::Hidden)]);
+        assert!(t[0].seq < t[1].seq && t[0].gen < t[1].gen);
+        assert_eq!(t[1].gen, l.page(n).unwrap().gen);
     }
 
     #[test]

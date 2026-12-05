@@ -63,12 +63,12 @@ pub(crate) fn after_ds_write(at: usize, len: usize) {
     start();
     for &page in PAGES.iter() {
         if page < at + len && at < page + PAGE {
-            arm(page);
+            arm(page, at, len);
         }
     }
 }
 
-fn arm(page: usize) {
+fn arm(page: usize, at: usize, len: usize) {
     let views: Vec<usize> = {
         let ledger = umem::ledger::lock();
         ledger.shown_at(page as u64).map(|(_, p)| p.views.iter().map(|&v| v as usize).collect()).unwrap_or_else(|| vec![page])
@@ -81,7 +81,7 @@ fn arm(page: usize) {
             armed.insert(v, page);
         }
     }
-    tracing::warn!(page = format_args!("{page:#x}"), views = armed.len(), "E1: page armed after a DirectStorage write");
+    tracing::warn!(page = format_args!("{page:#x}"), ds = format_args!("[{at:#x}+{len:#x})"), views = armed.len(), "E1: page armed after a DirectStorage write");
 }
 
 unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
@@ -100,7 +100,7 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
         unsafe { VirtualProtect(view as *const _, PAGE, PAGE_READONLY, &mut old) };
         ctx.EFlags &= !TRAP_FLAG;
         let n = WRITES.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 400 || n.is_power_of_two() {
+        if n <= 50_000 || n.is_power_of_two() {
             let (base, module) = module_of(rip);
             tracing::warn!(
                 n,

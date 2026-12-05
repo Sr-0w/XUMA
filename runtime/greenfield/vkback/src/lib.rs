@@ -1410,9 +1410,10 @@ impl VulkanBackend {
     }
 
     /// Frees command buffers of finished batches.
-    /// Title frame `frame` ended: its work goes with the serial after the current one at the latest.
+    /// Title frame `frame` ended: its work, flushed at the present (`flush_held`, `flush_setup`), went
+    /// with the current serial at the latest, which is submitted already.
     pub(crate) fn note_frame_end(&mut self, frame: u64) {
-        self.frame_ends.push_back((frame, self.serial + 1));
+        self.frame_ends.push_back((frame, self.serial));
     }
 
     fn retire(&mut self) {
