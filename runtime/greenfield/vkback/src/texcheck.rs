@@ -49,7 +49,7 @@ impl VulkanBackend {
                 }
                 self.gpu_filled -= 1;
                 let len = work[n0].bytes;
-                let (Ok(a), Ok(b)) = (self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_DST, true), self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_DST, true)) else {
+                let (Ok(a), Ok(b)) = (self.d.buffer(umem::budget::Account::Other("texture check"), len, vk::BufferUsageFlags::TRANSFER_DST, true), self.d.buffer(umem::budget::Account::Other("texture check"), len, vk::BufferUsageFlags::TRANSFER_DST, true)) else {
                     work.pop();
                     failed += 1;
                     continue;

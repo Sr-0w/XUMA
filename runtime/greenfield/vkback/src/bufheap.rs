@@ -36,6 +36,8 @@ struct Block {
 
 /// A heap of one usage and one memory kind (device local, or host visible and mapped).
 pub struct BufHeap {
+    /// The budget account of its blocks.
+    account: umem::budget::Account,
     usage: vk::BufferUsageFlags,
     host: bool,
     block: u64,
@@ -44,8 +46,8 @@ pub struct BufHeap {
 
 impl BufHeap {
     /// `block`: bytes of a block; an object larger than half a block gets a block of its own size.
-    pub fn new(usage: vk::BufferUsageFlags, host: bool, block: u64) -> BufHeap {
-        BufHeap { usage, host, block, blocks: vec![] }
+    pub fn new(account: umem::budget::Account, usage: vk::BufferUsageFlags, host: bool, block: u64) -> BufHeap {
+        BufHeap { account, usage, host, block, blocks: vec![] }
     }
 
     /// A range of `size` bytes aligned to `align` (a power of two).
@@ -61,7 +63,7 @@ impl BufHeap {
             }
         }
         let cap = if size <= self.block / 2 { self.block } else { size.next_multiple_of(align) };
-        let buf = d.buffer(cap, self.usage, self.host)?;
+        let buf = d.buffer(self.account, cap, self.usage, self.host)?;
         let mut free = FreeList::new(cap);
         let off = free.alloc(size, align).ok_or("bufheap: a fresh block does not hold the range")?;
         let b = Block { buf, free, used: size };
@@ -99,6 +101,17 @@ impl BufHeap {
             }
         }
     }
+
+    /// Free bytes in partly used blocks (the budget's fragmentation report).
+    pub fn fragments(&self) -> umem::budget::Fragments {
+        let mut f = umem::budget::Fragments::default();
+        for b in self.blocks.iter().flatten() {
+            f.add_unit(b.buf.size, b.buf.size - b.used);
+        }
+        f
+    }
+
+    pub fn account(&self) -> umem::budget::Account { self.account }
 
     /// (blocks, bytes held, bytes in use).
     pub fn usage(&self) -> (usize, u64, u64) {

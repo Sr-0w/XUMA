@@ -19,7 +19,7 @@ impl Presenter {
             if let Some(b) = self.panel.take() {
                 d.free_buf(b);
             }
-            self.panel = Some(d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
+            self.panel = Some(d.buffer(umem::budget::Account::Other("present"), bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
         }
         let b = self.panel.as_ref().unwrap();
         unsafe {

@@ -7,7 +7,7 @@ impl crate::VulkanBackend {
     /// at ((workgroup * 128 + vertex) * 4 + component), by device address constant.
     pub(crate) fn patch_mesh_debug(&mut self, spirv: &[u32], hash: &str) -> Result<Vec<u32>, String> {
         if self.msdebug.is_none() {
-            let b = self.d.buffer(8192 * 128 * 28 + 8192 * 64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+            let b = self.d.buffer(umem::budget::Account::Other("mesh shader debug"), 8192 * 128 * 28 + 8192 * 64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
             unsafe { std::ptr::write_bytes(b.ptr, 0xFF, b.size as usize) };
             self.msdebug = Some(b);
         }

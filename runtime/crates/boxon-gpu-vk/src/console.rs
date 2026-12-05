@@ -39,6 +39,12 @@ static SERIES_S: AtomicBool = AtomicBool::new(false);
 /// Set before the title starts.
 pub fn set(console: Console) {
     SERIES_S.store(console == Console::SeriesS, Ordering::Relaxed);
+    // The title memory the budget bounds the title's own accounts by (umem budget, interface 5).
+    #[cfg(windows)]
+    {
+        let (optimal, standard) = console.title_memory();
+        umem::budget::set_console_profile(console.name(), (optimal + standard) as u64);
+    }
 }
 
 pub fn current() -> Console {

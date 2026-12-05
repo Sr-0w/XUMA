@@ -5,6 +5,7 @@
 //! address with `mmap(MAP_FIXED | MAP_SHARED)` of the dma-buf fd, and visible
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
+pub mod budget;
 pub mod freelist;
 pub mod inflight;
 pub mod ledger;
@@ -259,12 +260,14 @@ pub(crate) struct RawChunk {
     handle: os::OsHandle,
     device_address: u64,
     mem_type: u32,
+    /// The budget account its memory is booked to (`budget::allocate_memory`).
+    account: budget::Account,
 }
 
 #[cfg(test)]
 impl RawChunk {
     pub(crate) fn fake(id: i32) -> Self {
-        Self { memory: vk::DeviceMemory::null(), buffer: vk::Buffer::null(), handle: os::OsHandle::fake(id), device_address: 0, mem_type: 0 }
+        Self { memory: vk::DeviceMemory::null(), buffer: vk::Buffer::null(), handle: os::OsHandle::fake(id), device_address: 0, mem_type: 0, account: budget::Account::Other("fake chunk") }
     }
 }
 
@@ -292,6 +295,8 @@ struct Chunk {
     device_address: u64,
     free: FreeList,
     dedicated: bool,
+    /// Its budget account (fragmentation report: `Memory::note_budget_fragments`).
+    account: budget::Account,
 }
 
 pub(crate) struct ExtentState {
@@ -444,13 +449,13 @@ impl State {
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
     pub(crate) fn enter_chunk(&mut self, held: &[std::sync::atomic::AtomicU64; 3], kind: Kind, size: u64, dedicated: bool, raw: RawChunk) -> u32 {
-        let RawChunk { memory, buffer, handle, device_address: da, mem_type } = raw;
+        let RawChunk { memory, buffer, handle, device_address: da, mem_type, account } = raw;
         let id = self.next_chunk;
         self.next_chunk += 1;
         bindlog::line(format_args!("chunk new {id} mem={:#x} buf={:#x} da={da:#x} size={size:#x} {kind:?}",
             vk::Handle::as_raw(memory), vk::Handle::as_raw(buffer)));
         self.chunks.insert(id, Chunk { kind, memory, buffer, handle, mem_type, size, device_address: da,
-            free: FreeList::new(size), dedicated });
+            free: FreeList::new(size), dedicated, account });
         self.by_kind[kind.index()].push(id);
         held[kind.index()].fetch_add(size, Relaxed);
         self.stats.chunks_created += 1;
@@ -908,6 +913,8 @@ impl Memory {
                 find(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::DEVICE_LOCAL),
                 find(F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL | F::HOST_CACHED),
             ];
+            // Before the first allocation (the import probe): every allocation is booked.
+            budget::register_device(&instance, pdev, &device, has_budget, true);
             os::probe_device(&device, &mut ext, &types);
             let heaps = types.map(|t| t.map(|t| mp.memory_types[t as usize].heap_index).unwrap_or(0));
             #[cfg(windows)]
@@ -1094,14 +1101,14 @@ impl Memory {
 
     /// A chunk's Vulkan objects (memory, buffer, device address, OS handle), made without the state lock.
     /// [`Self::enter_chunk`] books it.
-    pub(crate) unsafe fn make_chunk(&self, kind: Kind, size: u64) -> Result<RawChunk> {
-        os::make_chunk(self, kind, size)
+    pub(crate) unsafe fn make_chunk(&self, kind: Kind, size: u64, account: budget::Account) -> Result<RawChunk> {
+        os::make_chunk(self, kind, size, account)
     }
 
     /// Frees a chunk made by [`Self::make_chunk`] that was never booked (no mapping, bind or GPU use named it).
     pub(crate) unsafe fn free_raw_chunk(&self, raw: RawChunk) {
         self.device.destroy_buffer(raw.buffer, None);
-        self.device.free_memory(raw.memory, None);
+        budget::free_memory(&self.device, raw.memory);
         os::release_handle(raw.handle);
     }
 
@@ -1115,6 +1122,7 @@ impl Memory {
         self.forget_chunk_homes(st, id);
         if let Some(c) = st.chunks.remove(&id) {
             bindlog::line(format_args!("chunk dead {id} da={:#x} size={:#x}", c.device_address, c.size));
+            self.budget_bury(c.memory);
             self.bury(st, c.handle, c.buffer, c.memory);
             st.by_kind[c.kind.index()].retain(|&x| x != id);
             self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
@@ -1618,6 +1626,7 @@ impl Drop for Memory {
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
             drop(st);
+            budget::unregister_device(self.device.handle());
             self.device.destroy_device(None);
             bindlog::detach(&self.instance);
             self.instance.destroy_instance(None);

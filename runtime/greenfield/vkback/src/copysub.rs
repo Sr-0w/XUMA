@@ -118,7 +118,7 @@ impl VulkanBackend {
     pub(crate) fn ds_colour_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, region: vk::ImageCopy, bytes: u32) {
         let e = region.extent;
         let size = (u64::from(e.width) * u64::from(e.height) * u64::from(e.depth.max(1)) * u64::from(bytes)).max(16);
-        let Ok(buf) = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
+        let Ok(buf) = self.d.buffer(umem::budget::Account::Staging, size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
             self.note("depth-colour copy: no buffer (not copied)", || format!("{size} bytes"));
             return;
         };

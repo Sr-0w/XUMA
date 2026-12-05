@@ -10,7 +10,7 @@ impl VulkanBackend {
         };
         let bpp = if img.depth { if img.fmt == vk::Format::D16_UNORM { 2 } else { 4 } } else { img.bpp };
         let size = ext.0 as u64 * ext.1 as u64 * ext.2 as u64 * img.layers as u64 * bpp as u64;
-        let st = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        let st = self.d.buffer(umem::budget::Account::Staging, size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect_of(img.fmt, false)).layer_count(img.layers))
             .image_extent(vk::Extent3D { width: ext.0, height: ext.1, depth: ext.2 });
@@ -35,7 +35,7 @@ impl VulkanBackend {
         }
         let (w, h) = (img.desc.width as u32, img.desc.height);
         let size = u64::from(w) * u64::from(h);
-        let st = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        let st = self.d.buffer(umem::budget::Account::Staging, size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::STENCIL).layer_count(1))
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });

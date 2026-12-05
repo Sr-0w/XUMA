@@ -111,7 +111,7 @@ impl VulkanBackend {
     /// (every one reads the buffer from its start), made at the first partial fill.
     fn zero_pieces(&mut self, pieces: Vec<(u64, u64, u64)>) -> Result<Vec<(u64, u64, u64)>, String> {
         if self.fill_zeros.is_none() {
-            let b = self.d.buffer_bar(ZERO_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let b = self.d.buffer_bar(umem::budget::Account::Other("zeros"), ZERO_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
             // SAFETY: the buffer's own mapping, ZERO_BYTES long; no GPU work reads it yet.
             unsafe { std::ptr::write_bytes(b.ptr, 0, ZERO_BYTES as usize) };
             self.fill_zeros = Some(b);
@@ -435,7 +435,7 @@ impl VulkanBackend {
         let lin_len = info.contents_bytes.next_multiple_of(4);
         if self.live && self.fill_ring.is_none() {
             let mb: u64 = 256;
-            if let Ok(b) = self.d.buffer(mb << 20, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) {
+            if let Ok(b) = self.d.buffer(umem::budget::Account::Upload, mb << 20, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) {
                 self.fill_ring = Some((b, arena::Ring::new(mb << 20)));
             }
         }
@@ -465,7 +465,7 @@ impl VulkanBackend {
         let (lin_buf, lin_addr, lin_off) = match got {
             Some(x) => x,
             None => {
-                let lin = self.d.buffer(lin_len, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+                let lin = self.d.buffer(umem::budget::Account::Staging, lin_len, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false)?;
                 let x = (lin.buf, lin.addr, 0);
                 temps.push(lin);
                 x
@@ -531,7 +531,7 @@ impl VulkanBackend {
             // The piece's runs: in the host-visible run ring (live), else a buffer of their own.
             let bytes = words.len() as u64 * 4;
             if self.live && self.run_ring.is_none() {
-                if let Ok(b) = self.d.buffer_bar(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
+                if let Ok(b) = self.d.buffer_bar(umem::budget::Account::Upload, 64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(umem::budget::Account::Upload, 64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
                     self.run_ring = Some((b, arena::Ring::new(64 << 20)));
                 }
             }
@@ -542,7 +542,7 @@ impl VulkanBackend {
                     addr + off
                 }
                 None => {
-                    let rb = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                    let rb = self.d.buffer(umem::budget::Account::Staging, bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
                     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };
                     let a = rb.addr;
                     temps.push(rb);
@@ -615,7 +615,7 @@ impl VulkanBackend {
             // 16-byte aligned pieces of the last block; a new block when it is full (the rest stays unused).
             let off = self.runs.used.next_multiple_of(16);
             if self.runs.tables.last().is_none_or(|b| b.size != TABLE_BLOCK) || off + len > TABLE_BLOCK {
-                let b = self.d.buffer_bar(TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
+                let b = self.d.buffer_bar(umem::budget::Account::Upload, TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(umem::budget::Account::Upload, TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
                 self.pf_count("tex:  of which detile table blocks made (count only)");
                 self.runs.tables.push(b);
                 self.runs.used = 0;
@@ -625,7 +625,7 @@ impl VulkanBackend {
             let b = self.runs.tables.last().expect("a table block");
             (b.ptr, b.addr, off)
         } else {
-            let b = self.d.buffer_bar(len, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(len, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
+            let b = self.d.buffer_bar(umem::budget::Account::Upload, len, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(umem::budget::Account::Upload, len, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
             self.pf_count("tex:  of which detile tables with a buffer of their own (count only)");
             let out = (b.ptr, b.addr, 0);
             self.runs.tables.push(b);
@@ -710,7 +710,7 @@ impl VulkanBackend {
                 (buf, off, None)
             }
             None => {
-                let st = self.d.buffer(len, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+                let st = self.d.buffer(umem::budget::Account::Staging, len, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len()) };
                 (st.buf, 0, Some(st))
             }
@@ -742,7 +742,7 @@ impl VulkanBackend {
     fn make_upload_ring(&mut self) {
         if self.upload_ring.is_none() {
             let mb: u64 = 128;
-            if let Ok(b) = self.d.buffer(mb << 20, vk::BufferUsageFlags::TRANSFER_SRC, true) {
+            if let Ok(b) = self.d.buffer(umem::budget::Account::Upload, mb << 20, vk::BufferUsageFlags::TRANSFER_SRC, true) {
                 self.upload_ring = Some((b, arena::Ring::new(mb << 20)));
             }
         }
@@ -947,9 +947,9 @@ mod tests {
             let want = info.detile(&tiled).unwrap();
             let (words, bytes) = split_runs(info.detile_runs().unwrap());
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-            let src = d.buffer(tiled_bytes, usage, true).unwrap();
-            let lin = d.buffer(want.len() as u64 + 4, usage, true).unwrap();
-            let rb = d.buffer(words.len() as u64 * 12 + 4, usage, true).unwrap();
+            let src = d.buffer(umem::budget::Account::Other("fill test"), tiled_bytes, usage, true).unwrap();
+            let lin = d.buffer(umem::budget::Account::Other("fill test"), want.len() as u64 + 4, usage, true).unwrap();
+            let rb = d.buffer(umem::budget::Account::Other("fill test"), words.len() as u64 * 12 + 4, usage, true).unwrap();
             unsafe {
                 std::ptr::copy_nonoverlapping(tiled.as_ptr(), src.ptr, tiled.len());
                 std::ptr::write_bytes(lin.ptr, 0xee, want.len());
@@ -986,7 +986,7 @@ mod tests {
             assert_eq!(table.is_some(), bytes.is_empty(), "fmt {format} layout {layout:#x} {w}x{h}: row table against byte runs");
             if let Some((tw, count)) = table {
                 assert_eq!(count as usize, words.len());
-                let tb = d.buffer(tw.len() as u64 * 4, usage, true).unwrap();
+                let tb = d.buffer(umem::budget::Account::Other("fill test"), tw.len() as u64 * 4, usage, true).unwrap();
                 unsafe {
                     std::ptr::write_bytes(lin.ptr, 0xee, want.len());
                     std::ptr::copy_nonoverlapping(tw.as_ptr().cast::<u8>(), tb.ptr, tw.len() * 4);

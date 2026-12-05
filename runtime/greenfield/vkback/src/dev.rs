@@ -133,6 +133,8 @@ impl Dev {
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
             let vrs = vrs::VrsCaps::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));
+            // Its own device (tools, tests): booked on books of its own (no memory budget extension enabled).
+            umem::budget::register_device(&instance, phys, &dev, false, false);
             Ok(Dev { entry, instance, phys, dev, queue, family, present_queue: None, mem, pool, name, limits, m5, min_lod: false, depth_bounds, conservative: false, custom_border: false, ray_query, vrs, keep: None })
         }
     }
@@ -170,19 +172,21 @@ impl Dev {
         (0..self.mem.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want))
     }
 
-    pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, bda: bool) -> Result<vk::DeviceMemory, String> {
+    /// Device memory of type `want` for `req`, booked to `account` (umem's budget, interface 5).
+    #[track_caller]
+    pub fn alloc(&self, account: umem::budget::Account, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags, bda: bool) -> Result<vk::DeviceMemory, String> {
         let ty = self.find_mem(req.memory_type_bits, want).ok_or("no memory type")?;
         let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
         if bda {
             ai = ai.push_next(&mut fl);
         }
-        unsafe { self.dev.allocate_memory(&ai, None).map_err(|e| format!("allocate_memory {} B: {e}", req.size)) }
+        umem::budget::allocate_memory(&self.dev, &ai, account).map_err(|e| format!("allocate_memory {} B: {e}", req.size))
     }
 
     /// A buffer; `host` = mapped and host visible (staging/readback), else device local.
     #[track_caller]
-    pub fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Buf, String> {
+    pub fn buffer(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Buf, String> {
         unsafe {
             let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(|e| e.to_string())?;
@@ -193,7 +197,7 @@ impl Dev {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL
             };
             let _tag = { let loc = std::panic::Location::caller(); umem::memreport::enabled().then(|| umem::memreport::tag_default(umem::memreport::at(loc, if host { "vkback buffer host" } else { "vkback buffer device" }))) };
-            let mem = self.alloc(req, want, true)?;
+            let mem = self.alloc(account, req, want, true)?;
             self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
             let ptr = if host { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8 } else { std::ptr::null_mut() };
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
@@ -205,7 +209,7 @@ impl Dev {
     /// speed; the plain `buffer(.., true)` takes the first host-visible type, write-combined on RADV,
     /// whose reads are uncached), else as `buffer(.., true)`.
     #[track_caller]
-    pub fn buffer_readback(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
+    pub fn buffer_readback(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
         unsafe {
             let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(|e| e.to_string())?;
@@ -213,7 +217,7 @@ impl Dev {
             let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
             let want = if self.find_mem(req.memory_type_bits, cached).is_some() { cached } else { vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT };
             let _tag = { let loc = std::panic::Location::caller(); umem::memreport::enabled().then(|| umem::memreport::tag_default(umem::memreport::at(loc, "vkback buffer readback"))) };
-            let mem = match self.alloc(req, want, true) {
+            let mem = match self.alloc(account, req, want, true) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_buffer(buf, None);
@@ -229,13 +233,13 @@ impl Dev {
 
     /// A mapped buffer in VRAM through the BAR (device local + host visible): GPU reads stay off PCIe.
     #[track_caller]
-    pub fn buffer_bar(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
+    pub fn buffer_bar(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags) -> Result<Buf, String> {
         unsafe {
             let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(|e| e.to_string())?;
             let req = self.dev.get_buffer_memory_requirements(buf);
             let _tag = { let loc = std::panic::Location::caller(); umem::memreport::enabled().then(|| umem::memreport::tag_default(umem::memreport::at(loc, "vkback buffer bar"))) };
-            let mem = self.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, true)?;
+            let mem = self.alloc(account, req, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, true)?;
             self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
             let ptr = self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8;
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
@@ -246,7 +250,7 @@ impl Dev {
     pub fn free_buf(&self, b: Buf) {
         unsafe {
             self.dev.destroy_buffer(b.buf, None);
-            self.dev.free_memory(b.mem, None);
+            umem::budget::free_memory(&self.dev, b.mem);
         }
     }
 

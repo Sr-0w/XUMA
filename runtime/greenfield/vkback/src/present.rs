@@ -552,7 +552,7 @@ impl Presenter {
         if let Some((img, mem)) = self.held.take() {
             unsafe {
                 self.dev.destroy_image(img, None);
-                self.dev.free_memory(mem, None);
+                umem::budget::free_memory(&self.dev, mem);
             }
         }
         self.held_full = false;
@@ -574,7 +574,7 @@ impl Presenter {
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
             let img = d.dev.create_image(&ci, None).map_err(|e| format!("held frame image: {e}"))?;
-            let mem = match d.alloc(d.dev.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
+            let mem = match d.alloc(umem::budget::Account::Other("present"), d.dev.get_image_memory_requirements(img), vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
                 Ok(m) => m,
                 Err(e) => {
                     d.dev.destroy_image(img, None);
@@ -583,7 +583,7 @@ impl Presenter {
             };
             if let Err(e) = d.dev.bind_image_memory(img, mem, 0) {
                 d.dev.destroy_image(img, None);
-                d.dev.free_memory(mem, None);
+                umem::budget::free_memory(&d.dev, mem);
                 return Err(format!("held frame bind: {e}"));
             }
             self.held = Some((img, mem));
@@ -806,7 +806,7 @@ impl Presenter {
             if let Some(b) = self.panel.take() {
                 d.free_buf(b);
             }
-            self.panel = Some(d.buffer(total_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
+            self.panel = Some(d.buffer(umem::budget::Account::Other("present"), total_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?);
         }
         let b = self.panel.as_ref().unwrap();
         let bl = self.blend.as_ref().unwrap();
@@ -1176,7 +1176,7 @@ impl Drop for Presenter {
                 }
                 if let Some(b) = slot.panel {
                     self.dev.destroy_buffer(b.buf, None);
-                    self.dev.free_memory(b.mem, None);
+                    umem::budget::free_memory(&self.dev, b.mem);
                 }
             }
             if self.pool != vk::CommandPool::null() {
@@ -1185,7 +1185,7 @@ impl Drop for Presenter {
             }
             if let Some(b) = self.panel.take() {
                 self.dev.destroy_buffer(b.buf, None);
-                self.dev.free_memory(b.mem, None);
+                umem::budget::free_memory(&self.dev, b.mem);
             }
         }
     }

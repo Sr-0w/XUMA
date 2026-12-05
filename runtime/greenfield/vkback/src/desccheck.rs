@@ -125,7 +125,7 @@ impl crate::VulkanBackend {
     /// already copied to the new one): points the old buffer's storage bindings at a fresh canary.
     /// Then the caller keeps the old buffer in `sentinel` instead of freeing it.
     pub(crate) fn sentinel_prepare(&mut self) -> Result<crate::dev::Buf, String> {
-        let canary = self.d.buffer(CANARY, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
+        let canary = self.d.buffer(umem::budget::Account::Other("descriptor check"), CANARY, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER, true)?;
         unsafe { std::ptr::write_bytes(canary.ptr, 0, CANARY as usize) };
         let counts = crate::desc_counts(self.cfg.heap_slots);
         for b in [3u32, 4, 5] {

@@ -246,10 +246,10 @@ impl VulkanBackend {
         // title memory the CPU reads can be watched (`BOXON_PEEK`).
         eprintln!("texback: written back: {} at {address:#x}+{tiled_bytes:#x} {:?}", what(), info.tiling);
         let words: Vec<u32> = runs.iter().flat_map(|r| [r[1] as u32, r[0] as u32, r[2] as u32]).collect();
-        let Ok(rb) = self.d.buffer(words.len() as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true) else { return false };
+        let Ok(rb) = self.d.buffer(umem::budget::Account::Staging, words.len() as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true) else { return false };
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };
         let lin_len = info.contents_bytes.next_multiple_of(4);
-        let Ok(lin) = self.d.buffer(lin_len, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false) else {
+        let Ok(lin) = self.d.buffer(umem::budget::Account::Staging, lin_len, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false) else {
             self.d.free_buf(rb);
             return false;
         };

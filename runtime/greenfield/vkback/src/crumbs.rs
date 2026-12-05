@@ -45,7 +45,7 @@ pub fn make(d: &crate::dev::Dev) -> Option<(ash::amd::buffer_marker::Device, vk:
         }
         return None;
     }
-    let b = match d.buffer((2 * RING * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST, true) {
+    let b = match d.buffer(umem::budget::Account::Other("crumbs"), (2 * RING * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST, true) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("vkback: breadcrumb buffer: {e}");

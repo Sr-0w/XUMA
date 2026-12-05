@@ -796,10 +796,10 @@ impl VulkanBackend {
             let sampler_size = props.sampler_descriptor_size as u64;
             let boff: Vec<u64> = (0..7).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i)).collect();
             let size0 = dbx.get_descriptor_set_layout_size(l0);
-            let dbuf0 = d.buffer(size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
-            let dbuf1 = d.buffer(2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+            let dbuf0 = d.buffer(umem::budget::Account::Descriptor, size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+            let dbuf1 = d.buffer(umem::budget::Account::Descriptor, 2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);
-            let stage = d.buffer(STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+            let stage = d.buffer(umem::budget::Account::Staging, STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let timeline = d.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(e)?;
             // umem's sparse unbinds wait for this timeline at the last value submitted (`dev::submit_on`).
@@ -1095,15 +1095,15 @@ impl VulkanBackend {
     /// t255, the zeroed buffer, and the views over title memory (`flatviews.rs`).
     fn setup_root_buffers(&mut self) -> Result<(), String> {
         self.null_fill()?;
-        let dz = self.d.buffer(16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let dz = self.d.buffer(umem::budget::Account::Other("zeros"), 16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, dz.buf, 0, vk::WHOLE_SIZE, 0) })?;
         self.zero_buf = Some(dz);
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
-        let st = self.d.buffer(SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        let st = self.d.buffer(umem::budget::Account::Descriptor, SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
         // Pass E: the heap RTAS buffer and its descriptor at set 0 binding 7 (written once; entries in
         // command order by hwrt.rs). Entry 0 is the empty top level once hardware RT makes it.
-        let tb = self.d.buffer(u64::from(boxon_vkshader::emit::TLAS_TABLE_ENTRIES) * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        let tb = self.d.buffer(umem::budget::Account::RtStructure, u64::from(boxon_vkshader::emit::TLAS_TABLE_ENTRIES) * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, tb.buf, 0, vk::WHOLE_SIZE, 0) })?;
         let blob = self.buf_blob(4, tb.addr, tb.size, vk::Format::UNDEFINED);
         let off = unsafe { self.dbx.get_descriptor_set_layout_binding_offset(self.set_layouts[0], crate::layout::SET0_RTAS) };
@@ -1112,7 +1112,7 @@ impl VulkanBackend {
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: off, size: n }]) })?;
         self.tlas_addrs = Some(tb);
         let bar = crate::envc!("VKB_ROOT_VRAM").map_or(true, |v| v != "0");
-        let scratch = (bar.then(|| self.d.buffer_bar(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).ok()).flatten()).map_or_else(|| self.d.buffer(SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true), Ok)?;
+        let scratch = (bar.then(|| self.d.buffer_bar(umem::budget::Account::Other("scratch slots"), SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).ok()).flatten()).map_or_else(|| self.d.buffer(umem::budget::Account::Other("scratch slots"), SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true), Ok)?;
         self.scratch = Some(scratch);
         unsafe {
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -1120,7 +1120,7 @@ impl VulkanBackend {
             let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
             let pl = self.d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
             // The report buffer's address as the shader's specialization constants 0 and 1 (clampreport.rs).
-            let rep = self.d.buffer_readback(clampreport::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+            let rep = self.d.buffer_readback(umem::budget::Account::Other("clamp report"), clampreport::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
             std::ptr::write_bytes(rep.ptr, 0, clampreport::BYTES as usize);
             let words = [rep.addr as u32, (rep.addr >> 32) as u32];
             let entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4), vk::SpecializationMapEntry::default().constant_id(1).offset(4).size(4)];
@@ -1153,7 +1153,7 @@ impl VulkanBackend {
             self.detile = (p, pl2);
             self.runs.rows_pipe = self.make_detile_rows(pl2)?;
         }
-        self.rect_buf = Some(self.d.buffer(RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
+        self.rect_buf = Some(self.d.buffer(umem::budget::Account::Other("rects"), RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
         self.strides = Some(st);
         self.write_flat_views();
         Ok(())
@@ -1419,6 +1419,7 @@ impl VulkanBackend {
     fn retire(&mut self) {
         let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         umem::inflight::retire(done);
+        umem::budget::retire(self.d.dev.handle(), done);
         while self.frame_ends.front().is_some_and(|&(_, s)| s <= done) {
             let (f, _) = self.frame_ends.pop_front().unwrap();
             umem::set_gpu_done_frame(f);
@@ -1474,7 +1475,7 @@ impl VulkanBackend {
                     }
                     if let Some(i) = img {
                         self.d.dev.destroy_image(i.image, None);
-                        self.d.dev.free_memory(i.mem, None);
+                        umem::budget::free_memory(&self.d.dev, i.mem);
                         if let Some(p) = self.arena_of.remove(&i.image) {
                             self.arena.free(p);
                             freed_arena = true;
@@ -1666,7 +1667,7 @@ impl VulkanBackend {
                 }
             }
         }
-        let st = self.d.buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
+        let st = self.d.buffer(umem::budget::Account::Staging, data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), st.ptr, data.len()) };
         let mut regions = vec![];
         let mut unmapped = None;
@@ -1830,7 +1831,7 @@ impl VulkanBackend {
             let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
             let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
             let st = self.strides.as_ref().ok_or("no stride table")?;
-            Ok((self.d.buffer_bar(self.dbuf0.size, u0)?, self.d.buffer_bar(self.dbuf1.size, u1)?, self.d.buffer_bar(st.size, us)?))
+            Ok((self.d.buffer_bar(umem::budget::Account::Descriptor, self.dbuf0.size, u0)?, self.d.buffer_bar(umem::budget::Account::Descriptor, self.dbuf1.size, u1)?, self.d.buffer_bar(umem::budget::Account::Descriptor, st.size, us)?))
         })();
         let (b0, b1, bs) = match made {
             Ok(x) => x,
@@ -1964,7 +1965,7 @@ impl VulkanBackend {
             if bytes == 0 || bytes > (256 << 20) {
                 continue;
             }
-            let Ok(buf) = self.d.buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true) else { continue };
+            let Ok(buf) = self.d.buffer(umem::budget::Account::Staging, bytes, vk::BufferUsageFlags::TRANSFER_DST, true) else { continue };
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
                 .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
@@ -3251,12 +3252,12 @@ impl Drop for VulkanBackend {
                 }
                 if let Some(i) = img {
                     self.d.dev.destroy_image(i.image, None);
-                    self.d.dev.free_memory(i.mem, None);
+                    umem::budget::free_memory(&self.d.dev, i.mem);
                 }
             }
             for i in self.graveyard.drain(..) {
                 self.d.dev.destroy_image(i.image, None);
-                self.d.dev.free_memory(i.mem, None);
+                umem::budget::free_memory(&self.d.dev, i.mem);
             }
             self.views_of.clear();
             for (_, v) in self.views.drain() {
@@ -3264,11 +3265,11 @@ impl Drop for VulkanBackend {
             }
             for (_, i) in self.images.drain() {
                 self.d.dev.destroy_image(i.image, None);
-                self.d.dev.free_memory(i.mem, None);
+                umem::budget::free_memory(&self.d.dev, i.mem);
             }
             for (_, (i, _)) in self.nulls.drain() {
                 self.d.dev.destroy_image(i.image, None);
-                self.d.dev.free_memory(i.mem, None);
+                umem::budget::free_memory(&self.d.dev, i.mem);
             }
             for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take()].into_iter().flatten() {
                 self.d.free_buf(b);

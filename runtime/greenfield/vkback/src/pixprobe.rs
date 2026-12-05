@@ -184,7 +184,7 @@ impl VulkanBackend {
             if let Some(b) = p.buf.take() {
                 self.d.free_buf(b);
             }
-            p.buf = self.d.buffer_readback(off * 2, vk::BufferUsageFlags::TRANSFER_DST).ok();
+            p.buf = self.d.buffer_readback(umem::budget::Account::Other("pixel probe"), off * 2, vk::BufferUsageFlags::TRANSFER_DST).ok();
             p.buf_size = if p.buf.is_some() { off * 2 } else { 0 };
         }
         let Some(buf) = p.buf.as_ref().map(|b| (b.buf, b.ptr)) else {

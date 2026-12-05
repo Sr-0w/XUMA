@@ -241,8 +241,8 @@ impl HwRt {
             (p, pl)
         };
         let lease_use = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
-        let heaps = [BufHeap::new(lease_use, false, 64 << 20), BufHeap::new(lease_use, true, 64 << 20)];
-        let store = BufHeap::new(vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, 256 << 20);
+        let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, 64 << 20), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
+        let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, 256 << 20);
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
@@ -378,6 +378,11 @@ impl HwRt {
     }
 
     /// The log line (every report window): counters and memory.
+    /// Its buffer heaps, for the budget's fragmentation report (`VulkanBackend::budget_line`).
+    pub(crate) fn budget_heaps(&self) -> [(&'static str, &BufHeap); 3] {
+        [("hwrt leases device", &self.heaps[0]), ("hwrt leases host", &self.heaps[1]), ("hwrt store", &self.store)]
+    }
+
     pub(crate) fn line(&self) -> String {
         let (held, n, used, spare) = self.bytes();
         let s = &self.stats;

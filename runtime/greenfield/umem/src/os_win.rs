@@ -190,15 +190,16 @@ unsafe fn probe_host_ptr_import(
     let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
         .host_pointer(host_ptr);
-    let res = device.allocate_memory(
+    let res = crate::budget::allocate_memory(
+        device,
         &vk::MemoryAllocateInfo::default()
             .allocation_size(req.size.max(size))
             .memory_type_index(ty)
             .push_next(&mut imp),
-        None,
+        crate::budget::Account::Other("umem import probe"),
     );
     if let Ok(m) = res {
-        device.free_memory(m, None);
+        crate::budget::free_memory(device, m);
     }
     device.destroy_buffer(buffer, None);
     res.map(|_| ())
@@ -853,6 +854,7 @@ unsafe fn import_host_pointer_chunk(
     size: u64,
     host_ptr: *mut c_void,
     handle: OsHandle,
+    account: crate::budget::Account,
 ) -> Result<RawChunk> {
     use vk::BufferUsageFlags as U;
     let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
@@ -919,13 +921,14 @@ unsafe fn import_host_pointer_chunk(
     let mut imp = vk::ImportMemoryHostPointerInfoEXT::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
         .host_pointer(host_ptr);
-    let memory = match mem.device.allocate_memory(
+    let memory = match crate::budget::allocate_memory(
+        &mem.device,
         &vk::MemoryAllocateInfo::default()
             .allocation_size(alloc_size)
             .memory_type_index(ty)
             .push_next(&mut imp)
             .push_next(&mut flags),
-        None,
+        account,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -945,7 +948,7 @@ unsafe fn import_host_pointer_chunk(
 
     if let Err(e) = mem.device.bind_buffer_memory(buffer, memory, 0) {
         mem.device.destroy_buffer(buffer, None);
-        mem.device.free_memory(memory, None);
+        crate::budget::free_memory(&mem.device, memory);
         release_handle(handle);
         return Err(e.into());
     }
@@ -958,10 +961,11 @@ unsafe fn import_host_pointer_chunk(
         handle,
         device_address: da,
         mem_type: ty,
+        account,
     })
 }
 
-pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<RawChunk> {
+pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64, account: crate::budget::Account) -> Result<RawChunk> {
     let _t = crate::span!("vk new_chunk");
     let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
     let size_usize = usize::try_from(size).map_err(|_| Error::Invalid("chunk size overflow"))?;
@@ -979,7 +983,7 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
             ptr: ptr as *mut u8,
             len: size,
         };
-        return import_host_pointer_chunk(mem, kind, size, ptr, handle);
+        return import_host_pointer_chunk(mem, kind, size, ptr, handle, account);
     }
     let section = create_section(size)?;
     let view = MapViewOfFile3(
@@ -1002,7 +1006,7 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
         host_ptr,
         len: size,
     };
-    import_host_pointer_chunk(mem, kind, size, host_ptr as *mut c_void, handle)
+    import_host_pointer_chunk(mem, kind, size, host_ptr as *mut c_void, handle, account)
 }
 
 pub(crate) unsafe fn make_private_placeholder_chunk(
@@ -1011,6 +1015,7 @@ pub(crate) unsafe fn make_private_placeholder_chunk(
     addr: usize,
     len: u64,
     prot: Prot,
+    account: crate::budget::Account,
 ) -> Result<RawChunk> {
     let _t = crate::span!("vk new_priv_chunk");
     let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
@@ -1042,7 +1047,7 @@ pub(crate) unsafe fn make_private_placeholder_chunk(
     }
 
     let handle = OsHandle::PlaceholderPrivate { addr, len };
-    let raw = match import_host_pointer_chunk(mem, kind, len, addr as *mut c_void, handle) {
+    let raw = match import_host_pointer_chunk(mem, kind, len, addr as *mut c_void, handle, account) {
         Ok(raw) => raw,
         Err(e) => {
             VirtualFree(addr as *mut c_void, len_usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
@@ -1057,7 +1062,7 @@ pub(crate) unsafe fn make_private_placeholder_chunk(
         if VirtualProtect(addr as *const c_void, len_usize, prot_flags(prot), &mut old) == 0 {
             let err = os_err();
             mem.device.destroy_buffer(raw.buffer, None);
-            mem.device.free_memory(raw.memory, None);
+            crate::budget::free_memory(&mem.device, raw.memory);
             VirtualFree(addr as *mut c_void, len_usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
             let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
             tr.insert_placeholder_and_coalesce(addr, addr + len_usize, alloc_base);
@@ -1082,6 +1087,7 @@ pub(crate) unsafe fn make_external_chunk(
     kind: Kind,
     addr: usize,
     len: u64,
+    account: crate::budget::Account,
 ) -> Result<RawChunk> {
     let _t = crate::span!("vk new_ext_chunk");
     let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
@@ -1089,7 +1095,7 @@ pub(crate) unsafe fn make_external_chunk(
         ptr: addr as *mut u8,
         len,
     };
-    import_host_pointer_chunk(mem, kind, len, addr as *mut c_void, handle)
+    import_host_pointer_chunk(mem, kind, len, addr as *mut c_void, handle, account)
 }
 
 #[cfg(test)]

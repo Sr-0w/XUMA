@@ -68,7 +68,7 @@ impl VulkanBackend {
             self.fail("the title window is not at the shaders' title base", || format!("window at {da:#x}, shaders built for {:#x}", umem::BIAS_REQUEST));
         }
         let base = self.mem_base;
-        match self.d.buffer_readback(FLAT_PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
+        match self.d.buffer_readback(umem::budget::Account::Other("flat view report"), FLAT_PAST_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER) {
             Ok(b) => {
                 // SAFETY: host-visible and FLAT_PAST_BYTES long; no GPU work names it yet.
                 unsafe { std::ptr::write_bytes(b.ptr, 0, FLAT_PAST_BYTES as usize) };

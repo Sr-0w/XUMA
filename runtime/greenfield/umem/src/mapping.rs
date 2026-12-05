@@ -259,7 +259,7 @@ impl Memory {
             addr,
             len,
             |k, size, pending| self.can_grow_pending(k, size, pending),
-            |k, size| unsafe { self.make_chunk(k, size) },
+            |k, size| unsafe { self.make_chunk(k, size, crate::budget::Account::Chunk(k)) },
             |raw| unsafe { self.free_raw_chunk(raw) },
             |msg| self.log(msg),
         )?;
@@ -318,7 +318,7 @@ impl Memory {
             drop(st);
 
             let got = if self.can_grow_pending(target_kind, len, 0) {
-                unsafe { os::make_external_chunk(self, target_kind, addr, len) }
+                unsafe { os::make_external_chunk(self, target_kind, addr, len, crate::budget::Account::Chunk(target_kind)) }
             } else {
                 Err(Error::OutOfMemory(target_kind))
             };
@@ -419,6 +419,7 @@ impl Memory {
                             addr + off as usize,
                             slice_len,
                             prot,
+                            crate::budget::Account::Chunk(target_kind),
                         )
                     }
                 } else {
@@ -1154,7 +1155,7 @@ impl Memory {
             // the other test, counts the memory at once.)
             let pending = made.iter().filter(|m: &&(usize, crate::RawChunk, Kind)| m.2 == kind).count() as u64 * size;
             let got = if self.can_grow(kind, size + pending) {
-                self.make_chunk(kind, size).map(|r| (r, kind))
+                self.make_chunk(kind, size, crate::budget::Account::PoolPages).map(|r| (r, kind))
             } else {
                 Err(Error::OutOfMemory(kind))
             };
@@ -1162,7 +1163,7 @@ impl Memory {
                 Err(Error::OutOfMemory(_)) if kind == Kind::Vram && self.has_kind(Kind::GttWriteCombined) => {
                     self.log(&format!("VRAM full ({} MiB held), spilling pool chunk {idx} ({} MiB) to GTT write-combined",
                         self.held[0].load(Relaxed) >> 20, size >> 20));
-                    self.make_chunk(Kind::GttWriteCombined, size).map(|r| (r, Kind::GttWriteCombined))
+                    self.make_chunk(Kind::GttWriteCombined, size, crate::budget::Account::PoolPages).map(|r| (r, Kind::GttWriteCombined))
                 }
                 other => other,
             };
