@@ -1,6 +1,18 @@
 # Vulkan backend: state (read first after a compaction)
 
 
+
+**Morning 2026-12-05 (latest):**
+* Pass E merged into `vulkan/xmem-windows` (be634605, off by default): 54 of 64 trace programs fully
+  lifted, 10 partly, 0 fall back; the 35 software loops walk real structures (hybrid builder: the
+  title's XboxBvhBuilder still called). Full store translates with BOXON_HW_RT=1 (195 geometry
+  refused, as always). vkshader 354 tests pass. First in-game test: vk129 (bake first).
+* Pass B direct mode (`BOXON_DIRECT_DESC=1`, off): renders (vk117) after two fixes (entry indices
+  written; constant path tag), but **device loss ~200-350 presents after world entry** in every direct
+  run (vk110, vk117-vk127): not the entry descriptors (all null still loses), not pass C, window bound
+  added; RGD unusable on this machine. Open; next tool: a GPU breadcrumb of the last op.
+* Runs need an idle machine (heavy jobs trip the title's 30 s watchdogs +0x2215c35 / +0x23cf683).
+
 **Night 2026-12-04/05 (read `runs/2026-12-05-night.md`):**
 * Pass B step 1 done (off by default, `BOXON_DIRECT_DESC=1`): shaders read the heap slot's record
   and use one host descriptor per view-table entry (virtual index); CONSTANT views by address in the
