@@ -420,6 +420,8 @@ impl Live {
             && (!self.be.marks_on || self.be.marks.len() >= MK_CAP as usize)
             && self.be.ts_n >= TS_CAP
             && self.be.watch.is_none()
+            // The material tracker sees draws recorded by the renderer (mattrack.rs).
+            && !umem::mattrack::on()
             && self.be.msdebug.is_none()
             && self.be.probe.is_none()
             && self.be.pending.is_empty()

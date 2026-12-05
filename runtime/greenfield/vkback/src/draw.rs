@@ -159,6 +159,7 @@ impl crate::VulkanBackend {
     }
 
     fn draw_call_inner(&mut self, call: DrawCall) {
+        let mt_op = crate::mattrack::op_of(&call);
         let call_kind_mesh = matches!(call, DrawCall::Mesh { .. } | DrawCall::Indirect { kind: IndirectKind::DispatchMesh, .. });
         let Some(cb) = self.cb else { return };
         let id = self.rec.cur_pipeline;
@@ -447,6 +448,7 @@ impl crate::VulkanBackend {
             self.record_pro_root_uavs(Stage::Graphics, &trs);
         }
         self.draws += 1;
+        self.mattrack_op(mt_op, false, &trs, &vb_slots);
         let (p, t) = (self.rec.cur_pipeline, self.touched.len());
         self.prev_pipe = p;
         self.sync_op(|| format!("draw pipeline {p:#x} targets {t}"));
@@ -516,6 +518,7 @@ impl crate::VulkanBackend {
         self.dirty = true;
         self.record_pro_root_uavs(Stage::Compute, &tr);
         self.dispatches += 1;
+        self.mattrack_op(None, true, &tr, &[]);
         let p = self.rec.cur_pipeline;
         self.prev_pipe = p;
         self.sync_op(|| format!("dispatch pipeline {p:#x} {direct:?}"));

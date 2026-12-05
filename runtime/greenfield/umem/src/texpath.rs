@@ -31,7 +31,7 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("XUMA_TEXPATH").is_ok_and(|v| v == "1"))
 }
 
-fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
 }
@@ -302,6 +302,7 @@ pub(crate) fn page_shown(addr: u64) {
 /// The renderer made the Vulkan image of texture `id`.
 pub fn made(id: u64) {
     if on() {
+        crate::mattrack::tex_made(id);
         with(|s| {
             // An id made again (dropped and named again) is a new path.
             if let Some(i) = s.live.remove(&id) {
@@ -321,6 +322,7 @@ pub fn range(id: u64, addr: u64, len: u64, in_place: bool) {
             let t = s.tex(id);
             (t.addr, t.len, t.in_place) = (addr, len, in_place);
         });
+        crate::mattrack::tex_range(id, addr, len, in_place);
         if in_place {
             // Bound over its pages: no conversion; its contents are the pages'.
             filled(id, false);
@@ -368,6 +370,7 @@ pub fn filled(id: u64, partial: bool) {
         return;
     }
     let Some((i, addr, len)) = with(|s| s.live.get(&id).map(|&i| (i, s.texs[i].addr, s.texs[i].len))) else { return };
+    crate::mattrack::tex_filled(id, partial, addr, len);
     // The ledger is asked outside this module's lock (lock order: never the ledger under it).
     let numbers: Vec<(u64, Option<u64>)> = if len == 0 {
         vec![]
@@ -397,6 +400,7 @@ pub fn filled(id: u64, partial: bool) {
 /// A fill of texture `id` did not happen now, or the texture was invalidated.
 pub fn put(id: u64, what: Put) {
     if on() {
+        crate::mattrack::tex_put(id, what);
         with(|s| {
             let Some(&i) = s.live.get(&id) else { return };
             let now = now_us();
@@ -428,6 +432,7 @@ pub fn put(id: u64, what: Put) {
 /// A descriptor slot shows texture `id` (the first one counts).
 pub fn published(id: u64) {
     if on() {
+        crate::mattrack::tex_published(id);
         with(|s| {
             let Some(&i) = s.live.get(&id) else { return };
             if s.texs[i].published == 0 {
@@ -488,6 +493,7 @@ pub fn gone(id: u64) {
 /// The image of texture `id` went for this reason.
 pub fn gone_as(id: u64, why: Gone) {
     if on() {
+        crate::mattrack::tex_gone(id);
         with(|s| {
             if let Some(i) = s.live.remove(&id) {
                 (s.texs[i].gone, s.texs[i].gone_why) = (now_us(), why as u8);

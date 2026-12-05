@@ -54,6 +54,7 @@ mod derived;
 pub(crate) mod hwrt;
 mod texcheck;
 mod flatviews;
+mod mattrack;
 mod clear;
 mod draw;
 mod msdebug;
@@ -533,6 +534,8 @@ pub struct VulkanBackend {
     clamp_rep: Option<dev::Buf>,
     /// The past-the-window count shaders write and its value at the last report (`flatviews.rs`).
     flat_past: Option<dev::Buf>,
+    /// `XUMA_MATTRACK`: the material tracker's per-draw side (mattrack.rs).
+    mattrack: mattrack::DrawTrack,
     flat_past_seen: u32,
     /// Per entry of the count's per-shader table: its count at the last report.
     flat_past_counts: Vec<u32>,
@@ -942,6 +945,7 @@ impl VulkanBackend {
                 clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
                 clamp_rep: None,
                 flat_past: None,
+                mattrack: Default::default(),
                 flat_past_seen: 0,
                 flat_past_counts: Vec::new(),
                 clamp_tags: clampreport::Tags::default(),

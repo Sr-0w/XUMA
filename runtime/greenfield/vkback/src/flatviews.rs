@@ -42,10 +42,18 @@ const PAST_EVERY: u64 = 150;
 /// With the diagnostic page bitmap after the table (boxon-vkshader `PAGE_USAGE_AT`, `PAGE_USAGE_BYTES`).
 /// Two bitmaps: pages read by address, then pages written by address (G investigation).
 /// Then the last writer of each page (a shader's container id, one dword per 64 KiB page).
-const FLAT_PAST_BYTES: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16 + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
+const FLAT_PAST_BYTES: u64 = SAMPLED_AT + SAMPLED_BYTES;
 const PAGE_WRITER_BYTES: u64 = 4 << (umem::TITLE_ADDRESS_BITS - 16);
 pub(crate) const PAGE_USAGE_AT: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3);
+/// The material tracker's level 3 (`XUMA_MATTRACK_SPV=1` translations; boxon-vkshader
+/// `MATTRACK_WATCH_AT`, `MATTRACK_SAMPLED_AT`, `MATTRACK_SAMPLED_BYTES`): after the last writers, a
+/// watch header of four dwords (the host index watched, u32::MAX for none; its hits; the last
+/// sampling shader's container id; unused), then one bit per host heap index below the raw twins
+/// (2^21) that an image read used since the host last took the bits (`mattrack.rs`).
+pub(crate) const SAMPLED_WATCH_AT: u64 = PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
+pub(crate) const SAMPLED_AT: u64 = SAMPLED_WATCH_AT + 16;
+pub(crate) const SAMPLED_BYTES: u64 = (crate::RAW_TWIN as u64) / 8;
 /// Heap slots from `mem_base` on: the views, the null view and the count.
 pub(crate) const SLOTS: u32 = FLAT_PAST + 1;
 
@@ -72,6 +80,9 @@ impl VulkanBackend {
             Ok(b) => {
                 // SAFETY: host-visible and FLAT_PAST_BYTES long; no GPU work names it yet.
                 unsafe { std::ptr::write_bytes(b.ptr, 0, FLAT_PAST_BYTES as usize) };
+                // No slot watched (mattrack level 3): index 0 is a slot like any other.
+                // SAFETY: inside the buffer, as above.
+                unsafe { std::ptr::write_volatile(b.ptr.add(SAMPLED_WATCH_AT as usize) as *mut u32, u32::MAX) };
                 let blob = self.buf_blob(5, b.addr, FLAT_PAST_BYTES, vk::Format::UNDEFINED);
                 self.queue_desc(5, base + FLAT_PAST, &blob);
                 // SAFETY: inside the buffer, which lives as long as the renderer.
