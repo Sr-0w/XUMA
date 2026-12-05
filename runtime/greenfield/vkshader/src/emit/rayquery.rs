@@ -704,7 +704,23 @@ fn primary_write(inst: &Inst) -> Option<Value> {
 /// Analyzes `parts` and builds a [`Plan`] lifting every fully-verified BVH
 /// traversal loop into DXIL `RayQuery`.
 pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
+    analyze_excluding(parts, &HashSet::new(), None)
+}
+
+thread_local! {
+    /// The header of the lifted query whose lowering was refused (set by `Lower` where it
+    /// refuses: an exit mask it cannot give, a read of the skipped blocks, the query's own
+    /// emission), for `lower_counted` to leave that query alone and lift the others.
+    pub(in crate::emit) static REFUSED_QUERY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`analyze`] with the loops whose headers are in `excluded` left on the software walk (their
+/// lowering was refused), `why` the reason told for the first of them.
+pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: Option<&str>) -> Plan {
     let mut plan = Plan::default();
+    if let Some(w) = why_excluded {
+        plan.first_skip = Some(w.chars().take(96).collect());
+    }
     if !super::super::hw_rt()
         || parts.native.stage != HwStage::Cs
         || parts.res.bvh.is_empty()
@@ -827,7 +843,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // (while still seeding their actual lifted inputs!) and dropping any
     // candidate that fails verification until fixed-point, we stay 100% sound
     // AND lift multi-query shaders completely!
-    let mut active: Vec<bool> = vec![true; candidates.len()];
+    let mut active: Vec<bool> = candidates.iter().map(|c| !excluded.contains(&c.header)).collect();
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
     let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
 

@@ -165,22 +165,40 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
         l.ray_queries = plan.counts();
         return Ok(l);
     }
-    let counts = plan.counts();
-    // A program the lifted form does not lower is lowered as it was: the
-    // software traversal (`intersect.rs`), every query of it.
-    match lower_with(parts, counted, plan) {
-        Ok(mut l) => {
-            l.ray_queries = counts;
-            Ok(l)
-        }
-        Err(e) => {
-            let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
-            l.ray_queries = super::RayQueries {
-                found: counts.found,
-                why: Some(rayquery::lowering_refused(&e)),
-                ..Default::default()
-            };
-            Ok(l)
+    // A query whose lifted form the lowering refuses keeps its software walk (`intersect.rs`);
+    // every other one is lifted: the program is lowered again without it. A refusal that names
+    // no query (or names one twice) lowers the whole program as it was.
+    let mut plan = plan;
+    let mut excluded: HashSet<usize> = HashSet::new();
+    let mut first_why: Option<String> = None;
+    loop {
+        let counts = plan.counts();
+        rayquery::REFUSED_QUERY.set(None);
+        match lower_with(parts, counted, plan) {
+            Ok(mut l) => {
+                l.ray_queries = counts;
+                return Ok(l);
+            }
+            Err(e) => {
+                let why = rayquery::lowering_refused(&e);
+                match rayquery::REFUSED_QUERY.take() {
+                    Some(h) if excluded.insert(h) => {
+                        let w = first_why.get_or_insert(why).clone();
+                        plan = rayquery::analyze_excluding(parts, &excluded, Some(&w));
+                        if plan.is_active() {
+                            continue;
+                        }
+                        let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+                        l.ray_queries = plan.counts();
+                        return Ok(l);
+                    }
+                    _ => {
+                        let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+                        l.ray_queries = super::RayQueries { found: counts.found, why: Some(first_why.unwrap_or(why)), ..Default::default() };
+                        return Ok(l);
+                    }
+                }
+            }
         }
     }
 }
@@ -2953,7 +2971,10 @@ impl<'a> Lower<'a> {
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             if self.rq.by_header.contains_key(&b) {
-                self.emit_ray_query(b)?;
+                if let Err(e) = self.emit_ray_query(b) {
+                    rayquery::REFUSED_QUERY.set(Some(b));
+                    return Err(e);
+                }
                 continue;
             }
             if let Some(mids) = self.rq.merged_by_block.get(&b).cloned() {
@@ -3021,6 +3042,10 @@ impl<'a> Lower<'a> {
         if self.rq.is_active()
             && let Some((by, read)) = self.s.m.unreached_read_by()
         {
+            // The query whose skipped blocks made the value read.
+            let (rb, _) = self.s.m.where_is(read);
+            let ir = rb.and_then(|d| self.block.iter().position(|x| *x == Some(d)));
+            rayquery::REFUSED_QUERY.set(ir.and_then(|ir| self.rq.query_list.iter().find(|q| q.loop_blocks.contains(&ir)).map(|q| q.header)));
             if crate::env_var("BOXON_HW_RT_WHY").ok().as_deref() == Some("2") {
                 let ir_of = |blk: Option<usize>| blk.and_then(|d| self.block.iter().position(|x| *x == Some(d)));
                 let (rb, rop) = self.s.m.where_is(read);
@@ -4897,6 +4922,8 @@ impl<'a> Lower<'a> {
         let Some(query) = self.rq.query_list.iter().find(|x| x.latch == q && x.exit == b) else {
             return Ok(None);
         };
+        // (named if this edge is refused)
+        rayquery::REFUSED_QUERY.set(Some(query.header));
         let p = self.x.p;
         let st = self.x.st;
         let phi = &p.blocks[b].phis[i];
@@ -14243,7 +14270,11 @@ impl<'a> Lower<'a> {
                     }
                     let Some(qb) = self.tail[q] else { continue };
                     let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                    let arg = self.lifted_exit_mask(b, i, q, n).map_err(|w| unsupported(offset, w))?.unwrap_or(args[n]);
+                    let given = self.lifted_exit_mask(b, i, q, n);
+                    if given.is_ok() {
+                        rayquery::REFUSED_QUERY.set(None);
+                    }
+                    let arg = given.map_err(|w| unsupported(offset, w))?.unwrap_or(args[n]);
                     let x = self.boolean(arg, qb).map_err(|w| unsupported(offset, w))?;
                     incoming.push((x, qb));
                 }
