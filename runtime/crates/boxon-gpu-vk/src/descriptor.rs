@@ -926,7 +926,9 @@ fn live_entry(i: u32, generation: u32, view: &View) {
     crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
     // Pass B (`BOXON_DIRECT_DESC=1`): the entry's own descriptor, written once at its virtual slot
     // (vkshader `VIRT_SLOTS`, host index `VIEWS_AT + i`): shaders read the slot's record and use it.
-    if direct_desc() && i < boxon_vkshader::emit::VIEW_ENTRIES {
+    // Samplers keep the sampler heap's slots (shaders index samplers by slot).
+    let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    if direct_desc() && !sampler && i < boxon_vkshader::emit::VIEW_ENTRIES {
         crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [VIEW_TAG, i, generation]);
     }
 }

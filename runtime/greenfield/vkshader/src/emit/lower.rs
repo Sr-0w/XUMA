@@ -7116,18 +7116,24 @@ impl<'a> Lower<'a> {
         let mut by_address: Vec<V> = Vec::new();
         let mut handled = None;
         if let Some((load, first)) = direct {
-            let (w0, w1) = self.slot_record(load, first)?;
+            let (tag, w0, w1) = self.slot_record3(load, first)?;
             let c = self.cur;
             let (k30, one) = (self.s.m.i32(30), self.s.m.i32(1));
             let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
-            let is_constant = self.s.m.cmp(c, pred::EQ, kind, one);
+            // A record (tag) of kind 1 only: other bytes (no record, a read inside a slot) whose top
+            // bits happen to be 01 are not a constant buffer view (vk109/vk110: black picture).
+            let tagk = self.s.m.i32(super::shader::VIEW_TAG_WORD);
+            let is_view = self.s.m.cmp(c, pred::EQ, tag, tagk);
+            let kind_one = self.s.m.cmp(c, pred::EQ, kind, one);
+            let is_constant = self.s.m.bin(c, Bin::And, is_view, kind_one);
             let at = self.begin_guarded(Some(is_constant));
             let values = self.constant_by_address(w0, w1, addr, count);
             let zero = self.s.m.i32(0);
             let pairs: Vec<(V, V)> = values.iter().map(|&x| (x, zero)).collect();
             by_address = self.end_guarded(at, &pairs);
             let c = self.cur;
-            let other = self.s.m.cmp(c, pred::NE, kind, one);
+            let t = self.s.m.bool(true);
+            let other = self.s.m.bin(c, Bin::Xor, is_constant, t);
             handled = self.begin_guarded(Some(other));
         }
         let c = self.cur;
