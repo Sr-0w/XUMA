@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -220,12 +220,6 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if whole && !at.is_null() {
         committed_whole().insert(at as usize, size);
-    }
-    // (the title asks for its 32-bit heap with kind 0x42000,
-    // without the 64 KiB page bits: not `placeholder` above, though the host
-    // makes a placeholder of it all the same.)
-    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 {
@@ -786,31 +780,95 @@ impl Physical {
     }
 }
 
-/// The title's pages by number (a mirror of the page ledger's numbers, umem `ledger.rs`, kept during
-/// stage M1 for the mapping code that resolves numbers to sections; numbers are the ledger's).
-struct Pages {
-    pages: HashMap<usize, Slice>,
-}
-
-/// Where the title sees its pages: [`Physical::views`] the other way.
-/// Locked apart from them, and only for a moment ([`PAGES`]).
+/// The sections behind the title's physical pages, by the page ledger's identity (umem `ledger.rs`,
+/// contract C0): the ledger names a page's backing, this resolves it to the section the mapping code
+/// maps. Each section is kept while the ledger knows one of its pages.
 #[derive(Default)]
-struct Shown {
-    /// The addresses that show a page, by the page's section and index.
-    /// Views of more than [`SHORT`] pages are in `long`.
-    pages: HashMap<(usize, usize), Vec<usize>>,
-    /// Address, bytes, section, first page.
-    long: Vec<(usize, usize, usize, usize)>,
+struct Sections {
+    /// Section identity -> the section and how many of its pages the ledger still knows.
+    by_id: HashMap<u64, (Arc<Section>, usize)>,
+    /// First pool byte offset -> identity, for pool-backed sections.
+    by_pool: BTreeMap<u64, u64>,
 }
 
-/// Pages of a view noted page by page in [`Shown::pages`].
-const SHORT: usize = 64;
+static SECTIONS: LazyLock<RwLock<Sections>> = LazyLock::new(Default::default);
 
-/// Taken after [`PHYSICAL`] where both are.
-static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
+fn section_id(section: &Section) -> u64 {
+    section as *const Section as u64
+}
 
-fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
-    SHOWN.write().unwrap_or_else(|e| e.into_inner())
+impl Sections {
+    fn register(&mut self, section: Arc<Section>) {
+        let id = section_id(&section);
+        if let Some(offset) = section.pool {
+            self.by_pool.insert(offset, id);
+        }
+        let pages = section.pages;
+        self.by_id.insert(id, (section, pages));
+    }
+
+    fn slice(&self, backing: umem::ledger::Backing) -> Option<Slice> {
+        match backing {
+            umem::ledger::Backing::Section(id, index) => {
+                self.by_id.get(&id).map(|(section, _)| Slice { section: section.clone(), index: index as usize })
+            }
+            umem::ledger::Backing::Pool(offset) => {
+                let (&first, &id) = self.by_pool.range(..=offset).next_back()?;
+                let (section, _) = self.by_id.get(&id)?;
+                let index = ((offset - first) / PAGE as u64) as usize;
+                (index < section.pages).then(|| Slice { section: section.clone(), index })
+            }
+        }
+    }
+
+    /// The ledger let these pages go: sections none of whose pages it knows any more are returned
+    /// (dropped by the caller outside the lock: the last one unmaps the section's window).
+    fn release(&mut self, gone: &[umem::ledger::Backing]) -> Vec<Arc<Section>> {
+        let mut dead = Vec::new();
+        for &b in gone {
+            let id = match b {
+                umem::ledger::Backing::Section(id, _) => Some(id),
+                umem::ledger::Backing::Pool(offset) => self.by_pool.range(..=offset).next_back().map(|(_, &id)| id),
+            };
+            let Some(id) = id else { continue };
+            if let Some(entry) = self.by_id.get_mut(&id) {
+                entry.1 -= 1;
+                if entry.1 == 0 {
+                    let (section, _) = self.by_id.remove(&id).expect("present");
+                    if let Some(offset) = section.pool {
+                        self.by_pool.remove(&offset);
+                    }
+                    dead.push(section);
+                }
+            }
+        }
+        dead
+    }
+}
+
+/// The sections of the title's page numbers (None: not the title's), from the ledger.
+fn slices_of(numbers: &[usize]) -> Vec<Option<Slice>> {
+    let ledger = umem::ledger::lock();
+    let sections = SECTIONS.read().unwrap_or_else(|e| e.into_inner());
+    numbers.iter().map(|&n| ledger.page(n as u64).and_then(|p| sections.slice(p.backing))).collect()
+}
+
+/// Pages the ledger let go (freed and shown nowhere any more): their sections' counts.
+fn release_backings(gone: Vec<umem::ledger::Backing>) {
+    if gone.is_empty() {
+        return;
+    }
+    let dead = SECTIONS.write().unwrap_or_else(|e| e.into_inner()).release(&gone);
+    drop(dead);
+}
+
+/// Where the title sees the page at `slice` (each address, one page), from the ledger.
+fn addresses_in(ledger: &umem::ledger::Ledger, slice: &Slice) -> Vec<(usize, usize)> {
+    ledger
+        .number_of(backing(&slice.section, slice.index))
+        .and_then(|n| ledger.page(n))
+        .map(|p| p.views.iter().map(|&v| (v as usize, PAGE)).collect())
+        .unwrap_or_default()
 }
 
 /// Diagnostic (corruption G, `BOXON_PAGE_HISTORY=1`): the last events of each title page address
@@ -900,70 +958,43 @@ fn ledger_divergence(what: &str, detail: std::fmt::Arguments) {
     }
 }
 
-impl Shown {
-    fn note(&mut self, base: usize, len: usize, slice: &Slice) {
-        {
-            let mut ledger = umem::ledger::lock();
-            for k in 0..len / PAGE {
-                if let Err(e) = ledger.map_backing((base + k * PAGE) as u64, backing(&slice.section, slice.index + k)) {
+/// A view of `len` bytes from `slice` on is shown at `base`: the page ledger learns each page's new
+/// address (C0), and the page history notes it.
+fn views_shown(base: usize, len: usize, slice: &Slice) {
+    let section = Arc::as_ptr(&slice.section) as usize;
+    let mut gone = Vec::new();
+    {
+        let mut ledger = umem::ledger::lock();
+        for k in 0..len / PAGE {
+            match ledger.map_backing((base + k * PAGE) as u64, backing(&slice.section, slice.index + k)) {
+                Ok(g) => gone.extend(g),
+                Err(e) => {
                     ledger_divergence("view shown", format_args!("{:#x}: {e:?}", base + k * PAGE));
                     break;
                 }
             }
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
-        if len / PAGE > SHORT {
-            if *history::ON && len / PAGE <= 4096 {
-                for k in 0..len / PAGE {
-                    history::note(b'S', base + k * PAGE, section, slice.index + k);
-                }
-            }
-            self.long.push((base, len, section, slice.index));
-            return;
-        }
+    }
+    release_backings(gone);
+    if *history::ON && len / PAGE <= 4096 {
         for k in 0..len / PAGE {
-            self.pages.entry((section, slice.index + k)).or_default().push(base + k * PAGE);
             history::note(b'S', base + k * PAGE, section, slice.index + k);
         }
     }
+}
 
-    fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
-        if let Err(e) = umem::ledger::lock().unmap(base as u64, len as u64) {
-            ledger_divergence("view hidden", format_args!("{base:#x}+{len:#x}: {e:?}"));
-        }
-        let section = Arc::as_ptr(&slice.section) as usize;
-        if len / PAGE > SHORT {
-            if *history::ON && len / PAGE <= 4096 {
-                for k in 0..len / PAGE {
-                    history::note(b'H', base + k * PAGE, section, slice.index + k);
-                }
-            }
-            self.long.retain(|view| view.0 != base);
-            return;
-        }
-        for k in 0..len / PAGE {
-            let key = (section, slice.index + k);
-            history::note(b'H', base + k * PAGE, section, slice.index + k);
-            if let Some(at) = self.pages.get_mut(&key) {
-                at.retain(|&at| at != base + k * PAGE);
-                if at.is_empty() {
-                    self.pages.remove(&key);
-                }
-            }
-        }
+/// The view at `base` is gone.
+fn views_hidden(base: usize, len: usize, slice: &Slice) {
+    let section = Arc::as_ptr(&slice.section) as usize;
+    gpu_work_check("hide", base, len);
+    match umem::ledger::lock().unmap(base as u64, len as u64) {
+        Ok(gone) => release_backings(gone),
+        Err(e) => ledger_divergence("view hidden", format_args!("{base:#x}+{len:#x}: {e:?}")),
     }
-
-    /// Where the title sees the page at `slice`: addresses and bytes.
-    fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
-        let section = Arc::as_ptr(&slice.section) as usize;
-        let mut out: Vec<(usize, usize)> =
-            self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
-        for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
-            }
+    if *history::ON && len / PAGE <= 4096 {
+        for k in 0..len / PAGE {
+            history::note(b'H', base + k * PAGE, section, slice.index + k);
         }
-        out
     }
 }
 
@@ -982,25 +1013,6 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The title's pages. Apart from the views: DirectStorage looks pages up at
-/// every request, from 24 workers, and used to wait there for the title's
-/// mapping calls (12,000 waits of 1 to 170 ms in a load of 90 s). Written
-/// only where the title allocates or frees pages. Taken after [`PHYSICAL`]
-/// where both are.
-static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
-    RwLock::new(Pages {
-        // Page numbers are opaque to titles.
-        pages: HashMap::new(),
-    })
-});
-
-fn page_table() -> RwLockReadGuard<'static, Pages> {
-    PAGES.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
-    PAGES.write().unwrap_or_else(|e| e.into_inner())
-}
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
@@ -1062,27 +1074,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // Few (three on the title): what the title asks of each pool allocation (placement, row 5a).
         tracing::info!(flags = format_args!("{flags:#x}"), mb = size >> 20, offset_mb = offset >> 20, "physical pages allocated");
     }
-    let mut table = page_table_mut();
     // The page ledger gives the numbers (C0: one authority on the title's pages).
     let allocated = umem::ledger::lock().allocate(n as u64, |i| backing(&section, i as usize));
     let Ok(first) = allocated.map(|f| f as usize) else {
-        drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
         // SAFETY: checked non-null. The section goes with `section`.
         unsafe { count.write(0) };
         return 0;
     };
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
-    }
-    // Title memory is touched without our locks: a fault there may wait for
-    // a mapping call, which takes them.
-    drop(table);
+    SECTIONS.write().unwrap_or_else(|e| e.into_inner()).register(section);
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -1102,14 +1103,15 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     }
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
-    let mut table = page_table_mut();
-    if let Err(e) = umem::ledger::lock().free(&numbers.iter().map(|&p| p as u64).collect::<Vec<_>>()) {
-        ledger_divergence("XMemFreePhysicalPages", format_args!("{e:?}"));
+    let freed = umem::ledger::lock().free(&numbers.iter().map(|&p| p as u64).collect::<Vec<_>>());
+    match freed {
+        // The last page of a section unmaps its window (dropped outside the locks).
+        Ok(gone) => release_backings(gone),
+        Err(e) => {
+            ledger_divergence("XMemFreePhysicalPages", format_args!("{e:?}"));
+            return 0;
+        }
     }
-    // Dropped without the lock: the last page of a section unmaps its window.
-    let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
-    drop(table);
-    drop(gone);
     1
 }
 
@@ -1179,10 +1181,10 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let table = page_table();
+    let slices = slices_of(pages);
     let mut runs: Vec<(Slice, usize)> = Vec::new();
-    for page in pages {
-        let Some(slice) = table.pages.get(page) else {
+    for (page, slice) in pages.iter().zip(&slices) {
+        let Some(slice) = slice else {
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
             return None;
         };
@@ -1201,10 +1203,10 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
 
 /// Whether the title owns every page under bytes `[offset, offset + len)`.
 pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
-    let table = page_table();
+    let ledger = umem::ledger::lock();
     pages
         .get(offset / PAGE..(offset + len).div_ceil(PAGE))
-        .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
+        .is_some_and(|pages| pages.iter().all(|&page| ledger.page(page as u64).is_some()))
 }
 
 /// Where the title sees the pages under bytes `[offset, offset + len)` now,
@@ -1239,18 +1241,16 @@ pub(crate) fn identity_hash(at: u64, len: u64) -> u64 {
 }
 
 pub(crate) fn page_identities(pages: &[usize]) -> Vec<(usize, usize)> {
-    let table = page_table();
-    pages.iter().map(|n| table.pages.get(n).map_or((0, 0), |s| (Arc::as_ptr(&s.section) as usize, s.index))).collect()
+    slices_of(pages).into_iter().map(|s| s.map_or((0, 0), |s| (Arc::as_ptr(&s.section) as usize, s.index))).collect()
 }
 
 pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
     let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
-    let slices: Vec<Slice> = {
-        let table = page_table();
-        numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
+    let slices: Vec<Slice> = slices_of(numbers).into_iter().flatten().collect();
+    let mut at: Vec<(usize, usize)> = {
+        let ledger = umem::ledger::lock();
+        slices.iter().flat_map(|slice| addresses_in(&ledger, slice)).collect()
     };
-    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
-    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
     at.sort_unstable();
     at
 }
@@ -1391,7 +1391,7 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
         };
     };
     let pool = slice.section.pool.map(|p| p + (slice.index * PAGE) as u64);
-    let shown = SHOWN.try_read().ok().map(|s| s.at(&slice)).unwrap_or_default();
+    let shown = umem::ledger::global().try_lock().ok().map(|l| addresses_in(&l, &slice)).unwrap_or_default();
     // Each address we show the page at, against what the title's own calls put there (a view the title
     // moved elsewhere or let go is stale: whatever writes through it writes into this page), and whether
     // its first bytes are this page's (the OS maps the same page there).
@@ -1448,6 +1448,7 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     let hist = history::describe(at & !(PAGE - 1), Some((Arc::as_ptr(&slice.section) as usize, slice.index)));
     let mut kept = super::dstorage::kept::note(at, readable_now).unwrap_or_default();
     kept += &super::dstorage::kept::ledger_note(at, readable_now).unwrap_or_default();
+    kept += &umem::ledger::crash_note(at as u64);
     Some(format!("section {:#x} page {} pool {} | shown at {} | {} | {gpu}{pending}{hist}{kept}", Arc::as_ptr(&slice.section) as usize, slice.index,
         pool.map_or("-".into(), |p| format!("{p:#x}")), list.join(" "), bytes))
 }
@@ -1486,19 +1487,16 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
         return Vec::new();
     };
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
+    let slices: Vec<Option<Slice>> = slices_of(touched);
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        let ledger = umem::ledger::lock();
         for (i, slice) in slices.iter().enumerate() {
             let Some(slice) = slice else { continue };
             // The bytes of this page that the write covers.
             let lo = if i == 0 { offset % PAGE } else { 0 };
             let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+            pieces.extend(addresses_in(&ledger, slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
         }
     }
     pieces.sort_unstable();
@@ -1647,108 +1645,6 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`BOXON_PORT_CONSTANTS=1`; the GPU side's half is
-/// `boxon_gpu_vk`'s `port`): read here for xmem's part, [`arrange`].
-fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| boxon_core::env::flag("BOXON_PORT_CONSTANTS"));
-    *ON
-}
-
-/// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes (one, of 185 MB, in the title).
-static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-/// Pages given another place in their section so far by [`arrange`], and
-/// the times it found a page that was not fresh.
-static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
-/// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
-/// the same size, the page numbers are given the slices of that section in
-/// the reservation's address order (each page at its offset in the
-/// reservation), so that the reservation becomes one stretch of the section
-/// and the GPU side can open it as one heap.
-///
-/// the title takes all the pages of its 185 MB heap in one call
-/// and maps its five pieces in another order than their addresses (run
-/// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
-/// never written (no commit bit), so every page still reads as zeros and
-/// which slice a number names is not observable by the title.
-fn arrange(base: usize, pages: &[usize]) {
-    let Some((first, bytes)) = LOW_RESERVATIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .copied()
-        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
-    else {
-        return;
-    };
-    let mut table = page_table_mut();
-    let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
-        return;
-    };
-    if section.pages * PAGE < bytes
-        || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
-    {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-            tracing::warn!(
-                at = format_args!("{base:#x}"),
-                pages = pages.len(),
-                section_pages = section.pages,
-                reservation = bytes / PAGE,
-                "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
-            );
-        }
-        return;
-    }
-    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
-    // Which number has which slice of the section.
-    let mut owner: HashMap<usize, usize> = table
-        .pages
-        .iter()
-        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
-        .map(|(&number, s)| (s.index, number))
-        .collect();
-    let mut moved = 0u64;
-    for (i, number) in pages.iter().enumerate() {
-        let want = (base - first) / PAGE + i;
-        let Some(have) = table.pages.get(number).map(|s| s.index) else {
-            continue;
-        };
-        if have == want {
-            continue;
-        }
-        if !fresh(have) || !fresh(want) {
-            ARRANGED[1].fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        if let Some(other) = owner.get(&want).copied()
-            && let Some(slice) = table.pages.get_mut(&other)
-        {
-            slice.index = have;
-            owner.insert(have, other);
-        }
-        if let Some(slice) = table.pages.get_mut(number) {
-            slice.index = want;
-        }
-        owner.insert(want, *number);
-        moved += 1;
-    }
-    if moved > 0 {
-        let all = ARRANGED[0].fetch_add(moved, Ordering::Relaxed) + moved;
-        tracing::info!(
-            at = format_args!("{base:#x}"),
-            pages = pages.len(),
-            moved,
-            all,
-            not_fresh = ARRANGED[1].load(Ordering::Relaxed),
-            "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
-        );
-    }
-}
-
 // A page mapping that shows the pages asked for already, at those
 // addresses, is left alone ("remap same"). The views
 // stay as they are, and their guards too (a guard says the title wrote the
@@ -1780,11 +1676,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    if port_on()
-        && let Some(pages) = &pages
-    {
-        arrange(base, pages);
-    }
     let mut costed = Costed::begin(Some(n));
     let _called = boxon_gpu_vk::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
@@ -1801,10 +1692,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // nothing to do ("remap same", above `Physical`).
     if let Some(pages) = &pages
         && n > 0
-        && {
-            let table = page_table();
-            pages.iter().enumerate().all(|(i, page)| table.pages.get(page).is_some_and(|slice| physical.shows(base + i * PAGE, slice)))
-        }
+        && slices_of(pages).iter().enumerate().all(|(i, slice)| slice.as_ref().is_some_and(|slice| physical.shows(base + i * PAGE, slice)))
     {
         #[cfg(all(windows, feature = "diagnostics"))]
         {
@@ -1824,10 +1712,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Win32 analogue MapUserPhysicalPages does ("if the function fails, no mapping is done,
     // partial or otherwise"); shortcut: the console's own XMemMapPhysicalPages is assumed to
     // behave alike (not documented; what would prove it: a console trace of a failed call).
-    let slices: Vec<Option<Slice>> = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
-    };
+    let slices: Vec<Option<Slice>> = slices_of(&pages);
     if let Some(i) = slices.iter().position(Option::is_none) {
         refused(Refused::UnknownPage, || {
             format!("XMemMapPhysicalPages({base:#x}, {n}, ...): page {} of the list is {:#x}, not the title's; nothing changed", i, pages[i])
@@ -2057,11 +1942,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
         {
-            let table = page_table();
+            let looked = slices_of(&wanted[at..].iter().map(|w| w.1).collect::<Vec<_>>());
             let mut touched = std::collections::HashSet::new();
             let mut non_pool = 0usize;
-            for &(to, page) in &wanted[at..] {
-                let slice = (page != 0).then(|| table.pages.get(&page).cloned()).flatten();
+            for (&(to, page), looked) in wanted[at..].iter().zip(looked) {
+                let slice = if page != 0 { looked } else { None };
                 // Only cap non-pool host ops at `GROUP`; pool ops coalesce inside `change()`.
                 let is_pool = match &slice {
                     Some(s) => s.section.pool.is_some(),
@@ -2252,7 +2137,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
+                    views_hidden(op.at, size, &slice);
                     op.pool = slice.section.pool.is_some();
                 }
                 boxon_gpu_vk::title_memory_unmapping(op.at, PAGE);
@@ -2515,7 +2400,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
+                views_shown(op.at, PAGE, &slice);
                 boxon_gpu_vk::title_memory_remapped(op.at, PAGE);
                 boxon_gpu_vk::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
@@ -2679,7 +2564,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             for (at, len, slice) in runs {
                 physical.holes.remove(&at);
                 boxon_gpu_vk::title_gpu_only_mapped(at, len, true);
-                shown_mut().note(at, len, &slice);
+                views_shown(at, len, &slice);
                 boxon_gpu_vk::title_memory_remapped(at, len);
                 boxon_gpu_vk::title_memory_view(at, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(at, (len, slice));
@@ -2753,7 +2638,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 }
                 let _ = idx;
                 boxon_gpu_vk::title_umem_mapped(*at, *len, true);
-                shown_mut().note(*at, *len, slice);
+                views_shown(*at, *len, slice);
                 boxon_gpu_vk::title_memory_remapped(*at, *len);
                 boxon_gpu_vk::title_memory_view(*at, *len, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(*at, (*len, slice.clone()));
@@ -2780,7 +2665,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    shown_mut().note(base, len, &slice);
+    views_shown(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
     boxon_gpu_vk::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -3072,7 +2957,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
-    gpu_work_check("unmap", base, len);
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -3091,7 +2975,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             let Some((size, slice)) = physical.views.remove(&at) else {
                 continue;
             };
-            shown_mut().forget(at, size, &slice);
+            views_hidden(at, size, &slice);
             if at < base || at + size > end {
                 boxon_gpu_vk::title_memory_splitting(at, size);
             }
@@ -3119,7 +3003,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
+        views_hidden(at, size, &slice);
         if at < base || at + size > end {
             boxon_gpu_vk::title_memory_splitting(at, size);
             overhangs.push((at, size, slice.clone()));
@@ -3650,33 +3534,6 @@ mod tests {
     }
 
     #[test]
-    fn the_32_bit_heap_gets_its_slices_in_address_order() {
-        // As the title's heap: a 32-bit reservation of 64 KiB pages, all of
-        // its pages from one call, mapped piece by piece in another order.
-        // The title's own kind: reserve and 0x40000, no 64 KiB page bits.
-        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
-        assert!(!base.is_null() && (base as usize) < 1 << 32);
-        assert!(LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize), "the reservation is known");
-        let pages = allocate(4);
-        let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
-        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
-        // The last two pages' place first, from the array's start.
-        arrange(at(2) as usize, &pages[..2]);
-        assert_eq!(XMemMapPhysicalPages(at(2), 2, pages.as_ptr()), at(2));
-        arrange(base as usize, &pages[2..]);
-        assert_eq!(XMemMapPhysicalPages(base, 2, pages[2..].as_ptr()), base);
-        assert_eq!([index(pages[0]), index(pages[1]), index(pages[2]), index(pages[3])], [Some(2), Some(3), Some(0), Some(1)]);
-        // Mapped already: nothing moves any more.
-        arrange(base as usize, &pages[..2]);
-        assert_eq!(index(pages[0]), Some(2));
-        // SAFETY: mapped read-write.
-        unsafe { at(3).cast::<u32>().write(7) };
-        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
-        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
-    }
-
-
-    #[test]
     fn physical_pages_map_alias_and_unmap() {
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -4137,7 +3994,7 @@ mod tests {
 
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
-        let slice = page_table().pages.get(&page).cloned().expect("known page");
+        let slice = slices_of(&[page]).pop().flatten().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
     }
 

@@ -75,6 +75,19 @@ pub fn global() -> &'static std::sync::Mutex<Ledger> {
     &L
 }
 
+/// For crash reports (try-lock: a crash may happen under the lock): what the ledger knows of the page
+/// at title address `addr`.
+pub fn crash_note(addr: u64) -> String {
+    let Ok(l) = global().try_lock() else { return " | ledger: locked".into() };
+    match l.shown_at(addr) {
+        None => " | ledger: no page shown here".into(),
+        Some((n, p)) => {
+            let views: Vec<String> = p.views.iter().map(|v| format!("{v:#x}")).collect();
+            format!(" | ledger: page {n:#x} ({:?}) {:?} gen {} allocation {:#x}, shown at [{}]", p.backing, p.state, p.gen, p.allocation, views.join(" "))
+        }
+    }
+}
+
 /// Locks the process's ledger.
 pub fn lock() -> std::sync::MutexGuard<'static, Ledger> {
     global().lock().unwrap_or_else(|p| p.into_inner())
