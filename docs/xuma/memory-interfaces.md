@@ -11,7 +11,7 @@ architecture). Today all of them live in the `umem` crate (the future `xuma-memo
 | 2 | Transition stream: `ledger::Transition`, `watch_transitions`, `take_transitions` | M1/M2 (lead agent) | stable (stream position mapping: M2, see 6) |
 | 3 | GPU work states: `umem::inflight` (recorded / submitted / completed by serial) | M2 (lead agent) | seed; extended in M2 |
 | 4 | Derived objects: `umem::derived` | **M4 (Fable agent)** | to build |
-| 5 | Budget: `umem::budget` | **M5 (Opus agent)** | to build |
+| 5 | Budget: `umem::budget` | **M5 (Opus agent)** | built (branch `xuma/m5-budget`) |
 | 6 | Stream positions, bind sequencing, leases | M2/M3 (lead agent) | in progress |
 
 ## 1. Page ledger (`umem/src/ledger.rs`), stable
@@ -72,6 +72,37 @@ One account for all GPU-visible memory XUMA holds, tagged by owner:
 * every allocation site reports to it (umem chunks and pools, vkback arena, bufheap, RT, staging and
   upload rings, descriptor heaps); a test enumerates the allocation sites and fails if one is not
   accounted.
+
+### 5 as built (M5, 2026-12-05)
+* `Account` has one more owner than listed above: `Home` (pass A's device-local homes, `devheap`),
+  which is not the title's memory. `Account::is_title()`: `PoolPages` and `Chunk(_)`, the accounts the
+  console profile bounds.
+* One `Accounts` (the books) per Vulkan device, registered at device creation
+  (`budget::register_device`; umem's device is the primary, vkback's own tool devices have books of
+  their own) and dropped with it. `Accounts::charge(account, bytes, kind)` books on the kind's heap;
+  `budget::charge` is the same on the primary books.
+* `Charge`: `release()` (now), `release_after(reader_value)` (retires in `Accounts::retire(done)`,
+  which vkback calls at each `retire` with its timeline value, next to `inflight::retire`), or drop
+  (now). Retiring bytes stay booked and count against the limits.
+* Limits: per heap, the VK_EXT_memory_budget budget less what others than our books use on the heap
+  (read at registration, at each report and again before refusing); the console profile
+  (`budget::set_console_profile`, from `boxon_gpu_vk::console::set`: GPU-optimal + standard title
+  memory) bounds the title accounts. `BudgetError { limit: Heap | Profile }`: `retry()` after an
+  eviction, or `overrun()` (keeps the memory, rule-32 error "budget: an allocation passes its memory
+  limit", counted in the report). The allocation wrapper's callers cannot evict: they overrun.
+* Allocation sites: every `vkAllocateMemory` of umem and vkback is `budget::allocate_memory(device,
+  info, account)` (vkback: `Dev::alloc` and the buffer helpers take the account) and every
+  `vkFreeMemory` is `budget::free_memory`; umem's buried chunks, freed later in `binds::reap`, book out
+  through `budget::retire_memory` at the burial (`Memory::budget_bury`: at once when the reader already
+  passed, else at the reader value `reader_reserve`/`reader_submitted` gave). Freeing or retiring
+  memory the budget never booked is an invariant error. The tests
+  `budget::tests::every_allocation_goes_through_the_budget` (umem) and
+  `vkback/tests/budget_sites.rs` read the sources and fail on any raw call
+  (`budget::unbooked_calls`); the two frees in `binds.rs` are the only ones allowed.
+* Report (`Accounts::report`, one line `budget: ...` in vkback's stats every report window): per heap
+  held / limit / device budget and usage, title held / profile, per account held / peak / retiring /
+  objects and fragmentation (free bytes in partly used units, pushed by their owners with
+  `note_fragments`: umem chunks and homes `Memory::note_budget_fragments`, vkback arena, hwrt heaps).
 
 ## 6. What the lead agent provides next (M2/M3), which 4 and 5 will use
 * `seq -> submission` mapping (stream positions), so invalidations and releases happen at the right

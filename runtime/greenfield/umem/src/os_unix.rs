@@ -134,15 +134,15 @@ pub(crate) fn needs_64k_suballoc() -> bool {
     false
 }
 
-pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<RawChunk> {
+pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64, account: crate::budget::Account) -> Result<RawChunk> {
     let _t = crate::span!("vk new_chunk");
     let _tag = memreport::tag(["umem chunk vram", "umem chunk gtt", "umem chunk gttwc"][kind.index()]);
     let ty = mem.types[kind.index()].ok_or(Error::NoMemoryType(kind))?;
     let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut exp = vk::ExportMemoryAllocateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let memory = mem.device.allocate_memory(&vk::MemoryAllocateInfo::default()
-        .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), None)
+    let memory = crate::budget::allocate_memory(&mem.device, &vk::MemoryAllocateInfo::default()
+        .allocation_size(size).memory_type_index(ty).push_next(&mut exp).push_next(&mut flags), account)
         .map_err(|e| if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY || e == vk::Result::ERROR_OUT_OF_HOST_MEMORY
             { Error::OutOfMemory(kind) } else { e.into() })?;
     let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
@@ -154,10 +154,10 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
             | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
         .push_next(&mut ext), None) {
         Ok(b) => b,
-        Err(e) => { mem.device.free_memory(memory, None); return Err(e.into()); }
+        Err(e) => { crate::budget::free_memory(&mem.device, memory); return Err(e.into()); }
     };
     let req = mem.device.get_buffer_memory_requirements(buffer);
-    let fail = |e: Error| { mem.device.destroy_buffer(buffer, None); mem.device.free_memory(memory, None); e };
+    let fail = |e: Error| { mem.device.destroy_buffer(buffer, None); crate::budget::free_memory(&mem.device, memory); e };
     if req.memory_type_bits & (1 << ty) == 0 { return Err(fail(Error::NoMemoryType(kind))); }
     if let Err(e) = mem.device.bind_buffer_memory(buffer, memory, 0) { return Err(fail(e.into())); }
     let da = mem.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
@@ -166,13 +166,13 @@ pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64) -> Result<R
         Ok(fd) => fd,
         Err(e) => return Err(fail(e.into())),
     };
-    Ok(RawChunk { memory, buffer, handle: OsHandle(fd), device_address: da, mem_type: ty })
+    Ok(RawChunk { memory, buffer, handle: OsHandle(fd), device_address: da, mem_type: ty, account })
 }
 
-pub(crate) unsafe fn make_external_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64) -> Result<RawChunk> {
+pub(crate) unsafe fn make_external_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64, _account: crate::budget::Account) -> Result<RawChunk> {
     Err(Error::Invalid("external non-section chunk unsupported on unix"))
 }
 
-pub(crate) unsafe fn make_private_placeholder_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64, _prot: Prot) -> Result<RawChunk> {
+pub(crate) unsafe fn make_private_placeholder_chunk(_mem: &Memory, _kind: Kind, _addr: usize, _len: u64, _prot: Prot, _account: crate::budget::Account) -> Result<RawChunk> {
     Err(Error::Invalid("private placeholder fallback only on windows"))
 }
