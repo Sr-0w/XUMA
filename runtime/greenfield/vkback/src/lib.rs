@@ -17,6 +17,7 @@ macro_rules! envc {
 
 pub mod collect;
 pub mod tape;
+pub mod crumbs;
 mod cbpool;
 mod desccheck;
 pub mod dev;
@@ -802,7 +803,8 @@ impl VulkanBackend {
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
             // Pass E: acceleration structures only with `BOXON_HW_RT=1` on a device umem made with them.
             let accel = (hwrt::requested() && d.keep.as_ref().is_some_and(|m| m.has_ray_tracing())).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), accel }, d.pool, d.family);
+            let marker = crumbs::make(&d);
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), accel, marker }, d.pool, d.family);
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),

@@ -860,6 +860,12 @@ impl Memory {
                 // The GPU's own account of a device loss (faulting addresses, VK_EXT_device_fault): `fault_report`.
                 let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 if has(ash::ext::device_fault::NAME) { exts.push(ash::ext::device_fault::NAME.as_ptr()); g2 = g2.push_next(&mut fault_f); }
+                // GPU breadcrumbs (`VKB_BREADCRUMB=1`, diagnostics; vkback crumbs.rs): markers written
+                // at the start and end of each draw/dispatch name the ops in flight at a device loss.
+                if breadcrumbs_requested() && has(ash::amd::buffer_marker::NAME) {
+                    exts.push(ash::amd::buffer_marker::NAME.as_ptr());
+                    BUFFER_MARKER.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
                 instance.get_physical_device_features2(pdev, &mut g2);
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
@@ -1724,6 +1730,19 @@ pub fn watch_unmaps() {
 /// See [`UNMAPS`]: the ranges unmapped since the last call.
 pub fn take_unmapped() -> Vec<(u64, u64)> {
     std::mem::take(&mut *UNMAPS.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+static BUFFER_MARKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VKB_BREADCRUMB=1`: GPU breadcrumbs (diagnostics, off by default). Read once.
+pub fn breadcrumbs_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VKB_BREADCRUMB").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the device was made with VK_AMD_buffer_marker (`VKB_BREADCRUMB=1` on a device that has it).
+pub fn buffer_marker_enabled() -> bool {
+    BUFFER_MARKER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Pass E: `BOXON_HW_RT=1` (hardware ray tracing; off by default). Read once.

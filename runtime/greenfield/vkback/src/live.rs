@@ -428,6 +428,9 @@ impl Live {
                 if let Some(t) = self.be.tm.as_ref() {
                     (self.log)(&format!("vkback live: {}", t.m.fault_report()));
                 }
+                if let Some(r) = crate::crumbs::report() {
+                    (self.log)(&format!("vkback live: {r}"));
+                }
                 self.be.release_after_loss();
             }
             self.answer_signals(d);
@@ -757,6 +760,7 @@ impl Live {
                 // thread (`queue_call`); the renderer does not wait for it.
                 self.be.flush_held();
                 self.stats.presents += 1;
+                crate::crumbs::set_present(self.stats.presents);
                 for &r in resources {
                     self.obj(r, seq);
                 }

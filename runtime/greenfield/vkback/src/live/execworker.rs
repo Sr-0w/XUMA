@@ -112,7 +112,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 at,
                 len,
             });
-            pro.push(Op::Dispatch(1, 1, 1));
+            push_crumbed(pro, Op::Dispatch(1, 1, 1));
         } else if n > 1 {
             if n as u64 <= SCRATCH_SLOTS && self.snap.scratch.is_some() {
                 let (_, sptr, saddr) = self.snap.scratch.unwrap();
@@ -133,7 +133,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                     at,
                     len,
                 });
-                pro.push(Op::Dispatch((n as u32).div_ceil(64), 1, 1));
+                push_crumbed(pro, Op::Dispatch((n as u32).div_ceil(64), 1, 1));
             } else {
                 let pro = &mut self.out.cbs[pro_idx];
                 for pc in &self.epoch_clamps {
@@ -144,7 +144,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                         at,
                         len,
                     });
-                    pro.push(Op::Dispatch(1, 1, 1));
+                    push_crumbed(pro, Op::Dispatch(1, 1, 1));
                 }
             }
         }
@@ -748,7 +748,14 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset } => Op::DrawIndexedIndirect(buffer, offset, 1, 20),
             DrawCall::Indirect { buffer, offset, .. } => Op::DrawMeshIndirect(buffer, offset, 1, 12),
         };
+        let crumb = crate::crumbs::begin(id, crate::crumbs::Kind::Draw);
+        if let Some(q) = crumb {
+            self.cur_tape().push(Op::CrumbBegin(q));
+        }
         self.cur_tape().push(op);
+        if let Some(q) = crumb {
+            self.cur_tape().push(Op::CrumbEnd(q));
+        }
         if !keep {
             self.cur_tape().push(Op::EndRendering);
         }
@@ -793,10 +800,17 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             at,
             len,
         });
+        let crumb = crate::crumbs::begin(self.rec.cur_pipeline, crate::crumbs::Kind::Dispatch);
+        if let Some(q) = crumb {
+            self.cur_tape().push(Op::CrumbBegin(q));
+        }
         match (direct, indirect) {
             (Some((x, y, z)), _) => self.cur_tape().push(Op::Dispatch(x, y, z)),
             (_, Some((b, o))) => self.cur_tape().push(Op::DispatchIndirect(b, o)),
             _ => {}
+        }
+        if let Some(q) = crumb {
+            self.cur_tape().push(Op::CrumbEnd(q));
         }
         self.out.dirty = true;
         self.record_pro_root_uavs(Stage::Compute, tr);
@@ -1758,5 +1772,18 @@ mod tests {
         assert_eq!(w.out.sync.clamp_prologues, 2);
         assert_eq!(w.carry, sim_carry);
         assert!(w.out.note_agg.is_empty());
+    }
+}
+
+/// A prologue dispatch (the epoch's indirect clamps) between breadcrumbs (`crumbs.rs`; pipeline 0
+/// names the clamp program in the report).
+fn push_crumbed(t: &mut crate::tape::TapeData, op: Op) {
+    let crumb = crate::crumbs::begin(0, crate::crumbs::Kind::Dispatch);
+    if let Some(q) = crumb {
+        t.push(Op::CrumbBegin(q));
+    }
+    t.push(op);
+    if let Some(q) = crumb {
+        t.push(Op::CrumbEnd(q));
     }
 }

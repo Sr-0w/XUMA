@@ -68,6 +68,8 @@ pub struct Fns {
     pub dbx: ash::ext::descriptor_buffer::Device,
     /// `VK_KHR_acceleration_structure` (pass E, `BOXON_HW_RT=1` on a device that has it).
     pub accel: Option<ash::khr::acceleration_structure::Device>,
+    /// GPU breadcrumbs (`VKB_BREADCRUMB=1` on a device with VK_AMD_buffer_marker, `crumbs::make`).
+    pub marker: Option<(ash::amd::buffer_marker::Device, vk::Buffer)>,
 }
 
 /// One geometry of an acceleration-structure build, owned (pass E, `hwrt.rs`).
@@ -204,6 +206,9 @@ pub enum Op {
     PrimitiveRestartEnable(bool),
     /// Pass E: an acceleration-structure build (`record_as_build`).
     BuildAs(Box<AsBuild>),
+    /// GPU breadcrumbs (`crumbs.rs`): op `seq` starts (top of pipe) / has finished (bottom of pipe).
+    CrumbBegin(u32),
+    CrumbEnd(u32),
 }
 
 /// A command buffer's recorded commands.
@@ -693,6 +698,16 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
                 Some(a) => record_as_build(a, cb, b),
                 None => panic!("tape: an acceleration-structure build without VK_KHR_acceleration_structure"),
             },
+            Op::CrumbBegin(q) => {
+                if let Some((m, b)) = &f.marker {
+                    m.cmd_write_buffer_marker(cb, vk::PipelineStageFlags::TOP_OF_PIPE, *b, crate::crumbs::offset(*q, false), *q);
+                }
+            }
+            Op::CrumbEnd(q) => {
+                if let Some((m, b)) = &f.marker {
+                    m.cmd_write_buffer_marker(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *b, crate::crumbs::offset(*q, true), *q);
+                }
+            }
         }
     }
 }
