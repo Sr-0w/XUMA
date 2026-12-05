@@ -1,0 +1,307 @@
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 9ef03a6a..23d3b6f1 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -1540,6 +1540,7 @@ bool Converter::Impl::emit_srvs(const llvm::MDNode *srvs, const llvm::MDNode *re
+ 			ref.var_id = root_constant_id;
+ 			ref.root_descriptor = true;
+ 			ref.push_constant_member = vulkan_binding.buffer_binding.root_constant_index;
++			ref.wide_address = options.wide_root_space_enabled && bind_space == options.wide_root_space;
+ 			ref.stride = stride;
+ 			ref.resource_kind = resource_kind;
+ 			// This is out of spec, but games rely on this.
+@@ -2243,6 +2244,7 @@ bool Converter::Impl::emit_uavs(const llvm::MDNode *uavs, const llvm::MDNode *re
+ 			ref.var_id = root_constant_id;
+ 			ref.root_descriptor = true;
+ 			ref.push_constant_member = vulkan_binding.buffer_binding.root_constant_index;
++			ref.wide_address = options.wide_root_space_enabled && bind_space == options.wide_root_space;
+ 			ref.coherent = globally_coherent;
+ 			ref.rov = is_rov;
+ 			ref.stride = stride;
+@@ -10173,6 +10175,16 @@ void Converter::Impl::set_option(const OptionBase &cap)
+ 		break;
+ 	}
+ 
++	case Option::WideRootSpace:
++	{
++		auto &c = static_cast<const OptionWideRootSpace &>(cap);
++		options.wide_root_space_enabled = c.enabled;
++		options.wide_root_space = c.register_space;
++		options.wide_root_base[0] = c.base_lo;
++		options.wide_root_base[1] = c.base_hi;
++		break;
++	}
++
+ 	case Option::ShaderAbort:
+ 	{
+ 		auto &c = static_cast<const OptionShaderAbort &>(cap);
+diff --git a/dxil_converter.hpp b/dxil_converter.hpp
+index 3b388dec..ab3fb021 100644
+--- a/dxil_converter.hpp
++++ b/dxil_converter.hpp
+@@ -288,6 +288,7 @@ enum class Option : uint32_t
+ 	FloatControls2 = 54,
+ 	ShaderAbort = 55,
+ 	ConservativeSSBOVectorization = 56,
++	WideRootSpace = 58,
+ 	// 57 is removed.
+ 	Count
+ };
+@@ -942,6 +943,19 @@ struct OptionFloatControls2 : OptionBase
+ 	bool supported = false;
+ };
+ 
++struct OptionWideRootSpace : OptionBase
++{
++	OptionWideRootSpace()
++		: OptionBase(Option::WideRootSpace)
++	{
++	}
++
++	bool enabled = false;
++	unsigned register_space = 0;
++	uint32_t base_lo = 0;
++	uint32_t base_hi = 0;
++};
++
+ struct OptionShaderAbort : OptionBase
+ {
+ 	OptionShaderAbort()
+diff --git a/dxil_spirv_c.cpp b/dxil_spirv_c.cpp
+index 5ab6f4dc..8c76d425 100644
+--- a/dxil_spirv_c.cpp
++++ b/dxil_spirv_c.cpp
+@@ -1547,6 +1547,19 @@ dxil_spv_result dxil_spv_converter_add_option(dxil_spv_converter converter, cons
+ 		break;
+ 	}
+ 
++	case DXIL_SPV_OPTION_WIDE_ROOT_SPACE:
++	{
++		OptionWideRootSpace helper;
++		auto *w = reinterpret_cast<const dxil_spv_option_wide_root_space *>(option);
++		helper.enabled = w->enabled == DXIL_SPV_TRUE;
++		helper.register_space = w->register_space;
++		helper.base_lo = w->base_lo;
++		helper.base_hi = w->base_hi;
++
++		converter->options.emplace_back(duplicate(helper));
++		break;
++	}
++
+ 	case DXIL_SPV_OPTION_SHADER_ABORT:
+ 	{
+ 		OptionShaderAbort helper;
+diff --git a/dxil_spirv_c.h b/dxil_spirv_c.h
+index 355aa506..226de15f 100644
+--- a/dxil_spirv_c.h
++++ b/dxil_spirv_c.h
+@@ -507,7 +507,8 @@ typedef enum dxil_spv_option
+ 	DXIL_SPV_OPTION_FLOAT_CONTROLS_2 = 54,
+ 	DXIL_SPV_OPTION_SHADER_ABORT = 55,
+ 	DXIL_SPV_OPTION_CONSERVATIVE_SSBO_VECTORIZATION = 56,
+-	DXIL_SPV_OPTION_LEGACY_STRUCTURIZER = 57, /* This is immediately deprecated and will be removed at some point. */
++	DXIL_SPV_OPTION_LEGACY_STRUCTURIZER = 57,
++	DXIL_SPV_OPTION_WIDE_ROOT_SPACE = 58, /* Victory: BDA root descriptors of one register space take 64-bit byte offsets. */ /* This is immediately deprecated and will be removed at some point. */
+ 	DXIL_SPV_OPTION_INT_MAX = 0x7fffffff
+ } dxil_spv_option;
+ 
+@@ -910,6 +911,20 @@ typedef struct dxil_spv_option_float_controls_2
+ /* API compatibility */
+ typedef dxil_spv_option_float_controls_2 dxil_spv_options_float_controls_2;
+ 
++/* Root descriptors (BDA) declared in `register_space` are addressed with a 64-bit byte offset: a raw
++ * buffer access's coordinate 0 is the low 32 bits and coordinate 1 the high bits (rawBufferLoad/Store:
++ * index, elementOffset; atomics: offset0, offset1). Victory's title space: one root pointer, every
++ * title address by a 64-bit add. */
++typedef struct dxil_spv_option_wide_root_space
++{
++	dxil_spv_option_base base;
++	dxil_spv_bool enabled;
++	unsigned register_space;
++	/* The root's address, a constant of the shader (not a push constant): the title space's base. */
++	unsigned base_lo;
++	unsigned base_hi;
++} dxil_spv_option_wide_root_space;
++
+ typedef struct dxil_spv_option_shader_abort
+ {
+ 	dxil_spv_option_base base;
+diff --git a/opcodes/converter_impl.hpp b/opcodes/converter_impl.hpp
+index 690e7650..17ad7e5b 100644
+--- a/opcodes/converter_impl.hpp
++++ b/opcodes/converter_impl.hpp
+@@ -479,6 +479,7 @@ struct Converter::Impl
+ 		bool coherent = false;
+ 		bool rov = false;
+ 		bool force_scalar_alignment = false;
++		bool wide_address = false;
+ 		DXIL::ResourceKind resource_kind = DXIL::ResourceKind::Invalid;
+ 		int local_root_signature_entry = -1;
+ 		ReferenceVkMemoryModel vkmm;
+@@ -561,6 +562,7 @@ struct Converter::Impl
+ 		bool non_uniform;
+ 		bool rov;
+ 		bool force_scalar_alignment;
++		bool wide_address;
+ 		ReferenceVkMemoryModel vkmm;
+ 
+ 		spv::StorageClass storage;
+@@ -781,6 +783,9 @@ struct Converter::Impl
+ 
+ 		DescriptorQAInfo descriptor_qa;
+ 		InstructionInstrumentationInfo instruction_instrumentation;
++		bool wide_root_space_enabled = false;
++		unsigned wide_root_space = 0;
++		uint32_t wide_root_base[2] = {};
+ 		bool descriptor_qa_enabled = false;
+ 		bool descriptor_qa_sink_handles = true;
+ 		bool min_precision_prefer_native_16bit = false;
+diff --git a/opcodes/dxil/dxil_buffer.cpp b/opcodes/dxil/dxil_buffer.cpp
+index 4ae32f08..872675c6 100644
+--- a/opcodes/dxil/dxil_buffer.cpp
++++ b/opcodes/dxil/dxil_buffer.cpp
+@@ -649,6 +649,8 @@ static spv::Id build_physical_pointer_address_for_raw_load_store(Converter::Impl
+ 	const auto &meta = impl.handle_to_resource_meta[ptr_id];
+ 
+ 	spv::Id index_id = impl.get_id_for_value(instruction->getOperand(2));
++	if (meta.wide_address)
++		return emit_u32x2_u64_add(impl, ptr_id, index_id, impl.get_id_for_value(instruction->getOperand(3)));
+ 	spv::Id element_offset = 0;
+ 	if (meta.stride != 0)
+ 		element_offset = impl.get_id_for_value(instruction->getOperand(3));
+@@ -681,6 +683,8 @@ static spv::Id build_vectorized_physical_load_store_access(Converter::Impl &impl
+ {
+ 	spv::Id ptr_id = impl.get_id_for_value(instruction->getOperand(1));
+ 	const auto &meta = impl.handle_to_resource_meta[ptr_id];
++	if (meta.wide_address)
++		return 0;
+ 
+ 	// If we can express this as a plain access chain, do so for clarity and ideally better perf.
+ 	// If we cannot do it trivially, fallback to raw pointer arithmetic.
+@@ -1918,7 +1922,15 @@ bool emit_atomic_binop_instruction(Converter::Impl &impl, const llvm::CallInst *
+ 	spv::Id coords[3] = {};
+ 	uint32_t num_coords_full = 0, num_coords = 0;
+ 
+-	if (meta.kind == DXIL::ResourceKind::StructuredBuffer || meta.kind == DXIL::ResourceKind::RawBuffer ||
++	if (meta.wide_address)
++	{
++		image_id = emit_u32x2_u64_add(impl, image_id, impl.get_id_for_value(instruction->getOperand(3)),
++		                              impl.get_id_for_value(instruction->getOperand(4)));
++		coords[0] = builder.makeUintConstant(0);
++		num_coords = 1;
++		num_coords_full = 1;
++	}
++	else if (meta.kind == DXIL::ResourceKind::StructuredBuffer || meta.kind == DXIL::ResourceKind::RawBuffer ||
+ 	    meta.kind == DXIL::ResourceKind::TypedBuffer)
+ 	{
+ 		auto access = build_buffer_access(impl, instruction, 1, meta.index_offset_id, instruction->getType(), 1, false);
+@@ -2041,7 +2053,15 @@ bool emit_atomic_cmpxchg_instruction(Converter::Impl &impl, const llvm::CallInst
+ 	spv::Id coords[3] = {};
+ 	uint32_t num_coords_full = 0, num_coords = 0;
+ 
+-	if (meta.kind == DXIL::ResourceKind::StructuredBuffer ||
++	if (meta.wide_address)
++	{
++		image_id = emit_u32x2_u64_add(impl, image_id, impl.get_id_for_value(instruction->getOperand(2)),
++		                              impl.get_id_for_value(instruction->getOperand(3)));
++		coords[0] = builder.makeUintConstant(0);
++		num_coords = 1;
++		num_coords_full = 1;
++	}
++	else if (meta.kind == DXIL::ResourceKind::StructuredBuffer ||
+ 	    meta.kind == DXIL::ResourceKind::RawBuffer ||
+ 	    meta.kind == DXIL::ResourceKind::TypedBuffer)
+ 	{
+diff --git a/opcodes/dxil/dxil_common.cpp b/opcodes/dxil/dxil_common.cpp
+index 878d49f3..9cda57f3 100644
+--- a/opcodes/dxil/dxil_common.cpp
++++ b/opcodes/dxil/dxil_common.cpp
+@@ -88,6 +88,31 @@ spv::Id emit_u32x2_u32_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id u
+ 	return addr_vec;
+ }
+ 
++spv::Id emit_u32x2_u64_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id lo_value, spv::Id hi_value)
++{
++	auto &builder = impl.builder();
++	spv::Id uint_type = builder.makeUintType(32);
++	spv::Id sum = emit_u32x2_u32_add(impl, u32x2_value, lo_value);
++
++	auto *lo = impl.allocate(spv::OpCompositeExtract, uint_type);
++	lo->add_id(sum);
++	lo->add_literal(0);
++	impl.add(lo);
++
++	auto *hi = impl.allocate(spv::OpCompositeExtract, uint_type);
++	hi->add_id(sum);
++	hi->add_literal(1);
++	impl.add(hi);
++
++	auto *hi_sum = impl.allocate(spv::OpIAdd, uint_type);
++	hi_sum->add_id(hi->id);
++	hi_sum->add_id(hi_value);
++	impl.add(hi_sum);
++
++	spv::Id elems[2] = { lo->id, hi_sum->id };
++	return impl.build_vector(uint_type, elems, 2);
++}
++
+ unsigned get_type_scalar_alignment(Converter::Impl &impl, const llvm::Type *type)
+ {
+ 	if (const auto *vec = llvm::dyn_cast<llvm::VectorType>(type))
+diff --git a/opcodes/dxil/dxil_common.hpp b/opcodes/dxil/dxil_common.hpp
+index 5bcdd15c..b17789b3 100644
+--- a/opcodes/dxil/dxil_common.hpp
++++ b/opcodes/dxil/dxil_common.hpp
+@@ -31,6 +31,8 @@ namespace dxil_spv
+ {
+ bool get_constant_operand(const llvm::Instruction *value, unsigned index, uint32_t *operand);
+ spv::Id emit_u32x2_u32_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id u32_value);
++// u32x2 + (hi:lo), a 64-bit add (Victory: a wide root descriptor's 64-bit byte offset).
++spv::Id emit_u32x2_u64_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id lo_value, spv::Id hi_value);
+ unsigned get_type_scalar_alignment(Converter::Impl &impl, const llvm::Type *type);
+ 
+ spv::Id get_buffer_alias_handle(Converter::Impl &impl, const Converter::Impl::ResourceMeta &meta,
+diff --git a/opcodes/dxil/dxil_resources.cpp b/opcodes/dxil/dxil_resources.cpp
+index 4e5ef561..b0f0455c 100644
+--- a/opcodes/dxil/dxil_resources.cpp
++++ b/opcodes/dxil/dxil_resources.cpp
+@@ -1303,6 +1303,15 @@ static spv::Id build_root_descriptor_load_physical_pointer(Converter::Impl &impl
+ 	auto &builder = impl.builder();
+ 	int local_root_signature_entry = reference.local_root_signature_entry;
+ 
++	// Victory: the title space's root is a constant of the shader (its base never moves).
++	if (reference.wide_address)
++	{
++		spv::Id uint_type = builder.makeUintType(32);
++		spv::Id elems[2] = { builder.makeUintConstant(impl.options.wide_root_base[0]),
++		                     builder.makeUintConstant(impl.options.wide_root_base[1]) };
++		return impl.build_vector(uint_type, elems, 2);
++	}
++
+ 	spv::Id ptr_id;
+ 	if (local_root_signature_entry >= 0)
+ 		ptr_id = build_shader_record_access_chain(impl, local_root_signature_entry);
+@@ -1571,6 +1580,7 @@ static bool emit_create_handle(Converter::Impl &impl, const llvm::CallInst *inst
+ 			meta.storage = spv::StorageClassPhysicalStorageBuffer;
+ 			meta.physical_pointer_meta.nonwritable = true;
+ 			meta.kind = reference.resource_kind;
++			meta.wide_address = reference.wide_address;
+ 			meta.force_scalar_alignment = reference.force_scalar_alignment;
+ 		}
+ 		else
+@@ -1691,6 +1701,7 @@ static bool emit_create_handle(Converter::Impl &impl, const llvm::CallInst *inst
+ 			meta.physical_pointer_meta.coherent = reference.coherent;
+ 			meta.physical_pointer_meta.rov = reference.rov;
+ 			meta.kind = reference.resource_kind;
++			meta.wide_address = reference.wide_address;
+ 			meta.rov = reference.rov;
+ 			meta.vkmm = reference.vkmm;
+ 			meta.force_scalar_alignment = reference.force_scalar_alignment;
+@@ -1901,6 +1912,7 @@ static bool emit_create_handle(Converter::Impl &impl, const llvm::CallInst *inst
+ 			meta.storage = spv::StorageClassPhysicalStorageBuffer;
+ 			meta.physical_pointer_meta.nonwritable = true;
+ 			meta.kind = reference.resource_kind;
++			meta.wide_address = reference.wide_address;
+ 			impl.rewrite_value(instruction, ptr_id);
+ 		}
+ 		else if (reference.var_id != 0 && reference.var_id == impl.root_constant_id)
