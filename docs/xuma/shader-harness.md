@@ -126,3 +126,95 @@ uses it yet; draw and mesh are out of scope.
 The NaN/Inf defect is fixed at the source (runtime/third_party/dxil-spirv xuma.patch: every module
 declares SignedZeroInfNanPreserve) and dxil-probe rebuilt: **valu_tests 42/42 on Vulkan** with the
 installed probe (no diagnostic override). In-game check: vk137 (re-bake).
+
+## Level 1, every compute module on Vulkan (2026-12-05, branch `xuma/harness-l1b`)
+
+Every semantic test that dispatches a compute program through `emit::host` now also runs on the
+Vulkan test host, with the same expectations, labelled `vulkan`; and per-family edge cases were added
+where coverage was thin. Measured on the RX 7800 XT (AMD Windows Vulkan driver, the installed
+dxil-probe with SignedZeroInfNanPreserve), D3D12 on the same machine's hardware adapter and WARP.
+
+**How.** `emit::vkhost_tests` gained `Backends` (a program's pipelines on the D3D12 devices a test
+names, then on Vulkan; one dispatch runs on each and returns `(label, uavs)`), `Vulkan::dispatch_at`
+(title memory written before the dispatch, and the host word `USER_DISPATCH_THREADS_X`, 0x106, that
+the D3D12 lowering takes as a user word) and `host_wave`: a test that lowers a console wave64
+program for two 32-lane host waves asks for the D3D12 device's wave there, and for vkback's (64)
+when `both` lowers it for vkback, whose pipelines run at the console's wave size; the 32-lane split
+is the D3D12 host's alone. Tests whose program differs per host build each on its own:
+`intersect_tests` over title memory lowers the D3D12 form with the tests' stand-in (`TEST_MEMORY`) and
+the Vulkan form without it, the buffer written into the title window at 0x100000 and read by
+address as a run reads it (`Place::Whole`, `Place::Descriptor`); the raw-twin tests of `size_tests`
+expect, on Vulkan, vkback's twins (`RAW_TWIN + slot`, the same buffer as the slot).
+
+**Test-host gap found and fixed (shtest).** A program that picks buffer views from the heap at a
+computed index reads vkback's stride table, root SRV `t255` (`SLOT_STRIDES`: bytes per element and
+title address per slot, `bufview.rs`), which the Vulkan host did not bind (`a_picked_buffer_is_read_at_its_raw_twin`:
+"root view s255 not given"). shtest now keeps that table and fills it from the views as
+`write_buffer_view` does (raw 1, structured its stride, typed its bytes and `fmt::view_kind`), and
+buffer views (SRVs and UAVs) are title memory, in the title window from `VIEWS_AT` (8 MiB), as a
+run's are, so their table addresses are where their bytes are; a test's `memory` stays below. A test
+that gives its own `t255` (the picked-view-address test) keeps it.
+
+| module | GPU tests (Vulkan) | pass on Vulkan | fail on Vulkan (pass on D3D12) | not on Vulkan |
+|---|---|---|---|---|
+| valu_tests | 48 of 49 (1 ignored on both): 42 before, `whole_wave_f64_sum_and_cvt_f32_f64`, 5 new | 48 | 0 | - |
+| waterfall_tests | 6 of 6 | 6 | 0 | - |
+| permlane_tests | 1 (all 32 row/EXEC/FI/BC/alias forms x 25 selector/mask cases, wave32 and wave64) + 1 lowering-only | 1 | 0 | - |
+| cube_lod_tests | 1 of 1 | 1 | 0 | - |
+| intersect_tests | 6 (node test 64/32-bit, host buffer and title memory by address; picked view address; mask on a joined number) + 2 lowering-only | 6 | 0 | - |
+| size_tests | 7 + 1 lowering-only | 7 | 0 | - |
+| wave64_tests | 16 + 7 lowering-only | 16 | 0 | - |
+| rayquery_tests | 1 pipeline (with `BOXON_HW_RT=1`: the device has ray queries only then) + 6 lowering-only, 2 ignored tools | 1 (pipeline made) | 0 | - |
+| diff_tests | 2 compute (float semantics; translated vs PC, ours on Vulkan against the PC program on D3D12) | not run here | - | needs `BOXON_CONSOLE_DXC` (absent on this machine); draws and mesh out of scope |
+| probe_tests | - | - | - | an ignored tool over DXIL from elsewhere (no translate-dir meta): not ported |
+
+The whole crate on both hosts: 360 passed, 7 ignored (after the tolerance below); vkback 189 passed.
+
+**New edge cases** (valu_tests; CPU references, bit for bit):
+* `legacy_multiply_zero_times_anything_is_plus_zero`: `v_mul_legacy_f32` VOP2, VOP3, with `neg`
+  and `abs`, over ±0, ±1, ±2.5/0.75, ±3e38, ±inf and NaNs: a zero factor gives +0 whatever the other;
+  `v_mac_legacy_f32` (fused on RDNA 2) with addends 1.5 and -0.
+* `exec_masked_regions_and_a_divergent_loop_give_each_lane_its_own`: nested `s_and_saveexec` /
+  `s_cbranch_execz` regions, empty ones included, and a loop each lane leaves on its own
+  (`s_and_b32 exec` / `s_cbranch_execnz`), 32 lanes.
+* `scalar_branches_and_a_scalar_loop_take_the_consoles_path`: `s_cmp` / `s_cbranch_scc0/1` /
+  `s_branch`, an if-else and a counted scalar loop.
+* `lds_exchange_and_lds_atomics_across_waves`: 64 threads, LDS written and read across two waves
+  through `s_barrier`, `ds_add_u32` / `ds_max_u32` / `ds_or_b32` from every lane.
+* `buffer_atomics_from_every_lane_and_from_an_exec_mask`: `buffer_atomic_add/umax/or/xor/smin/smax`
+  from 64 lanes, and an add under a `v_cmpx` mask.
+* `wave_operations_under_a_partial_exec_and_lane_moves`: `v_mbcnt_lo` of EXEC, `s_bcnt1`,
+  `v_readfirstlane`, `s_ff1` under partial masks (an empty one included); DPP `row_mirror` and DPP8.
+
+All pass on Vulkan and D3D12 (hardware and, where they run there, WARP).
+
+**Findings.**
+1. *No Vulkan-only defect left in these families.* After the SignedZeroInfNanPreserve fix
+   (evening update above) no test fails on Vulkan that passes on D3D12.
+2. *D3D12 hardware compiler folds `+0 + c` to `c` (D3D12 host only).* `legacy_fmad` writes a zero
+   factor's result as `+0 + c` so that the sign of a zero addend follows IEEE addition; on the AMD
+   D3D12 adapter, `v_mac_legacy_f32(0, x, -0)` returns -0 (32 of 162 cases, all with a zero factor
+   and a -0 addend); on Vulkan, +0 (IEEE: +0 + -0 = +0). The D3D12 reference is wrong there, not
+   the chain XUMA runs; the test tolerates it on the `hardware` label only, and says so on stderr.
+3. *Translation gap (both hosts):* `buffer_atomic_sub`, `_inc` and `_dec` are refused by
+   the lowering (`lower.rs`, the buffer atomic table maps add/and/or/xor/smin/smax/umin/umax/swap/
+   cmpswap only); `sub` is an add of the negated value, `inc`/`dec` need a compare-exchange loop or
+   DXIL's missing wrapping forms. Not fixed (a translation change, for the lead's grouping); whether
+   the title uses them is to be counted on the corpus.
+4. *Open reference: the sign of a legacy product's zero for a factor the lowering proves finite.*
+   The RDNA form multiplies plainly there (`legacy_mul`: a constant finite factor, `a == b`, two
+   bounded factors), so `+0 * -1` gives -0 where the spelled-out form (and the DX9 rule as LLVM's
+   AMDGPU combine documents it) gives +0; `rdna_forms_give_what_the_spelled_out_ones_give` accepts
+   either. The new test covers operands read at run time only. The console's answer needs a
+   measurement on the console (or the RDNA 2 ISA's exact wording) before the redesign's finiteness
+   analysis relies on either.
+
+**What remains.**
+* Three compute dispatch tests live in `emit/mod.rs` itself (`scalar_buffer_loads_read_the_same_dwords_one_call_or_four`,
+  `valu_div_f32_sequence_executes_on_gpu`, the ignored `div_fixup_corner_program_executes_on_gpu`):
+  editing `mod.rs` changes the translator's source hash (a re-bake), so they are not ported here; moving them to a `*_tests.rs` module belongs with the
+  next grouped translation change.
+* `diff_tests` compute ports run only with the console compiler (`BOXON_CONSOLE_DXC`).
+* Draw and mesh tests (`diff_tests`, `rect.rs`, `mod.rs` quad/edge tests): out of level 1's scope.
+* The C backend (direct SPIR-V) plugs into `Host::compute` beside dxil-probe; level 2 (dispatch
+  replay) as planned above.
