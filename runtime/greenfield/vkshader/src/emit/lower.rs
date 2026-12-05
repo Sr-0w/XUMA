@@ -2974,6 +2974,12 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // Pass E: a lifted query must leave no read of a value its skipped
+        // loop blocks made (the writer drops those blocks): refused, so the
+        // program is lowered again with the software walk (`lower_counted`).
+        if self.rq.is_active() && self.s.m.unreached_read().is_some() {
+            return Err(unsupported(0, "a lifted ray query leaves a value of its loop in use"));
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
