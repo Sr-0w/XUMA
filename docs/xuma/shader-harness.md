@@ -121,3 +121,8 @@ change: one re-bake, then STRICT validation and a cost check (the driver may emi
 the other modules (permlane, intersect, rayquery, cube_lod, probe, diff, wave64, size); title memory
 by address is implemented in the host (`Dispatch::memory`, `Host::title_read`) but no ported test
 uses it yet; draw and mesh are out of scope.
+
+### Update 2026-12-05 (evening)
+The NaN/Inf defect is fixed at the source (runtime/third_party/dxil-spirv xuma.patch: every module
+declares SignedZeroInfNanPreserve) and dxil-probe rebuilt: **valu_tests 42/42 on Vulkan** with the
+installed probe (no diagnostic override). In-game check: vk137 (re-bake).
