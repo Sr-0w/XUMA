@@ -365,6 +365,9 @@ struct State {
     pending_ranges: BTreeMap<u64, u64>,
     /// Chunks freed once their unbinding flush ran (`binds::bury`).
     graveyard: Vec<binds::Dead>,
+    /// Pieces of chunks the title let go, kept from reuse until the flush that unbinds them ran and the
+    /// reader passed every value recorded before (`free_piece`, M2 "Retiring"; test T7).
+    retiring: Vec<binds::Retiring>,
     by_kind: [Vec<u32>; 3],
     stats: Stats,
     /// Title ranges (start -> end) and chunks (-> claims) of operations whose system calls run
@@ -433,7 +436,7 @@ impl State {
 
     pub(crate) fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(),
             dev: Default::default(), moved: HashMap::new(), pinned: Default::default(), pending_copies: Vec::new(), dev_graveyard: Vec::new(), chunk_maps: HashMap::new(), homes: Default::default(), cool: HashMap::new() }
@@ -1187,7 +1190,15 @@ impl Memory {
 
     unsafe fn free_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
         self.unbind_stale(st, id, off, off + len);
-        let c = st.chunks.get_mut(&id).unwrap();
+        // Not reusable yet (C4): GPU work recorded or submitted before this free may still read the
+        // piece through its old binding or through the chunk's memory. It returns to the free list in
+        // `reap`, once the unbinding flush ran and the reader passed every value recorded so far.
+        self.retire_piece(st, id, off, len);
+    }
+
+    /// A piece whose retirement is over goes back to its chunk's free list (`reap`).
+    pub(crate) unsafe fn release_piece(&self, st: &mut State, id: u32, off: u64, len: u64) {
+        let Some(c) = st.chunks.get_mut(&id) else { return };
         c.free.free(off, len);
         let empty = c.free.free_bytes() == c.size;
         let dedicated = c.dedicated;

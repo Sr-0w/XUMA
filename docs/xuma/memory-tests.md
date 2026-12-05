@@ -6,7 +6,12 @@ sparse bind's effect without waiting for its wait semaphores (T2: 5-9 of 64 page
 wait, 0 with it, 7 of 7 runs): umem's bind sender thread now meets each batch's dependencies on the CPU
 before `vkQueueBindSparse` (per batch, exact values, never on a title thread). T2 passes 5/5,
 `an_unbind_waits_for_reads_in_flight` passes; T4's submit race passes most runs (its deterministic form,
-the window between `bind_wait` and `reader_submitted`, is M2's sequencer). **The primitives are kept**
+the window between `bind_wait` and `reader_submitted`, is M2's sequencer). **M2 first pieces (later the same evening):** `queue_submit`'s bind wait and the publication of its reader
+value are one step under the state lock (`submit_wait`): T4's deterministic form passes. Freed pieces
+retire until their unbinding flush ran and the reader passed (`Retiring`): **T7 passes**. T4's race form
+is ignored as stricter than the console contract (a pure bind of an unmapped address takes effect at once,
+as on the console; unbinds and overwrites are ordered after earlier submissions; E4 found the title never
+does this, vk144). **The primitives are kept**
 (PLAN.md gate). Still failing as expected: T4 window (M2), T7 (M2 Retiring), T10 midway (M1 failure
 paths), T5/T6/T13 models (M4/M3), T8.2-8.4 (M3); and `the_title_window_holds_every_title_address_at_its_own_offset`
 (pre-existing, to look at).

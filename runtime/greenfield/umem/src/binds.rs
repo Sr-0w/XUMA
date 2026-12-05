@@ -125,6 +125,16 @@ pub(crate) struct Order {
     sender: std::sync::OnceLock<std::thread::Thread>,
 }
 
+/// A piece of a chunk the title let go, free for reuse once its unbinding flush ran and the reader
+/// passed `reader_after` (`Memory::free_piece`, `reap`).
+pub(crate) struct Retiring {
+    pub(crate) after: u64,
+    pub(crate) reader_after: u64,
+    pub(crate) chunk: u32,
+    pub(crate) off: u64,
+    pub(crate) len: u64,
+}
+
 /// A chunk's Vulkan objects, freed once its unbinding flush ran (`reap`).
 pub(crate) struct Dead {
     pub(crate) after: u64,
@@ -435,18 +445,56 @@ impl Memory {
     /// (`reader_submitted`) once the call returned. The single path for every submission that
     /// touches title memory; the caller holds its queue's lock.
     pub fn queue_submit(&self, queue: vk::Queue, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
-        let w = self.bind_wait();
+        let o = self.order();
+        let is_reader = signal.is_some_and(|(s, _)| o.reader.load(Ordering::Acquire) == vk::Handle::as_raw(s));
+        let w = self.submit_wait(signal);
         let (ws, wv) = match w { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
         let st = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
         let (ss, sv) = match signal { Some((s, v)) => (vec![s], vec![v]), None => (vec![], vec![]) };
         let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
         let si = vk::SubmitInfo::default().command_buffers(cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&ss).push_next(&mut tsi);
-        unsafe { self.device.queue_submit(queue, &[si], fence)? };
-        if let Some((s, v)) = signal {
-            let o = self.order();
-            if o.reader.load(Ordering::Acquire) == vk::Handle::as_raw(s) { self.reader_submitted(v); }
+        let r = unsafe { self.device.queue_submit(queue, &[si], fence) };
+        if let (Err(e), true, Some((s, v))) = (r, is_reader, signal) {
+            // Its value was published: batches after it wait for it. The work did not go: the value is
+            // reached from the host so they do not wait forever (the caller reports the failure).
+            let _ = unsafe { self.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(s).value(v)) };
+            return Err(e);
         }
-        Ok(())
+        r
+    }
+
+    /// The bind wait of a submission about to signal `signal`, and, for the reader's timeline, the
+    /// publication of its value, in one step (`queue_submit`; tests drive the steps apart).
+    pub fn submit_wait(&self, signal: Option<(vk::Semaphore, u64)>) -> Option<(vk::Semaphore, u64)> {
+        let o = self.order();
+        let is_reader = signal.is_some_and(|(s, _)| o.reader.load(Ordering::Acquire) == vk::Handle::as_raw(s));
+        // M2 (memory-architecture-study.md 2.3 path 2, test T4): the binds this submission waits for and
+        // the publication of its reader value are one step under the state lock. A bind batch prepared
+        // after this point waits for this submission's work; one prepared before it is what this
+        // submission waits for. Publishing after vkQueueSubmit left a window in which an unbind could be
+        // prepared that waited for neither. No cycle: this submission waits for batches numbered up to
+        // `n`, and only batches numbered after `n` wait for it.
+        let w = if is_reader {
+            let (s, v) = signal.expect("reader");
+            let n = {
+                let mut st = crate::lockwait::lock(&self.state).unwrap();
+                self.flush_binds(&mut st);
+                o.reader_submitted.fetch_max(v, Ordering::AcqRel);
+                o.taken.load(Ordering::Acquire)
+            };
+            let _ = s;
+            if o.sender.get().is_some() {
+                if o.queued.load(Ordering::Acquire) < n {
+                    o.wake_sender();
+                }
+            } else {
+                self.send(true);
+            }
+            (n > 0).then_some((o.tl, n))
+        } else {
+            self.bind_wait()
+        };
+        w
     }
 
     /// Waits on the CPU until every queued bind ran (tests, teardown). False on timeout.
@@ -664,10 +712,25 @@ impl Memory {
         st.graveyard.push(Dead { after, reader_after, handle, buffer, memory });
     }
 
+    /// A freed piece waits (M2 Retiring): for the flush that will hold its unbinds, and for every reader
+    /// value recorded or submitted so far.
+    pub(crate) unsafe fn retire_piece(&self, st: &mut State, chunk: u32, off: u64, len: u64) {
+        let o = self.order();
+        let (prepare_now, after) = bury_action(st.pending.is_empty(), o.sender.get().is_some(), o.taken.load(Ordering::Acquire));
+        if !st.pending.is_empty() {
+            st.pending_needs_reader_wait = true;
+        }
+        if prepare_now {
+            self.prepare(st, false);
+        }
+        let reader_after = o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire));
+        st.retiring.push(Retiring { after, reader_after, chunk, off, len });
+    }
+
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
     pub(crate) fn reap(&self, st: &mut State) {
         let o = self.order();
-        if st.graveyard.is_empty() && st.dev_graveyard.is_empty() { return; }
+        if st.graveyard.is_empty() && st.dev_graveyard.is_empty() && st.retiring.is_empty() { return; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
@@ -676,6 +739,14 @@ impl Memory {
         };
         if !st.dev_graveyard.is_empty() {
             self.reap_dev(st, done, read);
+        }
+        if !st.retiring.is_empty() {
+            let (ready, wait): (Vec<Retiring>, Vec<Retiring>) =
+                std::mem::take(&mut st.retiring).into_iter().partition(|r| r.after <= done && r.reader_after <= read);
+            st.retiring = wait;
+            for r in ready {
+                unsafe { self.release_piece(st, r.chunk, r.off, r.len) };
+            }
         }
         let mut i = 0;
         while i < st.graveyard.len() {

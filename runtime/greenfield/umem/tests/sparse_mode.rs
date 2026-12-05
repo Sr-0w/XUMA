@@ -301,19 +301,19 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
     let big = h.mem.commit(Kind::GttCached, w, 32 * MIB).unwrap(); // above chunk_size: a chunk of its own
     let freed = h.mem.stats().chunks_freed;
     h.mem.decommit(&big).unwrap();
-    assert!(h.mem.stats().chunks_freed > freed, "the chunk died");
-    // Its memory is kept until the reader is past it (a small commit, kept to the end: its chunk also
-    // serves the flushes below).
+    // The freed piece retires (M2): its chunk does not die while recorded work may still reach it (a small
+    // commit, kept to the end: its chunk also serves the flushes below).
     let next = h.mem.commit(Kind::GttCached, w + 50 * MIB as usize, 64 * KIB).unwrap();
-    assert_eq!(h.mem.buried(), 1);
     let flush = |at: usize| { let x = h.mem.commit(Kind::GttCached, at, 64 * KIB).unwrap(); h.mem.decommit(&x).unwrap(); assert!(h.mem.wait_binds(5_000_000_000)); };
     flush(w + 40 * MIB as usize);
     flush(w + 41 * MIB as usize);
-    let expected_buried = if h.mem.supports_host_alias() { 1 } else { 3 };
-    assert_eq!(h.mem.buried(), expected_buried, "the unbinding flush ran, but the recorded work did not");
+    assert_eq!(h.mem.stats().chunks_freed, freed, "the unbinding flush ran, but the recorded work did not: the chunk lives");
     unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(reader).value(2)).unwrap() };
     flush(w + 42 * MIB as usize);
-    assert_eq!(h.mem.buried(), 0, "freed once the reader passed its reserved value");
+    flush(w + 43 * MIB as usize);
+    flush(w + 44 * MIB as usize);
+    assert!(h.mem.stats().chunks_freed > freed, "the chunk died once the reader passed its reserved value");
+    assert_eq!(h.mem.buried(), 0, "and its memory was freed");
     h.mem.decommit(&next).unwrap();
     h.mem.set_reader_timeline(vk::Semaphore::null());
     unsafe { d.destroy_semaphore(reader, None) };

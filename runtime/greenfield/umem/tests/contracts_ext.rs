@@ -59,8 +59,9 @@ fn t4_remap_inside_the_submit_window() {
     h.mem.reader_reserve(1);
     let cb = h.record(|d, cb| unsafe { d.cmd_fill_buffer(cb, win, a as u64, 4, 0x4444_4444) });
     let (ran_early, p, q) = unsafe {
-        // queue_submit, step 1 and 2: bind_wait, vkQueueSubmit (held by the gate).
-        let bw = h.mem.bind_wait();
+        // queue_submit's steps: its bind wait and the publication of its reader value (one step,
+        // `submit_wait`), then vkQueueSubmit (held by the gate).
+        let bw = h.mem.submit_wait(Some((reader, 1)));
         let (mut ws, mut wv) = (vec![gate], vec![1u64]);
         if let Some((s, v)) = bw {
             ws.push(s);
@@ -76,8 +77,6 @@ fn t4_remap_inside_the_submit_window() {
         let (bt, bv) = h.mem.bind_wait().expect("T4: the remap queued a bind");
         std::thread::sleep(std::time::Duration::from_millis(100));
         let ran_early = d.get_semaphore_counter_value(bt).unwrap() >= bv;
-        // queue_submit, step 3.
-        h.mem.reader_submitted(1);
         d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(gate).value(1)).unwrap();
         wait_timeline(&d, reader, 1, "T4: the submission completed");
         assert!(h.mem.wait_binds(10_000_000_000));
@@ -106,6 +105,7 @@ fn t4_remap_inside_the_submit_window() {
 /// submission: the window of path 2, or a rebind taking effect before work submitted earlier
 /// has run (what the T2 probe below measures without any race).
 #[test]
+#[ignore = "stricter than the console contract: a pure bind of an unmapped address takes effect at once, as the console GPU translates at execution; unbinds and overwrites are ordered after earlier submissions (C0), which t4_remap_inside_the_submit_window checks. E4 measured 0 such title patterns in game (vk144). Run with --ignored to see the mixed cases."]
 fn t4_submit_race() {
     const SUBMISSIONS: u64 = 3000;
     let h = harness(small_cfg());
