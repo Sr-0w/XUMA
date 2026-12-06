@@ -213,7 +213,10 @@ pub(crate) struct HwRt {
     /// Acceleration-structure storage heap.
     store: BufHeap,
     /// Structures let go, destroyed once the timeline passed the serial and nothing holds them.
-    graves: Vec<(u64, Arc<HostAs>)>,
+    /// Keyed by the structure (`Arc::as_ptr`): one structure is buried once, at the latest serial
+    /// that may use it (vk161: 1,351 structures, 1.25 GiB, were listed twice, e.g. let go at a
+    /// copy's destination and again at its source, so their count never fell to one).
+    graves: HashMap<usize, (u64, Arc<HostAs>)>,
     /// An empty top level: what a ray query reads where the title's is not built (every ray misses).
     empty: Option<Arc<HostAs>>,
     /// The top-level table (vkshader shader.rs `TLAS_KEYS`): console top-level address -> entry,
@@ -274,7 +277,7 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -300,14 +303,14 @@ impl HwRt {
             }
         }
         self.leases = keep;
-        let mut keep = vec![];
-        for (s, a) in std::mem::take(&mut self.graves) {
+        let mut keep = HashMap::default();
+        for (k, (s, a)) in std::mem::take(&mut self.graves) {
             if s <= done && Arc::strong_count(&a) == 1 {
                 if let Ok(a) = Arc::try_unwrap(a) {
                     self.destroy(a);
                 }
             } else {
-                keep.push((s, a));
+                keep.insert(k, (s, a));
             }
         }
         self.graves = keep;
@@ -346,6 +349,13 @@ impl HwRt {
             self.leases.push((0, n.used, true));
         }
         self.named = later;
+    }
+
+    /// `a` is let go: destroyed once the timeline passed `serial` and nothing else names it. A
+    /// structure already buried keeps one entry, at the later serial.
+    fn bury(&mut self, serial: u64, a: Arc<HostAs>) {
+        let e = self.graves.entry(Arc::as_ptr(&a) as usize).or_insert((serial, a));
+        e.0 = e.0.max(serial);
     }
 
     fn destroy(&mut self, a: HostAs) {
@@ -389,7 +399,7 @@ impl HwRt {
             self.version += 1;
         }
         self.stats.forgotten += 1;
-        self.graves.push((serial, a));
+        self.bury(serial, a);
         top
     }
 
@@ -453,7 +463,7 @@ impl HwRt {
 
     /// Bytes of host structures held (derived data), structures, leases in use and spare.
     pub(crate) fn bytes(&self) -> (u64, usize, u64, u64) {
-        let held: u64 = self.map.values().map(|a| a.buf.size).sum::<u64>() + self.graves.iter().map(|(_, a)| a.buf.size).sum::<u64>();
+        let held: u64 = self.map.values().map(|a| a.buf.size).sum::<u64>() + self.graves.values().map(|(_, a)| a.buf.size).sum::<u64>();
         let used: u64 = self.leases.iter().map(|(_, b, _)| b.size).sum();
         // Blocks held beyond what is in use (leases and structures).
         let spare: u64 = self.heaps.iter().chain(std::iter::once(&self.store)).map(|h| { let (_, held, inuse) = h.usage(); held - inuse }).sum();
@@ -481,15 +491,15 @@ impl HwRt {
                 nb += 1;
             }
         }
-        let graves: u64 = self.graves.iter().map(|(_, a)| a.buf.size).sum();
-        let named = self.graves.iter().filter(|(_, a)| Arc::strong_count(a) > 1);
+        let graves: u64 = self.graves.values().map(|(_, a)| a.buf.size).sum();
+        let named = self.graves.values().filter(|(_, a)| Arc::strong_count(a) > 1);
         let (nn, nnb) = named.fold((0usize, 0u64), |(n, b), (_, a)| (n + 1, b + a.buf.size));
         // Who names the graves still named: the map (a copy's alias at another destination), a
         // top level's keeps (in the map or a grave), the instance table, or none of those.
         let ptr = |a: &Arc<HostAs>| Arc::as_ptr(a) as usize;
         let in_map: std::collections::HashSet<usize> = self.map.values().map(ptr).collect();
         let mut in_keeps = std::collections::HashSet::new();
-        for a in self.map.values().chain(self.graves.iter().map(|(_, a)| a)).filter(|a| a.top) {
+        for a in self.map.values().chain(self.graves.values().map(|(_, a)| a)).filter(|a| a.top) {
             for k in a.keeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
                 in_keeps.insert(ptr(k));
             }
@@ -497,7 +507,7 @@ impl HwRt {
         let in_table: std::collections::HashSet<usize> = self.table.iter().flat_map(|t| t.3.iter().map(ptr)).collect();
         let (mut by_map, mut by_keeps, mut by_table, mut by_none) = ((0usize, 0u64), (0usize, 0u64), (0usize, 0u64), (0usize, 0u64));
         let mut seen = std::collections::HashSet::new();
-        for (_, a) in self.graves.iter().filter(|(_, a)| Arc::strong_count(a) > 1) {
+        for (_, a) in self.graves.values().filter(|(_, a)| Arc::strong_count(a) > 1) {
             let p = ptr(a);
             if !seen.insert(p) {
                 continue;
@@ -506,9 +516,8 @@ impl HwRt {
             slot.0 += 1;
             slot.1 += a.buf.size;
         }
-        let dup = self.graves.len() - self.graves.iter().map(|(_, a)| ptr(a)).collect::<std::collections::HashSet<_>>().len();
         let who = format!(
-            "by the map {} {:.1} MiB, a top's keeps {} {:.1} MiB, the table {} {:.1} MiB, other {} {:.1} MiB; graves listed twice {dup}",
+            "by the map {} {:.1} MiB, a top's keeps {} {:.1} MiB, the table {} {:.1} MiB, other {} {:.1} MiB",
             by_map.0, mib(by_map.1), by_keeps.0, mib(by_keeps.1), by_table.0, mib(by_table.1), by_none.0, mib(by_none.1)
         );
         let largest = self.map.values().map(|a| a.buf.size).max().unwrap_or(0);
@@ -972,7 +981,7 @@ impl VulkanBackend {
                 h.fresh.push((dest, Arc::downgrade(&a)));
             }
             if let Some(old) = h.map.insert(dest, a) {
-                h.graves.push((serial, old));
+                h.bury(serial, old);
             }
             accel
         };
@@ -1017,7 +1026,7 @@ impl VulkanBackend {
             h.pending_tops.push((dest, a.addr));
         }
         if let Some(old) = h.map.insert(dest, a) {
-            h.graves.push((serial, old));
+            h.bury(serial, old);
         }
         if !top {
             h.version += 1;
@@ -1105,7 +1114,7 @@ impl VulkanBackend {
             h.stats.compacted_saved += a.buf.size.saturating_sub(n.buf.size);
             let old = h.map.insert(c.key, Arc::new(n));
             if let Some(old) = old {
-                h.graves.push((serial, old));
+                h.bury(serial, old);
             }
             h.version += 1;
         }
