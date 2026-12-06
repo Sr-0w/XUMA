@@ -216,6 +216,7 @@ impl VulkanBackend {
                         }
                         if let Prepared::NotNow(held) = prepared {
                             umem::texpath::put(id, umem::texpath::Put::Refused);
+                            self.derived_fill_not_owed(id);
                             if self.texw.watched(id) {
                                 // Still subscribed to its pages (stage M4): the page that arrives
                                 // brings the next try, not only the retry timer.

@@ -183,6 +183,7 @@ impl VulkanBackend {
             if let (true, Some(info)) = (timer, kept.as_ref()) {
                 let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
                 if self.texw.partial_unchanged(id, held) {
+                    self.derived_fill_not_owed(id);
                     continue;
                 }
             }
@@ -243,6 +244,9 @@ impl VulkanBackend {
                         }
                         Ok(fill::Prepared::NotNow(held)) => {
                             umem::texpath::put(id, umem::texpath::Put::Refused);
+                            // (Its memory is not there: the copy keeps its last fill, and none is
+                            // owed until a page arrives, which invalidates it again.)
+                            self.derived_fill_not_owed(id);
                             // Subscribed to its pages again (stage M4; its registration went with the
                             // invalidation that brought this try): the page that arrives brings the
                             // next one, not only the retry timer.
