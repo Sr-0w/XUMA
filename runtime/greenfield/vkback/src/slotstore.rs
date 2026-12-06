@@ -171,6 +171,9 @@ struct Stats {
     /// C9 evidence (audit P1-C, `XUMA_C9_EVIDENCE=1`): writes of bytes already written with other
     /// bytes since the last gather (the same slot rewritten within one submission).
     rewritten: AtomicU64,
+    /// Of them, both writes made for the same Execute of the title (the rest: Executes merged into
+    /// one submission).
+    rewritten_same_exec: AtomicU64,
 }
 
 pub(crate) struct Store {
@@ -187,7 +190,9 @@ pub(crate) struct Store {
     stats: Stats,
     /// The bytes written since the last gather, by (buffer, offset): a hash of them
     /// (`XUMA_C9_EVIDENCE=1` only; cleared by `gather`).
-    written: Option<Mutex<std::collections::HashMap<(u8, u64), u64>>>,
+    written: Option<Mutex<std::collections::HashMap<(u8, u64), (u64, u64)>>>,
+    /// The title's Execute being handled (its event number), set by the renderer (`set_exec`).
+    exec: AtomicU64,
 }
 
 // SAFETY: the shadows are plain memory written at disjoint bytes by the writers (each slot's jobs
@@ -256,6 +261,7 @@ impl Store {
                 cbs: Mutex::new(Cbs { pool, free: vec![], used: vec![] }),
                 stats: Stats::default(),
                 written: crate::c9ev::on().then(|| Mutex::new(std::collections::HashMap::new())),
+                exec: AtomicU64::new(0),
             })
         }
     }
@@ -291,14 +297,19 @@ impl Store {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             bytes.hash(&mut h);
             let h = h.finish();
-            if lock(w).insert((sel, off), h).is_some_and(|old| old != h) {
+            let exec = self.exec.load(Relaxed);
+            if let Some((old, old_exec)) = lock(w).insert((sel, off), (h, exec)).filter(|&(old, _)| old != h) {
+                let _ = old;
+                if old_exec == exec {
+                    self.stats.rewritten_same_exec.fetch_add(1, Relaxed);
+                }
                 let n = self.stats.rewritten.fetch_add(1, Relaxed);
                 if n < 24 {
                     // The bytes the store holds (the first write) against the new ones.
                     // SAFETY: inside the shadow (checked above).
                     let before = unsafe { std::slice::from_raw_parts(s.ptr.add(off as usize), bytes.len()) };
                     let hex = |b: &[u8]| b.iter().take(32).map(|x| format!("{x:02x}")).collect::<String>();
-                    eprintln!("C9 evidence: slot rewritten within one submission: buffer {sel} +{off:#x} len {}: {} -> {}", bytes.len(), hex(before), hex(bytes));
+                    eprintln!("C9 evidence: slot rewritten within one submission: buffer {sel} +{off:#x} len {}: {} -> {} (Executes {old_exec} -> {exec})", bytes.len(), hex(before), hex(bytes));
                 }
             }
         }
@@ -480,8 +491,14 @@ impl Store {
 
     /// For the stats line: updates, blocks, staging held.
     /// C9 evidence: slot bytes rewritten with other bytes within one submission (None: not counted).
-    pub(crate) fn rewritten(&self) -> Option<u64> {
-        self.written.as_ref().map(|_| self.stats.rewritten.load(Relaxed))
+    pub(crate) fn rewritten(&self) -> Option<(u64, u64)> {
+        self.written.as_ref().map(|_| (self.stats.rewritten.load(Relaxed), self.stats.rewritten_same_exec.load(Relaxed)))
+    }
+
+    /// The title's Execute now handled (C9 evidence: which Execute a slot write is for; the
+    /// descriptor helper's writes of an Execute may land after the next one is set: approximate).
+    pub(crate) fn set_exec(&self, seq: u64) {
+        self.exec.store(seq, Relaxed);
     }
 
     pub(crate) fn report(&self) -> String {

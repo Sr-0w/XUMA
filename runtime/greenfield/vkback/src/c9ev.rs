@@ -19,8 +19,8 @@ pub struct C9Evidence {
 }
 
 impl C9Evidence {
-    pub fn report(&self, slots_rewritten: Option<u64>, value_waits_given_up: u64) -> String {
-        let slots = slots_rewritten.map_or("not counted (XUMA_C9_EVIDENCE=1)".to_string(), |n| n.to_string());
+    pub fn report(&self, slots_rewritten: Option<(u64, u64)>, value_waits_given_up: u64) -> String {
+        let slots = slots_rewritten.map_or("not counted (XUMA_C9_EVIDENCE=1)".to_string(), |(n, same)| format!("{n} (both for the same Execute {same})"));
         format!(
             "C9 evidence: copies registered after a GPU write of their source in the open batch {}; copies ahead of title memory replaced {}, refilled {}; slot bytes rewritten with other bytes within one submission {slots}; waits given up at a present: fence {}, value {value_waits_given_up}",
             self.registered_after_batch_write, self.ahead_replaced, self.ahead_refilled, self.fence_waits_given_up

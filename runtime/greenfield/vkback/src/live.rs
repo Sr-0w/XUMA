@@ -681,6 +681,7 @@ impl Live {
                 crate::lat::ev("exec", seq, lists.len() as u64);
                 self.stats.executes += 1;
                 self.obj(this, seq);
+                self.be.slots_execute(seq);
                 // The slots boxon-gpu-vk brought its host heaps up to date with before the
                 // submission (`resync_title_writes`, slots picked by index: no table read names
                 // them), as the D3D12 path's sync_heaps does.

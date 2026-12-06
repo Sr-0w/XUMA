@@ -1921,8 +1921,15 @@ impl VulkanBackend {
     }
 
     /// C9 evidence: slot bytes rewritten with other bytes within one submission (`XUMA_C9_EVIDENCE=1`).
-    pub fn slots_rewritten(&self) -> Option<u64> {
+    pub fn slots_rewritten(&self) -> Option<(u64, u64)> {
         self.slots.as_ref().and_then(|s| s.rewritten())
+    }
+
+    /// C9 evidence: the title's Execute being handled (`slotstore::Store::set_exec`).
+    pub fn slots_execute(&self, seq: u64) {
+        if let Some(s) = &self.slots {
+            s.set_exec(seq);
+        }
     }
 
     /// The CPU time profile (`pf`) so far by label: (seconds, count).

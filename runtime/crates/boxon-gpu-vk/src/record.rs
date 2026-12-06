@@ -1048,7 +1048,8 @@ mod loose_tests {
 /// recorded. A difference is a slot the title rewrote between the two.
 pub(crate) fn c9_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var("XUMA_C9_EVIDENCE").as_deref() == Some("1"))
+    // (std::env: boxon_core::env::var reads BOXON_<name>, not an XUMA_ setting.)
+    *ON.get_or_init(|| std::env::var("XUMA_C9_EVIDENCE").is_ok_and(|v| v == "1"))
 }
 
 static C9_LISTS: Mutex<Option<std::collections::HashMap<u64, Vec<(u64, [u32; 3])>>>> = Mutex::new(None);
