@@ -744,14 +744,19 @@ fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> b
 
 /// `[at, at + len)` shows pool pages no more (before Wine unmaps the view there): an
 /// inaccessible reservation, as Wine leaves it.
-pub(crate) fn pool_hide(at: usize, len: usize) {
-    let Some(Some(c)) = CLIENT.get() else { return };
+/// Whether umem hid the pool view (false: the view stays; its OS failure was loud in umem). Audit
+/// step 5, D2: the result was dropped and xmem took every pool view for hidden.
+#[must_use]
+pub(crate) fn pool_hide(at: usize, len: usize) -> bool {
+    let Some(Some(c)) = CLIENT.get() else { return true };
     let r = call(c, OP_UNVIEW, &[at as u64, len as u64]);
     if r.ret != 0 {
         POOL_ERRORS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(at = format_args!("{at:#x}"), len, ret = r.ret, error = %last_error(c), "umem: pool unview failed");
+        return false;
     }
     POOL_HIDDEN.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Striped mutexes for [`pool_window`]'s slow path, keyed by `chunk_idx % 64`.

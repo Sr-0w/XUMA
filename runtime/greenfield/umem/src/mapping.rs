@@ -208,12 +208,16 @@ impl Memory {
 
     /// Step 3 of the unmapping operations: replace the removed pieces mapped for the CPU by reservations
     /// (a GPU-only piece has nothing mapped), then drop the claim.
-    fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) {
+    fn finish_unmap(&self, removed: &[(usize, u64, bool)], c: Claim) -> Result<()> {
+        let mut res = Ok(());
         for (a, l) in coalesce_unmap_ranges(removed) {
-            unsafe { os::map_none(a, l) };
+            if let Err(e) = unsafe { os::map_none(a, l) } {
+                res = Err(e);
+            }
         }
         let mut st = self.lock_state();
         self.unclaim(&mut st, c);
+        res
     }
 
     /// Allocate `len` bytes of `kind` and map them at exactly `addr`.
@@ -275,7 +279,7 @@ impl Memory {
         }
         if res.is_err() {
             for x in extents.iter().take(mapped) {
-                unsafe { os::map_none(addr + x.block_off as usize, x.len) };
+                unsafe { let _ = os::map_none(addr + x.block_off as usize, x.len); } // a failure is loud in map_none (C0)
             }
         }
 
@@ -441,7 +445,7 @@ impl Memory {
                 for (m_off, m_len, raw) in made {
                     unsafe {
                         self.free_raw_chunk(raw);
-                        os::map_none(addr + m_off as usize, m_len);
+                        let _ = os::map_none(addr + m_off as usize, m_len); // a failure is loud in map_none (C0); cleanup or teardown path
                     }
                 }
                 match e {
@@ -590,8 +594,7 @@ impl Memory {
         let claim = st.claim(vec![(at, end)], vec![]);
         drop(held);
         drop(st);
-        self.finish_unmap(&removed, claim);
-        Ok(())
+        self.finish_unmap(&removed, claim)
     }
 
     /// Carves every mapping of `chunks` (queueing their unbinds) and claims the removed ranges; the
@@ -643,8 +646,7 @@ impl Memory {
             self.reap(&mut st);
             drop(st);
         }
-        self.finish_unmap(&removed, claim);
-        Ok(())
+        self.finish_unmap(&removed, claim)
     }
 
     /// Change the CPU protection of `[addr, addr+len)` without moving memory.
@@ -1081,7 +1083,7 @@ impl Memory {
             let covered: Vec<(usize, usize)> = pieces.iter().map(|&(dst, len, ..)| (dst, dst + len as usize)).collect();
             let to_unmap = subtract_intervals(&cpu_removed, &covered);
             for &(a, l) in &to_unmap {
-                unsafe { os::map_none(a, l) };
+                unsafe { let _ = os::map_none(a, l); } // a failure is loud in map_none (C0)
             }
             let mut mapped = 0usize;
             let mut map_res = Ok(());
@@ -1095,7 +1097,7 @@ impl Memory {
             if map_res.is_err() {
                 for (dst, len, ..) in &pieces[mapped..] {
                     for (a, l) in intersect_intervals(&cpu_removed, (*dst, *dst + *len as usize)) {
-                        unsafe { os::map_none(a, l) };
+                        unsafe { let _ = os::map_none(a, l); } // a failure is loud in map_none (C0)
                     }
                 }
             }
@@ -1215,8 +1217,7 @@ impl Memory {
         }
         drop(held);
         drop(st);
-        self.finish_unmap(&removed, claim);
-        Ok(())
+        self.finish_unmap(&removed, claim)
     }
 
     /// Destroy a pool: unmap all its views and free its backing.
@@ -1236,8 +1237,7 @@ impl Memory {
         st.blocks.remove(&p.block);
         drop(held);
         drop(st);
-        self.finish_unmap(&removed, claim);
-        Ok(())
+        self.finish_unmap(&removed, claim)
     }
 }
 

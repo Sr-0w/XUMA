@@ -431,6 +431,8 @@ fn title_threads_map_while_the_gpu_and_cpu_read() {
 /// that work still names: each is the rule-32 error "C0: the title changes pages its unfinished GPU
 /// work names". Once the timeline passes the serial (`retire`), the same calls are silent. The
 /// views agree after each call (the console's semantics: the call takes effect, the check is loud).
+/// A page-mapping copy (CopyPageMappings) is a GPU queue operation: applied at its queue position,
+/// its binds ordered after the work submitted before it; never a conflict (vk185, 8b5683d7).
 #[test]
 fn recycling_a_page_under_unfinished_gpu_work_is_a_rule_32_error() {
     const KIND: &str = "C0: the title changes pages its unfinished GPU work names";
@@ -440,18 +442,19 @@ fn recycling_a_page_under_unfinished_gpu_work_is_a_rule_32_error() {
     // The renderer's serials in this process (no renderer runs here): far above anything retired.
     let mut serial_no = 1_000_000u64;
     type Op = fn(&Space, &[u64]) -> bool;
-    let cases: [(&str, Op); 5] = [
+    // (name, the call, whether it is ordered on the GPU queue: no conflict by construction)
+    let cases: [(&str, Op, bool); 5] = [
         ("free the page, remap its address to another", |s, p| {
             free(&p[..1]);
             map(s.base, &p[1..2])
-        }),
-        ("unmap it", |s, _| unmap(s.base, 1)),
-        ("scatter over it", |s, p| scatter(&[(s.base, p[2]), (s.slot(3), p[3])])),
-        ("page-mapping copy over it", |s, _| map_alias(s.base as u64, s.slot(2) as u64, PAGE as u64)),
-        ("remap the view that holds it", |s, p| map(s.base, &[p[3], p[2]])),
+        }, false),
+        ("unmap it", |s, _| unmap(s.base, 1), false),
+        ("scatter over it", |s, p| scatter(&[(s.base, p[2]), (s.slot(3), p[3])]), false),
+        ("page-mapping copy over it", |s, _| map_alias(s.base as u64, s.slot(2) as u64, PAGE as u64), true),
+        ("remap the view that holds it", |s, p| map(s.base, &[p[3], p[2]]), false),
     ];
     let mut report = Vec::new();
-    for (name, op) in cases {
+    for (name, op, queue_ordered) in cases {
         for (state, retired) in [("submitted", false), ("recorded", false), ("completed", true)] {
             let fresh = h.new_pages(4);
             assert!(map(space.base, &fresh[..1]) && map(space.slot(2), &fresh[2..3]));
@@ -473,8 +476,8 @@ fn recycling_a_page_under_unfinished_gpu_work_is_a_rule_32_error() {
             let (_, bad) = four_views(&h, &[space], None);
             report.push(format!("{name}, work {state}: {hits} hit(s), {} disagreement(s)", bad.len()));
             assert!(bad.is_empty(), "{name} ({state}): views apart: {bad:?}");
-            if retired {
-                assert_eq!(hits, 0, "{name}: work completed, yet the check fired");
+            if retired || queue_ordered {
+                assert_eq!(hits, 0, "{name} ({state}): completed or queue-ordered, yet the check fired");
             } else {
                 assert!(hits >= 1, "{name}: work {state} names the page, and the check did not fire");
             }

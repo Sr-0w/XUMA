@@ -636,15 +636,18 @@ pub(crate) unsafe fn map_view(handle: &OsHandle, off: u64, len: u64, at: usize, 
     Ok(())
 }
 
-pub(crate) unsafe fn map_none(at: usize, len: u64) {
+/// Unmaps what umem mapped over `[at, at + len)` (placeholders again). A failure is a broken C0
+/// invariant (the view stays while the books say unmapped): loud, and returned to the caller so the
+/// title's call reports it (audit step 5, D2: the error was discarded).
+pub(crate) unsafe fn map_none(at: usize, len: u64) -> Result<()> {
     let _t = crate::span!("sys UnmapViewOfFile2");
     if traced(at, len as usize) {
         eprintln!("umem trace: map_none {at:#x}+{len:#x}");
     }
     if len == 0 {
-        return;
+        return Ok(());
     }
-    let Ok(len_usize) = usize::try_from(len) else { return };
+    let Ok(len_usize) = usize::try_from(len) else { return Err(Error::Invalid("unmap length")) };
     let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
     let has_view = tr
         .views
@@ -657,8 +660,12 @@ pub(crate) unsafe fn map_none(at: usize, len: u64) {
         .next_back()
         .is_some_and(|(_, p)| p.end > at);
     if has_view || has_private {
-        let _ = tr.unmap_overlapping(at, len_usize);
+        if let Err(e) = tr.unmap_overlapping(at, len_usize) {
+            crate::loud::invariant("C0: an OS unmap failed (the view stays mapped while the books say unmapped)", || format!("{at:#x}+{len:#x}: {e:?}"));
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 pub(crate) unsafe fn protect_range(at: usize, len: usize, prot: Prot) -> Result<()> {

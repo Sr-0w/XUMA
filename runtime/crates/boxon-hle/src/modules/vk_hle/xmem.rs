@@ -1904,7 +1904,13 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             _ => runs.push((at, PAGE, slice)),
         }
     }
-    map_runs(&mut physical, runs, to + len)
+    let ok = map_runs(&mut physical, runs, to + len);
+    if !ok {
+        // The destination was unmapped first: part of it may show nothing now (audit step 5, D3:
+        // nothing was raised).
+        host_failed("page-mapping copy: the pages were not mapped after the destination was cleared", to, len);
+    }
+    ok
 }
 
 /// Mapping calls refused because what they name is not there (AGENTS.md rule 32: loud, never
@@ -2339,7 +2345,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     // SAFETY: `op.at` is a `PAGE`-sized private commit from `show_pool`.
                     if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_NOACCESS, &mut old) } == 0 {
                         tracing::warn!(address = format_args!("{:#x}", op.at), error = %std::io::Error::last_os_error(), "pool pages protect failed");
-                        super::umem::pool_hide(op.at, PAGE);
+                        let _ = super::umem::pool_hide(op.at, PAGE); // revert after a failure: loud in umem
                         // SAFETY: revert the private commit back to a placeholder.
                         unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
                         done.push((op, false));
@@ -2412,8 +2418,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     tracing::warn!(address = format_args!("{:#x}", first.at), len = run.len() * PAGE, "pool pages not shown (CPU batched view)");
                 }
                 for op in run {
-                    if op.had && op.pool {
-                        super::umem::pool_hide(op.at, PAGE);
+                    if op.had && op.pool && !super::umem::pool_hide(op.at, PAGE) {
+                        // The page's old view stays: this op is not done (books keep it, P1-13).
+                        host_failed("scatter: an old pool view was not hidden", op.at, PAGE);
                     }
                     if !in_proc {
                         // SAFETY: revert the commit back to a placeholder.
@@ -2434,7 +2441,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                         boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
                         done.push((op, true));
                     } else {
-                        super::umem::pool_hide(op.at, PAGE);
+                        let _ = super::umem::pool_hide(op.at, PAGE); // revert after a failure: loud in umem
                         // SAFETY: revert the commit back to a placeholder.
                         unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
                         done.push((op, false));
@@ -2686,7 +2693,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                     if unsafe { VirtualProtect(*at as *const c_void, *len, PAGE_READWRITE, &mut old) } == 0 {
                         tracing::warn!(address = format_args!("{:#x}", *at), len = *len, error = %std::io::Error::last_os_error(), "pool pages protect failed");
                         for &(rat, rlen, _) in &prepared[idx..] {
-                            super::umem::pool_hide(rat, rlen);
+                            let _ = super::umem::pool_hide(rat, rlen); // revert after a failure: loud in umem
                             // SAFETY: revert the commit back to a placeholder.
                             unsafe { VirtualFree(rat as *mut c_void, rlen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
                         }
@@ -2848,7 +2855,7 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
         && unsafe { VirtualProtect(base as *const c_void, len, PAGE_READWRITE, &mut old) } != 0;
     if !shown {
         tracing::warn!(address = format_args!("{base:#x}"), len, error = %std::io::Error::last_os_error(), "pool pages not shown");
-        super::umem::pool_hide(base, len);
+        let _ = super::umem::pool_hide(base, len); // revert after a failure: loud in umem
         // SAFETY: the commit just made, back to a placeholder.
         unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -2865,16 +2872,15 @@ fn hide(at: usize, len: usize, pool: bool) -> bool {
         // A GPU-only view ([`show_pool`]): only umem's GPU mapping goes; Wine's placeholder was never touched.
         boxon_gpu_vk::title_gpu_only_mapped(at, len, false);
         super::viewspace::hidden(at, len);
-        super::umem::pool_hide(at, len);
-        return true;
+        return super::umem::pool_hide(at, len);
     }
     if pool {
         boxon_gpu_vk::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
-        super::umem::pool_hide(at, len);
+        let hidden = super::umem::pool_hide(at, len);
         if boxon_gpu_vk::unixgate::use_in_process() {
             // In-process Windows `umem` already restored the placeholder via `UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)`.
-            return true;
+            return hidden;
         }
         // SAFETY: a commit of ours over a placeholder; it becomes one again.
         return unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
