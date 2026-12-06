@@ -138,3 +138,27 @@ Rules that follow:
 * Deliberately partial or non-resident (the title's own streaming: holes, levels not requested) is
   a state of its own, not staleness.
 * What cannot be made coherent is said: a writer that does not report, a use of a stale copy.
+
+## 10. The fourth dimension: queue order (C9, GPU -> GPU coherence audit 2026-12-06)
+
+Identity (C0), content (C8) and life cycle answer *what* an object holds; none answered *when* in
+the queue a read or a write executes. The independent GPU -> GPU audit (gpu-coherence-audit.md,
+FAIL) found the in-place paths coherent by construction (buffers, views, by-address accesses,
+vertex/index data, read-backs: kept as they are) and every gap at an object that stands between a
+GPU write and a GPU read: derived copies, descriptors, clamped indirect records, RT structures.
+
+| Dimension | Question | Authority |
+|---|---|---|
+| Order | where does this access execute relative to the writes it depends on | vkback's queue-order module (C9): queue position `q` for every access, the title's and the renderer's own; per-batch read and write sets |
+
+Rules that follow:
+* A derived read is placed at its consumer, not ahead of the batch (setup) or the epoch (clamp
+  prologue), unless the writer sets prove nothing in between writes its source.
+* One authority per byte at each queue position: a GPU-written image is the authority of its bytes;
+  every other identity of those bytes reads it (a view, or a copy made from it) or is a rule-32
+  error; a copy ahead of its title memory is never refilled from title memory.
+* Writers are known from the translator's store reflection, not from hooks that some access paths
+  (computed heap indices) never fire.
+* Dependencies end when they hold, never at a frame boundary by default.
+* RT structures are identified by their pages, not by a virtual address.
+* The descriptor read semantics (per submission vs per op) follow the console, established first.

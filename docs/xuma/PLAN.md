@@ -224,7 +224,9 @@ on the production paths; (4) T1-T13 run, C8's missing tests written, every ignor
 test justified, tests of concurrency, recycling, memory pressure, budget saturation, progress and
 no starvation on the production paths; (5) several consecutive STRICT runs with scene changes and
 representative memory pressure, no visual or significant performance regression; (6) the memory
-budget is controlled (enforced, not only observed); (7) remaining limits documented. Corruption G
+budget is controlled (enforced, not only observed); (7) remaining limits documented; (8) GPU -> GPU
+coherence (C9, gpu-coherence-audit.md, verdict FAIL 2026-12-06) implemented and checked: remediation.md
+"C9". Corruption G
 stays open until its cause is shown and fixed, even with zero rule-32 errors. Then ARCHITECTURE.md,
 CONTRACTS.md, PLAN.md and STATE.md state the final architecture and the guarantees demonstrated.
 **New optimisations that could change the foundations are suspended until then**; diagnostic tools

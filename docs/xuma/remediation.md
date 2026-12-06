@@ -17,6 +17,26 @@ model). No new redesign: this implements the design already written in memory-le
 | 4 | Enforcement and loudness: one budget authority with reclaim before overrun; no null slot without rule-32; descriptors not rewritten under in-flight work; RT references held to completion | P1-8, P1-9, P1-10, P1-11 | lead | P1-8 2c4a9226, P1-9 920ab259, P1-10 slot store merged 4dd74c9e (tests C4 x3; game run vk190), P1-5a 6c4de7a3; P1-11 (one enforcing budget) committed on branch xuma/step4-slots-budget (4ce64e95, not merged): its at-limit test passes alone and fails in the full memory_contracts suite (an overrun counted; cause not found yet) |
 | 5 | Tests through the real entry points (`XMem*`, DirectStorage, the renderer) on the pool path, renderer held behind the title; C0 STRICT checks (owner check, poison binding, ledger vs OS) | P1-15, N-1 | with each step | pool-path harness, P0-1/P1-13/P1-12/concurrency/in-flight tests and T13 on the real gate: [step5-tests.md](step5-tests.md) (`xuma/step5-tests`); defects D1-D4 found, renderer-behind and STRICT checks open |
 
+## C9: GPU -> GPU coherence (audit 2026-12-06, gpu-coherence-audit.md; verdict FAIL)
+
+Part of the memory redesign's closure (closing gate, PLAN.md): the redesign is not closed while C9
+is not implemented and checked. Order of work: evidence first (counters, no game-run cost), then
+the queue-order module, then each derived owner moved onto it, with its synthetic test written
+first (fails today, passes after).
+
+| Item | What | Findings | Status |
+|---|---|---|---|
+| C9-0 | Evidence: per-batch counters (slot rewritten with other words after an op of the open batch read it; copy ahead refilled or replaced; copy made or filled while a GPU write of its source is recorded in the open batch; exact home marked stale and not copied; fence/value waits released at a present), per-build RT instance resolution (given vs resolved, `copy_missing`, forgotten) | all | open |
+| C9-1 | Console descriptor semantics: per submission (heap read at execution) or per op (record-time words), including GPU descriptor copies and slots rewritten while a submission is held; then fix C9.4 | P1-C | open (Ghidra, lead) |
+| C9-2 | Queue-order module in vkback: `q` for every recorded access, per-batch read/write sets; C8 receives `q` for GPU-side reports and registrations | C9 owner | open |
+| C9-3 | Translator store reflection per program (unordered slots by table or index, root views, by-address roots) as a C7 convention | P1-D, P1-E, P2-G, P3-J | open |
+| C9-4 | Derived reads at their consumer: fills in line when a GPU write of the source is in the open batch (P1-A); clamp prologue split unless the writer sets prove it (P1-D); exact homes, twins, write-backs kept by content version and writer sets, not table-read hooks (P1-E) | P1-A, P1-D, P1-E | open |
+| C9-5 | One authority per byte: GPU-written images are the authority; other identities read them (view or copy from the image) or rule-32; no refill or replacement of an ahead copy from title memory (`hold_lower`, `upload`, `supersede_placed`) | P1-B, A1 (P1-K) | open |
+| C9-6 | Waits: no release at a present without rule-32 (or the console's behaviour established and written in C6) | P2-F, A3 | open |
+| C9-7 | RT: structures identified by pages; missing copy source and unresolved instances are rule-32 | P2-H, A2 | open (pass E) |
+| C9-8 | Device-scope coherence on the target card and driver (`vk-scopetest`) | P2-I | open |
+| C9-9 | Conservative marks made exact with the reflection; dead lag path removed; dropped draws after 60 s rule-32 | P3-J | after C9-3 |
+
 ## Step 1 design: the ledger as the only writer
 
 **Today** (audit P0-1): a title mapping call is decided from xmem's `Physical` (view runs and the

@@ -85,8 +85,9 @@ lands.
 
 ## C6. Synchronisation and coherence guarantees
 * **Contract**: one timeline per renderer; labels/fences the title waits on are signalled after the
-  work and memory effects they cover; barriers inside a list follow the title's; globally coherent
-  accesses run at device scope (`coherent.rs`).
+  work and memory effects they cover; the dependencies a list needs are C9.6's (replaces "barriers
+  inside a list follow the title's"); globally coherent accesses run at device scope
+  (`coherent.rs`; proven on another card and driver: to test on the target, audit P2-I).
 * **Owner**: vkback `submit.rs`, `sync.rs`, `coherent.rs`.
 * **Check**: sync unit tests; GPU breadcrumbs at device loss (`VKB_BREADCRUMB`).
 
@@ -197,6 +198,70 @@ Changes proposed to the other contracts:
 * **C4**: add "a derived object dropped by the renderer keeps its logical identity (the title's
   resource or placed view): it is made again when next named; the descriptors that showed it are
   read again from title memory at the next Execute, not left null until the title rewrites them".
+
+## C9. GPU -> GPU order and visibility (adopted 2026-12-06, audit docs/xuma/gpu-coherence-audit.md)
+
+C0-C8 own identity (C0/C1), addressing (C2), lifetimes (C4), mapping order (C5), primitives (C6),
+conventions (C7) and content versions along the title's stream (C8). Nothing owned the **queue
+order**: where each access the renderer records, its own included, executes relative to the others.
+The independent audit (verdict FAIL, phase 1 c3aef721, phase 2 e4958289) found every gap at an
+object that stands between a GPU write and a GPU read (derived copy, descriptor, clamped indirect
+record) placed by convenience, not by the dependency. C9 owns that axis; C8 keeps content.
+
+* **Definition.** Every access the renderer records has a queue position `q = (serial, index)`: the
+  title's ops (draw, dispatch, copy, clear, resolve, label, build) and the renderer's own (fill,
+  write-back, twin copy, exact copy and write-back, clamp, slot update, RT prep). `s(O)` is a title
+  op's stream position. The *source* of a derived object is the title bytes or the image it is made
+  from.
+* **Invariants.**
+  1. *Order.* Within a title queue, `s(A) < s(B)` implies `q(A) < q(B)`. Across queues `q` respects
+     every dependency the title expressed (queue waits, value waits, queue-ordered page-mapping
+     copies). A dependency ends when it holds, or as a rule-32 error; never at a frame boundary
+     unless the console is shown to do so (then written here).
+  2. *Derived reads sit at their consumer.* A renderer-own read that makes derived object D for
+     consumer C has `q(W) < q(read) <= q(C)` for every write W of D's source, by any path, with
+     `s(W) < s(C)`. Hoisting it ahead of ops recorded before C needs a proof that none of them
+     writes the source (their writer sets: 5).
+  3. *One authority per byte at each queue position.* For every byte a GPU-written object covers,
+     either the page or exactly one image holds the newest value at a given `q`. A consumer that
+     reaches the byte by any identity (resource, placed description, alias address, buffer view,
+     raw copy, by-address load, RT input) reads the authority, through a view of it or a copy made
+     from it at 2's position; a copy ahead of its title memory is never refilled or replaced from
+     title memory (audit A1); otherwise the access is a rule-32 error.
+  4. *Descriptors.* An op executes with the descriptor content the console would show it at its
+     queue position. **Open (lead review 2026-12-06):** the console reads the heap at execution,
+     so CPU slot writes made before a submission are seen by every op of it (the slot store's one
+     update per submission matches that), while the audit's P1-C reads "each op with its own
+     record-time words". Which one holds, including for GPU-side descriptor copies and for slots
+     rewritten while the submission is held behind a wait, is established (Ghidra on the title's
+     heap writes, the PE side's per-call capture) before this invariant is fixed.
+  5. *Writers are known.* For every program, the destinations it can store to (unordered slots by
+     table or index, root views, by-address roots) come from the translator's reflection (C7) and
+     are the op's writer set; an op whose set is unknown counts as writing every source it could
+     reach (counted). Tracking never depends on an event some access paths do not produce
+     (indexed slots).
+  6. *Visibility.* Between a write and a dependent read the title ordered (barrier, list boundary,
+     submission, wait), and between any renderer-own access and its neighbours, a Vulkan dependency
+     covers the stages and accesses of both. Where neither the title nor the console orders, none
+     is added.
+  7. *Nothing silent.* Work left out, reordered against 1, or a read that breaks 2-4 is a rule-32
+     error.
+* **Owner.** vkback, one queue-order module (today spread over sync.rs, submit.rs, lib.rs
+  `record_setup`, live.rs `release`): assigns `q`, places renderer-own work, owns the batch's read
+  and write sets. Consumers: the derived owners (fill, twin, exact, texback, hwrt), the slot store,
+  the clamp.
+* **Interactions.** C0/C5: unchanged (a mapping change keeps its queue position). C1: 3 is the
+  GPU-side statement of one identity. C3: fences and labels signal after the `q` of what they cover.
+  C4: lifetimes by serial unchanged. C6: keeps the primitives and the device-scope rule; its
+  sentence "barriers inside a list follow the title's" is replaced by 6. C7: provides 5's
+  reflection (one more row). C8: for writes made by GPU work, "stream position" in C8.2/C8.4 reads
+  "queue position (C9)"; `umem::derived` receives `q` with each GPU-side report and registration;
+  C8.7 is restated by 3.
+* **Check.** The synthetic tests of the audit (P1-A..P1-E, P2-F, A1) on the production entry points
+  of `VulkanBackend` (`memory_contracts.rs` rig); in STRICT, at each submission, for every derived
+  object an op of the batch uses: no write of its source in the batch's write sets between its read
+  and that op (per-batch sets, bounded, no permanent trace).
+* **Status.** Not implemented. Findings and their place in the plan: remediation.md "C9".
 
 ## Integration tests (game-independent), status
 | Test | Covers | Status |
