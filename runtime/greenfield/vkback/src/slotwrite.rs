@@ -452,35 +452,28 @@ impl VulkanBackend {
                         self.write_null_slot(index);
                         return Exit::Retry;
                     }
-                    // Past the card's line: GTT memory (`texture_place`); past GTT's line too, or when
-                    // speculative `index_slots` placed-image creation hits its per-present budget, the
-                    // slot reads nothing until room/next Execute (`retry_slots`).
+                    // Past the card's line: GTT memory (`texture_place`); past GTT's line too, the slot
+                    // reads nothing until there is room (`retry_slots`). No budget of images made per
+                    // present: a slot the title wrote shows its texture at once (vk165: 182,005 slots
+                    // paced at 256 images or 4 ms per present were drawn null for 2.5 s median, up
+                    // to 14 s, at scene changes, though their textures were whole: black materials).
                     let tp = crate::tick::Tick::now();
-                    let paced = rd.flags & 7 == 0 && address != 0 && self.index_slots && self.live && self.index_placed_over_budget();
-                    let refused = rd.flags & 7 == 0 && address != 0 && self.index_slots && (paced || self.texture_place() == crate::srclife::Place::None);
+                    let refused = rd.flags & 7 == 0 && address != 0 && self.index_slots && self.texture_place() == crate::srclife::Place::None;
                     self.pf("be:   placed: texture_place (VRAM/GTT lines, budget queries)", tp);
                     if refused {
                         self.let_go.1 += 1;
                         self.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
-                        self.note(if paced { "texture paced (index_slots frame budget)" } else { "texture refused (VRAM budget)" }, || format!("placed {address:#x} {}x{}", rd.width, rd.height));
+                        self.note("texture refused (VRAM budget)", || format!("placed {address:#x} {}x{}", rd.width, rd.height));
                         self.write_null_slot(index);
-                        if paced {
-                            self.index_placed_pace(v.addr);
-                        } else {
-                            self.refused_slots.insert(v.addr);
-                        }
+                        self.refused_slots.insert(v.addr);
                         return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
                     }
                     self.lazy.remove(&id);
                     let t1 = crate::tick::Tick::now();
                     let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: *r }));
                     self.pf("be:  of which placed image creation (write_view)", t1);
-                    if self.index_slots && self.live && made.is_ok() {
-                        self.index_placed_record(t1.elapsed().as_micros() as u64);
-                    }
                     match made {
                         Ok(i) => {
-                            self.texw.paced_set.remove(&v.addr);
                             self.images.insert(id, i);
                             self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
                             let ta = crate::tick::Tick::now();
@@ -978,11 +971,7 @@ impl VulkanBackend {
             }
         };
         let desc: &[u32; 10] = rest[..10].try_into().unwrap();
-        let res = self.write_existing_texture_slot(addr, fast_idx, !unordered, id, desc, alias.is_none());
-        if res.is_some() && !self.texw.paced_set.is_empty() {
-            self.texw.paced_set.remove(&addr);
-        }
-        res
+        self.write_existing_texture_slot(addr, fast_idx, !unordered, id, desc, alias.is_none())
     }
 
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the
@@ -1005,9 +994,6 @@ impl VulkanBackend {
                     self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
                 }
             }
-        }
-        if !self.texw.paced_set.is_empty() && exit.after() == After::Keep {
-            self.texw.paced_set.remove(&addr);
         }
     }
 

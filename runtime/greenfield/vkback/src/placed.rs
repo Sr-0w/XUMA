@@ -240,74 +240,11 @@ impl VulkanBackend {
             _ => {}
         }
     }
-
-    /// Whether speculative `index_slots` placed-image creation has reached its per-present budget
-    /// (`>= 256` images or `>= 4 ms` in `self.frame_no`).
-    pub(crate) fn index_placed_over_budget(&mut self) -> bool {
-        self.texw.index_placed_over_budget(self.frame_no)
-    }
-
-    /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in the
-    /// current `self.frame_no`.
-    pub(crate) fn index_placed_record(&mut self, us: u64) {
-        self.texw.index_placed_record(self.frame_no, us);
-    }
-
-    /// Queues a paced speculative placed-image slot for uncache + retry on a later `Present`.
-    pub(crate) fn index_placed_pace(&mut self, addr: u64) {
-        pace_placed_slot(&mut self.texw, addr);
-    }
-
-    /// Drains up to the remaining present budget of paced placed-image slots into `uncache` and
-    /// `retry_slots` at most once per `self.frame_no`.
-    pub(crate) fn take_paced_slots(&mut self) {
-        if self.texw.paced_pop_frame == Some(self.frame_no) || self.texw.paced_slots.is_empty() || self.index_placed_over_budget() {
-            return;
-        }
-        let prev_gtt = self.life.next_in_gtt;
-        let can_place = self.texture_place() != crate::srclife::Place::None;
-        self.life.next_in_gtt = prev_gtt;
-        drain_paced_slots(&mut self.texw, &mut self.uncache, &mut self.retry_slots, self.frame_no, can_place);
-    }
-}
-
-/// Queues a paced speculative `index_slots` placed-image slot once in FIFO order without
-/// uncaching or scheduling a same-frame retry.
-pub(crate) fn pace_placed_slot(texw: &mut crate::texwatch::TexWatch, addr: u64) {
-    if texw.paced_set.insert(addr) {
-        texw.paced_slots.push_back(addr);
-    }
-}
-
-/// Drains up to `256 - placed_index_made` live paced addresses in FIFO order into `uncache` and
-/// `retry_slots` at most once per `frame_no`, skipping entries removed early from `paced_set`.
-pub(crate) fn drain_paced_slots(
-    texw: &mut crate::texwatch::TexWatch,
-    uncache: &mut Vec<u64>,
-    retry_slots: &mut Vec<u64>,
-    frame_no: u64,
-    can_place: bool,
-) {
-    if texw.paced_pop_frame == Some(frame_no) || texw.paced_slots.is_empty() || !can_place || texw.index_placed_over_budget(frame_no) {
-        return;
-    }
-    texw.paced_pop_frame = Some(frame_no);
-    let budget = 256usize.saturating_sub(texw.placed_index_made as usize);
-    let mut popped = 0usize;
-    while popped < budget {
-        let Some(addr) = texw.paced_slots.pop_front() else { break };
-        if texw.paced_set.remove(&addr) {
-            uncache.push(addr);
-            retry_slots.push(addr);
-            popped += 1;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_paced_slots, heads_meet, pace_placed_slot};
-    use crate::texwatch::TexWatch;
+    use super::heads_meet;
 
     /// The shapes of boxon-gpu-vk's `small_neighbours_stay` (71add4c99): 256-byte colour tables back
     /// to back do not meet; one starting inside another's bytes does; a large texture's head is its
@@ -331,99 +268,5 @@ mod tests {
         let big = 0xb_86bf_8000u64;
         assert!(heads_meet(big, big + 0x2c000, big + 0x800, big + 0x800 + 0x2c000));
         assert!(!heads_meet(big, big + 0x2c000, big + 0x2800, big + 0x2800 + 0x2c000));
-    }
-
-    #[test]
-    fn pace_deduplicates_and_defers_retry_to_next_present() {
-        let mut texw = TexWatch::default();
-        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
-        for _ in 0..256 {
-            texw.index_placed_record(1, 1);
-        }
-        assert!(texw.index_placed_over_budget(1));
-
-        pace_placed_slot(&mut texw, 0x1000);
-        pace_placed_slot(&mut texw, 0x1000);
-        pace_placed_slot(&mut texw, 0x2000);
-        assert_eq!(texw.paced_slots.iter().copied().collect::<Vec<_>>(), vec![0x1000, 0x2000]);
-        assert_eq!(texw.paced_set.len(), 2);
-        assert!(uncache.is_empty());
-        assert!(retry_slots.is_empty());
-
-        // Same frame: over budget, so nothing drains across multiple Executes.
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 1, true);
-        assert!(uncache.is_empty());
-        assert!(retry_slots.is_empty());
-        assert_eq!(texw.paced_pop_frame, None);
-        assert_eq!(texw.paced_slots.len(), 2);
-    }
-
-    #[test]
-    fn drain_honors_once_per_present_budget_and_place_gate() {
-        let mut texw = TexWatch::default();
-        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
-        for i in 0..300u64 {
-            pace_placed_slot(&mut texw, 0x1000 + i * 32);
-        }
-
-        // Frame 2 with Place::None (`can_place = false`): does not drain or mark frame popped.
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, false);
-        assert!(uncache.is_empty());
-        assert!(retry_slots.is_empty());
-        assert_eq!(texw.paced_pop_frame, None);
-
-        // Frame 2 with 56 images already made: drains 256 - 56 = 200 in FIFO order.
-        for _ in 0..56 {
-            texw.index_placed_record(2, 10);
-        }
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
-        let expected_first_200: Vec<u64> = (0..200u64).map(|i| 0x1000 + i * 32).collect();
-        assert_eq!(uncache, expected_first_200);
-        assert_eq!(retry_slots, expected_first_200);
-        assert_eq!(texw.paced_pop_frame, Some(2));
-        assert_eq!(texw.paced_slots.len(), 100);
-
-        // Second Execute in the same frame 2: still under 256 made, but already drained this frame.
-        uncache.clear();
-        retry_slots.clear();
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
-        assert!(uncache.is_empty());
-        assert!(retry_slots.is_empty());
-        assert_eq!(texw.paced_slots.len(), 100);
-
-        // Frame 3 already over time budget (`>= 4_000 us`): skipped.
-        texw.index_placed_record(3, 4_000);
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 3, true);
-        assert!(uncache.is_empty());
-        assert!(retry_slots.is_empty());
-
-        // Frame 4: remaining 100 drain in FIFO order.
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 4, true);
-        let expected_last_100: Vec<u64> = (200..300u64).map(|i| 0x1000 + i * 32).collect();
-        assert_eq!(uncache, expected_last_100);
-        assert_eq!(retry_slots, expected_last_100);
-        assert!(texw.paced_slots.is_empty());
-        assert!(texw.paced_set.is_empty());
-    }
-
-    #[test]
-    fn early_removed_paced_set_entries_do_not_consume_budget() {
-        let mut texw = TexWatch::default();
-        let (mut uncache, mut retry_slots) = (Vec::new(), Vec::new());
-        for i in 0..260u64 {
-            pace_placed_slot(&mut texw, 0x2000 + i * 32);
-        }
-        let skipped = [0u64, 2, 5, 10];
-        for i in skipped {
-            assert!(texw.paced_set.remove(&(0x2000 + i * 32)));
-        }
-
-        drain_paced_slots(&mut texw, &mut uncache, &mut retry_slots, 2, true);
-        let expected: Vec<u64> = (0..260u64).filter(|i| !skipped.contains(i)).map(|i| 0x2000 + i * 32).collect();
-        assert_eq!(expected.len(), 256);
-        assert_eq!(retry_slots, expected);
-        assert_eq!(uncache, expected);
-        assert!(texw.paced_slots.is_empty());
-        assert!(texw.paced_set.is_empty());
     }
 }

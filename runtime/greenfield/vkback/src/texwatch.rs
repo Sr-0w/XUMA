@@ -21,7 +21,7 @@
 //! left the dirty set with the failed try and waited for the next write report, which often never
 //! matched (the pool-window writes are matched by backing address, and the backing ranges were
 //! those of the last fill that worked): stale textures (audit A1).
-use crate::fx::{HashMap, HashSet};
+use crate::fx::HashMap;
 use ash::vk;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -124,14 +124,6 @@ pub struct TexWatch {
     /// Pending `UNDEFINED -> GENERAL` image transitions and clears queued for the setup command buffer.
     pub pending_img_barriers: Vec<(vk::Image, vk::ImageSubresourceRange)>,
     pub pending_img_clears: Vec<(vk::Image, vk::ImageSubresourceRange, bool)>,
-    /// Per-present budget tracking for speculative `index_slots` placed-image creation.
-    pub placed_frame: u64,
-    pub placed_index_made: u32,
-    pub placed_index_us: u64,
-    /// Paced speculative `index_slots` placed-image slot addresses queued for a future present.
-    pub paced_slots: std::collections::VecDeque<u64>,
-    pub paced_set: HashSet<u64>,
-    pub paced_pop_frame: Option<u64>,
 }
 
 /// Per-present refresh limits from `VKB_REFRESH_MB` / `overlay.conf` (default 64 MiB, live-adjustable
@@ -506,29 +498,6 @@ impl TexWatch {
         } else {
             false
         }
-    }
-
-    /// Whether speculative `index_slots` placed-image creation has reached its per-present budget
-    /// (`>= 256` images or `>= 4 ms` in `frame_no`).
-    pub fn index_placed_over_budget(&mut self, frame_no: u64) -> bool {
-        if self.placed_frame != frame_no {
-            self.placed_frame = frame_no;
-            self.placed_index_made = 0;
-            self.placed_index_us = 0;
-        }
-        self.placed_index_made >= 256 || self.placed_index_us >= 4_000
-    }
-
-    /// Records one speculative `index_slots` placed-image creation taking `us` microseconds in
-    /// `frame_no`.
-    pub fn index_placed_record(&mut self, frame_no: u64, us: u64) {
-        if self.placed_frame != frame_no {
-            self.placed_frame = frame_no;
-            self.placed_index_made = 0;
-            self.placed_index_us = 0;
-        }
-        self.placed_index_made += 1;
-        self.placed_index_us = self.placed_index_us.saturating_add(us);
     }
 
     /// Resets per-present refresh budget counters when `frame_no` advances.

@@ -546,13 +546,11 @@ impl crate::VulkanBackend {
         true
     }
 
-    /// The slots to write again at this Execute: paced `index_slots` placed-image slots (at most
-    /// once per present), `retry_slots`, those `hold_new` held whose batches have run (`hold_new`
+    /// The slots to write again at this Execute: `retry_slots`, those `hold_new` held whose batches have run (`hold_new`
     /// uncached them, so the slot cache reads their words again), and those left null for a cause
     /// that can pass whose next try is due (`slotwrite::Exit::Retry`: uncached here; the caller
     /// empties `uncache` before it reads them).
     pub(crate) fn take_retry_slots(&mut self) -> Vec<u64> {
-        self.take_paced_slots();
         if !self.slot_retry.is_empty() {
             let due = self.slot_retry.due(self.frame_no);
             self.uncache.extend_from_slice(&due);
