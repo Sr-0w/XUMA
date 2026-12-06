@@ -64,9 +64,19 @@ lands.
   or destroyed only after every GPU submission that may read it has completed (timeline value),
   never after a frame count; a released descriptor reads as null or as its old content until then,
   never as a new owner's.
-* **Owner**: vkback timeline (`serial`, `reader_reserve`), umem `bury`/`reap`, hwrt `graves`.
-* **Check**: to add: reuse-with-work-in-flight integration test (free + reallocate while a
-  submission that reads it is pending; the pending read must see the old content).
+* **Owner**: vkback timeline (`serial`, `reader_reserve`), umem `bury`/`reap`, hwrt `graves`;
+  descriptor slots: vkback `slotstore.rs` (remediation step 4, 2026-12-06).
+* **Descriptor slots** (step 4, audit P1-10): a slot write takes effect at a queue position. The
+  CPU side writes the slot store; each submission begins with its slot update, which writes the
+  changed blocks into the device's buffers. A batch in flight reads the slot as it was when the
+  batch was submitted, the next submission the new descriptor, with no null in between; the
+  device's descriptor buffers, sampler buffer and stride table are never written under work in
+  flight (docs/xuma/step4-slots-budget.md).
+* **Check**: descriptor slots: `memory_contracts` `c4_a_batch_in_flight_reads_the_slot_it_was_recorded_with`,
+  `c4_a_slot_shows_an_image_made_while_a_batch_is_in_flight_without_a_null_frame`,
+  `c4_a_large_slot_update_reaches_every_slot_at_its_submission` (a list op samples the slot on the
+  GPU). To add: reuse-with-work-in-flight for umem pieces (free + reallocate while a submission
+  that reads it is pending; the pending read must see the old content).
 * **Gaps**: view-table entries cooled by 8 presents (`COOL_FRAMES`), virtual slot nulled at once,
   shader ignores the generation (B); commit pieces reused at once after decommit (D/G); pushed TLAS
   address not held by the recording (E).
@@ -204,7 +214,7 @@ Changes proposed to the other contracts:
 | layout contract on a translated corpus (`VKB_SPIRV_DIR`) | C7 layout | **done** (catches the vk129 crash class) |
 | driver compile of lifted ray-query programs (`vk-xlcost --only`, `BOXON_HW_RT=1`) | C7 + E | done (offline tool) |
 | CPU write -> GPU read -> CPU read, window and in-place image | C1, C2, C3 | to add |
-| free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); umem pieces: to add |
+| free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); descriptor slots rewritten under a batch in flight: `memory_contracts` `c4_*` (done, step 4); umem pieces: to add |
 | remap under an image/descriptor/structure | C5 | to add |
 | BLAS/TLAS build, publish, query hit/miss | E | to add (structures now suballocated: bufheap.rs) |
 | streaming: status => bytes present; pending remap over a destination | C3, G | to add |

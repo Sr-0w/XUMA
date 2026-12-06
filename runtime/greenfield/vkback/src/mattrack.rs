@@ -111,7 +111,6 @@ pub(crate) fn exit_code(exit: crate::slotwrite::Exit, null_view: bool) -> u8 {
         Exit::Final(_) => mt::Slot::Final,
         Exit::Retry => mt::Slot::Retry,
         Exit::Uncached => mt::Slot::Uncached,
-        Exit::Own(_) => mt::Slot::Refused,
     }) as u8
 }
 
@@ -534,16 +533,13 @@ mod tests {
         use crate::slotwrite::Exit;
         let src = include_str!("slotwrite.rs");
         let finals: Vec<&str> = src.split("Exit::Final(\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
-        let owns: Vec<&str> = src.split("Exit::Own(\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
-        assert!(finals.len() >= 8 && owns.len() >= 2, "{} {}", finals.len(), owns.len());
+        assert!(finals.len() >= 8, "{}", finals.len());
         assert_eq!(finals.iter().filter(|s| s.starts_with("the words resolve to no view")).count(), 1);
-        assert!(owns.iter().all(|s| s.starts_with("refused_slots")), "{owns:?}");
         let code = |e| mt::Slot::from_code(exit_code(e, false));
         for f in &finals {
             let want = if f.starts_with("the words resolve to no view") { mt::Slot::NotAView } else { mt::Slot::Final };
             assert_eq!(exit_code(Exit::Final(Box::leak(f.to_string().into_boxed_str())), false), want as u8);
         }
-        assert_eq!(code(Exit::Own("refused_slots: x")), mt::Slot::Refused);
         assert_eq!(code(Exit::Retry), mt::Slot::Retry);
         assert_eq!(code(Exit::Uncached), mt::Slot::Uncached);
         assert_eq!(exit_code(Exit::Written, true), mt::Slot::NullView as u8);
@@ -559,7 +555,7 @@ mod tests {
         for s in [mt::Slot::Texture, mt::Slot::Image, mt::Slot::Buffer] {
             assert_eq!(null_cause(s as u8), mt::Slot::Unknown);
         }
-        for s in [mt::Slot::NullView, mt::Slot::NotAView, mt::Slot::Retry, mt::Slot::Refused, mt::Slot::Dropped, mt::Slot::Final, mt::Slot::Uncached] {
+        for s in [mt::Slot::NullView, mt::Slot::NotAView, mt::Slot::Retry, mt::Slot::Dropped, mt::Slot::Final, mt::Slot::Uncached] {
             assert_eq!(null_cause(s as u8), s);
         }
         // Only the renderer's nulls count as null slots.

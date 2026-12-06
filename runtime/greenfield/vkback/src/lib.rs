@@ -391,8 +391,6 @@ pub struct VulkanBackend {
     /// The keys of `views` by image: an image's views go with it without a scan of every view
     /// (the scan per destroyed or let-go image was 2.5 % of the renderer in the world, p28).
     views_of: HashMap<vk::Image, Vec<ViewKey>>,
-    /// `over_line`'s sum of target bytes and when it was taken.
-    target_bytes: std::cell::Cell<(Option<std::time::Instant>, u64)>,
     nulls: HashMap<(u32, bool), (Img, vk::ImageView)>,
     pub(crate) pipelines: HashMap<u64, PipelineInfo>,
     pub(crate) built: HashMap<u64, Pipe>,
@@ -439,17 +437,18 @@ pub struct VulkanBackend {
     slot_why: Vec<u8>,
     /// The slot write under way wrote the title's null view (a view of no resource).
     mt_null_view: bool,
-    /// Live, the D3D12 path's budget and idle sweep (resource.rs `room`, `let_go_idle`): textures
-    /// filled from title memory that are known but have no image now (let go or refused), how many
-    /// slots name each image, the images no slot names (since when, which frame), the frame count.
+    /// Live, texture residency under the budget (residency.rs): textures filled from title memory
+    /// that are known but have no image now (evicted, or not made yet), how many slots name each
+    /// image, the images no slot names (since when, the frame of their last use), the frame count.
     lazy: HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
     naming: HashMap<u64, u32>,
     unnamed: HashMap<u64, (std::time::Instant, u64)>,
     frame_no: u64,
-    room_at: (std::time::Instant, bool),
+    /// What the budget's reclaimer did (residency.rs).
+    pub(crate) reclaimed: residency::Reclaimed,
     /// When the command pool was last trimmed (`trim_pool`).
     pool_trimmed: std::time::Instant,
-    /// Textures let go idle, textures refused for want of room.
+    /// Copies evicted for the budget; textures made at their first use while memory was short.
     pub let_go: (u64, u64),
     /// Colour twins of depth textures with unordered access (`depth_twin`), by the depth texture
     /// and plane (`PLANE_DEPTH`, `PLANE_STENCIL`); the slots whose unordered view shows a twin.
@@ -479,15 +478,16 @@ pub struct VulkanBackend {
     /// Copies of unaligned buffer views (`exact_copy_due`).
     pub exact_copies: u64,
     /// Live: the slots being written are ones picked by index (the Execute's resync, no table
-    /// read names them). Only those textures are refused for want of room; a table read is
-    /// always served (the D3D12 path bounds `heap_textures` only).
+    /// read names them).
     pub index_slots: bool,
-    /// Slots written null for want of room: Live forgets their words, so the next write of the
-    /// same words is not skipped and makes the texture once there is room.
+    /// Slots not written as their words say (`slotwrite::Exit::Uncached`, a retry come due, a
+    /// slot whose image went): Live forgets their words, so the next write of the same words is
+    /// not skipped.
     pub uncache: Vec<u64>,
-    /// Slots refused for want of texture room, to be written again from title memory now that
-    /// there is room (`Live`, at the next Execute): boxon-gpu-vk sends a slot only when the title
-    /// writes it (`descriptor::sent`), so nothing else would send these again.
+    /// Slots to be written again from title memory at the next Execute (`Live`): the slots of an
+    /// image that went under them (its pages changed, an image with more levels replaced it) and
+    /// retries come due. boxon-gpu-vk sends a slot only when the title writes it
+    /// (`descriptor::sent`), so nothing else would send these again.
     pub retry_slots: Vec<u64>,
     /// Slots left null for a cause that can pass (`slotwrite::Exit::Retry`), and when each is
     /// written again (`take_retry_slots`).
@@ -497,7 +497,6 @@ pub struct VulkanBackend {
     pub superseded: Vec<u64>,
     /// Slot rewrites vkback started itself (remade.rs).
     pub remade: remade::Remade,
-    refused_slots: HashSet<u64>,
     img_slots: HashMap<u64, Vec<u32>>,
     pub placed_gone: u64,
     /// Placed textures filled again from a lower level for a view that starts lower (`hold_from`).
@@ -879,7 +878,6 @@ impl VulkanBackend {
                 img_blobs: HashMap::new(),
                 views: HashMap::new(),
                 views_of: HashMap::new(),
-                target_bytes: Default::default(),
                 nulls: HashMap::new(),
                 pipelines: HashMap::new(),
                 built: HashMap::new(),
@@ -906,7 +904,7 @@ impl VulkanBackend {
                 naming: HashMap::new(),
                 unnamed: HashMap::new(),
                 frame_no: 0,
-                room_at: (std::time::Instant::now(), true),
+                reclaimed: Default::default(),
                 pool_trimmed: std::time::Instant::now(),
                 let_go: (0, 0),
                 twins: HashMap::new(),
@@ -928,7 +926,6 @@ impl VulkanBackend {
                 slot_retry: Default::default(),
                 superseded: vec![],
                 remade: Default::default(),
-                refused_slots: HashSet::new(),
                 img_slots: HashMap::new(),
                 held_refills: 0,
                 base_images: 0,
@@ -1108,6 +1105,7 @@ impl VulkanBackend {
                     be.note("pipeline cache neither loaded nor saved (capture tool)", || r.to_owned());
                 }
             }
+            be.budget_caps();
             be.setup_root_buffers()?;
             Ok(be)
         }
@@ -1509,8 +1507,8 @@ impl VulkanBackend {
                     }
                 }
             }
-            if freed_arena && self.arena.reclaim_empty(&self.d.dev) > 0 {
-                self.room_at.0 = self.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.room_at.0);
+            if freed_arena {
+                self.arena.reclaim_empty(&self.d.dev, true);
             }
         }
     }
@@ -2506,8 +2504,8 @@ impl Backend for VulkanBackend {
                     if self.images.contains_key(&obj.id) {
                         return;
                     }
-                    if self.live && d.flags & 7 == 0 && !self.room_for_textures() {
-                        // Made when a slot or a copy needs it and there is room (`ensure_image`).
+                    if self.live && d.flags & 7 == 0 && self.memory_short() {
+                        // Made when a slot or a copy first names it (`ensure_image`): by use.
                         self.let_go.1 += 1;
                         self.lazy.insert(obj.id, (d, frame::texture::TexKey::Object(obj.id)));
                         return;
@@ -2894,8 +2892,8 @@ impl Backend for VulkanBackend {
     }
 
     fn copy_resource(&mut self, dst: Id, src: Id) {
-        self.ensure_image(dst, true);
-        self.ensure_image(src, true);
+        self.ensure_image(dst);
+        self.ensure_image(src);
         self.used_now(src);
         self.census_copy_dst(dst);
         self.gpu_wrote(dst);
@@ -2953,8 +2951,8 @@ impl Backend for VulkanBackend {
             self.fail("texture copy with an empty source box (nothing copied)", || format!("{bx:?}: {:#x} <- {:#x}", dst.resource, src.resource));
             return;
         }
-        self.ensure_image(dst.resource, true);
-        self.ensure_image(src.resource, true);
+        self.ensure_image(dst.resource);
+        self.ensure_image(src.resource);
         self.used_now(src.resource);
         self.census_copy_dst(dst.resource);
         self.gpu_wrote(dst.resource);

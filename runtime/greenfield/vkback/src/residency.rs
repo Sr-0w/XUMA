@@ -1,6 +1,33 @@
-//! Live texture residency, the D3D12 path's budget (resource.rs `room`, `let_go_idle`): when
-//! textures filled from title memory may be made, which idle ones are let go, and making them
-//! again when a slot or a copy names them; and what holds the card's memory (`mem_report`).
+//! Live texture residency under the budget (audit P1-11): the renderer's reclaimer, the one place
+//! that decides what is evicted when memory is short; making evicted textures again when a slot
+//! or a copy names them; and what holds the card's memory (`mem_report`).
+//!
+//! One authority. The limits are the books' (`umem::budget`: per heap, the device's budget less
+//! what others use, cut at a cap when one is set). Until 2026-12-06 this file had lines of its
+//! own (`over_line`: three quarters of the budget, 11.9 GB at most, 3 GiB kept for targets), a
+//! 100 ms cache of "is there room" (`room_for_textures`) and idle timers (5 s, 1.5 s); past both
+//! lines a texture a slot named was refused, its slot shown null and written again when a later
+//! poll found room (`refused_slots`); and an allocation past the books' limit was only said
+//! aloud. Now:
+//! * **Before the limit** (`keep_reserve`, each present): while a heap has less than the reserve
+//!   left (two image blocks: what the next allocations take at a time), copies no slot shows go,
+//!   least recently used first, whole blocks first. Nothing waits: they retire by the timeline.
+//! * **At the limit** (`reclaim`, called where an allocation would pass it: an image block, an
+//!   image's own memory): the same eviction, then the GPU is waited for (the evicted images
+//!   retire once it passed the work that may read them) and the empty blocks go back to the
+//!   device. The allocation is tried again and succeeds within the limit.
+//! * **Nothing to evict**: the allocation is made all the same, because the image is needed, and
+//!   the books say the overrun aloud (rule 32, `BudgetError::overrun`). No slot is shown null
+//!   for want of memory and nothing is tried again by a timer.
+//!
+//! What may go: an image of a texture filled from title memory (`evictable`: it can be made
+//! again from the title's bytes) that no descriptor slot names (`unnamed`) and no list of this
+//! frame used (`used_now`). Never a render target, a GPU-written texture or an image a slot
+//! shows. Evicted images go through `retire_image`: freed once the timeline passed them.
+//!
+//! Not here: ray-tracing memory (hwrt's heaps charge the same books and are kept under the limit
+//! by the reserve; the structures themselves are not evicted, the next lists trace them) and the
+//! title's own memory (umem's chunks, allocated on the title's threads).
 
 use crate::{img_bytes, residency, VulkanBackend};
 use ash::vk;
@@ -12,33 +39,59 @@ use umem::switches::{Kind, Switch};
 /// buffers already freed. Removal: once that loss is explained and fixed, back to the plain 1 s.
 pub static TRIM_MS: Switch = Switch::new("VKB_POOL_TRIM_MS", Kind::Num, 1000);
 
-/// How `ensure_image_or` ended: a slot refused for want of room waits for room
-/// (`refused_slots`), one whose image could not be made is tried again (`slotwrite::Exit::Retry`).
+/// How `ensure_image_or` ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Ensured {
     Made,
-    /// The card or the PC is over its line (or the texture is not one let go or refused).
-    NoRoom,
-    /// The image could not be made (noted).
+    /// The image could not be made (noted), or the texture is not one let go.
     Failed,
 }
 
+/// What the reclaimer did since the start (the memory line).
+#[derive(Default)]
+pub(crate) struct Reclaimed {
+    /// Calls at the limit (`reclaim`), and those that found nothing to evict.
+    pub(crate) at_limit: u64,
+    pub(crate) nothing: u64,
+    /// Images evicted at the limit and before it (`keep_reserve`), and their bytes.
+    pub(crate) evicted: (u64, u64),
+    pub(crate) evicted_bytes: u64,
+    /// Waits for the GPU at the limit, and their time.
+    pub(crate) waits: u64,
+    pub(crate) waited: std::time::Duration,
+    /// Empty blocks given back to the device.
+    pub(crate) blocks: u64,
+}
+
+/// What a heap keeps free ahead of its limit (`keep_reserve`): two image blocks, the unit the
+/// renderer's largest suballocator takes at a time and the one it asks ahead.
+fn reserve() -> u64 {
+    2 * crate::arena::block()
+}
+
 impl VulkanBackend {
-    /// Makes the image of a texture let go or refused, if there is room (or `force`: a copy needs
-    /// it). False if it has none.
-    pub(crate) fn ensure_image(&mut self, id: u64, force: bool) -> bool {
-        self.ensure_image_or(id, force) == Ensured::Made
+    /// The books of the renderer's device (`umem::budget`), the one source of limits.
+    pub(crate) fn books(&self) -> Option<std::sync::Arc<umem::budget::Accounts>> {
+        umem::budget::for_device(self.d.dev.handle())
     }
 
-    /// `ensure_image`, telling a refusal for want of room from a creation that failed.
-    pub(crate) fn ensure_image_or(&mut self, id: u64, force: bool) -> Ensured {
+    /// Whether `bytes` more of memory type `ty` stay within the budget (true without books).
+    pub(crate) fn budget_fits(&self, bytes: u64, ty: u32) -> bool {
+        self.books().is_none_or(|b| b.fits_type(bytes, ty))
+    }
+
+    /// Makes the image of a texture let go, when a slot or a copy names it. False if it has none.
+    pub(crate) fn ensure_image(&mut self, id: u64) -> bool {
+        self.ensure_image_or(id) == Ensured::Made
+    }
+
+    /// `ensure_image`, telling why not.
+    pub(crate) fn ensure_image_or(&mut self, id: u64) -> Ensured {
         if self.images.contains_key(&id) {
             return Ensured::Made;
         }
-        let Some(&(d, k)) = self.lazy.get(&id) else { return Ensured::NoRoom };
-        if !force && self.texture_place() == crate::srclife::Place::None {
-            return Ensured::NoRoom;
-        }
+        let Some(&(d, k)) = self.lazy.get(&id) else { return Ensured::Failed };
+        self.texture_place();
         match self.make_image(&d, id, Some(k)) {
             Ok(i) => {
                 self.images.insert(id, i);
@@ -53,132 +106,254 @@ impl VulkanBackend {
         }
     }
 
-    /// How far the card's memory and the PC's (GTT) stand from their lines, in bytes (negative:
-    /// under), and the VRAM budget: the D3D12 path's `room`. In use counts the render-target
-    /// reserve (3 GiB less the render targets' bytes, `targets_room_kept`) and not the free space
-    /// in the image arena (its blocks stay allocated). The VRAM line leaves a quarter of the budget or 4 GiB free
-    /// (74 % of a 16 GB card), the GTT line a tenth or 2 GiB, whichever is more. GTT has a line too: with
-    /// every kind forced to GTT (`UMEM_PLACE=gtt`, before placement by attribute) the title's memory was GTT (about 11.7 of the stock TTM limit's 16 GB) and
-    /// command submission fails past it. `None`: no budget known.
-    pub(crate) fn over_line(&self) -> Option<(i64, i64, u64)> {
-        let tm = self.tm.as_ref()?;
-        // VRAM keeps a quarter of the budget or 4 GiB free (was a tenth or 2 GiB, as GTT still does): at 14.0 of
-        // 16.3 GB the compositor could no longer pin its framebuffer (kernel -ENOMEM) and the desktop froze
-        // (2026-11-28). Interim until the line covers all our VRAM (queue row 5, vram-2).
-        let line = |budget: u64, vram: bool| {
-            let free = if vram { (budget / 4).max(4 << 30) } else { (budget / 10).max(2 << 30) };
-            budget / 100 * 100u64.saturating_sub((free * 100).div_ceil(budget.max(1))).clamp(50, 90)
-        };
-        let v = tm.m.budget(umem::Kind::Vram);
-        let g = gtt_budget(tm);
-        if v.heap_budget == 0 {
-            return None;
-        }
-        // The bytes of render targets, depth and UAV textures, summed over every image at most once
-        // a second (the sum per call was 1.4 % of the renderer in the world, p28). Safe to be that
-        // stale: it only shrinks the 3 GB kept for targets (a heuristic of the D3D12 path's
-        // `room`); targets made within the second shift the line by their size at most.
-        let targets = match self.target_bytes.get() {
-            (Some(at), b) if at.elapsed() < std::time::Duration::from_secs(1) => b,
-            _ => {
-                let b: u64 = self.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0).map(|(_, i)| img_bytes(i)).sum();
-                self.target_bytes.set((Some(std::time::Instant::now()), b));
-                b
-            }
-        };
-        let kept = (3u64 << 30).saturating_sub(targets);
-        // (The free bytes of the card's blocks only: GTT blocks hold the textures spilled there, srclife.rs.)
-        let arena_free = self.arena.free_where(|ty| self.device_local(ty)).min(crate::arena::block());
-        let vram_line = line(v.heap_budget, true).min(11_900 << 20);
-        let ov = (v.heap_usage + kept).saturating_sub(arena_free) as i64 - vram_line as i64;
-        let og = if g.heap_budget == 0 { i64::MIN / 2 } else { g.heap_usage as i64 - line(g.heap_budget, false) as i64 };
-        Some((ov, og, v.heap_budget))
+    /// Whether the card's heap has less than the reserve left: textures the title makes are then
+    /// made when a slot or a copy first names them, not at their creation (`create_object`).
+    pub(crate) fn memory_short(&self) -> bool {
+        self.books().is_some_and(|b| b.room(umem::Kind::Vram) < reserve() as i64)
     }
 
-    /// Whether textures filled from title memory may be made now (under both lines). Asked at most
-    /// every 100 ms. `VKB_TEXTURE_ROOM=0`: always.
-    pub(crate) fn room_for_textures(&mut self) -> bool {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_ROOM").is_ok_and(|v| v == "0")) {
-            return true;
-        }
-        if self.room_at.0.elapsed().as_millis() < 100 {
-            return self.room_at.1;
-        }
-        self.arena.reclaim_empty(&self.d.dev);
-        let room = self.over_line().is_none_or(|(v, g, _)| v < 0 && g < 0);
-        // Room again: the refused slots are forgotten in Live's slot cache and written again from
-        // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
-        // tex-r25 refused 3 million). boxon-gpu-vk sends a slot only when the title writes it
-        // (`descriptor::sent`); without the retry they stayed null (heapsync/hs4: grass, trees).
-        if room && !self.room_at.1 {
-            let refused: Vec<u64> = self.refused_slots.drain().collect();
-            self.uncache.extend_from_slice(&refused);
-            self.retry_slots.extend(refused);
-        }
-        self.room_at = (std::time::Instant::now(), room);
-        room
-    }
-
-    /// The D3D12 path's `let_go_idle` with its keep rule (`vram_keep`), at each present. Only
-    /// images of textures filled from title memory that no slot names, idle 4 frames and:
-    /// - under the line less 2 % of the budget: none go;
-    /// - up to the line plus 5 %: those idle 5 s, oldest first, until 5 % under the line;
-    /// - beyond: those idle 1.5 s, the same way.
-    /// They are retired once the GPU is past them and made again from title memory when a slot or
-    /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
-    pub(crate) fn let_go_idle(&mut self) {
-        if self.arena.reclaim_empty(&self.d.dev) > 0 {
-            self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        }
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| crate::envc!("VKB_TEXTURE_SWEEP").is_ok_and(|v| v == "0")) || self.unnamed.is_empty() {
-            return;
-        }
-        let Some((ov, og, budget)) = self.over_line() else { return };
-        let pct = (budget / 100) as i64;
-        let over = ov.max(og);
-        if over < -2 * pct {
-            return;
-        }
-        let t0 = crate::tick::Tick::now();
-        let ms = if over <= 5 * pct { 5000 } else { 1500 };
-        let mut to_free = over + 5 * pct;
+    /// The copies that may go (the module's text), least recently used first: (since when no slot
+    /// names it, id, bytes, its arena block or None for memory of its own, its memory's kind).
+    fn evictable_now(&self) -> Vec<(std::time::Instant, u64, u64, Option<usize>, umem::Kind)> {
         let frame = self.frame_no;
-        let mut idle: Vec<(std::time::Instant, u64)> = self
+        let mut v: Vec<_> = self
             .unnamed
             .iter()
-            .filter(|&(_, &(at, f))| frame.saturating_sub(f) >= 4 && at.elapsed().as_millis() >= ms)
-            .map(|(&id, &(at, _))| (at, id))
+            .filter(|&(id, &(_, f))| f < frame && !self.naming.contains_key(id) && self.evictable(*id))
+            .filter_map(|(&id, &(at, _))| {
+                let img = self.images.get(&id).filter(|i| !self.slot_shows(i.image))?;
+                let block = self.arena_of.get(&img.image).map(|p| p.0);
+                // (Memory of its own is the card's: `own_memory`.)
+                let vram = match block {
+                    Some(b) => self.device_local(self.arena.block_use(b)?.0),
+                    None => true,
+                };
+                let kind = if vram { umem::Kind::Vram } else { umem::Kind::GttWriteCombined };
+                Some((at, id, img_bytes(img), block, kind))
+            })
             .collect();
-        idle.sort_unstable();
-        for (_, id) in idle {
-            if to_free <= 0 {
+        v.sort_unstable_by_key(|c| (c.0, c.1));
+        v
+    }
+
+    /// Whether a descriptor slot shows `image` (`show_image`'s count: also the slots `naming` does
+    /// not follow, written before the texture was filled). Such an image never goes for the budget.
+    fn slot_shows(&self, image: vk::Image) -> bool {
+        self.shown.1.contains_key(&vk::Handle::as_raw(image))
+    }
+
+    /// Whether a copy of `kind` may go now (`evictable_now`'s rule, without the list).
+    pub(crate) fn evictable_any(&self, kind: umem::Kind) -> bool {
+        let frame = self.frame_no;
+        self.unnamed.iter().any(|(id, &(_, f))| {
+            f < frame
+                && !self.naming.contains_key(id)
+                && self.evictable(*id)
+                && self.images.get(id).is_some_and(|img| {
+                    if self.slot_shows(img.image) {
+                        return false;
+                    }
+                    let vram = self.arena_of.get(&img.image).is_none_or(|p| self.arena.block_use(p.0).is_some_and(|u| self.device_local(u.0)));
+                    vram == (kind == umem::Kind::Vram)
+                })
+        })
+    }
+
+    /// Lets copy `id` go (made again from title memory when next named): its image retires once
+    /// the timeline passed the work that may read it. Its bytes.
+    fn evict(&mut self, id: u64) -> u64 {
+        let Some(img) = self.images.remove(&id) else { return 0 };
+        self.unnamed.remove(&id);
+        let bytes = img_bytes(&img);
+        let key = self.tex_key_of(id);
+        self.lazy.insert(id, (img.desc, key));
+        umem::texpath::gone_as(id, umem::texpath::Gone::Idle);
+        self.derived_texture_gone(id);
+        let views = self.take_views(img.image);
+        self.retire_image(img, views, "image evicted for the budget while descriptors show it (never: `slot_shows`)");
+        if self.texw.watched(id) {
+            self.texw.remove(id);
+        }
+        self.tex_keys.remove(&id);
+        self.fill_info.remove(&id);
+        self.img_slots.remove(&id);
+        self.let_go.0 += 1;
+        bytes
+    }
+
+    /// Evicts copies of `kind` until `want` bytes are on their way out. `device`: the bytes must
+    /// go back to the device (whole blocks and images with memory of their own only: a piece
+    /// freed inside a block that stays in use gives the device nothing); else pieces count (room
+    /// inside the blocks, for the next image). (Images evicted, their bytes.)
+    fn evict_for(&mut self, want: u64, kind: umem::Kind, device: bool) -> (u64, u64) {
+        let all = self.evictable_now();
+        let of_kind = |k: umem::Kind| (k == umem::Kind::Vram) == (kind == umem::Kind::Vram);
+        let mut go: Vec<u64> = vec![];
+        let mut on_way = 0u64;
+        // Whole blocks first, the ones with the least in use: every image in them may go, so the
+        // block's memory goes back to the device.
+        let mut by_block: std::collections::HashMap<usize, (u64, Vec<u64>)> = Default::default();
+        for &(_, id, bytes, block, _) in all.iter().filter(|c| of_kind(c.4)) {
+            if let Some(b) = block {
+                let e = by_block.entry(b).or_default();
+                e.0 += bytes;
+                e.1.push(id);
+            } else if on_way < want {
+                // Memory of its own: back to the device when the image is freed.
+                on_way += bytes;
+                go.push(id);
+            }
+        }
+        // A block is its candidates' alone when every piece in it belongs to one of them (by the
+        // count of pieces: `img_bytes` is approximate; a piece of an image retired and not freed
+        // yet counts against it, rightly).
+        let mut pieces_in: std::collections::HashMap<usize, usize> = Default::default();
+        for p in self.arena_of.values() {
+            *pieces_in.entry(p.0).or_default() += 1;
+        }
+        let mut whole: Vec<(u64, usize)> = by_block.iter().filter(|(b, (_, ids))| pieces_in.get(*b) == Some(&ids.len())).map(|(&b, _)| (self.arena.block_use(b).map_or(0, |u| u.1), b)).collect();
+        whole.sort_unstable();
+        for (_, b) in whole {
+            if on_way >= want {
                 break;
             }
-            self.unnamed.remove(&id);
-            if !self.evictable(id) || self.naming.contains_key(&id) {
+            let (_, ids) = by_block.remove(&b).expect("listed above");
+            on_way += crate::arena::block();
+            go.extend(ids);
+        }
+        if !device && on_way < want {
+            // Pieces: room inside the blocks, least recently used first.
+            for &(_, id, bytes, block, k) in &all {
+                if on_way >= want {
+                    break;
+                }
+                if of_kind(k) && block.is_some_and(|b| by_block.contains_key(&b)) && !go.contains(&id) {
+                    on_way += bytes;
+                    go.push(id);
+                }
+            }
+        }
+        let mut done = (0, 0);
+        for id in go {
+            let b = self.evict(id);
+            done = (done.0 + 1, done.1 + b);
+        }
+        if done.0 > 0 {
+            self.texw.publish();
+            if let Some(books) = self.books() {
+                books.note_reclaim(done.0, done.1);
+            }
+            self.reclaimed.evicted_bytes += done.1;
+        }
+        done
+    }
+
+    /// The budget's reclaimer at the limit (the module's text): an allocation of `bytes` of
+    /// memory type `ty` would pass the heap's limit. `piece`: it is an image for the arena (room
+    /// inside a block serves it), else memory from the device. Evicts, waits for the GPU to pass
+    /// what was evicted, frees it. True: room was made, the caller tries again. False: nothing is
+    /// left to evict (the caller allocates all the same; the books say the overrun).
+    pub(crate) fn reclaim(&mut self, bytes: u64, ty: u32, piece: bool) -> bool {
+        let tick = crate::tick::Tick::now();
+        self.reclaimed.at_limit += 1;
+        // Empty blocks first: free now, nothing evicted.
+        let freed = self.arena.reclaim_empty(&self.d.dev, false);
+        self.reclaimed.blocks += freed as u64;
+        let need = if piece { crate::arena::block() } else { bytes };
+        if freed > 0 && self.budget_fits(need, ty) {
+            return true;
+        }
+        let kind = if self.device_local(ty) { umem::Kind::Vram } else { umem::Kind::GttWriteCombined };
+        // (For a piece: at least half a block's worth at a time, so that one wait serves the
+        // images that follow.)
+        let (n, _) = self.evict_for(if piece { bytes.max(crate::arena::block() / 2) } else { need }, kind, !piece);
+        if n == 0 {
+            self.reclaimed.nothing += 1;
+            return freed > 0;
+        }
+        self.reclaimed.evicted.0 += n;
+        // The evicted images retire with the next serial at the latest (`retire_image`): that
+        // submission is made now (an empty setup job when nothing else is held) and waited for.
+        let t0 = std::time::Instant::now();
+        let _ = self.record_setup(|_, _| {});
+        self.flush_setup();
+        self.flush_held();
+        self.drain_submits();
+        let (sems, vals) = ([self.timeline], [self.serial]);
+        let passed = unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.is_ok();
+        self.reclaimed.waits += 1;
+        self.reclaimed.waited += t0.elapsed();
+        self.pf("wait: budget reclaim (the GPU past the evicted images)", tick);
+        if !passed || self.lost {
+            return false;
+        }
+        self.retire();
+        self.reclaimed.blocks += self.arena.reclaim_empty(&self.d.dev, false) as u64;
+        true
+    }
+
+    /// Before the limit, at each present: while the card's heap or the PC's has less than the
+    /// reserve left, copies no slot shows go (whole blocks, least recently used first). Nothing
+    /// waits: they retire by the timeline and their blocks go back at a later `retire`.
+    pub(crate) fn keep_reserve(&mut self) {
+        let Some(books) = self.books() else { return };
+        let t0 = crate::tick::Tick::now();
+        let mut any = false;
+        for kind in [umem::Kind::Vram, umem::Kind::GttWriteCombined] {
+            let short = reserve() as i64 - books.room(kind);
+            if short <= 0 {
                 continue;
             }
-            let Some(img) = self.images.remove(&id) else { continue };
-            to_free -= img_bytes(&img) as i64;
-            let key = self.tex_key_of(id);
-            self.lazy.insert(id, (img.desc, key));
-            umem::texpath::gone_as(id, umem::texpath::Gone::Idle);
-            self.derived_texture_gone(id);
-            let views = self.take_views(img.image);
-            self.retire_image(img, views, "image let go idle while descriptors show it");
-            if self.texw.watched(id) {
-                self.texw.remove(id);
+            // Empty blocks first (no spare while memory is short).
+            self.reclaimed.blocks += self.arena.reclaim_empty(&self.d.dev, false) as u64;
+            let short = reserve() as i64 - books.room(kind);
+            if short <= 0 {
+                continue;
             }
-            self.tex_keys.remove(&id);
-            self.fill_info.remove(&id);
-            self.img_slots.remove(&id);
-            self.let_go.0 += 1;
+            let (n, _) = self.evict_for(short as u64, kind, true);
+            self.reclaimed.evicted.1 += n;
+            any |= n > 0;
         }
-        self.texw.publish();
-        self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        self.pf("tex: let go idle (sweep)", t0);
+        // Room for the next images inside the blocks, where the device has none to give: the
+        // heap's room and the free bytes of its blocks together below the reserve.
+        for kind in [umem::Kind::Vram, umem::Kind::GttWriteCombined] {
+            let vram = kind == umem::Kind::Vram;
+            let inside = self.arena.free_where(|ty| self.device_local(ty) == vram) as i64;
+            let short = reserve() as i64 - books.room(kind).max(0) - inside;
+            if short <= 0 {
+                continue;
+            }
+            let (n, _) = self.evict_for(short as u64, kind, false);
+            self.reclaimed.evicted.1 += n;
+            any |= n > 0;
+        }
+        if any {
+            self.pf("tex: budget reserve kept (idle copies evicted)", t0);
+        }
+    }
+
+    /// The reclaimer's counters: calls at the limit, those that found nothing to evict, waits for
+    /// the GPU, copies evicted at the limit, copies evicted ahead of it.
+    pub fn reclaim_counts(&self) -> [u64; 5] {
+        let r = &self.reclaimed;
+        [r.at_limit, r.nothing, r.waits, r.evicted.0, r.evicted.1]
+    }
+
+    /// The reclaimer's part of the memory line.
+    pub fn reclaim_report(&self) -> String {
+        let r = &self.reclaimed;
+        format!(
+            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}",
+            r.at_limit,
+            r.nothing,
+            r.waits,
+            r.waited.as_millis(),
+            r.evicted.0,
+            r.evicted.1,
+            r.evicted_bytes >> 20,
+            r.blocks,
+            self.let_go.1
+        )
     }
 }
 
@@ -288,11 +463,30 @@ impl VulkanBackend {
 /// work. Reason: A/B runs at one line. Remove when the GTT line no longer follows the driver's moving budget (a line
 /// of vkback's own) or no A/B needs it. A user-space cut only, never kernel tuning.
 pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
-    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let cap = *CAP.get_or_init(|| crate::envc!("VKB_GTT_BUDGET_GB").ok().and_then(|v| v.parse::<f64>().ok()).map(|gb| (gb * (1u64 << 30) as f64) as u64));
     let mut g = tm.m.budget(umem::Kind::GttCached);
-    if let Some(c) = cap {
+    if let Some(c) = gtt_cap() {
         g.heap_budget = g.heap_budget.min(c);
     }
     g
+}
+
+/// `VKB_GTT_BUDGET_GB`: the cut of the PC's heap, in bytes (the books' cap for that heap, `caps`).
+pub(crate) fn gtt_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| crate::envc!("VKB_GTT_BUDGET_GB").ok().and_then(|v| v.parse::<f64>().ok()).map(|gb| (gb * (1u64 << 30) as f64) as u64))
+}
+
+impl VulkanBackend {
+    /// The budget's cuts for this run, set on the books at the renderer's start: `XUMA_VRAM_CAP_MB`
+    /// (the card's heap: a run at a smaller budget than the device's, to see the reclaimer work;
+    /// off by default, named in the run's log by the budget line's limit) and `VKB_GTT_BUDGET_GB`.
+    pub(crate) fn budget_caps(&self) {
+        let Some(books) = self.books() else { return };
+        if let Some(mb) = crate::envc!("XUMA_VRAM_CAP_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+            books.set_cap(umem::Kind::Vram, Some(mb << 20));
+        }
+        if let Some(c) = gtt_cap() {
+            books.set_cap(umem::Kind::GttWriteCombined, Some(c));
+        }
+    }
 }

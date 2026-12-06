@@ -69,7 +69,7 @@ impl Live {
             let med = v[v.len() / 2];
             let s = &self.stats;
             let line = format!(
-                "vkback live: {:.1} fps, {:.1} ms/frame median ({:.1} ms/frame recording and submitting lists) | lists run {} dropped {} | presents {} shown {} | lag {} MB | pipelines built {} | textures {} empty {} refreshed {} ({} MB) | targets unresolved {} | issues {} | slots retried after a refusal {} | {}",
+                "vkback live: {:.1} fps, {:.1} ms/frame median ({:.1} ms/frame recording and submitting lists) | lists run {} dropped {} | presents {} shown {} | lag {} MB | pipelines built {} | textures {} empty {} refreshed {} ({} MB) | targets unresolved {} | issues {} | slots written again at an Execute {} | {}",
                 1000.0 / med.max(0.001),
                 med,
                 self.gpu_ms / v.len() as f64,
@@ -140,7 +140,7 @@ impl Live {
             {
                 let [lin, sw, xor, other, xor_mem] = self.be.tex_tiling;
                 let w = &self.be.texw;
-                (self.log)(&format!("  textures watched {} ({} ahead of title memory (GPU writes not in it), {} of them filled again from an exact title write; {} fills left out, the GPU copy being the authority); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; let go idle {} refused (VRAM budget) {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.gpu_ahead.len(), w.exact_refills, w.authority_kept, self.be.tex_in_place, frame::texture::detile_errors(), self.be.byte_run_fills.0, self.be.byte_run_fills.1, self.be.pipe_stats.0, self.be.pipe_stats.1, self.be.placed_gone, self.be.held_refills, self.be.at_zero.0, self.be.at_zero.1, self.be.at_zero.2, self.be.base_images, self.be.base_replaced, self.be.min_lod_views, self.be.let_go.0, self.be.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
+                (self.log)(&format!("  textures watched {} ({} ahead of title memory (GPU writes not in it), {} of them filled again from an exact title write; {} fills left out, the GPU copy being the authority); tiling: linear {lin} (in place {}) swizzled {sw} xor {xor} (from title memory {xor_mem}) other {other}; CPU detile errors {}; GPU fills with byte runs {} ({} runs); pipelines queued {} draws dropped being made {}; placed textures superseded {} filled again from lower levels {}; placed views at 0 {} (target answered {}, targets at 0 {}); images from a level above 0 {} replaced {}; views with a min LOD clamp {}; copies evicted for the budget {}, textures made at their first use while memory was short {}; refills refused {} (put off though written again {}, filled later {}, waiting now {})", w.len(), w.gpu_ahead.len(), w.exact_refills, w.authority_kept, self.be.tex_in_place, frame::texture::detile_errors(), self.be.byte_run_fills.0, self.be.byte_run_fills.1, self.be.pipe_stats.0, self.be.pipe_stats.1, self.be.placed_gone, self.be.held_refills, self.be.at_zero.0, self.be.at_zero.1, self.be.at_zero.2, self.be.base_images, self.be.base_replaced, self.be.min_lod_views, self.be.let_go.0, self.be.let_go.1, w.put_off.0, w.put_off.1, w.put_off.2, w.refused_now()));
                 (self.log)(&format!("  CPU stores reported by page over GPU-written copies (one-write-path.md 4): {} applied by a fill ahead of the next lists (title memory was the authority); {} on {} textures not applied (the copy held GPU writes not in title memory: each a rule-32 error; {} of them wholly inside the texture's own bytes); synchronisations before a CPU store {} ({} wrote back, {} copies written back, {} could not be), {} copies open to CPU stores now", w.stores_applied, w.store_conflicts.0, w.store_conflicts.1.len(), w.store_conflicts.1.values().map(|c| c.own).sum::<u64>(), self.be.cpu_syncs()[0], self.be.cpu_syncs()[1], self.be.cpu_syncs()[2], self.be.cpu_syncs()[3], w.cpu_open.len()));
                 // The textures with the most stores not applied (which ones, and whether the stores are their own).
                 let mut worst: Vec<(u64, u64, u64, u64)> = w.store_conflicts.1.iter().map(|(id, c)| (c.reports, c.own, *id, c.address)).collect();
@@ -155,6 +155,7 @@ impl Live {
             (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
             if let Some(line) = self.be.budget_line() {
                 (self.log)(&format!("  {line}"));
+                (self.log)(&self.be.reclaim_report());
             }
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pstate.report()));
             if let Some(h) = self.be.hwrt.as_ref() {
