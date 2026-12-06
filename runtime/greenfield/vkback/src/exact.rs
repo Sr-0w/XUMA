@@ -168,8 +168,14 @@ impl Homes {
     /// bytes from the CPU between lists without a barrier the epochs see (the D3D12 path refreshes
     /// its copies per list, shadow.rs:5875-5877).
     pub(crate) fn stale_all(&mut self) {
-        for h in self.homes.values_mut() {
+        // C9.4 (closure C4): due at the next op whether or not a table read names its slot (a slot
+        // reached by a computed heap index has no per-op hook).
+        for (k, h) in self.homes.iter_mut() {
             h.copied = u64::MAX;
+            if !h.due {
+                h.due = true;
+                self.due.push(*k);
+            }
         }
     }
 
@@ -178,6 +184,11 @@ impl Homes {
     pub(crate) fn stale(&mut self, key: Key) {
         if let Some(h) = self.homes.get_mut(&key) {
             h.copied = u64::MAX;
+            // C9.4 (closure C4): copied before the next op, hook or not.
+            if !h.due {
+                h.due = true;
+                self.due.push(key);
+            }
         }
     }
 
@@ -502,6 +513,23 @@ mod tests {
         assert_eq!(h.attach(5, key(0x16, MOST), 6), None);
         h.retire(7);
         assert_eq!(h.attach(5, key(0x16, MOST), 7), Some(a));
+    }
+
+    /// C9.4 (closure C4): a home whose title bytes changed is copied before the next op even when
+    /// no table read names its slot (a slot reached by a computed heap index has no per-op hook):
+    /// before, it kept the bytes of its first copy for as long as the slot showed the view.
+    #[test]
+    fn a_stale_home_is_copied_at_the_next_op_without_a_table_read() {
+        let mut h = Homes::default();
+        let a = h.attach(1, key(0x2, 100), 1).unwrap();
+        h.read(1);
+        assert_eq!(h.take_due(7), vec![(key(0x2, 100), a)]);
+        // The title's bytes changed (the registry, C8); no op reads slot 1 through a table.
+        h.stale(key(0x2, 100));
+        assert_eq!(h.take_due(7), vec![(key(0x2, 100), a)], "a stale home was not copied without a table read");
+        // A list starts: every home is due again.
+        h.stale_all();
+        assert_eq!(h.take_due(8), vec![(key(0x2, 100), a)]);
     }
 
     #[test]

@@ -28,7 +28,7 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 | C1 (C9-2) | Queue-order module: batch write set by queue position (reported GPU writes; with C2 the writer sets) | unit | open |
 | C2 (C9-3) | Translator store reflection per program (unordered slots by table or index, root views, by-address roots) as a C7 convention, read by vkback | vkshader unit on a store corpus | code: `HostShader::stores` (buffer, image, global/flat, scalar stores and atomics, from the console instructions, computed at `emit` for every form; UNKNOWN outside it), meta `stores`, `Translated::stores` (None for older metas: may store). Coarse (kinds, not destinations): destinations are the next refinement |
 | C3 (C9-4, P1-D) | Clamp prologue kept only when no op of the epoch can write the indirect record (writer sets), else the clamp at its op | memory_contracts: dispatch stores args through a table view, indirect draw | code: a clamp after any op that may store (since the prologue opened) is put at its own op; staged-copy case rule-32 |
-| C4 (C9-4, P1-E) | Exact homes, depth twins, write-back kinds kept by content version and writer sets, not by table-read hooks | memory_contracts: indexed exact home after a CPU write | open |
+| C4 (C9-4, P1-E) | Exact homes, depth twins, write-back kinds kept by content version and writer sets, not by table-read hooks | memory_contracts: indexed exact home after a CPU write | exact homes: a stale home (registry, list start) is copied before the next op without a hook (unit test); GPU stores of other ops into those bytes need store destinations (C2 refinement); twins and write-back kinds open |
 | C5 (C9-4, P1-A) | Fill placed at its consumer when a GPU write of its source is in the batch write set (the buffer-copy case already holds: guard test) | guard test + shader-store variant after C2 | open |
 | C6 (C9-10) | Descriptor content at queue positions: serial recording done (d9a3c02e, test); parallel recording carries call positions (pass H, disabled until then) | c9_a_slot_changed_inside_an_execute... | serial done |
 
@@ -36,10 +36,10 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 
 | Item | What | Test | State |
 |---|---|---|---|
-| D1 (1c) | `Retiring(serial)` in the ledger: a page given back while GPU work names it is retiring, not free, until the timeline passes | ledger unit + xmem_pool | open |
-| D2 | STRICT owner check: a transition by a component that does not own the page is rule-32 | ledger unit | open |
-| D3 | STRICT poison binding: freed/retired pages bound to a poison page on the GPU side so a late read is seen | xmem_pool + GPU test | open |
-| D4 (P1-12) | Page-granular recycling of freed pool pages (the ignored test) | p1_12_freed_pages_are_recycled_page_by_page | open |
+| D1 (1c) | `Retiring(serial)` in the ledger: a page given back while GPU work names it is retiring, not free, until the timeline passes | ledger unit + xmem_pool | **decided**: covered by the in-flight tracking (always on): the title releasing or remapping pages its unfinished GPU work names is rule-32 (0 in the game). A Retiring state would only change what follows that violation; the console has none (the title's discipline), so XUMA keeps it loud rather than adding a state the console lacks |
+| D2 | STRICT owner check: a transition by a component that does not own the page is rule-32 | ledger unit | open (title pages Pool/Section are changed through xmem only, committed memory Chunk through umem only: make the ledger's mutating calls name their owner and refuse the other kind) |
+| D3 | STRICT poison binding: freed/retired pages bound to a poison page on the GPU side so a late read is seen | xmem_pool + GPU test | **decided**: not a production mechanism: an unbound sparse page reads zeros on the console's equivalent path too (no page there); a poison pattern is not detected without shader checks. Late GPU accesses are caught where they are set up (in-flight tracking) |
+| D4 (P1-12) | Page-granular recycling of freed pool pages (the ignored test) | p1_12_freed_pages_are_recycled_page_by_page | **deferred** (dormant: the title makes three physical allocations and recycles pages itself; past the pool is rule-32, C1). Design: pool chunks shared between allocations, a free list of pages per chunk, pool release per chunk when its last page goes |
 | D5 | Renderer held behind the title in tests (step 5) | step5 harness | open |
 
 ## Group E: budget (P1-11)
