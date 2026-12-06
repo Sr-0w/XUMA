@@ -370,6 +370,7 @@ impl VulkanBackend {
         for s in slots {
             self.slot_set(s, None);
             self.write_null_slot(s);
+            self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
             // Read again from title memory at the next Execute and written again (`retry_slots`, as
             // when an image is replaced by one with more levels): the title's descriptor did not
             // change, only the pages under its texture did. Until 2026-12-06 these went to

@@ -16,7 +16,7 @@ fn texpath_hooks_feed_the_tracker_and_the_report_is_written() {
     std::env::set_var("XUMA_MATTRACK_FILE", &file);
     std::env::set_var("XUMA_TEXPATH_FILE", dir.join("texpath.txt"));
     assert!(texpath::on() && mattrack::on());
-    let b = |tex: u64| Bound { pos: 1 << 15, slot: 0x40, tex, alive: true, desc: mattrack::pack_desc(256, 256, 98, 9, 0) };
+    let b = |tex: u64| Bound { pos: 1 << 15, slot: 0x40, tex, alive: true, desc: mattrack::pack_desc(256, 256, 98, 9, 0), shows: mattrack::Slot::Texture };
     let d = |tex: u64| Draw { site: 0xabc, geom: 0xab, pass: 1, shaders: 2, kind: OpKind::Mesh, ordinal: 0, occurrence: 0, bound: vec![b(tex)], geom_gen: 0, geom_addrs: vec![], shader_keys: vec!["deadbeef".into()] };
     // Made, refused twice, drawn empty for two frames, then filled whole (vkback's call order).
     texpath::made(0x5001, false);

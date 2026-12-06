@@ -84,6 +84,7 @@ impl VulkanBackend {
             for s in slots {
                 self.slot_set(s, None);
                 self.write_null_slot(s);
+                self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
                 self.superseded.push(heap + u64::from(s) * 32);
             }
             if let Some(key) = self.placed_keys.remove(&old) {
@@ -197,6 +198,7 @@ impl VulkanBackend {
                     for s in slots {
                         self.slot_set(s, None);
                         self.write_null_slot(s);
+                        self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
                         let at = heap + u64::from(s) * 32;
                         self.uncache.push(at);
                         self.retry_slots.push(at);

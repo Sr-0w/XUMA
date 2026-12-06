@@ -433,6 +433,11 @@ pub struct VulkanBackend {
     placed_keys: HashMap<u64, (u64, [u32; 14])>,
     /// By slot index (0: none). Dense: every descriptor write clears its slot's entry.
     slot_img: Vec<u64>,
+    /// Material tracker only (empty when off): by slot index, how the last write of the slot ended
+    /// (a `umem::mattrack::Slot` or `mattrack::WRITTEN`), the cause it reports for a null slot.
+    slot_why: Vec<u8>,
+    /// The slot write under way wrote the title's null view (a view of no resource).
+    mt_null_view: bool,
     /// Live, the D3D12 path's budget and idle sweep (resource.rs `room`, `let_go_idle`): textures
     /// filled from title memory that are known but have no image now (let go or refused), how many
     /// slots name each image, the images no slot names (since when, which frame), the frame count.
@@ -887,6 +892,8 @@ impl VulkanBackend {
                 kept_shown: HashMap::new(),
                 placed_keys: HashMap::new(),
                 slot_img: Vec::new(),
+                slot_why: Vec::new(),
+                mt_null_view: false,
                 lazy: HashMap::new(),
                 naming: HashMap::new(),
                 unnamed: HashMap::new(),

@@ -170,6 +170,79 @@ impl OpKind {
     }
 }
 
+/// What the descriptor slot at a position holds, as the renderer wrote it (vkback `mt_slot`: the
+/// slot's own state, and for a null descriptor how its last write ended, `slotwrite::Exit`). A
+/// position with no texture id (`Bound::tex == 0`) is not thereby a null slot: until 2026-12-06 the
+/// tracker called every such position "null", and a render target, a depth twin, a GPU-written
+/// texture or a buffer view at a position that once showed a texture filled from title memory was
+/// counted as a null slot over a whole texture (docs/xuma/null-slots.md: vk165, vk166).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Slot {
+    /// A null descriptor, and no slot write recorded why (never written since the tracker started).
+    #[default]
+    Unknown = 0,
+    /// A texture filled from title memory (`Bound::tex` names it).
+    Texture,
+    /// An image the tracker does not follow: a render target, a depth twin, a GPU-written or
+    /// committed texture, the target a placed view aliases.
+    Image,
+    /// A descriptor that is not null and not an image: a buffer, constant or structure view.
+    Buffer,
+    /// Null: a buffer view the title gave no memory (address 0, the null page, cut to nothing).
+    NullBuffer,
+    /// Null: the title's view names no resource (its own null descriptor).
+    NullView,
+    /// Null: the title's bytes at the slot are not a descriptor.
+    NotAView,
+    /// Null: an image made while earlier batches may run, shown once they ran (`hold_new`).
+    Held,
+    /// Null for a cause that can pass, written again at a later present (`Exit::Retry`).
+    Retry,
+    /// Null: the texture was refused for want of room (`refused_slots`).
+    Refused,
+    /// Null: the image the slot showed went after its write (superseded, let go, replaced, its
+    /// pages remapped), and the slot has not been written again.
+    Dropped,
+    /// Null, and these words can give nothing else (`Exit::Final`: a destroyed resource, a view
+    /// the renderer cannot make).
+    Final,
+    /// Not written: the slot write was refused before it began (`Exit::Uncached`).
+    Uncached,
+}
+
+impl Slot {
+    pub const ALL: [Slot; 13] = [Slot::Unknown, Slot::Texture, Slot::Image, Slot::Buffer, Slot::NullBuffer, Slot::NullView, Slot::NotAView, Slot::Held, Slot::Retry, Slot::Refused, Slot::Dropped, Slot::Final, Slot::Uncached];
+
+    pub fn from_code(c: u8) -> Slot {
+        Slot::ALL.get(c as usize).copied().unwrap_or(Slot::Unknown)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Slot::Unknown => "null, no write recorded",
+            Slot::Texture => "texture",
+            Slot::Image => "image not from title memory",
+            Slot::Buffer => "buffer view",
+            Slot::NullBuffer => "null buffer view (the title's)",
+            Slot::NullView => "null view (the title's)",
+            Slot::NotAView => "not a descriptor (the title's bytes)",
+            Slot::Held => "held (hold_new)",
+            Slot::Retry => "retry owed",
+            Slot::Refused => "refused (room)",
+            Slot::Dropped => "dropped, not written again",
+            Slot::Final => "final (no view from these words)",
+            Slot::Uncached => "write refused",
+        }
+    }
+
+    /// Null because of the renderer (or not explained): the only states the classifier counts as a
+    /// null slot.
+    pub fn renderer_null(self) -> bool {
+        matches!(self, Slot::Unknown | Slot::Held | Slot::Retry | Slot::Refused | Slot::Dropped | Slot::Final | Slot::Uncached)
+    }
+}
+
 /// A texture a draw's tables name at one position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bound {
@@ -185,6 +258,8 @@ pub struct Bound {
     pub alive: bool,
     /// The image's description, packed (`pack_desc`; 0 when not alive).
     pub desc: u64,
+    /// What the slot holds ([`Slot`]): with `tex == 0`, whether it is null at all, and why.
+    pub shows: Slot,
 }
 
 /// (width 16 bits, height 16, format 16, mips 8, first level 8): what tells a level-of-detail or
@@ -239,8 +314,13 @@ pub enum Seen {
     Stale,
     /// The slot names a texture the renderer let go (a stale descriptor).
     Gone,
-    /// A null slot where an image was.
+    /// A null slot where an image was, null because of the renderer or unexplained
+    /// ([`Slot::renderer_null`]).
     Null,
+    /// The title's own null: its bytes are no descriptor, or its view names no resource.
+    TitleNull,
+    /// A descriptor that is not an image view (a buffer view at a position that showed an image).
+    Other,
     /// Not a texture filled from title memory (a render target, a GPU-written image): its
     /// contents are not tracked, only which texture is named.
     Untracked,
@@ -258,6 +338,8 @@ impl Seen {
             Seen::Stale => "stale",
             Seen::Gone => "gone",
             Seen::Null => "null",
+            Seen::TitleNull => "title-null",
+            Seen::Other => "not-an-image",
             Seen::Untracked => "untracked",
         }
     }
@@ -436,6 +518,10 @@ struct Pos {
     seen: Option<Seen>,
     /// Since when (frame, time, state) the position shows something not whole.
     bad: Option<(u64, u64, Seen)>,
+    /// What the slot held when `bad` began ([`Slot`]: for a null slot, why).
+    why: Slot,
+    /// Late textures counted at this position so far.
+    lates: u32,
     /// The texture that left the position (frame and time it left), to see it come back.
     left: Option<(u64, u64, u64)>,
     /// Since when a whole texture has been absent (frame, time, the texture).
@@ -462,6 +548,25 @@ pub struct Site {
     pos: BTreeMap<u32, Pos>,
 }
 
+/// The late textures of one (position, texture): the report's own count, so that a few positions
+/// repeating on many sites show as what they are (vk165, vk166: one position of one table, read
+/// by 414 dispatches, was 96 % of the listed late textures).
+#[derive(Clone, Debug, Default)]
+pub struct LateAt {
+    pub episodes: u64,
+    /// Distinct sites (the first `LATE_SITES_MOST`).
+    pub sites: std::collections::HashSet<u64>,
+    pub dur_us: u64,
+    pub longest_us: u64,
+    pub first_frame: u64,
+    pub last_frame: u64,
+    /// Episodes by what the slot held before ([`Slot`]) and by what the texture was (not null:
+    /// partial, empty, stale), in `was[Slot::Texture]`.
+    pub was: [u64; Slot::ALL.len()],
+}
+
+const LATE_SITES_MOST: usize = 4096;
+
 /// The tracker's state (one per process; tests make their own).
 #[derive(Default)]
 pub struct Tracker {
@@ -470,6 +575,14 @@ pub struct Tracker {
     pub events: VecDeque<Event>,
     pub anomalies: BTreeMap<Anomaly, u64>,
     pub legit: BTreeMap<Legit, u64>,
+    /// Positions drawn without a texture id, by what the slot held (indexed by [`Slot`]).
+    pub shows: [u64; Slot::ALL.len()],
+    /// Late textures by (position, texture): every episode, whatever the timeline still lists.
+    pub late_by: HashMap<(u32, u64), LateAt>,
+    /// Late textures that were the first at their (site, position).
+    pub late_first: u64,
+    /// Events counted and no longer listed (the timeline keeps the last `EVENTS_MOST`).
+    pub events_unlisted: u64,
     /// Latencies (us) of late textures, and of disappearances that ended.
     pub late_us: Vec<u64>,
     pub gap_us: Vec<u64>,
@@ -505,6 +618,7 @@ impl Tracker {
         }
         if self.events.len() >= EVENTS_MOST {
             self.events.pop_front();
+            self.events_unlisted += 1;
             self.reported_events = self.reported_events.saturating_sub(1);
         }
         self.events.push_back(e);
@@ -599,7 +713,12 @@ impl Tracker {
     /// never followed (not filled from title memory).
     fn seen_of(&self, b: &Bound) -> Seen {
         if b.tex == 0 {
-            return Seen::Null;
+            return match b.shows {
+                Slot::Image => Seen::Untracked,
+                Slot::Buffer | Slot::NullBuffer => Seen::Other,
+                Slot::NullView | Slot::NotAView => Seen::TitleNull,
+                _ => Seen::Null,
+            };
         }
         if !b.alive {
             return Seen::Gone;
@@ -667,6 +786,9 @@ impl Tracker {
                 if t.first_bound == 0 {
                     t.first_bound = now;
                 }
+            }
+            if b.tex == 0 {
+                self.shows[b.shows as usize] += 1;
             }
             let seen = self.seen_of(b);
             self.position(frame, now, d.site, b, seen);
@@ -761,6 +883,7 @@ impl Tracker {
         if seen.bad() {
             if p.bad.is_none() {
                 p.bad = Some((frame, now, seen));
+                p.why = if b.tex == 0 { b.shows } else { Slot::Texture };
             }
             // A whole texture that used to be here is still whole and alive: complete in memory,
             // absent from rendering.
@@ -770,9 +893,33 @@ impl Tracker {
         } else {
             if let Some((f, t, was)) = p.bad.take() {
                 if f < frame && matches!(was, Seen::Empty | Seen::Partial | Seen::Null | Seen::Stale) && b.tex != 0 {
-                    let cause = self.texs.get(&b.tex).map_or_else(|| "untracked texture".to_owned(), |t| t.cause());
-                    out.push(ev(Ok(Anomaly::LateTexture), b.tex, 0, now.saturating_sub(t), frame - f, format!("drawn {} frames {was} first; {cause}", frame - f, was = was.name())));
-                    self.late_us.push(now.saturating_sub(t));
+                    let dur = now.saturating_sub(t);
+                    // A null slot's cause is the slot's (how its last write ended); the texture's
+                    // own waits explain only a texture that was there and not whole.
+                    let cause = if was == Seen::Null {
+                        format!("the slot was null: {}", p.why.name())
+                    } else {
+                        self.texs.get(&b.tex).map_or_else(|| "untracked texture".to_owned(), |t| t.cause())
+                    };
+                    p.lates += 1;
+                    let nth = if p.lates > 1 { format!("; episode {} at this position", p.lates) } else { String::new() };
+                    out.push(ev(Ok(Anomaly::LateTexture), b.tex, 0, dur, frame - f, format!("drawn {} frames {was} first; {cause}{nth}", frame - f, was = was.name())));
+                    self.late_us.push(dur);
+                    if p.lates == 1 {
+                        self.late_first += 1;
+                    }
+                    let at = self.late_by.entry((b.pos, b.tex)).or_default();
+                    if at.episodes == 0 {
+                        at.first_frame = frame;
+                    }
+                    at.episodes += 1;
+                    at.last_frame = frame;
+                    at.dur_us += dur;
+                    at.longest_us = at.longest_us.max(dur);
+                    at.was[p.why as usize] += 1;
+                    if at.sites.len() < LATE_SITES_MOST {
+                        at.sites.insert(site);
+                    }
                 }
             }
             p.stale_flagged = false;
@@ -1002,6 +1149,14 @@ pub fn report(t: &Tracker) -> String {
     } else {
         let _ = writeln!(o, "level 3: off (translations without XUMA_MATTRACK_SPV=1): sampled is not known, only bound");
     }
+    let _ = writeln!(o, "\n## Positions drawn without a texture id, by what the slot held (positions x draws)");
+    let _ = writeln!(o, "# Only the states marked [null slot] count as a null slot: the others are the title's own nulls, or views of things the tracker does not follow.");
+    for s in Slot::ALL {
+        let n = t.shows[s as usize];
+        if n != 0 {
+            let _ = writeln!(o, "{}{}: {n}", s.name(), if s.renderer_null() { " [null slot]" } else { "" });
+        }
+    }
     let _ = writeln!(o, "\n## Anomalies by kind");
     for (a, n) in &t.anomalies {
         let _ = writeln!(o, "{}: {n}", a.name());
@@ -1016,7 +1171,17 @@ pub fn report(t: &Tracker) -> String {
     for (l, n) in &t.legit {
         let _ = writeln!(o, "{}: {n}", l.name());
     }
-    let _ = writeln!(o, "\n#anomaly\tkind\tframe\tt_ms\tsite\tpos\ttex\tother\tdur_ms\tframes\tcause");
+    // Every late texture, by position and texture (the timeline below keeps only the last events).
+    let _ = writeln!(o, "\n## Late textures by position and texture: {} episodes, {} the first at their (site, position), {} (position, texture) pairs", t.late_us.len(), t.late_first, t.late_by.len());
+    let _ = writeln!(o, "#late\tpos\ttex\tepisodes\tsites\tmean_ms\tlongest_ms\tfirst_frame\tlast_frame\twas (state before: episodes ...)");
+    let mut late: Vec<(&(u32, u64), &LateAt)> = t.late_by.iter().collect();
+    late.sort_by(|a, b| b.1.episodes.cmp(&a.1.episodes).then(a.0.cmp(b.0)));
+    for ((pos, tex), l) in late.iter().take(200) {
+        let was: Vec<String> = Slot::ALL.iter().filter(|s| l.was[**s as usize] != 0).map(|s| format!("{}: {}", if *s == Slot::Texture { "texture not whole" } else { s.name() }, l.was[*s as usize])).collect();
+        let _ = writeln!(o, "late\t{pos:#x}\t{tex:#x}\t{}\t{}{}\t{}\t{}\t{}\t{}\t{}", l.episodes, l.sites.len(), if l.sites.len() >= LATE_SITES_MOST { "+" } else { "" }, ms(l.dur_us / l.episodes.max(1)), ms(l.longest_us), l.first_frame, l.last_frame, was.join(", "));
+    }
+    let _ = writeln!(o, "\n# The timeline lists the last {} events; {} earlier ones are counted above and no longer listed.", t.events.len(), t.events_unlisted);
+    let _ = writeln!(o, "#anomaly\tkind\tframe\tt_ms\tsite\tpos\ttex\tother\tdur_ms\tframes\tcause");
     for e in t.events.iter().filter(|e| e.what.is_ok()) {
         let _ = writeln!(o, "anomaly\t{}\t{}\t{}\t{:#x}\t{:#x}\t{:#x}\t{:#x}\t{}\t{}\t{}", e.what.unwrap().name(), e.frame, ms(e.at), e.site, e.pos, e.tex, e.other, ms(e.dur), e.frames, e.cause);
     }
@@ -1114,7 +1279,7 @@ mod tests {
     use super::*;
 
     fn b(pos: u32, tex: u64, desc: u64) -> Bound {
-        Bound { pos, slot: pos, tex, alive: true, desc }
+        Bound { pos, slot: pos, tex, alive: true, desc, shows: if tex == 0 { Slot::Unknown } else { Slot::Texture } }
     }
 
     fn draw(site: u64, bound: Vec<Bound>) -> Draw {
@@ -1186,6 +1351,110 @@ mod tests {
         assert_eq!(t.legit.get(&Legit::NotDrawn), Some(&1));
     }
 
+    fn nb(pos: u32, shows: Slot) -> Bound {
+        Bound { pos, slot: pos, tex: 0, alive: false, desc: 0, shows }
+    }
+
+    /// vk165/vk166: one position of a table read by many dispatches showed an image the tracker
+    /// does not follow (no texture id), and for one frame every few seconds a texture filled from
+    /// title memory. Every such frame was a late texture and a complete-but-absent on every site.
+    #[test]
+    fn a_position_that_shows_another_image_between_two_frames_of_a_texture_is_not_a_null_slot() {
+        let mut t = Tracker::default();
+        t.on_made(3, 1);
+        t.on_filled(3, false, None, 1);
+        for cycle in 0..4u64 {
+            let f = cycle * 10;
+            for site in [1, 2, 3] {
+                t.frame(f + 1, f * 1_000, &[draw(site, vec![b(4, 3, D)])]);
+            }
+            for k in 2..10 {
+                for site in [1, 2, 3] {
+                    t.frame(f + k, (f + k) * 1_000, &[draw(site, vec![nb(4, Slot::Image)])]);
+                }
+            }
+        }
+        assert_eq!(t.anomalies.get(&Anomaly::LateTexture), None);
+        assert_eq!(t.anomalies.get(&Anomaly::CompleteButAbsent), None);
+        assert_eq!(t.anomalies.get(&Anomaly::DisappearReappear), None);
+        assert_eq!(t.shows[Slot::Image as usize], 4 * 8 * 3);
+        assert!(t.late_by.is_empty());
+        let r = report(&t);
+        assert!(r.contains("image not from title memory: 96"), "{r}");
+        assert!(!r.contains("[null slot]: "), "{r}");
+    }
+
+    #[test]
+    fn the_titles_own_null_and_a_buffer_view_are_not_null_slots() {
+        for shows in [Slot::NullView, Slot::NotAView, Slot::Buffer, Slot::NullBuffer] {
+            let mut t = Tracker::default();
+            t.on_made(3, 1);
+            t.on_filled(3, false, None, 1);
+            t.frame(1, 1_000, &[draw(1, vec![nb(4, shows)])]);
+            t.frame(2, 2_000, &[draw(1, vec![nb(4, shows)])]);
+            t.frame(3, 3_000, &[draw(1, vec![b(4, 3, D)])]);
+            assert_eq!(t.anomalies.get(&Anomaly::LateTexture), None, "{shows:?}");
+            assert_eq!(t.shows[shows as usize], 2);
+        }
+    }
+
+    #[test]
+    fn a_slot_the_renderer_left_null_is_late_with_its_cause_and_counted_by_position_and_texture() {
+        let mut t = Tracker::default();
+        t.on_made(3, 1);
+        t.on_filled(3, false, None, 1);
+        for (site, why) in [(1, Slot::Held), (2, Slot::Held), (3, Slot::Dropped), (4, Slot::Unknown)] {
+            t.frame(1, 1_000, &[draw(site, vec![nb(4, why)])]);
+            t.frame(2, 2_000, &[draw(site, vec![nb(4, why)])]);
+            t.frame(3, 4_000, &[draw(site, vec![b(4, 3, D)])]);
+        }
+        assert_eq!(t.anomalies.get(&Anomaly::LateTexture), Some(&4));
+        let causes: Vec<&str> = t.events.iter().filter(|e| e.what == Ok(Anomaly::LateTexture)).map(|e| e.cause.as_str()).collect();
+        assert!(causes[0].contains("the slot was null: held (hold_new)"), "{}", causes[0]);
+        assert!(causes[2].contains("dropped, not written again"), "{}", causes[2]);
+        assert!(causes[3].contains("no write recorded"), "{}", causes[3]);
+        let at = &t.late_by[&(4, 3)];
+        assert_eq!((at.episodes, at.sites.len(), at.dur_us, at.longest_us, at.first_frame, at.last_frame), (4, 4, 12_000, 3_000, 3, 3));
+        assert_eq!((at.was[Slot::Held as usize], at.was[Slot::Dropped as usize], at.was[Slot::Unknown as usize]), (2, 1, 1));
+        assert_eq!(t.late_first, 4);
+        // The same site again. The texture's first return is a disappearance (not also late); a
+        // position that goes on cycling is late again each time the slot was null: an episode
+        // more, not a first.
+        t.frame(4, 5_000, &[draw(1, vec![nb(4, Slot::Retry)])]);
+        t.frame(5, 6_000, &[draw(1, vec![b(4, 3, D)])]);
+        assert_eq!((t.anomalies.get(&Anomaly::DisappearReappear), t.late_by[&(4, 3)].episodes), (Some(&1), 4));
+        t.frame(6, 7_000, &[draw(1, vec![nb(4, Slot::Retry)])]);
+        t.frame(7, 8_000, &[draw(1, vec![b(4, 3, D)])]);
+        assert_eq!((t.late_by[&(4, 3)].episodes, t.late_first), (5, 4));
+        let e = t.events.iter().rev().find(|e| e.what == Ok(Anomaly::LateTexture)).unwrap();
+        assert!(e.cause.contains("retry owed") && e.cause.contains("episode 2 at this position"), "{}", e.cause);
+        let r = report(&t);
+        assert!(r.contains("late\t0x4\t0x3\t5\t4\t"), "{r}");
+        assert!(r.contains("held (hold_new) [null slot]: 4"), "{r}");
+    }
+
+    /// A texture that was there and not whole keeps the texture's own cause (its fills' waits).
+    #[test]
+    fn a_partial_texture_made_whole_is_counted_as_a_texture_not_whole() {
+        let mut t = Tracker::default();
+        t.on_made(7, 100);
+        t.on_filled(7, true, None, 200);
+        t.frame(1, 1_000, &[draw(1, vec![b(0, 7, D)])]);
+        t.on_filled(7, false, None, 1_500);
+        t.frame(2, 2_000, &[draw(1, vec![b(0, 7, D)])]);
+        assert_eq!(t.late_by[&(0, 7)].was[Slot::Texture as usize], 1);
+        assert!(report(&t).contains("texture not whole: 1"));
+    }
+
+    #[test]
+    fn slot_codes_round_trip() {
+        for (i, s) in Slot::ALL.iter().enumerate() {
+            assert_eq!(*s as usize, i);
+            assert_eq!(Slot::from_code(i as u8), *s);
+        }
+        assert_eq!(Slot::from_code(200), Slot::Unknown);
+    }
+
     #[test]
     fn a_texture_lost_then_back_is_a_disappearance_and_its_absence_while_whole_is_counted() {
         let mut t = Tracker::default();
@@ -1214,7 +1483,7 @@ mod tests {
         assert_eq!(t.texs[&9].backing_changes, 1);
         t.frame(3, 50, &[draw(1, vec![b(0, 9, D)])]);
         assert_eq!(t.anomalies.get(&Anomaly::LateTexture), Some(&1), "stale then whole again on a drawn site");
-        t.frame(4, 60, &[draw(2, vec![Bound { pos: 0, slot: 0, tex: 11, alive: false, desc: 0 }])]);
+        t.frame(4, 60, &[draw(2, vec![Bound { pos: 0, slot: 0, tex: 11, alive: false, desc: 0, shows: Slot::Texture }])]);
         assert_eq!(t.anomalies.get(&Anomaly::StaleDescriptor), Some(&1));
     }
 

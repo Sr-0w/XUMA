@@ -60,7 +60,7 @@ impl Title {
 const POS: u32 = 3 << 15 | 2;
 
 fn bound(tex: u64, alive: bool, desc: u64) -> Bound {
-    Bound { pos: POS, slot: 0x1234, tex, alive, desc }
+    Bound { pos: POS, slot: 0x1234, tex, alive, desc, shows: if tex == 0 { umem::mattrack::Slot::Unknown } else { umem::mattrack::Slot::Texture } }
 }
 
 fn draw(site: u64, b: Vec<Bound>) -> Draw {
