@@ -939,11 +939,20 @@ impl Memory {
                 )));
             }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
-            Ok(Memory {
+            let mem = Memory {
                 cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, sparse_family: bind_qf.unwrap_or(qf), copier: Mutex::new(homes::Copier::default()), present_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
                 held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
-            })
+            };
+            // The title windows take their fixed device addresses (capture/replay) before anything else
+            // of ours is placed in the device's address space: made later, on first use, the driver
+            // could have put another object there (vk155: window 2 refused with ERROR_UNKNOWN mid-run,
+            // a page mapping failed and the title stopped). A refusal now is a setup error, said at start.
+            if mem.capture_replay {
+                let mut st = mem.lock_state();
+                mem.window(&mut st, 0)?;
+            }
+            Ok(mem)
         }
     }
 
