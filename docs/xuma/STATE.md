@@ -1,5 +1,19 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-06 afternoon (latest): remediation after the audit's FAIL** (docs/xuma/remediation.md).
+* Done: step 0 (ledger divergence and host failures rule-32, periodic C0 check), 1a (the title's views
+  are the ledger's extents, xmem's table deleted), 1b for unmap (host first, ledger after), 2 (in-flight
+  tracking always on, conflicts rule-32: 0 in vk175), 3 (one write path, Fable: P1-1..P1-5 except 5a;
+  CPU stores into GPU-written copies synchronised on the store side), P1-8, P1-9.
+* Open regression of step 3 (lead: stutter at scene cuts, low-poly meshes): the 8x refill volume was one
+  4K target refilled at each GPU write of its memory (fixed, vk180); the cut stutter follows the
+  slot-read cost at Execute (vk172 53 s, vk180 77 s per first 92 windows); vk181 (pre-step-3 baseline,
+  worktree wt-base, branch xuma/baseline-pre-step3) and vk182 (current, in-flight cost timed) measure
+  it. DirectStorage latency is unchanged: low-poly is not DS starvation (cause open).
+* G: fixed object 0x55d662001 (relocation interpreter FUN_144e95680; vk169 executed an unrelocated
+  handle); E1 runs did not crash; address notes now on every fatal report.
+* Runs: watch.sh stops 60 s (or N s) after the boat marker; report frame-time P95/P99.
+
 **2026-12-06 midday (latest): independent audit verdict FAIL** (docs/xuma/audit-independent/
 report-phase1.md, report-final.md). The earlier line "M0-M5 merged" overstated it: what landed is
 the observation half of the redesign (ledger told after xmem/umem decide, transition stream,
