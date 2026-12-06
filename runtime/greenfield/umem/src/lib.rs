@@ -34,6 +34,25 @@ pub fn touch_for_kernel(at: usize, len: usize) { Memory::touch_for_kernel(at, le
 pub mod switches;
 mod mapping;
 pub mod loud;
+
+/// Threads of the runtime's own that the renderer waits on (the renderer itself, its decoder, its
+/// submission and recording threads, the sparse-bind sender): a store of theirs into title memory
+/// must never wait for the renderer (synchronisation on CPU access, docs/xuma/cpu-access-sync.md).
+pub mod runtime_thread {
+    thread_local! {
+        static OURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The calling thread is one of them, from now on.
+    pub fn mark() {
+        OURS.with(|o| o.set(true));
+    }
+
+    /// Whether the calling thread is one of them.
+    pub fn is() -> bool {
+        OURS.with(|o| o.get())
+    }
+}
 #[cfg_attr(unix, path = "os_unix.rs")]
 #[cfg_attr(windows, path = "os_win.rs")]
 mod os;

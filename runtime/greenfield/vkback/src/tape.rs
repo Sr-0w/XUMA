@@ -452,7 +452,10 @@ impl Tape {
             let (tx, rx) = std::sync::mpsc::channel::<Arc<Batch>>();
             let (f, family, failed) = (self.f.clone(), self.family, self.failed.clone());
             let k = w.len();
-            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || worker(&f, family, timeline, &rx, &failed)) {
+            match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || {
+                umem::runtime_thread::mark();
+                worker(&f, family, timeline, &rx, &failed)
+            }) {
                 Ok(h) => w.push((tx, h)),
                 Err(_) => break,
             }

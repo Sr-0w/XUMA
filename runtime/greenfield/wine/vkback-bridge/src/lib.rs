@@ -427,6 +427,7 @@ fn log_line(s: &str) {
 }
 
 fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
+    umem::runtime_thread::mark();
     // umem comes up with the title's first GPU allocation, usually before any GPU call.
     let m = loop {
         if let Some(m) = MEM.get() {
@@ -602,6 +603,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
 /// The list stage's thread: each batch of the title through `Decoder::decode`, on to the renderer;
 /// the batches the renderer is done with come back for their buffers (`Decoder::reuse`).
 fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>>, tx: std::sync::mpsc::Sender<vkback::live::Decoded>, back: std::sync::mpsc::Receiver<vkback::live::Decoded>) {
+    umem::runtime_thread::mark();
     while let Ok(b) = rx.recv() {
         let n = b.len() as u64;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

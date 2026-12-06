@@ -55,7 +55,9 @@ merge.
    sends a `SYNC` event (address, length, token) in the event stream, behind everything sent so
    far, hands it over at once, and calls `OP_LIVE_SYNC(token)`, which returns when the renderer has
    answered and the GPU has run the write-backs. No lock of the guards is held while it waits. A
-   thread already inside a synchronisation does not start another (counted). **done, not tested**
+   thread already inside a synchronisation does not start another, and a thread the renderer waits
+   on (the renderer, its decoder, its submission, recording and list threads, the sparse-bind
+   sender: `umem::runtime_thread`) never waits for the renderer (both counted). **done, not tested**
    (needs the whole runtime).
 3. **The renderer** (`live.rs` -> `VulkanBackend::sync_cpu_access`, `texback.rs`), at the event's
    position, that is after every submission the title made before the store: every watched copy
@@ -145,8 +147,7 @@ buffers and the decoder, the bridge's wait.
 
 On the branch (no game run in progress at the time): `cargo build --release -p boxon` builds;
 umem lib 92 passed; vkback lib 192 passed, 3 ignored; `memory_contracts` 18 passed, 1 ignored (T13).
-The boxon-gpu-vk test of the marks was written after that build and **has not been run** (a game
-run started); it and the `cfg(test)` accessor it uses are the only code not compiled yet. No game
+The boxon-gpu-vk watch tests (27, with the test of the marks) pass (`--features vklive`). No game
 run was made with this branch.
 
 The validation run recommended:

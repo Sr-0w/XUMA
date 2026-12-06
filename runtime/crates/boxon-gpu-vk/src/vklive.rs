@@ -522,6 +522,11 @@ pub(crate) fn sync_access(at: usize, len: usize) -> bool {
         static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     let Some(c) = client() else { return false };
+    // A thread the renderer waits on never waits for the renderer.
+    if umem::runtime_thread::is() {
+        SYNCS[2].fetch_add(1, Relaxed);
+        return false;
+    }
     if INSIDE.with(|i| i.replace(true)) {
         SYNCS[2].fetch_add(1, Relaxed);
         return false;

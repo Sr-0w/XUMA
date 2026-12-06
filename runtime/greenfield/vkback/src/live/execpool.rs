@@ -53,7 +53,10 @@ pub(super) fn ensure_workers(pool: &Arc<ListPool>, want_helpers: usize) -> usize
         let p = pool.clone();
         match std::thread::Builder::new()
             .name(format!("vkback-list{idx}"))
-            .spawn(move || worker_main(p, idx))
+            .spawn(move || {
+                umem::runtime_thread::mark();
+                worker_main(p, idx)
+            })
         {
             Ok(_) => *sp += 1,
             Err(_) => break,
