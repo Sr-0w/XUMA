@@ -76,6 +76,14 @@ impl crate::VulkanBackend {
         id
     }
 
+    /// The texture whose copy registration `id` is.
+    pub(crate) fn derived_copy_of(&self, id: DerivedId) -> Option<u64> {
+        match self.derived.by_id.get(&id) {
+            Some(Owner::Copy(texture)) => Some(*texture),
+            _ => None,
+        }
+    }
+
     /// The owner dropped the object.
     pub(crate) fn derived_drop(&mut self, id: DerivedId) {
         if self.derived.by_id.remove(&id).is_some() {
@@ -193,13 +201,16 @@ impl crate::VulkanBackend {
     /// merged into the copy nor told apart from a store into a neighbour of the block: the copy
     /// stays as the GPU left it, and this says so. (What makes it exact is in
     /// docs/xuma/one-write-path.md section 4.3.)
-    fn derived_store_conflict(&mut self, id: u64, stream: u64) {
-        let reports = self.texw.store_conflict(id);
-        let what = self.images.get(&id).map_or_else(|| "no image".to_string(), |i| format!("{}x{} fmt {} flags {:#x}{}", i.desc.width, i.desc.height, i.desc.format, i.desc.flags, if crate::texback::wanted(&i.desc) { " (a kind written back)" } else { "" }));
+    fn derived_store_conflict(&mut self, id: u64, stream: u64, at: (u64, u64)) {
         let title = self.texw.title_of(id).unwrap_or_default();
+        // Whether the reported range lies wholly in the texture's own bytes (then the store was
+        // into this texture) or reaches outside (a neighbour of the block may be what was written).
+        let own = at.1 != 0 && at.0 >= title.0 && at.0 + at.1 <= title.0 + title.1;
+        let reports = self.texw.store_conflict(id, own);
+        let what = self.images.get(&id).map_or_else(|| "no image".to_string(), |i| format!("{}x{} fmt {} flags {:#x}{}", i.desc.width, i.desc.height, i.desc.format, i.desc.flags, if crate::texback::wanted(&i.desc) { " (a kind written back)" } else { "" }));
         let (frame, seq) = (self.frame_no, self.cur_seq);
         self.fail("derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)", || {
-            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; by 64 KiB block: a neighbour in the block may be what was written)", title.0, title.1)
+            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; reported range {:#x}+{:#x}: {})", title.0, title.1, at.0, at.1, if own { "wholly inside the texture's own bytes" } else { "reaches outside the texture: a neighbour in the block may be what was written" })
         });
     }
 
@@ -234,6 +245,17 @@ impl crate::VulkanBackend {
     /// points does the same.
     pub fn derived_reach(&mut self) {
         umem::derived::advance(self.cur_seq);
+        // The copies whose memory a thread of the title is storing into (after a synchronisation,
+        // until the guards report it): the stores land unseen, so what title memory holds now is
+        // owed to the work that follows (docs/xuma/cpu-access-sync.md).
+        if !self.texw.cpu_open.is_empty() {
+            let open: Vec<u64> = self.texw.cpu_open.iter().copied().filter(|id| !self.texw.gpu_ahead.contains(id)).collect();
+            for id in open {
+                self.texw.told_written(id);
+                self.derived.stale.insert(id);
+                self.texw.forced.insert(id);
+            }
+        }
         let gone = umem::derived::take_invalidated();
         if gone.is_empty() {
             return;
@@ -256,7 +278,10 @@ impl crate::VulkanBackend {
                             (Cause::GpuContent, true) => self.derived.content[2] += 1,
                             // A store somewhere in the block, over GPU writes that are not in
                             // title memory: no merge is possible without the store's bytes.
-                            (Cause::PageContent, true) => self.derived_store_conflict(id, inv.stream),
+                            (Cause::PageContent, true) => {
+                                self.texw.cpu_open.remove(&id);
+                                self.derived_store_conflict(id, inv.stream, inv.at);
+                            }
                             (cause, _) => {
                                 // Title memory holds bytes the copy does not: a fill is due.
                                 if ahead && !inv.whole {
@@ -273,6 +298,9 @@ impl crate::VulkanBackend {
                                 let gpu_kind = self.texw.gpu_kind.contains(&id);
                                 if cause == Cause::PageContent {
                                     self.texw.stores_applied += u64::from(gpu_kind);
+                                    // The guards saw the store and hold the block again: a later
+                                    // store synchronises anew.
+                                    self.texw.cpu_open.remove(&id);
                                 }
                                 // The bytes are there for the work submitted after the write (C3). An
                                 // exact write, or any write of a copy the GPU may write next (the

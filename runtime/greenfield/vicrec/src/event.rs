@@ -34,6 +34,11 @@ pub const WRITTEN: u8 = 9;
 /// slot-read `MEMORY` payload (address u64, three words). One event per slot cost a header and a
 /// dispatch per read, ~300,000 a frame in the world.
 pub const SLOTS: u8 = 10;
+/// Live only: a thread of the title is about to store into title memory that a texture copy the
+/// GPU writes is made from, and waits (docs/xuma/cpu-access-sync.md): address u64, length u64,
+/// token u64. The renderer, at this position of the stream, writes the copies there that are
+/// ahead of their title memory back into it and answers the token with the submission to wait for.
+pub const SYNC: u8 = 11;
 
 pub const MAGIC: &[u8; 8] = b"VICREC02";
 

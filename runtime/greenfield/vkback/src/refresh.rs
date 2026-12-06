@@ -24,6 +24,7 @@ impl VulkanBackend {
         self.texw.add(id, (address, tiled_bytes));
         if img.desc.flags & GPU_WRITTEN != 0 {
             self.texw.gpu_kind.insert(id);
+            self.texw.sync_on_store(id);
         }
         // An unordered texture that is not written back has no read hook on its slots
         // (`texback_slot`): which list stores through them is not known.

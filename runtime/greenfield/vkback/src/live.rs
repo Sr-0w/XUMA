@@ -466,6 +466,13 @@ impl Live {
         for i in &d.items {
             let Item::Event { kind, seq, at } = i else { continue };
             let e = Event { kind: *kind, seq: *seq, payload: &d.bytes[at.clone()] };
+            if e.kind == vicrec::event::SYNC {
+                // Nothing is written back any more: the waiting thread goes on.
+                if let Some((_, _, token)) = crate::cpusync::parse(e.payload) {
+                    crate::cpusync::done(token, 0);
+                }
+                continue;
+            }
             if let Parsed::Call { entry, this, args } = e.parse() {
                 if entry == Entry::Signal as u16 {
                     if let Ok(rec) = decode::decode_call(entry, this, args) {
@@ -514,6 +521,15 @@ impl Live {
             // resolves and orders them there.
             self.be.tick(e.seq);
             self.be.title_written(&crate::texwatch::parse_written(e.payload));
+            return;
+        }
+        if e.kind == vicrec::event::SYNC {
+            // A title thread waits to store into the memory of GPU-written copies (cpusync.rs).
+            self.be.tick(e.seq);
+            if let Some((addr, len, token)) = crate::cpusync::parse(e.payload) {
+                let serial = self.be.sync_cpu_access(&[(addr, len)]);
+                crate::cpusync::done(token, serial);
+            }
             return;
         }
         match e.parse() {

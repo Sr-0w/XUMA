@@ -26,6 +26,10 @@ use std::sync::Mutex;
 pub const PAGE: u64 = 64 << 10;
 /// Set in a request's length: stop guarding the range (the texture went).
 pub const UNGUARD: u64 = 1 << 63;
+/// Set in a request's length: a store into the range is synchronised first (the PE side sends a
+/// `SYNC` event and waits before it opens a block of it: docs/xuma/cpu-access-sync.md). With
+/// [`UNGUARD`]: no longer. Such a request changes nothing else about the range's guards.
+pub const SYNC: u64 = 1 << 62;
 
 /// Ranges (title address, length | [`UNGUARD`]) the PE side is to guard, taken by `OP_LIVE_GUARDS`.
 pub static GUARD_REQUESTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -43,6 +47,8 @@ pub fn take_requests(max: usize) -> Vec<(u64, u64)> {
 pub struct StoreConflict {
     pub address: u64,
     pub reports: u64,
+    /// Of those, the reports whose range lay wholly inside the texture's own bytes.
+    pub own: u64,
 }
 
 #[derive(Default)]
@@ -67,6 +73,14 @@ pub struct TexWatch {
     /// Copies with a GPU-written description (render target, depth, unordered access): a fill owed
     /// to one goes ahead of the next lists, which may write it.
     pub gpu_kind: std::collections::HashSet<u64>,
+    /// Copies whose title memory a thread of the title is storing into after a synchronisation
+    /// (`sync_cpu_access`, docs/xuma/cpu-access-sync.md), until the guards report the store: the
+    /// block is open, so stores land unseen. Meanwhile title memory stays the authority: such a
+    /// copy is filled from it ahead of each Execute and written back behind each submission that
+    /// wrote it.
+    pub cpu_open: std::collections::HashSet<u64>,
+    /// Copies the PE side was asked to synchronise before a store ([`SYNC`] requests).
+    sync_asked: std::collections::HashSet<u64>,
     /// Copies ahead of title memory filled again from it for an exact title write (counter: the
     /// title writing what the GPU uses, e.g. a streamed initial state), and fills of a copy ahead
     /// of title memory left out because nothing owed them (a retry by time: the GPU copy is the
@@ -215,6 +229,10 @@ impl TexWatch {
         self.unordered_unhooked.remove(&id);
         self.unordered_named.remove(&id);
         self.gpu_kind.remove(&id);
+        self.cpu_open.remove(&id);
+        if self.sync_asked.remove(&id) {
+            self.outbox.push((title.0, title.1 | UNGUARD | SYNC));
+        }
         self.store_conflicts.1.remove(&id);
         self.deferred.remove(&id);
         self.forced.remove(&id);
@@ -229,6 +247,16 @@ impl TexWatch {
         self.outbox.push((title.0, title.1 | UNGUARD));
     }
 
+    /// The GPU writes copy `id`, or may: from now on a store of the title's into its memory is
+    /// synchronised first (asked of the PE side once).
+    pub fn sync_on_store(&mut self, id: u64) {
+        if let Some(&title) = self.of.get(&id) {
+            if self.sync_asked.insert(id) {
+                self.outbox.push((title.0, title.1 | SYNC));
+            }
+        }
+    }
+
     /// The GPU writes copy `id` in the list being recorded (a render target or depth target bound,
     /// a clear, a copy or resolve into it, an op that reads a hooked unordered slot): from now on
     /// the copy is ahead of its title memory.
@@ -236,6 +264,7 @@ impl TexWatch {
         if self.of.contains_key(&id) {
             self.gpu_ahead.insert(id);
             self.gpu_wrote_batch.insert(id);
+            self.sync_on_store(id);
         }
     }
 
@@ -282,12 +311,13 @@ impl TexWatch {
 
     /// Counts a store the guards reported over copy `id` while it was ahead of its title memory.
     /// Its reports so far.
-    pub fn store_conflict(&mut self, id: u64) -> u64 {
+    pub fn store_conflict(&mut self, id: u64, own: bool) -> u64 {
         self.store_conflicts.0 += 1;
         let address = self.of.get(&id).map_or(0, |t| t.0);
         let c = self.store_conflicts.1.entry(id).or_default();
         c.address = address;
         c.reports += 1;
+        c.own += u64::from(own);
         c.reports
     }
 
@@ -545,7 +575,7 @@ mod tests {
         assert!(w.watched(7));
         w.remove(7);
         assert!(w.gpu_ahead.is_empty() && w.unordered_unhooked.is_empty());
-        assert_eq!(w.outbox, vec![(0x10_0000, 0x2_0000), (0x10_0000, 0x2_0000 | UNGUARD)]);
+        assert_eq!(w.outbox, vec![(0x10_0000, 0x2_0000), (0x10_0000, 0x2_0000 | SYNC), (0x10_0000, 0x2_0000 | UNGUARD | SYNC), (0x10_0000, 0x2_0000 | UNGUARD)]);
     }
 
     /// Audit A1: a refused refill is not dropped; it comes back by itself, later each time, and

@@ -73,6 +73,9 @@ pub(crate) struct TexBack {
     jobs: HashMap<u64, Job>,
     /// Write-backs recorded, and their texel bytes.
     pub(crate) made: (u64, u64),
+    /// Synchronisation on CPU access (`sync_cpu_access`): requests, those that wrote a copy back,
+    /// copies written back, copies that could not be.
+    pub(crate) synced: [u64; 4],
 }
 
 /// Title-memory destination `(address, tiled_bytes)` for a shader-written texture read back to the CPU.
@@ -238,6 +241,132 @@ impl VulkanBackend {
         self.bound.0 = vk::CommandBuffer::null();
         self.need_barrier = true;
         self.pf_count("tex: shader-written textures into title memory (texback)");
+    }
+
+    /// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md): a thread of the title is about
+    /// to store into `ranges` of title memory and waits. Every watched copy made from bytes there
+    /// that is ahead of its title memory (the GPU wrote it since the two were last equal) is written
+    /// back into it now, in a submission of its own behind everything submitted so far; from that
+    /// point of the queue the two are equal, so the store that follows, reported by the guards, is
+    /// applied by a fill without undoing a GPU write. Called by the live loop for a `SYNC` event,
+    /// between Executes. The timeline value to wait for (0: nothing was written back).
+    pub fn sync_cpu_access(&mut self, ranges: &[(u64, u64)]) -> u64 {
+        self.texback.synced[0] += 1;
+        if self.cb.is_some() {
+            self.fail("cpu sync: asked while a list is being recorded (nothing written back)", || format!("{ranges:x?}"));
+            return 0;
+        }
+        // The objects as they are at this position of the stream.
+        self.derived_reach();
+        let mut ids: Vec<u64> = Vec::new();
+        for &(addr, len) in ranges {
+            for did in umem::derived::over(addr, len) {
+                if let Some(id) = self.derived_copy_of(did).filter(|id| self.texw.watched(*id) && !ids.contains(id)) {
+                    ids.push(id);
+                }
+            }
+        }
+        // From here until the guards report the store, the title's CPU may write these copies'
+        // memory at any time: title memory is kept their authority (`TexWatch::cpu_open`).
+        for id in &ids {
+            self.texw.cpu_open.insert(*id);
+        }
+        ids.retain(|id| self.texw.gpu_ahead.contains(id));
+        self.write_back_now(ids)
+    }
+
+    /// After a submission: the copies whose memory the title's CPU may be writing (`cpu_open`)
+    /// that the submission's lists wrote, or may have, are written back right behind it, so that
+    /// title memory stays what they hold.
+    pub(crate) fn cpu_open_after_submit(&mut self) {
+        if self.texw.cpu_open.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self.texw.cpu_open.iter().copied().filter(|id| self.texw.gpu_ahead.contains(id)).collect();
+        self.write_back_now(ids);
+    }
+
+    /// Writes the copies `ids` back into their title memory now, in a submission of its own behind
+    /// everything submitted so far; they are equal to it from there on. The submission's timeline
+    /// value (0: nothing was written back).
+    fn write_back_now(&mut self, ids: Vec<u64>) -> u64 {
+        if ids.is_empty() {
+            return 0;
+        }
+        // Fills recorded so far run before the write-backs (a fill owed to one of these copies).
+        self.flush_setup();
+        struct Back {
+            id: u64,
+            image: vk::Image,
+            lin: (vk::Buffer, u64),
+            dst: u64,
+            runs: u64,
+            count: u32,
+            regions: Vec<vk::BufferImageCopy>,
+            title: (u64, u64),
+        }
+        let mut backs: Vec<Back> = Vec::new();
+        for id in ids {
+            if self.texback_job(id) {
+                let j = &self.texback.jobs[&id];
+                self.derived_use(j.registration, "a texture write-back into title memory for a CPU access");
+                backs.push(Back { id, image: j.image, lin: (j.lin.buf, j.lin.addr), dst: j.dst.0, runs: j.runs.addr, count: j.count, regions: j.regions.clone(), title: (j.title, j.dst.1) });
+            } else {
+                // Rule 32: the store lands on older bytes and its report will find the copy ahead.
+                self.texback.synced[3] += 1;
+                self.fail("cpu sync: a texture copy ahead of its title memory cannot be written back before a CPU store", || format!("texture {id:#x}"));
+            }
+        }
+        let (pipe, layout) = self.detile;
+        if backs.is_empty() || pipe == vk::Pipeline::null() {
+            return 0;
+        }
+        let recorded = self.record_setup(|d, cb| unsafe {
+            for b in &backs {
+                d.dev.cmd_copy_image_to_buffer(cb, b.image, vk::ImageLayout::GENERAL, b.lin.0, &b.regions);
+            }
+            let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
+            d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[m], &[], &[]);
+            d.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            for b in &backs {
+                // detile.comp with the runs' offsets swapped: the linear copy into title memory.
+                let mut pc = [0u8; 32];
+                pc[..8].copy_from_slice(&b.lin.1.to_le_bytes());
+                pc[8..16].copy_from_slice(&b.dst.to_le_bytes());
+                pc[16..24].copy_from_slice(&b.runs.to_le_bytes());
+                pc[24..28].copy_from_slice(&b.count.to_le_bytes());
+                d.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                d.dev.cmd_dispatch(cb, b.count.div_ceil(64), 1, 1);
+            }
+            let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[m], &[], &[]);
+        });
+        if let Err(e) = recorded {
+            self.fail("cpu sync: the write-backs could not be recorded", || e);
+            return 0;
+        }
+        // Contract C8: the write-backs change title bytes; the other objects made from them are told.
+        for b in &backs {
+            self.derived_gpu_wrote(b.title.0, b.title.1, Some(b.id));
+        }
+        self.flush_setup();
+        if self.lost {
+            return 0;
+        }
+        // After the submission (which marks the unordered copies written again, texwatch.rs): from
+        // the end of it, title memory is what each copy holds.
+        for b in &backs {
+            self.texw.synced_by_write_back(b.id);
+        }
+        self.texback.synced[1] += 1;
+        self.texback.synced[2] += backs.len() as u64;
+        self.serial
+    }
+
+    /// Synchronisations on CPU access since the start: requests, those that wrote a copy back,
+    /// copies written back, copies that could not be.
+    pub fn cpu_syncs(&self) -> [u64; 4] {
+        self.texback.synced
     }
 
     /// The job of texture `id`, made or brought up to date. False, noted, when it cannot be made.

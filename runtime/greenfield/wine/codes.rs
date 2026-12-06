@@ -127,8 +127,12 @@ pub const OP_LIVE_FRAME: u32 = 31;
 /// a0 = command (0 = sync, 1 = nav action in a1, 2 = storage path ptr in a1 / len in a2).
 /// o0 = 1 if overlay open, o1 = live render scale f32 bits (0 = default), o2 = live fps limit (u32::MAX = default), o3 = upscaler kind (0 = default).
 pub const OP_LIVE_OVERLAY: u32 = 32;
+/// vkback live: synchronisation on CPU access (vkback cpusync.rs). a0 = the token of a `SYNC`
+/// event the caller sent: returns once the renderer handled that event and the GPU ran the
+/// write-backs it recorded for it. ret = 0: title memory is up to date; 1: the renderer stopped.
+pub const OP_LIVE_SYNC: u32 = 33;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_LIVE_OVERLAY as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_LIVE_SYNC as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

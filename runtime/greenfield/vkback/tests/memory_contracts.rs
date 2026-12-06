@@ -524,6 +524,17 @@ impl Rig {
         self.be().title_written(&[(addr as u64 & !(PAGE - 1), PAGE)]);
     }
 
+    /// A thread of the title is about to store into the 64 KiB block of `addr` and waits: the `SYNC`
+    /// event as the live loop handles it (`live.rs` -> `sync_cpu_access`), then the wait for the
+    /// submission that holds the write-backs (the bridge's `OP_LIVE_SYNC`).
+    fn sync_before_store(&mut self, addr: usize) {
+        self.event();
+        let serial = self.be().sync_cpu_access(&[(addr as u64 & !(PAGE - 1), PAGE)]);
+        if serial != 0 {
+            self.wait(serial);
+        }
+    }
+
     /// A Present, as far as the renderer's clock goes (`live/present.rs`: the tick of its retries).
     fn present(&mut self) {
         self.event();
@@ -1032,6 +1043,80 @@ fn a_cpu_store_over_gpu_writes_that_are_not_in_title_memory_is_a_rule_32_error()
     assert_eq!(kept.0, 0, "C8.7: a store reported by page replaced the GPU's writes with the older bytes of title memory ({kept:x?})");
     assert_eq!((applied, refused), (0, 1), "the store over GPU writes was counted as not applied (applied, not applied)");
     assert_eq!(conflicts_now, conflicts + 1, "rule 32 (C8.2): a store that cannot be applied is said aloud");
+}
+
+/// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md; C1 "the memory is the texture",
+/// C3): the GPU wrote a copy, so the copy is ahead of its title memory. A thread of the title
+/// stores into part of the texture's memory. On the console the result is the GPU's bytes with
+/// the store on top. Here the store waits for the copy's write-back: title memory then holds the
+/// GPU's bytes, the store lands over them, the next list reads the merged texture, and the guards'
+/// report is applied (no rule-32 error). Then the GPU writes the copy again while the block is
+/// still open to stores: title memory follows (written back behind the submission), so the report
+/// that comes later still finds nothing to merge. Before this change the store was a rule-32
+/// error and was not applied (`a_cpu_store_over_gpu_writes_that_are_not_in_title_memory_...`).
+#[test]
+fn a_cpu_store_over_gpu_writes_waits_for_the_write_back_and_is_merged() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    let conflicts = umem::loud::count(STORE_CONFLICT);
+    const TEX: u64 = 0x1031;
+    const OUT: u64 = 0x2031;
+    const SRC: u64 = 0x2032;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1);
+    title.map(a, 0);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0xc100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    // The GPU writes the texture: its copy holds 0xc2.., its title memory still 0xc1...
+    fill_words(c, IMG_WORDS, 0xc200_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    let before = wrong_words(a, IMG_WORDS, 0xc100_0000);
+    // The store faults on the guard: synchronised first.
+    r.sync_before_store(a);
+    let synced = wrong_words(a, IMG_WORDS, 0xc200_0000);
+    // The store: the first half of the texture.
+    const HALF: usize = IMG_WORDS / 2;
+    fill_words(a, HALF, 0xc300_0000);
+    let mut read = |r: &mut Rig| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        let low = wrong_words(out, HALF, 0xc300_0000).0;
+        let high = (HALF..IMG_WORDS).filter(|i| unsafe { rd(out + i * 4) } != 0xc200_0000 | *i as u32).count();
+        (low, high)
+    };
+    // A list reads the texture before the guards' report has come: it reads the merged bytes.
+    let merged_early = read(&mut r);
+    // The GPU writes the texture again while the block is open; title memory follows.
+    fill_words(c, IMG_WORDS, 0xc400_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    let behind = r.be().submitted_serial();
+    r.wait(v.max(behind));
+    let followed = wrong_words(a, IMG_WORDS, 0xc400_0000);
+    // The guards report the store's block (with the next batch): applied, nothing to merge.
+    r.guard_reported(a);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let after_report = wrong_words(out, IMG_WORDS, 0xc400_0000);
+    let (syncs, conflicts_now) = (r.be().cpu_syncs(), umem::loud::count(STORE_CONFLICT));
+    title.end();
+    r.end();
+    assert_eq!(before.0, 0, "title memory changed before any synchronisation: the test's setup is wrong ({before:x?})");
+    assert_eq!(synced.0, 0, "C3: after the synchronisation title memory does not hold what the GPU wrote ({synced:x?})");
+    assert_eq!(merged_early, (0, 0), "C1: the list after the store did not read the store over the GPU's bytes (wrong words in the stored half, in the other half)");
+    assert_eq!(followed.0, 0, "a GPU write while the block is open to stores was not written back behind its submission ({followed:x?})");
+    assert_eq!(after_report.0, 0, "the guards' report after the synchronisation replaced the texture with other bytes ({after_report:x?})");
+    assert_eq!((syncs[0], syncs[2], syncs[3]), (1, 2, 0), "synchronisations asked, copies written back (the synchronisation's and the one behind the GPU write), copies that could not be");
+    assert_eq!(conflicts_now, conflicts, "rule 32: a store that was synchronised raised the error of a store that cannot be merged");
 }
 
 /// Audit P1-2 (C8.3, C8.5): a texture the title only reads, held as a copy, is the destination of

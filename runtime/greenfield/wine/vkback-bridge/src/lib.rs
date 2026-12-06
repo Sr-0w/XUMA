@@ -374,7 +374,7 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
 const FUNCS: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync,
 ];
 
 pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {
@@ -475,7 +475,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         Err(e) => {
             log_line(&format!("vkback live: renderer did not start: no shader cache key: {e}"));
             eprintln!("vkback live: ERROR renderer did not start: no shader cache key: {e}");
-            STOPPED.store(true, Relaxed);
+            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
             return;
         }
     };
@@ -500,7 +500,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             log_line(&format!("vkback live: renderer did not start: {l}"));
             eprintln!("vkback live: ERROR renderer did not start: {l}");
         }
-        STOPPED.store(true, Relaxed);
+        { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
         return;
     }
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);
@@ -515,12 +515,12 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => {
             log_line(&format!("vkback live: renderer did not start: {e}"));
-            STOPPED.store(true, Relaxed);
+            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
             return;
         }
         Err(_) => {
             log_line("vkback live: renderer panicked while starting");
-            STOPPED.store(true, Relaxed);
+            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
             return;
         }
     };
@@ -544,6 +544,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline)).ok();
         log_line("vkback live: the title's fences are answered from the timeline");
     }
+    vkback::cpusync::set_timeline(live.be.d.dev.clone(), live.be.timeline());
     log_line(&format!("vkback live: renderer up on {} (events from the title follow)", live.be.d.name));
     // The list stage on a thread of its own (vkback live/liststage.rs): the title's batches go through
     // it in order, the renderer gets them as `Decoded` and hands each back when it is done with it.
@@ -552,7 +553,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     let Some(dec) = live.take_decoder() else { return };
     if let Err(e) = std::thread::Builder::new().name("vkback-decode".into()).spawn(move || decoder(dec, rx, dtx, brx)) {
         log_line(&format!("vkback live: renderer did not start: no thread for the list stage: {e}"));
-        STOPPED.store(true, Relaxed);
+        { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
         return;
     }
     loop {
@@ -563,7 +564,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.poll_held())).is_err() {
                     log_line("vkback live: renderer panicked in its idle tick; it stops (the title goes on)");
-                    STOPPED.store(true, Relaxed);
+                    { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
                     vkback::maporder::stop();
                     while let Ok(d) = drx.recv() {
                         QUEUED.fetch_sub(d.len() as u64, Relaxed);
@@ -587,7 +588,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         let _ = btx.send(d);
         if r.is_err() {
             log_line("vkback live: renderer panicked on a batch; it stops (the title goes on)");
-            STOPPED.store(true, Relaxed);
+            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
             vkback::maporder::stop();
             // Keep draining so the title never waits on us.
             while let Ok(d) = drx.recv() {
@@ -618,7 +619,7 @@ fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>
         };
         if !sent {
             // The renderer is gone, or this stage is: keep draining so the title never waits on us.
-            STOPPED.store(true, Relaxed);
+            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
             QUEUED.fetch_sub(n, Relaxed);
             while let Ok(b) = rx.recv() {
                 QUEUED.fetch_sub(b.len() as u64, Relaxed);
@@ -706,6 +707,15 @@ extern "C" fn live_hotkey(args: *mut c_void) -> i32 {
     vkback::hotkey::key(c.a[0] as u32);
     fill_overlay_outputs(c);
     c.ret = 0;
+    0
+}
+
+/// Synchronisation on CPU access (`OP_LIVE_SYNC`, vkback cpusync.rs): waits for the answer to the
+/// `SYNC` event of token a0 and for the GPU to have run its write-backs.
+extern "C" fn live_sync(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    // A renderer that stopped (or never took the event) answers nothing.
+    c.ret = if STOPPED.load(Relaxed) || !vkback::cpusync::wait(c.a[0]) { 1 } else { 0 };
     0
 }
 

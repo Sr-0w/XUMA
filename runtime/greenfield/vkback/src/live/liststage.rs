@@ -534,7 +534,7 @@ impl Decoder {
             counts[2] += n as u64;
             return;
         }
-        if kind == vicrec::event::WRITTEN {
+        if kind == vicrec::event::WRITTEN || kind == vicrec::event::SYNC {
             items.push(Item::Event { kind, seq, at });
             return;
         }

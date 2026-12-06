@@ -2366,6 +2366,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // Before the block is opened (or the store made beside it): memory of a texture copy the
+        // GPU writes is brought up to date first (docs/xuma/cpu-access-sync.md).
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            live::sync_before_store(block);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -2506,6 +2511,24 @@ mod tests {
         title_memory_freed(p, 2 * BLOCK);
         // SAFETY: allocated above.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// docs/xuma/cpu-access-sync.md: vkback names the ranges whose stores are synchronised first
+    /// (a request with the SYNC bit); the mark is per block, counted, and is not a guard request.
+    #[test]
+    fn the_blocks_of_gpu_written_copies_are_marked_for_synchronisation() {
+        const SYNC: u64 = 1 << 62;
+        const UNGUARD: u64 = 1 << 63;
+        // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
+        let base = (1usize << 41) + 64 * BLOCK;
+        let range = |blocks: usize, flags: u64| [(base as u64, (blocks * BLOCK) as u64 | flags)];
+        live_guard(&range(2, SYNC));
+        live_guard(&range(1, SYNC));
+        assert!(live::sync_marked(base / BLOCK) && live::sync_marked(base / BLOCK + 1) && !live::sync_marked(base / BLOCK + 2));
+        live_guard(&range(2, SYNC | UNGUARD));
+        assert!(live::sync_marked(base / BLOCK) && !live::sync_marked(base / BLOCK + 1), "the first block is still another copy's");
+        live_guard(&range(1, SYNC | UNGUARD));
+        assert!(!live::sync_marked(base / BLOCK));
     }
 
     #[test]
