@@ -374,7 +374,7 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
 const FUNCS: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync, live_arm,
 ];
 
 pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {
@@ -718,6 +718,17 @@ extern "C" fn live_sync(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     // A renderer that stopped (or never took the event) answers nothing.
     c.ret = if STOPPED.load(Relaxed) || !vkback::cpusync::wait(c.a[0]) { 1 } else { 0 };
+    0
+}
+
+/// The PE side's entry for guard requests taken at once (`OP_LIVE_ARM`; one process only).
+extern "C" fn live_arm(args: *mut c_void) -> i32 {
+    let c = unsafe { &mut *(args as *mut Call) };
+    if c.a[0] != 0 {
+        // SAFETY: the PE side passes the address of a function of that type, in this process.
+        vkback::texwatch::set_arm_now(unsafe { std::mem::transmute::<usize, extern "C" fn(*const u64, usize)>(c.a[0] as usize) });
+    }
+    c.ret = 0;
     0
 }
 

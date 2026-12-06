@@ -23,6 +23,10 @@ struct LiveGuards {
     blocks: BTreeMap<usize, u32>,
     /// Written blocks not guarded again yet (a remapping was under way).
     rearm: BTreeSet<usize>,
+    /// Of those, the blocks of new ranges whose first guarding was put off: nothing saw a store
+    /// into them since their copy's fill, so they are told as written once when they are guarded
+    /// ([`live_take_written`]).
+    fresh_put_off: BTreeSet<usize>,
     /// Blocks of other views made read-only for a vkback block ([`live_cover`]), with that block.
     /// A write through one opens only it ([`open`] with `BOXON_OPEN_ONE_VIEW`, the default), and
     /// is noted at its own address, which is no block of vkback's: this says which block to guard
@@ -74,6 +78,7 @@ pub(super) fn sync_marked(block: usize) -> bool {
 static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
     blocks: BTreeMap::new(),
     rearm: BTreeSet::new(),
+    fresh_put_off: BTreeSet::new(),
     covers: BTreeMap::new(),
     covers_kept: 0,
     sync: BTreeMap::new(),
@@ -322,8 +327,25 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         let uncovered = live_protect(&mut g, &mut l.covers, fresh.into_iter());
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
     } else {
+        l.fresh_put_off.extend(fresh.iter().copied());
         l.rearm.extend(fresh);
     }
+}
+
+/// vkback's guard requests taken at once, on the renderer's thread (vkback `texwatch::ARM_NOW`,
+/// set through `OP_LIVE_ARM` when both sides share a process): `n` pairs (title address, length
+/// with the flag bits) at `pairs`. The guard of a new copy is up when this returns, before the
+/// copy's fill is recorded, so a store is either in the fill or faults into the guard (audit
+/// P1-5a). Where the guarding has to be put off (a remapping under way), the block is told as
+/// written once when it is guarded.
+pub(crate) extern "C" fn live_arm_now(pairs: *const u64, n: usize) {
+    if pairs.is_null() || n == 0 {
+        return;
+    }
+    // SAFETY: the renderer passes `n` pairs that live for the call.
+    let flat = unsafe { std::slice::from_raw_parts(pairs, 2 * n) };
+    let ranges: Vec<(u64, u64)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    live_guard(&ranges);
 }
 
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
@@ -348,6 +370,12 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
         }
     }
     let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
+    // New blocks whose guarding was put off: guarded with this batch (below, when no remapping is
+    // under way), and told as written once, since nothing saw a store into them until now.
+    if reading.is_some() {
+        let put_off = std::mem::take(&mut l.fresh_put_off);
+        merged.extend(put_off.into_iter().filter(|b| l.blocks.contains_key(b)).map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+    }
     let mut through_other_views = vec![];
     for &(s, e) in &merged {
         want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
