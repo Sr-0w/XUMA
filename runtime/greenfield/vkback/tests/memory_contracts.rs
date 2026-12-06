@@ -1133,6 +1133,61 @@ fn a_cpu_store_over_gpu_writes_waits_for_the_write_back_and_is_merged() {
     assert_eq!(conflicts_now, conflicts, "rule 32: a store that was synchronised raised the error of a store that cannot be merged");
 }
 
+/// docs/xuma/refill-volume.md section 8 (vk179: one 3840x2160 target filled 1,269 times, 40 GB):
+/// our own GPU work writes the title memory of a copy with a GPU-written description that is not
+/// ahead and that no slot shows, several times. Nothing can see what the copy holds, so nothing is
+/// filled; the fill is owed and made once, when the copy is next used, and it then holds what the
+/// memory holds (C8.4: "one nothing names: when it is named"). Before the fix each write filled
+/// the whole texture at once.
+#[test]
+fn gpu_writes_into_the_memory_of_an_unused_gpu_written_copy_fill_it_once_at_its_next_use() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    let stale_uses = umem::loud::count(STALE_USE);
+    const TEX: u64 = 0x1041;
+    const OUT: u64 = 0x2041;
+    const AT_A: u64 = 0x2042;
+    const SRC: u64 = 0x2043;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1); // a render target, a copy: nothing at A yet
+    title.map(a, 0);
+    r.buffer(AT_A, a, IMG_BYTES);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0xd100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let before = r.be().refills_by_cause();
+    // The title's lists copy into the texture's memory on the GPU, three Executes in a row.
+    for tag in [0xd200_0000u32, 0xd300_0000, 0xd400_0000] {
+        fill_words(c, IMG_WORDS, tag);
+        let v = r.execute(|be| be.copy_buffer_region(AT_A, 0, SRC, 0, IMG_BYTES));
+        r.wait(v);
+    }
+    // One more Execute, so that the last write's report has been handled.
+    let v = r.execute(|_| {});
+    r.wait(v);
+    let unused = r.be().refills_by_cause();
+    // The texture is used: a list reads it.
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let read = wrong_words(out, IMG_WORDS, 0xd400_0000);
+    let used = r.be().refills_by_cause();
+    let stale_uses_now = umem::loud::count(STALE_USE);
+    title.end();
+    r.end();
+    let fills = |t: &[[u64; 4]; 8]| t.iter().map(|c| c[0] + c[2]).sum::<u64>();
+    assert_eq!(fills(&unused) - fills(&before), 0, "a copy nothing uses was filled for writes of our GPU work into its title memory");
+    assert_eq!((used[5][0] - before[5][0], used[5][1] - before[5][1], fills(&used) - fills(&before)), (1, IMG_BYTES, 1), "at its next use: one fill, under the cause of the GPU writes (fills, bytes, fills in all)");
+    assert_eq!(read.0, 0, "C8.4: the copy used after the writes does not hold what its memory holds ({read:x?})");
+    assert_eq!(stale_uses_now, stale_uses, "C8.4: a copy was used behind a reported write");
+}
+
 /// Audit P1-2 (C8.3, C8.5): a texture the title only reads, held as a copy, is the destination of
 /// a GPU copy. It stays subscribed: an exact write of its memory by the title's side reaches it,
 /// and so does a change of the pages at its address. Before the fix `gpu_wrote` took it out of the

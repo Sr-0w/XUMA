@@ -48,7 +48,10 @@ impl VulkanBackend {
         if !self.texw.watched(id) {
             return;
         }
-        if !self.texw.gpu_ahead.contains(&id) && (self.texw.wake_deferred(id) || self.texw.dirty.contains(&id) || self.derived_fill_owed(id)) {
+        // (An owed fill goes first whatever the copy's authority: an exact title write or a page
+        // change made title memory its truth, and this GPU write lands over it. A fill that is only
+        // due, not owed, is not made over a copy that is ahead.)
+        if self.derived_fill_owed(id) || (!self.texw.gpu_ahead.contains(&id) && (self.texw.wake_deferred(id) || self.texw.dirty.contains(&id))) {
             self.refill_before_gpu_write(id);
             self.texw.dirty.insert(id);
             self.texw.forced.insert(id);

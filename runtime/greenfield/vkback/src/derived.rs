@@ -73,6 +73,10 @@ pub(crate) struct Owners {
     pub(crate) refills_before_gpu_write: [u64; 2],
     before_gpu_write: HashSet<u64>,
     refill_textures: HashMap<u64, (u64, u64, [u32; WHYS])>,
+    /// Per copy told of a write of our GPU work into its title memory: how often, the last range
+    /// reported (address, length), and the smallest and largest length (which writer: a label is
+    /// 4 or 8 bytes, a copy its length).
+    gpu_writes_at: HashMap<u64, (u64, (u64, u64), u64, u64)>,
 }
 
 /// Why a copy is filled again from title memory (the refill instrument).
@@ -356,9 +360,20 @@ impl crate::VulkanBackend {
                                 // (C8.4).
                                 if cause != Cause::PageContent || gpu_kind {
                                     self.derived.stale.insert(id);
-                                    if gpu_kind || ahead || self.naming.contains_key(&id) {
+                                    // Ahead of the next lists only for a copy a slot shows (C8.4).
+                                    // A copy nothing names is filled when it is named, read by a
+                                    // copy (`used_now`) or about to be written by the GPU
+                                    // (`gpu_wrote` records the owed fill first, in order): until
+                                    // then nothing can see what it holds. (Until 2026-12-06 every
+                                    // copy with a GPU-written description was filled at once: vk179,
+                                    // one 3840x2160 target filled 1,269 times, 40 GB, for writes of
+                                    // our GPU work into its title memory.)
+                                    if self.naming.contains_key(&id) {
                                         self.texw.forced.insert(id);
                                     }
+                                }
+                                if cause == Cause::GpuContent {
+                                    self.refill_gpu_write_at(id, inv.at);
                                 }
                             }
                         }
@@ -486,6 +501,15 @@ impl crate::VulkanBackend {
         self.derived.why.entry(id).or_insert(why);
     }
 
+    /// Instrument: our GPU work wrote `at` (address, length) of copy `id`'s title memory.
+    fn refill_gpu_write_at(&mut self, id: u64, at: (u64, u64)) {
+        let g = self.derived.gpu_writes_at.entry(id).or_insert((0, at, at.1, at.1));
+        g.0 += 1;
+        g.1 = at;
+        g.2 = g.2.min(at.1);
+        g.3 = g.3.max(at.1);
+    }
+
     /// Instrument: the fill due to copy `id` is recorded now because the GPU is about to write it.
     pub(crate) fn refill_before_gpu_write(&mut self, id: u64) {
         self.derived.before_gpu_write.insert(id);
@@ -539,7 +563,8 @@ impl crate::VulkanBackend {
             let what = self.images.get(&id).map_or_else(|| "gone".to_string(), |i| format!("{}x{}x{} fmt {} flags {:#x} mips {}", i.desc.width, i.desc.height, i.desc.depth_or_array, i.desc.format, i.desc.flags, i.desc.mips));
             let title = self.texw.title_of(id).unwrap_or_default();
             let causes: Vec<String> = (0..WHYS).filter(|w| why[*w] > 0).map(|w| format!("{} x{}", WHY_NAMES[w], why[w])).collect();
-            lines.push(format!("    refilled most: texture {id:#x} {what} at {:#x}+{:#x}{}: {fills} fills, {} MB ({})", title.0, title.1, if self.texw.gpu_ahead.contains(&id) { ", ahead" } else { "" }, mb(bytes), causes.join(", ")));
+            let gpu = self.derived.gpu_writes_at.get(&id).map_or_else(String::new, |g| format!("; our GPU wrote its title memory {} times, last {:#x}+{:#x}, lengths {:#x} to {:#x}", g.0, g.1 .0, g.1 .1, g.2, g.3));
+            lines.push(format!("    refilled most: texture {id:#x} {what} at {:#x}+{:#x}{}{}: {fills} fills, {} MB ({}){gpu}", title.0, title.1, if self.texw.gpu_ahead.contains(&id) { ", ahead" } else { "" }, if self.naming.contains_key(&id) { ", a slot shows it" } else { "" }, mb(bytes), causes.join(", ")));
         }
         lines.extend(vec![
             line,

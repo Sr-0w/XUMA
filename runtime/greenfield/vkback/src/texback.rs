@@ -66,8 +66,10 @@ struct Job {
 pub(crate) struct TexBack {
     /// Slots holding an unordered view of a texture of the kinds: slot index -> image id.
     slots: fx::FxMap<u32, u64>,
-    /// Slots holding an unordered view of any texture: slot index -> image id.
+    /// Slots holding an unordered view of any texture: slot index -> image id, and one bit per
+    /// such slot.
     unordered: fx::FxMap<u32, u64>,
+    unordered_bits: Option<crate::slotcache::SlotBits>,
     /// Textures the list being recorded wrote (in first-use order).
     written: Vec<u64>,
     jobs: HashMap<u64, Job>,
@@ -116,13 +118,20 @@ impl VulkanBackend {
     /// anything else).
     pub(crate) fn texback_slot(&mut self, index: u32, uav: Option<u64>) {
         // The authority of copies without a read hook (texwatch.rs): an unordered slot shows it.
+        // One bit per slot decides (this runs for every slot written, hundreds of thousands a
+        // frame: until 2026-12-06 it was a map insert or removal each time, which showed in the
+        // slot reads at Execute, vk179). The map is touched only when the slot's state changes.
+        let bits = self.texback.unordered_bits.get_or_insert_with(|| crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT));
         match uav {
             Some(id) => {
-                self.texback.unordered.insert(index, id);
-                self.texw.unordered_slot_shows(id);
+                if !bits.contains(index) || self.texback.unordered.get(&index) != Some(&id) {
+                    bits.insert(index);
+                    self.texback.unordered.insert(index, id);
+                    self.texw.unordered_slot_shows(id);
+                }
             }
             None => {
-                if !self.texback.unordered.is_empty() {
+                if bits.remove(index) {
                     self.texback.unordered.remove(&index);
                 }
             }
@@ -161,7 +170,15 @@ impl VulkanBackend {
     /// Texture `id` is destroyed: its job goes once the GPU is past it.
     pub(crate) fn texback_gone(&mut self, id: u64) {
         self.texback.slots.retain(|_, v| *v != id);
-        self.texback.unordered.retain(|_, v| *v != id);
+        if self.texback.unordered.values().any(|v| *v == id) {
+            let gone: Vec<u32> = self.texback.unordered.iter().filter(|e| *e.1 == id).map(|e| *e.0).collect();
+            for index in gone {
+                self.texback.unordered.remove(&index);
+                if let Some(bits) = self.texback.unordered_bits.as_mut() {
+                    bits.remove(index);
+                }
+            }
+        }
         self.texback.written.retain(|v| *v != id);
         self.texback_drop_job(id);
     }
