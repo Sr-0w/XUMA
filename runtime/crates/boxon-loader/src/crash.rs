@@ -599,7 +599,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
-    if to_file {
+    // The address notes go with every fatal report, not only the crash file: a crash on several
+    // threads at once can end the process before its unhandled report (vk169, vk176 printed none).
+    {
         if let Some(note) = ADDRESS_NOTE.get() {
             let regs = [context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.Rbp,
                 context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15];

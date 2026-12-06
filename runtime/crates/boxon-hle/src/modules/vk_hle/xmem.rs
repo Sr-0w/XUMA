@@ -769,6 +769,21 @@ struct Physical {
 }
 
 impl Physical {
+    /// [`Self::view_containing`] for the crash handler: never waits for a lock (the crashing thread
+    /// may hold one).
+    fn view_containing_try(&self, at: usize) -> Option<(usize, usize, Slice)> {
+        let ledger = umem::ledger::global().try_lock().ok()?;
+        let (base, len) = ledger.extent_at(at as u64)?;
+        let first = ledger.shown_at(base)?.1.backing;
+        let slice = SECTIONS.try_read().ok()?.slice(first)?;
+        Some((base as usize, len as usize, slice))
+    }
+
+    /// [`Self::slice_at`] for the crash handler (no waiting).
+    fn slice_at_try(&self, at: usize) -> Option<Slice> {
+        self.view_containing_try(at).map(|(base, _, s)| Slice { index: s.index + (at - base) / PAGE, section: s.section })
+    }
+
     /// The view holding `at`: its base, length and the slice its first page shows (from the ledger).
     fn view_containing(&self, at: usize) -> Option<(usize, usize, Slice)> {
         let ledger = umem::ledger::lock();
@@ -1418,7 +1433,7 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     // address with no page mapped yet (the copy not applied) is reported too.
     let pending_seq = boxon_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
     let physical = PHYSICAL.try_lock().ok()?;
-    let Some(slice) = physical.slice_at(at) else {
+    let Some(slice) = physical.slice_at_try(at) else {
         let h = history::describe(at & !(PAGE - 1), None);
         return match pending_seq {
             Some(seq) => Some(format!("no page mapped | PENDING REMAP seq {seq}{h}")),
@@ -1446,7 +1461,7 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     let page_of = |a: usize| a & !(PAGE - 1);
     let mine = head(page_of(at));
     let mut list: Vec<String> = shown.iter().map(|&(a, _)| {
-        let title = match physical.slice_at(a) {
+        let title = match physical.slice_at_try(a) {
             Some(s) if Arc::ptr_eq(&s.section, &slice.section) && s.index == slice.index => "title: this page".to_string(),
             Some(s) => format!("title: STALE, page {} of section {:#x}", s.index, Arc::as_ptr(&s.section) as usize),
             None => "title: STALE, nothing mapped".to_string(),
