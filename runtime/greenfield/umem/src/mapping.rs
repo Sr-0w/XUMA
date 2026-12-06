@@ -518,11 +518,17 @@ impl Memory {
         for (dst, len, chunk, chunk_off, _) in &pieces[..mapped] {
             // A CPU view replaced by a GPU-only one leaves its old CPU mapping behind; the callers unview
             // first (boxon-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
-            let old = self.carve(&mut st, *dst, *dst + *len as usize, false)?;
+            // The CPU views are mapped already: a books failure from here leaves a mapping no book
+            // knows (audit P1-13). Loud, then returned.
+            let old = self.carve(&mut st, *dst, *dst + *len as usize, false).inspect_err(|e| {
+                crate::loud::invariant("C0: a view mapped by the OS is not in umem's books", || format!("carve {dst:#x}+{len:#x}: {e:?}"));
+            })?;
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
-            self.insert_mapping(&mut st, *dst, *len, block, *chunk, *chunk_off, true, cpu, !old.is_empty())?;
+            self.insert_mapping(&mut st, *dst, *len, block, *chunk, *chunk_off, true, cpu, !old.is_empty()).inspect_err(|e| {
+                crate::loud::invariant("C0: a view mapped by the OS is not in umem's books", || format!("insert {dst:#x}+{len:#x}: {e:?}"));
+            })?;
         }
         res
     }

@@ -10,7 +10,7 @@ model). No new redesign: this implements the design already written in memory-le
 
 | Step | What | Findings | Owner | Status |
 |---|---|---|---|---|
-| 0 | Loudness first: ledger divergence is rule-32; every page of a view recorded; periodic ledger vs xmem check and `Ledger::check` in production | P0-1 (part), N-1 (part) | lead | done 67f4a65e; vk172 inventories |
+| 0 | Loudness first: ledger divergence is rule-32; every page of a view recorded; periodic ledger vs xmem check and `Ledger::check` in production; host failures after the books changed are rule-32 (xmem unmap/split/map, umem carve/insert after CPU views, dropped sparse binds unless the device is lost) | P0-1 (part), N-1 (part), P1-13 (loudness) | lead | done 67f4a65e + next commit; vk172 (20 min): 0 divergence |
 | 1 | The ledger is the only writer: view extents in the ledger, xmem's `Physical.views` and umem's `maps` derived from it; transactions validated before the OS, committed after, aborted loudly on failure; `Retiring(serial)` in the ledger | P0-1, P1-13 | lead | design below |
 | 2 | One position per transition: binds released at the stream position (sequencer), inflight always on with generations, CopyPageMappings source at the call | P0-2, P1-14, N-2 | lead | after 1 |
 | 3 | One write path: every writer reports at completion to the registry, ordered by position, no unsubscription, CPU stores into GPU-written textures kept | P0-3, P1-1..P1-5 | Fable (`xuma/one-write-path`) | in progress |

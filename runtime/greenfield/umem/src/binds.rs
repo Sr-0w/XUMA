@@ -667,6 +667,11 @@ impl Memory {
                     // the chain goes on; the binds are lost, logged with their count (rule 5). A failing call
                     // here is a lost device in practice.
                     self.log(&format!("sparse flush {} failed ({e}): {} binds dropped, its number signalled without them", b.n, b.sent));
+                    // The books say bound and the GPU does not: a broken C0 invariant unless the device is
+                    // lost (then every later use fails loudly on its own). Audit P1-13.
+                    if e != vk::Result::ERROR_DEVICE_LOST {
+                        crate::loud::invariant("C0: sparse binds the books record were not made", || format!("flush {}: {e}, {} binds", b.n, b.sent));
+                    }
                     let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
                     let bare = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).signal_semaphores(&sig).push_next(&mut tsi)];
                     if let Err(e) = unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bare, vk::Fence::null()) } {

@@ -959,6 +959,14 @@ fn ledger_divergence(what: &str, detail: std::fmt::Arguments) {
     umem::loud::invariant("C0: the page ledger disagrees with xmem's tables", || format!("{what}: {d}"));
 }
 
+/// A host operation failed after the books were changed (audit P1-13: transitions are not yet
+/// transactions): the books and the OS may disagree from here. Rule 32 (aborts in STRICT), never a
+/// discarded result. Prepare/commit (remediation step 1) removes the window.
+fn host_failed(what: &str, at: usize, len: usize) {
+    let e = std::io::Error::last_os_error();
+    umem::loud::invariant("C0: a host mapping operation failed after the books changed", || format!("{what} {at:#x}+{len:#x}: {e}"));
+}
+
 /// C0 check (CONTRACTS.md C0, "ledger vs the components' books"; audit N-1): every view xmem holds
 /// shows, page by page, the backing the ledger has at that address, and every title-page address
 /// the ledger shows (pool or section backings: committed memory is umem's, not xmem's) is in one of
@@ -1782,6 +1790,8 @@ pub extern "system" fn XMemMapPhysicalPages(
         i += run;
     }
     if !map_runs(&mut physical, runs, base + n * PAGE) {
+        // The destination was unmapped first: part of it may show nothing now (P1-13).
+        host_failed("XMemMapPhysicalPages: the pages were not mapped after the destination was cleared", base, n * PAGE);
         return std::ptr::null_mut();
     }
     address
@@ -3023,15 +3033,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             boxon_gpu_vk::title_memory_unmapping(at, size);
             let gone = counted(Call::Unmap, || hide(at, size, slice.section.pool.is_some()));
+            if !gone {
+                host_failed("unmap: the view was not hidden", at, size);
+            }
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
-            if at < base {
-                map(physical, at, base - at, slice.clone());
+            if at < base && !map(physical, at, base - at, slice.clone()) {
+                host_failed("unmap: the part of a split view before the range was not mapped again", at, base - at);
             }
             if at + size > end {
                 let index = slice.index + (end - at) / PAGE;
-                map(physical, end, at + size - end, Slice { index, ..slice });
+                if !map(physical, end, at + size - end, Slice { index, ..slice }) {
+                    host_failed("unmap: the part of a split view after the range was not mapped again", end, at + size - end);
+                }
             }
         }
         return;
@@ -3078,7 +3093,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
-        let _ = counted(Call::Unmap, || super::umem::pool_gpu_only_batch(&ops));
+        if !counted(Call::Unmap, || super::umem::pool_gpu_only_batch(&ops)) {
+            host_failed("unmap: a GPU-only batch failed", base, len);
+        }
         for (at, size) in gpu_pool {
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
@@ -3101,6 +3118,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 // SAFETY: a commit of ours over a placeholder; it becomes one again.
                 (unsafe { VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }) != 0
             };
+            if !gone {
+                host_failed("unmap: a CPU pool view was not hidden", at, size);
+            }
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
@@ -3108,17 +3128,22 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     }
     for (at, size) in non_pool {
         let gone = counted(Call::Unmap, || hide(at, size, false));
+        if !gone {
+            host_failed("unmap: the view was not hidden", at, size);
+        }
         if gone && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
     }
     for (at, size, slice) in overhangs {
-        if at < base {
-            map(physical, at, base - at, slice.clone());
+        if at < base && !map(physical, at, base - at, slice.clone()) {
+            host_failed("unmap: the part of a split view before the range was not mapped again", at, base - at);
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
+            if !map(physical, end, at + size - end, Slice { index, ..slice }) {
+                host_failed("unmap: the part of a split view after the range was not mapped again", end, at + size - end);
+            }
         }
     }
 }
