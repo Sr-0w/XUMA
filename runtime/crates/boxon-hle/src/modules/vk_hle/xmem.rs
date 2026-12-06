@@ -2987,7 +2987,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let hit: Vec<usize> = first.into_iter().chain(physical.views_starting_in(base + 1, end)).collect();
     if hit.len() <= 1 {
         for at in hit {
-            let Some((size, slice)) = physical.view_remove(at) else {
+            // The host first, then the ledger, for what the host did (C0 transaction order, audit
+            // P1-13): a view the host did not hide stays recorded, so the books still equal the OS.
+            let Some((size, slice)) = physical.view_get(at) else {
                 continue;
             };
             if at < base || at + size > end {
@@ -2995,8 +2997,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             boxon_gpu_vk::title_memory_unmapping(at, size);
             let gone = counted(Call::Unmap, || hide(at, size, slice.section.pool.is_some()));
-            if !gone {
-                host_failed("unmap: the view was not hidden", at, size);
+            if gone {
+                physical.view_remove(at);
+            } else {
+                host_failed("unmap: the view was not hidden (it stays recorded)", at, size);
+                continue;
             }
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
@@ -3018,8 +3023,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let mut cpu_pool = Vec::new();
     let mut non_pool = Vec::new();
     let mut overhangs = Vec::new();
+    // The host first, then the ledger for each view the host hid (see the single-view case above).
     for at in hit {
-        let Some((size, slice)) = physical.view_remove(at) else {
+        let Some((size, slice)) = physical.view_get(at) else {
             continue;
         };
         if at < base || at + size > end {
@@ -3054,10 +3060,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
-        if !counted(Call::Unmap, || super::umem::pool_gpu_only_batch(&ops)) {
-            host_failed("unmap: a GPU-only batch failed", base, len);
+        let ok = counted(Call::Unmap, || super::umem::pool_gpu_only_batch(&ops));
+        if !ok {
+            host_failed("unmap: a GPU-only batch failed (its views stay recorded)", base, len);
         }
         for (at, size) in gpu_pool {
+            if !ok {
+                overhangs.retain(|o| o.0 != at);
+                continue;
+            }
+            physical.view_remove(at);
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
@@ -3080,9 +3092,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 (unsafe { VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }) != 0
             };
             if !gone {
-                host_failed("unmap: a CPU pool view was not hidden", at, size);
+                host_failed("unmap: a CPU pool view was not hidden (it stays recorded)", at, size);
+                overhangs.retain(|o| o.0 != at);
+                continue;
             }
-            if gone && at >= base && at + size <= end {
+            physical.view_remove(at);
+            if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
         }
@@ -3090,9 +3105,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     for (at, size) in non_pool {
         let gone = counted(Call::Unmap, || hide(at, size, false));
         if !gone {
-            host_failed("unmap: the view was not hidden", at, size);
+            host_failed("unmap: the view was not hidden (it stays recorded)", at, size);
+            overhangs.retain(|o| o.0 != at);
+            continue;
         }
-        if gone && at >= base && at + size <= end {
+        physical.view_remove(at);
+        if at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
     }
