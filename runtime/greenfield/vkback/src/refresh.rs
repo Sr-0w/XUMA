@@ -58,6 +58,12 @@ impl VulkanBackend {
             r
         });
         self.pf_add("tex:  of which backing lookups (umem state lock)", spent.get());
+        // Instrument (docs/xuma/water-differential.md, H1): the title's own CPU stores over the
+        // memory of a GPU-written copy are not applied (C1); say which copies, and when.
+        for (id, (address, len), reports) in self.texw.guard_unapplied_take(self.frame_no) {
+            let what = self.images.get(&id).map_or_else(|| "no image".to_string(), |i| format!("{}x{} fmt {} flags {:#x}{}", i.desc.width, i.desc.height, i.desc.format, i.desc.flags, if crate::texback::wanted(&i.desc) { " (a kind written back)" } else { "" }));
+            eprintln!("texwatch: guard report over a GPU-written copy, not applied: {id:#x} {what} at {address:#x}+{len:#x} frame {} event {} ({reports} reports so far; by 64 KiB block: a neighbour in the block may be what was written)", self.frame_no, self.cur_seq);
+        }
     }
 
     /// Live: title memory written byte for byte (`vicrec::event::WRITTEN_EXACT`: the kernel,
