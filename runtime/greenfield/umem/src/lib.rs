@@ -1359,8 +1359,6 @@ impl Memory {
             }
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
             crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
-            // Derived objects over title memory the ledger does not know yet (derived.rs, adapter).
-            derived::unledgered_unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
             if unbind {
                 let (from, to) = (ms.max(s), me.min(e));
                 if st.lazy_now {
