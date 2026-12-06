@@ -36,6 +36,7 @@ first (fails today, passes after).
 | C9-7 | RT: structures identified by pages; missing copy source and unresolved instances are rule-32 | P2-H, A2 | open (pass E) |
 | C9-8 | Device-scope coherence on the target card and driver (`vk-scopetest`) | P2-I | open |
 | C9-9 | Conservative marks made exact with the reflection; dead lag path removed; dropped draws after 60 s rule-32 | P3-J | after C9-3 |
+| C9-10 | Descriptor content at queue positions: slot scopes inside a submission where a derived descriptor's bytes change after an op was recorded (c9-queue-order.md section 6); measured: 34,501 same-Execute rewrites by the descriptor helper in vk196, device lost on a read at title address 0 | P1-C (renderer side), vk196 device loss, likely the title crashes | **next (priority)** |
 
 ## Step 1 design: the ledger as the only writer
 

@@ -57,3 +57,42 @@ Each consumer's change starts with its test, failing on today's code: P1-A (copy
 texture in one list), P1-D (dispatch stores args through a table view, indirect draw), P1-E
 (indexed exact home after a CPU write), P1-B and A1 (another description over a GPU-written
 target; refill of an ahead copy), P2-F (fence wait across a present).
+
+## 6. Measured (vk194-vk197): descriptors derived by the renderer change inside a submission
+
+* vk196, `XUMA_C9_EVIDENCE=1`: of 33.6 M table-slot reads compared at their Execute, **343** had
+  other words in title memory than when the call was recorded (record-time capture is close to the
+  console). Slot bytes rewritten with other bytes within one submission: **35,299**, **34,501** for
+  the same Execute.
+* vk197 (writers logged): every rewrite comes from the descriptor helper (`descjob::Ctx::run`,
+  `Ctx::buf_view`, `Ctx::desc`), i.e. the translation of the title's slot words into Vulkan
+  descriptor bytes. The bytes of a slot are a function of the title's words **and of the derived
+  object those words name when the job runs** (the texture copy or image made at first use,
+  replaced, dropped; the buffer view; the view-address entry). Those objects change inside one
+  Execute, so the same slot gets other bytes, sometimes zeros or address 0.
+* With one slot update per submission and the Execute's jobs run aside without a queue position,
+  every op of the submission executes with the final state: an op recorded while the object was
+  valid can read a null descriptor or address 0. vk196 lost the device on a GPU read at
+  0x1ffffffff000 (title address 0 - 4 KiB, a view address 0 with a negative offset) after a
+  textureless moment; the title crashes on garbage memory (vk190-vk195) fit stray GPU stores
+  through a view of another op.
+* This is C9.4 for the renderer's own derived descriptors, independent of the console question of
+  C9-1 (settled enough: 343 changes).
+
+### Design (C9-10): descriptor content at queue positions
+
+The bytes a slot holds for an op are fixed at that op's position:
+1. Each descriptor job carries the queue position of the op whose slot read produced it (the
+   Execute's list index and op index); `descjob` keeps them.
+2. The store keeps, per gather window, the blocks changed **after** an op that may read them was
+   recorded (bindless: every op of a list with a heap bound may read any slot). A change of bytes
+   at a position later than an op already recorded opens a new **slot scope** at that position.
+3. A submission carries one slot update per scope, each recorded at its position (between two ops,
+   the render pass ended and resumed around it as the clamp prologue does), with the barriers the
+   update already has. Ops before the scope read the old bytes, ops after the new ones.
+4. A derived object a slot showed stays alive until the last op that may read the old bytes is done
+   (C4: retired by the serial of that submission, as today).
+5. STRICT (C9.7): a block whose bytes change at a position with an op of the batch recorded after
+   the previous scope and no new scope opened is a rule-32 error.
+Cost bound: scopes are opened only where bytes really change after an op was recorded (vk196:
+about 20 a frame); unchanged rewrites open none.
