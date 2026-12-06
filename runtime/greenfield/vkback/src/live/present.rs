@@ -91,7 +91,7 @@ impl Live {
             if let Some(slots) = self.be.slot_updates_report() {
                 (self.log)(&format!("  {slots}"));
             }
-            (self.log)(&format!("  {}", self.be.c9.report(self.be.slots_rewritten(), self.wait_stats.1)));
+            (self.log)(&format!("  {}; slot scopes opened inside submissions {}", self.be.c9.report(self.be.slots_rewritten(), self.wait_stats.1), self.be.sync_stats.slot_scopes));
             // Frame times (present to present), per window and over the run: the tail, not only the
             // median (lead 2026-12-06: P95/P99 at scene cuts and fast moves).
             let pct = |v: &[f64], q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
