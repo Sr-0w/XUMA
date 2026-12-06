@@ -46,6 +46,15 @@ struct Entry {
     dev: Vec<(u64, u64)>,
 }
 
+/// One GPU-written copy's guard reports that were not applied ([`TexWatch::guard_unapplied`]).
+#[derive(Default, Clone, Copy)]
+pub struct GuardUnapplied {
+    pub address: u64,
+    pub reports: u64,
+    pub logged_frame: Option<u64>,
+    pub lines: u32,
+}
+
 #[derive(Default)]
 pub struct TexWatch {
     /// Textures the GPU writes (render targets, UAVs): refilled only from exact writes of their
@@ -55,6 +64,14 @@ pub struct TexWatch {
     /// GPU-written textures marked by exact writes (counter: the title writing what the GPU uses,
     /// e.g. a streamed initial state).
     pub exact_refills: u64,
+    /// Instrument (water-differential.md, H1): guard reports (the title's own CPU stores, by 64 KiB
+    /// block) over the memory of a GPU-written copy. They are not applied (C1: only exact writes
+    /// fill such a copy); until this counter nothing said how many there are or on which textures.
+    /// Reports in all, and per texture: its title address, its reports, the frame of the last line
+    /// logged for it and the lines logged ([`TexWatch::guard_unapplied_take`]).
+    pub guard_unapplied: (u64, HashMap<u64, GuardUnapplied>),
+    /// Textures that got such a report since the last [`TexWatch::guard_unapplied_take`].
+    guard_unapplied_hit: Vec<u64>,
     by_title: HashMap<u64, Vec<u64>>,
     by_dev: HashMap<u64, Vec<u64>>,
     of: HashMap<u64, Entry>,
@@ -169,6 +186,21 @@ fn unlink(map: &mut HashMap<u64, Vec<u64>>, start: u64, len: u64, id: u64) {
                 map.remove(&p);
             }
         }
+    }
+}
+
+/// Counts one guard report over the GPU-written copy `id` (a block of its title range, or of its
+/// backing when the write came through another view), for [`TexWatch::guard_unapplied`].
+fn note_unapplied(all: &mut (u64, HashMap<u64, GuardUnapplied>), hit: &mut Vec<u64>, of: &HashMap<u64, Entry>, id: u64) {
+    all.0 += 1;
+    let address = of.get(&id).map_or(0, |e| e.title.0);
+    let g = all.1.entry(id).or_default();
+    if g.address != address {
+        *g = GuardUnapplied { address, ..Default::default() };
+    }
+    g.reports += 1;
+    if !hit.contains(&id) {
+        hit.push(id);
     }
 }
 
@@ -356,6 +388,24 @@ impl TexWatch {
         Some(tries)
     }
 
+    /// The GPU-written copies a guard report named since the last call (instrument, see
+    /// [`TexWatch::guard_unapplied`]): for each one due a log line (its first report, then at most
+    /// one line every 300 frames, 64 lines a texture), its id, title range and reports so far.
+    pub fn guard_unapplied_take(&mut self, frame_no: u64) -> Vec<(u64, (u64, u64), u64)> {
+        let mut out = Vec::new();
+        for id in std::mem::take(&mut self.guard_unapplied_hit) {
+            let Some(title) = self.of.get(&id).map(|e| e.title) else { continue };
+            let Some(g) = self.guard_unapplied.1.get_mut(&id) else { continue };
+            if g.lines >= 64 || g.logged_frame.is_some_and(|f| frame_no < f + 300) {
+                continue;
+            }
+            g.logged_frame = Some(frame_no);
+            g.lines += 1;
+            out.push((id, title, g.reports));
+        }
+        out
+    }
+
     /// Textures waiting for another try.
     pub fn refused_now(&self) -> usize {
         self.retry.len()
@@ -373,6 +423,9 @@ impl TexWatch {
             for p in pages(start, len) {
                 if let Some(v) = self.by_title.get(&p) {
                     let ex = &self.exact_only;
+                    for id in v.iter().copied().filter(|id| ex.contains(id)) {
+                        note_unapplied(&mut self.guard_unapplied, &mut self.guard_unapplied_hit, &self.of, id);
+                    }
                     self.dirty.extend(v.iter().copied().filter(|id| !ex.contains(id)));
                     if !self.timer.is_empty() {
                         for id in v {
@@ -396,6 +449,9 @@ impl TexWatch {
                 for p in pages(dev, n) {
                     if let Some(v) = self.by_dev.get(&p) {
                         let ex = &self.exact_only;
+                        for id in v.iter().copied().filter(|id| ex.contains(id)) {
+                            note_unapplied(&mut self.guard_unapplied, &mut self.guard_unapplied_hit, &self.of, id);
+                        }
                         self.dirty.extend(v.iter().copied().filter(|id| !ex.contains(id)));
                         if !self.timer.is_empty() {
                             for id in v {
@@ -554,6 +610,27 @@ mod tests {
         assert_eq!(w.written(&[(0x11_0010, 4)], |_| None), 1);
         assert_eq!(w.take_dirty(), vec![7]);
         assert_eq!(w.written(&[(0x30_0000, 4)], |_| None), 0);
+    }
+
+    #[test]
+    fn a_guard_report_over_a_gpu_written_copy_is_counted_and_not_applied() {
+        let mut w = TexWatch::default();
+        w.add(7, (0x10_0000, 0x2_0000), vec![]);
+        w.exact_only.insert(7);
+        w.add(8, (0x20_0000, 0x1000), vec![]);
+        // Not applied (C1): the copy is not marked; the report is counted and named once.
+        assert_eq!(w.written(&[(0x11_0010, 4)], |_| None), 0);
+        assert!(w.take_dirty().is_empty());
+        assert_eq!(w.guard_unapplied.0, 1);
+        assert_eq!(w.guard_unapplied_take(100), vec![(7, (0x10_0000, 0x2_0000), 1)]);
+        // Counted each time, logged again only 300 frames later.
+        assert_eq!(w.written(&[(0x11_0010, 4)], |_| None), 0);
+        assert!(w.guard_unapplied_take(101).is_empty());
+        assert_eq!(w.written(&[(0x10_0000, 4)], |_| None), 0);
+        assert_eq!(w.guard_unapplied_take(400), vec![(7, (0x10_0000, 0x2_0000), 3)]);
+        // An ordinary copy is marked as before and is not counted.
+        assert_eq!(w.written(&[(0x20_0000, 4)], |_| None), 1);
+        assert_eq!(w.guard_unapplied.0, 3);
     }
 
     #[test]
