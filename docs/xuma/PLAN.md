@@ -189,14 +189,14 @@ memory without permanent copies (the 9 GB of copies is the duplication C forbids
 
 **Run profile rule: development runs are RT OFF by default until pass E is validated (lead, 2026-12-06).**
 * **RT OFF by default** for every development run whose work does not concern ray tracing
-  directly, as long as the hardware ray-tracing implementation is not finished. RT OFF is
-  `BOXON_BVH_MISS=1` without `BOXON_HW_RT=1` (every node test misses: no ray hits anything).
-  Leaving out `BOXON_HW_RT=1` alone is **not** RT off: the title then loads its own BVH builder
-  (52 compute programs) and its translated traversal loops walk its console structures in
-  software (software RT; vk188/vk189 were such runs). With `BOXON_BVH_MISS=1` the title's
-  builder still runs (its cost stays), the RT passes' own shaders (ray setup, denoise, composition) still
-  run on 'no hit' results, and the structures' memory stays: BVH_MISS removes the traversal, not the
-  whole RT workload. The switch is part of the translation key (a bake).
+  directly, as long as the hardware ray-tracing implementation is not finished. **Until XUMA has a real
+  RT OFF, development runs use hardware RT (`BOXON_HW_RT=1`)** (lead, 2026-12-06). A real RT OFF has
+  the title take its own rendering path without RT: no structure builder, no RT passes, no RT memory
+  (how the title decides is under study). `BOXON_BVH_MISS=1` is **not** an RT OFF profile and is not
+  used: a pre-XUMA flag that makes the software walk miss every node, while the title's builder,
+  its RT passes (on 'no hit' results) and the structures' memory stay; the title is not written for
+  'no ray hits anything'. Leaving out `BOXON_HW_RT=1` alone is not RT off either: the title's own
+  builder and translated traversal loops then run in software (software RT; vk188/vk189).
 * RT OFF runs develop, diagnose and validate the shared foundations: memory, descriptors, textures,
   geometry, streaming, synchronisation and stability.
 * The method is unchanged: non-STRICT runs inventory the violations, STRICT runs validate the fixes.
