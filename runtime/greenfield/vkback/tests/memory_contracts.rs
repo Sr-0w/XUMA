@@ -804,6 +804,116 @@ fn a_gpu_write_into_title_memory_reaches_the_copy_made_from_it() {
     assert_eq!(stale_uses_now, stale_uses, "C8.4: a copy was used behind a reported write");
 }
 
+/// Contract C8.7 (the GPU copy is the authority for GPU-written content; the water's wave
+/// simulation, lost from vk149 to vk153): a texture the GPU writes (unordered access), held as a
+/// copy, whose title memory holds older bytes than the copy. Its GPU state must stay through an
+/// alias of its page made elsewhere and through a write our own GPU work makes into its title
+/// memory (a buffer copy; the same report as a label, a read-back or a write-back): neither is
+/// newer than the copy. A write by the title's side (DirectStorage, the kernel: an exact write)
+/// is: the copy then takes the title's bytes, as it did before M4.
+#[test]
+fn a_gpu_written_copy_keeps_its_state_until_the_title_writes_its_memory() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, b, c, out) = (w, w + 4 * MIB as usize, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 4);
+    title.map(out, 1);
+    title.map(c, 2);
+    const TEX: u64 = 0x1009;
+    const OUT: u64 = 0x200d;
+    const AT_A: u64 = 0x200e;
+    const SRC: u64 = 0x200f;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 4); // GPU-written, a copy: nothing at A yet
+    assert_eq!(r.be().in_place_images(), 0);
+    title.map(a, 0);
+    r.buffer(AT_A, a, IMG_BYTES);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0x8100_0000); // the state streamed into its memory (the warm start)
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    let warm = read(&mut r, 0x8100_0000);
+    // The GPU writes the texture: its copy holds 0x82.., its title memory still 0x81...
+    fill_words(c, IMG_WORDS, 0x8200_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    let written = read(&mut r, 0x8200_0000);
+    // An alias of its page elsewhere: not a change of what its address shows.
+    title.map(b, 0);
+    let alias = read(&mut r, 0x8200_0000);
+    // Our own GPU work writes its title memory (a buffer copy): not newer than the copy.
+    fill_words(c, IMG_WORDS, 0x8300_0000);
+    let v = r.execute(|be| be.copy_buffer_region(AT_A, 0, SRC, 0, IMG_BYTES));
+    r.wait(v);
+    let gpu_copy = read(&mut r, 0x8200_0000);
+    let kept = r.be().derived_content()[2];
+    // The title's side writes its memory byte for byte: the copy takes it.
+    fill_words(a, IMG_WORDS, 0x8400_0000);
+    r.event();
+    r.be().title_written_exact(&[(a as u64, IMG_BYTES)]);
+    let exact = read(&mut r, 0x8400_0000);
+    title.end();
+    r.end();
+    // (The first fill itself is `a_gpu_written_copy_starts_from_its_title_memory`'s subject.)
+    let _ = warm;
+    assert_eq!(written.0, 0, "the GPU's write is not in the copy: setup wrong ({written:x?})");
+    assert_eq!(alias.0, 0, "C8.7: an alias of its page elsewhere replaced the GPU-written state ({alias:x?})");
+    assert_eq!(gpu_copy.0, 0, "C8.7: a write by our own GPU work into its title memory replaced the GPU-written state with older bytes ({gpu_copy:x?})");
+    assert!(kept >= 1, "C8.7: the write by the GPU was not told to the copy at all");
+    assert_eq!(exact.0, 0, "C8: an exact write of its memory by the title's side did not reach the GPU-written copy ({exact:x?})");
+}
+
+/// OPEN (docs/xuma/texture-latency.md 10): a copy made while nothing is at its address, whose page
+/// then arrives with its bytes, is filled by the first submission after the map, with no present
+/// between (since M4/C8 a page that arrives brings its fill at once). The fill reads the page
+/// through the title window and gets zeros: all of them for an ordinary copy, a varying part for a
+/// GPU-written one. With a present and one more Execute between the map and the fill the same
+/// tests read the page's bytes (`a_refused_fill_follows_the_arrival_of_its_page`). What it points
+/// at: the sparse bind of a newly mapped address is not ordered before the submission that reads
+/// it (umem binds: "a pure bind of an unmapped address takes effect at once"). `flags`: 4 a
+/// GPU-written copy (forced fill at the first Execute), 0 an ordinary one (filled when read).
+fn first_fill_right_after_the_map(flags: u32, tag: u32) -> (usize, Option<(usize, u32)>) {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(out, 1);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    r.buffer(0x2010, out, PAGE);
+    r.texture_with(0x100a, a, flags);
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, tag);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    let v = r.execute(|be| be.copy_texture_region(footprint(0x2010, 0), 0, 0, 0, whole(0x100a), None));
+    r.wait(v);
+    let got = wrong_words(out, IMG_WORDS, tag);
+    title.end();
+    r.end();
+    got
+}
+
+#[test]
+#[ignore = "open defect, reproduced here: the first fill of a GPU-written copy right after its page is mapped reads back partly zero (896 to 1376 of 4096 words, varying). See docs/xuma/texture-latency.md 10"]
+fn a_gpu_written_copy_starts_from_its_title_memory() {
+    let (n, first) = first_fill_right_after_the_map(4, 0x8500_0000);
+    assert_eq!(n, 0, "C1/C3: a GPU-written copy filled when its page arrived does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?})");
+}
+
+#[test]
+#[ignore = "open defect, reproduced here: the fill made by the first submission after the map reads zeros through the title window (4096 of 4096 words). See docs/xuma/texture-latency.md 10"]
+fn an_ordinary_copy_filled_right_after_the_map_holds_its_page() {
+    let (n, first) = first_fill_right_after_the_map(0, 0x8600_0000);
+    assert_eq!(n, 0, "C3: a copy filled at the first use after its page arrived does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?})");
+}
+
 /// The title's event stream position for the ledger's transitions in this test binary (`ledger::
 /// set_stream_source`: the title side registers its own in the game): events the title has sent.
 static TITLE_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

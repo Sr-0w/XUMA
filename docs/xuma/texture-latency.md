@@ -193,3 +193,40 @@ concern **five textures**, mostly one (`0x80000000000000d8`: a copy, filled once
 dropped, not a null view, no late bytes): its slot reads null for 1 to 3 frames at many draw sites
 while the texture is whole. None of them is in the three classes above: they are descriptor timing
 (a slot written after the draw that reads it), not texture memory.
+
+## 10. vk153: the water, the stale uses, and a fill that reads zeros (2026-12-06)
+
+**GPU-written textures (the water's simulation state).** vk153's lines: 785 GPU-written textures
+with title memory, none invalidated by a mapping change, 434 filled a second time 0.7 to 2.8 s after
+they were made (the streamed warm start: also so before M4), and **five screen-sized ones filled
+again from title memory 10,070 times each** (every frame; never shown by a slot). 8.0 M writes were
+reported in the run. Those refills come from C8's reports of the renderer's *own* GPU writes into
+title memory (buffer copies, labels, read-backs, write-backs; 60ac35de): a GPU-written copy told of
+one was filled from title memory, which holds at best what a write-back put there, over the GPU's
+newer state. Fixed (C8.7): the GPU copy is the authority for GPU-written content; a write by the
+renderer's own GPU work is told apart (`Cause::GpuContent`) and leaves a GPU-written copy as it is;
+a write by the title's side (DirectStorage, the kernel) still fills it, as before M4. Test:
+`a_gpu_written_copy_keeps_its_state_until_the_title_writes_its_memory`.
+This does **not** explain the water's loss in vk149-vk152, which predate those reports.
+
+**The 16 stale uses** ("a texture copy used while behind a reported write"): partly filled textures
+(`partial true`, `still dirty false`). A partly filled texture waits in the retry queue for its
+next read (30 presents); told of a write, its forced fill was taken out of the dirty set and put
+off to the next present by `TexWatch::take_dirty` ("at most one try a present"), and drawn with
+the older bytes meanwhile. Fixed: a forced fill does not wait behind a retry.
+
+**OPEN, and the likeliest common cause of the water's loss and of black textures since M4.** A
+copy filled by the first submission after its page is mapped reads **zeros** through the title
+window: all of the texture for an ordinary copy, a varying part (896 to 1,376 of 4,096 words) for a
+GPU-written one. Reproduced in `memory_contracts.rs` (`an_ordinary_copy_filled_right_after_the_map_
+holds_its_page`, `a_gpu_written_copy_starts_from_its_title_memory`, both ignored as open). With a
+present and one more Execute between the map and the fill, the same textures read the page's bytes.
+Reading: the sparse bind of a newly mapped address is sent without an order against the submission
+that reads it (umem binds: a pure bind of an unmapped address "takes effect at once", the form of
+T4 set aside as stricter than the console). Before M4 a fill after a remap came at least a batch
+later and inside the refresh budget, so the bind had landed. M4 and C8 fill at once when a page
+arrives (invalidation over a hole, forced for GPU-written copies and for copies a slot shows): the
+fill can now run before the bind, and what it reads is zeros: black or partly black textures, and
+a wave simulation warm-started from partly zero state. **Not proven in a game run.** The fix
+belongs to umem's bind sequencing (M2): a submission waits for every bind queued before it, pure
+binds included; nothing in the renderer should delay the fill instead.
