@@ -90,7 +90,10 @@ impl Maker {
             .spawn(move || {
                 for ty in asked {
                     let _tag = umem::memreport::tag("vkback arena block");
-                    let m = umem::budget::allocate_memory(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy).ok();
+                    // A block ahead: no work needs it yet, so it is made only within the limit
+                    // as the books read it now (`allocate_memory_within`); over it, none is made
+                    // and the image that needs memory takes the reclaimer's path at its `alloc`.
+                    let m = umem::budget::allocate_memory_within(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy).ok().flatten();
                     if done.send((ty, m)).is_err() {
                         if let Some(m) = m {
                             umem::budget::free_memory(&dev, m);
@@ -210,7 +213,8 @@ impl Arena {
     ///
     /// `grow`: a new block may be made (it stays within the budget, or the caller found nothing
     /// to evict and the image is needed: the books then say the overrun aloud). `ahead`: the next
-    /// block may be asked of the maker (it stays within the budget too).
+    /// block may be asked of the maker (made only within the limit when it is made:
+    /// `budget::allocate_memory_within`).
     pub fn alloc(&mut self, dev: &ash::Device, ty: u32, req: vk::MemoryRequirements, grow: bool, ahead: bool) -> Got {
         if req.size > block() / 4 {
             return Got::Own;
@@ -255,9 +259,9 @@ impl Arena {
             }
             match &self.maker {
                 Some(mk) if mk.ask.send(ty).is_ok() => self.pending.push(ty),
-                // No thread (spawn failed): made here, as before the maker.
+                // No thread (spawn failed): made here, within the limit as the maker does.
                 _ => {
-                    self.new_block(dev, ty);
+                    self.new_block_ahead(dev, ty);
                 }
             }
         }
@@ -319,6 +323,14 @@ impl Arena {
         };
         self.push_block(memory, ty);
         true
+    }
+
+    /// A block ahead of its use, made here (no maker thread): within the limit or not at all.
+    fn new_block_ahead(&mut self, dev: &ash::Device, ty: u32) {
+        let _tag = umem::memreport::tag("vkback arena block");
+        if let Ok(Some(memory)) = umem::budget::allocate_memory_within(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy) {
+            self.push_block(memory, ty);
+        }
     }
 
     pub fn free(&mut self, p: Piece) {

@@ -1833,6 +1833,41 @@ fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
 /// earlier frames. The next textures the title shows, within one frame, need a new image block:
 /// the reclaimer must evict, wait for the GPU to pass the evicted images, free them, and the
 /// allocation must then succeed within the limit, with every slot showing its texture.
+/// P1-11: memory made ahead of its use (the image arena's next block) is a prediction, not a need:
+/// at the limit it is not made, books nothing and is no overrun. (The at-limit test below failed
+/// in the full suite when the arena's maker thread made its spare block at the limit: an overrun
+/// by timing.)
+#[test]
+fn p1_11_memory_made_ahead_never_passes_the_limit() {
+    let r = rig();
+    let mem = r.mem.clone();
+    let dev = mem.device();
+    let books = umem::budget::for_device(dev.handle()).expect("the device's books");
+    let ty = (0..32u32).find(|&t| books.kind_of_type(t) == Some(Kind::Vram)).expect("a VRAM memory type");
+    let held = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, Some(held));
+    let before = books.report();
+    let info = vk::MemoryAllocateInfo::default().allocation_size(4 * MIB).memory_type_index(ty);
+    let at_limit = umem::budget::allocate_memory_within(dev, &info, umem::budget::Account::TextureCopy).expect("vkAllocateMemory");
+    let after = books.report();
+    let held_after = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, None);
+    let at_limit = at_limit.map(|m| umem::budget::free_memory(dev, m));
+    let within = umem::budget::allocate_memory_within(dev, &info, umem::budget::Account::TextureCopy).expect("vkAllocateMemory");
+    let made_within = within.is_some();
+    if let Some(m) = within {
+        umem::budget::free_memory(dev, m);
+    }
+    // (`Rig::end` waits for the last other holder of the memory: this test's clone goes first.)
+    drop(books);
+    drop(mem);
+    r.end();
+    assert!(at_limit.is_none(), "P1-11: memory made ahead passed the limit");
+    assert_eq!(after.overruns, before.overruns, "P1-11: memory made ahead counted an overrun (rule 32)");
+    assert_eq!(held_after, held, "P1-11: memory not made ahead was booked");
+    assert!(made_within, "P1-11: memory made ahead within the limit was not made");
+}
+
 #[test]
 fn p1_11_an_allocation_at_the_limit_evicts_waits_for_the_gpu_and_succeeds() {
     let mut r = live_rig();
@@ -1908,7 +1943,7 @@ fn p1_11_an_allocation_at_the_limit_evicts_waits_for_the_gpu_and_succeeds() {
     assert!(wrong.is_empty(), "P1-11: a slot did not show its texture at the memory limit (0: a null descriptor):
   {}", wrong.join("
   "));
-    assert_eq!(after.overruns, before.overruns, "P1-11: an allocation passed the memory limit (rule 32) although copies no slot showed could be evicted");
+    assert_eq!(after.overruns, before.overruns, "P1-11: an allocation passed the memory limit (rule 32) although copies no slot showed could be evicted (limit set {limit} B; before: {before}; after: {after})");
     assert!(held <= limit, "P1-11: VRAM held {held} past the limit {limit}");
     assert!(counts[0] > counts_before[0] && counts[3] > counts_before[3] && counts[2] > counts_before[2], "P1-11: the reclaimer did not evict at the limit and wait for the GPU (at the limit, found nothing, waits, evicted at the limit, evicted ahead: {counts_before:?} -> {counts:?}): the test shows nothing");
     assert_eq!(counts[1], counts_before[1], "P1-11: the reclaimer found nothing to evict although copies no slot showed were held");

@@ -774,6 +774,29 @@ pub fn allocate_memory(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, 
     }
 }
 
+/// `vkAllocateMemory` for memory no work needs yet (a block made ahead of its first use): made only
+/// within the limits as the books read them when it is made. Over a limit it is not made and books
+/// nothing (`Ok(None)`): a prediction never passes a limit and never evicts. The allocation that a
+/// piece of work does need goes through the caller's reclaimer and [`allocate_memory`].
+#[track_caller]
+pub fn allocate_memory_within(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, account: Account) -> ash::prelude::VkResult<Option<vk::DeviceMemory>> {
+    let books = books_of(device.handle());
+    let Ok(c) = books.charge_type(account, info.allocation_size, info.memory_type_index) else {
+        // (The BudgetError dropped: nothing booked, nothing made.)
+        return Ok(None);
+    };
+    match unsafe { device.allocate_memory(info, None) } {
+        Ok(m) => {
+            books.record(m, c);
+            Ok(Some(m))
+        }
+        Err(e) => {
+            c.release();
+            Err(e)
+        }
+    }
+}
+
 /// `vkFreeMemory` (the GPU no longer uses the memory: Vulkan's own rule), and its booking leaves the
 /// books. Memory the budget never booked is an invariant error (it is freed all the same).
 #[track_caller]
