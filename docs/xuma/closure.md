@@ -1,0 +1,68 @@
+# Closure of the foundations: C0-C9, DS-0..DS-4 (lead, 2026-12-06)
+
+The single working list until the foundations are closed. Each item: what, the group it is fixed
+with, its deterministic synthetic test (production entry points), state. Groups are fixed and
+tested together, then one non-STRICT inventory run, then STRICT validation runs. No new audit, no
+optimisation, no individual visual fix; disabled optimisations are listed at the end.
+
+## Group A: nothing silent (C9.7, C6, C5 loudness)
+
+| Item | What | Test | State |
+|---|---|---|---|
+| A1 (C9-6, P2-F) | A fence or value wait given up at a present is a rule-32 error (the dependency did not hold) | live: a queue waits on a fence signalled after the present | open |
+| A2 (C9-7, P2-H) | Hardware RT: a copy whose source has no host structure, and an instance that resolves to no bottom level, are rule-32 errors | hwrt unit: copy of a missing source; top build naming an unknown bottom | open |
+| A3 (C9-9, P3-J) | A draw or dispatch given up after 60 s (pipewait) is rule-32; the dead lag-drop path (`dropped_lists`, `lag_limit = u64::MAX`) removed | pipewait unit | open |
+| A4 (C9-8, P2-I) | Device-scope coherence on the target card and driver: `vk-scopetest` run on the RX 7800 XT, result written in C6 | the tool itself | open |
+
+## Group B: one authority per byte (C9.3)
+
+| Item | What | Test | State |
+|---|---|---|---|
+| B1 (A1/P1-K) | A copy ahead of its title memory (`gpu_ahead`) is never refilled or replaced from title memory (`hold_lower`, `upload`, `supersede_placed`): the levels it holds are taken from the image (GPU copy) or the op is a rule-32 error | memory_contracts: GPU-copy a pattern into level 2 of a placed texture held from level 2, write a view from level 0, sample level 2 | open |
+| B2 (P1-B) | A placed view of another description over the memory of a GPU-written image (another format width, levels, size, a depth target, another alias address, a buffer view) reads the image's bytes (a view of it where Vulkan allows, a copy from it at the consumer's position) or is rule-32 | memory_contracts: target written by a draw, then (a)-(d) consumers | open |
+
+## Group C: order and writers (C9.2, C9.5)
+
+| Item | What | Test | State |
+|---|---|---|---|
+| C1 (C9-2) | Queue-order module: batch write set by queue position (reported GPU writes; with C2 the writer sets) | unit | open |
+| C2 (C9-3) | Translator store reflection per program (unordered slots by table or index, root views, by-address roots) as a C7 convention, read by vkback | vkshader unit on a store corpus | open |
+| C3 (C9-4, P1-D) | Clamp prologue kept only when no op of the epoch can write the indirect record (writer sets), else the clamp at its op | memory_contracts: dispatch stores args through a table view, indirect draw | open |
+| C4 (C9-4, P1-E) | Exact homes, depth twins, write-back kinds kept by content version and writer sets, not by table-read hooks | memory_contracts: indexed exact home after a CPU write | open |
+| C5 (C9-4, P1-A) | Fill placed at its consumer when a GPU write of its source is in the batch write set (the buffer-copy case already holds: guard test) | guard test + shader-store variant after C2 | open |
+| C6 (C9-10) | Descriptor content at queue positions: serial recording done (d9a3c02e, test); parallel recording carries call positions (pass H, disabled until then) | c9_a_slot_changed_inside_an_execute... | serial done |
+
+## Group D: C0 authority checks (remediation steps 1c, 5)
+
+| Item | What | Test | State |
+|---|---|---|---|
+| D1 (1c) | `Retiring(serial)` in the ledger: a page given back while GPU work names it is retiring, not free, until the timeline passes | ledger unit + xmem_pool | open |
+| D2 | STRICT owner check: a transition by a component that does not own the page is rule-32 | ledger unit | open |
+| D3 | STRICT poison binding: freed/retired pages bound to a poison page on the GPU side so a late read is seen | xmem_pool + GPU test | open |
+| D4 (P1-12) | Page-granular recycling of freed pool pages (the ignored test) | p1_12_freed_pages_are_recycled_page_by_page | open |
+| D5 | Renderer held behind the title in tests (step 5) | step5 harness | open |
+
+## Group E: budget (P1-11)
+
+| Item | What | Test | State |
+|---|---|---|---|
+| E1 | One enforcing authority: every device allocation within the limit or reclaimed for; device room kept for allocators without a reclaimer (d9a3c02e) | p1_11 tests; vk200: overruns 0 | validating |
+
+## Group DS (after A-E)
+
+DS-0 evidence, DS-1 lifetimes, DS-2 destination leases and cross-queue order (P1-6), DS-3 one
+completion sequencer, DS-4 cancellation and API surface (dstorage-integration-audit.md, remediation.md
+"DirectStorage").
+
+## Validation
+
+After each group: memory_contracts + vkback lib + umem + boxon-hle tests; one non-STRICT run
+(inventory), fixes, then STRICT runs (`VKB_STRICT=1`, several consecutive, scene changes) for the
+closure.
+
+## Optimisations disabled for correctness (to bring back properly)
+
+| What | Why | How to bring back |
+|---|---|---|
+| Parallel list recording (`VKB_LIST_THREADS` default 4 -> 1, d9a3c02e) | its pre-pass runs a list's slot reads before recording it: no queue position for a slot change inside a list (C9.4) | the pre-pass records each slot job's call position; tapes cut at scope positions; merge places each scope's update |
+| One slot update per submission (P1-10) | replaced by slot scopes where a slot changes after ops of the submission | none needed (scopes only where bytes change) |
