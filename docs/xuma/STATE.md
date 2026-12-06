@@ -1,5 +1,18 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-06 evening (latest): GPU -> GPU coherence audit FAIL; C9 adopted** (gpu-coherence-audit.md,
+CONTRACTS.md C9, remediation.md "C9", ARCHITECTURE.md section 10).
+* In-place paths sound; gaps at derived copies, descriptors, clamped indirect records, RT structures
+  placed by convenience, not by dependency (P1-A..P1-E, A1/P1-K, P2-F..P2-I). Closing gate item 8:
+  the redesign is not closed until C9 is implemented and checked. Next: C9-0 evidence counters,
+  C9-1 console descriptor semantics (Ghidra), then the queue-order module.
+* vk191-vk193: headless characters and RT/shadow flicker predate P1-10 and BVH_MISS (vk193: slot
+  store reverted, both present). BVH_MISS is no RT OFF profile: dev runs use `BOXON_HW_RT=1` until a
+  real RT OFF exists (the title makes its builder unconditionally; its RT switch not found yet).
+* P1-11 at-limit test: the overrun came from the arena's block made ahead at the limit (thread
+  vkback-arena), not the reclaimer: `budget::allocate_memory_within` (a prediction never passes a
+  limit), branch xuma/step4-slots-budget, under test.
+
 **2026-12-06 afternoon (latest): remediation after the audit's FAIL** (docs/xuma/remediation.md).
 * Done: step 0 (ledger divergence and host failures rule-32, periodic C0 check), 1a (the title's views
   are the ledger's extents, xmem's table deleted), 1b for unmap (host first, ledger after), 2 (in-flight
