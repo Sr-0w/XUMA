@@ -352,3 +352,23 @@ DirectStorage item: leases matter only to migrations, which the policy does not 
 | U7 | What the 1.1 GB of Upload is made of (rings 448 MB by construction; the rest tables) | `UMEM_MEMREPORT` in one run |
 | U8 | What holds the 1.4 GB of VRAM the device reports beyond the books | One run on a machine with nothing else on the card, the same line read |
 | U9 | Why loading stalled in vk67-vk72 and idled in vk81-vk82 | Only if homes are reopened in pass H |
+
+## 13. Refresh against the final code of C0-C9 and DS-0..DS-4 (2026-12-07, before S0)
+
+Runtime changes since the audit's base (4b7e3f73): DS-0..DS-4 (0c27e6b3, e8fcbbff), the closure
+A1/A2 tests and the depth-twin counter (e1f961b5). What they change in this report:
+
+* **Leases exist in the ledger** (DS-2: write leases from a request's Submit to its report;
+  unmapping or freeing a leased page is rule-32). Section 9's condition for any future migration
+  ("ledger transactions with leases") now has its primitive; S6 still deletes the old homes, and
+  dynamic placement stays a pass H capability (lead, 2026-12-07).
+* **Depth twins reached only by a computed index are common** (vk206: 329 twin slots no table
+  read names). R6 ("twins only for planes an unordered view really writes, check against `ever`")
+  cannot rely on `ever` for those: an indexed store has no per-op hook. R6 is therefore limited to
+  twins whose slots are table-read; indexed twins keep their twin until the store-destination
+  refinement of C2 says which ops can write them (closure C4).
+* **Overruns after the C4 fix**: vk204 3, vk205 3, vk206 7 (vk203 had 16-24 with the C4 home-copy
+  regression). Section 8.1 holds: each is a new arena block asked while GBs are free in fragments;
+  S2 and S3 remain the resolution.
+* Nothing else in sections 2-12 is contradicted: the census figures (vk203) stand until S0
+  measures them again; the verdicts and the plan S0..S7 are unchanged.
