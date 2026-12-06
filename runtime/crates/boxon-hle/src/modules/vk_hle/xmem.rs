@@ -1064,8 +1064,11 @@ pub(crate) fn c0_check() {
     // xmem keeps no view table of its own any more (its views are the ledger's extents): the
     // ledger's own invariants, extents included, are what is left to check here.
     let _physical = physical();
-    if let Err(e) = umem::ledger::lock().check() {
-        umem::loud::invariant("C0: the page ledger's own invariants are broken", || e);
+    {
+        let l = umem::ledger::lock();
+        if let Err(e) = l.check().and_then(|_| l.check_extents_cover()) {
+            umem::loud::invariant("C0: the page ledger's own invariants are broken", || e);
+        }
     }
     // umem's books and the OS against the ledger, 4,096 pages (256 MiB) a window, in turn
     // (remediation step 1d, audit N-1); under this lock no title mapping call is half done.

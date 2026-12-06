@@ -452,6 +452,19 @@ impl Ledger {
         self.extent_at(from).or_else(|| self.extents.range(from..to).next().map(|(&b, &l)| (b, l)))
     }
 
+    /// Production C0 check: every address showing a page of the title's physical memory (pool or
+    /// section backing) lies in an extent, as the title's mapping calls record them (xmem's
+    /// `view_insert`). Committed memory (`Chunk`) has none: umem's blocks are its unit. (The
+    /// per-page `map` API, which unit tests use directly, makes no extents.)
+    pub fn check_extents_cover(&self) -> Result<(), String> {
+        for (&addr, n) in &self.at {
+            if !matches!(self.pages[n].backing, Backing::Chunk(..)) && self.extent_at(addr).is_none() {
+                return Err(format!("{addr:#x} shows page {n:#x} ({:?}) outside any extent", self.pages[n].backing));
+            }
+        }
+        Ok(())
+    }
+
     /// Every title address the ledger shows a page at, with the page (C0 checks: compared with the
     /// tables of the components that still keep mapping facts).
     pub fn shown(&self) -> impl Iterator<Item = (u64, &Page)> + '_ {
