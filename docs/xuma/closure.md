@@ -88,6 +88,25 @@ derived registry, C8/C9) is exploited fully.
 The architecture is finished only after C0-C9, DS-0..DS-4 and E3, with the memory budget actually
 respected in gameplay.
 
+### E3 decisions (lead, 2026-12-07)
+
+* The audit's conclusions (docs/xuma/pass-a-reassessment.md) and its plan S0..S7 are approved.
+  Order: finish C0-C9 and DS-0..DS-4, bring the audit's conclusions up to date against that code,
+  then S0..S7.
+* S6: the old VRAM homes (homes.rs, devheap.rs, writes by home, in-place pins) are deleted: not
+  C0-C9 conformant. **Dynamic RAM/VRAM placement stays a capability of the target architecture**,
+  re-evaluated in pass H on objective measures; any future implementation goes only through the
+  ledger: transactions, generations, leases, dependencies.
+* Today's need for Xbox/Vulkan layout conversions is not an absolute impossibility to reduce them
+  later.
+* S2 (staging, rings, detile tables to host memory) also measures its effect on PCIe traffic and
+  GPU performance.
+* S3 (arena): the allocator reasons on the ranges really available, their contiguity, alignment
+  and lifetime, not on the sum of free space.
+* S2 and S3 resolve E3 structurally, with no artificial budget increase.
+* Final validation: several consecutive STRICT runs, no overrun, no corruption, no graphical
+  compromise.
+
 ## Group DS (after A-E)
 ### DS state (2026-12-06 night)
 
