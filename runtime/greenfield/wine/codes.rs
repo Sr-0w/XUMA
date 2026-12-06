@@ -131,8 +131,12 @@ pub const OP_LIVE_OVERLAY: u32 = 32;
 /// event the caller sent: returns once the renderer handled that event and the GPU ran the
 /// write-backs it recorded for it. ret = 0: title memory is up to date; 1: the renderer stopped.
 pub const OP_LIVE_SYNC: u32 = 33;
+/// vkback live, both sides in one process only: a0 = the address of the PE side's
+/// `extern "C" fn(*const u64, usize)` that takes guard requests at once on the calling thread
+/// (vkback texwatch.rs `ARM_NOW`). ret = 0.
+pub const OP_LIVE_ARM: u32 = 34;
 /// Entries of vkback-unix's call table (every call above).
-pub const LIVE_OP_COUNT: usize = OP_LIVE_SYNC as usize + 1;
+pub const LIVE_OP_COUNT: usize = OP_LIVE_ARM as usize + 1;
 /// Entries of umem-unix's call table: OP_HELLO..=OP_LAST_ERROR; the OP_LIVE_* calls are vkback-unix's
 /// only. Both counts derive from the last call of their table, and each table's array type
 /// (`[Entry; N]`) makes a missing or extra entry a build error. (OP_COUNT 27 was hand-kept,

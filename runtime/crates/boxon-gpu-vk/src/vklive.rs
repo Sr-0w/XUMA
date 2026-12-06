@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// The unix/bridge library's call codes and argument block: one definition for both sides.
 pub(crate) use crate::unixgate::codes;
-use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_SYNC, OP_LIVE_WINDOW};
+use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_ARM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_SYNC, OP_LIVE_WINDOW};
 /// Event kind (`vicrec::event::WRITTEN`): blocks of title memory in which the page guards saw a
 /// store, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
@@ -243,7 +243,16 @@ static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 fn client() -> Option<&'static Client> {
     CLIENT
         .get_or_init(|| {
-            crate::unixgate::open_vkback().map(|(dispatch, funcs)| Client { dispatch, funcs })
+            let client = crate::unixgate::open_vkback().map(|(dispatch, funcs)| Client { dispatch, funcs });
+            // One process: the renderer hands its guard requests to us at once, on its own thread,
+            // so that a copy's guard is up before its fill is recorded (audit P1-5a).
+            if let (Some(c), true) = (client.as_ref(), crate::unixgate::use_in_process()) {
+                let mut call = Call::default();
+                call.a[0] = crate::watch::live_arm_now as usize as u64;
+                // SAFETY: as in `send`.
+                unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_ARM, (&raw mut call).cast()) };
+            }
+            client
         })
         .as_ref()
 }

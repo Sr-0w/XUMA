@@ -2321,7 +2321,7 @@ pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
 use live::{live_note, live_reopen};
-pub(crate) use live::{live_guard, live_take_written};
+pub(crate) use live::{live_arm_now, live_guard, live_take_written};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
@@ -2529,6 +2529,36 @@ mod tests {
         assert!(live::sync_marked(base / BLOCK) && !live::sync_marked(base / BLOCK + 1), "the first block is still another copy's");
         live_guard(&range(1, SYNC | UNGUARD));
         assert!(!live::sync_marked(base / BLOCK));
+    }
+
+    /// Audit P1-5a (docs/xuma/step4.md): guard requests the renderer hands over on its own thread
+    /// are honoured before the call returns, so the guard is up before the renderer records the
+    /// copy's fill. Where the guarding has to be put off (a remapping under way), the block is
+    /// guarded with the next batch and told as written once then. Before the change a request
+    /// waited for the title's next batch and a store in between was seen by nothing.
+    #[test]
+    fn a_guard_asked_by_the_renderer_is_up_at_once_or_told_as_written_when_put_off() {
+        // SAFETY: a fresh allocation of two blocks, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let other = p + BLOCK;
+        let _ = live_take_written();
+        live_arm_now([p as u64, BLOCK as u64].as_ptr(), 1);
+        assert!(guarded(p, p + BLOCK), "the guard is not up when the renderer's request returns");
+        assert!(!guarded(other, other + BLOCK));
+        // A remapping is under way: the guarding is put off, then made with the next batch and told.
+        let remapping = title_memory_remapping();
+        live_arm_now([other as u64, BLOCK as u64].as_ptr(), 1);
+        assert!(!guarded(other, other + BLOCK));
+        drop(remapping);
+        let noted = live_take_written();
+        assert!(guarded(other, other + BLOCK), "a guard that was put off is not up after the next batch");
+        assert!(noted.iter().any(|&(s, e)| s <= other && other + BLOCK <= e), "a block whose first guarding was put off was not told as written: {noted:x?}");
+        assert!(!noted.iter().any(|&(s, e)| s <= p && p + BLOCK <= e), "a block guarded at once was told as written: {noted:x?}");
+        live_guard(&[(p as u64, 2 * BLOCK as u64 | 1 << 63)]);
+        title_memory_freed(p, 2 * BLOCK);
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

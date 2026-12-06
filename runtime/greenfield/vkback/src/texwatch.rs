@@ -34,6 +34,19 @@ pub const SYNC: u64 = 1 << 62;
 /// Ranges (title address, length | [`UNGUARD`]) the PE side is to guard, taken by `OP_LIVE_GUARDS`.
 pub static GUARD_REQUESTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// The PE side's entry that takes guard requests **now**, on the calling thread (pairs of title
+/// address and length with the flag bits, their count): set once when the two sides share a
+/// process (`OP_LIVE_ARM`). With it a copy's guard is up before its fill is recorded, so no store
+/// can fall between the fill's execution and the guard (audit P1-5a, docs/xuma/step4.md). Without
+/// it (the PE side in another address space) the requests wait in [`GUARD_REQUESTS`] for the PE
+/// side's next batch, and that window stays.
+static ARM_NOW: std::sync::OnceLock<extern "C" fn(*const u64, usize)> = std::sync::OnceLock::new();
+
+/// See [`ARM_NOW`].
+pub fn set_arm_now(arm: extern "C" fn(*const u64, usize)) {
+    let _ = ARM_NOW.set(arm);
+}
+
 /// Takes up to `max` requests.
 pub fn take_requests(max: usize) -> Vec<(u64, u64)> {
     let mut r = umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner());
@@ -527,7 +540,15 @@ impl TexWatch {
         if self.outbox.is_empty() {
             return;
         }
-        umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()).append(&mut self.outbox);
+        let Some(arm) = ARM_NOW.get() else {
+            umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()).append(&mut self.outbox);
+            return;
+        };
+        // In order behind anything queued before the entry was set.
+        let mut all = std::mem::take(&mut *umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()));
+        all.append(&mut self.outbox);
+        let flat: Vec<u64> = all.iter().flat_map(|&(a, n)| [a, n]).collect();
+        arm(flat.as_ptr(), all.len());
     }
 }
 
@@ -576,6 +597,30 @@ mod tests {
         w.remove(7);
         assert!(w.gpu_ahead.is_empty() && w.unordered_unhooked.is_empty());
         assert_eq!(w.outbox, vec![(0x10_0000, 0x2_0000), (0x10_0000, 0x2_0000 | SYNC), (0x10_0000, 0x2_0000 | UNGUARD | SYNC), (0x10_0000, 0x2_0000 | UNGUARD)]);
+    }
+
+    /// Audit P1-5a: with the PE side's entry set (one process), the guard requests of a publish go
+    /// to it at once, in order, on the publishing thread: the guard is up before the caller records
+    /// the copy's fill. Nothing waits in the queue for the PE side's next batch.
+    #[test]
+    fn guard_requests_are_taken_at_once_when_the_pe_side_shares_the_process() {
+        static TAKEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        extern "C" fn arm(pairs: *const u64, n: usize) {
+            let flat = unsafe { std::slice::from_raw_parts(pairs, 2 * n) };
+            TAKEN.lock().unwrap().extend(flat.chunks_exact(2).map(|p| (p[0], p[1])));
+        }
+        // (Other tests of this binary publish nothing they then look for in the queue.)
+        set_arm_now(arm);
+        let mut w = TexWatch::default();
+        w.add(0x7001, (0x7000_0000, 0x2_0000));
+        w.sync_on_store(0x7001);
+        w.publish();
+        w.remove(0x7001);
+        w.publish();
+        let ours: Vec<(u64, u64)> = TAKEN.lock().unwrap().iter().copied().filter(|r| r.0 == 0x7000_0000).collect();
+        assert_eq!(ours, vec![(0x7000_0000, 0x2_0000), (0x7000_0000, 0x2_0000 | SYNC), (0x7000_0000, 0x2_0000 | UNGUARD | SYNC), (0x7000_0000, 0x2_0000 | UNGUARD)]);
+        assert!(w.outbox.is_empty());
+        assert!(take_requests(usize::MAX).iter().all(|r| r.0 != 0x7000_0000), "a request waited in the queue although the PE side's entry is set");
     }
 
     /// Audit A1: a refused refill is not dropped; it comes back by itself, later each time, and
