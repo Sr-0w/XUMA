@@ -240,6 +240,34 @@ Requests to the ledger's owner (step 1), none of them needed for what is done he
 
 Results (before and after) are in section 10.
 
-## 10. Implementation status
+## 10. Implementation status (2026-12-06)
 
-See the end of this file's history: filled in with the test runs of the branch.
+Built and run on the branch (RX 7800 XT, no game run in progress at the time):
+* `cargo build --release -p boxon`: builds.
+* `cargo test --release -p umem`: lib 90 passed; one integration test fails,
+  `sparse_mode::the_title_window_holds_every_title_address_at_its_own_offset` (umem's commit and
+  locate, code this branch does not touch). **Not checked against the base**: a game run started
+  before the base could be run for it.
+* `cargo test --release -p vkback --lib`: 191 passed, 3 ignored.
+* `cargo test --release -p vkback --test memory_contracts`: 17 passed, 1 ignored (T13, as before).
+* `cargo test --release -p boxon-gpu-vk --features vklive --lib a_mapping_change_is_not_a_write`:
+  passed. `cargo test --release -p boxon-hle --lib a_kernel_read`: passed. The other tests of these
+  two crates were **not run** (boxon-gpu-vk's tests do not compile without `--features vklive`, as
+  on the base).
+
+Before the change (the same tests on the base commit f9588a5c, with the base's entry points:
+`title_written_exact` for an exact report, `wrote_except` in the registry):
+
+| Test | Base | Branch |
+|---|---|---|
+| `a_cpu_store_into_a_gpu_written_copys_memory_reaches_what_the_gpu_next_reads` | fails: 4,096 of 4,096 words are the older bytes | passes |
+| `a_cpu_store_over_gpu_writes_that_are_not_in_title_memory_is_a_rule_32_error` | fails at the counter (the base has neither the counter nor the error; the copy itself is kept on both) | passes |
+| `a_copy_destination_keeps_receiving_writes_and_remaps` | fails: 4,096 of 4,096 words are the GPU copy's after the exact write | passes |
+| `a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy` | passes (the test's title model never sent the hooks' notes; the hooks are tested in boxon-gpu-vk) | passes |
+| `a_write_is_not_blocked_behind_a_transition_stamped_later` | fails: nothing told at event 5 | passes |
+| `a_write_reported_at_a_position_reaches_the_views_of_that_position` | fails: nothing told | passes |
+| `a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes`, `a_kernel_read_is_reported_when_its_bytes_are_there` | **not run on the base** (a game run started); by reading: the hooks called `live_note_exact`, and `ReadFile`/`fread` reported nothing after the read | pass |
+| `a_guard_report_is_told_by_page_through_every_view`, `an_exact_write_says_whether_it_covers_the_object`, `a_copy_is_ahead_of_title_memory_from_a_gpu_write_to_the_next_sync` | new interfaces, no base form | pass |
+
+Not validated: no game run was made with this branch. What a first non-STRICT run has to show is
+in section 8.

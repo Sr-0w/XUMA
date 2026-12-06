@@ -170,7 +170,8 @@ pub struct Stats {
     pub registered_behind: u64,
     /// Registrations over pages nobody knows (each a rule-32 error).
     pub unknown_registrations: u64,
-    /// Writes of title bytes reported (C8), and of those the page-granular ones (the guards).
+    /// Writes of title bytes applied (C8; one per page and view), and the ranges the guards
+    /// reported by page.
     pub content_changes: u64,
     pub page_reports: u64,
 }
@@ -373,7 +374,6 @@ impl Registry {
         for p in batch {
             if p.content {
                 self.stats.content_changes += 1;
-                self.stats.page_reports += u64::from(p.by == Writer::TitlePage);
                 for a in pages_of(&[(p.addr, p.len)]) {
                     for id in self.by_addr.get(&a).into_iter().flatten() {
                         if *id != p.except && self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
@@ -534,6 +534,7 @@ impl Registry {
         if len == 0 {
             return;
         }
+        self.stats.page_reports += u64::from(by == Writer::TitlePage);
         let except = except.map_or(0, |e| e.0);
         let seq = ledger.seq();
         let mut at = addr;
@@ -1224,7 +1225,7 @@ mod tests {
                         m.2 = true;
                     }
                 }
-                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, gpu: false });
+                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, by: Writer::Title });
             }
             r.advance(&mut l, 0);
             if rnd(16) == 0 && !model.is_empty() {
