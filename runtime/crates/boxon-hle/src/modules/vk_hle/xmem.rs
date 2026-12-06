@@ -830,6 +830,26 @@ impl Physical {
         }
     }
 
+    /// The host hid the view at `base` and is re-making the parts outside `[cut_from, cut_to)` as
+    /// views of their own: the ledger drops only the cut pages and keeps the rest as extents, their
+    /// pages untouched (audit step 5, D1).
+    fn view_split(&mut self, base: usize, cut_from: usize, cut_to: usize) {
+        let Some((len, slice)) = self.view_get(base) else { return };
+        let (from, to) = (cut_from.max(base), cut_to.min(base + len));
+        if from < to {
+            gpu_work_check("hide", from, to - from);
+        }
+        if let Some(gone) = umem::ledger::lock().split_extent(base as u64, from as u64, to as u64) {
+            release_backings(gone);
+        }
+        if *history::ON && (to.saturating_sub(from)) / PAGE <= 4096 {
+            let section = Arc::as_ptr(&slice.section) as usize;
+            for k in (from - base) / PAGE..(to - base) / PAGE {
+                history::note(b'H', base + k * PAGE, section, slice.index + k);
+            }
+        }
+    }
+
     /// The view at `base` is gone (the host is about to hide it): its length and slice; the ledger
     /// drops the extent and its pages' addresses. `None`: no view starts there.
     fn view_remove(&mut self, base: usize) -> Option<(usize, Slice)> {
@@ -2722,6 +2742,16 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    map_with(physical, base, len, slice, true)
+}
+
+/// [`map`] of a part of a split view: the host makes it a view of its own again, the ledger keeps
+/// it as it was (`view_split`).
+fn map_kept(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    map_with(physical, base, len, slice, false)
+}
+
+fn map_with(physical: &mut Physical, base: usize, len: usize, slice: Slice, record: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
         return false;
@@ -2729,7 +2759,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    physical.view_insert(base, len, &slice);
+    if record {
+        physical.view_insert(base, len, &slice);
+    }
     // New contents, read-write: the GPU side's copies no longer guard it.
     boxon_gpu_vk::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -3036,21 +3068,24 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
             boxon_gpu_vk::title_memory_unmapping(at, size);
             let gone = counted(Call::Unmap, || hide(at, size, slice.section.pool.is_some()));
-            if gone {
-                physical.view_remove(at);
-            } else {
+            let split = at < base || at + size > end;
+            if !gone {
                 host_failed("unmap: the view was not hidden (it stays recorded)", at, size);
                 continue;
+            } else if split {
+                physical.view_split(at, base, end);
+            } else {
+                physical.view_remove(at);
             }
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
-            if at < base && !map(physical, at, base - at, slice.clone()) {
+            if at < base && !map_kept(physical, at, base - at, slice.clone()) {
                 host_failed("unmap: the part of a split view before the range was not mapped again", at, base - at);
             }
             if at + size > end {
                 let index = slice.index + (end - at) / PAGE;
-                if !map(physical, end, at + size - end, Slice { index, ..slice }) {
+                if !map_kept(physical, end, at + size - end, Slice { index, ..slice }) {
                     host_failed("unmap: the part of a split view after the range was not mapped again", end, at + size - end);
                 }
             }
@@ -3108,7 +3143,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 overhangs.retain(|o| o.0 != at);
                 continue;
             }
-            physical.view_remove(at);
+            if at < base || at + size > end {
+                physical.view_split(at, base, end);
+            } else {
+                physical.view_remove(at);
+            }
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
@@ -3135,7 +3174,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 overhangs.retain(|o| o.0 != at);
                 continue;
             }
-            physical.view_remove(at);
+            if at < base || at + size > end {
+                physical.view_split(at, base, end);
+            } else {
+                physical.view_remove(at);
+            }
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
@@ -3148,18 +3191,22 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             overhangs.retain(|o| o.0 != at);
             continue;
         }
-        physical.view_remove(at);
+        if at < base || at + size > end {
+            physical.view_split(at, base, end);
+        } else {
+            physical.view_remove(at);
+        }
         if at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
     }
     for (at, size, slice) in overhangs {
-        if at < base && !map(physical, at, base - at, slice.clone()) {
+        if at < base && !map_kept(physical, at, base - at, slice.clone()) {
             host_failed("unmap: the part of a split view before the range was not mapped again", at, base - at);
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            if !map(physical, end, at + size - end, Slice { index, ..slice }) {
+            if !map_kept(physical, end, at + size - end, Slice { index, ..slice }) {
                 host_failed("unmap: the part of a split view after the range was not mapped again", end, at + size - end);
             }
         }

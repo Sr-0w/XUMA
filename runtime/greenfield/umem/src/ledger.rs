@@ -410,6 +410,26 @@ impl Ledger {
         Some((len, gone))
     }
 
+    /// The mapping at `base` loses `[cut_from, cut_to)` (within it) and keeps the rest: only the cut
+    /// pages show nothing now; the parts before and after stay recorded as extents of their own,
+    /// their pages untouched (same page, same address: no transition, no generation change). The
+    /// host re-makes the kept parts as views of their own; the books do not hide and show them again
+    /// (audit step 5, D1: a freed page still shown in a kept part was dropped by the hide and could
+    /// not be shown again). Returns the backings that became free, `None` if no extent starts at `base`.
+    pub fn split_extent(&mut self, base: u64, cut_from: u64, cut_to: u64) -> Option<Vec<Backing>> {
+        let len = *self.extents.get(&base)?;
+        let (from, to) = (cut_from.max(base), cut_to.min(base + len));
+        self.extents.remove(&base);
+        let gone = if from < to { self.unmap(from, to - from).unwrap_or_default() } else { Vec::new() };
+        if from > base {
+            self.extents.insert(base, from - base);
+        }
+        if to < base + len {
+            self.extents.insert(to, base + len - to);
+        }
+        Some(gone)
+    }
+
     /// The extent holding `at`: (base, length).
     pub fn extent_at(&self, at: u64) -> Option<(u64, u64)> {
         self.extents.range(..=at).next_back().filter(|(&b, &l)| at < b + l).map(|(&b, &l)| (b, l))
@@ -697,6 +717,25 @@ mod tests {
         assert_eq!((len, gone.len()), (3 * PAGE, 0));
         assert!(l.shown_at(a).is_none() && l.shown_at(b + PAGE).is_some(), "the alias stays");
         assert_eq!(l.hide_extent(a), None);
+        l.check().unwrap();
+    }
+
+    /// D1: a mapping split by an unmap of its middle keeps the pages of the parts it keeps, a freed
+    /// page among them included (it was dropped by a whole hide and could not be shown again).
+    #[test]
+    fn a_split_extent_keeps_its_kept_pages_freed_ones_too() {
+        let mut l = Ledger::new();
+        let first = l.allocate(3, pool).unwrap();
+        let a = 0x40_0000_0000u64;
+        l.show_extent(a, &[pool(0), pool(1), pool(2)]).unwrap();
+        // The title frees the first page while this view still shows it.
+        assert!(l.free(&[first]).unwrap().is_empty());
+        let gone = l.split_extent(a, a + PAGE, a + 2 * PAGE).unwrap();
+        assert!(gone.is_empty());
+        assert_eq!(l.extent_at(a), Some((a, PAGE)));
+        assert_eq!(l.extent_at(a + 2 * PAGE), Some((a + 2 * PAGE, PAGE)));
+        assert!(l.shown_at(a).is_some(), "the freed page still shown in the kept part stays");
+        assert!(l.shown_at(a + PAGE).is_none());
         l.check().unwrap();
     }
 
