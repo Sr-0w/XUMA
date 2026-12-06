@@ -411,11 +411,38 @@ impl HwRt {
         [("hwrt leases device", &self.heaps[0]), ("hwrt leases host", &self.heaps[1]), ("hwrt store", &self.store)]
     }
 
+    /// Where the held bytes are (vk158: 9.8 GiB held when VRAM ran over and the device was lost):
+    /// bottom and top levels in the map, structures let go not destroyed yet (graves), and of
+    /// those the ones still named by another holder (a top level's `keeps`, the instance table).
+    fn held_split(&self) -> String {
+        let mib = |b: u64| b as f64 / 1048576.0;
+        let (mut bot, mut nb, mut top, mut nt) = (0u64, 0usize, 0u64, 0usize);
+        for a in self.map.values() {
+            if a.top {
+                top += a.buf.size;
+                nt += 1;
+            } else {
+                bot += a.buf.size;
+                nb += 1;
+            }
+        }
+        let graves: u64 = self.graves.iter().map(|(_, a)| a.buf.size).sum();
+        let named = self.graves.iter().filter(|(_, a)| Arc::strong_count(a) > 1);
+        let (nn, nnb) = named.fold((0usize, 0u64), |(n, b), (_, a)| (n + 1, b + a.buf.size));
+        let largest = self.map.values().map(|a| a.buf.size).max().unwrap_or(0);
+        let (_, store_held, store_used) = self.store.usage();
+        format!(
+            "held: bottom {nb} {:.1} MiB, top {nt} {:.1} MiB, graves {} {:.1} MiB (still named elsewhere {nn} {:.1} MiB), largest {:.1} MiB; store {:.1} MiB held {:.1} MiB in use",
+            mib(bot), mib(top), self.graves.len(), mib(graves), mib(nnb), mib(largest), mib(store_held), mib(store_used)
+        )
+    }
+
     pub(crate) fn line(&self) -> String {
         let (held, n, used, spare) = self.bytes();
         let s = &self.stats;
+        let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {})",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {})",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
