@@ -49,6 +49,22 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 | E1 | One enforcing authority: every device allocation within the limit or reclaimed for; device room kept for allocators without a reclaimer (d9a3c02e) | p1_11 tests; vk200: overruns 0 | partial: vk200 still 5 overruns (RT structure block, RT scratch, upload) |
 | E2 | One device-memory suballocator for images **and** buffers (RT structures, RT scratch, upload rings): their memory comes from the arena's blocks (memory allocated with device addresses), so the room the reclaimer makes inside blocks serves every consumer. Cause: fragmentation; vk200 had 2 GB free inside image blocks while a 256 MiB RT block found no device room (a block with one shown image cannot go back to the device) | memory_contracts: at the limit with fragmented image blocks, an RT structure and a scratch range are made without an overrun | open |
 
+### E2 design
+
+1. Arena blocks are allocated with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` (`MemoryAllocateFlagsInfo`)
+   so that buffers with device addresses can be bound inside them, beside images.
+2. The device heaps of hwrt (`BufHeap`: RT structures, RT scratch) and the fill path's upload ring get
+   their blocks as **arena pieces** (`arena_memory`: the reclaimer is in that path), each block a
+   `VkBuffer` bound at the piece; their block size becomes at most a quarter of an arena block (the
+   arena's piece limit). An allocation larger than that takes memory of its own through the same
+   reclaimer (`reclaim(piece: false)`).
+3. hwrt plans in two phases: the sizes first (prebuild queries, no allocation), then the renderer
+   provisions the heaps (blocks from the arena, reclaiming as needed) outside any borrow of hwrt,
+   then the plan allocates from provisioned heaps; a heap short of room after provisioning is a
+   rule-32 error, never a silent drop.
+4. Test: memory_contracts, the VRAM limit set with image blocks fragmented (every block holds a shown
+   texture), then an RT structure and a scratch range: made from pieces, no overrun.
+
 ## Group DS (after A-E)
 
 DS-0 evidence, DS-1 lifetimes, DS-2 destination leases and cross-queue order (P1-6), DS-3 one
