@@ -96,3 +96,36 @@ The bytes a slot holds for an op are fixed at that op's position:
    the previous scope and no new scope opened is a rule-32 error.
 Cost bound: scopes are opened only where bytes really change after an op was recorded (vk196:
 about 20 a frame); unchanged rewrites open none.
+
+### Where the position is lost today (read 2026-12-06)
+
+* Parallel list recording is on by default (`VKB_LIST_THREADS=4`, live/execpar.rs). Its sequential
+  pre-pass runs the per-call slot reads of a whole run of lists **before** any of them is recorded;
+  the descriptor jobs they produce carry no call position. The serial path writes in-list slots
+  between ops, but the store applies them all at the head of the submission anyway.
+* `supersede_placed` (a placed resource at the same memory as an earlier one: the console's
+  transient aliasing, shadow maps, render targets, skinning outputs) destroys the earlier object and
+  nulls its slots at the new object's stream position. Ops of the same submission recorded before
+  that position executed, on the console, with the earlier resource; here they see the null or the
+  new object. Likely link (not shown yet) to the indoor shadow flicker, the headless characters and
+  the vk196 device loss (a read at title address 0).
+
+### Implementation steps (C9-10)
+
+1. **Positions.** The pre-pass gives each list call its position `(list, call)` in the submission;
+   every descriptor job carries the position of the call that produced it (serial path: the op
+   count at the write).
+2. **Scopes.** A job that changes a slot (another job than the slot's last one in this submission)
+   at a position after which ops of the submission may read the slot (bindless: any op recorded or
+   to be recorded earlier) opens a scope at its position. Jobs are grouped by scope; the helper runs
+   scope by scope and gathers after each (one update per scope).
+3. **Cuts.** The recording cuts at scope positions: between tapes (list boundary) or inside a list's
+   tape at the call (the tape is split there, as the clamp prologue splits a body). The merge puts
+   each scope's update command buffer at its cut, with the update's barriers.
+4. **Lifetimes.** An object a slot stops showing at scope k is retired after the submission (serial
+   + 1, as today), so the earlier scopes' ops can read it; `supersede_placed` no longer destroys at
+   the stream position but at retirement.
+5. **Check.** STRICT: a slot job that changes bytes with ops of an earlier position in the same
+   scope is a rule-32 error (no silent fold into one update).
+6. **Test first.** memory_contracts: two draws in one Execute, the second preceded by a placed
+   texture at the memory of the first (supersede); the first draw must read the first texture.
