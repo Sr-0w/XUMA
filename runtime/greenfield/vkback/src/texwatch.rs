@@ -425,7 +425,13 @@ impl TexWatch {
         }
         let mut out = Vec::with_capacity(all.len());
         for id in all {
-            if self.retry.waits(id) {
+            // A forced fill (a reported write or changed pages of a texture a slot shows, a copy
+            // about to read it) is owed before the next lists (C8.4): it does not wait for the
+            // retry of an earlier refusal or of a partial fill. (vk153: a partly filled texture told
+            // of a write was put off to the next present and drawn with the older bytes.)
+            if self.forced.contains(&id) {
+                out.push(id);
+            } else if self.retry.waits(id) {
                 self.retry.hurry(id);
                 self.hurried.insert(id);
                 self.put_off.1 += 1;

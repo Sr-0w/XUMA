@@ -56,8 +56,9 @@ pub(crate) struct Owners {
     /// in-place image, write-back jobs dropped, exact homes copied again, RT structures forgotten,
     /// RT builds whose inputs changed before their submission completed.
     pub(crate) acted: [u64; 7],
-    /// Writes of their bytes told (contract C8): copies marked for a fill, exact homes for a copy.
-    pub(crate) content: [u64; 2],
+    /// Writes of their bytes told (contract C8): copies marked for a fill, exact homes for a copy,
+    /// and GPU-written copies left as they are after a write by the GPU itself (C8.7).
+    pub(crate) content: [u64; 3],
     /// Copies behind a reported write (C8.4): told and not filled since. A use of one is a rule-32
     /// error (`derived_check_stale_uses`); `stale_said`: those already reported.
     stale: HashSet<u64>,
@@ -154,7 +155,7 @@ impl crate::VulkanBackend {
     /// queue). `own`: the texture whose write-back this is, which holds the bytes and is not told.
     pub(crate) fn derived_gpu_wrote(&mut self, addr: u64, len: u64, own: Option<u64>) {
         let except = own.and_then(|id| self.derived.copies.get(&id).copied());
-        umem::derived::wrote_at(addr, len, self.cur_seq, except);
+        umem::derived::wrote_at(addr, len, self.cur_seq, except, true);
     }
 
     /// Contract C8.4, never silent: after the refills of an Execute (and after a copy's own forced
@@ -195,8 +196,17 @@ impl crate::VulkanBackend {
         let mut tops = false;
         for inv in gone {
             // Content (contract C8): the object stays; what it holds is brought up to date.
-            if inv.cause == umem::derived::Cause::Content {
+            if inv.cause != umem::derived::Cause::Mapping {
+                let by_gpu = inv.cause == umem::derived::Cause::GpuContent;
                 match self.derived.by_id.get(&inv.id).copied() {
+                    // C8.7: the GPU copy is the authority for GPU-written content. A write our own
+                    // GPU work made into its title memory (a buffer copy, a label, a read-back, a
+                    // write-back) is not newer than the copy: filling it from title memory would
+                    // put older bytes over the GPU's (vk152-vk153: render targets and the wave
+                    // simulation's state filled again from title memory every frame). Counted.
+                    Some(Owner::Copy(id)) if by_gpu && self.texw.exact_only.contains(&id) => {
+                        self.derived.content[2] += 1;
+                    }
                     Some(Owner::Copy(id)) if self.texw.watched(id) => {
                         self.derived.content[0] += 1;
                         self.derived.stale.insert(id);
@@ -306,7 +316,7 @@ impl crate::VulkanBackend {
 
     /// Writes of their bytes told to the owners since the start (contract C8): copies marked for
     /// a fill, exact homes marked for a copy.
-    pub fn derived_content(&self) -> [u64; 2] {
+    pub fn derived_content(&self) -> [u64; 3] {
         self.derived.content
     }
 

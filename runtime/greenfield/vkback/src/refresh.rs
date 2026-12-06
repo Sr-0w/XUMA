@@ -68,7 +68,7 @@ impl VulkanBackend {
     /// notes itself, for GPU-written textures only.
     pub fn title_written_exact(&mut self, ranges: &[(u64, u64)]) {
         for &(addr, len) in ranges {
-            umem::derived::wrote_at(addr, len, self.cur_seq, None);
+            umem::derived::wrote_at(addr, len, self.cur_seq, None, false);
         }
     }
 

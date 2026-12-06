@@ -134,6 +134,13 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   6. *Deliberately partial is not stale*: a texture whose memory the title has not mapped (holes)
      or whose levels it has not requested is registered over holes; it is told when something
      appears there (identity) and when bytes are written there (content), nothing else.
+  7. *The GPU copy is the authority for GPU-written content.* For a texture the GPU writes (render
+     target, depth, unordered access) held as a copy, title memory is newer than the copy only when
+     the title's side wrote it (DirectStorage, the kernel, a CPU write the guards report exactly) or
+     when its address shows other pages (identity). A write the renderer's own GPU work made into
+     that title memory (a buffer copy, a label, a read-back, a write-back) is not: the copy is left
+     as it is. Known deviation, listed: a raw GPU copy by the title into the memory of a GPU-written
+     texture does not reach its copy (C1 gap: such textures live in copies, not in their pages).
 * **Owner**: `umem::derived` (the registry: identity from the ledger's transitions, content from
   `wrote`). Consumers: vkback (`derived_reach`: copies, exact homes), later RT inputs.
 * **Check**: `umem/src/derived.rs` tests (a write tells the objects made from its bytes and leaves
