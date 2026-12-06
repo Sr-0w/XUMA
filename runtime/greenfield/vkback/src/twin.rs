@@ -119,7 +119,7 @@ impl VulkanBackend {
                 let image = self.d.dev.create_image(&ci, None).ok()?;
                 let req = self.d.dev.get_image_memory_requirements(image);
                 let _tag = umem::memreport::tag("vkback twin");
-                let Ok(mem) = self.own_memory(req, image) else {
+                let Ok(mem) = self.own_memory(req) else {
                     self.d.dev.destroy_image(image, None);
                     return None;
                 };

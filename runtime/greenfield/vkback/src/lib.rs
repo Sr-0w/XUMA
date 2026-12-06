@@ -64,6 +64,8 @@ mod placed;
 mod bufview;
 mod descjob;
 mod slotwrite;
+mod slotprobe;
+mod slotstore;
 mod skiplist;
 mod pixprobe;
 mod imgview;
@@ -348,8 +350,6 @@ pub struct VulkanBackend {
     /// Title frames ended and the serial their work goes with at the latest (`note_frame_end`);
     /// published to umem as each completes (`retire`, CONTRACTS.md C4).
     pub(crate) frame_ends: std::collections::VecDeque<(u64, u64)>,
-    /// Last submitted batch serial that recorded command lists / read `dbuf0` (excludes setup-only flushes).
-    pub(crate) last_draw_serial: u64,
     /// Highest observed completed value of `timeline` (`refresh_done_serial`).
     pub(crate) done_serial: u64,
     inflight: Vec<(u64, Vec<vk::CommandBuffer>)>,
@@ -495,7 +495,7 @@ pub struct VulkanBackend {
     /// Slots nulled because the placed texture they showed was superseded (`supersede_placed`):
     /// Live takes their words out of its cache and remembers them (`Live::stale_words`).
     pub superseded: Vec<u64>,
-    /// Slot rewrites vkback started itself, and those with a submission in flight (remade.rs).
+    /// Slot rewrites vkback started itself (remade.rs).
     pub remade: remade::Remade,
     refused_slots: HashSet<u64>,
     img_slots: HashMap<u64, Vec<u32>>,
@@ -516,8 +516,10 @@ pub struct VulkanBackend {
     /// Pass E: the host top levels' device addresses by table entry (set 0 binding 7, `layout::SET0_RTAS`;
     /// keys in t255 at `TLAS_KEYS`), kept by hwrt.rs in submission order.
     pub(crate) tlas_addrs: Option<Buf>,
-    /// `VKB_DBUF0_SENTINEL`: the old resource descriptor buffer, kept, and its canary (desccheck.rs).
-    sentinel: Option<(Buf, Buf)>,
+    /// Live (`use_direct_descriptors`): the slot store, the host copy of the descriptor buffers
+    /// and the stride table whose changed blocks each submission's slot update writes into the
+    /// device's buffers (slotstore.rs, contract C4).
+    pub(crate) slots: Option<std::sync::Arc<slotstore::Store>>,
     pub(crate) buffers: HashMap<u64, (u64, u64)>,
     /// slot address -> title address of the buffer view there.
     pub(crate) view_addr: slotcache::Paged<u64>,
@@ -562,6 +564,8 @@ pub struct VulkanBackend {
     rect: (vk::Pipeline, vk::PipelineLayout),
     /// Writes changed bytes of unordered-view copies back (`exact_write_back`, shaders/writeback.comp).
     writeback: (vk::Pipeline, vk::PipelineLayout),
+    /// The slot probe's pipeline, made at its first use (slotprobe.rs).
+    slot_probe: vk::Pipeline,
     rect_buf: Option<Buf>,
     rect_next: u64,
     heap_samplers: Vec<vk::Sampler>,
@@ -675,10 +679,11 @@ pub struct VulkanBackend {
     pub(crate) cb_gen: u64,
     /// Precise sync (default when batched; VKB_SYNC=global restores a barrier after every writing op).
     pub(crate) precise: bool,
-    /// Live (`use_direct_descriptors`): descriptors and strides are written by the CPU straight
-    /// into host-visible (BAR) buffers when the op that needs them is recorded, as the D3D12 path
-    /// writes its shader-visible heap at record time; no staging copies, no epoch prologues, and
-    /// the title's barriers are recorded in line.
+    /// Live (`use_direct_descriptors`): descriptors and strides are written by the CPU into the
+    /// slot store (`slots`) when the op that needs them is recorded, as the D3D12 path writes its
+    /// shader-visible heap at record time, and reach the device's buffers with the submission's
+    /// slot update; no staging copies per epoch, no epoch prologues, and the title's barriers are
+    /// recorded in line.
     pub(crate) direct: bool,
     /// Live: command buffers of an Execute on their way to the submission thread, and the serial
     /// the submission signals (`flush_held`).
@@ -803,8 +808,11 @@ impl VulkanBackend {
             let sampler_size = props.sampler_descriptor_size as u64;
             let boff: Vec<u64> = (0..7).map(|i| dbx.get_descriptor_set_layout_binding_offset(l0, i)).collect();
             let size0 = dbx.get_descriptor_set_layout_size(l0);
-            let dbuf0 = d.buffer(umem::budget::Account::Descriptor, size0, vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
-            let dbuf1 = d.buffer(umem::budget::Account::Descriptor, 2048 * sampler_size, vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+            // Whole blocks of the slot store (slotstore.rs): a slot update carries blocks. TRANSFER_SRC:
+            // the store is loaded from them (`use_direct_descriptors`).
+            let whole = |n: u64| n.next_multiple_of(slotstore::BLOCK);
+            let dbuf0 = d.buffer(umem::budget::Account::Descriptor, whole(size0), vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
+            let dbuf1 = d.buffer(umem::budget::Account::Descriptor, whole(2048 * sampler_size), vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
             desccheck::set_bases(dbuf0.addr, dbuf1.addr);
             let stage = d.buffer(umem::budget::Account::Staging, STAGE_SIZE, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
             let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -848,7 +856,6 @@ impl VulkanBackend {
                 timeline,
                 serial: 0,
                 frame_ends: std::collections::VecDeque::new(),
-                last_draw_serial: 0,
                 done_serial: 0,
                 inflight: vec![],
                 samplers,
@@ -932,7 +939,7 @@ impl VulkanBackend {
                 zero_buf: None,
                 strides: None,
                 tlas_addrs: None,
-                sentinel: None,
+                slots: None,
                 buffers: HashMap::new(),
                 view_addr: Default::default(),
                 mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
@@ -963,6 +970,7 @@ impl VulkanBackend {
                 gpu_filled: 0,
                 rect: (vk::Pipeline::null(), vk::PipelineLayout::null()),
                 writeback: (vk::Pipeline::null(), vk::PipelineLayout::null()),
+                slot_probe: vk::Pipeline::null(),
                 rect_buf: None,
                 rect_next: 0,
                 heap_samplers: vec![],
@@ -1112,7 +1120,7 @@ impl VulkanBackend {
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, dz.buf, 0, vk::WHOLE_SIZE, 0) })?;
         self.zero_buf = Some(dz);
         // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
-        let st = self.d.buffer(umem::budget::Account::Descriptor, SLOT_STRIDES_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        let st = self.d.buffer(umem::budget::Account::Descriptor, SLOT_STRIDES_BYTES.next_multiple_of(slotstore::BLOCK), vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
         // Pass E: the heap RTAS buffer and its descriptor at set 0 binding 7 (written once; entries in
         // command order by hwrt.rs). Entry 0 is the empty top level once hardware RT makes it.
@@ -1188,7 +1196,9 @@ impl VulkanBackend {
         self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize]
     }
 
-    /// Queues a write the GPU performs in command order (copied from staging before the next op).
+    /// A write of descriptor or stride-table bytes the GPU sees in command order: with direct
+    /// descriptors through the slot store and the next submission's slot update, else copied from
+    /// staging before the next op.
     fn queue_write(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
         if self.direct {
             // An Execute's slots made aside: behind the helper's jobs, in order (`descjob`).
@@ -1206,15 +1216,9 @@ impl VulkanBackend {
                 let (index_slots, in_list) = (self.index_slots, self.cb.is_some());
                 self.note("descriptor bytes written on the renderer while a helper batch is in flight (order lost)", || format!("+{off:#x} len {}; index slots {index_slots}, in a list {in_list}", bytes.len()));
             }
-            let ptr = if buf == self.dbuf0.buf {
-                self.dbuf0.ptr
-            } else if buf == self.dbuf1.buf {
-                self.dbuf1.ptr
-            } else {
-                self.strides.as_ref().filter(|b| b.buf == buf).map_or(std::ptr::null_mut(), |b| b.ptr)
-            };
-            if !ptr.is_null() {
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(off as usize), bytes.len()) };
+            // Into the slot store: the next submission's slot update carries them (slotstore.rs).
+            if let (Some(sel), Some(store)) = (self.sel_of(buf), self.slots.as_ref()) {
+                store.write(sel, off, bytes);
                 return;
             }
         }
@@ -1434,6 +1438,9 @@ impl VulkanBackend {
         umem::inflight::retire(done);
         umem::texpath::completed(done);
         umem::budget::retire(self.d.dev.handle(), done);
+        if let Some(s) = &self.slots {
+            s.retire(done);
+        }
         while self.frame_ends.front().is_some_and(|&(_, s)| s <= done) {
             let (f, _) = self.frame_ends.pop_front().unwrap();
             umem::set_gpu_done_frame(f);
@@ -1502,7 +1509,7 @@ impl VulkanBackend {
                     }
                 }
             }
-            if freed_arena && self.arena.reclaim_empty(&self.d.dev, done) > 0 {
+            if freed_arena && self.arena.reclaim_empty(&self.d.dev) > 0 {
                 self.room_at.0 = self.room_at.0.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(self.room_at.0);
             }
         }
@@ -1835,89 +1842,76 @@ impl VulkanBackend {
         self.lost
     }
 
-    /// Live: moves the descriptor buffers and the stride table to host-visible VRAM and writes
-    /// them from the CPU from now on (`direct`). Their contents so far are copied over. Off with
-    /// Not when precise sync is off (the staged path then serves) or BAR memory is not there.
-    /// Why direct writes are safe: learnings vkback-live-cpu.md (vkd3d-proton's heaps, D3D12's
-    /// rule that descriptors in use stay unchanged).
+    /// Live: descriptors, samplers and stride-table entries are written by the CPU from now on
+    /// (`direct`), into the slot store, and reach the device's buffers with each submission's slot
+    /// update (slotstore.rs, contract C4): at a queue position, never under work in flight. The
+    /// store starts as what the buffers hold now. Not when precise sync is off (the staged path
+    /// then serves).
     pub fn use_direct_descriptors(&mut self) {
         if !self.precise || self.direct {
             return;
         }
-        let made = (|| -> Result<(Buf, Buf, Buf), String> {
-            let u0 = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
-            let u1 = vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST;
-            let us = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        self.wait_gpu();
+        let made = (|| -> Result<slotstore::Store, String> {
             let st = self.strides.as_ref().ok_or("no stride table")?;
-            Ok((self.d.buffer_bar(umem::budget::Account::Descriptor, self.dbuf0.size, u0)?, self.d.buffer_bar(umem::budget::Account::Descriptor, self.dbuf1.size, u1)?, self.d.buffer_bar(umem::budget::Account::Descriptor, st.size, us)?))
+            let bufs = [&self.dbuf0, &self.dbuf1, st];
+            let store = slotstore::Store::new(&self.d, bufs)?;
+            // What the device's buffers hold (the null fill, the views over title memory, the
+            // top-level table's descriptor): read back part by part.
+            const PART: u64 = 32 << 20;
+            let back = match self.d.buffer_readback(umem::budget::Account::Staging, PART, vk::BufferUsageFlags::TRANSFER_DST) {
+                Ok(b) => b,
+                Err(e) => {
+                    store.destroy();
+                    return Err(e);
+                }
+            };
+            let mut read = Ok(());
+            'bufs: for (sel, b) in bufs.iter().enumerate() {
+                let mut done = 0;
+                while done < b.size {
+                    let n = PART.min(b.size - done);
+                    let (src, dst) = (b.buf, back.buf);
+                    read = self.d.one_shot(|cb| unsafe { self.vk.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: done, dst_offset: 0, size: n }]) });
+                    if read.is_err() {
+                        break 'bufs;
+                    }
+                    // SAFETY: the readback buffer is mapped and `PART` bytes; the GPU is idle (`one_shot`).
+                    store.load(sel as u8, done, unsafe { std::slice::from_raw_parts(back.ptr, n as usize) });
+                    done += n;
+                }
+            }
+            self.d.free_buf(back);
+            if let Err(e) = read {
+                store.destroy();
+                return Err(e);
+            }
+            Ok(store)
         })();
-        let (b0, b1, bs) = match made {
-            Ok(x) => x,
+        let store = match made {
+            Ok(s) => std::sync::Arc::new(s),
             Err(e) => {
                 self.note("direct descriptors unavailable (staged writes stay)", || e);
                 return;
             }
         };
-        self.wait_gpu();
-        let st = self.strides.as_ref().unwrap().buf;
-        let pairs = [(self.dbuf0.buf, b0.buf, self.dbuf0.size), (self.dbuf1.buf, b1.buf, self.dbuf1.size), (st, bs.buf, bs.size)];
-        let r = self.d.one_shot(|cb| unsafe {
-            for (src, dst, size) in pairs {
-                self.vk.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }]);
-            }
-        });
-        if let Err(e) = r {
-            self.note("direct descriptors unavailable (staged writes stay)", || e);
-            for b in [b0, b1, bs] {
-                self.d.free_buf(b);
-            }
-            return;
-        }
-        let canary = if desccheck::sentinel_on() {
-            self.sentinel_prepare().map_err(|e| self.note("dbuf0 sentinel not made", || e)).ok()
-        } else {
-            None
-        };
-        let old0 = std::mem::replace(&mut self.dbuf0, b0);
-        let old1 = std::mem::replace(&mut self.dbuf1, b1);
-        let olds = self.strides.replace(bs).unwrap();
-        desccheck::set_bases(self.dbuf0.addr, self.dbuf1.addr);
-        // Staged writes not flushed yet name the old buffers, which go now: they land in the new
-        // ones (host-visible), in queue order. Without this they were copied into freed buffers at
-        // the next op (a RADV segfault in vkCmdCopyBuffer, flatimpl 2026-11-29: the views over title
-        // memory are written at setup, before this switch) and were missing from the new heap.
+        self.slots = Some(store.clone());
+        // Staged writes not flushed yet go into the store, in their order: the first slot update
+        // carries them (before the switch they were copied at the next op's epoch).
         for w in std::mem::take(&mut self.pending) {
-            let ptr = if w.buf == old0.buf {
-                self.dbuf0.ptr
-            } else if w.buf == old1.buf {
-                self.dbuf1.ptr
-            } else if w.buf == olds.buf {
-                self.strides.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr)
-            } else {
-                std::ptr::null_mut()
-            };
-            if ptr.is_null() {
-                self.fail("staged descriptor write to a buffer the direct switch does not know (dropped)", || format!("+{:#x} len {}", w.off, w.len));
-                continue;
-            }
-            // SAFETY: the new buffers are host-mapped and as large as the old ones; the GPU is idle
-            // (`wait_gpu` above) and no command names them yet.
-            unsafe { std::ptr::copy_nonoverlapping(w.data.as_ptr(), ptr.add(w.off as usize), w.len as usize) };
-        }
-        match canary {
-            Some(c) => {
-                self.sentinel = Some((old0, c));
-                self.d.free_buf(old1);
-                self.d.free_buf(olds);
-            }
-            None => {
-                for b in [old0, old1, olds] {
-                    self.d.free_buf(b);
-                }
+            match self.sel_of(w.buf) {
+                Some(sel) => store.write(sel, w.off, &w.data[..w.len as usize]),
+                None => self.fail("staged descriptor write to a buffer the direct switch does not know (dropped)", || format!("+{:#x} len {}", w.off, w.len)),
             }
         }
         self.direct = true;
         self.desc_ctx_reset();
+    }
+
+    /// The slot store's line for the stats (updates, blocks, staging; slotstore.rs). None without
+    /// direct descriptors.
+    pub fn slot_updates_report(&self) -> Option<String> {
+        self.slots.as_ref().map(|s| s.report())
     }
 
     /// The CPU time profile (`pf`) so far by label: (seconds, count).
@@ -3177,7 +3171,6 @@ impl Backend for VulkanBackend {
             eprintln!("[submit] lists {:x?}", lists);
         }
         self.bump_serial();
-        self.last_draw_serial = self.serial;
         // The authority of the copies (texwatch.rs): fills recorded from now on run after these lists.
         self.texw.submitted();
         let cpu_open = !self.texw.cpu_open.is_empty();
@@ -3194,6 +3187,10 @@ impl Backend for VulkanBackend {
             let t0 = crate::tick::Tick::now();
             let mut real = cbs.clone();
             tape::resolve(&mut real, tapes.as_slice());
+            // The submission begins with its slot update (slotstore.rs).
+            if let Some(cb) = self.slot_update_cb(self.serial) {
+                real.insert(0, cb);
+            }
             let r = self.d.submit(&real, Some((self.timeline, self.serial)), vk::Fence::null());
             self.pf("rec: vkQueueSubmit", t0);
             r
@@ -3205,7 +3202,6 @@ impl Backend for VulkanBackend {
             // The timeline never reaches a serial that was not submitted: queue signals take the
             // last one submitted, so the title's fences still move (with nothing drawn).
             self.serial -= 1;
-            self.last_draw_serial = self.last_draw_serial.min(self.serial);
             return;
         }
         self.vk.ledger.submitted(&cbs, self.serial);
@@ -3320,9 +3316,9 @@ impl Drop for VulkanBackend {
                 self.d.free_buf(b);
             }
             self.d.free_buf(std::mem::replace(&mut self.dbuf0, Buf { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: 0, addr: 0 }));
-            if let Some((old0, canary)) = self.sentinel.take() {
-                self.d.free_buf(old0);
-                self.d.free_buf(canary);
+            // (No thread uses the store now: the helper joined, the submissions drained, the GPU idle.)
+            if let Some(s) = self.slots.take() {
+                s.destroy();
             }
             if let Some(m) = &self.d.keep {
                 m.set_reader_timeline(vk::Semaphore::null());
@@ -3339,6 +3335,7 @@ impl Drop for VulkanBackend {
             if let Some(b) = self.scratch.take() {
                 self.d.free_buf(b);
             }
+            self.d.dev.destroy_pipeline(self.slot_probe, None);
             self.d.dev.destroy_pipeline_layout(self.pipe_layout, None);
             for l in self.set_layouts {
                 self.d.dev.destroy_descriptor_set_layout(l, None);

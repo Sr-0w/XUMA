@@ -25,7 +25,7 @@ impl VulkanBackend {
                 if let Some(&(address, bytes, ..)) = self.in_place.get(&img.image) {
                     umem::texpath::range(id, address, bytes, true);
                 }
-                self.tex_in_place += 1; self.arena.made(img.image, self.last_draw_serial);
+                self.tex_in_place += 1;
                 return Ok(img);
             }
             // Declined because its pages change after the renderer's position: the copy made below
@@ -105,7 +105,7 @@ impl VulkanBackend {
             // the Img and goes back to the arena with the image.
             let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
             let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
-            let sub = if self.live { ty.and_then(|ty| self.arena_memory(image, ty, req)) } else { None };
+            let sub = if self.live { ty.and_then(|ty| self.arena_memory(ty, req)) } else { None };
             let mem = match sub {
                 Some((m, off, piece)) => {
                     let tb = crate::tick::Tick::now();
@@ -118,7 +118,7 @@ impl VulkanBackend {
                     vk::DeviceMemory::null()
                 }
                 None => {
-                    let mem = self.own_memory(req, image)?;
+                    let mem = self.own_memory(req)?;
                     self.d.dev.bind_image_memory(image, mem, 0).map_err(|e| e.to_string())?;
                     mem
                 }

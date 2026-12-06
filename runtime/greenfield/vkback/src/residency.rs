@@ -105,7 +105,7 @@ impl VulkanBackend {
         if self.room_at.0.elapsed().as_millis() < 100 {
             return self.room_at.1;
         }
-        self.arena.reclaim_empty(&self.d.dev, self.completed_serial());
+        self.arena.reclaim_empty(&self.d.dev);
         let room = self.over_line().is_none_or(|(v, g, _)| v < 0 && g < 0);
         // Room again: the refused slots are forgotten in Live's slot cache and written again from
         // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
@@ -128,7 +128,7 @@ impl VulkanBackend {
     /// They are retired once the GPU is past them and made again from title memory when a slot or
     /// a copy names them (`ensure_image`). `VKB_TEXTURE_SWEEP=0`: none go.
     pub(crate) fn let_go_idle(&mut self) {
-        if self.arena.reclaim_empty(&self.d.dev, self.completed_serial()) > 0 {
+        if self.arena.reclaim_empty(&self.d.dev) > 0 {
             self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
         }
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -262,7 +262,6 @@ impl VulkanBackend {
         // call is on the renderer thread (the submission thread only submits), as the trim needs.
         if self.pool_trimmed.elapsed() >= std::time::Duration::from_millis(TRIM_MS.get()) {
             self.pool_trimmed = std::time::Instant::now();
-            self.sentinel_check();
             // Once a second in the latency trace: the pool's command buffers (made fresh, reused,
             // freed into the pool since the last line; recording, pending, kept, on the free list).
             let st = self.vk.ledger.take_stats();

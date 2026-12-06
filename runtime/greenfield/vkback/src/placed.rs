@@ -102,14 +102,6 @@ impl VulkanBackend {
     pub(crate) fn show_image(&mut self, index: u32, image: Option<vk::Image>) {
         use vk::Handle;
         let i = index as usize;
-        // Bind log (device-loss study): which serials were in flight when a slot came to show an
-        // image made while earlier batches may run, on the clock of the address-binding report
-        // (devlost-3, H1 vs H2). Only those: a line for every slot write (~560k/s) cost the renderer
-        // 4.1 of every 5 s (devlost3 d1/h2 against v1).
-        if umem::bindlog_on() && image.is_some_and(|m| self.arena.is_fresh(m)) {
-            let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-            umem::bindlog_line(format_args!("slot {index} img={:#x} serial={} done={done}", image.map_or(0, |m| m.as_raw()), self.serial));
-        }
         if self.shown.0.len() <= i {
             if image.is_none() {
                 return;

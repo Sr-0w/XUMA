@@ -8,8 +8,8 @@
 //!   sometimes maps it back soon at the same place (5b6d24c76, boxon-gpu-vk resource.rs
 //!   `streamed_out_candidate`, `STREAMED_OUT_IDLE_MS` = 6 s). A copy whose first page has been unmapped for
 //!   [`GONE_MS`] goes whatever the card's use: unnamed ones as `let_go_idle` lets go (made again from title
-//!   memory if a slot names them later), and named ones too: their slots read null (vkback's neutral, as
-//!   `hold_new`) and are written again from title memory by the slot retries (`slotwrite::Exit::Retry`'s
+//!   memory if a slot names them later), and named ones too: their slots read null (vkback's neutral descriptor)
+//!   and are written again from title memory by the slot retries (`slotwrite::Exit::Retry`'s
 //!   backoff), which make the image again once its memory is back. A freed or decommitted range is unmapped
 //!   for umem too, so the same test covers it. Remapped or overwritten memory is the texture watch's refill.
 //!
