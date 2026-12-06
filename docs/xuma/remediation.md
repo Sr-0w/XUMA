@@ -38,6 +38,18 @@ first (fails today, passes after).
 | C9-9 | Conservative marks made exact with the reflection; dead lag path removed; dropped draws after 60 s rule-32 | P3-J | after C9-3 |
 | C9-10 | Descriptor content at queue positions: slot scopes inside a submission where a derived descriptor's bytes change after an op was recorded (c9-queue-order.md section 6); measured: 34,501 same-Execute rewrites by the descriptor helper in vk196, device lost on a read at title address 0 | P1-C (renderer side), vk196 device loss, likely the title crashes | serial recording done 54d26b5a (test c9_a_slot_changed_inside_an_execute... fails before, passes after); parallel recording (`VKB_LIST_THREADS` > 1) runs a list's slot reads before recording it and cannot place a change inside a list: runs use `VKB_LIST_THREADS=1` until the parallel path carries call positions (its rework is pass H work); first game run vk198 |
 
+## DirectStorage (audit dstorage-integration-audit.md, plan approved 2026-12-06)
+
+Part of the closure, after C9: DS-0 evidence (ledger identity at Submit and at the write for every
+destination, committed memory included; cross-queue overlaps rule-32; page-list C8 report from the
+pages written; the 1,076 cases against today's decoder), DS-1 lifetimes (`HeldFile`, status use
+count on close), DS-2 destination leases in the ledger, cross-queue order by physical identity,
+pending page-mapping copies as dependencies, no polls or self-submission (P1-6), DS-3 one completion
+sequencer (status, fence, event after the C8 report; error record and event), DS-4 cancellation and
+API surface. Later: DS-5 BCPack (decoder, BC2 constants, conformance cases evaluated separately,
+reused where relevant and allowed; no proprietary binaries, nothing copied from the title or SDK),
+DS-6 stages and latency; a XUMA DirectStorage-for-Windows backend stays possible.
+
 ## Step 1 design: the ledger as the only writer
 
 **Today** (audit P0-1): a title mapping call is decided from xmem's `Physical` (view runs and the

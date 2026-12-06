@@ -629,3 +629,18 @@ Not in the plan: the Windows bridge, the decoded cache, the pager replacement, p
   identity of "CNF"; whether the expected hashes of the cases really come from the stated oracle.
 * Whether the `larp` fork's wider destination index reflects a fault its authors measured or a
   precaution.
+
+## Lead decisions (2026-12-06)
+
+* The integration plan is **approved**. Steps 0-4 (evidence, lifetimes, destination leases in the
+  ledger with cross-queue order by physical identity, one completion sequencer, cancellation and
+  API surface) are part of XUMA's architectural closure; they start **after C9 is finished**.
+* **BCPack** (step 5): the DMCA takedowns of the cited upstream repositories are not by themselves a
+  reason to set their contributions aside. The decoder changes, the BC2 constants and the 1,076
+  conformance cases are evaluated **separately**: each is reused when it is technically relevant and
+  its licence and rights allow it, rather than written again. Excluded in every case: proprietary
+  binaries, and code copied directly from the title or from the console SDK.
+* **DirectStorage for Windows**: the option of using it later through **our own backend** is kept
+  (Darner's raw-read bridge is not taken; a XUMA backend would sit under the same contracts: leases,
+  order, C8 report before status, no silent fallback).
+* Priority unchanged: structural correctness, fidelity, stability, performance.
