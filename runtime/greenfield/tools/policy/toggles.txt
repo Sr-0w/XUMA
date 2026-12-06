@@ -53,7 +53,6 @@ VKB_NO_PIPELINE_CACHE  debug
 VKB_NO_RTBUILD         ab     vk-replay only: drop the ray-tracing structure builder (recordings use the recording arena, where the builder does not work yet; remove when replays run the builder)
 VKB_PEEK               debug
 VKB_POOL_TRIM_MS       debug runtime  command pool trim interval in ms; 0 = every retire (stress repro of the m2 device loss, residency.rs)
-VKB_DBUF0_SENTINEL     debug  1 = keep the old resource descriptor buffer after the move to BAR, storage bindings -> a canary checked once a second (m2 device-loss test, desccheck.rs)
 VKB_LIST_THREADS       tune runtime   threads that translate closed command lists into tapes at Execute; 1 = serial on the renderer (live/execpar.rs)
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
@@ -74,7 +73,6 @@ VKB_STATS              debug  pipeline statistics query
 VKB_SYNC               ab     global / title-all instead of precise sync (sync-bug bisect)
 VKB_SYNC_OPS           debug  submit and wait per op: the only way to pin a hang
 VKB_TEST_SHADER        debug  vk-replay
-VKB_TEXTURE_ROOM       ab     texture budget (texture code)
 VKB_GTT_BUDGET_GB      ab     caps the GTT budget the texture line reads (streaming A/B)
 UMEM_BIND_COALESCE     ab runtime     0 = flush instead of replacing a pending bind of the same range (umem binds.rs)
 UMEM_BIND_MERGE        ab runtime     0 = one SparseMemoryBind per queued piece instead of merging adjacent ones (umem binds.rs)
@@ -83,7 +81,6 @@ UMEM_LAZY_UNBIND_MS    tune   how long an unviewed range may stay bound on the G
 UMEM_STRICT            debug  1 = umem takes no shortcut that hides GPU faults: forces UMEM_LAZY_UNBIND off (umem binds.rs, title-waits row 6s4)
 VKB_FAULT_SITES        debug  time and fault counts of the renderer's reads of its own memory (selfread.rs)
 VKB_CLEAR_CONVERT      ab     0 = clear integer targets with float bits instead of vkd3d per-format values (sentinel A/B)
-VKB_TEXTURE_SWEEP      ab     texture sweep (texture code)
 VKB_TEX_LAZY           ab     vk-replay
 VKB_TEX_POLL           ab     texture polling (texture code)
 VKB_TITLE_KIND         ab     title memory kind in the replay (+11% in GTT, one run)
@@ -188,3 +185,4 @@ BOXON_WAVE_LOCAL                       gpu
 BOXON_WAVE_OWN_BITS                    gpu
 BOXON_WAVE_WIDE                        gpu
 BOXON_WRITE_SITES                      gpu
+XUMA_VRAM_CAP_MB       debug  cuts the VRAM limit of the budget below the device's (a run at a smaller budget: the reclaimer at work; residency.rs `budget_caps`)

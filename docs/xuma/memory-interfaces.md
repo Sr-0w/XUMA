@@ -112,6 +112,20 @@ One account for all GPU-visible memory XUMA holds, tagged by owner:
   objects and fragmentation (free bytes in partly used units, pushed by their owners with
   `note_fragments`: umem chunks and homes `Memory::note_budget_fragments`, vkback arena, hwrt heaps).
 
+### 5, enforcement (remediation step 4, 2026-12-06, audit P1-11)
+* The books are the one source of limits: `Accounts::room(kind)`, `fits_type(bytes, type)`,
+  `held_on(kind)`; `set_cap(kind, bytes)` cuts a heap's limit below the device's budget (tests,
+  `XUMA_VRAM_CAP_MB`, `VKB_GTT_BUDGET_GB`).
+* Whoever can make room asks before it allocates and evicts first: vkback's reclaimer
+  (`residency.rs`: `keep_reserve` before the limit at each present, `reclaim` at the limit with a
+  wait for the GPU; copies of title textures no slot shows, whole blocks first). What it evicted
+  is noted with `note_reclaim` and reported on the budget line.
+* `allocate_memory` is unchanged for the callers that cannot evict (umem's chunks on the title's
+  threads, hwrt's heaps, the arena's maker thread, which is only asked ahead while the block
+  fits): past a limit they overrun, said aloud. vkback's own lines (`over_line`,
+  `room_for_textures`) and the refusal that showed a null slot are deleted
+  (docs/xuma/step4-slots-budget.md).
+
 ## 6. What the lead agent provides next (M2/M3), which 4 and 5 will use
 * `seq -> submission` mapping (stream positions), so invalidations and releases happen at the right
   position, not at "the next recording".

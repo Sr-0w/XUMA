@@ -59,8 +59,6 @@ pub(crate) enum Exit {
     Retry,
     /// Not written; the words leave the cache now, so the next read of the slot writes.
     Uncached,
-    /// Null, and another mechanism named here uncaches and writes it again.
-    Own(&'static str),
 }
 
 /// What an exit asks for (`VulkanBackend::slot_exit`).
@@ -72,8 +70,6 @@ pub(crate) enum After {
     Retry,
     /// The words leave the cache now.
     Uncache,
-    /// Left to the mechanism the exit names.
-    Other,
 }
 
 impl Exit {
@@ -82,7 +78,6 @@ impl Exit {
             Exit::Written | Exit::Final(_) => After::Keep,
             Exit::Retry => After::Retry,
             Exit::Uncached => After::Uncache,
-            Exit::Own(_) => After::Other,
         }
     }
 }
@@ -452,21 +447,16 @@ impl VulkanBackend {
                         self.write_null_slot(index);
                         return Exit::Retry;
                     }
-                    // Past the card's line: GTT memory (`texture_place`); past GTT's line too, the slot
-                    // reads nothing until there is room (`retry_slots`). No budget of images made per
-                    // present: a slot the title wrote shows its texture at once (vk165: 182,005 slots
-                    // paced at 256 images or 4 ms per present were drawn null for 2.5 s median, up
-                    // to 14 s, at scene changes, though their textures were whole: black materials).
-                    let tp = crate::tick::Tick::now();
-                    let refused = rd.flags & 7 == 0 && address != 0 && self.index_slots && self.texture_place() == crate::srclife::Place::None;
-                    self.pf("be:   placed: texture_place (VRAM/GTT lines, budget queries)", tp);
-                    if refused {
-                        self.let_go.1 += 1;
-                        self.lazy.insert(id, (rd, frame::texture::TexKey::Placed { address, desc: *r }));
-                        self.note("texture refused (VRAM budget)", || format!("placed {address:#x} {}x{}", rd.width, rd.height));
-                        self.write_null_slot(index);
-                        self.refused_slots.insert(v.addr);
-                        return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
+                    // Where it is made, by the budget's room (`texture_place`: the card, or the PC's
+                    // memory when the card has no room and nothing to evict). Never refused: a slot
+                    // the title wrote shows its texture at once, memory short or not (audit P1-11:
+                    // until 2026-12-06 it read null past both lines until a later poll found room;
+                    // vk165: 182,005 slots paced at 256 images or 4 ms per present were drawn null
+                    // for 2.5 s median, up to 14 s, though their textures were whole).
+                    if rd.flags & 7 == 0 && address != 0 {
+                        let tp = crate::tick::Tick::now();
+                        self.texture_place();
+                        self.pf("be:   placed: texture_place (the budget's room)", tp);
                     }
                     self.lazy.remove(&id);
                     let t1 = crate::tick::Tick::now();
@@ -511,19 +501,11 @@ impl VulkanBackend {
         };
         let binding = if srv { 0 } else { 1 };
         if resource != 0 && !self.images.contains_key(&resource) && self.lazy.contains_key(&resource) {
-            match self.ensure_image_or(resource, !self.index_slots) {
-                residency::Ensured::Made => {}
-                residency::Ensured::NoRoom => {
-                    self.write_null_slot(index);
-                    self.refused_slots.insert(v.addr);
-                    return Exit::Own("refused_slots: uncached and written again when there is room (room_for_textures)");
-                }
-                // Not for want of room: `refused_slots` waits for room to come back, which it
-                // may never have lacked (noted in `ensure_image_or`).
-                residency::Ensured::Failed => {
-                    self.write_null_slot(index);
-                    return Exit::Retry;
-                }
+            // A texture let go is made again now, whatever the room (the reclaimer makes it,
+            // residency.rs); a creation that failed is tried again (noted in `ensure_image_or`).
+            if self.ensure_image_or(resource) == residency::Ensured::Failed {
+                self.write_null_slot(index);
+                return Exit::Retry;
             }
         }
         let r = if resource == 0 {
@@ -986,7 +968,7 @@ impl VulkanBackend {
                 return;
             }
             After::Uncache => self.uncache.push(addr),
-            After::Keep | After::Other => {}
+            After::Keep => {}
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
         if !self.slot_retry.is_empty() {
@@ -1132,7 +1114,6 @@ mod tests {
         assert_eq!(Exit::Final("the words name no buffer").after(), After::Keep);
         assert_eq!(Exit::Retry.after(), After::Retry);
         assert_eq!(Exit::Uncached.after(), After::Uncache);
-        assert_eq!(Exit::Own("refused_slots").after(), After::Other);
     }
 
     /// The body of `write_slot`'s closure, from this file's own text.
@@ -1162,11 +1143,10 @@ mod tests {
                 assert!(exit_follows, "write_slot line {}: a slot nulled without an exit named after it", i + 1);
             }
             assert!(!code.contains("self.uncache.push"), "write_slot line {}: uncache through Exit::Uncached, not by hand", i + 1);
-            for kind in ["Exit::Final(\"", "Exit::Own(\""] {
-                if let Some(at) = code.find(kind) {
-                    let reason = code[at + kind.len()..].split('"').next().unwrap_or("");
-                    assert!(reason.len() >= 20, "write_slot line {}: {kind} needs its reason: {l}", i + 1);
-                }
+            let kind = "Exit::Final(\"";
+            if let Some(at) = code.find(kind) {
+                let reason = code[at + kind.len()..].split('"').next().unwrap_or("");
+                assert!(reason.len() >= 20, "write_slot line {}: {kind} needs its reason: {l}", i + 1);
             }
         }
         // The exits known on 2026-11-28; a new one is added here on purpose. 31 with the two
@@ -1176,7 +1156,8 @@ mod tests {
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
         // 36 with pass B's bisection exit (`VKB_DIRECT_NULL`: an entry descriptor left null).
         // 35 without `hold_new`'s (2026-12-06: slots change with a submission's slot update, slotstore.rs).
-        assert_eq!(returns, 35, "write_slot's returns changed: name the new exit and update this count");
+        // 33 without the two refusals for want of room (2026-12-06: the budget's reclaimer makes room, residency.rs).
+        assert_eq!(returns, 33, "write_slot's returns changed: name the new exit and update this count");
         assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
     }
 }

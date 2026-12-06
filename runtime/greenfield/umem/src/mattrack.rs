@@ -197,8 +197,6 @@ pub enum Slot {
     NotAView,
     /// Null for a cause that can pass, written again at a later present (`Exit::Retry`).
     Retry,
-    /// Null: the texture was refused for want of room (`refused_slots`).
-    Refused,
     /// Null: the image the slot showed went after its write (superseded, let go, replaced, its
     /// pages remapped), and the slot has not been written again.
     Dropped,
@@ -210,7 +208,7 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 12] = [Slot::Unknown, Slot::Texture, Slot::Image, Slot::Buffer, Slot::NullBuffer, Slot::NullView, Slot::NotAView, Slot::Retry, Slot::Refused, Slot::Dropped, Slot::Final, Slot::Uncached];
+    pub const ALL: [Slot; 11] = [Slot::Unknown, Slot::Texture, Slot::Image, Slot::Buffer, Slot::NullBuffer, Slot::NullView, Slot::NotAView, Slot::Retry, Slot::Dropped, Slot::Final, Slot::Uncached];
 
     pub fn from_code(c: u8) -> Slot {
         Slot::ALL.get(c as usize).copied().unwrap_or(Slot::Unknown)
@@ -226,7 +224,6 @@ impl Slot {
             Slot::NullView => "null view (the title's)",
             Slot::NotAView => "not a descriptor (the title's bytes)",
             Slot::Retry => "retry owed",
-            Slot::Refused => "refused (room)",
             Slot::Dropped => "dropped, not written again",
             Slot::Final => "final (no view from these words)",
             Slot::Uncached => "write refused",
@@ -236,7 +233,7 @@ impl Slot {
     /// Null because of the renderer (or not explained): the only states the classifier counts as a
     /// null slot.
     pub fn renderer_null(self) -> bool {
-        matches!(self, Slot::Unknown | Slot::Retry | Slot::Refused | Slot::Dropped | Slot::Final | Slot::Uncached)
+        matches!(self, Slot::Unknown | Slot::Retry | Slot::Dropped | Slot::Final | Slot::Uncached)
     }
 }
 

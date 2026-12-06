@@ -167,7 +167,7 @@ pub struct LiveStats {
     pub targets_unresolved: u64,
     pub textures_uploaded: u64,
     pub textures_empty: u64,
-    /// Slots written again after a texture-room refusal (`VulkanBackend::retry_slots`).
+    /// Slots written again from title memory at an Execute (`VulkanBackend::retry_slots`).
     pub slots_retried: u64,
 }
 

@@ -90,7 +90,10 @@ impl Maker {
             .spawn(move || {
                 for ty in asked {
                     let _tag = umem::memreport::tag("vkback arena block");
-                    let m = umem::budget::allocate_memory(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy).ok();
+                    // A block ahead: no work needs it yet, so it is made only within the limit
+                    // as the books read it now (`allocate_memory_within`); over it, none is made
+                    // and the image that needs memory takes the reclaimer's path at its `alloc`.
+                    let m = umem::budget::allocate_memory_within(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy).ok().flatten();
                     if done.send((ty, m)).is_err() {
                         if let Some(m) = m {
                             umem::budget::free_memory(&dev, m);
@@ -142,6 +145,9 @@ pub enum Got {
     Piece(vk::DeviceMemory, u64, Piece),
     /// Too large for a block, or no block could be had: memory of its own.
     Own,
+    /// No block has room and a new one may not be made (`grow` false: it would pass the budget):
+    /// the caller makes room (`VulkanBackend::reclaim`) and asks again.
+    Full,
 }
 
 /// First fit in `free` for `size` bytes at `align`; the offset, taken out of `free` (and its length
@@ -204,7 +210,12 @@ impl Arena {
     /// once (devlost3/bt1, devlost-3.md). Slots now change only with a submission's slot update
     /// (slotstore.rs): the first work that can reach an image is submitted after the image, its
     /// memory and its block were made. The rule and its wait are gone with the in-place writes.
-    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, req: vk::MemoryRequirements) -> Got {
+    ///
+    /// `grow`: a new block may be made (it stays within the budget, or the caller found nothing
+    /// to evict and the image is needed: the books then say the overrun aloud). `ahead`: the next
+    /// block may be asked of the maker (made only within the limit when it is made:
+    /// `budget::allocate_memory_within`).
+    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, req: vk::MemoryRequirements, grow: bool, ahead: bool) -> Got {
         if req.size > block() / 4 {
             return Got::Own;
         }
@@ -224,9 +235,13 @@ impl Arena {
         let mut got = fit(&mut self.blocks);
         if got.is_none() {
             // The block asked ahead, if any (waited for rather than a second one made here), else a new one.
-            let made = (self.pending.contains(&ty) && self.adopt(Some(ty))) || self.new_block(dev, ty);
-            if !made {
-                return Got::Own;
+            if !(self.pending.contains(&ty) && self.adopt(Some(ty))) {
+                if !grow {
+                    return Got::Full;
+                }
+                if !self.new_block(dev, ty) {
+                    return Got::Own;
+                }
             }
             got = fit(&mut self.blocks);
         }
@@ -238,15 +253,15 @@ impl Arena {
         let max_spares = if burst { 2 } else { 1 };
         let empty_spares = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.free.get(&0) == Some(&block())).count();
         let pending_spares = self.pending.iter().filter(|&&t| t == ty).count();
-        if room < block() * 3 / 4 && empty_spares + pending_spares < max_spares {
+        if ahead && room < block() * 3 / 4 && empty_spares + pending_spares < max_spares {
             if self.maker.is_none() {
                 self.maker = Maker::start(dev);
             }
             match &self.maker {
                 Some(mk) if mk.ask.send(ty).is_ok() => self.pending.push(ty),
-                // No thread (spawn failed): made here, as before the maker.
+                // No thread (spawn failed): made here, within the limit as the maker does.
                 _ => {
-                    self.new_block(dev, ty);
+                    self.new_block_ahead(dev, ty);
                 }
             }
         }
@@ -310,6 +325,14 @@ impl Arena {
         true
     }
 
+    /// A block ahead of its use, made here (no maker thread): within the limit or not at all.
+    fn new_block_ahead(&mut self, dev: &ash::Device, ty: u32) {
+        let _tag = umem::memreport::tag("vkback arena block");
+        if let Ok(Some(memory)) = umem::budget::allocate_memory_within(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy) {
+            self.push_block(memory, ty);
+        }
+    }
+
     pub fn free(&mut self, p: Piece) {
         if let Some(b) = self.blocks.get_mut(p.0).filter(|b| b.memory != vk::DeviceMemory::null()) {
             give_counted(&mut b.free, &mut Some(&mut b.sizes), p.1, p.2);
@@ -317,14 +340,21 @@ impl Arena {
     }
 
     /// Frees excess empty blocks, keeping at most 1 per memory type (or 2 if a block of that type
-    /// was allocated within the last 2 s). A block is empty once every image in it was freed,
+    /// was allocated within the last 2 s); with `spares` false none is kept (the budget's
+    /// reclaimer: memory is short). A block is empty once every image in it was freed,
     /// which the timeline decides (`retire`): nothing submitted reads it. Tombstones freed slots so
     /// existing `Piece.0` indices remain stable. Returns how many blocks were freed.
-    pub fn reclaim_empty(&mut self, dev: &ash::Device) -> usize {
-        self.reclaim_empty_with(|m| umem::budget::free_memory(dev, m))
+    pub fn reclaim_empty(&mut self, dev: &ash::Device, spares: bool) -> usize {
+        self.reclaim_empty_with(spares, |m| umem::budget::free_memory(dev, m))
     }
 
-    fn reclaim_empty_with(&mut self, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
+    /// The memory type of block `block` and the bytes in use in it (None: no such block).
+    pub fn block_use(&self, block: usize) -> Option<(u32, u64)> {
+        let b = self.blocks.get(block).filter(|b| b.memory != vk::DeviceMemory::null())?;
+        Some((b.ty, self::block() - b.free.values().sum::<u64>()))
+    }
+
+    fn reclaim_empty_with(&mut self, spares: bool, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
         let blk = block();
         let mut kept: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut freed = 0usize;
@@ -332,7 +362,9 @@ impl Arena {
             if b.memory == vk::DeviceMemory::null() || b.free.get(&0) != Some(&blk) {
                 continue;
             }
-            let max_keep = if self.last_new_block.get(&b.ty).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+            let max_keep = if !spares {
+                0
+            } else if self.last_new_block.get(&b.ty).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
                 2
             } else {
                 1
@@ -443,7 +475,14 @@ impl Ring {
 
 impl crate::VulkanBackend {
     /// Device-local memory of its own for an image (images too large for a block, depth twins).
+    /// Past the budget the reclaimer makes room first (`reclaim`); an allocation that still passes
+    /// the limit is the books' overrun (rule 32).
     pub(crate) fn own_memory(&mut self, req: vk::MemoryRequirements) -> Result<vk::DeviceMemory, String> {
+        if let Some(ty) = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            if !self.budget_fits(req.size, ty) {
+                self.reclaim(req.size, ty, false);
+            }
+        }
         let t0 = crate::tick::Tick::now();
         let mem = {
             let _tag = umem::memreport::tag_default("vkback image own memory");
@@ -476,25 +515,37 @@ impl crate::VulkanBackend {
     }
 
     /// Image memory from the arena (`arena::Arena::alloc`). `None`: memory of its own.
+    ///
+    /// The budget (audit P1-11): a new block is made only while it stays within the heap's limit
+    /// (the books, `umem::budget`). Past it the reclaimer makes room (`reclaim`: copies no slot
+    /// shows are evicted, the GPU waited for, their pieces and empty blocks freed) and the fit is
+    /// tried again; when nothing is left to evict the block is made all the same, because the
+    /// image is needed, and the books say the overrun aloud (rule 32).
     pub(crate) fn arena_memory(&mut self, ty: u32, req: vk::MemoryRequirements) -> Option<(vk::DeviceMemory, u64, Piece)> {
-        // Split for the frame flight recorder (frec): a block made here is a 256 MiB vkAllocateMemory
-        // (GTT blocks are cleared by the CPU in the kernel) or the wait for the maker's, the rest is the
-        // first fit (and asking the maker ahead).
-        self.arena.take_made();
-        let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
-        let got = self.arena.alloc(&self.d.dev, ty, req);
-        if self.arena.blocks() > n0 {
-            let vram = self.device_local(ty);
-            if vram {
-                self.room_at.0 = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut grow = None;
+        loop {
+            // Split for the frame flight recorder (frec): a block made here is a 256 MiB vkAllocateMemory
+            // (GTT blocks are cleared by the CPU in the kernel) or the wait for the maker's, the rest is the
+            // first fit (and asking the maker ahead).
+            self.arena.take_made();
+            let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
+            let may = grow.unwrap_or_else(|| self.budget_fits(block(), ty));
+            let ahead = grow.is_none() && may && self.budget_fits(2 * block(), ty);
+            let got = self.arena.alloc(&self.d.dev, ty, req, may, ahead);
+            if self.arena.blocks() > n0 {
+                self.pf(if self.device_local(ty) { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
+            } else {
+                self.pf("img:    of which the arena's first fit", t0);
             }
-            self.pf(if vram { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
-        } else {
-            self.pf("img:    of which the arena's first fit", t0);
-        }
-        match got {
-            Got::Piece(m, off, piece) => Some((m, off, piece)),
-            Got::Own => None,
+            match got {
+                Got::Piece(m, off, piece) => return Some((m, off, piece)),
+                Got::Own => return None,
+                Got::Full => {
+                    if !self.reclaim(req.size, ty, true) {
+                        grow = Some(true);
+                    }
+                }
+            }
         }
     }
 }
@@ -592,7 +643,7 @@ mod tests {
         };
         let piece = (1usize, off, 4096u64);
         let mut freed = Vec::new();
-        assert_eq!(a.reclaim_empty_with(|m| freed.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(true, |m| freed.push(m)), 1);
         // Keeps block 0 (1 spare), tombstones block 2.
         assert_eq!(freed, vec![m3]);
         assert_eq!(a.blocks(), 2);
@@ -607,8 +658,12 @@ mod tests {
         assert_eq!(a.blocks[1].free.get(&0), Some(&block()));
         // Now all 3 blocks are empty; during active burst (<2s) 2 spares are kept, 1 is freed.
         let mut freed_burst = Vec::new();
-        assert_eq!(a.reclaim_empty_with(|m| freed_burst.push(m)), 1);
+        assert_eq!(a.reclaim_empty_with(true, |m| freed_burst.push(m)), 1);
         assert_eq!(a.blocks(), 2);
         assert_eq!(freed_burst, vec![m4]);
+        // Memory short (the budget's reclaimer): no spare is kept.
+        assert_eq!(a.block_use(1), Some((0, 0)));
+        assert_eq!(a.reclaim_empty_with(false, |_| {}), 2);
+        assert_eq!(a.blocks(), 0);
     }
 }

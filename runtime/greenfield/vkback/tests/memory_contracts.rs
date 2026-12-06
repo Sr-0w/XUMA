@@ -416,6 +416,9 @@ fn rig() -> Rig {
     // SAFETY: no other thread of this process reads the environment now (the GPU tests' lock is
     // held and no backend, with its threads, exists yet).
     unsafe { std::env::set_var("VKB_NO_PIPELINE_CACHE", "1") };
+    // Image arena blocks of 4 MiB (the renderer's own switch; 256 MiB in a run): the budget tests
+    // fill and empty whole blocks with a few megabytes of textures.
+    unsafe { std::env::set_var("VKB_ARENA_BLOCK_MB", "4") };
     // The device as the renderer needs it (descriptor buffers and the rest: `full_features`).
     let cfg = Config { chunk_size: 16 * MIB, vram_headroom: 256 * MIB, full_features: true, log: Arc::new(|s| println!("    [log] {s}")), ..Default::default() };
     let mem = Arc::new(Memory::new(cfg).expect("Memory::new"));
@@ -483,6 +486,16 @@ impl Rig {
         self.textures.lock().unwrap().insert(id, (desc, address as u64));
         let seq = self.event();
         let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
+        self.be().create_object(&Object { id, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
+    }
+
+    /// A texture of `side` x `side` RGBA8 texels and `layers` layers the title only reads, its
+    /// memory at `address` (more than one layer: always a copy).
+    fn texture_sized(&mut self, id: u64, address: usize, side: u32, layers: u16) {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(side), height: side, depth_or_array: layers, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags: 0 };
+        self.textures.lock().unwrap().insert(id, (desc, address as u64));
+        let seq = self.event();
+        let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: u64::from(side) * u64::from(side) * 4 * u64::from(layers), size_is_estimate: false, heap: None };
         self.be().create_object(&Object { id, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
     }
 
@@ -1722,6 +1735,218 @@ fn c4_a_large_slot_update_reaches_every_slot_at_its_submission() {
         assert_eq!(got[n], (in_e1, PROBE_RAN), "C4: slot {i} in the first Execute (written with {N} slots, read while the next Execute rewrote them all)");
         assert_eq!(got[probed.len() + n], (in_e2, PROBE_RAN), "C4: slot {i} in the second Execute");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The budget enforces (audit P1-11)
+// ---------------------------------------------------------------------------------------------
+
+/// Audit P1-11: the budget is one authority that enforces. The VRAM limit is cut to what the
+/// renderer holds plus three image blocks; the title then streams in ten rounds of four textures
+/// (20 MiB of copies in all), each round shown at the same four slots, while four textures of the
+/// first round stay shown at four other slots. Every allocation past the limit must be met by
+/// evicting copies no slot shows (and succeed): no overrun of the limit, no null slot, and the
+/// textures that stay shown are never evicted (they read right in every round).
+#[test]
+fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
+    let mut r = live_rig();
+    const SIDE_B: u32 = 256;
+    const LAYERS: u16 = 2;
+    const TEX_BYTES: u64 = (SIDE_B * SIDE_B * 4) as u64 * LAYERS as u64;
+    const ROUNDS: usize = 10;
+    let pages_per = TEX_BYTES / PAGE;
+    let textures = 4 + ROUNDS * 4;
+    let w = window_low(256 * MIB);
+    let mut title = Title::new(&r.mem, textures as u64 * pages_per + 1);
+    let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+    let at = |n: usize| tex0 + n * TEX_BYTES as usize;
+    let tag = |n: usize| 0x1100_0000u32 + ((n as u32) << 16);
+    for n in 0..textures {
+        for p in 0..pages_per {
+            title.map(at(n) + (p * PAGE) as usize, n as u64 * pages_per + p);
+        }
+        fill_words(at(n), (TEX_BYTES / 4) as usize, tag(n));
+    }
+    title.map(out, textures as u64 * pages_per);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    r.view_heap(heap);
+    let slot = |i: u32| heap + i as usize * 32;
+    let id = |n: usize| 0x3000 + n as u64;
+    let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+    let outp = out as u64;
+    // The four textures that stay shown (slots 4-7), made and read once: the renderer then holds
+    // what it holds without the stream (descriptor buffers, staging, the fill rings made at the
+    // first fill, one image block).
+    let mut stay = vec![];
+    for n in 0..4 {
+        r.texture_sized(id(n), at(n), SIDE_B, LAYERS);
+        stay.push((slot(4 + n as u32), id(n)));
+    }
+    let v = r.execute_with_slots(&stay, |be| {
+        assert!(be.probe_slot(4, outp), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    r.present();
+    // The limit: that and three image blocks more.
+    let limit = books.held_on(Kind::Vram) + 12 * MIB;
+    books.set_cap(Kind::Vram, Some(limit));
+    let before = books.report();
+    let mut wrong = vec![];
+    for round in 0..ROUNDS {
+        let first = 4 + round * 4;
+        let mut slots = vec![];
+        for k in 0..4 {
+            r.texture_sized(id(first + k), at(first + k), SIDE_B, LAYERS);
+            slots.push((slot(k as u32), id(first + k)));
+        }
+        let v = r.execute_with_slots(&slots, |be| {
+            for i in 0..8u32 {
+                be.probe_slot(i, outp + u64::from(i) * 8);
+            }
+        });
+        r.wait(v);
+        for i in 0..8usize {
+            let want = if i < 4 { tag(first + i) } else { tag(i - 4) };
+            let got = unsafe { (rd(out + i * 8), rd(out + i * 8 + 4)) };
+            if got != (want, PROBE_RAN) {
+                wrong.push(format!("round {round} slot {i}: read {:#x} (mark {:#x}), its texture is {want:#x}", got.0, got.1));
+            }
+        }
+        r.present();
+    }
+    let after = books.report();
+    let held = books.held_on(Kind::Vram);
+    let reclaim = r.be().reclaim_report();
+    books.set_cap(Kind::Vram, None);
+    title.end();
+    r.end();
+    println!("  {after}
+{reclaim}");
+    assert!(wrong.is_empty(), "P1-11: a slot did not show its texture under memory pressure (0: a null descriptor):\n  {}", wrong.join("\n  "));
+    assert_eq!(after.overruns, before.overruns, "P1-11: allocations passed the memory limit (rule 32) although copies no slot showed could be evicted");
+    assert!(held <= limit, "P1-11: VRAM held {held} past the limit {limit}");
+    assert!(after.reclaimed.1 > before.reclaimed.1, "P1-11: nothing was evicted although {} MiB of copies were made within {} MiB: the limit did not bind (the test shows nothing)", textures as u64 * TEX_BYTES >> 20, 12);
+}
+
+/// Audit P1-11, at the limit: memory becomes short at once (the limit is cut to exactly what the
+/// renderer holds, as when another owner took the room) while copies no slot shows are held from
+/// earlier frames. The next textures the title shows, within one frame, need a new image block:
+/// the reclaimer must evict, wait for the GPU to pass the evicted images, free them, and the
+/// allocation must then succeed within the limit, with every slot showing its texture.
+/// P1-11: memory made ahead of its use (the image arena's next block) is a prediction, not a need:
+/// at the limit it is not made, books nothing and is no overrun. (The at-limit test below failed
+/// in the full suite when the arena's maker thread made its spare block at the limit: an overrun
+/// by timing.)
+#[test]
+fn p1_11_memory_made_ahead_never_passes_the_limit() {
+    let r = rig();
+    let mem = r.mem.clone();
+    let dev = mem.device();
+    let books = umem::budget::for_device(dev.handle()).expect("the device's books");
+    let ty = (0..32u32).find(|&t| books.kind_of_type(t) == Some(Kind::Vram)).expect("a VRAM memory type");
+    let held = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, Some(held));
+    let before = books.report();
+    let info = vk::MemoryAllocateInfo::default().allocation_size(4 * MIB).memory_type_index(ty);
+    let at_limit = umem::budget::allocate_memory_within(dev, &info, umem::budget::Account::TextureCopy).expect("vkAllocateMemory");
+    let after = books.report();
+    let held_after = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, None);
+    let at_limit = at_limit.map(|m| umem::budget::free_memory(dev, m));
+    let within = umem::budget::allocate_memory_within(dev, &info, umem::budget::Account::TextureCopy).expect("vkAllocateMemory");
+    let made_within = within.is_some();
+    if let Some(m) = within {
+        umem::budget::free_memory(dev, m);
+    }
+    // (`Rig::end` waits for the last other holder of the memory: this test's clone goes first.)
+    drop(books);
+    drop(mem);
+    r.end();
+    assert!(at_limit.is_none(), "P1-11: memory made ahead passed the limit");
+    assert_eq!(after.overruns, before.overruns, "P1-11: memory made ahead counted an overrun (rule 32)");
+    assert_eq!(held_after, held, "P1-11: memory not made ahead was booked");
+    assert!(made_within, "P1-11: memory made ahead within the limit was not made");
+}
+
+#[test]
+fn p1_11_an_allocation_at_the_limit_evicts_waits_for_the_gpu_and_succeeds() {
+    let mut r = live_rig();
+    const SIDE_B: u32 = 256;
+    const LAYERS: u16 = 2;
+    const TEX_BYTES: u64 = (SIDE_B * SIDE_B * 4) as u64 * LAYERS as u64;
+    const EARLIER: usize = 10;
+    const AT_LIMIT: usize = 6;
+    let pages_per = TEX_BYTES / PAGE;
+    let textures = (EARLIER + AT_LIMIT) * 4;
+    let w = window_low(256 * MIB);
+    let mut title = Title::new(&r.mem, textures as u64 * pages_per + 1);
+    let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+    let at = |n: usize| tex0 + n * TEX_BYTES as usize;
+    let tag = |n: usize| 0x2200_0000u32 + ((n as u32) << 16);
+    for n in 0..textures {
+        for p in 0..pages_per {
+            title.map(at(n) + (p * PAGE) as usize, n as u64 * pages_per + p);
+        }
+        fill_words(at(n), (TEX_BYTES / 4) as usize, tag(n));
+    }
+    title.map(out, textures as u64 * pages_per);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    r.view_heap(heap);
+    let slot = |i: u32| heap + i as usize * 32;
+    let id = |n: usize| 0x4000 + n as u64;
+    let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+    let outp = out as u64;
+    let mut wrong = vec![];
+    let mut round = |r: &mut Rig, n: usize, present: bool, wrong: &mut Vec<String>| {
+        let first = n * 4;
+        let mut slots = vec![];
+        for k in 0..4 {
+            r.texture_sized(id(first + k), at(first + k), SIDE_B, LAYERS);
+            slots.push((slot(k as u32), id(first + k)));
+        }
+        let v = r.execute_with_slots(&slots, |be| {
+            for i in 0..4u32 {
+                be.probe_slot(i, outp + u64::from(i) * 8);
+            }
+        });
+        r.wait(v);
+        for i in 0..4usize {
+            let got = unsafe { (rd(out + i * 8), rd(out + i * 8 + 4)) };
+            if got != (tag(first + i), PROBE_RAN) {
+                wrong.push(format!("round {n} slot {i}: read {:#x} (mark {:#x}), its texture is {:#x}", got.0, got.1, tag(first + i)));
+            }
+        }
+        if present {
+            r.present();
+        }
+    };
+    // Earlier frames, with room: their copies stay, no slot showing them once the next round came.
+    for n in 0..EARLIER {
+        round(&mut r, n, true, &mut wrong);
+    }
+    let limit = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, Some(limit));
+    let (before, counts_before) = (books.report(), r.be().reclaim_counts());
+    // One frame at the limit: six rounds, 12 MiB of new copies (more than the blocks have free:
+    // a spare block and what is left in the last one), no present in between.
+    for n in EARLIER..EARLIER + AT_LIMIT {
+        round(&mut r, n, false, &mut wrong);
+    }
+    let (after, counts) = (books.report(), r.be().reclaim_counts());
+    let held = books.held_on(Kind::Vram);
+    let reclaim = r.be().reclaim_report();
+    books.set_cap(Kind::Vram, None);
+    title.end();
+    r.end();
+    println!("  {after}
+{reclaim}");
+    assert!(wrong.is_empty(), "P1-11: a slot did not show its texture at the memory limit (0: a null descriptor):
+  {}", wrong.join("
+  "));
+    assert_eq!(after.overruns, before.overruns, "P1-11: an allocation passed the memory limit (rule 32) although copies no slot showed could be evicted (limit set {limit} B; before: {before}; after: {after})");
+    assert!(held <= limit, "P1-11: VRAM held {held} past the limit {limit}");
+    assert!(counts[0] > counts_before[0] && counts[3] > counts_before[3] && counts[2] > counts_before[2], "P1-11: the reclaimer did not evict at the limit and wait for the GPU (at the limit, found nothing, waits, evicted at the limit, evicted ahead: {counts_before:?} -> {counts:?}): the test shows nothing");
+    assert_eq!(counts[1], counts_before[1], "P1-11: the reclaimer found nothing to evict although copies no slot showed were held");
 }
 
 // ---------------------------------------------------------------------------------------------

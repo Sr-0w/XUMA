@@ -13,6 +13,14 @@
 //!   evicts something it can justify and retries ([`BudgetError::retry`]), or it keeps the memory and
 //!   the overrun is a rule-32 error ([`BudgetError::overrun`]). Nothing falls back to another memory
 //!   kind here (pass A's placement policy, frozen, is the only one that spills).
+//! * Enforcement (remediation step 4, audit P1-11): the books are the one source of limits.
+//!   Whoever can make room asks them before it allocates ([`Accounts::fits_type`],
+//!   [`Accounts::room`]) and evicts first (vkback's reclaimer, residency.rs: idle texture copies,
+//!   whole blocks first; evicted memory retires by the reader timeline); what it evicted is noted
+//!   here ([`Accounts::note_reclaim`]). An allocation that still passes a limit is the overrun
+//!   above: said aloud, never a refusal that shows nothing in place of required data. A cap
+//!   ([`Accounts::set_cap`]) cuts a heap's limit below the device's budget (tests, runs at a
+//!   smaller budget).
 //! * Every `vkAllocateMemory` of umem and vkback goes through [`allocate_memory`] and every
 //!   `vkFreeMemory` through [`free_memory`] (or [`retire_memory`] where the free happens later in
 //!   code that cannot name the budget). A test (`tests::every_allocation_goes_through_the_budget`)
@@ -258,8 +266,10 @@ struct Heap {
     /// The device's budget for the process and its usage, at the last refresh.
     device_budget: u64,
     device_usage: u64,
-    /// What our books may hold: the device's budget less what others than us use.
+    /// What our books may hold: the device's budget less what others than us use, cut at `cap`.
     limit: u64,
+    /// A cut of the limit below the device's budget ([`Accounts::set_cap`]).
+    cap: Option<u64>,
 }
 
 struct Retiring {
@@ -285,6 +295,8 @@ struct Inner {
     frags: HashMap<(&'static str, Account), Fragments>,
     overruns: u64,
     refusals: u64,
+    /// What the reclaimer evicted to stay under the limits: (times, objects, bytes).
+    reclaimed: (u64, u64, u64),
 }
 
 /// Where the device's limits are read (VK_EXT_memory_budget when enabled).
@@ -444,7 +456,66 @@ impl Accounts {
             // books in its usage (imported host memory): then others' use reads as none.
             let others = if h.device_usage > h.held { h.device_usage - h.held } else { 0 };
             h.limit = if h.device_budget > others { h.device_budget - others } else { 0 };
+            if let Some(c) = h.cap {
+                h.limit = h.limit.min(c);
+            }
         }
+    }
+
+    /// Cuts the limit of `kind`'s heap at `cap` bytes (None: the device's budget alone again).
+    /// A user-space cut, as a run at a smaller budget or a test needs; the device's own budget
+    /// still bounds it.
+    pub fn set_cap(&self, kind: Kind, cap: Option<u64>) {
+        {
+            let mut st = self.lock();
+            let heap = st.kind_heap[kind as usize] as usize;
+            let Some(h) = st.heaps.get_mut(heap) else { return };
+            h.cap = cap;
+            // (Books without a device behind them have no budget to read again.)
+            if self.query.is_none() {
+                h.limit = cap.map_or(h.device_budget, |c| c.min(h.device_budget));
+            }
+        }
+        self.refresh_limits();
+    }
+
+    /// Bytes the heap of `kind` may still take (negative: over its limit), by the limits as last
+    /// read.
+    pub fn room(&self, kind: Kind) -> i64 {
+        let st = self.lock();
+        st.heaps.get(st.kind_heap[kind as usize] as usize).map_or(i64::MAX, |h| h.limit as i64 - h.held as i64)
+    }
+
+    /// Bytes booked on the heap of `kind` (retiring included).
+    pub fn held_on(&self, kind: Kind) -> u64 {
+        let st = self.lock();
+        st.heaps.get(st.kind_heap[kind as usize] as usize).map_or(0, |h| h.held)
+    }
+
+    /// The kind of memory type `ty` (None: the device has no such type).
+    pub fn kind_of_type(&self, ty: u32) -> Option<Kind> {
+        self.lock().types.get(ty as usize).map(|t| t.0)
+    }
+
+    /// Whether `bytes` more of memory type `ty` stay within its heap's limit (the device's
+    /// numbers read again before a no). Nothing is booked.
+    pub fn fits_type(&self, bytes: u64, ty: u32) -> bool {
+        let fits = |st: &Inner| match st.types.get(ty as usize).and_then(|t| st.heaps.get(t.1 as usize)) {
+            Some(h) => h.held + bytes <= h.limit,
+            None => true,
+        };
+        if fits(&self.lock()) {
+            return true;
+        }
+        self.refresh_limits();
+        fits(&self.lock())
+    }
+
+    /// The reclaimer evicted `objects` objects of `bytes` bytes to stay under a limit (their
+    /// memory leaves the books when it is freed, by the reader timeline).
+    pub fn note_reclaim(&self, objects: u64, bytes: u64) {
+        let mut st = self.lock();
+        st.reclaimed = (st.reclaimed.0 + 1, st.reclaimed.1 + objects, st.reclaimed.2 + bytes);
     }
 
     /// Sets the console profile these books check (normally from [`set_console_profile`]).
@@ -494,6 +565,7 @@ impl Accounts {
             accounts,
             overruns: st.overruns,
             refusals: st.refusals,
+            reclaimed: st.reclaimed,
             retiring: st.retiring.len(),
             done: st.done,
         }
@@ -537,6 +609,8 @@ pub struct Report {
     pub accounts: Vec<AccountReport>,
     pub overruns: u64,
     pub refusals: u64,
+    /// What the reclaimer evicted: (times, objects, bytes).
+    pub reclaimed: (u64, u64, u64),
     /// Charges waiting for the reader timeline.
     pub retiring: usize,
     pub done: u64,
@@ -571,7 +645,7 @@ impl fmt::Display for Report {
             }
             f.write_str(")")?;
         }
-        write!(f, "; overruns {}, refused {}, waiting for the GPU {}", self.overruns, self.refusals, self.retiring)
+        write!(f, "; overruns {}, refused {}, reclaimed {} objects ({} MB) in {} reclaims, waiting for the GPU {}", self.overruns, self.refusals, self.reclaimed.1, mb(self.reclaimed.2), self.reclaimed.0, self.retiring)
     }
 }
 
@@ -692,6 +766,29 @@ pub fn allocate_memory(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, 
         Ok(m) => {
             books.record(m, c);
             Ok(m)
+        }
+        Err(e) => {
+            c.release();
+            Err(e)
+        }
+    }
+}
+
+/// `vkAllocateMemory` for memory no work needs yet (a block made ahead of its first use): made only
+/// within the limits as the books read them when it is made. Over a limit it is not made and books
+/// nothing (`Ok(None)`): a prediction never passes a limit and never evicts. The allocation that a
+/// piece of work does need goes through the caller's reclaimer and [`allocate_memory`].
+#[track_caller]
+pub fn allocate_memory_within(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, account: Account) -> ash::prelude::VkResult<Option<vk::DeviceMemory>> {
+    let books = books_of(device.handle());
+    let Ok(c) = books.charge_type(account, info.allocation_size, info.memory_type_index) else {
+        // (The BudgetError dropped: nothing booked, nothing made.)
+        return Ok(None);
+    };
+    match unsafe { device.allocate_memory(info, None) } {
+        Ok(m) => {
+            books.record(m, c);
+            Ok(Some(m))
         }
         Err(e) => {
             c.release();

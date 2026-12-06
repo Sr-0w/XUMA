@@ -1,8 +1,8 @@
 //! Slot rewrites vkback starts itself (not a title write), counted by kind:
 //! - supersede: slots of placed textures made stale by a new one nulled (placed.rs `supersede_placed`);
 //! - level: slots of an image replaced by one with more levels nulled (placed.rs `hold_lower`);
-//! - retry: slots written again at an Execute (`take_retry_slots`: texture-room refusals, level
-//!   growth, causes that can pass).
+//! - retry: slots written again at an Execute (`take_retry_slots`: an image that went under its
+//!   slots, level growth, causes that can pass).
 //! Port of the measurement in boxon-gpu-vk 4679615a (upstream, descriptor/host.rs `VIEWS_REMADE`,
 //! `texture_views_remade`). Until 2026-12-06 the count also said how many were made with a
 //! submission in flight (167,702 of 186,484 in run vk171): such a rewrite changed the descriptor

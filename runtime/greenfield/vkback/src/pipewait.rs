@@ -397,7 +397,7 @@ impl VulkanBackend {
         self.hold.last_line = None;
         self.frame_no += 1;
         if self.live {
-            self.let_go_idle();
+            self.keep_reserve();
             self.source_sweep();
         }
         self.collect_made(Duration::ZERO);
