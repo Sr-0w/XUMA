@@ -209,6 +209,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "umem",
+ "vkback-bridge",
  "windows",
  "windows-core",
  "windows-sys",

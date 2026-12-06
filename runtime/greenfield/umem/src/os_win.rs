@@ -8,7 +8,8 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_ADDRESS, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, SetLastError, ERROR_INVALID_ADDRESS, ERROR_NOT_ENOUGH_MEMORY, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -479,20 +480,27 @@ impl VmTracker {
             eprintln!("umem trace: view {dst:#x}+{len:#x} off {off:#x}");
         }
         let alloc_base = self.take_placeholder(dst, len)?;
-        let res = MapViewOfFile3(
-            section.0,
-            GetCurrentProcess(),
-            dst as *const c_void,
-            off,
-            len,
-            MEM_REPLACE_PLACEHOLDER,
-            // Mapped read-write, then given its protection: a view mapped no-access takes no access as
-            // its maximum, and opening it later fails (Windows error 87; the title commits no-access
-            // and opens later, memory-tests.md).
-            PAGE_READWRITE,
-            null_mut(),
-            0,
-        );
+        // `osfault` (P1-13 tests): the call's failure made in place of its result; the error path below
+        // is the real one.
+        let res = if crate::osfault::fails(crate::osfault::Call::MapView) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            MEMORY_MAPPED_VIEW_ADDRESS { Value: null_mut() }
+        } else {
+            MapViewOfFile3(
+                section.0,
+                GetCurrentProcess(),
+                dst as *const c_void,
+                off,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                // Mapped read-write, then given its protection: a view mapped no-access takes no access as
+                // its maximum, and opening it later fails (Windows error 87; the title commits no-access
+                // and opens later, memory-tests.md).
+                PAGE_READWRITE,
+                null_mut(),
+                0,
+            )
+        };
         if res.Value.is_null() {
             let err = os_err();
             if traced(dst, len) {
@@ -541,7 +549,14 @@ impl VmTracker {
 {}", mv.end, std::backtrace::Backtrace::force_capture());
             }
             let addr = MEMORY_MAPPED_VIEW_ADDRESS { Value: vs as *mut c_void };
-            if UnmapViewOfFile2(GetCurrentProcess(), addr, MEM_PRESERVE_PLACEHOLDER) == 0 {
+            // `osfault` (P1-13 tests): the call's failure made in place of its result.
+            let unmapped = if crate::osfault::fails(crate::osfault::Call::UnmapView) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                0
+            } else {
+                UnmapViewOfFile2(GetCurrentProcess(), addr, MEM_PRESERVE_PLACEHOLDER)
+            };
+            if unmapped == 0 {
                 let err = os_err();
                 self.views.insert(vs, mv);
                 return Err(err);

@@ -338,11 +338,15 @@ mod release_tests {
             shapes: Vec::new(),
             shape_index: std::collections::BTreeMap::new(),
         };
-        v.cooling.push_back((1_000_000, 3));
-        umem::set_gpu_done_frame(1_000_000);
+        // The published frame is process-wide and only grows (other tests publish theirs, queue.rs T13):
+        // this test's frame lies above whatever was published.
+        let _frames = crate::FRAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = umem::gpu_done_frame() + 1_000_000;
+        v.cooling.push_back((at, 3));
+        umem::set_gpu_done_frame(at);
         v.release_cooled();
-        assert!(v.free.is_empty(), "frame 1,000,000's own work may still read it");
-        umem::set_gpu_done_frame(1_000_001);
+        assert!(v.free.is_empty(), "the frame's own work may still read it");
+        umem::set_gpu_done_frame(at + 1);
         v.release_cooled();
         assert_eq!(v.free, vec![3]);
     }

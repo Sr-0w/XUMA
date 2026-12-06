@@ -34,6 +34,7 @@ pub fn touch_for_kernel(at: usize, len: usize) { Memory::touch_for_kernel(at, le
 pub mod switches;
 mod mapping;
 pub mod loud;
+pub mod osfault;
 
 /// Threads of the runtime's own that the renderer waits on (the renderer itself, its decoder, its
 /// submission and recording threads, the sparse-bind sender): a store of theirs into title memory

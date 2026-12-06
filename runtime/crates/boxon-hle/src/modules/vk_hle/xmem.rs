@@ -4084,6 +4084,24 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(1024, pages.as_ptr()), 1);
     }
 
+    /// The tests of this module run on the game's path (audit P1-15): umem up on a real device, the
+    /// physical pages in its pool, a view of them made by umem. A section-backed page here means a test
+    /// took the fallback path production uses only when the pool refuses (P1-12).
+    #[test]
+    fn physical_pages_are_umems_pool_pages() {
+        let pages = allocate(2);
+        let slices = slices_of(&pages);
+        assert!(slices.iter().all(|s| s.as_ref().is_some_and(|s| s.section.pool.is_some())), "pages on a section, not in umem's pool");
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        unsafe { a.cast::<u32>().write_volatile(0x5eed) };
+        let m = vkback_bridge::memory().expect("umem is up (the in-process bridge made it)");
+        assert!(m.backing_of(a as usize).is_some() && m.backing_of(a as usize + PAGE).is_some(), "umem does not map the view");
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
     /// `n` pages of one new allocation.
     fn allocate(n: usize) -> Vec<usize> {
         let (mut pages, mut given) = (vec![0; n], n);

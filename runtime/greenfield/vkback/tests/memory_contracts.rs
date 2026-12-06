@@ -1574,7 +1574,7 @@ fn largest_lag(gate: &dyn PresentGate, frames: u64, frame_time: std::time::Durat
 /// process-wide state (`umem::gpu_done_frame`). The model of today's behaviour stands in for it
 /// and fails.
 #[test]
-#[ignore = "specification: runs on a model of today's Present (returns at once). Hook needed: the present path's wait as a value of its own (a `PresentGate` with `present(frame)` and `completed(frame)`) that queue.rs::present calls and the renderer's timeline feeds, so this test takes the real one"]
+#[ignore = "specification on a model of the Present of before M3 (returns at once); the real gate (boxon-gpu-vk queue.rs `present_gate`) is tested by boxon-gpu-vk `queue::tests::t13_present_returns_within_the_swap_depth` (docs/xuma/step5-tests.md)"]
 fn t13_present_back_pressure() {
     const DEPTH: u64 = 2;
     let frame_time = std::time::Duration::from_millis(2);
