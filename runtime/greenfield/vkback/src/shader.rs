@@ -55,6 +55,9 @@ pub struct Translated {
     /// address is the host top level of the console structure whose address is in the descriptor at
     /// that dword of that table (`draw.rs` `push_one`).
     pub tlas: Vec<(u32, u32, u32)>,
+    /// Contract C9.5: the kinds of memory stores the program makes (boxon-vkshader
+    /// `HostShader::stores`, meta `stores`); None: a meta made before it (may store anywhere).
+    pub stores: Option<u8>,
 }
 
 /// A program's wave sizes as dxil-spirv reports them (dxil-probe's `wave` and `hwave`, from
@@ -263,7 +266,7 @@ pub(crate) fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
             })
             .collect()
     });
-    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned), tlas: tlas_of(&meta) })
+    Ok(Translated { spirv: vec![], stage: stage.to_owned(), user_words, user_dwords, roots, static_samplers: samplers_len(&meta), samplers, push_base: push_base_of(stage), threads, waves: Waves::from_meta(&meta), inputs, kept_per_lane: meta["kept_per_lane"].as_str().map(str::to_owned), tlas: tlas_of(&meta), stores: meta["stores"].as_u64().map(|m| m as u8) })
 }
 
 /// The static samplers of a translation's meta (s0, s1, ... as translate-dir lists them).

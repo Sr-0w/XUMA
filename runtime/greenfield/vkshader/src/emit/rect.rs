@@ -417,6 +417,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
+            stores: crate::emit::stores::UNKNOWN,
         };
         (
             host(crate::native::HwStage::Vs, vs),

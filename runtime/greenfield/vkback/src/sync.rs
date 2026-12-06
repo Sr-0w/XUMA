@@ -441,6 +441,7 @@ impl VulkanBackend {
             self.mark(body, "other (list start, non-op commands)");
             self.clamp_pro = Some(pro);
             self.pro_root_uavs.clear();
+        self.pro_stores = false;
             self.sync_stats.clamp_prologues += 1;
             (pro, false)
         }
@@ -537,6 +538,7 @@ impl VulkanBackend {
         }
         self.epoch_clamps.clear();
         self.pro_root_uavs.clear();
+        self.pro_stores = false;
         self.clamp_barrier(pro);
         self.vk.end(pro);
     }

@@ -21,6 +21,7 @@ fn host_shader(l: super::lower::Lowered) -> HostShader {
         root_uavs: l.root_uavs,
         root_indexed_views: Vec::new(),
         kept_per_lane: None,
+        stores: 0,
     }
 }
 

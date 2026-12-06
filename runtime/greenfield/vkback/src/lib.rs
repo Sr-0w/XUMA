@@ -370,6 +370,9 @@ pub struct VulkanBackend {
     /// Live: image memory suballocated from large blocks (`arena`), by image.
     arena: arena::Arena,
     arena_of: HashMap<vk::Image, arena::Piece>,
+    /// Closure E2: buffer pieces (hardware-RT heap blocks) in each arena block, by block index:
+    /// a block holding one cannot be emptied by evicting images.
+    pub(crate) arena_buf_pieces: HashMap<usize, usize>,
     /// Live: the fills' linear staging, one persistent buffer handed out as a ring.
     fill_ring: Option<(Buf, arena::Ring)>,
     /// Zeros a partial fill reads where a texture's memory is not mapped (`fill::zero_pieces`), and the
@@ -740,6 +743,9 @@ pub struct VulkanBackend {
     pub(crate) clamp_pro: Option<vk::CommandBuffer>,
     /// Direct mode: root UAV VAs bound after `clamp_pro` opened, for selective indirect overlap splitting.
     pub(crate) pro_root_uavs: Vec<u64>,
+    /// C9.2/C9.5 (closure C3): an op recorded since the clamp prologue opened runs a program that may
+    /// store to memory (its `stores` mask, or unknown): a later clamp cannot read its record early.
+    pub(crate) pro_stores: bool,
     /// Precise: narrow barrier source scopes to the stages that ran since the last barrier (VKB_NARROW=0 off).
     pub(crate) narrow: bool,
     /// Stages and write accesses of work recorded since the last barrier.
@@ -788,6 +794,8 @@ pub struct SyncStats {
     pub clamp_verifies: u64,
     /// C9-10: slot scopes opened inside submissions (a slot changed after ops that read it).
     pub slot_scopes: u64,
+    /// Closure C3: clamps put at their own op because an op since the prologue may store.
+    pub clamp_splits: u64,
     pub(crate) pending: sync::SyncScopes,
 }
 
@@ -884,6 +892,7 @@ impl VulkanBackend {
                 attach_cache: HashMap::new(),
                 arena: Default::default(),
                 arena_of: HashMap::new(),
+                arena_buf_pieces: HashMap::new(),
                 fill_ring: None,
                 fill_zeros: None,
                 life: Default::default(),
@@ -1088,6 +1097,7 @@ impl VulkanBackend {
                 epoch_clamps: vec![],
                 clamp_pro: None,
                 pro_root_uavs: Vec::new(),
+                pro_stores: false,
                 narrow: crate::envc!("VKB_NARROW").map_or(true, |v| v != "0"),
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                 body_ops: 0,
@@ -1504,14 +1514,17 @@ impl VulkanBackend {
         self.derived_exact_gone();
         if let Some(h) = self.hwrt.as_mut() {
             let unresolved = h.stats.unresolved_instances;
-            h.retire(&self.d, done);
+            let pieces = h.retire(&self.d, done);
             let now = h.stats.unresolved_instances - unresolved;
-            for id in h.inputs_done(done) {
+            let gone = h.inputs_done(done);
+            for id in gone {
                 self.derived_drop(id);
             }
+            self.hwrt_return_pieces(pieces);
             if now > 0 {
                 // C9.7 (audit P2-H): a ray misses geometry the console's structure holds.
-                self.fail("C9: hardware RT top level: an instance names an address with no host bottom level (inactive)", || format!("{now} instances in the builds the GPU finished up to serial {done}"));
+                let what: Vec<String> = self.hwrt.as_ref().map(|h| h.unresolved_keys.iter().take(6).map(|k| format!("{k:#x} (built there {}, forgotten there {})", h.built_at.get(k).copied().unwrap_or(0), h.forgotten_at.get(k).copied().unwrap_or(0))).collect()).unwrap_or_default();
+                self.fail("C9: hardware RT top level: an instance names an address with no host bottom level (inactive)", || format!("{now} instances in the builds the GPU finished up to serial {done}; addresses: {}", what.join(", ")));
             }
         }
         if let Some((_, r)) = self.run_ring.as_mut() {
@@ -2098,6 +2111,7 @@ impl VulkanBackend {
         // An open clamp prologue is in `ended` already.
         self.clamp_pro = None;
         self.pro_root_uavs.clear();
+        self.pro_stores = false;
         let (dev, pool) = (&self.d.dev, self.d.pool);
         self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
         if let Some(cb) = self.cb.take() {
@@ -2868,11 +2882,17 @@ impl Backend for VulkanBackend {
             // Under D3D12 rules the arguments are final at the epoch's barrier: clamp them in its prologue.
             self.epoch_clamps.push(pc);
         } else if self.direct {
-            let overlaps_uav = self.clamp_pro.is_some() && self.pro_uav_overlaps(base, arg_size, count_range);
+            // C9.2 (closure C3): the shared prologue reads the record before the ops recorded since
+            // it opened; one that may store (root views overlapping the record, or any store of a
+            // program: `pro_stores`) puts this clamp at its own op.
+            let overlaps_uav = self.clamp_pro.is_some() && (self.pro_uav_overlaps(base, arg_size, count_range) || self.pro_stores);
+            if overlaps_uav {
+                self.sync_stats.clamp_splits += 1;
+            }
             let at_risk = overlaps_uav && !self.epoch_copies.is_empty();
             if at_risk {
                 let p = self.rec.cur_pipeline;
-                self.note("ExecuteIndirect clamped in its epoch's prologue after shader writes in that epoch (args may be read early)", || format!("pipeline {p:#x} kind {kind:?}"));
+                self.fail("C9: ExecuteIndirect clamped in its epoch's prologue after ops that may write its record (staged descriptor copies keep it there)", || format!("pipeline {p:#x} kind {kind:?}"));
             }
             let (pro, inline) = self.split_clamp_prologue(cb, overlaps_uav);
             self.record_clamp(pro, inline, &pc);
@@ -3122,6 +3142,7 @@ impl Backend for VulkanBackend {
         // buffer, and a dispatch before its own tables would read the previous list's.
         self.rec.reset(pipeline);
         self.pro_root_uavs.clear();
+        self.pro_stores = false;
         self.status.push(ListStatus { list, ..Default::default() });
         let seq = self.cur_seq;
         if self.tm.as_ref().is_some_and(|t| t.pending_until(seq)) {

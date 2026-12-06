@@ -243,6 +243,12 @@ pub(crate) struct HwRt {
     /// Top-level builds whose instance bitmap is read once they completed (`narrow_keeps`).
     named: Vec<Named>,
     pub(crate) stats: Stats,
+    /// C9.7 diagnostics: instance addresses that resolved to no host bottom level (first 64),
+    /// and what became of each address: bottom levels built there, and forgotten there (its
+    /// pages showed something else: A2 of the GPU audit).
+    pub(crate) unresolved_keys: Vec<u64>,
+    pub(crate) built_at: HashMap<u64, u32>,
+    pub(crate) forgotten_at: HashMap<u64, u32>,
 }
 
 /// A top-level build in flight: once the timeline passes `serial`, its `keeps` (the instance table
@@ -275,11 +281,12 @@ impl HwRt {
         };
         let lease_use = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
         let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, 64 << 20), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
-        let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, 256 << 20);
+        // Blocks of an arena piece's size at most (closure E2: the renderer gives them from the arena).
+        let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, crate::arena::block() / 4);
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), forgotten_at: HashMap::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -294,7 +301,8 @@ impl HwRt {
     }
 
     /// The timeline passed `done`: leases and structures let go before it are free.
-    pub(crate) fn retire(&mut self, d: &Dev, done: u64) {
+    /// Returns the arena pieces of the blocks emptied (closure E2: the renderer gives them back).
+    pub(crate) fn retire(&mut self, d: &Dev, done: u64) -> Vec<(vk::Buffer, crate::arena::Piece)> {
         self.narrow_keeps(done);
         let mut keep = vec![];
         for (s, b, h) in std::mem::take(&mut self.leases) {
@@ -316,11 +324,13 @@ impl HwRt {
             }
         }
         self.graves = keep;
-        // Empty blocks beyond one per heap go back to the driver.
+        // Empty blocks beyond one per heap go back to the driver (or to the arena).
+        let mut pieces = vec![];
         for h in &mut self.heaps {
-            h.trim(d, 1);
+            pieces.extend(h.trim(d, 1));
         }
-        self.store.trim(d, 1);
+        pieces.extend(self.store.trim(d, 1));
+        pieces
     }
 
     /// Top-level builds the timeline passed: each keeps only the bottom levels its instances
@@ -339,8 +349,14 @@ impl HwRt {
                 let before = keeps.len();
                 // SAFETY: host visible and mapped; the build that wrote it completed (`done`).
                 let base = before.div_ceil(32).max(1);
-                let words = unsafe { std::slice::from_raw_parts(n.used.ptr as *const u32, base + 1) };
+                let words = unsafe { std::slice::from_raw_parts(n.used.ptr as *const u32, base + 17) };
                 self.stats.unresolved_instances += u64::from(words[base]);
+                for k in 0..(words[base].min(8) as usize) {
+                    let key = u64::from(words[base + 1 + k * 2]) | (u64::from(words[base + 2 + k * 2]) << 32);
+                    if self.unresolved_keys.len() < 64 && !self.unresolved_keys.contains(&key) {
+                        self.unresolved_keys.push(key);
+                    }
+                }
                 let mut i = 0usize;
                 keeps.retain(|_| {
                     let named = words[i / 32] >> (i % 32) & 1 != 0;
@@ -394,6 +410,9 @@ impl HwRt {
     pub(crate) fn forget(&mut self, dest: u64, serial: u64) -> bool {
         self.dests.remove(&dest);
         let Some(a) = self.map.remove(&dest) else { return false };
+        if !a.top {
+            *self.forgotten_at.entry(dest).or_default() += 1;
+        }
         let top = a.top;
         if top {
             if let Some(e) = self.empty.as_ref() {
@@ -617,6 +636,62 @@ impl VulkanBackend {
     }
 
     /// `Call::HwRtBuild`: the builds of one call of the title's builder, in its order.
+    /// Closure E2 (one enforcing budget authority): the device heaps of hardware RT (structures,
+    /// scratch) keep at least one block of room, made from the image arena's pieces through
+    /// `arena_memory` (the reclaimer is in that path), before builds and compactions plan: a plan
+    /// then allocates without new device memory, so an RT structure never passes the limit while
+    /// room exists inside the arena's blocks (vk199/vk200: 256 MiB blocks overran with 2 GB free
+    /// inside image blocks).
+    pub(crate) fn hwrt_provision(&mut self) {
+        for which in 0..2 {
+            loop {
+                let Some(h) = self.hwrt.as_ref() else { return };
+                let heap = if which == 0 { &h.store } else { &h.heaps[0] };
+                let (block, usage) = (heap.block_size(), heap.usage_flags());
+                if heap.largest_free() >= block {
+                    break;
+                }
+                let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+                let Ok(buf) = (unsafe { self.d.dev.create_buffer(&vk::BufferCreateInfo::default().size(block).usage(usage), None) }) else { break };
+                let req = unsafe { self.d.dev.get_buffer_memory_requirements(buf) };
+                let piece = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).and_then(|ty| self.arena_memory(ty, req));
+                let Some((mem, off, piece)) = piece else {
+                    unsafe { self.d.dev.destroy_buffer(buf, None) };
+                    self.fail("C9: hardware RT heap: no arena piece for a block (its next allocation takes device memory of its own)", || format!("{block} B"));
+                    break;
+                };
+                let addr = unsafe {
+                    if let Err(e) = self.d.dev.bind_buffer_memory(buf, mem, off) {
+                        self.d.dev.destroy_buffer(buf, None);
+                        self.arena.free(piece);
+                        self.fail("hardware RT heap: binding a block to an arena piece failed", || e.to_string());
+                        break;
+                    }
+                    self.d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf))
+                };
+                *self.arena_buf_pieces.entry(piece.0).or_default() += 1;
+                let h = self.hwrt.as_mut().unwrap();
+                let heap = if which == 0 { &mut h.store } else { &mut h.heaps[0] };
+                heap.add_block(crate::dev::Buf { buf, mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: block, addr }, piece);
+            }
+        }
+    }
+
+    /// Arena pieces of RT heap blocks emptied: their buffers destroyed (the GPU is past them:
+    /// `retire`), the pieces back to the arena.
+    pub(crate) fn hwrt_return_pieces(&mut self, pieces: Vec<(vk::Buffer, crate::arena::Piece)>) {
+        for (buf, p) in pieces {
+            unsafe { self.d.dev.destroy_buffer(buf, None) };
+            if let Some(n) = self.arena_buf_pieces.get_mut(&p.0) {
+                *n -= 1;
+                if *n == 0 {
+                    self.arena_buf_pieces.remove(&p.0);
+                }
+            }
+            self.arena.free(p);
+        }
+    }
+
     pub(crate) fn hwrt_build(&mut self, record: &[u8]) {
         let builds = match frame::hwrt::parse_builds(record) {
             Ok(b) => b,
@@ -641,6 +716,7 @@ impl VulkanBackend {
         // placed before it in the same call.
         let mut records = Vec::new();
         for b in bottoms.into_iter().chain(tops) {
+            self.hwrt_provision();
             let placed = self.hwrt_plan(b, bias).and_then(|p| self.hwrt_place(p));
             match placed {
                 Ok(r) => {
@@ -783,8 +859,9 @@ impl VulkanBackend {
             let out = h.lease(d, u64::from(n.max(1)) * 64, false)?;
             if n > 0 && p.build.instances != 0 {
                 // The entries the instances resolve to, marked by the prep (read at retire).
-                // (One more word: instances that resolved to nothing, C9.7.)
-                let words = u64::from(entries.div_ceil(32).max(1)) + 1;
+                // (Then a count of instances that resolved to nothing and their first eight
+                // addresses: C9.7.)
+                let words = u64::from(entries.div_ceil(32).max(1)) + 1 + 16;
                 let used = h.lease(d, words * 4, true)?;
                 // SAFETY: host visible, mapped, `words` u32 inside the lease; no GPU work uses it yet.
                 unsafe { std::ptr::write_bytes(used.ptr, 0, (words * 4) as usize) };
@@ -996,6 +1073,9 @@ impl VulkanBackend {
             if compactable {
                 h.fresh.push((dest, Arc::downgrade(&a)));
             }
+            if !top {
+                *h.built_at.entry(dest).or_default() += 1;
+            }
             if let Some(old) = h.map.insert(dest, a) {
                 h.bury(serial, old);
             }
@@ -1095,6 +1175,7 @@ impl VulkanBackend {
     /// structure, which takes their place in the map (the old one goes to the graves; top levels
     /// holding it keep it until they are rebuilt; the instance table follows `version`).
     pub(crate) fn hwrt_compact_due(&mut self, cb: vk::CommandBuffer) {
+        self.hwrt_provision();
         let done = self.refresh_done_serial();
         let (frame, serial) = (self.frame_no, self.serial + 1);
         let d = &self.d as *const Dev;

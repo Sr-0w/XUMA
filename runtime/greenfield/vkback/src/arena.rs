@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 /// `VKB_ARENA_BLOCK_MB` sets it (stress toggle, owner devlost-3: small blocks make many fresh
 /// allocations mid-world, the moment the 2026-11-27 device losses followed (devlost-3.md); removed
 /// once six stressed runs of the fresh-block rule ran clean and it merged).
+/// The flags of an arena block's memory: device addresses (closure E2: buffers with device
+/// addresses, RT structures and scratch, are bound inside blocks beside images).
+fn block_flags() -> vk::MemoryAllocateFlagsInfo<'static> {
+    vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS)
+}
+
 pub fn block() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| crate::envc!("VKB_ARENA_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 4).unwrap_or(256) << 20)
@@ -93,7 +99,8 @@ impl Maker {
                     // A block ahead: no work needs it yet, so it is made only within the limit
                     // as the books read it now (`allocate_memory_within`); over it, none is made
                     // and the image that needs memory takes the reclaimer's path at its `alloc`.
-                    let m = umem::budget::allocate_memory_within(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy).ok().flatten();
+                    let mut flags = block_flags();
+                    let m = umem::budget::allocate_memory_within(&dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty).push_next(&mut flags), umem::budget::Account::TextureCopy).ok().flatten();
                     if done.send((ty, m)).is_err() {
                         if let Some(m) = m {
                             umem::budget::free_memory(&dev, m);
@@ -318,7 +325,8 @@ impl Arena {
 
     fn new_block(&mut self, dev: &ash::Device, ty: u32) -> bool {
         let _tag = umem::memreport::tag("vkback arena block");
-        let Ok(memory) = umem::budget::allocate_memory(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy) else {
+        let mut flags = block_flags();
+        let Ok(memory) = umem::budget::allocate_memory(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty).push_next(&mut flags), umem::budget::Account::TextureCopy) else {
             return false;
         };
         self.push_block(memory, ty);
@@ -328,7 +336,8 @@ impl Arena {
     /// A block ahead of its use, made here (no maker thread): within the limit or not at all.
     fn new_block_ahead(&mut self, dev: &ash::Device, ty: u32) {
         let _tag = umem::memreport::tag("vkback arena block");
-        if let Ok(Some(memory)) = umem::budget::allocate_memory_within(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty), umem::budget::Account::TextureCopy) {
+        let mut flags = block_flags();
+        if let Ok(Some(memory)) = umem::budget::allocate_memory_within(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty).push_next(&mut flags), umem::budget::Account::TextureCopy) {
             self.push_block(memory, ty);
         }
     }

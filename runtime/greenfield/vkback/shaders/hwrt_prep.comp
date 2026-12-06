@@ -217,7 +217,13 @@ void instance(uint i) {
     } else if (key != 0ul) {
         // An instance naming an address with no host bottom level (C9.7: counted after the bitmap,
         // a rule-32 error on the renderer's side, hwrt.rs `narrow_keeps`).
-        atomicAdd(Words(p.used).w[max((p.limit + 31u) >> 5u, 1u)], 1u);
+        uint base = max((p.limit + 31u) >> 5u, 1u);
+        uint k = atomicAdd(Words(p.used).w[base], 1u);
+        // The first eight such addresses after the count (the renderer names them).
+        if (k < 8u) {
+            Words(p.used).w[base + 1u + k * 2u] = uint(key);
+            Words(p.used).w[base + 2u + k * 2u] = uint(key >> 32);
+        }
     }
     d.w[i * 16u + 14u] = uint(host);
     d.w[i * 16u + 15u] = uint(host >> 32);

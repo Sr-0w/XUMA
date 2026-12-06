@@ -32,6 +32,9 @@ struct Block {
     buf: Buf,
     free: FreeList,
     used: u64,
+    /// A block given by the renderer from the image arena (closure E2): its memory is the arena's
+    /// piece, given back to the arena (`trim`/`destroy` return it), never freed here.
+    piece: Option<crate::arena::Piece>,
 }
 
 /// A heap of one usage and one memory kind (device local, or host visible and mapped).
@@ -66,7 +69,7 @@ impl BufHeap {
         let buf = d.buffer(self.account, cap, self.usage, self.host)?;
         let mut free = FreeList::new(cap);
         let off = free.alloc(size, align).ok_or("bufheap: a fresh block does not hold the range")?;
-        let b = Block { buf, free, used: size };
+        let b = Block { buf, free, used: size, piece: None };
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => {
                 self.blocks[i] = Some(b);
@@ -80,6 +83,33 @@ impl BufHeap {
         Ok(sub(&self.blocks[i].as_ref().unwrap().buf, i as u32, off, size))
     }
 
+    /// The longest free range of any block (closure E2: the renderer keeps it at least a block).
+    pub fn largest_free(&self) -> u64 {
+        self.blocks.iter().flatten().map(|b| b.free.largest()).max().unwrap_or(0)
+    }
+
+    /// Bytes of a block.
+    pub fn block_size(&self) -> u64 {
+        self.block
+    }
+
+    pub fn usage_flags(&self) -> vk::BufferUsageFlags {
+        self.usage
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.host
+    }
+
+    /// A block the renderer made from an arena piece (`buf` bound at the piece; `buf.mem` null).
+    pub fn add_block(&mut self, buf: Buf, piece: crate::arena::Piece) {
+        let b = Block { free: FreeList::new(buf.size), buf, used: 0, piece: Some(piece) };
+        match self.blocks.iter().position(Option::is_none) {
+            Some(i) => self.blocks[i] = Some(b),
+            None => self.blocks.push(Some(b)),
+        }
+    }
+
     /// Gives `s` back (the GPU no longer uses it).
     pub fn free(&mut self, s: Sub) {
         if let Some(Some(b)) = self.blocks.get_mut(s.block as usize) {
@@ -88,18 +118,24 @@ impl BufHeap {
         }
     }
 
-    /// Frees empty blocks beyond `keep` empty ones (memory back to the driver).
-    pub fn trim(&mut self, d: &Dev, keep: usize) {
+    /// Frees empty blocks beyond `keep` empty ones (memory back to the driver; arena pieces back to
+    /// the caller, to destroy their buffer and give the piece to the arena).
+    pub fn trim(&mut self, d: &Dev, keep: usize) -> Vec<(vk::Buffer, crate::arena::Piece)> {
         let mut kept = 0;
+        let mut pieces = vec![];
         for slot in self.blocks.iter_mut() {
             if slot.as_ref().is_some_and(|b| b.used == 0) {
                 if kept < keep {
                     kept += 1;
                 } else if let Some(b) = slot.take() {
-                    d.free_buf(b.buf);
+                    match b.piece {
+                        Some(p) => pieces.push((b.buf.buf, p)),
+                        None => d.free_buf(b.buf),
+                    }
                 }
             }
         }
+        pieces
     }
 
     /// Free bytes in partly used blocks (the budget's fragmentation report).
@@ -119,11 +155,16 @@ impl BufHeap {
         (live.clone().count(), live.clone().map(|b| b.buf.size).sum(), live.map(|b| b.used).sum())
     }
 
-    /// Every block back to the driver (the device is idle).
-    pub fn destroy(&mut self, d: &Dev) {
+    /// Every block back to the driver (the device is idle); arena pieces returned as `trim` does.
+    pub fn destroy(&mut self, d: &Dev) -> Vec<(vk::Buffer, crate::arena::Piece)> {
+        let mut pieces = vec![];
         for b in self.blocks.drain(..).flatten() {
-            d.free_buf(b.buf);
+            match b.piece {
+                Some(p) => pieces.push((b.buf.buf, p)),
+                None => d.free_buf(b.buf),
+            }
         }
+        pieces
     }
 }
 

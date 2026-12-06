@@ -220,6 +220,10 @@ impl VulkanBackend {
         for p in self.arena_of.values() {
             *pieces_in.entry(p.0).or_default() += 1;
         }
+        // (A block that holds an RT heap block is never all images: closure E2.)
+        for (&b, &n) in &self.arena_buf_pieces {
+            *pieces_in.entry(b).or_default() += n;
+        }
         let mut whole: Vec<(u64, usize)> = by_block.iter().filter(|(b, (_, ids))| pieces_in.get(*b) == Some(&ids.len())).map(|(&b, _)| (self.arena.block_use(b).map_or(0, |u| u.1), b)).collect();
         whole.sort_unstable();
         for (_, b) in whole {

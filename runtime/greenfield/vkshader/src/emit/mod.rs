@@ -636,6 +636,10 @@ pub struct HostShader {
     /// lanes that skipped such a region read their old scalars and lose its lane writes. `None`:
     /// no such branch, or all taken wave-wide.
     pub kept_per_lane: Option<&'static str>,
+    /// Contract C9.5 (writers are known): the kinds of memory stores the program makes, a mask of
+    /// [`stores`] bits (buffer, image, global or flat, scalar), from its instructions. 0: it
+    /// stores nothing to memory (render targets and depth are the op's, not the program's).
+    pub stores: u8,
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
@@ -787,6 +791,22 @@ pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    // Contract C9.5: every form of the program (wave-wide, per lane, threaded) stores what its
+    // instructions store.
+    emit_inner(c, native, p, st, io, res).map(|mut shader| {
+        shader.stores = stores::of(p);
+        shader
+    })
+}
+
+fn emit_inner(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1411,6 +1431,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         kept_per_lane: None,
+        stores: crate::emit::stores::UNKNOWN,
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
@@ -2416,6 +2437,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
+            stores: crate::emit::stores::UNKNOWN,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2430,6 +2452,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 kept_per_lane: None,
+                stores: crate::emit::stores::UNKNOWN,
             })
         };
         let ps = file("BOXON_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3340,6 +3363,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             kept_per_lane: None,
+            stores: crate::emit::stores::UNKNOWN,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -3829,5 +3853,56 @@ mod barycentric_tests {
         let p_const = ir::build(&native_const.patched_code(), native_const.wave64, native_const.vgprs).unwrap();
         let st_const = structure::structure(&p_const).unwrap();
         assert!(!super::lower::scalar_splits(&p_const, &st_const).unwrap().is_empty());
+    }
+}
+
+/// Contract C9.5: the memory stores of a program, by kind (`HostShader::stores`).
+pub mod stores {
+    pub const BUFFER: u8 = 1;
+    pub const IMAGE: u8 = 2;
+    pub const GLOBAL: u8 = 4;
+    pub const SCALAR: u8 = 8;
+    /// Not known (a program not translated from the console's instructions): may store anywhere.
+    pub const UNKNOWN: u8 = 0xFF;
+
+    /// The kinds of memory a program's instructions store to (stores and atomics).
+    pub fn of(p: &crate::ir::Program) -> u8 {
+        let mut m = 0u8;
+        for b in &p.blocks {
+            for i in &b.insts {
+                m |= kind(i.name());
+            }
+        }
+        m
+    }
+
+    /// The kind of memory store instruction `name` makes (0: none).
+    pub fn kind(name: &str) -> u8 {
+        if name.starts_with("buffer_store") || name.starts_with("buffer_atomic") || name.starts_with("tbuffer_store") {
+            BUFFER
+        } else if name.starts_with("image_store") || name.starts_with("image_atomic") {
+            IMAGE
+        } else if name.starts_with("global_store") || name.starts_with("global_atomic") || name.starts_with("flat_store") || name.starts_with("flat_atomic") || name.starts_with("scratch_store") {
+            GLOBAL
+        } else if name.starts_with("s_buffer_store") || name.starts_with("s_store") || name.starts_with("s_atomic") || name.starts_with("s_buffer_atomic") {
+            SCALAR
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn store_kinds_by_name() {
+            assert_eq!(super::kind("buffer_store_dword"), super::BUFFER);
+            assert_eq!(super::kind("buffer_atomic_add"), super::BUFFER);
+            assert_eq!(super::kind("image_store_mip"), super::IMAGE);
+            assert_eq!(super::kind("global_store_dwordx4"), super::GLOBAL);
+            assert_eq!(super::kind("flat_atomic_cmpswap"), super::GLOBAL);
+            assert_eq!(super::kind("buffer_load_dword"), 0);
+            assert_eq!(super::kind("image_sample"), 0);
+            assert_eq!(super::kind("ds_write_b32"), 0);
+        }
     }
 }

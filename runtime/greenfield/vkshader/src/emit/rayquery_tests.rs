@@ -266,6 +266,7 @@ fn ray_query_program() -> HostShader {
         root_uavs: vec![0],
         root_indexed_views: Vec::new(),
         kept_per_lane: None,
+        stores: 0,
         ray_queries: super::RayQueries {
             tlas_srvs: vec![(SLOT_TLAS_BASE, 1, 0)],
             found: [1, 0],

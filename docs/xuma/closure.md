@@ -26,8 +26,8 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 | Item | What | Test | State |
 |---|---|---|---|
 | C1 (C9-2) | Queue-order module: batch write set by queue position (reported GPU writes; with C2 the writer sets) | unit | open |
-| C2 (C9-3) | Translator store reflection per program (unordered slots by table or index, root views, by-address roots) as a C7 convention, read by vkback | vkshader unit on a store corpus | open |
-| C3 (C9-4, P1-D) | Clamp prologue kept only when no op of the epoch can write the indirect record (writer sets), else the clamp at its op | memory_contracts: dispatch stores args through a table view, indirect draw | open |
+| C2 (C9-3) | Translator store reflection per program (unordered slots by table or index, root views, by-address roots) as a C7 convention, read by vkback | vkshader unit on a store corpus | code: `HostShader::stores` (buffer, image, global/flat, scalar stores and atomics, from the console instructions, computed at `emit` for every form; UNKNOWN outside it), meta `stores`, `Translated::stores` (None for older metas: may store). Coarse (kinds, not destinations): destinations are the next refinement |
+| C3 (C9-4, P1-D) | Clamp prologue kept only when no op of the epoch can write the indirect record (writer sets), else the clamp at its op | memory_contracts: dispatch stores args through a table view, indirect draw | code: a clamp after any op that may store (since the prologue opened) is put at its own op; staged-copy case rule-32 |
 | C4 (C9-4, P1-E) | Exact homes, depth twins, write-back kinds kept by content version and writer sets, not by table-read hooks | memory_contracts: indexed exact home after a CPU write | open |
 | C5 (C9-4, P1-A) | Fill placed at its consumer when a GPU write of its source is in the batch write set (the buffer-copy case already holds: guard test) | guard test + shader-store variant after C2 | open |
 | C6 (C9-10) | Descriptor content at queue positions: serial recording done (d9a3c02e, test); parallel recording carries call positions (pass H, disabled until then) | c9_a_slot_changed_inside_an_execute... | serial done |
@@ -82,4 +82,6 @@ closure.
 | What | Why | How to bring back |
 |---|---|---|
 | Parallel list recording (`VKB_LIST_THREADS` default 4 -> 1, d9a3c02e) | its pre-pass runs a list's slot reads before recording it: no queue position for a slot change inside a list (C9.4) | the pre-pass records each slot job's call position; tapes cut at scope positions; merge places each scope's update |
+| Shared clamp prologue (one per epoch) | a clamp after an op whose program may store cannot read its record early (C9.2, closure C3) | with store destinations (not only kinds) in the reflection, keep the shared prologue when no store can reach the record |
+| RT heap blocks of 256 MiB | blocks come from arena pieces (closure E2): at most a quarter of an arena block | none needed |
 | One slot update per submission (P1-10) | replaced by slot scopes where a slot changes after ops of the submission | none needed (scopes only where bytes change) |
