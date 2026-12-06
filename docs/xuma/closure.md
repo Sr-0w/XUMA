@@ -88,6 +88,20 @@ The architecture is finished only after C0-C9, DS-0..DS-4 and E3, with the memor
 respected in gameplay.
 
 ## Group DS (after A-E)
+### DS state (2026-12-06 night)
+
+| Step | Done | Tests |
+|---|---|---|
+| DS-0 | destination identity (ledger page and generation) at Submit vs at the write, rule-32 on change; two queues writing the same bytes at once rule-32; vk204: 0 of both in the game | `ds0_a_destination_whose_pages_changed_since_submit_is_loud` |
+| DS-1 | a queued read holds its file (refcount until done or dropped); a status dropped by close gives its use back; a command on a closed queue is rule-32 | `ds1_a_queued_read_holds_its_file`, `ds1_a_status_dropped_by_close_gives_its_use_back` |
+| DS-2 | order across all queues by physical footprint (ledger page numbers, page lists read at Submit): two requests over the same bytes land in submit order whatever addresses, aliases or lists name them; write leases in the ledger from Submit to report (unmapping or freeing a leased page is rule-32); no timed waits: page-list poll, page-write retries and read retry sleeps removed (rule-32 instead), self-submission of a full queue rule-32 | `ds2_requests_over_the_same_page_land_in_submit_order_across_queues`, `a_leased_page_unmapped_or_freed_is_loud`, `a_read_into_memory_that_stays_guarded_fails_loudly_without_waiting` |
+| DS-3 | one completion sequencer (status, fence, event after the C8 report), error record and event | open |
+| DS-4 | cancellation, API surface | open |
+
+Pass E open item (from C9-7): bottom levels whose bytes the title relocates into other physical pages at
+the same address (vk204 diagnostic: the address shows other pages) have no host structure there
+(audit P2-H, relocation by copy): rule-32, kept loud.
+
 
 DS-0 evidence, DS-1 lifetimes, DS-2 destination leases and cross-queue order (P1-6), DS-3 one
 completion sequencer, DS-4 cancellation and API surface (dstorage-integration-audit.md, remediation.md

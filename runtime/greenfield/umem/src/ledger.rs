@@ -118,6 +118,9 @@ pub struct Ledger {
     transitions: Vec<Transition>,
     watching: bool,
     seq: u64,
+    /// DS-2 (C0): write leases: pages a DirectStorage request will write, from the title's Submit to
+    /// its report (count per page number). Hiding or freeing a leased page is a rule-32 error.
+    leases: HashMap<u64, u32>,
 }
 
 static STREAM: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
@@ -224,6 +227,9 @@ impl Ledger {
         if let Some(&bad) = numbers.iter().find(|n| !self.pages.contains_key(n)) {
             return Err(Refusal::UnknownNumber(bad));
         }
+        if let Some(&n) = numbers.iter().find(|n| self.leases.contains_key(n)) {
+            crate::loud::fail("DS-2 (C0): a page under a DirectStorage write lease is freed", || format!("page {n:#x}"));
+        }
         let mut gone = Vec::new();
         for n in numbers {
             let page = self.pages.get_mut(n).expect("checked");
@@ -307,6 +313,10 @@ impl Ledger {
     }
 
     fn hide(&mut self, addr: u64) -> Option<Backing> {
+        let n = *self.at.get(&addr)?;
+        if self.leases.contains_key(&n) {
+            crate::loud::fail("DS-2 (C0): a page under a DirectStorage write lease stops being shown at an address", || format!("page {n:#x} at {addr:#x}"));
+        }
         let n = self.at.remove(&addr)?;
         let page = self.pages.get_mut(&n).expect("index names a known page");
         page.views.retain(|&v| v != addr);
@@ -405,6 +415,33 @@ impl Ledger {
     pub fn free_committed(&mut self, backings: &[Backing]) -> Vec<Backing> {
         let numbers: Vec<u64> = backings.iter().filter(|b| matches!(b, Backing::Chunk(..))).filter_map(|b| self.by_backing.get(b).copied()).collect();
         self.free_any(&numbers).unwrap_or_default()
+    }
+
+    /// DS-2: write leases on `numbers` (pages the ledger knows; others are ignored), held by a
+    /// DirectStorage request from the title's Submit to its report.
+    pub fn lease(&mut self, numbers: &[u64]) {
+        for n in numbers {
+            if self.pages.contains_key(n) {
+                *self.leases.entry(*n).or_default() += 1;
+            }
+        }
+    }
+
+    /// DS-2: the leases `lease` took on `numbers` go.
+    pub fn unlease(&mut self, numbers: &[u64]) {
+        for n in numbers {
+            if let Some(c) = self.leases.get_mut(n) {
+                *c -= 1;
+                if *c == 0 {
+                    self.leases.remove(n);
+                }
+            }
+        }
+    }
+
+    /// Whether page `number` is under a write lease.
+    pub fn leased(&self, number: u64) -> bool {
+        self.leases.contains_key(&number)
     }
 
     /// The page number of a backing.
@@ -826,5 +863,26 @@ mod tests {
         // The owners' own calls go through.
         l.unmap_committed(0x20_0000_0000, PAGE).unwrap();
         l.free(&[title]).unwrap();
+    }
+
+    /// DS-2 (C0): a page under a DirectStorage write lease that the title unmaps or frees is a
+    /// rule-32 error; once the lease goes, the same calls are quiet.
+    #[test]
+    fn a_leased_page_unmapped_or_freed_is_loud() {
+        const HIDE: &str = "DS-2 (C0): a page under a DirectStorage write lease stops being shown at an address";
+        const FREE: &str = "DS-2 (C0): a page under a DirectStorage write lease is freed";
+        let mut l = Ledger::new();
+        let n = l.allocate(1, |_| Backing::Pool(0x77_0000)).unwrap();
+        l.map(0x77_0000_0000, &[n]).unwrap();
+        l.lease(&[n]);
+        let (h, f) = (crate::loud::count(HIDE), crate::loud::count(FREE));
+        l.unmap(0x77_0000_0000, PAGE).unwrap();
+        l.free(&[n]).unwrap();
+        assert_eq!((crate::loud::count(HIDE), crate::loud::count(FREE)), (h + 1, f + 1));
+        l.unlease(&[n]);
+        let m = l.allocate(1, |_| Backing::Pool(0x78_0000)).unwrap();
+        l.map(0x78_0000_0000, &[m]).unwrap();
+        l.unmap(0x78_0000_0000, PAGE).unwrap();
+        assert_eq!(crate::loud::count(HIDE), h + 1, "an unleased page was reported");
     }
 }

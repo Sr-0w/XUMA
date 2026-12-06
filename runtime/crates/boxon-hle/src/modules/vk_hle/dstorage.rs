@@ -582,6 +582,9 @@ struct Lane {
     /// over bytes an earlier read of the queue still writes waits for it (requests of one queue land
     /// in enqueue order where they overlap).
     writing: BTreeMap<u64, (usize, usize)>,
+    /// DS-2: the physical footprint of each submitted read (`footprint`, made at the title's Submit,
+    /// where its page list is valid), until it is done.
+    prints: HashMap<u64, admit::Print>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
 }
@@ -834,7 +837,13 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter_map(|(id, l)| Some((id, l, l.startable()?)));
+        // DS-2: across all queues by physical footprint (`admit::startable_across`).
+        let waiting: Vec<(u64, Vec<(u64, &admit::Print)>)> = self.lanes.iter().filter(|(_, l)| !l.reads.is_empty()).map(|(&id, l)| (id, l.reads.iter().take(admit::SCAN).filter_map(|(s, _)| Some((*s, l.prints.get(s)?))).collect())).collect();
+        let running: Vec<&admit::Print> = self.lanes.values().flat_map(|l| l.running.iter().filter_map(|s| l.prints.get(s))).collect();
+        let can: HashMap<u64, usize> = admit::startable_across(&waiting, &running).into_iter().collect();
+        drop(waiting);
+        drop(running);
+        let busy = || self.lanes.iter().filter_map(|(id, l)| Some((id, l, *can.get(id)?)));
         let (_, class) = busy().map(|(_, l, _)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id, at) = busy()
             .filter(|(_, l, _)| l.class == class)
@@ -884,12 +893,16 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        release_source(&job.request);
         self.staged -= job.staging;
         stream_log::RUNNING.fetch_sub(1, Ordering::Relaxed);
         stream_log::STAGED.store(self.staged, Ordering::Relaxed);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             lane.writing.remove(&job.seq);
+            if let Some(print) = lane.prints.remove(&job.seq) {
+                umem::ledger::lock().unlease(&leased_pages(&print));
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -925,6 +938,10 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
+                    let print = footprint(&read.request);
+                    // DS-2 (C0): its pages are under a write lease until its report.
+                    umem::ledger::lock().lease(&leased_pages(&print));
+                    lane.prints.insert(seq, print);
                     lane.reads.push_back((seq, read));
                     stream_log::WAITING.fetch_add(1, Ordering::Relaxed);
                 }
@@ -946,6 +963,7 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             writing: BTreeMap::new(),
+            prints: HashMap::default(),
             failures: BTreeMap::new(),
             closed: false,
         }
@@ -963,9 +981,11 @@ impl Lane {
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
-            let Some((_, status)) = self.statuses.pop_front() else {
+            let Some((_, mut status)) = self.statuses.pop_front() else {
                 return;
             };
+            // (Its use is given back below.)
+            status.counted = false;
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
@@ -1017,9 +1037,23 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    for c in &lane.unsubmitted {
+        if let Command::Read(r) = c {
+            release_source(&r.request);
+        }
+    }
     lane.unsubmitted.clear();
     stream_log::WAITING.fetch_sub(lane.reads.len() as u32, Ordering::Relaxed);
+    for (_, r) in &lane.reads {
+        release_source(&r.request);
+    }
     lane.reads.clear();
+    let dropped: Vec<u64> = lane.prints.keys().filter(|s| !lane.running.contains(s)).copied().collect();
+    for s in dropped {
+        if let Some(print) = lane.prints.remove(&s) {
+            umem::ledger::lock().unlease(&leased_pages(&print));
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -1176,6 +1210,49 @@ fn ledger_print(ids: &[Option<(u64, u32)>]) -> (u64, u32) {
     (h, ids.iter().filter(|i| i.is_some()).count() as u32)
 }
 
+/// DS-2: the request's physical footprint (`admit::Print`): for each page it writes, the page's
+/// identity and the bytes written in it. Address destinations: the ledger's page number of each
+/// page (an address it does not know stands for itself); page lists: the title's page numbers.
+fn footprint(request: &Request) -> admit::Print {
+    let mut out = vec![];
+    if request.destination.is_null() {
+        return out;
+    }
+    if request.options & PAGE_DESTINATION != 0 {
+        let (offset, len) = Traced::bytes(request);
+        let pages = read_list(request.destination.cast(), offset, len);
+        let (mut at, end) = (offset, offset + len);
+        while at < end {
+            let i = at / PAGE;
+            let hi = ((i + 1) * PAGE).min(end);
+            if let Some(&n) = pages.get(i).filter(|&&n| n != 0) {
+                out.push((n as u64, (at - i * PAGE) as u32, (hi - i * PAGE) as u32));
+            }
+            at = hi;
+        }
+        return out;
+    }
+    let s = request.destination as usize;
+    let end = s + request.destination_size.max(request.source_size) as usize;
+    let l = umem::ledger::lock();
+    let mut at = s;
+    while at < end {
+        let page = at & !(PAGE - 1);
+        let hi = (page + PAGE).min(end);
+        let key = l.shown_at(page as u64).map_or(admit::UNTRACKED | page as u64, |(n, _)| n);
+        out.push((key, (at - page) as u32, (hi - page) as u32));
+        at = hi;
+    }
+    out
+}
+
+/// DS-2: the pages of a footprint the ledger knows (its leases).
+fn leased_pages(print: &admit::Print) -> Vec<u64> {
+    let mut v: Vec<u64> = print.iter().map(|p| p.0).filter(|k| k & admit::UNTRACKED == 0).collect();
+    v.dedup();
+    v
+}
+
 /// A hash of the page numbers a request's list holds now; 0 without one.
 fn list_hash(request: &Request) -> u64 {
     list_of(request).map_or(0, |pages| {
@@ -1326,10 +1403,19 @@ struct Status {
     index: u32,
     /// For the log.
     enqueued: u64,
+    /// Its entry's use is counted (`enqueue_status`) and not given back yet (`Lane::flush` writes it).
+    counted: bool,
 }
 
 impl Drop for Status {
     fn drop(&mut self) {
+        // DS-1: a status dropped unwritten (its queue closed) gives its use back: otherwise a later
+        // use of the entry never completes.
+        if self.counted {
+            // SAFETY: we hold a reference to the array.
+            let state = &unsafe { &*self.array }.state;
+            let _ = state.uses[self.index as usize].fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| u.checked_sub(1));
+        }
         release(self.array);
     }
 }
@@ -1355,7 +1441,23 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     // Frame flight recorder (vkback frec.rs): requests and bytes of this frame.
     boxon_gpu_vk::FRAME_IO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     boxon_gpu_vk::FRAME_IO[1].fetch_add(u64::from(request.destination_size), std::sync::atomic::Ordering::Relaxed);
+    // DS-1 (C4): a queued read holds its file until it is done or dropped (`release_source`).
+    hold_source(&request);
     queue(this, Command::Read(Read { request, note }));
+}
+
+/// DS-1: a read from a file holds a reference on the file object while it is queued or running.
+fn hold_source(r: &Request) {
+    if r.options & MEMORY_SOURCE == 0 && !r.source.is_null() {
+        add_ref_instance::<File>(r.source.cast());
+    }
+}
+
+/// DS-1: the reference `hold_source` took (the read is done or dropped).
+fn release_source(r: &Request) {
+    if r.options & MEMORY_SOURCE == 0 && !r.source.is_null() {
+        release::<File>(r.source.cast_mut().cast());
+    }
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1381,7 +1483,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    queue(this, Command::Status(Status { array, index, enqueued, counted: true }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1411,18 +1513,21 @@ fn queue(this: QueueRef, command: Command) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+            // DS-1: a command on a closed (or unknown) queue is dropped, said aloud (a status releases
+            // its array and its use; a read its file).
+            crate::loud::fail("DS-1: a command enqueued on a closed DirectStorage queue (dropped)", || format!("queue {id:#x}"));
+            if let Command::Read(r) = &command {
+                release_source(&r.request);
+            }
+            return;
         };
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
         if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
-            tracing::warn!(
-                queue = id,
-                commands = lane.unsubmitted.len(),
-                "dstorage: a queue full of commands that are not submitted submits itself"
-            );
+            let n = lane.unsubmitted.len();
+            crate::loud::fail("DS-2: a DirectStorage queue full of commands the title did not submit submits itself", || format!("queue {id:#x}, {n} commands"));
             lanes.submit(id, true);
             scheduler.work.notify_all();
             continue;
@@ -1764,10 +1869,11 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             tries,
             "dstorage: a read of the file failed"
         );
+        // DS-2: no timing: said aloud, tried again at once once the destination is opened again.
+        crate::loud::fail("DS-2: a DirectStorage read of its file failed (tried again)", || format!("{error} at offset {}, {} bytes, try {tries}", request.offset, out.len()));
         if tries == READ_RETRIES {
             break Err(from_win32(&error));
         }
-        std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
         boxon_gpu_vk::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
@@ -1955,12 +2061,13 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         boxon_core::env::parse::<u32>("BOXON_DSTORAGE_RETRIES").unwrap_or(12)
     });
-    let mut written = timed(Stage::Copy, || super::xmem::write_physical(pages, offset, &data[..n]));
-    let mut tries = 0;
-    while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
-        tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let written = timed(Stage::Copy, || super::xmem::write_physical(pages, offset, &data[..n]));
+    let tries = 0;
+    let _ = retries;
+    if !written {
+        // DS-2: no timed retries: a page list whose pages cannot be written is a rule-32 error and
+        // the request fails (the title's protocol makes its list valid at Submit).
+        crate::loud::fail("DS-2: a DirectStorage destination's physical pages could not be written", || format!("{} pages from offset {offset}, {len} bytes", pages.len()));
     }
     if written {
         timed(Stage::Notice, || super::xmem::pages_written(pages, offset, n));
@@ -2040,18 +2147,13 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     }
     // Timed from here: what took long before was the lock on the page table
     // (which the title's mapping calls hold), not the list.
-    let started = std::time::Instant::now();
-    let mut known = false;
-    while !known && started.elapsed().as_millis() < 1500 {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        pages = read_list(list, offset, len);
-        known = super::xmem::pages_known(&pages, offset, len);
+    // DS-2: no polling: a list read after the title's Submit names its pages (its protocol); one
+    // that does not is a rule-32 error, used as it is.
+    pages = read_list(list, offset, len);
+    let known = super::xmem::pages_known(&pages, offset, len);
+    if !known {
+        crate::loud::fail("DS-2: a DirectStorage destination's page list names pages the title does not own", || format!("{} pages from offset {offset}, {len} bytes", pages.len()));
     }
-    tracing::warn!(
-        ms = started.elapsed().as_millis() as u64,
-        known,
-        "dstorage: a destination's page list was not filled in yet"
-    );
     pages
 }
 
@@ -2243,6 +2345,40 @@ mod tests {
         let mut l = umem::ledger::lock();
         l.unmap(at as u64, 0x10000).unwrap();
         l.free(&[first, second]).unwrap();
+    }
+
+    /// DS-1 (C4): a queued read holds its file: the title letting the file go before it submits does
+    /// not take the file from under the read (before: the last release closed its handles).
+    #[test]
+    fn ds1_a_queued_read_holds_its_file() {
+        let plain = pattern(4096);
+        let (_dir, file) = file_with(&plain);
+        let (queue, array) = (new_queue(0), status_array(1));
+        let mut out = vec![0u8; 4096];
+        enqueue(queue, &request(0, out.as_mut_ptr().cast(), 4096, file, 0, 4096));
+        enqueue_status(queue, array, 0);
+        let release_file: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        release_file(file);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK, "DS-1: the read failed once the title let its file go");
+        assert_eq!(out, plain);
+        void(queue, 0x40);
+    }
+
+    /// DS-1: a status entry enqueued on a queue closed before it was written gives its use back: the
+    /// same entry used on another queue completes (before: the closed queue's use stayed counted
+    /// and the entry never completed).
+    #[test]
+    fn ds1_a_status_dropped_by_close_gives_its_use_back() {
+        let array = status_array(1);
+        let closed = new_queue(1);
+        enqueue_status(closed, array, 0);
+        void(closed, 0x40);
+        let queue = new_queue(1);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        void(queue, 0x40);
     }
 
     #[test]
@@ -2455,34 +2591,32 @@ mod tests {
         }
     }
 
+    /// DS-2 (no timing): a read into memory that stays guarded (not by our own write watch, which
+    /// `kernel_will_write` opens before the read is tried again) fails, each failed try a rule-32
+    /// error; nothing waits for the guard to go away. (Before DS-2: tries 1, 2, 4 .. ms apart until a
+    /// thread opened the page after 20 ms.)
     #[test]
-    fn a_read_into_memory_guarded_for_a_moment_is_tried_again() {
+    fn a_read_into_memory_that_stays_guarded_fails_loudly_without_waiting() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, PAGE_READONLY, VirtualAlloc, VirtualProtect,
         };
+        const KIND: &str = "DS-2: a DirectStorage read of its file failed (tried again)";
         let plain = pattern(3 * 4096);
         let (_dir, file) = file_with(&plain);
-        // SAFETY: a fresh allocation; its middle page is read-only until the
-        // thread opens it, as a guard of the GPU side's would be.
+        // SAFETY: a fresh allocation; its middle page read-only for the whole test.
         let at = unsafe {
             VirtualAlloc(std::ptr::null(), plain.len(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         } as usize;
         assert_ne!(at, 0);
-        let protect = move |to| {
-            let mut old = 0;
-            // SAFETY: as above.
-            unsafe { VirtualProtect((at + 4096) as *const _, 4096, to, &mut old) }
-        };
-        assert_ne!(protect(PAGE_READONLY), 0);
-        let opener = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            protect(PAGE_READWRITE)
-        });
+        let mut old = 0;
+        // SAFETY: as above.
+        assert_ne!(unsafe { VirtualProtect((at + 4096) as *const _, 4096, PAGE_READONLY, &mut old) }, 0);
+        let before = crate::loud::count(KIND);
+        let started = Instant::now();
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
-        assert_ne!(opener.join().unwrap(), 0);
-        // SAFETY: as above, all of it readable.
-        assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
+        assert!(execute(&r).is_err(), "a read into memory that stays guarded succeeded");
+        assert!(crate::loud::count(KIND) > before, "DS-2: a failed read was not said aloud");
+        assert!(started.elapsed() < Duration::from_millis(200), "DS-2: the failing read waited ({:?})", started.elapsed());
     }
 
     /// What ways of reading a file give, at `BOXON_BENCH_FILE` (a file of
@@ -2650,7 +2784,7 @@ mod tests {
             let state = unsafe { &(*array).state };
             state.uses[index as usize].fetch_add(1, Ordering::AcqRel);
             state.entries[index as usize].store(E_PENDING, Ordering::Release);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, counted: true })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

@@ -26,6 +26,38 @@ pub(super) fn next_startable(waiting: impl Iterator<Item = Option<(usize, usize)
     None
 }
 
+/// DS-2: the physical footprint of a destination: for each page it writes, the page's identity (the
+/// ledger's page number; an address the ledger does not know: `UNTRACKED | page address`) and the
+/// bytes written in it. Two destinations overlap when they write a byte of one page, whatever
+/// addresses, aliases or page lists name it.
+pub(super) type Print = Vec<(u64, u32, u32)>;
+
+/// The key bit of a page the ledger does not know (its virtual address stands for it).
+pub(super) const UNTRACKED: u64 = 1 << 63;
+
+pub(super) fn prints_overlap(a: &Print, b: &Print) -> bool {
+    a.iter().any(|&(k, lo, hi)| b.iter().any(|&(k2, lo2, hi2)| k == k2 && lo < hi2 && lo2 < hi))
+}
+
+/// DS-2: which waiting read of each queue may start, across all queues (`waiting`: per queue, its
+/// waiting reads in queue order as (submit sequence, footprint)): the first, in its queue's order,
+/// whose footprint overlaps no running read's (any queue) and no read submitted before it that has
+/// not started (any queue). Two requests over the same bytes land in submit order.
+pub(super) fn startable_across(waiting: &[(u64, Vec<(u64, &Print)>)], running: &[&Print]) -> Vec<(u64, usize)> {
+    let mut out = vec![];
+    for (lane, reads) in waiting {
+        for (i, &(seq, print)) in reads.iter().take(SCAN).enumerate() {
+            let earlier_here = reads[..i].iter().any(|&(_, p)| prints_overlap(print, p));
+            let earlier_there = waiting.iter().filter(|(l, _)| l != lane).flat_map(|(_, r)| r.iter().take(SCAN)).any(|&(s, p)| s < seq && prints_overlap(print, p));
+            if !earlier_here && !earlier_there && !running.iter().any(|p| prints_overlap(print, p)) {
+                out.push((*lane, i));
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,5 +85,24 @@ mod tests {
         assert_eq!(next_startable([Some((0, 10)), Some((8, 20))].into_iter(), &[(5, 8)]), None);
         // Transitively: the third overlaps the second, which waits behind the head.
         assert_eq!(next_startable([Some((0, 10)), Some((8, 20)), Some((18, 25))].into_iter(), &[(0, 4)]), None);
+    }
+
+    #[test]
+    fn ds2_requests_over_the_same_page_land_in_submit_order_across_queues() {
+        // Page 7, bytes 0..100 (queue 1, seq 1) and 50..60 (queue 2, seq 2, an alias of the same page).
+        let a: Print = vec![(7, 0, 100)];
+        let b: Print = vec![(7, 50, 60)];
+        let c: Print = vec![(9, 0, 10)];
+        // Both waiting: only the earlier starts; queue 2's read over other bytes may.
+        let waiting = vec![(1, vec![(1, &a)]), (2, vec![(2, &b), (3, &c)])];
+        assert_eq!(startable_across(&waiting, &[]), vec![(1, 0), (2, 1)]);
+        // The earlier one running: the later waits until it is done.
+        let waiting = vec![(2, vec![(2, &b)])];
+        assert_eq!(startable_across(&waiting, &[&a]), vec![]);
+        assert_eq!(startable_across(&waiting, &[]), vec![(2, 0)]);
+        // Other bytes of the same page do not wait.
+        let d: Print = vec![(7, 100, 200)];
+        let waiting = vec![(2, vec![(2, &d)])];
+        assert_eq!(startable_across(&waiting, &[&a]), vec![(2, 0)]);
     }
 }
