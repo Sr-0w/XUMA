@@ -175,6 +175,18 @@ so that aliases of unledgered memory are seen; (5) refills by written range inst
 textures. Validation: the synthetic tests of C8, then `XUMA_TEXPATH` sections "black now", "bytes
 landed after a fill" and "dropped as their pages changed" at 0 for causes that are ours.
 
+**Open (vk158, 2026-12-06): the budget books overruns but nothing keeps VRAM under the device's budget.**
+Every run sits at 12.4-13.0 GB of a 13.15 GB VRAM budget, almost all of it our derived data (texture
+copies 8-9.3 GB, RT structures 3.6-4.1 GB) over the title's own memory; vk158's RT structures grew to
+6.4 GB, VRAM went 1 GB past the budget and the device was lost. M5 counts and reports (`overrun`) but
+has no answer the interface promised ("an eviction it can justify"): texture eviction only takes
+textures no descriptor slot names, RT structures are never evicted. To design, from data first
+(vk159's split of RT memory: live bottom/top levels vs graves still named): (1) whether RT growth is
+the title's live set or structures we keep too long (top levels' `keeps`, the instance table); (2) a
+placement rule for derived data under pressure (an explicit, counted GTT placement, as texture spills
+already are, never a silent fallback); (3) the lasting answer, pass C: textures sampled from title
+memory without permanent copies (the 9 GB of copies is the duplication C forbids).
+
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
 XUMA is one architecture we own end to end, not a pile of patches on Boxon/VKtory. Recent bugs
