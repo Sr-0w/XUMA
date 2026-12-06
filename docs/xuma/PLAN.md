@@ -226,7 +226,7 @@ no starvation on the production paths; (5) several consecutive STRICT runs with 
 representative memory pressure, no visual or significant performance regression; (6) the memory
 budget is controlled (enforced, not only observed); (7) remaining limits documented; (8) GPU -> GPU
 coherence (C9, gpu-coherence-audit.md, verdict FAIL 2026-12-06) implemented and checked: remediation.md
-"C9"; (9) DirectStorage steps DS-0..DS-4 (remediation.md "DirectStorage", after C9). Corruption G
+"C9"; (9) DirectStorage steps DS-0..DS-4 (remediation.md "DirectStorage", after C9); (10) E3: the unified memory exploited by the renderer (closure.md group E3: passes A and C re-evaluated, census of in-place vs derived resources, in-place generalised, placement by use, derived only for real layout conversions) with the memory budget respected in gameplay (STRICT). The architecture is finished only then. Corruption G
 stays open until its cause is shown and fixed, even with zero rule-32 errors. Then ARCHITECTURE.md,
 CONTRACTS.md, PLAN.md and STATE.md state the final architecture and the guarantees demonstrated.
 **New optimisations that could change the foundations are suspended until then**; diagnostic tools

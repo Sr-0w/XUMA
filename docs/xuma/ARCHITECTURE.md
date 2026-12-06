@@ -178,3 +178,17 @@ Rules that follow:
 * **Today's constraint.** Settings get one reader and one name; whatever changes translation is in
   the translation key; diagnostics stay outside the rendering path. The current target remains
   native 1440p, Series X profile, hardware RT, STRICT Native Only.
+
+## 12. The renderer exploits the unified memory (closure E3, lead 2026-12-06)
+
+umem gives one physical identity per page, placement by use and coherence (C0-C9); the renderer must
+use it, not keep a second memory beside it. Rules:
+* A resource uses the title's pages directly (a buffer, a by-address access, an image in place)
+  wherever Vulkan can read the console's layout there.
+* A derived representation exists only where a layout conversion is truly needed (a tiling or
+  format Vulkan cannot sample in place); it is one representation, coherent through C8/C9, with
+  its lifetime and residence controlled by the budget, and it is counted by category.
+* Placement follows real use (umem homes): pages the GPU reads live where it reads them, without
+  needless migrations or ping-pong.
+* The memory budget is respected in gameplay by this, not by a larger limit, lower fidelity or more
+  eviction. Measured by the census of in-place vs derived bytes per category (closure E3-2).

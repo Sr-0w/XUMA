@@ -47,7 +47,7 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 | Item | What | Test | State |
 |---|---|---|---|
 | E1 | One enforcing authority: every device allocation within the limit or reclaimed for; device room kept for allocators without a reclaimer (d9a3c02e) | p1_11 tests; vk200: overruns 0 | partial: vk200 still 5 overruns (RT structure block, RT scratch, upload) |
-| E3 | Capacity: with every mechanism in place (E1, E2), the boat scene's working set passes the VRAM limit (vk203: 16 overruns, image blocks with nothing evictable: ~10 GB of texture copies shown by slots, besides the title's memory). Overruns stay rule-32 (STRICT aborts). The structural answer is one physical identity for textures (copies are a second home: textures in place on VRAM-homed title pages where the layout allows, pass A/C), not a looser limit | STRICT run with the boat scene | open (blocks STRICT validation of the boat scene) |
+| E3 | (see group E3 below) Capacity: with every mechanism in place (E1, E2), the boat scene's working set passes the VRAM limit (vk203: 16 overruns, image blocks with nothing evictable: ~10 GB of texture copies shown by slots, besides the title's memory). Overruns stay rule-32 (STRICT aborts). The structural answer is one physical identity for textures (copies are a second home: textures in place on VRAM-homed title pages where the layout allows, pass A/C), not a looser limit | STRICT run with the boat scene | open (blocks STRICT validation of the boat scene) |
 | E2 | One device-memory suballocator for images **and** buffers (RT structures, RT scratch, upload rings): their memory comes from the arena's blocks (memory allocated with device addresses), so the room the reclaimer makes inside blocks serves every consumer. Cause: fragmentation; vk200 had 2 GB free inside image blocks while a 256 MiB RT block found no device room (a block with one shown image cannot go back to the device) | memory_contracts: at the limit with fragmented image blocks, an RT structure and a scratch range are made without an overrun | **done** (code 86c26741 + scratch block size and memory type fix): test `e2_rt_heaps_take_arena_room_at_the_limit_without_an_overrun` (the contracts' device now has hardware RT, as the game) |
 
 ### E2 design
@@ -65,6 +65,27 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
    rule-32 error, never a silent drop.
 4. Test: memory_contracts, the VRAM limit set with image blocks fragmented (every block holds a shown
    texture), then an RT structure and a scratch range: made from pieces, no overrun.
+
+## Group E3: the unified memory exploited by the renderer (lead, 2026-12-06)
+
+Part of the closure, after C0-C9 and DS-0..DS-4. vk203 measured ~10 GB of texture copies in VRAM
+besides the title's own memory: incompatible at that scale with one physical identity per page,
+placement by use and the fewest redundant representations. Not answered by a larger budget, lower
+fidelity, hidden overruns or more eviction; no new architecture: the one built (umem, ledger,
+derived registry, C8/C9) is exploited fully.
+
+| Item | What | Measure / test | State |
+|---|---|---|---|
+| E3-1 | Re-evaluate passes A and C with every guarantee now in place (C0-C9, DS): earlier runs' conclusions are not taken as still valid | written in closure.md, then PLAN.md | open |
+| E3-2 | Census of what the renderer holds: which resources use the title's pages directly (buffers, by-address, in-place images), which need a derived representation, by category, with bytes | a census line per window (images in place / copies by reason: tiling, format, mips, aliasing, GPU-written), measured in a run | open |
+| E3-3 | Each derived category classified: a Vulkan constraint that cannot be avoided (a layout Vulkan cannot sample in place: tiled or swizzled formats, compressed layouts) or a limitation inherited from Boxon (a copy kept where an in-place image or view would do) | table in closure.md with the evidence per category | open |
+| E3-4 | In-place resources generalised wherever technically possible (linear layouts, buffers, render targets and GPU-written textures in their pages where the layout allows): no copy beside the page | memory_contracts tests per category (in place, coherent through C8/C9) | open |
+| E3-5 | RAM/VRAM placement by real use (umem homes), no needless migration, no ping-pong (pass A rule) | run: placement counters, migrations per page, no ping-pong | open |
+| E3-6 | What truly needs a layout conversion keeps one coherent derived representation with controlled lifetime and residence (C8/C9, budget) | the census: derived bytes = conversion-only | open |
+| E3-7 | Budget respected in gameplay: 0 overruns in the boat scene and the cut scenes, with E3-4..E3-6 | STRICT runs | open |
+
+The architecture is finished only after C0-C9, DS-0..DS-4 and E3, with the memory budget actually
+respected in gameplay.
 
 ## Group DS (after A-E)
 
