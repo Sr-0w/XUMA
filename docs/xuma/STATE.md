@@ -1,16 +1,17 @@
 # Vulkan backend: state (read first after a compaction)
 
 **Early 2026-12-06 (latest):**
-* M0-M5 all merged (M4 + C8 content versions on `xuma/texpath`, M5 budget). vk157: 0 rule-32. Water
-  back since vk156 (fill race fix). G open (title re-streamed address; next lead: C6 progress signals).
-* vk158: device lost at 6 min, VRAM 1 GB past the device budget; cause (vk159 split, 52ef587b): top
-  levels kept every bottom level of their build's instance table, holding structures the title let go
-  (3.3 GiB of graves). Fixed 624be17e (prep marks named entries; keeps narrowed at retire); vk160
-  validates. Open architecture item: budget enforcement for derived data (PLAN.md, after M5).
+* M0-M5 merged. STRICT: vk161 clean 25 min (0 rule-32); vk162 aborted on a CPU-filled copy whose memory
+  became umem's (fixed 47414673 + synthetic test); vk163 (non-STRICT) 0 rule-32; vk164 = STRICT check.
+* RT leak fixed: structures buried twice were never destroyed (e54778e8; ~1.4 GB VRAM; vk158's device
+  loss); tops keep only the bottoms they name (624be17e). Budget enforcement for derived data: open
+  architecture item (PLAN.md).
+* Water: intermittent, unexplained (water-differential.md; vk163 had water; refill path, VRAM at F and
+  H1 alone ruled out). Do not sweep switches; next samples from normal runs.
 * GPU time (vk159, boat): title compute 48 %, draws 23 %, sync 17 % (1,600 barriers/frame), copies 6-11 %;
-  no dominant program. 14-15.6 fps. Lowering PoC: 1-8 % fewer instructions (criterion not met).
-* Next: vk160 result -> STRICT acceptance run of M5 (`VKB_STRICT=1`); re-bake group (translation-batch-1,
-  mattrack level 3, lowering switches) then A/B `XUMA_LOWER=5`.
+  no dominant program; 14-16 fps. Lowering PoC: 1-8 % fewer instructions (criterion not met).
+* Next: vk164 result; then the re-bake group (translation-batch-1, mattrack level 3, lowering switches)
+  and the A/B of `XUMA_LOWER=5`; G lead (C6 progress signals, Ghidra on Present depth, mine).
 
 **Night 2026-12-05/06 (latest): memory redesign M0-M5 in progress (priority).**
 * Gates T1/T2 passed (AMD driver applies sparse binds ahead of their wait semaphores: umem's bind sender
