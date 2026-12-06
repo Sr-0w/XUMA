@@ -1,5 +1,17 @@
 # Vulkan backend: state (read first after a compaction)
 
+**Early 2026-12-06 (latest):**
+* M0-M5 all merged (M4 + C8 content versions on `xuma/texpath`, M5 budget). vk157: 0 rule-32. Water
+  back since vk156 (fill race fix). G open (title re-streamed address; next lead: C6 progress signals).
+* vk158: device lost at 6 min, VRAM 1 GB past the device budget; cause (vk159 split, 52ef587b): top
+  levels kept every bottom level of their build's instance table, holding structures the title let go
+  (3.3 GiB of graves). Fixed 624be17e (prep marks named entries; keeps narrowed at retire); vk160
+  validates. Open architecture item: budget enforcement for derived data (PLAN.md, after M5).
+* GPU time (vk159, boat): title compute 48 %, draws 23 %, sync 17 % (1,600 barriers/frame), copies 6-11 %;
+  no dominant program. 14-15.6 fps. Lowering PoC: 1-8 % fewer instructions (criterion not met).
+* Next: vk160 result -> STRICT acceptance run of M5 (`VKB_STRICT=1`); re-bake group (translation-batch-1,
+  mattrack level 3, lowering switches) then A/B `XUMA_LOWER=5`.
+
 **Night 2026-12-05/06 (latest): memory redesign M0-M5 in progress (priority).**
 * Gates T1/T2 passed (AMD driver applies sparse binds ahead of their wait semaphores: umem's bind sender
   meets batch dependencies on the CPU). Primitives kept. Status of T1-T13: memory-tests.md.
