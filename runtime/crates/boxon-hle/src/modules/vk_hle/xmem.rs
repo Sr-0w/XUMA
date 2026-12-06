@@ -1852,6 +1852,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    let _ordered = QueueOrdered::begin();
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
@@ -1934,6 +1935,7 @@ pub fn refused_counts() -> [u64; 2] {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    let _ordered = QueueOrdered::begin();
     let _costed = Costed::begin(None);
     lift_thread();
     for &(to, from, len) in ranges {
@@ -3249,7 +3251,33 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// C0 in-flight check (always on; was the instrument E4 behind `XUMA_E4=1`): the title changes pages that its
 /// own GPU work, recorded or submitted and not completed, still names. Counted; the first lines and
 /// then powers of two are logged with the work's state.
+/// A queue-ordered page-mapping copy (CopyPageMappings) is being applied on this thread: its binds
+/// are ordered on the GPU after the submissions before its queue position (they wait for them), and
+/// the work after it is meant to see the new mapping; unfinished work naming its pages is therefore
+/// no conflict (vk185: a false hit at the remapper's hide).
+struct QueueOrdered;
+
+thread_local! {
+    static QUEUE_ORDERED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl QueueOrdered {
+    fn begin() -> QueueOrdered {
+        QUEUE_ORDERED.with(|c| c.set(c.get() + 1));
+        QueueOrdered
+    }
+}
+
+impl Drop for QueueOrdered {
+    fn drop(&mut self) {
+        QUEUE_ORDERED.with(|c| c.set(c.get() - 1));
+    }
+}
+
 fn gpu_work_check(what: &'static str, base: usize, len: usize) {
+    if QUEUE_ORDERED.with(|c| c.get()) > 0 {
+        return;
+    }
     if let Some(state) = boxon_gpu_vk::gpu_work_over(base as u64, len as u64) {
         // C0 (remediation step 2): the console changes page tables at the call and leaves it to the
         // title not to change pages its sent, unfinished work names; XUMA checks that discipline.
