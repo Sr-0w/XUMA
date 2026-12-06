@@ -197,6 +197,8 @@ pub struct Live {
     frame_started: std::time::Instant,
     last_log: std::time::Instant,
     frame_ms: Vec<f64>,
+    /// Every frame time of the run (ms), for the run's percentiles in the stats line.
+    frame_all: Vec<f32>,
     gpu_ms: f64,
     pub log: Box<dyn FnMut(&str) + Send>,
     /// Standalone (`BOXON_VKBACK=2`): called with (serial, fence, value) at each queue signal;
@@ -359,6 +361,7 @@ impl Live {
             frame_started: std::time::Instant::now(),
             last_log: std::time::Instant::now(),
             frame_ms: vec![],
+            frame_all: vec![],
             gpu_ms: 0.0,
             log,
             on_signal: None,

@@ -88,6 +88,19 @@ impl Live {
                 s.slots_retried, self.be.remade.report()
             );
             (self.log)(&line);
+            // Frame times (present to present), per window and over the run: the tail, not only the
+            // median (lead 2026-12-06: P95/P99 at scene cuts and fast moves).
+            let pct = |v: &[f64], q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            self.frame_all.extend(v.iter().map(|&x| x as f32));
+            let mut all: Vec<f32> = self.frame_all.clone();
+            all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let pa = |q: f64| all[((all.len() - 1) as f64 * q).round() as usize];
+            let over = |ms: f32| all.iter().filter(|&&x| x > ms).count();
+            (self.log)(&format!(
+                "  frame times: window p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ms ({} frames); run p50 {:.1} p95 {:.1} p99 {:.1} p99.9 {:.1} max {:.1} ms ({} frames; over 50 ms {}, over 100 ms {}, over 250 ms {})",
+                pct(&v, 0.5), pct(&v, 0.95), pct(&v, 0.99), v[v.len() - 1], v.len(),
+                pa(0.5), pa(0.95), pa(0.99), pa(0.999), all[all.len() - 1], all.len(), over(50.0), over(100.0), over(250.0)
+            ));
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
             self.frec.prof_cleared();
             for line in crate::lat::thread_lines() {
