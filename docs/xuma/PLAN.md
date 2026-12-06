@@ -188,8 +188,13 @@ already are, never a silent fallback); (3) the lasting answer, pass C: textures 
 memory without permanent copies (the 9 GB of copies is the duplication C forbids).
 
 **Run profile rule: development runs are RT OFF by default until pass E is validated (lead, 2026-12-06).**
-* **RT OFF by default** (no `BOXON_HW_RT=1`) for every development run whose work does not concern
-  ray tracing directly, as long as the hardware ray-tracing implementation is not finished.
+* **RT OFF by default** for every development run whose work does not concern ray tracing
+  directly, as long as the hardware ray-tracing implementation is not finished. RT OFF is
+  `BOXON_BVH_MISS=1` without `BOXON_HW_RT=1` (every node test misses: no ray hits anything).
+  Leaving out `BOXON_HW_RT=1` alone is **not** RT off: the title then loads its own BVH builder
+  (52 compute programs) and its translated traversal loops walk its console structures in
+  software (software RT; vk188/vk189 were such runs). With `BOXON_BVH_MISS=1` the title's
+  builder still runs (its cost stays); the switch is part of the translation key (a bake).
 * RT OFF runs develop, diagnose and validate the shared foundations: memory, descriptors, textures,
   geometry, streaming, synchronisation and stability.
 * The method is unchanged: non-STRICT runs inventory the violations, STRICT runs validate the fixes.
