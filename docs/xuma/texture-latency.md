@@ -340,3 +340,19 @@ later, inside the refresh budget, in another submission. **Not proven in a game 
 the water's loss; it is the one defect found that corrupts GPU-written state since M4.
 The same race exists for any two fills of one image in one setup job (an ordinary texture filled
 at its creation and again by a forced fill before the job is sent): same fix.
+
+## 15. vk156 (water back): the 16 stale uses (2026-12-06)
+
+* **15 at one submission** (serial 73415, "still dirty true"): fifteen forced refills met a **full
+  fill ring** at one Execute (the run's note "texture refills put off: the fill ring is full" went
+  from 32 to 41 around it). A refill is prepared as one that may be put off (`Prepared::Busy`): it
+  was, forced or not, and the copies were drawn behind the reported writes. Fixed: a forced refill
+  (owed before this Execute's lists, C8.4) waits for room in the ring, as a first fill does; only a
+  refill inside the budget is put off. No test on the production path: it needs 256 MiB of fills in
+  flight.
+* **1 early** (serial 1328, "still dirty false", one fill, one mapping change, 216 retries by timer
+  afterwards): its owed fill was tried and did not happen for a cause that is not "memory not
+  there" (that case owes nothing since b68dc762): the fill pass refused its shape, a buffer could
+  not be made, or the provider gave no contents. Not determined which; then the report is right
+  (the copy is behind and cannot be brought up to date). The error's text now says whether the fill
+  is still forced and the texture's key state.

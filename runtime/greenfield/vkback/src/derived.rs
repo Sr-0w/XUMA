@@ -186,8 +186,8 @@ impl crate::VulkanBackend {
         for id in behind {
             if self.derived.stale_said.insert(id) {
                 let (seq, serial) = (self.cur_seq, self.serial);
-                let state = (self.texw.watched(id), self.texw.dirty.contains(&id), self.texw.is_partial(id));
-                self.fail("derived: a texture copy used while behind a reported write of its bytes", || format!("texture {id:#x} at event {seq}, serial {serial}: watched {}, still dirty {}, partial {}", state.0, state.1, state.2));
+                let state = (self.texw.watched(id), self.texw.dirty.contains(&id), self.texw.is_partial(id), self.texw.forced.contains(&id), self.tex_keys.get(&id).map(|k| k.1));
+                self.fail("derived: a texture copy used while behind a reported write of its bytes", || format!("texture {id:#x} at event {seq}, serial {serial}: watched {}, still dirty {}, partial {}, still forced {}, key state {:x?}", state.0, state.1, state.2, state.3, state.4));
             }
         }
     }
