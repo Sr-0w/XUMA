@@ -69,9 +69,15 @@ Three distinct states. They are never merged in the report.
   * `words_at` keeps the last words the PE side sent per slot, so that a pass-B view-table entry
     resolves to its own host index. These are descriptor words, not page facts. They are exact
     because the PE side only drops a repeat of identical words in the same list.
-  * What a slot shows is vkback's `slot_img`.
-  * A footprint position counts as an image position once a slot there has shown an image. A null
-    slot at such a position is reported as `null`.
+  * What a slot shows is vkback's `slot_img`, which names only textures filled from title memory
+    (placed or evictable). A position with no id there is not thereby null: vkback's `mt_slot`
+    says what the slot holds (`mattrack::Slot`: an image the tracker does not follow, a buffer
+    view, the title's own null, or a null descriptor with the exit of its last write). Until
+    2026-12-06 every such position was reported `null` ([null-slots.md](null-slots.md)).
+  * A footprint position counts as an image position once a slot there has shown a texture filled
+    from title memory. Only a null descriptor the renderer left (held, retry owed, refused,
+    dropped, final, no write recorded) is reported as `null` from then on; the title's own null is
+    `title-null`, a buffer view `not-an-image`, another image `untracked`.
 * **Sampled** (level 3). A shader executed a texel read (sample, gather, load; not a size or LOD
   query) through a descriptor read at that heap index, in that frame.
   * It is per frame, not per draw: the bitmap does not say which draw.
