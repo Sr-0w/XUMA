@@ -311,8 +311,8 @@ pub extern "system" fn XMemVirtualQuery(
         let at = address as usize;
         if gpu_only_space(at, 1) {
             let physical = physical();
-            let view = physical.views.range(..=at).next_back().filter(|(b, (size, s))| at < *b + size && s.section.pool.is_some());
-            if let Some((&b, &(size, _))) = view {
+            let view = physical.view_containing(at).filter(|(_, _, s)| s.section.pool.is_some());
+            if let Some((b, size, _)) = view {
                 let page = at / PAGE * PAGE;
                 info.host.BaseAddress = page as *mut c_void;
                 info.host.AllocationBase = b as *mut c_void;
@@ -757,26 +757,79 @@ struct Slice {
     index: usize,
 }
 
+/// xmem's own state beside the ledger: only the host placeholders (an OS fact of the executor).
+/// The title's views are the page ledger's extents (C0, remediation step 1: xmem kept its own
+/// `views` table and told the ledger afterwards, audit P0-1); the methods below read and change
+/// them there. The lock of this struct serialises the title's mapping calls.
 #[derive(Default)]
 struct Physical {
-    /// Mapped views by address: their length and what they show.
-    views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
 }
 
 impl Physical {
+    /// The view holding `at`: its base, length and the slice its first page shows (from the ledger).
+    fn view_containing(&self, at: usize) -> Option<(usize, usize, Slice)> {
+        let ledger = umem::ledger::lock();
+        let (base, len) = ledger.extent_at(at as u64)?;
+        let first = ledger.shown_at(base)?.1.backing;
+        let slice = SECTIONS.read().unwrap_or_else(|e| e.into_inner()).slice(first)?;
+        Some((base as usize, len as usize, slice))
+    }
+
+    /// The view starting exactly at `base`: its length and slice.
+    fn view_get(&self, base: usize) -> Option<(usize, Slice)> {
+        self.view_containing(base).filter(|v| v.0 == base).map(|(_, l, s)| (l, s))
+    }
+
+    /// Bases of the views starting in `[from, to)`.
+    fn views_starting_in(&self, from: usize, to: usize) -> Vec<usize> {
+        umem::ledger::lock().extents_starting_in(from as u64, to as u64).into_iter().map(|(b, _)| b as usize).collect()
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
-        self.views
-            .range(..=at)
-            .next_back()
-            .filter(|(base, (size, _))| at < *base + size)
-            .map(|(base, (_, s))| Slice {
-                index: s.index + (at - base) / PAGE,
-                section: s.section.clone(),
-            })
+        self.view_containing(at).map(|(base, _, s)| Slice { index: s.index + (at - base) / PAGE, section: s.section })
+    }
+
+    /// A view of `len` bytes from `slice` on is shown at `base` (the host mapped it): recorded in the
+    /// ledger as one extent, each page's new address learnt (C0); the page history notes it.
+    fn view_insert(&mut self, base: usize, len: usize, slice: &Slice) {
+        let backings: Vec<_> = (0..len / PAGE).map(|k| backing(&slice.section, slice.index + k)).collect();
+        let r = umem::ledger::lock().show_extent(base as u64, &backings);
+        match r {
+            Ok((gone, refused)) => {
+                for (at, e) in refused {
+                    ledger_divergence("view shown", format_args!("{at:#x}: {e:?}"));
+                }
+                release_backings(gone);
+            }
+            Err(e) => ledger_divergence("view shown", format_args!("{base:#x}+{len:#x}: {e:?}")),
+        }
+        if *history::ON && len / PAGE <= 4096 {
+            let section = Arc::as_ptr(&slice.section) as usize;
+            for k in 0..len / PAGE {
+                history::note(b'S', base + k * PAGE, section, slice.index + k);
+            }
+        }
+    }
+
+    /// The view at `base` is gone (the host is about to hide it): its length and slice; the ledger
+    /// drops the extent and its pages' addresses. `None`: no view starts there.
+    fn view_remove(&mut self, base: usize) -> Option<(usize, Slice)> {
+        let (len, slice) = self.view_get(base)?;
+        gpu_work_check("hide", base, len);
+        if let Some((_, gone)) = umem::ledger::lock().hide_extent(base as u64) {
+            release_backings(gone);
+        }
+        if *history::ON && len / PAGE <= 4096 {
+            let section = Arc::as_ptr(&slice.section) as usize;
+            for k in 0..len / PAGE {
+                history::note(b'H', base + k * PAGE, section, slice.index + k);
+            }
+        }
+        Some((len, slice))
     }
 }
 
@@ -973,78 +1026,11 @@ fn host_failed(what: &str, at: usize, len: usize) {
 /// xmem's views with that backing; and the ledger's own invariants hold. Run at each report window
 /// (5 s). Locks: xmem's views, then the ledger, as the mapping paths take them.
 pub(crate) fn c0_check() {
-    let physical = physical();
-    let ledger = umem::ledger::lock();
-    if let Err(e) = ledger.check() {
+    // xmem keeps no view table of its own any more (its views are the ledger's extents): the
+    // ledger's own invariants, extents included, are what is left to check here.
+    let _physical = physical();
+    if let Err(e) = umem::ledger::lock().check() {
         umem::loud::invariant("C0: the page ledger's own invariants are broken", || e);
-    }
-    let mut bad: Vec<String> = Vec::new();
-    let mut n_bad = 0u64;
-    for (&base, (len, slice)) in &physical.views {
-        for k in 0..len / PAGE {
-            let at = (base + k * PAGE) as u64;
-            let want = backing(&slice.section, slice.index + k);
-            let got = ledger.shown_at(at).map(|(_, p)| p.backing);
-            if got != Some(want) {
-                n_bad += 1;
-                if bad.len() < 8 {
-                    bad.push(format!("{at:#x}: xmem shows {want:?}, the ledger {got:?}"));
-                }
-            }
-        }
-    }
-    for (at, page) in ledger.shown() {
-        if matches!(page.backing, umem::ledger::Backing::Chunk(..)) {
-            continue;
-        }
-        let got = physical.slice_at(at as usize).map(|s| backing(&s.section, s.index));
-        if got != Some(page.backing) {
-            n_bad += 1;
-            if bad.len() < 8 {
-                bad.push(format!("{at:#x}: the ledger shows {:?}, xmem {got:?}", page.backing));
-            }
-        }
-    }
-    if n_bad > 0 {
-        umem::loud::invariant("C0: the page ledger disagrees with xmem's tables", || format!("{n_bad} pages at the check: {}", bad.join("; ")));
-    }
-}
-
-/// A view of `len` bytes from `slice` on is shown at `base`: the page ledger learns each page's new
-/// address (C0), and the page history notes it.
-fn views_shown(base: usize, len: usize, slice: &Slice) {
-    let section = Arc::as_ptr(&slice.section) as usize;
-    let mut gone = Vec::new();
-    {
-        let mut ledger = umem::ledger::lock();
-        for k in 0..len / PAGE {
-            // Every page is tried: a refusal of one does not leave the others unrecorded.
-            match ledger.map_backing((base + k * PAGE) as u64, backing(&slice.section, slice.index + k)) {
-                Ok(g) => gone.extend(g),
-                Err(e) => ledger_divergence("view shown", format_args!("{:#x}: {e:?}", base + k * PAGE)),
-            }
-        }
-    }
-    release_backings(gone);
-    if *history::ON && len / PAGE <= 4096 {
-        for k in 0..len / PAGE {
-            history::note(b'S', base + k * PAGE, section, slice.index + k);
-        }
-    }
-}
-
-/// The view at `base` is gone.
-fn views_hidden(base: usize, len: usize, slice: &Slice) {
-    let section = Arc::as_ptr(&slice.section) as usize;
-    gpu_work_check("hide", base, len);
-    match umem::ledger::lock().unmap(base as u64, len as u64) {
-        Ok(gone) => release_backings(gone),
-        Err(e) => ledger_divergence("view hidden", format_args!("{base:#x}+{len:#x}: {e:?}")),
-    }
-    if *history::ON && len / PAGE <= 4096 {
-        for k in 0..len / PAGE {
-            history::note(b'H', base + k * PAGE, section, slice.index + k);
-        }
     }
 }
 
@@ -2002,12 +1988,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                 // Only cap non-pool host ops at `GROUP`; pool ops coalesce inside `change()`.
                 let is_pool = match &slice {
                     Some(s) => s.section.pool.is_some(),
-                    None if page == 0 => physical
-                        .views
-                        .range(..=to)
-                        .next_back()
-                        .filter(|(b, (sz, _))| to < *b + *sz)
-                        .is_none_or(|(_, (_, s))| s.section.pool.is_some()),
+                    None if page == 0 => physical.view_containing(to).is_none_or(|(_, _, s)| s.section.pool.is_some()),
                     None => true,
                 };
                 if (!is_pool && non_pool == GROUP) || !touched.insert(to) {
@@ -2180,16 +2161,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         let _ = before;
     }
     for op in &mut ops {
-        let there = physical
-            .views
-            .range(..=op.at)
-            .next_back()
-            .filter(|(base, view)| op.at < **base + view.0)
-            .map(|(base, view)| (*base, view.0));
+        let there = physical.view_containing(op.at).map(|(base, len, _)| (base, len));
         match there {
             Some((base, PAGE)) if base == op.at => {
-                if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    views_hidden(op.at, size, &slice);
+                if let Some((_, slice)) = physical.view_remove(op.at) {
                     op.pool = slice.section.pool.is_some();
                 }
                 boxon_gpu_vk::title_memory_unmapping(op.at, PAGE);
@@ -2452,10 +2427,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
-                views_shown(op.at, PAGE, &slice);
+                physical.view_insert(op.at, PAGE, &slice);
                 boxon_gpu_vk::title_memory_remapped(op.at, PAGE);
                 boxon_gpu_vk::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -2616,10 +2590,9 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             for (at, len, slice) in runs {
                 physical.holes.remove(&at);
                 boxon_gpu_vk::title_gpu_only_mapped(at, len, true);
-                views_shown(at, len, &slice);
+                physical.view_insert(at, len, &slice);
                 boxon_gpu_vk::title_memory_remapped(at, len);
                 boxon_gpu_vk::title_memory_view(at, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(at, (len, slice));
             }
             return true;
         }
@@ -2690,10 +2663,9 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 }
                 let _ = idx;
                 boxon_gpu_vk::title_umem_mapped(*at, *len, true);
-                views_shown(*at, *len, slice);
+                physical.view_insert(*at, *len, slice);
                 boxon_gpu_vk::title_memory_remapped(*at, *len);
                 boxon_gpu_vk::title_memory_view(*at, *len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(*at, (*len, slice.clone()));
             }
             return true;
         }
@@ -2717,12 +2689,11 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    views_shown(base, len, &slice);
+    physical.view_insert(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
     boxon_gpu_vk::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     boxon_gpu_vk::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
-    physical.views.insert(base, (len, slice));
     true
 }
 
@@ -3012,22 +2983,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
-    let first = physical
-        .views
-        .range(..=base)
-        .next_back()
-        .filter(|(at, (size, _))| *at + size > base)
-        .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
+    let first = physical.view_containing(base).map(|(at, _, _)| at);
+    let hit: Vec<usize> = first.into_iter().chain(physical.views_starting_in(base + 1, end)).collect();
     if hit.len() <= 1 {
         for at in hit {
-            let Some((size, slice)) = physical.views.remove(&at) else {
+            let Some((size, slice)) = physical.view_remove(at) else {
                 continue;
             };
-            views_hidden(at, size, &slice);
             if at < base || at + size > end {
                 boxon_gpu_vk::title_memory_splitting(at, size);
             }
@@ -3057,10 +3019,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let mut non_pool = Vec::new();
     let mut overhangs = Vec::new();
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let Some((size, slice)) = physical.view_remove(at) else {
             continue;
         };
-        views_hidden(at, size, &slice);
         if at < base || at + size > end {
             boxon_gpu_vk::title_memory_splitting(at, size);
             overhangs.push((at, size, slice.clone()));
@@ -3904,7 +3865,7 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(at(0), 4, pages.as_ptr()), at(0));
         assert!(map_aliases(&[(a as u64, 0, (2 * N * PAGE) as u64)]));
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
-        assert!(physical().views.range(a..a + 2 * N * PAGE).next().is_none());
+        assert!(physical().views_starting_in(a, a + 2 * N * PAGE).is_empty() && physical().view_containing(a).is_none());
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
     }
 
@@ -3973,7 +3934,7 @@ mod tests {
         }
 
         // The view is still the one view it was.
-        let view = physical().views.get(&(a as usize)).map(|v| v.0);
+        let view = physical().view_get(a as usize).map(|v| v.0);
         assert_eq!(view, Some(2 * PAGE));
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(query(second).host.State, MEM_COMMIT);

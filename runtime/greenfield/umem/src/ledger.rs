@@ -89,6 +89,8 @@ pub enum Refusal {
     UnknownBacking(Backing),
     /// A backing given to a page already (C0: one page per backing).
     BackingTaken(Backing),
+    /// A mapping over another one still recorded (base, length).
+    ExtentOverlap(u64, u64),
 }
 
 #[derive(Default)]
@@ -98,6 +100,12 @@ pub struct Ledger {
     at: BTreeMap<u64, u64>,
     /// Backing -> page number (one backing is one page: C0's single physical identity).
     by_backing: HashMap<Backing, u64>,
+    /// The title's mappings as made, one entry per mapping (base -> length): the unit of a mapping
+    /// call and of the OS view behind it. Every page of an extent is in `at`, showing consecutive
+    /// pages of one physical allocation from the extent's first backing on. The single record of
+    /// the title's views (audit P0-1: xmem kept its own; remediation step 1). Committed memory
+    /// (`Backing::Chunk`) has no extents: umem's blocks are its unit.
+    extents: BTreeMap<u64, u64>,
     next: u64,
     /// The next internal number (committed virtual memory's pages; never handed to the title).
     next_internal: u64,
@@ -369,6 +377,61 @@ impl Ledger {
         Some((n, &self.pages[&n]))
     }
 
+    /// A mapping of `backings.len()` pages at `base`, page `k` showing `backings[k]`: recorded as one
+    /// extent, each page through [`Self::map_backing`]. The extent must not overlap another (the
+    /// mapping code removes what it replaces first): an overlap is refused before anything changes.
+    /// Returns the backings that became free and the pages that were refused (their address then
+    /// shows nothing: a broken invariant the caller makes loud).
+    pub fn show_extent(&mut self, base: u64, backings: &[Backing]) -> Result<(Vec<Backing>, Vec<(u64, Refusal)>), Refusal> {
+        if base % PAGE != 0 {
+            return Err(Refusal::Unaligned(base));
+        }
+        let len = backings.len() as u64 * PAGE;
+        if let Some((b, l)) = self.extent_overlapping(base, base + len) {
+            return Err(Refusal::ExtentOverlap(b, l));
+        }
+        let (mut gone, mut refused) = (Vec::new(), Vec::new());
+        for (k, &b) in backings.iter().enumerate() {
+            let at = base + k as u64 * PAGE;
+            match self.map_backing(at, b) {
+                Ok(g) => gone.extend(g),
+                Err(e) => refused.push((at, e)),
+            }
+        }
+        self.extents.insert(base, len);
+        Ok((gone, refused))
+    }
+
+    /// The mapping at `base` goes (its pages show nothing): its length and the backings that became
+    /// free. `None`: no extent starts at `base`.
+    pub fn hide_extent(&mut self, base: u64) -> Option<(u64, Vec<Backing>)> {
+        let len = self.extents.remove(&base)?;
+        let gone = self.unmap(base, len).unwrap_or_default();
+        Some((len, gone))
+    }
+
+    /// The extent holding `at`: (base, length).
+    pub fn extent_at(&self, at: u64) -> Option<(u64, u64)> {
+        self.extents.range(..=at).next_back().filter(|(&b, &l)| at < b + l).map(|(&b, &l)| (b, l))
+    }
+
+    /// Extents starting in `[from, to)`, in address order.
+    pub fn extents_starting_in(&self, from: u64, to: u64) -> Vec<(u64, u64)> {
+        if from >= to {
+            return Vec::new();
+        }
+        self.extents.range(from..to).map(|(&b, &l)| (b, l)).collect()
+    }
+
+    /// Every extent, in address order.
+    pub fn extents(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.extents.iter().map(|(&b, &l)| (b, l))
+    }
+
+    fn extent_overlapping(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        self.extent_at(from).or_else(|| self.extents.range(from..to).next().map(|(&b, &l)| (b, l)))
+    }
+
     /// Every title address the ledger shows a page at, with the page (C0 checks: compared with the
     /// tables of the components that still keep mapping facts).
     pub fn shown(&self) -> impl Iterator<Item = (u64, &Page)> + '_ {
@@ -414,6 +477,18 @@ impl Ledger {
             }
             if p.state == State::FreedShown && p.views.is_empty() {
                 return Err(format!("page {n:#x} freed and shown nowhere, still kept"));
+            }
+        }
+        let mut end = 0u64;
+        for (&b, &l) in &self.extents {
+            if b < end {
+                return Err(format!("extent {b:#x}+{l:#x} overlaps the one before"));
+            }
+            end = b + l;
+            for k in 0..l / PAGE {
+                if !self.at.contains_key(&(b + k * PAGE)) {
+                    return Err(format!("extent {b:#x}+{l:#x}: page {:#x} shows nothing", b + k * PAGE));
+                }
             }
         }
         Ok(())
@@ -598,5 +673,41 @@ mod tests {
             }
         }
         l.check().unwrap();
+    }
+
+    /// Extents (remediation step 1): a mapping is one extent over its pages, found by any of its
+    /// addresses; an overlapping mapping is refused before anything changes; hiding the extent
+    /// hides its pages only; aliases of the same pages at another extent stay.
+    #[test]
+    fn extents_record_the_mappings() {
+        let mut l = Ledger::new();
+        l.allocate(4, pool).unwrap();
+        let a = 0x20_0000_0000u64;
+        let b = a + 0x100_0000;
+        let (gone, refused) = l.show_extent(a, &[pool(0), pool(1), pool(2)]).unwrap();
+        assert!(gone.is_empty() && refused.is_empty());
+        assert_eq!(l.extent_at(a + 2 * PAGE + 7), Some((a, 3 * PAGE)));
+        assert_eq!(l.extent_at(a + 3 * PAGE), None);
+        assert!(matches!(l.show_extent(a + PAGE, &[pool(3)]), Err(Refusal::ExtentOverlap(x, _)) if x == a));
+        assert!(l.shown_at(a + PAGE).is_some(), "a refused mapping changes nothing");
+        l.show_extent(b, &[pool(1), pool(2)]).unwrap();
+        l.check().unwrap();
+        assert_eq!(l.extents_starting_in(a + 1, b + 1), vec![(b, 2 * PAGE)]);
+        let (len, gone) = l.hide_extent(a).unwrap();
+        assert_eq!((len, gone.len()), (3 * PAGE, 0));
+        assert!(l.shown_at(a).is_none() && l.shown_at(b + PAGE).is_some(), "the alias stays");
+        assert_eq!(l.hide_extent(a), None);
+        l.check().unwrap();
+    }
+
+    /// `check` finds an extent whose page shows nothing (a page unmapped behind the extent's back).
+    #[test]
+    fn check_sees_an_extent_with_a_hole() {
+        let mut l = Ledger::new();
+        l.allocate(2, pool).unwrap();
+        let a = 0x30_0000_0000u64;
+        l.show_extent(a, &[pool(0), pool(1)]).unwrap();
+        l.unmap(a + PAGE, PAGE).unwrap();
+        assert!(l.check().is_err());
     }
 }
