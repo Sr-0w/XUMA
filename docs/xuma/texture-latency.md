@@ -252,3 +252,36 @@ renderer, in two parts:
   transfer writes of one image in one command buffer had none), and the result is the same.
   Reproducer: `a_gpu_written_copy_starts_from_its_title_memory` (ignored, open). If it is the
   renderer's, it is the warm start of the wave simulation read partly as zeros.
+
+## 12. The open GPU-written case: what the code says (read only, 2026-12-06)
+
+Nothing below was run. The four suspected races, against the code:
+
+| Suspect | In the code | Verdict |
+|---|---|---|
+| Read-back not ordered after the fill; layouts | every image stays in `GENERAL` (no transition after its creation barrier); the read-back is one `cmd_copy_image_to_buffer` in `GENERAL` (`landing.rs` `read_back`), the same for every texture; a fill is bracketed by barriers (`record_detile`: before the dispatches, after them, after the byte copies) and the setup command buffer ends with `barrier_all` | not it: the ordinary copy takes the same path and reads whole |
+| DCC or another compression on STORAGE images | images get `STORAGE` usage whenever the format allows it, GPU-written or not (`make_image`), and no layout transition exists that a driver could decompress at | cannot be told by reading; no difference between the failing and the passing texture |
+| Fill split over command buffers or queues | live fills are queued (`setup_fills`) and recorded at `take_setup`: at the end of the setup command buffer, or in one taped command buffer of their own after it; both go in the same submission ahead of the lists, on the one queue | ordered |
+| Staging reused before the copy completes | the ring piece is released at queue time for `serial + 1` (`release_temp`), and the fill is recorded by the next `take_setup`; in the reproducer that is the next submission | not in the reproducer; a setup job not taken by the very next submission would be a real hole (not checked further) |
+
+What does separate the failing fill from every passing one, in the tests so far:
+
+| Fill | Submission it is in | Result |
+|---|---|---|
+| GPU-written copy, forced at the first Execute after the map | the **first submission after the map**: the one whose `submit_wait` flushes the page's sparse bind | partly zero, varying |
+| ordinary copy, made when the next list's copy names it | the submission after that | whole |
+| GPU-written copy, after an exact write later | a later submission | whole |
+| any copy, with a present and an Execute between the map and the fill | a later submission | whole |
+
+So the bind is back as the suspect, in a narrower form than section 10's: not "the bind is not
+ordered" (`submit_wait` flushes the binds and makes the submission wait for their timeline value),
+but **the submission that flushes a bind and reads the newly bound page in the same go**. The
+lead's probe (waiting for the binds before the first Execute) could not see it: `wait_binds` waits
+for the batches already prepared, and this bind is only prepared at that first submission's own
+flush; and the ordinary copy's zeros in that probe were the renderer's (section 11), not a read of
+the page. memory-tests.md records that this driver applies a sparse bind's effect out of step with
+its semaphores (T2). A partly bound page read by a fill gives exactly zeros for the part not bound
+yet. To check when the machine is free, without changing the product: in the reproducer, make one
+empty submission after the map and wait for the binds *after* it, then let the forced fill come
+with the next one (for example by mapping the page before the texture is told of it); whole then
+means the bind's effect lags its signal at the flushing submission.
