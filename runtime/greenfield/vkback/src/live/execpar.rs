@@ -28,7 +28,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use umem::switches::{Kind as SwKind, Switch};
 
 /// Runtime switch (`<shot>.toggle`): worker count for parallel list translation (`1` = serial).
-pub static LIST_THREADS: Switch = Switch::new("VKB_LIST_THREADS", SwKind::Num, 4);
+/// Default 1 (2026-12-06, contract C9.4 / remediation C9-10): the parallel pre-pass runs a list's
+/// slot reads before any of its ops is recorded, so a slot that changes inside a list cannot get its
+/// queue position (its slot scope); serial recording can. More than 1 is not C9-conformant until the
+/// parallel path carries call positions (pass H).
+pub static LIST_THREADS: Switch = Switch::new("VKB_LIST_THREADS", SwKind::Num, 1);
 const MAX_LIST_THREADS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

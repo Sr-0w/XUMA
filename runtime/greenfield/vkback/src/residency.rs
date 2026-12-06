@@ -63,10 +63,19 @@ pub(crate) struct Reclaimed {
     pub(crate) blocks: u64,
 }
 
-/// What a heap keeps free ahead of its limit (`keep_reserve`): two image blocks, the unit the
-/// renderer's largest suballocator takes at a time and the one it asks ahead.
+/// What a heap keeps free ahead of its limit (`keep_reserve`): two image blocks (the unit the
+/// arena takes at a time and the one it asks ahead), the arena's own room inside its blocks
+/// counting for those only.
 fn reserve() -> u64 {
     2 * crate::arena::block()
+}
+
+/// Device room (outside the arena's blocks) kept for the allocators that take memory from the device
+/// without the reclaimer in their path: a hardware-RT structure block and a scratch block (hwrt.rs
+/// `BufHeap`s), the fill path's upload ring. Their units, not a guess: vk199 overran by 3 MB with a
+/// 256 MiB structure block while 2.1 GB lay free inside image blocks.
+pub(crate) fn device_reserve() -> u64 {
+    (256 << 20) + (64 << 20) + (64 << 20)
 }
 
 impl VulkanBackend {
@@ -300,13 +309,15 @@ impl VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let mut any = false;
         for kind in [umem::Kind::Vram, umem::Kind::GttWriteCombined] {
-            let short = reserve() as i64 - books.room(kind);
+            // The device's own room: the arena's spare block plus what the allocators without a
+            // reclaimer take (`device_reserve`); room inside the arena's blocks does not serve them.
+            let short = (crate::arena::block() + device_reserve()) as i64 - books.room(kind);
             if short <= 0 {
                 continue;
             }
             // Empty blocks first (no spare while memory is short).
             self.reclaimed.blocks += self.arena.reclaim_empty(&self.d.dev, false) as u64;
-            let short = reserve() as i64 - books.room(kind);
+            let short = (crate::arena::block() + device_reserve()) as i64 - books.room(kind);
             if short <= 0 {
                 continue;
             }
