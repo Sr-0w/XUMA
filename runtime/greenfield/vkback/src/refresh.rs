@@ -49,6 +49,7 @@ impl VulkanBackend {
             return;
         }
         if !self.texw.gpu_ahead.contains(&id) && (self.texw.wake_deferred(id) || self.texw.dirty.contains(&id) || self.derived_fill_owed(id)) {
+            self.refill_before_gpu_write(id);
             self.texw.dirty.insert(id);
             self.texw.forced.insert(id);
             self.refresh_dirty();
@@ -186,6 +187,7 @@ impl VulkanBackend {
                 } else if self.tex_filled(id) {
                     self.refreshed.0 += 1;
                     self.texw.refresh_bytes += crate::img_bytes(&img);
+                    self.refill_counted(id, crate::img_bytes(&img), is_forced);
                     self.note("texture filled at a retry of its first fill (its memory was not all there before)", || format!("{id:#x}"));
                 } else if !self.tex_keys.contains_key(&id) {
                     // Not filled from title memory after all (the provider's answer now): it leaves
@@ -235,6 +237,7 @@ impl VulkanBackend {
                             self.refreshed.0 += 1;
                             self.refreshed.1 += info.contents_bytes;
                             self.texw.refresh_bytes += info.contents_bytes;
+                            self.refill_counted(id, info.contents_bytes, is_forced);
                             let t1 = crate::tick::Tick::now();
                             let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
                             let held: u64 = pieces.iter().map(|r| r.1).sum();
@@ -308,6 +311,7 @@ impl VulkanBackend {
                             self.refreshed.0 += 1;
                             self.refreshed.1 += data.len() as u64;
                             self.texw.refresh_bytes += data.len() as u64;
+                            self.refill_counted(id, data.len() as u64, is_forced);
                             self.refill_recovered(id);
                         }
                         Err(e) => {
@@ -334,6 +338,7 @@ impl VulkanBackend {
                             self.refreshed.0 += 1;
                             self.refreshed.1 += info.contents_bytes;
                             self.texw.refresh_bytes += info.contents_bytes;
+                            self.refill_counted(id, info.contents_bytes, is_forced);
                             self.note("texture filled by the GPU at a refill (filled by the CPU before; its memory is the GPU's now)", || format!("{id:#x}"));
                         }
                         // Not now (its memory is not there: not owed, C8.6) or refused: the copy keeps

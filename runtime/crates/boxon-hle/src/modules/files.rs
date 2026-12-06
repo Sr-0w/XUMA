@@ -587,13 +587,15 @@ fn write_by_home(at: usize, data: &[u8]) {
         done += k;
     }
     boxon_gpu_vk::title_memory_written(at, data.len(), false);
+    // Contract C8.2: the bytes are there; reported once, by the bytes written.
+    umem::derived::wrote(at as u64, data.len() as u64);
 }
 
 /// Contract C8.2 (one write path, docs/xuma/one-write-path.md): a kernel read into title memory
 /// `[at, at + len)` returned. Its bytes are reported to the derived registry now that they are
 /// there (the notice before the read, `kernel_writing`, opens the guards and says nothing of
-/// bytes). The whole request is reported, whatever the count read: a failed or short read may
-/// have written part of it, and a report without new bytes only costs a fill.
+/// bytes). `len`: the bytes the read wrote (the count it returned); for a read that failed or is
+/// still pending, the whole request, since part of it may have been written.
 /// `pending`: an overlapped read that has not finished. Its bytes land after this report with
 /// nothing to tell when: a rule-32 error if an object is made from that memory.
 fn kernel_read_done(at: usize, len: usize, pending: bool, what: &str) {
@@ -653,7 +655,9 @@ pub extern "system" fn ReadFile(
     // SAFETY: plain GetLastError/SetLastError preserve host status across drop(writing).
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     let pending = done == 0 && !overlapped.is_null() && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING;
-    kernel_read_done(buffer as usize, len as usize, pending, "ReadFile");
+    // SAFETY: the title's out parameter, written by the read that succeeded.
+    let wrote = if done != 0 && !read.is_null() { unsafe { read.read() }.min(len) } else { len };
+    kernel_read_done(buffer as usize, wrote as usize, pending, "ReadFile");
     drop(writing);
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
@@ -677,7 +681,8 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
     }
     let writing = boxon_gpu_vk::kernel_writing(buffer as usize, total);
     let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(buffer, size, count, stream);
-    kernel_read_done(buffer as usize, total, false, "fread");
+    // (Whole elements read, and the element a short read may have begun.)
+    kernel_read_done(buffer as usize, if n >= count { total } else { n.saturating_add(1).saturating_mul(size).min(total) }, false, "fread");
     drop(writing);
     n
 }

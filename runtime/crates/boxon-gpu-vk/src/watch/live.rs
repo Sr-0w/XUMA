@@ -11,8 +11,8 @@ use super::*;
 // see come to it: every guard fault and every block whose guard was opened is noted, and at each
 // batch handed to the unix side ([`live_take_written`]) the notes go along and the blocks are
 // guarded again. These notes are by block: a store somewhere in 64 KiB. The writers that know
-// their bytes (kernel reads, DirectStorage, [`writing`], [`title_memory_written`]) do not travel
-// here: they report to `umem::derived::wrote` where they write (one write path,
+// their bytes (kernel reads, DirectStorage) do not travel here: they report to
+// `umem::derived::wrote` where they write, once, when the bytes are there (one write path,
 // docs/xuma/one-write-path.md; until 2026-12-06 a second, "exact" list went with each batch, and
 // remappings were sent in it as if they were writes).
 // Blocks the D3D12 path guards stay its own: a block guarded again here is left out of its clean
@@ -90,18 +90,6 @@ static LIVE_WRITTEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 fn live_written() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A writer of ours put bytes into title memory `[at, at + len)` (a kernel read, DirectStorage):
-/// reported to the derived registry here, at the write, by the bytes written (contract C8.2). The
-/// blocks under it that vkback guards are guarded again with the next batch ([`live_note`]: the
-/// writer opened them, so a store of the title's there is not seen until then).
-pub(super) fn live_wrote(at: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    umem::derived::wrote(at as u64, len as u64);
-    live_note(at, len);
 }
 
 static LIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

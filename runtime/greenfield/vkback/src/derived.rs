@@ -63,7 +63,41 @@ pub(crate) struct Owners {
     /// error (`derived_check_stale_uses`); `stale_said`: those already reported.
     stale: HashSet<u64>,
     stale_said: HashSet<u64>,
+    /// Instrument (docs/xuma/refill-volume.md): why each copy that is due a fill is due it
+    /// ([`Why`]), set when it is told and taken when the fill is recorded; refills and their bytes
+    /// by cause, each split into owed ahead of the lists and inside the refresh budget; of those,
+    /// the ones recorded just before a GPU write of the copy; and per texture, its refills, their
+    /// bytes and the cause counts.
+    why: HashMap<u64, Why>,
+    pub(crate) refills: [[u64; 4]; WHYS],
+    pub(crate) refills_before_gpu_write: [u64; 2],
+    before_gpu_write: HashSet<u64>,
+    refill_textures: HashMap<u64, (u64, u64, [u32; WHYS])>,
 }
+
+/// Why a copy is filled again from title memory (the refill instrument).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Its address shows other pages.
+    Mapping = 0,
+    /// An exact write of the title's side that holds all of its bytes.
+    ExactWhole = 1,
+    /// An exact write of part of its bytes (the fill is of the whole texture).
+    ExactPart = 2,
+    /// A store the guards saw in a range that lies wholly inside its bytes.
+    PageOwn = 3,
+    /// A store the guards saw in a range that reaches outside its bytes (a neighbour of the block
+    /// may be what was written).
+    PageShared = 4,
+    /// Our own GPU work wrote its title memory.
+    GpuWrite = 5,
+    /// Its memory is open to CPU stores after a synchronisation.
+    CpuOpen = 6,
+    /// None of those since its last fill: a retry (a first fill refused, a partial fill's turn).
+    Retry = 7,
+}
+const WHYS: usize = 8;
+const WHY_NAMES: [&str; WHYS] = ["pages changed", "exact write, whole", "exact write, part", "guard report inside its bytes", "guard report reaching outside", "our GPU wrote its title memory", "open to CPU stores", "retry or first fill"];
 
 impl crate::VulkanBackend {
     /// Registers an object of ours made from `ranges` of title memory, at the renderer's position.
@@ -137,6 +171,8 @@ impl crate::VulkanBackend {
     /// Texture `id` is destroyed: its registrations end (the image in place ends with `forget_in_place`).
     pub(crate) fn derived_texture_gone(&mut self, id: u64) {
         umem::texpath::gone(id);
+        self.derived.why.remove(&id);
+        self.derived.before_gpu_write.remove(&id);
         self.derived.stale.remove(&id);
         self.derived.stale_said.remove(&id);
         self.derived.behind.remove(&id);
@@ -251,6 +287,7 @@ impl crate::VulkanBackend {
         if !self.texw.cpu_open.is_empty() {
             let open: Vec<u64> = self.texw.cpu_open.iter().copied().filter(|id| !self.texw.gpu_ahead.contains(id)).collect();
             for id in open {
+                self.refill_why(id, Why::CpuOpen);
                 self.texw.told_written(id);
                 self.derived.stale.insert(id);
                 self.texw.forced.insert(id);
@@ -292,6 +329,14 @@ impl crate::VulkanBackend {
                                     self.fail("derived: an exact title write of part of a texture copy that holds GPU writes not in title memory (the fill from title memory replaces all of it)", || format!("texture {id:#x} at {:#x}+{:#x}, event {seq}, reported at stream {}", title.0, title.1, inv.stream));
                                 }
                                 self.derived.content[0] += 1;
+                                let title = self.texw.title_of(id).unwrap_or_default();
+                                self.refill_why(id, match cause {
+                                    Cause::Content if inv.whole => Why::ExactWhole,
+                                    Cause::Content => Why::ExactPart,
+                                    Cause::PageContent if inv.at.1 != 0 && inv.at.0 >= title.0 && inv.at.0 + inv.at.1 <= title.0 + title.1 => Why::PageOwn,
+                                    Cause::PageContent => Why::PageShared,
+                                    _ => Why::GpuWrite,
+                                });
                                 umem::texpath::put(id, umem::texpath::Put::Written);
                                 self.texw.exact_refills += u64::from(ahead);
                                 self.texw.told_written(id);
@@ -362,6 +407,7 @@ impl crate::VulkanBackend {
                         // texture the GPU writes goes first, ahead of the next lists that name it,
                         // as for an exact write of its memory.
                         self.derived.acted[1] += 1;
+                        self.refill_why(id, Why::Mapping);
                         self.texw.told_written(id);
                         // The title changed its pages (a map call, synchronous for the title): one
                         // the GPU writes or a slot shows is filled ahead of the next lists.
@@ -434,6 +480,42 @@ impl crate::VulkanBackend {
         self.derived.content
     }
 
+    /// Instrument: copy `id` is due a fill for `why` (the first cause since its last fill stays,
+    /// except that a stronger knowledge replaces a retry).
+    pub(crate) fn refill_why(&mut self, id: u64, why: Why) {
+        self.derived.why.entry(id).or_insert(why);
+    }
+
+    /// Instrument: the fill due to copy `id` is recorded now because the GPU is about to write it.
+    pub(crate) fn refill_before_gpu_write(&mut self, id: u64) {
+        self.derived.before_gpu_write.insert(id);
+    }
+
+    /// Instrument: a refill of copy `id` of `bytes` was recorded (`forced`: owed ahead of the lists,
+    /// not inside the refresh budget).
+    pub(crate) fn refill_counted(&mut self, id: u64, bytes: u64, forced: bool) {
+        let why = self.derived.why.remove(&id).unwrap_or(Why::Retry) as usize;
+        let at = if forced { 0 } else { 2 };
+        self.derived.refills[why][at] += 1;
+        self.derived.refills[why][at + 1] += bytes;
+        if self.derived.before_gpu_write.remove(&id) {
+            self.derived.refills_before_gpu_write[0] += 1;
+            self.derived.refills_before_gpu_write[1] += bytes;
+        }
+        let t = self.derived.refill_textures.entry(id).or_default();
+        t.0 += 1;
+        t.1 += bytes;
+        t.2[why] += 1;
+    }
+
+    /// The refill instrument, since the start: per cause (`Why`'s order: pages changed; exact write,
+    /// whole; exact write, part; guard report inside its bytes; guard report reaching outside; our
+    /// GPU wrote its title memory; open to CPU stores; retry or first fill), refills and bytes owed
+    /// ahead of the lists, then refills and bytes inside the refresh budget.
+    pub fn refills_by_cause(&self) -> [[u64; 4]; 8] {
+        self.derived.refills
+    }
+
     /// CPU stores the page guards reported over copies with a GPU-written description, since the
     /// start: applied by a fill (title memory was the copy's authority), and not applied (the copy
     /// held GPU writes that are not in title memory: each a rule-32 error).
@@ -446,12 +528,26 @@ impl crate::VulkanBackend {
     pub(crate) fn derived_lines(&self) -> Vec<String> {
         let Some(line) = umem::derived::report() else { return vec![] };
         let a = self.derived.acted;
-        vec![
+        // The refill instrument: by cause, then the textures that took the most bytes.
+        let mb = |b: u64| b >> 20;
+        let by: Vec<String> = (0..WHYS).filter(|w| self.derived.refills[*w][0] + self.derived.refills[*w][2] > 0).map(|w| { let r = self.derived.refills[w]; format!("{}: {} owed ({} MB) + {} in the budget ({} MB)", WHY_NAMES[w], r[0], mb(r[1]), r[2], mb(r[3])) }).collect();
+        let mut top: Vec<(u64, u64, u64, [u32; WHYS])> = self.derived.refill_textures.iter().map(|(id, t)| (t.1, t.0, *id, t.2)).collect();
+        top.sort_unstable_by(|a, b| b.cmp(a));
+        let once = self.derived.refill_textures.values().filter(|t| t.0 == 1).count();
+        let mut lines = vec![format!("  refills by cause (since the start): {}; {} ({} MB) of them recorded just before a GPU write of the copy; {} textures refilled, {} of them once", if by.is_empty() { "none".to_owned() } else { by.join("; ") }, self.derived.refills_before_gpu_write[0], mb(self.derived.refills_before_gpu_write[1]), self.derived.refill_textures.len(), once)];
+        for (bytes, fills, id, why) in top.into_iter().take(8) {
+            let what = self.images.get(&id).map_or_else(|| "gone".to_string(), |i| format!("{}x{}x{} fmt {} flags {:#x} mips {}", i.desc.width, i.desc.height, i.desc.depth_or_array, i.desc.format, i.desc.flags, i.desc.mips));
+            let title = self.texw.title_of(id).unwrap_or_default();
+            let causes: Vec<String> = (0..WHYS).filter(|w| why[*w] > 0).map(|w| format!("{} x{}", WHY_NAMES[w], why[w])).collect();
+            lines.push(format!("    refilled most: texture {id:#x} {what} at {:#x}+{:#x}{}: {fills} fills, {} MB ({})", title.0, title.1, if self.texw.gpu_ahead.contains(&id) { ", ahead" } else { "" }, mb(bytes), causes.join(", ")));
+        }
+        lines.extend(vec![
             line,
             format!(
                 "  derived objects acted on: {} in-place images dropped, {} copies filled again, {} copies dropped for an image in place, {} write-back jobs dropped, {} exact homes copied again, {} RT structures forgotten, {} RT builds with inputs changed before completion",
                 a[0], a[1], a[2], a[3], a[4], a[5], a[6]
             ),
-        ]
+        ]);
+        lines
     }
 }

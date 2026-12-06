@@ -983,10 +983,19 @@ fn a_cpu_store_into_a_gpu_written_copys_memory_reaches_what_the_gpu_next_reads()
         wrong_words(out, IMG_WORDS, want)
     };
     let first = read(&mut r, 0x9100_0000);
+    let causes = r.be().refills_by_cause();
     // The title's CPU initialises the texture with plain stores; the guards see the block.
     fill_words(a, IMG_WORDS, 0x9200_0000);
     r.guard_reported(a);
     let stored = read(&mut r, 0x9200_0000);
+    // Then a writer that knows its bytes writes all of the texture, and then half of it.
+    fill_words(a, IMG_WORDS, 0x9500_0000);
+    r.title_wrote(a, IMG_BYTES);
+    let whole_write = read(&mut r, 0x9500_0000);
+    r.title_wrote(a, IMG_BYTES / 2);
+    let _ = read(&mut r, 0x9500_0000);
+    let causes_now = r.be().refills_by_cause();
+    let more = |why: usize| (causes_now[why][0] - causes[why][0], causes_now[why][1] - causes[why][1], causes_now[why][2] - causes[why][2]);
     let (applied, refused) = r.be().store_reports();
     let conflicts_now = umem::loud::count(STORE_CONFLICT);
     title.end();
@@ -994,6 +1003,11 @@ fn a_cpu_store_into_a_gpu_written_copys_memory_reaches_what_the_gpu_next_reads()
     assert_eq!(first.0, 0, "the GPU-written copy did not start from its title memory: the test's setup is wrong ({first:x?})");
     assert_eq!(stored.0, 0, "P0-3: a CPU store into the memory of a GPU-written copy, reported by the guards, did not reach what the GPU next read ({stored:x?})");
     assert_eq!((applied, refused, conflicts_now), (1, 0, conflicts), "P0-3: the store was applied once and no conflict was raised (applied, not applied, rule-32 errors)");
+    assert_eq!(whole_write.0, 0, "an exact write of the whole texture did not reach the copy ({whole_write:x?})");
+    // The refill instrument (docs/xuma/refill-volume.md): one fill per report, each under its cause,
+    // owed ahead of the lists with the texture's bytes; nothing else was filled.
+    assert_eq!((more(4), more(1), more(2)), ((1, IMG_BYTES, 0), (1, IMG_BYTES, 0), (1, IMG_BYTES, 0)), "refills by cause (owed, their bytes, budgeted): a guard report reaching outside the texture, an exact write of the whole, an exact write of a part");
+    assert_eq!((0..8).filter(|w| ![1, 2, 4].contains(w)).map(|w| more(w).0 + more(w).2).sum::<u64>(), 0, "a refill was counted under another cause");
 }
 
 /// Audit P0-3, the order with GPU writes, and rule 32 (C8.2 "never a silent path"). The GPU writes
