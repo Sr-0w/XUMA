@@ -223,6 +223,12 @@ for translated shaders (bit-exact A vs C, contract C7); (2) offline PoC A / A+ (
 DXIL) / C on a5dcdb5a, a47d0bb7, 2dc364df, e8c96235, c4183d3c, f22a76fc, 6d7fe774; criteria:
 bit-exact, spirv-val, wave32 ISA, SGPR under the cap, >= 25% fewer instructions, then in-game GPU
 A/B; (3) if retained, implement between E's validation and F's acceptance.
+**Step 2 done (2026-12-06, `lowering-poc.md`, branch `xuma/lowering-poc`):** A+ (switches
+`XUMA_LOWER`, default off, byte-identical) is bit-exact on level 1 and spirv-val clean but removes
+1-8 % of wave32 instructions, SGPRs still at the cap: the 25 % criterion is not met. At wave32 the
+console ratio is 1.63-1.97, not 2.06; legacy-multiply factors are 85-90 % loaded values (no
+finiteness proof); wave-wide branches through `structure_wide` grow the code. C not built. Candidate
+for an in-game A/B with the next re-bake: `XUMA_LOWER=5` (no diagnostics + EXEC regions).
 
 ## Permanent methodology (every pass)
 * Grouped structural changes, not a series of micro-fixes.

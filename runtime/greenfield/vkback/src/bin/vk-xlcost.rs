@@ -175,6 +175,22 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
                 asm = String::from_utf8_lossy(&b[..b.iter().position(|&x| x == 0).unwrap_or(b.len())]).into_owned();
             }
         }
+        // AMD's Windows driver: no internal representation; VK_AMD_shader_info gives the code
+        // (that pipeline's, at its wave size), and its register statistics.
+        let mut amd = String::new();
+        if asm.is_empty() {
+            let info = ash::amd::shader_info::Device::new(&d.instance, &d.dev);
+            if let Ok(text) = info.get_shader_info_disassembly(pipe, vk::ShaderStageFlags::COMPUTE) {
+                asm = String::from_utf8_lossy(&text[..text.iter().position(|&x| x == 0).unwrap_or(text.len())]).into_owned();
+            }
+            if let Ok(st) = info.get_shader_info_statistics(pipe, vk::ShaderStageFlags::COMPUTE) {
+                let u = st.resource_usage;
+                amd = format!(
+                    " amd_vgprs={} amd_sgprs={} amd_avail_vgprs={} amd_avail_sgprs={} amd_lds={} amd_scratch={}",
+                    u.num_used_vgprs, u.num_used_sgprs, st.num_available_vgprs, st.num_available_sgprs, u.lds_size_per_local_work_group, u.scratch_mem_usage_in_bytes
+                );
+            }
+        }
         let c = count_asm(&asm);
         if let Some(dir) = &a.isa {
             let _ = std::fs::write(dir.join(format!("{hash}.s")), &asm);
@@ -188,7 +204,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
             c.global,
             c.load_waits_0,
             c.readfirstlane,
-            cols.join(" ")
+            cols.join(" ") + &amd
         ))
     };
     // SAFETY: nothing else holds the pipeline.
@@ -199,6 +215,10 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
 
 fn main() -> Result<(), String> {
     let a = args()?;
+    // VK_AMD_shader_info on the tool's device (the code where the driver reports no internal
+    // representation).
+    // SAFETY: before any thread starts.
+    unsafe { std::env::set_var("XUMA_SHADER_INFO", "1") };
     let d = Dev::new()?;
     let layout = vkback::layout::make(&d, 0)?;
     let mut hashes: Vec<String> = std::fs::read_dir(a.dir.join("CS"))
