@@ -2179,7 +2179,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         let there = physical.view_containing(op.at).map(|(base, len, _)| (base, len));
         match there {
             Some((base, PAGE)) if base == op.at => {
-                if let Some((_, slice)) = physical.view_remove(op.at) {
+                // Removed from the ledger after the host op, for what the host did (C0 transaction
+                // order, audit P1-13): see the completion loop below.
+                if let Some((_, slice)) = physical.view_get(op.at) {
                     op.pool = slice.section.pool.is_some();
                 }
                 boxon_gpu_vk::title_memory_unmapping(op.at, PAGE);
@@ -2439,6 +2441,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     }
     let mut ok = true;
     for (op, done) in done {
+        // The host replaced or removed the page's own view: the ledger follows (it still held it).
+        if op.had && done {
+            physical.view_remove(op.at);
+        }
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
@@ -2456,8 +2462,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     super::umem::remap_failed(op.at, PAGE);
                 }
                 if !done {
-                    // The ledger dropped the old view before the host op (scatter path, not yet
-                    // reordered): the books and the OS may disagree here (audit P1-13).
+                    // The old view stays recorded; the host may have removed it before the new
+                    // one failed (`Op::run` unmaps first): loud, the books may disagree (P1-13).
                     host_failed(if op.slice.is_some() { "scatter: a page was not mapped" } else { "scatter: a page was not unmapped" }, op.at, PAGE);
                 }
                 ok &= done;
