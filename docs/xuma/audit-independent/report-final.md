@@ -6,10 +6,13 @@ was written from the code alone. This report confronts it with the project's doc
 memory-ledger.md, memory-interfaces.md, memory-derived.md, memory-tests.md,
 memory-architecture-study.md, texture-latency.md, water-differential.md, null-slots.md,
 runs/2026-12-05-night.md), the commit list of the redesign, and the run logs vk164 (STRICT),
-vk170 and vk171 (STRICT), the three most recent complete runs, made at or one commit before the
+vk170 and vk171, the three most recent runs, made at or one commit before the
 audited tree. Nothing was built or run. The full mechanism, scenario, correction and test of each
 phase-1 finding stay in `report-phase1.md`; they are not repeated here.
 
+Caveat on the logs: they do not record the run switches, so "STRICT" for vk164 and vk171 is taken
+from the run notes (runs/2026-12-05-night.md); vk171 had no exit file when it was read (its log
+ends after about 30 minutes with no rule-32 line), so its figures are those of the log as found.
 Rule applied: a phase-1 finding changes only on evidence (code re-read or run data), never because
 a document states otherwise.
 
@@ -34,7 +37,7 @@ a document states otherwise.
    Present gate; the title makes three physical allocations and no divergence line appears), which
    lowers their severity but not their existence.
 4. **A STRICT-clean run is not evidence for the contracts**: every path phase 1 lists is outside
-   rule-32. vk171 (STRICT, clean) logged 390,165 guard reports over 451 GPU-written copies "not
+   rule-32. vk171 (announced as the STRICT acceptance run, 0 rule-32 lines) logged 390,165 guard reports over 451 GPU-written copies "not
    applied", 213 texture refusals for the VRAM budget, and 167,702 descriptor slot rewrites made
    with a submission in flight.
 
@@ -75,7 +78,7 @@ Columns: **Known** = whether a project document records it (as a gap, an open it
 | P1-4 | Guard reports bypass the registry; `TexWatch` own indexes | Yes: CONTRACTS.md C8 gaps | 4.7 M writes reported to the watch in vk171 | **P1, stands** (known gap) |
 | P1-5 | Write windows without report: (a) fill-to-guard, (b) kernel read noted before only, (c) notes resolved late, (d) failed/double DirectStorage reports | (a) no; (b) partly (study 2.5); C8 says kernel reads report; (c) known for the texture watch (C5 gap), not for `wrote_at`; (d) no | 200 registrations "behind a pending change" in vk171 | **P1, stands** |
 | P1-6 | DirectStorage: destination at execution, pending-remap conflict warn-only, timers, ordering by address only | Partly: C3 gap "DS status not ordered after pending GPU-ordered remaps"; T8.2 covers address destinations only | 0 "written before a pending page-mapping copy" in the three logs | **P1, stands** (scenario not observed in these runs) |
-| P1-7 | Refresh budget starves an owed fill | Yes, and fixed for never-filled textures a slot shows (aebddfc4; vk168: 4,685 such textures up to 1,150 s; vk170: 0) | vk171 STRICT ran clean, so the stale-use check found no named copy behind an exact write; "refills refused 8,559" and 93 partial fills remain | **P2** (downgraded on evidence: the named-later variant did not occur in a STRICT run; guard-reported copies remain under the budget, which C8.4 allows) |
+| P1-7 | Refresh budget starves an owed fill | Yes, and fixed for never-filled textures a slot shows (aebddfc4; vk168: 4,685 such textures up to 1,150 s; vk170: 0) | vk171 has no rule-32 line, so the stale-use check found no named copy behind an exact write; "refills refused 8,559" and 93 partial fills remain | **P2** (downgraded on evidence: the named-later variant did not occur in a STRICT run; guard-reported copies remain under the budget, which C8.4 allows) |
 | P1-8 | In-place TLAS rebuild drops its BLAS references at record time | No (the graves and narrowing fixes of 2026-12-06 are recent neighbours of this code) | No device loss in vk170/171; nothing counts it | **P1, stands** (unknown) |
 | P1-9 | RT structures over holes forgotten when an unrelated page appears | Design known (register over holes); the false-forget risk is not | vk171: 3,984 of 16,520 RT structures forgotten; nothing tells legitimate from false | **P1, stands**; the count makes a check worthwhile |
 | P1-10 | Descriptor slots rewritten in place under earlier submissions; null until creation serial | Partly (C4 gaps; null-slots.md) | vk171: "slots rewritten by vkback 186,484 (167,702 with a submission in flight)"; "image destroyed or superseded while descriptors show it (255)" | **P1, strengthened** (the in-flight case is the norm) |
