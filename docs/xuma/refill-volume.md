@@ -129,3 +129,13 @@ synchronisation's fills included (`open to CPU stores`).
    * with `XUMA_TEXPATH=1`: the DirectStorage and fill stages of `texpath.txt` during the scene
      cuts, against vk172's if it had the switch (otherwise against a vk172-build run with it).
 2. The fix that the instrument points to, then the same run again, then STRICT.
+
+## 7. Status of the branch (2026-12-06)
+
+Built and tested with no game run in progress except where said: `cargo build --release -p boxon`
+builds; vkback lib 192 passed, 3 ignored; `memory_contracts` 18 passed, 1 ignored (the instrument
+asserted through the production refresh path; this run overlapped the first seconds of a game run
+by mistake); boxon-gpu-vk watch tests 27 passed; boxon-hle `a_kernel_read_is_reported_when_its_
+bytes_are_there` passed (the count read is what is reported). No game run was made with the
+branch: the instrument's numbers, the cause of the volume and the cost of the synchronisation on
+CPU access all wait for the run of section 6.
