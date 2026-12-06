@@ -651,6 +651,46 @@ const _: () = assert!(object::slots(&NEWER_FUNCTIONS) >= object::console_slots::
 mod tests {
     use super::*;
 
+    /// T13 (contract C6; docs/xuma/memory-tests.md, step5-tests.md), on the real gate: a title that
+    /// never waits presents 200 frames through `present_gate` (what the title's `Present` calls) against
+    /// a renderer that publishes each completed frame (`umem::set_gpu_done_frame`, as vkback does) 2 ms
+    /// after the frame was presented; at every return of `Present` the title is at most the swap depth
+    /// ahead of the GPU. It replaces vkback's model test (`memory_contracts.rs` t13, which ran on a
+    /// stand-in for today's Present and stays as the specification). The frame numbers are this
+    /// test's own (above any other test's published frame: the published frame only grows).
+    #[cfg(windows)]
+    #[test]
+    fn t13_present_returns_within_the_swap_depth() {
+        use std::sync::atomic::AtomicU64;
+        let depth = std::env::var("XUMA_PRESENT_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2u64);
+        assert!(depth > 0, "XUMA_PRESENT_DEPTH=0 turns the gate off: T13 tests it on");
+        let _frames = crate::FRAME_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        umem::register_frame_pacing_renderer();
+        let base = umem::gpu_done_frame() + 1_000_000_000;
+        umem::set_gpu_done_frame(base);
+        let (presented, completed) = (AtomicU64::new(0), AtomicU64::new(0));
+        let mut worst = 0;
+        std::thread::scope(|s| {
+            let (presented, completed) = (&presented, &completed);
+            s.spawn(move || {
+                for n in 1..=200u64 {
+                    while presented.load(Ordering::Acquire) < n {
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    completed.store(n, Ordering::Release);
+                    umem::set_gpu_done_frame(base + n);
+                }
+            });
+            for n in 1..=200u64 {
+                presented.store(n, Ordering::Release);
+                present_gate(base + n);
+                worst = worst.max(n - completed.load(Ordering::Acquire));
+            }
+        });
+        assert!(worst <= depth, "T13 (C6): the title got {worst} frames ahead of the GPU at the return of Present; the bound is the swap depth, {depth}");
+    }
+
 
     /// Both queue tables reach the console's last slot: `EnableLiveDebuggingX`
     /// 0x120 and `WaitX` 0x128 fail as unwritten slots do instead of

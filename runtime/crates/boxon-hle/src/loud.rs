@@ -79,3 +79,8 @@ fn report(tag: &str, kind: &str, detail: impl FnOnce() -> String, at: &'static L
 pub fn count(kind: &str) -> u64 {
     KINDS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.0 == kind).map_or(0, |e| e.1)
 }
+
+/// Hits of every kind so far (tests: "a rule-32 error was raised", whatever its kind).
+pub fn total() -> u64 {
+    KINDS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.1).sum()
+}

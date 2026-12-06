@@ -57,6 +57,11 @@ windows-core = { workspace = true, optional = true }
 [dev-dependencies]
 tempfile.workspace = true
 
+# The integration tests of the memory entry points (tests/xmem_pool.rs) read umem's lookup through the
+# in-process bridge's `Memory` (the same instance the HLE's calls reach), docs/xuma/step5-tests.md.
+[target.'cfg(windows)'.dev-dependencies]
+vkback-bridge = { path = "../../greenfield/wine/vkback-bridge" }
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["boxon-gpu-vk/diagnostics", "boxon-loader/diagnostics", "dep:windows", "dep:windows-core"]

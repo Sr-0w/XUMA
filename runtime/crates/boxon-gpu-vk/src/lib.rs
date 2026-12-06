@@ -210,3 +210,8 @@ pub fn remap_pending_over(at: u64, len: u64) -> Option<u64> {
 pub fn remap_pending_over(_at: u64, _len: u64) -> Option<u64> {
     None
 }
+
+/// Tests that publish completed frames (`umem::set_gpu_done_frame`, process-wide and only growing) run
+/// one at a time: queue.rs T13 and descriptor/views.rs `release_tests`.
+#[cfg(test)]
+pub(crate) static FRAME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

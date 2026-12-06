@@ -46,6 +46,13 @@ fn fail(e: Error) -> i64 {
 
 fn mem() -> Option<&'static Memory> { MEM.get().map(|a| &**a) }
 
+/// The process's umem once `OP_INIT` made it (None before): for in-process callers that hold Rust types
+/// rather than call codes (boxon-hle's integration tests compare umem's lookup with the page ledger and
+/// the OS, docs/xuma/step5-tests.md).
+pub fn memory() -> Option<&'static Memory> {
+    mem()
+}
+
 /// Run `f` with the call block; unwinding must not cross into Wine.
 fn entry(args: *mut c_void, f: impl FnOnce(&mut Call, &'static Memory) -> i64) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
