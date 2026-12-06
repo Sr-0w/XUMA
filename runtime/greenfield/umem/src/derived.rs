@@ -398,11 +398,15 @@ impl Registry {
         for (addr, (now, freed, seq, stream)) in after {
             let Some(ids) = self.by_addr.get(&addr) else { continue };
             for &id in ids {
-                let Some(seen) = self.objects.get(&id).and_then(|o| o.pages.iter().find(|p| p.0 == addr)).map(|p| p.1) else { continue };
+                let Some((seen, kind)) = self.objects.get(&id).and_then(|o| o.pages.iter().find(|p| p.0 == addr).map(|p| (p.1, o.kind))) else { continue };
                 let changed = match (seen, now) {
                     (Seen::Page { number, .. }, Some(n)) => n != number || freed,
                     (Seen::Page { .. }, None) => true,
-                    (Seen::Unknown, Some(_)) => true,
+                    // An RT structure is registered over the size bound of its console structure, past
+                    // the bytes the title backs: a page appearing in such a hole is not its memory
+                    // changing (audit P1-9: static bottom levels were forgotten for good, never built
+                    // again). Its own pages still change it as any page does.
+                    (Seen::Unknown, Some(_)) => kind != Kind::RtStructure,
                     (Seen::Unknown, None) => false,
                 };
                 if changed {
@@ -933,6 +937,22 @@ mod tests {
         l.map(A + PAGE, &[n[1]]).unwrap();
         r.advance(&mut l, 0);
         assert_eq!(ids(&r.take_invalidated()), vec![o]);
+    }
+
+    /// Audit P1-9: an RT structure registered over the size bound of its console structure is not
+    /// invalidated when a page appears in a hole of that bound (not its memory); a change of a page
+    /// it was made over still invalidates it.
+    #[test]
+    fn an_rt_structure_is_not_told_when_a_page_appears_in_its_holes() {
+        let (mut l, mut r, n) = setup(2);
+        l.unmap(A + PAGE, PAGE).unwrap();
+        let o = r.register_over_holes(&mut l, Kind::RtStructure, &[(A, 2 * PAGE)]);
+        l.map(A + PAGE, &[n[1]]).unwrap();
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty(), "a page in the hole is not the structure's memory");
+        l.unmap(A, PAGE).unwrap();
+        r.advance(&mut l, 0);
+        assert_eq!(ids(&r.take_invalidated()), vec![o], "its own page changing still invalidates it");
     }
 
     #[test]
