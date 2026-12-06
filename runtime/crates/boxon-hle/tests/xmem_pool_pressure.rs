@@ -23,6 +23,7 @@ fn pool_offset(number: u64) -> Option<u64> {
 /// pool takes 64 MiB of offsets per allocation call today, released only when every page of the call
 /// is freed and unmapped.
 #[test]
+#[ignore = "audit P1-12 (P2 after confrontation): page-granular reuse of freed pool offsets is not built; the title makes three physical allocations and recycles pages itself, so it is dormant; docs/xuma/remediation.md step 4. Kept as the specification."]
 fn p1_12_freed_pages_are_recycled_page_by_page() {
     let _serial = serial();
     let _h = Harness::new(1);

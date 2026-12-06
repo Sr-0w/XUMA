@@ -546,16 +546,16 @@ pub(crate) fn pool_alloc(bytes: usize) -> Option<u64> {
     let p = page_pool()?;
     let len = (bytes as u64).div_ceil(p.chunk) * p.chunk;
     let mut free = p.free.lock().unwrap_or_else(|e| e.into_inner());
+    // Past the pool the pages would live on a Windows section, outside umem's pool: another kind
+    // of physical identity than every other title page (C1). Loud (rule 32), never a silent
+    // fallback (audit step 5, D4).
     if p.allocated.load(Ordering::Relaxed) + len > p.max {
-        tracing::warn!(
-            mb = len / MIB,
-            allocated_mb = p.allocated.load(Ordering::Relaxed) / MIB,
-            "umem: physical pages left on a section (over BOXON_UMEM_POOL_MAX_MB)"
-        );
+        let held = p.allocated.load(Ordering::Relaxed);
+        umem::loud::fail("C1: title physical pages past the page pool (left on a section)", || format!("{} MB asked, {} MB of {} MB held (BOXON_UMEM_POOL_MAX_MB)", len / MIB, held / MIB, p.max / MIB));
         return None;
     }
     let Some((&start, &have)) = free.iter().find(|&(_, &have)| have >= len) else {
-        tracing::warn!(mb = len / MIB, "umem: physical pages left on a section (no pool offsets left)");
+        umem::loud::fail("C1: title physical pages past the page pool (left on a section)", || format!("{} MB asked: no free run of pool offsets that long", len / MIB));
         return None;
     };
     free.remove(&start);
