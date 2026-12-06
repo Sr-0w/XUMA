@@ -7,10 +7,14 @@ use super::*;
 //
 // The D3D12 path asks, per submission, which pages of each texture it samples were written
 // (`writes`). vkback (`BOXON_VKBACK`) renders in the unix library and cannot ask; instead it
-// names the texture ranges to guard (`OP_LIVE_GUARDS`, [`live_guard`]) and the writes come to it:
-// every guard fault, kernel write ([`writing`]), remapping ([`title_memory_remapped`]) and write
-// of ours through another view ([`title_memory_written`]) is noted, and at each batch handed to
-// the unix side ([`live_take_written`]) the notes go along and the blocks are guarded again.
+// names the texture ranges to guard (`OP_LIVE_GUARDS`, [`live_guard`]) and the stores the guards
+// see come to it: every guard fault and every block whose guard was opened is noted, and at each
+// batch handed to the unix side ([`live_take_written`]) the notes go along and the blocks are
+// guarded again. These notes are by block: a store somewhere in 64 KiB. The writers that know
+// their bytes (kernel reads, DirectStorage, [`writing`], [`title_memory_written`]) do not travel
+// here: they report to `umem::derived::wrote` where they write (one write path,
+// docs/xuma/one-write-path.md; until 2026-12-06 a second, "exact" list went with each batch, and
+// remappings were sent in it as if they were writes).
 // Blocks the D3D12 path guards stay its own: a block guarded again here is left out of its clean
 // set, so its own asking still sees the write.
 
@@ -50,24 +54,16 @@ fn live_written() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The exact ranges among them: written by the kernel, DirectStorage or a remapping, byte for byte
-/// (not a guarded block a fault opened). vkback refills GPU-written textures only from these
-/// (CONTRACTS.md C1/C3: a texture the GPU writes is refilled when the title writes its memory, and
-/// only where it did).
-static LIVE_EXACT: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-/// Notes `[at, at + len)` written byte for byte (see [`LIVE_EXACT`]).
-pub(super) fn live_note_exact(at: usize, len: usize) {
-    if len == 0 || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+/// A writer of ours put bytes into title memory `[at, at + len)` (a kernel read, DirectStorage):
+/// reported to the derived registry here, at the write, by the bytes written (contract C8.2). The
+/// blocks under it that vkback guards are guarded again with the next batch ([`live_note`]: the
+/// writer opened them, so a store of the title's there is not seen until then).
+pub(super) fn live_wrote(at: usize, len: usize) {
+    if len == 0 {
         return;
     }
-    LIVE_EXACT.lock().unwrap_or_else(|e| e.into_inner()).push((at, at.saturating_add(len)));
+    umem::derived::wrote(at as u64, len as u64);
     live_note(at, len);
-}
-
-/// The exact ranges noted since the last call (sent with the batch's WRITTEN event, flagged).
-pub(crate) fn live_take_exact() -> Vec<(usize, usize)> {
-    std::mem::take(&mut *LIVE_EXACT.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 static LIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

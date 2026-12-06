@@ -24,13 +24,12 @@ pub const MEMORY: u8 = 7;
 /// Memory the replay holds as recorded: address u64, length u32, 16-byte
 /// BLAKE3 prefix, offset (u64) into `same.bin`.
 pub const SAME: u8 = 8;
-/// Live only (never in `events.bin`): title memory the PE side saw written (guard faults, the
-/// kernel's writes, remappings, DirectStorage): (address u64, length u64) pairs.
+/// Live only (never in `events.bin`): blocks of title memory in which the page guards saw a store
+/// since the last batch (a fault, or a guard opened): (address u64, length u64) pairs, 64 KiB
+/// blocks merged. Writers that know their bytes (the kernel, DirectStorage) report to
+/// `umem::derived::wrote` where they write and are not in this event; mapping changes are not
+/// writes (docs/xuma/one-write-path.md).
 pub const WRITTEN: u8 = 9;
-/// In a `WRITTEN` pair, this bit of the length marks a range written byte for byte (the kernel,
-/// DirectStorage, a remapping), not a guarded block a fault opened. Exact ranges also appear,
-/// unflagged and merged, among the others.
-pub const WRITTEN_EXACT: u64 = 1 << 63;
 /// Live only: the descriptor slot reads of one list call unit in one event, each 20 bytes as in a
 /// slot-read `MEMORY` payload (address u64, three words). One event per slot cost a header and a
 /// dispatch per read, ~300,000 a frame in the world.

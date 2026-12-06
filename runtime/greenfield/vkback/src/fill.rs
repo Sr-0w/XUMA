@@ -17,7 +17,7 @@ pub(crate) enum Prepared {
     /// whose runs the pass cannot take (counted where found). Trying again changes nothing.
     Never,
     /// Not now: part of its memory is not umem's at this moment (counted where found). The
-    /// backing ranges of the parts that are, for the write matching (`TexWatch::set_dev`). Tried
+    /// backing ranges of the parts that are, (the bytes held: `TexWatch::partial_unchanged`). Tried
     /// again later (`TexWatch::refused`).
     NotNow(Vec<(u64, u64)>),
     /// Not now: the fill ring is full and the caller (a refill, `defer`) keeps the texture's last
@@ -137,7 +137,7 @@ impl VulkanBackend {
     /// and `refresh_dirty` (or `used_now`) fills it later.
     fn defer_first_fill(&mut self, id: u64, img: &Img, k: frame::texture::TexKey, info: &frame::texture::TextureInfo) {
         self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
-        self.watch_texture(id, img, info, vec![]);
+        self.watch_texture(id, img, info);
         self.tex_keys.insert(id, (k, GPU_UNFILLED));
         self.texw.dirty.insert(id);
     }
@@ -159,7 +159,7 @@ impl VulkanBackend {
                     }
                     if self.live && matches!(info.source, frame::texture::Source::TitleMemory { .. }) {
                         self.tex_keys.insert(id, (k, hash_bytes(&data)));
-                        self.watch_texture(id, img, &info, vec![]);
+                        self.watch_texture(id, img, &info);
                     }
                     let r = self.upload_info(img, &info, &data);
                     if r.is_ok() {
@@ -214,16 +214,15 @@ impl VulkanBackend {
                         if matches!(prepared, Prepared::Never) {
                             umem::texpath::put(id, umem::texpath::Put::Never);
                         }
-                        if let Prepared::NotNow(held) = prepared {
+                        if let Prepared::NotNow(_) = prepared {
                             umem::texpath::put(id, umem::texpath::Put::Refused);
                             self.derived_fill_not_owed(id);
                             if self.texw.watched(id) {
                                 // Still subscribed to its pages (stage M4): the page that arrives
                                 // brings the next try, not only the retry timer.
                                 self.derived_copy(id, (address_of(&info), tiled_of(&info)));
-                                self.texw.set_dev(id, held);
                             } else {
-                                self.watch_texture(id, img, &info, held);
+                                self.watch_texture(id, img, &info);
                             }
                             if self.texw.refused(id) != 0 {
                                 self.tex_keys.insert(id, (k, GPU_UNFILLED));
@@ -232,7 +231,6 @@ impl VulkanBackend {
                         }
                         return Ok(());
                     }
-                    let pieces = rec[0].pieces.clone();
                     let partial = rec[0].partial;
                     let ts = crate::tick::Tick::now();
                     let r = self.gpu_fill_submit(rec);
@@ -244,7 +242,7 @@ impl VulkanBackend {
                     let ts = crate::tick::Tick::now();
                     self.tex_keys.insert(id, (k, GPU_FILLED));
                     self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
-                    self.watch_texture(id, img, &info, pieces);
+                    self.watch_texture(id, img, &info);
                     if !self.texw.in_refresh {
                         self.texw.refresh_record(self.frame_no, t_fill.elapsed().as_micros() as u64, info.contents_bytes);
                     }

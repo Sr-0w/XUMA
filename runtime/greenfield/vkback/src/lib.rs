@@ -2094,9 +2094,10 @@ impl VulkanBackend {
     }
 
     /// Live: whether `id` is a texture filled from title memory that only slots keep alive (not a
-    /// render target, depth or UAV texture, nothing the GPU wrote, not bound in place).
+    /// render target, depth or UAV texture, nothing the GPU wrote (a copy ahead of its title memory
+    /// cannot be made again from it), not bound in place).
     fn evictable(&self, id: u64) -> bool {
-        self.live && self.tex_filled(id) && self.images.get(&id).is_some_and(|i| i.desc.flags & 7 == 0)
+        self.live && self.tex_filled(id) && !self.texw.gpu_ahead.contains(&id) && self.images.get(&id).is_some_and(|i| i.desc.flags & 7 == 0)
     }
 
     pub(crate) fn build_pipeline(&mut self, id: u64) -> Result<(), pipewait::NotMade> {
@@ -2675,6 +2676,11 @@ impl Backend for VulkanBackend {
 
     fn set_targets(&mut self, t: &[TargetRef], depth: Option<TargetRef>) {
         self.rec.targets.clear(); self.rec.targets.extend_from_slice(t);
+        // The draws of this list write them: copies ahead of their title memory from here on
+        // (docs/xuma/one-write-path.md section 4).
+        for id in t.iter().chain(depth.as_ref()).map(|r| r.resource) {
+            self.gpu_wrote(id);
+        }
         // The read-only planes of the DSV: the draws' depth writes and stencil write mask
         // (`pipestate::ListState::record`, as vkd3d-proton command.c:15350).
         let ro = depth.as_ref().and_then(|d| d.desc).map_or((false, false), |w| viewdesc::dsv_read_only(&w));
@@ -2702,9 +2708,11 @@ impl Backend for VulkanBackend {
     }
 
     fn clear_rtv(&mut self, t: TargetRef, color: [f32; 4], rects: &[frame::d3d::Rect]) {
+        self.gpu_wrote(t.resource);
         self.clear_color(t, color, rects);
     }
     fn clear_dsv(&mut self, t: TargetRef, flags: u32, depth: f32, stencil: u8, rects: &[frame::d3d::Rect]) {
+        self.gpu_wrote(t.resource);
         self.clear_depth(t, flags, depth, stencil, rects);
     }
 
@@ -3169,6 +3177,8 @@ impl Backend for VulkanBackend {
         }
         self.bump_serial();
         self.last_draw_serial = self.serial;
+        // The authority of the copies (texwatch.rs): fills recorded from now on run after these lists.
+        self.texw.submitted();
         // Taped lists go to the recording threads now; the submission waits for them (tape.rs).
         let tapes = self.vk.take(&cbs, self.serial, self.timeline);
         let r = if self.submitter.is_some() && self.batch {

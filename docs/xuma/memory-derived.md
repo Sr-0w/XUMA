@@ -121,8 +121,9 @@ registration. No polling of umem, no comparison of mappings at presents, no fram
 
 ## 6. Not done here
 
-* The PE side still reports remappings as written ranges (`WRITTEN`, boxon-hle); with the registry
-  they are redundant for texture copies. Removing them is in xmem (M1-M3 owner).
+* (Done 2026-12-06, [one-write-path.md](one-write-path.md) section 6: the PE side no longer reports
+  remappings as written ranges; they were not only redundant, they refilled copies at other views
+  of the pages.)
 * The time-based retries of partly filled textures (`TexWatch::by_timer`, `backoff`) also stand for
   "more pages appeared". Copies are registered over holes, so a `Shown` there now refills them at
   once, but only for ledger pages: unledgered memory has no "mapped" event (adapter 2), and the

@@ -13,14 +13,10 @@ use std::sync::{Mutex, OnceLock};
 /// The unix/bridge library's call codes and argument block: one definition for both sides.
 pub(crate) use crate::unixgate::codes;
 use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_WINDOW};
-/// Event kind (`vicrec::event::WRITTEN`): title memory written, (address, length) u64 pairs.
+/// Event kind (`vicrec::event::WRITTEN`): blocks of title memory in which the page guards saw a
+/// store, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 
-/// `vicrec::event::WRITTEN_EXACT`: the length bit of an exact range (boxon-gpu-vk has no vicrec
-/// dependency yet: CONTRACTS.md C7, VICREC format).
-const fn vicrec_exact_flag() -> u64 {
-    1 << 63
-}
 /// Buffered events go to the unix side at each queue call and whenever this much has gathered.
 /// 256 KiB, not the 8 MiB it was: a frame's first submissions come after 3-7 MB of list
 /// recording, and with one batch at the Execute the renderer's list stage (vkback
@@ -401,24 +397,18 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
         return;
     }
     let written = crate::watch::live_take_written();
-    let exact = crate::watch::live_take_exact();
-    if (written.is_empty() && exact.is_empty()) || b.len() < 13 {
+    if written.is_empty() || b.len() < 13 {
         return;
     }
     // The sequence number of the batch's first event (the event does not name objects).
     let seq: [u8; 8] = b[1..9].try_into().unwrap();
-    let mut head = Vec::with_capacity(13 + (written.len() + exact.len()) * 16);
+    let mut head = Vec::with_capacity(13 + written.len() * 16);
     head.push(WRITTEN);
     head.extend_from_slice(&seq);
-    head.extend_from_slice(&(((written.len() + exact.len()) * 16) as u32).to_le_bytes());
+    head.extend_from_slice(&((written.len() * 16) as u32).to_le_bytes());
     for (s, e) in written {
         head.extend_from_slice(&(s as u64).to_le_bytes());
         head.extend_from_slice(&((e - s) as u64).to_le_bytes());
-    }
-    // Exact ranges again, their length flagged (`vicrec::event::WRITTEN_EXACT`).
-    for (s, e) in exact {
-        head.extend_from_slice(&(s as u64).to_le_bytes());
-        head.extend_from_slice(&((e - s) as u64 | vicrec_exact_flag()).to_le_bytes());
     }
     b.splice(0..0, head);
 }

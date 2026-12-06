@@ -79,10 +79,27 @@ pub struct Invalidation {
     pub seq: u64,
     pub stream: u64,
     pub cause: Cause,
+    /// `Cause::Content` only: the exact writes of the batch cover every byte the object was made
+    /// from (a fill from title memory then takes nothing but written bytes). False for a write of
+    /// part of it, and for every other cause.
+    pub whole: bool,
+}
+
+/// Who wrote title memory (contract C8.2; docs/xuma/one-write-path.md section 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    /// The title's side, byte for byte: DirectStorage, a kernel read, an HLE copy.
+    Title,
+    /// The title's CPU as the page guards see it: a store somewhere in the range (the guards'
+    /// block), not necessarily in the bytes of every object the range overlaps.
+    TitlePage,
+    /// The renderer's own GPU work, into title memory (a buffer copy, a label, a read-back, a
+    /// write-back).
+    Gpu,
 }
 
 /// Why an owner is told about one of its objects (contract C8, docs/xuma/CONTRACTS.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cause {
     /// **Identity**: one of its addresses shows something else. The object is invalid: its owner
     /// drops it (and makes it again over what the address shows, when it is needed).
@@ -98,6 +115,12 @@ pub enum Cause {
     /// the copy: the GPU copy is the authority for GPU-written content (C8.7), and title memory
     /// holds at best what a write-back put there.
     GpuContent,
+    /// **Content, by page**: the page guards saw a CPU store in a block that overlaps the object,
+    /// and no exact writer wrote it in the batch. The store may be in a neighbour's bytes. An
+    /// owner whose copy title memory is the authority for fills it again; one whose copy holds
+    /// GPU writes that are not in title memory cannot merge a store it does not know the bytes of
+    /// (rule 32, docs/xuma/one-write-path.md section 4).
+    PageContent,
 }
 
 /// What an address showed when an object was registered over it.
@@ -133,8 +156,8 @@ struct Pending {
     content: bool,
     /// A write: the object that is not told (the writer's own, which holds what it wrote); 0: none.
     except: u64,
-    /// A write made by the renderer's own GPU work (`Cause::GpuContent`).
-    gpu: bool,
+    /// A write: who made it.
+    by: Writer,
 }
 
 /// Counters, since the start.
@@ -147,8 +170,10 @@ pub struct Stats {
     pub registered_behind: u64,
     /// Registrations over pages nobody knows (each a rule-32 error).
     pub unknown_registrations: u64,
-    /// Writes of title bytes reported (C8).
+    /// Writes of title bytes applied (C8; one per page and view), and the ranges the guards
+    /// reported by page.
     pub content_changes: u64,
+    pub page_reports: u64,
 }
 
 #[derive(Default)]
@@ -157,6 +182,11 @@ pub struct Registry {
     objects: HashMap<u64, Object>,
     by_addr: HashMap<u64, Vec<u64>>,
     pending: VecDeque<Pending>,
+    /// Reported writes not yet reached by the owner's position, apart from the transitions: a
+    /// write is applied as soon as the position reaches its own stream position, whatever
+    /// transition, stamped later, was recorded before it (audit P1-1: in one FIFO a write at event
+    /// 101 waited behind a transition at event 150).
+    writes: Vec<Pending>,
     /// The owner's position (the number of the event it handles): every change whose stream
     /// position is not above it is applied.
     position: u64,
@@ -181,6 +211,22 @@ fn unlink(map: &mut HashMap<u64, Vec<u64>>, key: u64, id: u64) {
     }
 }
 
+/// Whether the union of `writes` (address, length) holds every byte of `ranges`.
+fn covered(ranges: &[(u64, u64)], writes: impl Iterator<Item = (u64, u64)>) -> bool {
+    let mut w: Vec<(u64, u64)> = writes.filter(|w| w.1 > 0).map(|(a, n)| (a, a + n)).collect();
+    w.sort_unstable();
+    ranges.iter().all(|&(start, len)| {
+        let mut at = start;
+        for &(from, to) in &w {
+            if from > at {
+                break;
+            }
+            at = at.max(to);
+        }
+        at >= start + len
+    })
+}
+
 impl Registry {
     pub fn new() -> Registry {
         Registry::default()
@@ -193,14 +239,14 @@ impl Registry {
             if t.kind == ledger::TransitionKind::Shown {
                 crate::texpath::page_shown(t.addr);
             }
-            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, gpu: false });
+            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, by: Writer::Title });
         }
     }
 
     /// What `addr` (page-aligned) showed at the owner's position: the ledger's answer now, undone by
     /// the first pending change at that address.
     fn seen(&self, ledger: &Ledger, addr: u64) -> Seen {
-        for p in self.pending.iter().filter(|p| !p.content) {
+        for p in self.pending.iter() {
             if p.addr <= addr && addr < p.addr + p.len {
                 match p.page {
                     // Hidden first: the address showed that page, one generation earlier.
@@ -253,7 +299,7 @@ impl Registry {
                 format!("{kind:?} over {ranges:x?}: {} of {} pages unknown to the ledger and to umem ({}{})", unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
             });
         }
-        if self.pending.iter().any(|p| !p.content && pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
+        if self.pending.iter().any(|p| pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
             self.stats.registered_behind += 1;
         }
         for &(addr, _) in &pages {
@@ -271,7 +317,7 @@ impl Registry {
         if self.pending.is_empty() {
             return false;
         }
-        pages_of(ranges).any(|a| self.pending.iter().any(|p| !p.content && p.addr <= a && a < p.addr + p.len))
+        pages_of(ranges).any(|a| self.pending.iter().any(|p| p.addr <= a && a < p.addr + p.len))
     }
 
     /// The owner is about to handle event number `position` of the title's stream: every change made
@@ -290,6 +336,11 @@ impl Registry {
             self.pending.pop_front();
             batch.push(p);
         }
+        // Every reported write the position reached, wherever it stands among the transitions.
+        let position = self.position;
+        let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.writes).into_iter().partition(|w| w.stream <= position);
+        self.writes = later;
+        batch.extend(due);
         self.apply(&batch);
     }
 
@@ -300,7 +351,11 @@ impl Registry {
     /// position.
     pub fn apply_pending(&mut self, ledger: &mut Ledger) {
         self.drain(ledger);
-        let batch: Vec<Pending> = self.pending.drain(..).collect();
+        let mut batch: Vec<Pending> = self.pending.drain(..).collect();
+        let position = self.position;
+        let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.writes).into_iter().partition(|w| w.stream <= position);
+        self.writes = later;
+        batch.extend(due);
         self.apply(&batch);
     }
 
@@ -315,14 +370,14 @@ impl Registry {
         // freed by the title, and the last change there.
         let mut after: HashMap<u64, (Option<u64>, bool, u64, u64)> = HashMap::new();
         let mut gone: Vec<(u64, u64, u64)> = Vec::new();
-        let mut written: Vec<(u64, u64, u64, bool)> = Vec::new();
+        let mut written: Vec<(u64, u64, u64, Writer)> = Vec::new();
         for p in batch {
             if p.content {
                 self.stats.content_changes += 1;
                 for a in pages_of(&[(p.addr, p.len)]) {
                     for id in self.by_addr.get(&a).into_iter().flatten() {
                         if *id != p.except && self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
-                            written.push((p.seq, p.stream, *id, p.gpu));
+                            written.push((p.seq, p.stream, *id, p.by));
                         }
                     }
                 }
@@ -357,7 +412,7 @@ impl Registry {
         }
         // Content: each object once per batch, at the first write that touched it; not for one that
         // is (or becomes) invalid, whose owner drops it anyway.
-        written.sort_unstable();
+        written.sort_unstable_by_key(|w| (w.0, w.1, w.2));
         let mut told: Vec<u64> = Vec::new();
         for &(seq, stream, id, _) in &written {
             if told.contains(&id) || gone.iter().any(|g| g.2 == id) {
@@ -367,9 +422,18 @@ impl Registry {
             if o.invalid.is_none() {
                 told.push(id);
                 o.content += 1;
-                // Written by the GPU only, or by another writer too (which then decides).
-                let cause = if written.iter().any(|w| w.2 == id && !w.3) { Cause::Content } else { Cause::GpuContent };
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause });
+                // The strongest report decides: an exact write by the title's side, then a store
+                // the guards saw somewhere in the block, then the renderer's own GPU write.
+                let by = |who: Writer| written.iter().any(|w| w.2 == id && w.3 == who);
+                let cause = if by(Writer::Title) {
+                    Cause::Content
+                } else if by(Writer::TitlePage) {
+                    Cause::PageContent
+                } else {
+                    Cause::GpuContent
+                };
+                let whole = cause == Cause::Content && covered(&o.ranges, batch.iter().filter(|p| p.content && p.by == Writer::Title && p.except != id).map(|p| (p.addr, p.len)));
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole });
             }
         }
         // In the order of the transitions (an object goes at the first one that changed it).
@@ -379,7 +443,7 @@ impl Registry {
             if o.invalid.is_none() {
                 o.invalid = Some((seq, stream));
                 self.stats.invalidated[o.kind.index()] += 1;
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping });
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping, whole: false });
             }
         }
     }
@@ -425,55 +489,107 @@ impl Registry {
 
     /// Bytes of title memory were written (contract C8: every writer says so: DirectStorage, the
     /// kernel, the CPU as far as the guards see it, the GPU's write-backs): `[addr, addr + len)`,
-    /// at stream position `stream`. Reaches the objects made from those bytes **through any
-    /// address that shows the same pages**: the ledger gives each page's views. `seq` orders it
-    /// among the transitions.
+    /// at stream position `stream`, by a writer **on the title's side that reports at the write**:
+    /// the address is resolved with what the ledger shows now. Reaches the objects made from those
+    /// bytes **through any address that shows the same pages**: the ledger gives each page's
+    /// views. `seq` orders it among the transitions.
     pub fn wrote(&mut self, ledger: &Ledger, addr: u64, len: u64, stream: u64) {
-        self.wrote_except(ledger, addr, len, stream, None, false)
+        self.wrote_by(ledger, addr, len, stream, None, Writer::Title, false)
     }
 
-    /// [`Self::wrote`] by a writer that is itself a derived object (`except`: a GPU-written copy
-    /// written back into its title memory holds those bytes already and is not told).
-    pub fn wrote_except(&mut self, ledger: &Ledger, addr: u64, len: u64, stream: u64, except: Option<DerivedId>, gpu: bool) {
+    /// [`Self::wrote`] reported **by the owner, for the event at its position** (the renderer's
+    /// own writes into title memory, and the page guards' notes that travel in the event stream):
+    /// the address is resolved with what it showed at the owner's position, not with what the
+    /// title made it show since (audit P1-5c: resolved with the ledger as it is now, a write
+    /// through A noted before the title unmapped A missed the page's other views). `except`: the
+    /// writer if it is itself a derived object (a GPU-written copy written back into its title
+    /// memory holds those bytes already and is not told).
+    pub fn wrote_at(&mut self, ledger: &mut Ledger, addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by: Writer) {
+        self.drain(ledger);
+        self.wrote_by(ledger, addr, len, stream, except, by, true)
+    }
+
+    /// The addresses that showed page `number` at the owner's position: the ledger's views now,
+    /// with the changes still pending undone (a view hidden since is one; a view shown since is
+    /// not).
+    fn views_at_position(&self, ledger: &Ledger, number: u64) -> Vec<u64> {
+        let mut views: Vec<u64> = ledger.page(number).map(|p| p.views.clone()).unwrap_or_default();
+        // The pending changes, latest first: each one undone in turn.
+        for p in self.pending.iter().rev() {
+            match p.page {
+                Some((n, _, ledger::TransitionKind::Hidden)) if n == number => {
+                    if !views.contains(&p.addr) {
+                        views.push(p.addr);
+                    }
+                }
+                Some((n, _, ledger::TransitionKind::Shown)) if n == number => views.retain(|v| *v != p.addr),
+                _ => {}
+            }
+        }
+        views
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wrote_by(&mut self, ledger: &Ledger, addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by: Writer, at_position: bool) {
         if len == 0 {
             return;
         }
+        self.stats.page_reports += u64::from(by == Writer::TitlePage);
         let except = except.map_or(0, |e| e.0);
         let seq = ledger.seq();
         let mut at = addr;
         while at < addr + len {
             let page = at & !(PAGE - 1);
             let n = (page + PAGE - at).min(addr + len - at);
-            match ledger.shown_at(at) {
-                // The same bytes at every address the title sees the page at.
-                Some((_, p)) => {
-                    for &view in &p.views {
-                        self.pending.push_back(Pending { seq, stream, addr: view + (at - page), len: n, page: None, content: true, except, gpu });
-                    }
+            let views: Vec<u64> = if at_position {
+                match self.seen(ledger, page) {
+                    Seen::Page { number, .. } => self.views_at_position(ledger, number),
+                    Seen::Unknown => vec![],
                 }
-                // Nothing of the ledger's there: by this address only (objects registered over holes).
-                None => self.pending.push_back(Pending { seq, stream, addr: at, len: n, page: None, content: true, except, gpu }),
+            } else {
+                ledger.shown_at(at).map(|(_, p)| p.views.clone()).unwrap_or_default()
+            };
+            // The same bytes at every address the title sees the page at; where nothing of the
+            // ledger's is, by this address only (objects registered over holes).
+            let mut told_here = false;
+            for &view in &views {
+                told_here |= view == page;
+                self.writes.push(Pending { seq, stream, addr: view + (at - page), len: n, page: None, content: true, except, by });
+            }
+            if !told_here {
+                self.writes.push(Pending { seq, stream, addr: at, len: n, page: None, content: true, except, by });
             }
             at += n;
         }
     }
 
     /// The same for a write into physical pages named by number (a DirectStorage page list):
-    /// bytes `[offset, offset + len)` of the run of pages `numbers`.
-    pub fn wrote_pages(&mut self, ledger: &Ledger, numbers: &[u64], offset: u64, len: u64, stream: u64) {
+    /// bytes `[offset, offset + len)` of the run of pages `numbers`. A page the ledger does not
+    /// know is a write that reaches nobody: counted in the return value (the caller says it aloud).
+    pub fn wrote_pages(&mut self, ledger: &Ledger, numbers: &[u64], offset: u64, len: u64, stream: u64) -> u64 {
         let seq = ledger.seq();
-        let (except, gpu) = (0, false);
+        let (except, by) = (0, Writer::Title);
         let (mut at, end) = (offset, offset + len);
+        let mut unknown = 0;
         while at < end {
             let (i, within) = ((at / PAGE) as usize, at % PAGE);
             let n = (PAGE - within).min(end - at);
-            if let Some(p) = numbers.get(i).and_then(|&number| ledger.page(number)) {
-                for &view in &p.views {
-                    self.pending.push_back(Pending { seq, stream, addr: view + within, len: n, page: None, content: true, except, gpu });
+            match numbers.get(i).and_then(|&number| ledger.page(number)) {
+                Some(p) => {
+                    for &view in &p.views {
+                        self.writes.push(Pending { seq, stream, addr: view + within, len: n, page: None, content: true, except, by });
+                    }
                 }
+                None => unknown += 1,
             }
             at += n;
         }
+        unknown
+    }
+
+    /// Whether an object is registered over bytes of `[addr, addr + len)` (through this address).
+    pub fn any_over(&self, addr: u64, len: u64) -> bool {
+        pages_of(&[(addr, len)]).any(|a| self.by_addr.get(&a).into_iter().flatten().any(|id| self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < addr + len && addr < r.0 + r.1))))
     }
 
     /// How many batches of writes object `id` was told of since its registration (its content
@@ -486,9 +602,9 @@ impl Registry {
         self.stats
     }
 
-    /// Objects registered now, and changes pending.
+    /// Objects registered now, and changes pending (transitions and reported writes).
     pub fn len(&self) -> (usize, usize) {
-        (self.objects.len(), self.pending.len())
+        (self.objects.len(), self.pending.len() + self.writes.len())
     }
 
     /// The registry's own invariants (tests): both indexes name registered objects and every object
@@ -572,14 +688,19 @@ pub fn wrote(addr: u64, len: u64) {
     }
 }
 
-/// [`wrote`] for a write that belongs to the event at stream position `stream` (the renderer's own
-/// writes into title memory, and the write notes of the event stream: their position is the event
-/// being handled, not the title's position now), by `except` if the writer is a derived object.
-/// `by_gpu`: the renderer's own GPU work wrote them (`Cause::GpuContent`).
-pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by_gpu: bool) {
+/// See [`Registry::wrote_at`]: a write that belongs to the event at stream position `stream` (the
+/// renderer's own writes into title memory, and the guards' notes of the event stream: their
+/// position is the event being handled, not the title's position now), by `except` if the writer
+/// is a derived object.
+pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by: Writer) {
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-        with(|r, l| r.wrote_except(l, addr, len, stream, except, by_gpu));
+        with(|r, l| r.wrote_at(l, addr, len, stream, except, by));
     }
+}
+
+/// See [`Registry::any_over`] (false while no registry exists).
+pub fn any_over(addr: u64, len: u64) -> bool {
+    ACTIVE.load(std::sync::atomic::Ordering::Acquire) && with(|r, _| r.any_over(addr, len))
 }
 
 /// See [`Registry::content_version`].
@@ -591,7 +712,11 @@ pub fn content_version(id: DerivedId) -> Option<u64> {
 pub fn wrote_pages(numbers: &[u64], offset: u64, len: u64) {
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         let stream = ledger::stream_position();
-        with(|r, l| r.wrote_pages(l, numbers, offset, len, stream));
+        let unknown = with(|r, l| r.wrote_pages(l, numbers, offset, len, stream));
+        if unknown != 0 {
+            // Rule 32 (C8.2): a write that reaches nobody is said aloud.
+            crate::loud::fail("derived: a write into physical pages the ledger does not know (not reported to any derived object)", || format!("{unknown} of {} pages of the list unknown; offset {offset:#x}, {len:#x} bytes", numbers.len()));
+        }
     }
 }
 
@@ -624,11 +749,12 @@ pub fn report() -> Option<String> {
     let kinds: Vec<String> = KINDS.iter().filter(|k| s.registered[k.index()] > 0).map(|k| format!("{k:?} {}/{}", s.registered[k.index()], s.invalidated[k.index()])).collect();
     let (alive, pending) = g.registry.len();
     Some(format!(
-        "  derived objects (registered/invalidated): {}; {alive} alive, {pending} changes pending, {} transitions, {} registered behind a pending change, {} writes reported",
+        "  derived objects (registered/invalidated): {}; {alive} alive, {pending} changes pending, {} transitions, {} registered behind a pending change, {} writes reported ({} by guard block)",
         if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") },
         s.transitions,
         s.registered_behind,
-        s.content_changes
+        s.content_changes,
+        s.page_reports
     ))
 }
 
@@ -919,7 +1045,7 @@ mod tests {
         let (mut l, mut r, _) = setup(1);
         let writer = r.register(&mut l, Kind::TextureCopy, &[(A, 0x1000)]);
         let reader = r.register(&mut l, Kind::ExactHome, &[(A + 0x800, 0x100)]);
-        r.wrote_except(&l, A, 0x1000, 0, Some(writer), false);
+        r.wrote_at(&mut l, A, 0x1000, 0, Some(writer), Writer::Gpu);
         r.advance(&mut l, 0);
         assert_eq!(ids(&r.take_invalidated()), vec![reader]);
         assert_eq!(r.content_version(writer), Some(0));
@@ -932,8 +1058,8 @@ mod tests {
         let (mut l, mut r, _) = setup(1);
         let a = r.register(&mut l, Kind::TextureCopy, &[(A, 0x100)]);
         let b = r.register(&mut l, Kind::TextureCopy, &[(A + 0x1000, 0x100)]);
-        r.wrote_except(&l, A, 0x10, 0, None, true);
-        r.wrote_except(&l, A + 0x1000, 0x10, 0, None, true);
+        r.wrote_at(&mut l, A, 0x10, 0, None, Writer::Gpu);
+        r.wrote_at(&mut l, A + 0x1000, 0x10, 0, None, Writer::Gpu);
         r.wrote(&l, A + 0x1008, 0x10, 0);
         r.advance(&mut l, 0);
         let got: Vec<(DerivedId, Cause)> = r.take_invalidated().iter().map(|i| (i.id, i.cause)).collect();
@@ -958,6 +1084,89 @@ mod tests {
         r.advance(&mut l, 9);
         let got: Vec<(DerivedId, Cause)> = r.take_invalidated().iter().map(|i| (i.id, i.cause)).collect();
         assert_eq!(got, vec![(copy, Cause::Content), (moved, Cause::Mapping)]);
+    }
+
+    /// Audit P1-1 (C8.4): a write reported for event 5 is told when the owner handles event 5,
+    /// although a transition the title made later (stream 9) was recorded before it. In one FIFO
+    /// the write waited behind that transition until the owner reached event 9.
+    #[test]
+    fn a_write_is_not_blocked_behind_a_transition_stamped_later() {
+        let (mut l, mut r, _) = setup(2);
+        let copy = r.register(&mut l, Kind::TextureCopy, &[(A, 0x100)]);
+        // The title, ahead of the owner, unmaps another address at stream 9.
+        l.unmap(A + PAGE, PAGE).unwrap();
+        r.drain(&mut l);
+        r.pending.back_mut().unwrap().stream = 9;
+        // The owner, at event 5, reports a write of that event.
+        r.wrote_at(&mut l, A, 0x10, 5, None, Writer::Title);
+        r.advance(&mut l, 5);
+        let got: Vec<(DerivedId, Cause)> = r.take_invalidated().iter().map(|i| (i.id, i.cause)).collect();
+        assert_eq!(got, vec![(copy, Cause::Content)], "the write of event 5 is told at event 5, not at event 9");
+        assert_eq!(r.len().1, 1, "the transition stays pending until its own position");
+    }
+
+    /// Audit P1-5c: a write reported for the owner's position is resolved with what its address
+    /// showed at that position. The title wrote page 0 through B, then unmapped B (the owner has
+    /// not reached the unmap): the object over the same page at A is told.
+    #[test]
+    fn a_write_reported_at_a_position_reaches_the_views_of_that_position() {
+        let (mut l, mut r, n) = setup(2);
+        l.map(B, &[n[0]]).unwrap(); // page 0 at A and at B
+        r.advance(&mut l, 0);
+        let at_a = r.register(&mut l, Kind::TextureCopy, &[(A + 0x100, 0x200)]);
+        // The title, ahead: B goes at stream 9, and shows page 1 from stream 9 on.
+        l.unmap(B, PAGE).unwrap();
+        l.map(B, &[n[1]]).unwrap();
+        r.drain(&mut l);
+        for p in r.pending.iter_mut() {
+            p.stream = 9;
+        }
+        let other = r.register(&mut l, Kind::TextureCopy, &[(A + PAGE + 0x100, 0x200)]);
+        // The note of a write through B made before the unmap, handled at event 5.
+        r.wrote_at(&mut l, B + 0x180, 0x10, 5, None, Writer::Title);
+        r.advance(&mut l, 5);
+        assert_eq!(ids(&r.take_invalidated()), vec![at_a], "the page B showed at event 5 is page 0: its other view is told, page 1's is not");
+        assert!(r.is_valid(other));
+    }
+
+    /// Audit P1-4: a store the page guards saw is one more writer of the one path. It is told by
+    /// page (`Cause::PageContent`) to every object the block overlaps, at every view of the page,
+    /// exact homes included; an exact write of the same batch decides instead.
+    #[test]
+    fn a_guard_report_is_told_by_page_through_every_view() {
+        let (mut l, mut r, n) = setup(2);
+        l.map(B, &[n[0]]).unwrap();
+        r.advance(&mut l, 0);
+        let copy = r.register(&mut l, Kind::TextureCopy, &[(A + 0x100, 0x200)]);
+        let home = r.register(&mut l, Kind::ExactHome, &[(B + 0x4000, 0x40)]);
+        let exact_too = r.register(&mut l, Kind::TextureCopy, &[(A + 0x8000, 0x100)]);
+        let elsewhere = r.register(&mut l, Kind::TextureCopy, &[(A + PAGE, 0x100)]);
+        // The guards' block: the whole page, seen at A.
+        r.wrote_at(&mut l, A, PAGE, 0, None, Writer::TitlePage);
+        r.wrote(&l, A + 0x8000, 0x100, 0);
+        r.advance(&mut l, 0);
+        let mut got: Vec<(DerivedId, Cause, bool)> = r.take_invalidated().iter().map(|i| (i.id, i.cause, i.whole)).collect();
+        got.sort();
+        assert_eq!(got, vec![(copy, Cause::PageContent, false), (home, Cause::PageContent, false), (exact_too, Cause::Content, true)]);
+        assert!(r.is_valid(elsewhere));
+        assert_eq!(r.stats().page_reports, 1);
+    }
+
+    /// An exact write tells whether it holds every byte of the object (`Invalidation::whole`): a
+    /// fill from title memory after a write of part of it takes bytes nobody wrote.
+    #[test]
+    fn an_exact_write_says_whether_it_covers_the_object() {
+        let (mut l, mut r, _) = setup(1);
+        let copy = r.register(&mut l, Kind::TextureCopy, &[(A + 0x1000, 0x2000)]);
+        r.wrote(&l, A + 0x1000, 0x1000, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(r.take_invalidated().iter().map(|i| (i.id, i.whole)).collect::<Vec<_>>(), vec![(copy, false)]);
+        // Two writes that meet cover it.
+        r.wrote(&l, A + 0x2000, 0x1800, 0);
+        r.wrote(&l, A, 0x2000, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(r.take_invalidated().iter().map(|i| (i.id, i.whole)).collect::<Vec<_>>(), vec![(copy, true)]);
+        assert!(r.any_over(A + 0x2fff, 1) && !r.any_over(A + 0x3000, 0x100));
     }
 
     #[test]
@@ -1016,7 +1225,7 @@ mod tests {
                         m.2 = true;
                     }
                 }
-                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, gpu: false });
+                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, by: Writer::Title });
             }
             r.advance(&mut l, 0);
             if rnd(16) == 0 && !model.is_empty() {

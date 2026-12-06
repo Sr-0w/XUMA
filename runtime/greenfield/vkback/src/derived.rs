@@ -140,9 +140,24 @@ impl crate::VulkanBackend {
         }
     }
 
+    /// Copy `id` leaves the watch although its image lives (nothing it could be filled from title
+    /// memory with any more): its registration ends with it, so that no later write or page change
+    /// is told to a copy nobody can bring up to date.
+    pub(crate) fn derived_copy_unwatched(&mut self, id: u64) {
+        self.derived.stale.remove(&id);
+        self.derived.stale_said.remove(&id);
+        self.derived.behind.remove(&id);
+        if let Some(did) = self.derived.copies.remove(&id) {
+            self.derived_drop(did);
+        }
+    }
+
     /// A fill of texture copy `id` was recorded (`partial`: zeros where its memory is not mapped,
     /// which is the title's streaming, not staleness): it holds the bytes reported so far.
     pub(crate) fn derived_copy_filled(&mut self, id: u64, partial: bool) {
+        // The copy is what title memory holds (unless a list recorded since the last submission
+        // wrote it: the fill runs ahead of that list).
+        self.texw.synced_by_fill(id);
         self.derived.stale.remove(&id);
         self.derived.stale_said.remove(&id);
         umem::texpath::filled(id, partial);
@@ -169,7 +184,23 @@ impl crate::VulkanBackend {
     /// queue). `own`: the texture whose write-back this is, which holds the bytes and is not told.
     pub(crate) fn derived_gpu_wrote(&mut self, addr: u64, len: u64, own: Option<u64>) {
         let except = own.and_then(|id| self.derived.copies.get(&id).copied());
-        umem::derived::wrote_at(addr, len, self.cur_seq, except, true);
+        umem::derived::wrote_at(addr, len, self.cur_seq, except, umem::derived::Writer::Gpu);
+    }
+
+    /// Rule 32 (contract C8.2, audit P0-3): the page guards saw a store in a block that overlaps
+    /// copy `id` while the copy was ahead of its title memory (the GPU wrote it, or may have,
+    /// since the two were last equal). The store's bytes are not known, so it can be neither
+    /// merged into the copy nor told apart from a store into a neighbour of the block: the copy
+    /// stays as the GPU left it, and this says so. (What makes it exact is in
+    /// docs/xuma/one-write-path.md section 4.3.)
+    fn derived_store_conflict(&mut self, id: u64, stream: u64) {
+        let reports = self.texw.store_conflict(id);
+        let what = self.images.get(&id).map_or_else(|| "no image".to_string(), |i| format!("{}x{} fmt {} flags {:#x}{}", i.desc.width, i.desc.height, i.desc.format, i.desc.flags, if crate::texback::wanted(&i.desc) { " (a kind written back)" } else { "" }));
+        let title = self.texw.title_of(id).unwrap_or_default();
+        let (frame, seq) = (self.frame_no, self.cur_seq);
+        self.fail("derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)", || {
+            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; by 64 KiB block: a neighbour in the block may be what was written)", title.0, title.1)
+        });
     }
 
     /// Contract C8.4, never silent: after the refills of an Execute (and after a copy's own forced
@@ -211,32 +242,66 @@ impl crate::VulkanBackend {
         for inv in gone {
             // Content (contract C8): the object stays; what it holds is brought up to date.
             if inv.cause != umem::derived::Cause::Mapping {
-                let by_gpu = inv.cause == umem::derived::Cause::GpuContent;
+                use umem::derived::Cause;
                 match self.derived.by_id.get(&inv.id).copied() {
-                    // C8.7: the GPU copy is the authority for GPU-written content. A write our own
-                    // GPU work made into its title memory (a buffer copy, a label, a read-back, a
-                    // write-back) is not newer than the copy: filling it from title memory would
-                    // put older bytes over the GPU's (vk152-vk153: render targets and the wave
-                    // simulation's state filled again from title memory every frame). Counted.
-                    Some(Owner::Copy(id)) if by_gpu && self.texw.exact_only.contains(&id) => {
-                        self.derived.content[2] += 1;
-                    }
                     Some(Owner::Copy(id)) if self.texw.watched(id) => {
-                        self.derived.content[0] += 1;
-                        self.derived.stale.insert(id);
-                        umem::texpath::put(id, umem::texpath::Put::Written);
-                        if self.texw.exact_only.contains(&id) {
-                            self.texw.exact_refills += 1;
+                        // Which side holds the texture's newest bytes decides (the authority,
+                        // docs/xuma/one-write-path.md section 4).
+                        let ahead = self.texw.gpu_ahead.contains(&id);
+                        match (inv.cause, ahead) {
+                            // C8.7: the copy is ahead, and a write our own GPU work made into its
+                            // title memory (a buffer copy, a label, a read-back, another texture's
+                            // write-back) is not newer than it: filling it from title memory would
+                            // put older bytes over the GPU's (vk152-vk153). Counted.
+                            (Cause::GpuContent, true) => self.derived.content[2] += 1,
+                            // A store somewhere in the block, over GPU writes that are not in
+                            // title memory: no merge is possible without the store's bytes.
+                            (Cause::PageContent, true) => self.derived_store_conflict(id, inv.stream),
+                            (cause, _) => {
+                                // Title memory holds bytes the copy does not: a fill is due.
+                                if ahead && !inv.whole {
+                                    // An exact write of part of a copy that is ahead: the fill takes
+                                    // the whole texture from title memory, the bytes the write did
+                                    // not touch included, which are older than the GPU's.
+                                    let (seq, title) = (self.cur_seq, self.texw.title_of(id).unwrap_or_default());
+                                    self.fail("derived: an exact title write of part of a texture copy that holds GPU writes not in title memory (the fill from title memory replaces all of it)", || format!("texture {id:#x} at {:#x}+{:#x}, event {seq}, reported at stream {}", title.0, title.1, inv.stream));
+                                }
+                                self.derived.content[0] += 1;
+                                umem::texpath::put(id, umem::texpath::Put::Written);
+                                self.texw.exact_refills += u64::from(ahead);
+                                self.texw.told_written(id);
+                                let gpu_kind = self.texw.gpu_kind.contains(&id);
+                                if cause == Cause::PageContent {
+                                    self.texw.stores_applied += u64::from(gpu_kind);
+                                }
+                                // The bytes are there for the work submitted after the write (C3). An
+                                // exact write, or any write of a copy the GPU may write next (the
+                                // fill must run before that write, in order): owed before the next
+                                // lists when a slot shows it or the GPU writes it; a copy nothing
+                                // names, when it is named. A store by page over a copy the title
+                                // only reads may not concern it at all: within the refills' budget
+                                // (C8.4).
+                                if cause != Cause::PageContent || gpu_kind {
+                                    self.derived.stale.insert(id);
+                                    if gpu_kind || ahead || self.naming.contains_key(&id) {
+                                        self.texw.forced.insert(id);
+                                    }
+                                }
+                            }
                         }
-                        self.texw.dirty.insert(id);
-                        // The bytes are there for the work submitted after the write (C3): a copy a
-                        // slot shows, or one the GPU writes, is filled ahead of the next lists; one
-                        // nothing names, when it is named.
-                        if self.texw.exact_only.contains(&id) || self.naming.contains_key(&id) {
-                            self.texw.forced.insert(id);
+                    }
+                    // A copy that is not watched: the polled refresh (`VKB_TEX_POLL=1`) reads every
+                    // texture in turn; anything else is a write that reaches nobody (rule 32, audit
+                    // P1-2: no copy filled from title memory leaves the watch while it lives).
+                    Some(Owner::Copy(id)) => {
+                        if !self.tex_poll {
+                            let seq = self.cur_seq;
+                            self.fail("derived: a write of title memory reported for a texture copy that is not watched (not applied)", || format!("texture {id:#x}, {:?}, event {seq}", inv.cause));
                         }
                     }
                     Some(Owner::Exact(key)) => {
+                        // An exact home's own write-back is excepted at the report; any other
+                        // write of its bytes, the GPU's included, makes it copy again.
                         self.derived.content[1] += 1;
                         self.exact.stale(key);
                     }
@@ -267,14 +332,18 @@ impl crate::VulkanBackend {
                         // What the address shows now is the texture: filled again (registered again
                         // by that fill), with the refills' own order and budget (`refresh_dirty`). A
                         // texture the GPU writes goes first, ahead of the next lists that name it,
-                        // as for an exact write of its memory (`title_written_exact`).
+                        // as for an exact write of its memory.
                         self.derived.acted[1] += 1;
-                        self.texw.dirty.insert(id);
+                        self.texw.told_written(id);
                         // The title changed its pages (a map call, synchronous for the title): one
                         // the GPU writes or a slot shows is filled ahead of the next lists.
-                        if self.texw.exact_only.contains(&id) || self.naming.contains_key(&id) {
+                        if self.texw.gpu_kind.contains(&id) || self.texw.gpu_ahead.contains(&id) || self.naming.contains_key(&id) {
                             self.texw.forced.insert(id);
                         }
+                    } else if !self.tex_poll {
+                        // Rule 32 (audit P1-2): its pages changed and nothing will fill it again.
+                        let seq = self.cur_seq;
+                        self.fail("derived: the title pages of a texture copy that is not watched changed (the copy keeps the old pages' contents)", || format!("texture {id:#x}, event {seq}"));
                     }
                 }
                 Owner::WriteBack(id) => {
@@ -335,6 +404,13 @@ impl crate::VulkanBackend {
     /// a fill, exact homes marked for a copy.
     pub fn derived_content(&self) -> [u64; 3] {
         self.derived.content
+    }
+
+    /// CPU stores the page guards reported over copies with a GPU-written description, since the
+    /// start: applied by a fill (title memory was the copy's authority), and not applied (the copy
+    /// held GPU writes that are not in title memory: each a rule-32 error).
+    pub fn store_reports(&self) -> (u64, u64) {
+        (self.texw.stores_applied, self.texw.store_conflicts.0)
     }
 
     /// The stats lines: the registry's (objects by kind, changes pending, the adapter's share) and

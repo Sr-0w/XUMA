@@ -589,6 +589,25 @@ fn write_by_home(at: usize, data: &[u8]) {
     boxon_gpu_vk::title_memory_written(at, data.len(), false);
 }
 
+/// Contract C8.2 (one write path, docs/xuma/one-write-path.md): a kernel read into title memory
+/// `[at, at + len)` returned. Its bytes are reported to the derived registry now that they are
+/// there (the notice before the read, `kernel_writing`, opens the guards and says nothing of
+/// bytes). The whole request is reported, whatever the count read: a failed or short read may
+/// have written part of it, and a report without new bytes only costs a fill.
+/// `pending`: an overlapped read that has not finished. Its bytes land after this report with
+/// nothing to tell when: a rule-32 error if an object is made from that memory.
+fn kernel_read_done(at: usize, len: usize, pending: bool, what: &str) {
+    if len == 0 {
+        return;
+    }
+    if pending && umem::derived::any_over(at as u64, len as u64) {
+        crate::loud::fail("a kernel read into title memory still pending when its call returned, over memory a derived object is made from (its completion is not reported)", || {
+            format!("{what} into {at:#x}, {len} bytes")
+        });
+    }
+    umem::derived::wrote(at as u64, len as u64);
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -633,6 +652,8 @@ pub extern "system" fn ReadFile(
     );
     // SAFETY: plain GetLastError/SetLastError preserve host status across drop(writing).
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let pending = done == 0 && !overlapped.is_null() && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    kernel_read_done(buffer as usize, len as usize, pending, "ReadFile");
     drop(writing);
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
@@ -654,8 +675,11 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         write_by_home(buffer as usize, &tmp[..(n * size).min(total)]);
         return n;
     }
-    let _writing = boxon_gpu_vk::kernel_writing(buffer as usize, total);
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(buffer, size, count, stream)
+    let writing = boxon_gpu_vk::kernel_writing(buffer as usize, total);
+    let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(buffer, size, count, stream);
+    kernel_read_done(buffer as usize, total, false, "fread");
+    drop(writing);
+    n
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -850,6 +874,40 @@ mod tests {
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    /// Contract C8.2, audit P1-5b (docs/xuma/one-write-path.md): a kernel read into title memory
+    /// is reported to the derived registry when its bytes are there, by `ReadFile` and by `fread`.
+    /// Before the fix the read was only announced before it began (to open the guards) and
+    /// nothing was reported once the bytes had landed.
+    #[test]
+    fn a_kernel_read_is_reported_when_its_bytes_are_there() {
+        use std::os::windows::io::AsRawHandle;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reported.bin");
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let mut out = vec![0u8; 64];
+        let at = out.as_mut_ptr() as u64;
+        // An object made from the bytes the read fills (over holes: this memory is not the ledger's).
+        let made = umem::derived::register_over_holes(umem::derived::Kind::TextureCopy, &[(at + 8, 16)]);
+        let version = |id| {
+            umem::derived::advance(umem::ledger::stream_position());
+            umem::derived::content_version(id)
+        };
+        assert_eq!(version(made), Some(0));
+        let file = std::fs::File::open(&path).unwrap();
+        let mut n = 0;
+        assert_ne!(ReadFile(file.as_raw_handle().cast(), out.as_mut_ptr(), 32, &mut n, std::ptr::null_mut()), 0);
+        assert_eq!((n, out[31], out[32]), (32, 7, 0));
+        assert_eq!(version(made), Some(1), "ReadFile: the bytes read were not reported at completion");
+        let mode = std::ffi::CString::new("rb").unwrap();
+        let name = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let stream = fopen(name.as_ptr(), mode.as_ptr());
+        assert!(!stream.is_null());
+        assert_eq!(fread(out.as_mut_ptr(), 1, 64, stream), 64);
+        host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32)(stream);
+        assert_eq!(version(made), Some(2), "fread: the bytes read were not reported at completion");
+        umem::derived::unregister(made);
     }
 
     fn text(v: &[u16]) -> String {

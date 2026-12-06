@@ -1002,6 +1002,7 @@ impl Live {
                             for i in 0..n {
                                 let tr = self.target(&c.targets, base + i as u64 * 128, false, seq);
                                 let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
+                                self.be.gpu_wrote(tr.resource);
                                 if !self.be.touched.contains(&tr.resource) {
                                     self.be.touched.push(tr.resource);
                                 }
@@ -1014,6 +1015,7 @@ impl Live {
                                 let h = u64::from_le_bytes(chunk.try_into().unwrap());
                                 let tr = self.target(&c.targets, h, false, seq);
                                 let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
+                                self.be.gpu_wrote(tr.resource);
                                 if !self.be.touched.contains(&tr.resource) {
                                     self.be.touched.push(tr.resource);
                                 }
@@ -1029,6 +1031,7 @@ impl Live {
                             let tr = self.target(&c.targets, dh, true, seq);
                             let (view, ext, layers) = self.be.attach_view(&tr).ok()?;
                             let has_stencil = self.be.images.get(&tr.resource).is_some_and(|im| fmt::has_stencil(im.fmt));
+                            self.be.gpu_wrote(tr.resource);
                             if !self.be.touched.contains(&tr.resource) {
                                 self.be.touched.push(tr.resource);
                             }
@@ -1074,6 +1077,7 @@ impl Live {
                     } else {
                         None
                     };
+                    self.be.gpu_wrote(tr.resource);
                     if !self.be.touched.contains(&tr.resource) {
                         self.be.touched.push(tr.resource);
                     }

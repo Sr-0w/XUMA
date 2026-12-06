@@ -1,80 +1,70 @@
 //! Live: keeping the textures filled from title memory up to date. The write watch's upkeep
 //! (`watch_texture`, `gpu_wrote`, `title_written`) and the refills: `refresh_dirty` for the
-//! textures the watch marked (and those whose last refill was refused, `TexWatch::refused`), and
-//! the polled `refresh_textures` (`VKB_TEX_POLL=1`). Moved out of lib.rs (AGENTS.md rule 4) with
-//! the fix of audit A1.
+//! textures the registry told (`derived_reach`) and those whose last refill was refused
+//! (`TexWatch::refused`), and the polled `refresh_textures` (`VKB_TEX_POLL=1`). Moved out of
+//! lib.rs (AGENTS.md rule 4) with the fix of audit A1. One write path: docs/xuma/one-write-path.md.
 
 use crate::*;
 
 impl VulkanBackend {
-    /// Live: from now on, `id` is filled again when the PE side reports its memory written. Not
-    /// render targets, depth or UAV textures: the GPU writes those, so their host image is what
-    /// counts and a fill from title memory would undo it (trigger (c): GPU writes need no fill).
-    pub(crate) fn watch_texture(&mut self, id: u64, img: &Img, info: &frame::texture::TextureInfo, pieces: Vec<(u64, u64)>) {
+    /// Live: from now on, copy `id` is told of every write of its title memory (C8) and of every
+    /// change of its pages (C0), through the derived registry. Every copy filled from title memory,
+    /// the ones the GPU writes included: on the console the memory is the texture, and a copy is
+    /// either what title memory holds or ahead of it (`TexWatch::gpu_ahead`).
+    pub(crate) fn watch_texture(&mut self, id: u64, img: &Img, info: &frame::texture::TextureInfo) {
         const GPU_WRITTEN: u32 = 1 | 2 | 4;
+        const UNORDERED: u32 = 4;
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return };
         // Stage M4: the copy is what these title pages hold; when the title shows other pages there
-        // (or these pages elsewhere) it is filled again from what the address shows then
-        // (`derived_reach`), whether the GPU writes it or not (C1: title memory is its truth).
+        // it is filled again from what the address shows then (`derived_reach`).
         self.derived_copy(id, (address, tiled_bytes));
         if self.tex_poll {
             return;
         }
-        // A texture the GPU writes (render target, UAV) keeps title memory as its truth too
-        // (CONTRACTS.md C1): what the title writes there byte for byte (DirectStorage, the kernel, a
-        // remapping) fills it again, as on the console where the memory is the texture. Only exact
-        // writes: a guarded block a fault opened could undo GPU results not yet in title memory.
-        let gpu = img.desc.flags & GPU_WRITTEN != 0;
-        self.texw.add(id, (address, tiled_bytes), pieces);
-        if gpu {
-            self.texw.exact_only.insert(id);
+        self.texw.add(id, (address, tiled_bytes));
+        if img.desc.flags & GPU_WRITTEN != 0 {
+            self.texw.gpu_kind.insert(id);
+        }
+        // An unordered texture that is not written back has no read hook on its slots
+        // (`texback_slot`): which list stores through them is not known.
+        if img.desc.flags & UNORDERED != 0 && !crate::texback::wanted(&img.desc) {
+            self.texw.unordered_unhooked.insert(id);
+        }
+        // (An unordered slot written before the copy was watched shows it all the same.)
+        if self.texw.unordered_unhooked.contains(&id) && self.texback.unordered_shows(id) {
+            self.texw.unordered_named.insert(id);
         }
         self.texw.publish();
     }
 
-    /// Live: the GPU wrote `id` (a copy into it): its host image is the contents from now on (a
-    /// GPU-written texture stays watched for exact title writes, `watch_texture`).
+    /// Live: the GPU writes copy `id` in the list being recorded (the destination of a copy or a
+    /// resolve, a bound target, a clear). A fill from title memory still due to it is recorded
+    /// first, so that it runs ahead of this write on the queue (a write of part of the texture
+    /// lands over what title memory held, as on the console); from then on the copy is ahead of its
+    /// title memory. It stays watched (audit P1-2: until 2026-12-06 a copy destination left the
+    /// watch here and was never told again, of writes or of remaps).
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
-        if self.texw.watched(id) && !self.texw.exact_only.contains(&id) {
-            self.texw.remove(id);
-            self.texw.publish();
-            self.tex_keys.remove(&id);
+        if !self.texw.watched(id) {
+            return;
         }
+        if !self.texw.gpu_ahead.contains(&id) && (self.texw.wake_deferred(id) || self.texw.dirty.contains(&id) || self.derived_fill_owed(id)) {
+            self.texw.dirty.insert(id);
+            self.texw.forced.insert(id);
+            self.refresh_dirty();
+        }
+        self.texw.gpu_writes(id);
     }
 
-    /// Live: the PE side reports title memory written (`vicrec::event::WRITTEN`): the watched
-    /// textures there are dirty and are filled again at the next [`Self::refresh_dirty`].
+    /// Live: the page guards saw stores in `ranges` of title memory (`vicrec::event::WRITTEN`: 64
+    /// KiB blocks, in the batch the event being handled leads). One write path (contract C8,
+    /// audit P1-4): reported to the derived registry as a write by page, at the event being
+    /// handled; every object the blocks overlap, through any address that showed their pages at
+    /// this position, is told at the next `derived_reach`. Until 2026-12-06 the texture watch
+    /// matched these itself against indexes of its own and dropped those over GPU-written copies.
     pub fn title_written(&mut self, ranges: &[(u64, u64)]) {
         self.gap_reports(ranges);
-        let tm = self.tm.as_ref();
-        // By backing address, not `locate`'s device address: in sparse-window mode that is one per view, so a
-        // DirectStorage write through the pool window never matched the texture's own view (vk50: blocks of
-        // streamed textures stayed as the recycled pages' old contents).
-        let spent = std::cell::Cell::new(std::time::Duration::ZERO);
-        self.texw.written(ranges, |a| {
-            let t0 = crate::tick::Tick::now();
-            let r = tm.and_then(|t| t.backing(a));
-            spent.set(spent.get() + crate::tick::Stamp::since(&t0));
-            r
-        });
-        self.pf_add("tex:  of which backing lookups (umem state lock)", spent.get());
-        // Instrument (docs/xuma/water-differential.md, H1): the title's own CPU stores over the
-        // memory of a GPU-written copy are not applied (C1); say which copies, and when.
-        for (id, (address, len), reports) in self.texw.guard_unapplied_take(self.frame_no) {
-            let what = self.images.get(&id).map_or_else(|| "no image".to_string(), |i| format!("{}x{} fmt {} flags {:#x}{}", i.desc.width, i.desc.height, i.desc.format, i.desc.flags, if crate::texback::wanted(&i.desc) { " (a kind written back)" } else { "" }));
-            eprintln!("texwatch: guard report over a GPU-written copy, not applied: {id:#x} {what} at {address:#x}+{len:#x} frame {} event {} ({reports} reports so far; by 64 KiB block: a neighbour in the block may be what was written)", self.frame_no, self.cur_seq);
-        }
-    }
-
-    /// Live: title memory written byte for byte (`vicrec::event::WRITTEN_EXACT`: the kernel,
-    /// DirectStorage). One write path (contract C8): reported to the derived registry at the event
-    /// being handled; every object made from those bytes, through any address that shows their
-    /// pages, is told at the next `derived_reach` (copies are filled again, ahead of the lists when
-    /// a slot shows them or the GPU writes them). Until 2026-12-06 the texture watch matched these
-    /// notes itself, for GPU-written textures only.
-    pub fn title_written_exact(&mut self, ranges: &[(u64, u64)]) {
         for &(addr, len) in ranges {
-            umem::derived::wrote_at(addr, len, self.cur_seq, None, false);
+            umem::derived::wrote_at(addr, len, self.cur_seq, None, umem::derived::Writer::TitlePage);
         }
     }
 
@@ -158,13 +148,27 @@ impl VulkanBackend {
             }
             let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
                 umem::texpath::put(id, umem::texpath::Put::Unwatched);
+                // Rule 32 (C8.2, audit P1-2): a copy whose image is alive never leaves the watch
+                // while writes of its memory can still be reported. (Its image gone: nothing left
+                // to fill.)
+                if self.images.contains_key(&id) {
+                    self.fail("texture watch: a live copy due a fill has no key to be filled with (it leaves the watch: later writes of its memory do not reach it)", || format!("{id:#x}"));
+                }
                 // No image or no key to fill it from title memory: it leaves the watch, and no fill
                 // can be owed any more (C8.6). vk170: one copy that left the watch this way kept its
                 // owed mark and raised the stale-use error at its next use.
-                self.derived_fill_not_owed(id);
+                self.derived_copy_unwatched(id);
                 self.texw.remove(id);
                 continue;
             };
+            // The authority (docs/xuma/one-write-path.md section 4): a copy ahead of its title
+            // memory is filled from it only when a fill is owed (an exact title write, other
+            // pages at its address). Anything else that made it dirty (a retry due by time, a
+            // partial fill's turn) would put older bytes over the GPU's.
+            if old != GPU_UNFILLED && self.texw.gpu_ahead.contains(&id) && !self.derived_fill_owed(id) {
+                self.texw.authority_kept += 1;
+                continue;
+            }
             if !is_forced {
                 self.texw.refresh_cursor = id;
             }
@@ -183,7 +187,10 @@ impl VulkanBackend {
                     self.texw.refresh_bytes += crate::img_bytes(&img);
                     self.note("texture filled at a retry of its first fill (its memory was not all there before)", || format!("{id:#x}"));
                 } else if !self.tex_keys.contains_key(&id) {
+                    // Not filled from title memory after all (the provider's answer now): it leaves
+                    // the watch and the registry together.
                     umem::texpath::put(id, umem::texpath::Put::Unwatched);
+                    self.derived_copy_unwatched(id);
                     self.texw.remove(id);
                 }
                 continue;
@@ -230,11 +237,10 @@ impl VulkanBackend {
                             let t1 = crate::tick::Tick::now();
                             let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
                             let held: u64 = pieces.iter().map(|r| r.1).sum();
-                            self.texw.set_dev(id, pieces);
                             // Filled from the pages there now: registered again if they had changed.
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
                             self.derived_copy_filled(id, partial);
-                            self.pf("tex:  of which watch upkeep (set_dev)", t1);
+                            self.pf("tex:  of which watch upkeep (registration)", t1);
                             if partial {
                                 let named = self.naming.contains_key(&id);
                                 self.texw.partial(id, held, named);
@@ -244,9 +250,7 @@ impl VulkanBackend {
                             }
                         }
                         // Not now: it keeps the contents of its last fill and stays on the list
-                        // (`TexWatch::refused`, tried again by `backoff`'s rule). The watch follows
-                        // the mapping as it is now, so a write through the pool window finds the
-                        // texture after a remapping (matched by backing address).
+                        // (`TexWatch::refused`, tried again by `backoff`'s rule).
                         // The fill ring is full: this one and the rest of the list stay dirty for the next
                         // call (the GPU frees the ring meanwhile); they keep their last contents.
                         Ok(fill::Prepared::Busy) => {
@@ -272,7 +276,7 @@ impl VulkanBackend {
                             // invalidation that brought this try): the page that arrives brings the
                             // next one, not only the retry timer.
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
-                            self.texw.set_dev(id, held);
+                            let _ = held;
                             self.texw.stale_mark(id, crate::texwatch::Stale::Old);
                             let what = if fill::partial_fill_on() { "texture refill put off: none of its memory is mapped (streamed out; the last fill kept, tried again later)" } else { "texture refill refused for now: stale until its memory is all there (tried again later)" };
                             self.refill_refused(id, what);

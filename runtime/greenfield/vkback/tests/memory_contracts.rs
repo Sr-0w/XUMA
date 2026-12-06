@@ -509,6 +509,21 @@ impl Rig {
         be.submitted_serial()
     }
 
+    /// A writer on the title's side that knows its bytes (DirectStorage, a kernel read) wrote
+    /// `[addr, addr + len)` and reports it (contract C8.2), at the stream position reached.
+    fn title_wrote(&mut self, addr: usize, len: u64) {
+        let seq = self.event();
+        umem::derived::wrote_at(addr as u64, len, seq, None, umem::derived::Writer::Title);
+    }
+
+    /// The page guards saw a store of the title's CPU in the 64 KiB block of `addr`: the note
+    /// travels in the event stream and the live loop hands it to the renderer (`live.rs`:
+    /// `vicrec::event::WRITTEN` -> `title_written`).
+    fn guard_reported(&mut self, addr: usize) {
+        self.event();
+        self.be().title_written(&[(addr as u64 & !(PAGE - 1), PAGE)]);
+    }
+
     /// A Present, as far as the renderer's clock goes (`live/present.rs`: the tick of its retries).
     fn present(&mut self) {
         self.event();
@@ -685,7 +700,7 @@ fn a_refused_fill_follows_the_arrival_of_its_page() {
 
 /// C3 ("DirectStorage writes land in the page before the request's status; work submitted after
 /// sees them") and docs/xuma/texture-latency.md 7: a copy filled from its pages, then bytes written
-/// there byte for byte (the live loop's `WRITTEN_EXACT` ranges: DirectStorage, the kernel), with
+/// there byte for byte (a writer that reports its bytes: DirectStorage, the kernel), with
 /// no guard report beside it. The copy must hold the new bytes when a list next reads it. Before
 /// the fix an exact write marked GPU-written textures only: this copy kept the older bytes.
 #[test]
@@ -712,8 +727,7 @@ fn bytes_written_exactly_after_a_fill_reach_the_copy() {
     let (first, _) = wrong_words(out, IMG_WORDS, 0x7200_0000);
     // The streamed bytes land, and the write is reported exactly (no guard report).
     fill_words(a, IMG_WORDS, 0x7300_0000);
-    r.event();
-    r.be().title_written_exact(&[(a as u64, IMG_BYTES)]);
+    r.title_wrote(a, IMG_BYTES);
     let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
     r.wait(v);
     let (n, got) = wrong_words(out, IMG_WORDS, 0x7300_0000);
@@ -751,8 +765,7 @@ fn a_copy_the_cpu_filled_is_filled_by_the_gpu_once_its_memory_is_the_gpus() {
     // From now on its memory is the GPU's to fill: the provider gives no bytes.
     r.cpu_reads.store(false, std::sync::atomic::Ordering::Release);
     fill_words(a, IMG_WORDS, 0x7500_0000);
-    r.event();
-    r.be().title_written_exact(&[(a as u64, IMG_BYTES)]);
+    r.title_wrote(a, IMG_BYTES);
     let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
     r.wait(v);
     let (n, got) = wrong_words(out, IMG_WORDS, 0x7500_0000);
@@ -913,8 +926,7 @@ fn a_gpu_written_copy_keeps_its_state_until_the_title_writes_its_memory() {
     let kept = r.be().derived_content()[2];
     // The title's side writes its memory byte for byte: the copy takes it.
     fill_words(a, IMG_WORDS, 0x8400_0000);
-    r.event();
-    r.be().title_written_exact(&[(a as u64, IMG_BYTES)]);
+    r.title_wrote(a, IMG_BYTES);
     let exact = read(&mut r, 0x8400_0000);
     title.end();
     r.end();
@@ -924,6 +936,205 @@ fn a_gpu_written_copy_keeps_its_state_until_the_title_writes_its_memory() {
     assert_eq!(gpu_copy.0, 0, "C8.7: a write by our own GPU work into its title memory replaced the GPU-written state with older bytes ({gpu_copy:x?})");
     assert!(kept >= 1, "C8.7: the write by the GPU was not told to the copy at all");
     assert_eq!(exact.0, 0, "C8: an exact write of its memory by the title's side did not reach the GPU-written copy ({exact:x?})");
+}
+
+const STORE_CONFLICT: &str = "derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)";
+const UNWATCHED_WRITE: &str = "derived: a write of title memory reported for a texture copy that is not watched (not applied)";
+
+/// Audit P0-3, first half (docs/xuma/one-write-path.md section 4; C1 "the memory is the texture"):
+/// a texture the GPU writes (a render target), held as a copy, filled from its title memory and
+/// not written by the GPU since. The title's CPU stores a pattern into its memory; the page
+/// guards report the block (the production path: `title_written`). The next list that reads the
+/// texture must read the pattern. Before the fix the report was dropped for every GPU-written
+/// copy (`TexWatch::exact_only`) and the list read the older bytes.
+#[test]
+fn a_cpu_store_into_a_gpu_written_copys_memory_reaches_what_the_gpu_next_reads() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(out, 1);
+    let conflicts = umem::loud::count(STORE_CONFLICT);
+    const TEX: u64 = 0x1021;
+    const OUT: u64 = 0x2021;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1); // a render target, a copy: nothing at A yet
+    assert_eq!(r.be().in_place_images(), 0);
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, 0x9100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    let first = read(&mut r, 0x9100_0000);
+    // The title's CPU initialises the texture with plain stores; the guards see the block.
+    fill_words(a, IMG_WORDS, 0x9200_0000);
+    r.guard_reported(a);
+    let stored = read(&mut r, 0x9200_0000);
+    let (applied, refused) = r.be().store_reports();
+    let conflicts_now = umem::loud::count(STORE_CONFLICT);
+    title.end();
+    r.end();
+    assert_eq!(first.0, 0, "the GPU-written copy did not start from its title memory: the test's setup is wrong ({first:x?})");
+    assert_eq!(stored.0, 0, "P0-3: a CPU store into the memory of a GPU-written copy, reported by the guards, did not reach what the GPU next read ({stored:x?})");
+    assert_eq!((applied, refused, conflicts_now), (1, 0, conflicts), "P0-3: the store was applied once and no conflict was raised (applied, not applied, rule-32 errors)");
+}
+
+/// Audit P0-3, the order with GPU writes, and rule 32 (C8.2 "never a silent path"). The GPU writes
+/// the copy (a list copies into it): the copy is ahead of its title memory. A store the guards
+/// then report in its block cannot be merged (its bytes are not known): the copy must keep what
+/// the GPU wrote (title memory holds older bytes for the rest of the texture), and the store is a
+/// rule-32 error, not a counter. Before the fix it was dropped with a log line outside rule 32.
+#[test]
+fn a_cpu_store_over_gpu_writes_that_are_not_in_title_memory_is_a_rule_32_error() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    let conflicts = umem::loud::count(STORE_CONFLICT);
+    const TEX: u64 = 0x1022;
+    const OUT: u64 = 0x2022;
+    const SRC: u64 = 0x2023;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1);
+    title.map(a, 0);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0x9300_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    // The GPU writes the texture: its copy holds 0x94.., its title memory still 0x93...
+    fill_words(c, IMG_WORDS, 0x9400_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    let written = read(&mut r, 0x9400_0000);
+    // A store somewhere in its block (one word of a neighbour, say): reported by page.
+    r.guard_reported(a);
+    let kept = read(&mut r, 0x9400_0000);
+    let (applied, refused) = r.be().store_reports();
+    let conflicts_now = umem::loud::count(STORE_CONFLICT);
+    title.end();
+    r.end();
+    assert_eq!(written.0, 0, "the GPU's write is not in the copy: the test's setup is wrong ({written:x?})");
+    assert_eq!(kept.0, 0, "C8.7: a store reported by page replaced the GPU's writes with the older bytes of title memory ({kept:x?})");
+    assert_eq!((applied, refused), (0, 1), "the store over GPU writes was counted as not applied (applied, not applied)");
+    assert_eq!(conflicts_now, conflicts + 1, "rule 32 (C8.2): a store that cannot be applied is said aloud");
+}
+
+/// Audit P1-2 (C8.3, C8.5): a texture the title only reads, held as a copy, is the destination of
+/// a GPU copy. It stays subscribed: an exact write of its memory by the title's side reaches it,
+/// and so does a change of the pages at its address. Before the fix `gpu_wrote` took it out of the
+/// watch for good: it kept the GPU copy's bytes through both.
+#[test]
+fn a_copy_destination_keeps_receiving_writes_and_remaps() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 4);
+    title.map(out, 1);
+    title.map(c, 2);
+    let unwatched = umem::loud::count(UNWATCHED_WRITE);
+    const TEX: u64 = 0x1023;
+    const OUT: u64 = 0x2024;
+    const SRC: u64 = 0x2025;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 0); // an ordinary texture, a copy: nothing at A yet
+    title.map(a, 0);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0xa100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    let first = read(&mut r, 0xa100_0000);
+    // One CopyTextureRegion into it.
+    fill_words(c, IMG_WORDS, 0xa200_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    let copied = read(&mut r, 0xa200_0000);
+    // The title streams new data into its memory (an exact report).
+    fill_words(a, IMG_WORDS, 0xa300_0000);
+    r.title_wrote(a, IMG_BYTES);
+    let streamed = read(&mut r, 0xa300_0000);
+    // The GPU writes it again, then the title shows another page at its address.
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    title.map(a, 3);
+    fill_words(a, IMG_WORDS, 0xa400_0000);
+    let remapped = read(&mut r, 0xa400_0000);
+    let unwatched_now = umem::loud::count(UNWATCHED_WRITE);
+    title.end();
+    r.end();
+    assert_eq!(first.0, 0, "the copy was not filled from its page in the first place: the test's setup is wrong ({first:x?})");
+    assert_eq!(copied.0, 0, "the GPU copy into the texture is not in it: the test's setup is wrong ({copied:x?})");
+    assert_eq!(streamed.0, 0, "P1-2: a copy destination was not told of an exact write of its memory ({streamed:x?})");
+    assert_eq!(remapped.0, 0, "P1-2: a copy destination was not told that its address shows another page ({remapped:x?})");
+    assert_eq!(unwatched_now, unwatched, "P1-2: a write reached a copy that had left the watch (rule 32)");
+}
+
+/// Audit P1-3 (C8.1, C8.7) at the renderer: the title maps a second view of the page of a
+/// GPU-written copy, and unmaps it. Neither is a write. The copy, ahead of its title memory, keeps
+/// the GPU's bytes and no content report reaches it. (The hooks that sent every map and unmap as
+/// an exact write, boxon-gpu-vk `title_memory_remapped` / `title_memory_unmapping`, no longer
+/// report anything: the registry learns identity from the ledger's transitions alone, which is
+/// what this test drives.)
+#[test]
+fn a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, b, c, out) = (w, w + 4 * MIB as usize, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    const TEX: u64 = 0x1024;
+    const OUT: u64 = 0x2026;
+    const SRC: u64 = 0x2027;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1);
+    title.map(a, 0);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0xb100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    fill_words(c, IMG_WORDS, 0xb200_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    let told = r.be().derived_content();
+    let mut read = |r: &mut Rig, want: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        wrong_words(out, IMG_WORDS, want)
+    };
+    title.map(b, 0); // the page at B too
+    let aliased = read(&mut r, 0xb200_0000);
+    title.unmap(b);
+    let unaliased = read(&mut r, 0xb200_0000);
+    let told_now = r.be().derived_content();
+    title.end();
+    r.end();
+    assert_eq!(aliased.0, 0, "P1-3: a view of its page made elsewhere refilled a GPU-written copy from title memory ({aliased:x?})");
+    assert_eq!(unaliased.0, 0, "P1-3: a view of its page removed elsewhere refilled a GPU-written copy from title memory ({unaliased:x?})");
+    assert_eq!(told_now, told, "P1-3 (C8.1): a mapping change elsewhere was told to the copy as a write (fills marked, exact homes, GPU writes left)");
 }
 
 /// A copy made while nothing is at its address, whose page then arrives with its bytes, read by

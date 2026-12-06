@@ -752,7 +752,9 @@ fn work(scheduler: &'static Scheduler) {
         // them (texture copies, exact homes) learns it here, at the write, by the bytes written and
         // through every address that shows those pages (`umem::derived::wrote`). With them,
         // `XUMA_TEXPATH=1` notes when the request was enqueued, started and done.
-        if result.is_ok() {
+        // A request that failed is reported too (audit P1-5d): it may have written part of its
+        // destination before failing, and a report without new bytes only costs a fill.
+        {
             let bytes = u64::from(job.request.destination_size);
             match destination_range(&job.request) {
                 Some((s, e)) => {
