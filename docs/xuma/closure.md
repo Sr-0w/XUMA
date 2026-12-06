@@ -76,7 +76,7 @@ derived registry, C8/C9) is exploited fully.
 
 | Item | What | Measure / test | State |
 |---|---|---|---|
-| E3-1 | Re-evaluate passes A and C with every guarantee now in place (C0-C9, DS): earlier runs' conclusions are not taken as still valid | written in closure.md, then PLAN.md | open |
+| E3-1 | Re-evaluate passes A and C with every guarantee now in place (C0-C9, DS): earlier runs' conclusions are not taken as still valid | targeted audit (Fable, worktree ../wt-passa, branch xuma/pass-a-reassessment, report docs/xuma/pass-a-reassessment.md), started 2026-12-06 while C0-C9/DS are closed; **its conclusions are brought up to date against the final code of C0-C9 and DS-0..DS-4 before the A/C and E3 integration starts** | audit running |
 | E3-2 | Census of what the renderer holds: which resources use the title's pages directly (buffers, by-address, in-place images), which need a derived representation, by category, with bytes | a census line per window (images in place / copies by reason: tiling, format, mips, aliasing, GPU-written), measured in a run | open |
 | E3-3 | Each derived category classified: a Vulkan constraint that cannot be avoided (a layout Vulkan cannot sample in place: tiled or swizzled formats, compressed layouts) or a limitation inherited from Boxon (a copy kept where an in-place image or view would do) | table in closure.md with the evidence per category | open |
 | E3-4 | In-place resources generalised wherever technically possible (linear layouts, buffers, render targets and GPU-written textures in their pages where the layout allows): no copy beside the page | memory_contracts tests per category (in place, coherent through C8/C9) | open |
