@@ -1,0 +1,48 @@
+# Memory remediation after the independent audit (2026-12-06)
+
+The independent audit (`audit-independent/report-phase1.md`, `report-final.md`) gave **FAIL**: the
+redesign delivered the observation half of C0 (a ledger told after the fact, a registry, books)
+and not the authority half (transactions, Retiring, leases, ordering by position, enforcement,
+checks). This file is the plan that closes it, in the audit's order (report-final.md section 6),
+and its status. Sound parts are kept (bind/submission ordering with the CPU-side dependency wait,
+retirement by timeline value, fences answered from the timeline, the Present gate, the registry's
+model). No new redesign: this implements the design already written in memory-ledger.md.
+
+| Step | What | Findings | Owner | Status |
+|---|---|---|---|---|
+| 0 | Loudness first: ledger divergence is rule-32; every page of a view recorded; periodic ledger vs xmem check and `Ledger::check` in production | P0-1 (part), N-1 (part) | lead | done 67f4a65e; vk172 inventories |
+| 1 | The ledger is the only writer: view extents in the ledger, xmem's `Physical.views` and umem's `maps` derived from it; transactions validated before the OS, committed after, aborted loudly on failure; `Retiring(serial)` in the ledger | P0-1, P1-13 | lead | design below |
+| 2 | One position per transition: binds released at the stream position (sequencer), inflight always on with generations, CopyPageMappings source at the call | P0-2, P1-14, N-2 | lead | after 1 |
+| 3 | One write path: every writer reports at completion to the registry, ordered by position, no unsubscription, CPU stores into GPU-written textures kept | P0-3, P1-1..P1-5 | Fable (`xuma/one-write-path`) | in progress |
+| 4 | Enforcement and loudness: one budget authority with reclaim before overrun; no null slot without rule-32; descriptors not rewritten under in-flight work; RT references held to completion | P1-8, P1-9, P1-10, P1-11 | after 1-3 | |
+| 5 | Tests through the real entry points (`XMem*`, DirectStorage, the renderer) on the pool path, renderer held behind the title; C0 STRICT checks (owner check, poison binding, ledger vs OS) | P1-15, N-1 | with each step | |
+
+## Step 1 design: the ledger as the only writer
+
+**Today** (audit P0-1): a title mapping call is decided from xmem's `Physical` (view runs and the
+sections they show), executed by umem (`State.maps`, `chunk_maps`, placeholders), and the ledger is
+told afterwards (`views_shown` / `views_hidden`). Four books, one of them told last.
+
+**Target**:
+1. *Extents in the ledger.* The ledger records each mapping as an extent `(base, len, first
+   backing)`, the unit of the title's call and of the OS view, beside its per-page index. xmem's
+   `Physical.views` is deleted: `slice_at` becomes a ledger query resolved to the section through
+   the existing `Sections` registry. umem's `maps` stay the executor's record of OS views and are
+   checked against the ledger (step 0 check, extended to umem).
+2. *Transactions.* `ledger::Txn` is planned first (`plan_map`, `plan_unmap`, `plan_free`): it
+   validates against the ledger (unknown backing, overlap, a page not owned) and refuses the call
+   before any OS change (the title gets the console's failure, and a rule-32 error says why). The
+   executor then performs the OS and bind operations; `commit` publishes the transition (with its
+   stream position) only for what the OS did; a failure after the point of no return is a loud
+   invariant with the books left equal to the OS (the executor's own rollback), never a discarded
+   result (P1-13: `hide`/`map_none` results).
+3. *Retiring in the ledger.* A page unmapped while submitted work may read it is
+   `Retiring(serial)` in the ledger; umem's `retiring`/`graveyard` become the executor's queue of
+   what the ledger says, and a page leaves `Retiring` when the timeline passes `serial`.
+4. *Checks.* Step 0's check plus: umem `maps` vs ledger extents; in STRICT, a sampled ledger vs OS
+   comparison (`VirtualQuery` of the extent, and a read through the window of quiescent pages).
+
+**Order of work**: (a) extents in the ledger and `slice_at` through it, `Physical.views` kept as a
+checked mirror for one run, then deleted; (b) plan/commit with OS failures loud; (c) Retiring;
+(d) checks. Each with tests through `XMemMapPhysicalPages`/`Scatter`/`Free` on the pool path (the
+`enabled()` test gate removed, audit P1-15).
