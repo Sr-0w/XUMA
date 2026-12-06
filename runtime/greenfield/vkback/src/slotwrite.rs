@@ -527,6 +527,7 @@ impl VulkanBackend {
             }
         }
         let r = if resource == 0 {
+            self.mt_null_view = true;
             self.null_view(desc[1], !srv)
         } else {
             let Some(img) = self.images.get(&resource) else {
@@ -693,6 +694,8 @@ impl VulkanBackend {
         if !self.live && !self.written.insert(index) {
             self.slot_writes.1 += 1;
         }
+        // A buffer view's write (the fast paths write nothing else): null after it, the view has no memory.
+        self.mt_why(index, crate::mattrack::WRITTEN);
         Some(index)
     }
 
@@ -749,6 +752,7 @@ impl VulkanBackend {
                 self.write_null_slot(index);
                 self.stride_zeros_owed();
             }
+            self.mt_why(index, umem::mattrack::Slot::NotAView as u8);
         }
         self.end_fast_slot(addr);
         true
@@ -977,6 +981,13 @@ impl VulkanBackend {
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the
     /// words out of live's cache, or nothing.
     fn slot_exit(&mut self, addr: u64, exit: Exit) {
+        // The material tracker's cause of a null slot (mattrack.rs `mt_slot`).
+        let null_view = std::mem::take(&mut self.mt_null_view);
+        if umem::mattrack::on()
+            && let Some(index) = self.slot_index(addr)
+        {
+            self.mt_why(index, crate::mattrack::exit_code(exit, null_view));
+        }
         match exit.after() {
             After::Retry => {
                 self.slot_retry.clock(self.frame_no);

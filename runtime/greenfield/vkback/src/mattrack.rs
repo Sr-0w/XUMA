@@ -84,6 +84,38 @@ pub(crate) struct DrawTrack {
     pub ops: u64,
 }
 
+/// `slot_why`'s code for a write that ended `Exit::Written` with a view of something (not the
+/// title's null view): a slot written so and null now holds a buffer view the title gave no
+/// memory (the only written views `write_buffer` nulls).
+pub(crate) const WRITTEN: u8 = 0xff;
+
+/// The cause of a null descriptor from `slot_why`'s code. A code that says the slot showed
+/// something, on a slot that is null now, is a null nobody recorded ([`mt::Slot::Unknown`]).
+pub(crate) fn null_cause(code: u8) -> mt::Slot {
+    if code == WRITTEN {
+        return mt::Slot::NullBuffer;
+    }
+    match mt::Slot::from_code(code) {
+        mt::Slot::Texture | mt::Slot::Image | mt::Slot::Buffer => mt::Slot::Unknown,
+        s => s,
+    }
+}
+
+/// `slot_why`'s code for a slot write's exit (`null_view`: the view written names no resource).
+pub(crate) fn exit_code(exit: crate::slotwrite::Exit, null_view: bool) -> u8 {
+    use crate::slotwrite::Exit;
+    (match exit {
+        Exit::Written if null_view => mt::Slot::NullView,
+        Exit::Written => return WRITTEN,
+        Exit::Final(s) if s.starts_with("the words resolve to no view") => mt::Slot::NotAView,
+        Exit::Final(_) => mt::Slot::Final,
+        Exit::Retry => mt::Slot::Retry,
+        Exit::Uncached => mt::Slot::Uncached,
+        Exit::Own(s) if s.starts_with("hold_new") => mt::Slot::Held,
+        Exit::Own(_) => mt::Slot::Refused,
+    }) as u8
+}
+
 /// A 64-bit mix (splitmix64 finaliser over a running value): stable across runs and builds.
 pub(crate) fn mix(h: u64, v: u64) -> u64 {
     let mut z = h ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_add(h << 6).wrapping_add(h >> 2);
@@ -331,7 +363,7 @@ impl VulkanBackend {
         if fp.shaders != shaders {
             fp = Footprint { shaders, entries: vec![] };
         }
-        let missed = learn(&mut fp, &c.tables, &reads, |a| self.mt_slot(a).is_some_and(|(_, tex)| tex != 0));
+        let missed = learn(&mut fp, &c.tables, &reads, |a| self.mt_slot(a).is_some_and(|(_, tex, _)| tex != 0));
         self.mattrack.past_footprint += missed;
         // What the slots at the learned places of the tables bound then show.
         let mut bound = Vec::new();
@@ -340,14 +372,14 @@ impl VulkanBackend {
             if start == 0 {
                 continue;
             }
-            let Some((slot, tex)) = self.mt_slot(start + u64::from(e.off)) else { continue };
+            let Some((slot, tex, shows)) = self.mt_slot(start + u64::from(e.off)) else { continue };
             e.image |= tex != 0;
             if !e.image {
                 continue;
             }
             let img = (tex != 0).then(|| self.images.get(&tex)).flatten();
             let desc = img.map_or(0, |i| mt::pack_desc(i.desc.width, i.desc.height, i.fmt.as_raw() as u32, i.mips, i.base));
-            bound.push(mt::Bound { pos: e.root << 15 | (e.off >> 5).min(0x7fff), slot, tex, alive: img.is_some(), desc });
+            bound.push(mt::Bound { pos: e.root << 15 | (e.off >> 5).min(0x7fff), slot, tex, alive: img.is_some(), desc, shows });
         }
         self.mattrack.footprints.insert(pipeline, fp);
         // The geometry.
@@ -368,14 +400,46 @@ impl VulkanBackend {
 
     /// The host index and texture id of the slot at title address `addr` (pass B: a slot whose last
     /// words the PE side sent name a view-table entry resolves to the entry's own index).
-    fn mt_slot(&self, addr: u64) -> Option<(u32, u64)> {
+    ///
+    /// The third value is what the slot holds ([`mt::Slot`]), from the renderer's own state of the
+    /// slot. `slot_img` names only textures filled from title memory (`slot_set`: placed or
+    /// evictable); a slot that shows a render target, a depth twin, a GPU-written texture or a
+    /// buffer view has no id there and is not null. A null descriptor's cause is how the last
+    /// write of the slot ended (`slot_why`, kept by `slot_exit`, the not-a-view fast path and the
+    /// paths that drop an image under its slots).
+    fn mt_slot(&self, addr: u64) -> Option<(u32, u64, mt::Slot)> {
         let mut index = self.slot_index(addr)?;
         if crate::direct_desc()
             && let Some(e) = self.mattrack.words_at.get(&addr).and_then(|w| crate::direct_entry(*w))
         {
             index = crate::VIEWS_AT + e;
         }
-        Some((index, self.slot_img.get(index as usize).copied().unwrap_or(0)))
+        let i = index as usize;
+        let tex = self.slot_img.get(i).copied().unwrap_or(0);
+        let shows = if tex != 0 {
+            mt::Slot::Texture
+        } else if self.shown.0.get(i).is_some_and(|&m| m != 0) {
+            mt::Slot::Image
+        } else if self.buffer_slots.contains(index) || (u64::from(index) < crate::SLOT_STRIDES_COUNT && self.non_null_slots.contains(index)) {
+            mt::Slot::Buffer
+        } else {
+            null_cause(self.slot_why.get(i).copied().unwrap_or(0))
+        };
+        Some((index, tex, shows))
+    }
+
+    /// The tracker's note of how a write of slot `index` ended (`why`: a [`mt::Slot`] or
+    /// [`WRITTEN`]). One load of a `OnceLock<bool>` when the tracker is off.
+    #[inline]
+    pub(crate) fn mt_why(&mut self, index: u32, why: u8) {
+        if !mt::on() {
+            return;
+        }
+        let i = index as usize;
+        if self.slot_why.len() <= i {
+            self.slot_why.resize(i + 1, 0);
+        }
+        self.slot_why[i] = why;
     }
 
     /// At each present: level 3's marks, the frame's draws to umem's tracker, and every 120
@@ -463,6 +527,49 @@ mod tests {
 
     /// The PE side leaves out a slot it already sent in the list: the footprint learned from the
     /// first draw names it for the next ones.
+    /// Every exit of a slot write has a cause the tracker reports, and the two reasons told apart
+    /// by their text are the ones `write_slot` and `hold_new`'s caller return (a reworded reason
+    /// must fail here, not turn a held slot into a refused one in a report).
+    #[test]
+    fn every_slot_write_exit_has_a_cause() {
+        use crate::slotwrite::Exit;
+        let src = include_str!("slotwrite.rs");
+        let finals: Vec<&str> = src.split("Exit::Final(\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        let owns: Vec<&str> = src.split("Exit::Own(\"").skip(1).map(|s| s.split('"').next().unwrap()).collect();
+        assert!(finals.len() >= 8 && owns.len() >= 3, "{} {}", finals.len(), owns.len());
+        assert_eq!(finals.iter().filter(|s| s.starts_with("the words resolve to no view")).count(), 1);
+        assert_eq!(owns.iter().filter(|s| s.starts_with("hold_new")).count(), 1);
+        assert!(owns.iter().all(|s| s.starts_with("hold_new") || s.starts_with("refused_slots")), "{owns:?}");
+        let code = |e| mt::Slot::from_code(exit_code(e, false));
+        for f in &finals {
+            let want = if f.starts_with("the words resolve to no view") { mt::Slot::NotAView } else { mt::Slot::Final };
+            assert_eq!(exit_code(Exit::Final(Box::leak(f.to_string().into_boxed_str())), false), want as u8);
+        }
+        assert_eq!(code(Exit::Own("hold_new: x")), mt::Slot::Held);
+        assert_eq!(code(Exit::Own("refused_slots: x")), mt::Slot::Refused);
+        assert_eq!(code(Exit::Retry), mt::Slot::Retry);
+        assert_eq!(code(Exit::Uncached), mt::Slot::Uncached);
+        assert_eq!(exit_code(Exit::Written, true), mt::Slot::NullView as u8);
+        assert_eq!(exit_code(Exit::Written, false), WRITTEN);
+    }
+
+    /// A null descriptor's cause: a slot written with a view and null now holds a buffer view
+    /// without memory; a code that says the slot showed something explains no null.
+    #[test]
+    fn a_null_slots_cause_is_its_last_writes_exit() {
+        assert_eq!(null_cause(WRITTEN), mt::Slot::NullBuffer);
+        assert_eq!(null_cause(0), mt::Slot::Unknown);
+        for s in [mt::Slot::Texture, mt::Slot::Image, mt::Slot::Buffer] {
+            assert_eq!(null_cause(s as u8), mt::Slot::Unknown);
+        }
+        for s in [mt::Slot::NullView, mt::Slot::NotAView, mt::Slot::Held, mt::Slot::Retry, mt::Slot::Refused, mt::Slot::Dropped, mt::Slot::Final, mt::Slot::Uncached] {
+            assert_eq!(null_cause(s as u8), s);
+        }
+        // Only the renderer's nulls count as null slots.
+        assert!(!mt::Slot::NullView.renderer_null() && !mt::Slot::NotAView.renderer_null() && !mt::Slot::NullBuffer.renderer_null());
+        assert!(mt::Slot::Held.renderer_null() && mt::Slot::Dropped.renderer_null() && mt::Slot::Unknown.renderer_null());
+    }
+
     #[test]
     fn a_footprint_learned_once_names_the_slots_of_later_tables() {
         let mut fp = Footprint::default();
