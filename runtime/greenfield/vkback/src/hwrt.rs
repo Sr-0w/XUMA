@@ -172,6 +172,8 @@ pub(crate) struct Stats {
     /// cut (`narrow_keeps`).
     pub keeps_narrowed: u64,
     pub keeps_dropped: u64,
+    /// C9.7: instances that named an address with no host bottom level (rule-32 errors).
+    pub unresolved_instances: u64,
 }
 
 /// The smallest lease handed out.
@@ -336,7 +338,9 @@ impl HwRt {
                 let mut keeps = top.keeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let before = keeps.len();
                 // SAFETY: host visible and mapped; the build that wrote it completed (`done`).
-                let words = unsafe { std::slice::from_raw_parts(n.used.ptr as *const u32, before.div_ceil(32).max(1)) };
+                let base = before.div_ceil(32).max(1);
+                let words = unsafe { std::slice::from_raw_parts(n.used.ptr as *const u32, base + 1) };
+                self.stats.unresolved_instances += u64::from(words[base]);
                 let mut i = 0usize;
                 keeps.retain(|_| {
                     let named = words[i / 32] >> (i % 32) & 1 != 0;
@@ -779,7 +783,8 @@ impl VulkanBackend {
             let out = h.lease(d, u64::from(n.max(1)) * 64, false)?;
             if n > 0 && p.build.instances != 0 {
                 // The entries the instances resolve to, marked by the prep (read at retire).
-                let words = u64::from(entries.div_ceil(32).max(1));
+                // (One more word: instances that resolved to nothing, C9.7.)
+                let words = u64::from(entries.div_ceil(32).max(1)) + 1;
                 let used = h.lease(d, words * 4, true)?;
                 // SAFETY: host visible, mapped, `words` u32 inside the lease; no GPU work uses it yet.
                 unsafe { std::ptr::write_bytes(used.ptr, 0, (words * 4) as usize) };
@@ -1030,6 +1035,8 @@ impl VulkanBackend {
         h.stats.copies += 1;
         let Some(a) = h.map.get(&src).cloned() else {
             h.stats.copy_missing += 1;
+            // C9.7 (audit P2-H): the copy's destination would have no host structure.
+            self.fail("C9: hardware RT copy of a structure that has no host structure", || format!("mode {mode} {src:#x} -> {dest:#x}"));
             return;
         };
         let top = a.top;

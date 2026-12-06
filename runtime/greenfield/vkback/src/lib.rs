@@ -1503,9 +1503,15 @@ impl VulkanBackend {
         self.exact.retire(done);
         self.derived_exact_gone();
         if let Some(h) = self.hwrt.as_mut() {
+            let unresolved = h.stats.unresolved_instances;
             h.retire(&self.d, done);
+            let now = h.stats.unresolved_instances - unresolved;
             for id in h.inputs_done(done) {
                 self.derived_drop(id);
+            }
+            if now > 0 {
+                // C9.7 (audit P2-H): a ray misses geometry the console's structure holds.
+                self.fail("C9: hardware RT top level: an instance names an address with no host bottom level (inactive)", || format!("{now} instances in the builds the GPU finished up to serial {done}"));
             }
         }
         if let Some((_, r)) = self.run_ring.as_mut() {

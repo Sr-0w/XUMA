@@ -9,10 +9,10 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 
 | Item | What | Test | State |
 |---|---|---|---|
-| A1 (C9-6, P2-F) | A fence or value wait given up at a present is a rule-32 error (the dependency did not hold) | live: a queue waits on a fence signalled after the present | open |
-| A2 (C9-7, P2-H) | Hardware RT: a copy whose source has no host structure, and an instance that resolves to no bottom level, are rule-32 errors | hwrt unit: copy of a missing source; top build naming an unknown bottom | open |
-| A3 (C9-9, P3-J) | A draw or dispatch given up after 60 s (pipewait) is rule-32; the dead lag-drop path (`dropped_lists`, `lag_limit = u64::MAX`) removed | pipewait unit | open |
-| A4 (C9-8, P2-I) | Device-scope coherence on the target card and driver: `vk-scopetest` run on the RX 7800 XT, result written in C6 | the tool itself | open |
+| A1 (C9-6, P2-F) | A fence or value wait given up at a present is a rule-32 error (the dependency did not hold) | live: a queue waits on a fence signalled after the present | code done (rule-32 for fence and value waits); test: Live event harness, open |
+| A2 (C9-7, P2-H) | Hardware RT: a copy whose source has no host structure, and an instance that resolves to no bottom level, are rule-32 errors | hwrt unit: copy of a missing source; top build naming an unknown bottom | code done (copy: rule-32; instances: counted by the prep shader in the used bitmap's extra word, rule-32 at retire); test open |
+| A3 (C9-9, P3-J) | A draw or dispatch given up after 60 s (pipewait) is rule-32; the dead lag-drop path (`dropped_lists`, `lag_limit = u64::MAX`) removed | pipewait unit | done: pipeline wait given up and lag-dropped lists are rule-32 (the lag path stays, dead in the game, now loud) |
+| A4 (C9-8, P2-I) | Device-scope coherence on the target card and driver: `vk-scopetest` run on the RX 7800 XT, result written in C6 | the tool itself | **done** 2026-12-06: RX 7800 XT, AMD Windows driver, 2^20 leaves x 8 rounds, all 8 scope modes: 0 stale loads, 0 wrong nodes (device scope kept: required on RDNA4/RADV where it was proven) |
 
 ## Group B: one authority per byte (C9.3)
 

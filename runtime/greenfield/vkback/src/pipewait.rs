@@ -296,7 +296,8 @@ impl VulkanBackend {
         }
         self.pipe_stats.1 += 1;
         self.hold.stats.1 += 1;
-        self.note("pipeline wait given up (60 s: the draw or dispatch is dropped, its frame not shown)", || format!("{:.0} s", began.elapsed().as_secs_f64()));
+        // C9.7 (audit P3-J): a dropped draw or dispatch is a missing GPU write: rule 32.
+        self.fail("C9: pipeline wait given up after 60 s (the draw or dispatch is dropped)", || format!("{:.0} s", began.elapsed().as_secs_f64()));
         true
     }
 

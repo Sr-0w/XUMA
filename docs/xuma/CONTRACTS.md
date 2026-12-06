@@ -97,7 +97,7 @@ lands.
 * **Contract**: one timeline per renderer; labels/fences the title waits on are signalled after the
   work and memory effects they cover; the dependencies a list needs are C9.6's (replaces "barriers
   inside a list follow the title's"); globally coherent accesses run at device scope
-  (`coherent.rs`; proven on another card and driver: to test on the target, audit P2-I).
+  (`coherent.rs`; proven on an RX 9070 XT with RADV; on the target, RX 7800 XT with AMD's Windows driver, `vk-scopetest` sees no stale load in any scope mode, 2026-12-06).
 * **Owner**: vkback `submit.rs`, `sync.rs`, `coherent.rs`.
 * **Check**: sync unit tests; GPU breadcrumbs at device loss (`VKB_BREADCRUMB`).
 

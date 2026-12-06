@@ -698,6 +698,11 @@ impl Live {
                 self.slot_reads(&retry, seq);
                 self.be.index_slots_end();
                 let drop = self.lag > self.lag_limit;
+                if drop {
+                    // C9.7 (audit P3-J): lists left out are missing GPU work (the game sets no limit).
+                    let (lag, limit) = (self.lag, self.lag_limit);
+                    umem::loud::fail("C9: an Execute's lists dropped under lag", || format!("{lag} bytes of events queued, limit {limit}"));
+                }
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
                     self.be.refresh_dirty();
@@ -1003,17 +1008,18 @@ impl Live {
                             }
                             if !met && all {
                                 self.wait_stats.1 += 1;
-                                if self.wait_stats.1 <= 8 {
-                                    (self.log)(&format!("vkback live: a wait for a memory value was not met at a present: queue {q:#x} runs on ({gate:x?})"));
-                                }
+                                umem::loud::fail("C6: a queue's wait for a memory value was given up at a present (its dependency did not hold)", || format!("queue {q:#x} runs on ({gate:x?})"));
                             }
                             met || all
                         }
                         Some(Held::Wait { fence, value }) => {
                             let met = self.fence_values.get(fence).copied().unwrap_or(0) >= *value;
                             if all && !met {
-                                // C9 evidence (audit P2-F): a dependency given up at a present.
+                                // C6/C9.1 (audit P2-F): a dependency ends when it holds, never at a
+                                // frame boundary: giving it up is a rule-32 error.
                                 self.be.c9.fence_waits_given_up += 1;
+                                let (f, v, have) = (*fence, *value, self.fence_values.get(fence).copied().unwrap_or(0));
+                                umem::loud::fail("C6: a queue's fence wait was given up at a present (its dependency did not hold)", || format!("queue {q:#x} fence {f:#x} waits for {v}, has {have}"));
                             }
                             all || met
                         }
@@ -1050,9 +1056,7 @@ impl Live {
                                     }
                                     if !met && all {
                                         self.wait_stats.1 += 1;
-                                        if self.wait_stats.1 <= 8 {
-                                            (self.log)(&format!("vkback live: a wait for a memory value was not met at a present: queue {q:#x} runs on ({next_gate:x?})"));
-                                        }
+                                        umem::loud::fail("C6: a queue's wait for a memory value was given up at a present (its dependency did not hold)", || format!("queue {q:#x} runs on ({next_gate:x?})"));
                                     }
                                     if let Some(Held::Part { list: l2, src: s2, .. }) = self.held.get_mut(&q).and_then(|h| h.pop_front()) {
                                         for &(a, v) in &s2.label_writes {

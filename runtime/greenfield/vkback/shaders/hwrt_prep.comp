@@ -214,6 +214,10 @@ void instance(uint i) {
         host = uint64_t(h.x) | (uint64_t(h.y) << 32);
         // The renderer keeps alive only the bottom levels some instance names (hwrt.rs `narrow_keeps`).
         atomicOr(Words(p.used).w[e >> 5u], 1u << (e & 31u));
+    } else if (key != 0ul) {
+        // An instance naming an address with no host bottom level (C9.7: counted after the bitmap,
+        // a rule-32 error on the renderer's side, hwrt.rs `narrow_keeps`).
+        atomicAdd(Words(p.used).w[max((p.limit + 31u) >> 5u, 1u)], 1u);
     }
     d.w[i * 16u + 14u] = uint(host);
     d.w[i * 16u + 15u] = uint(host >> 32);
