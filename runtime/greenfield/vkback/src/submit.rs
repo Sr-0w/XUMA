@@ -11,10 +11,19 @@ pub(crate) enum Job {
     /// Command buffers, signalling the timeline at the serial (merged with the batches next to them).
     /// The ticket, when present, is the descriptor helper round these lists read (`descjob`).
     /// Taped command buffers come with the batches that record them (`tape::resolve`).
-    Batch(Vec<vk::CommandBuffer>, u64, Option<crate::descjob::Ticket>, Vec<std::sync::Arc<crate::tape::Batch>>),
+    /// `slots`: the batch's slot update (slotstore.rs), gathered already or to come with the
+    /// ticket; the submission thread records it as the batch's first command buffer.
+    Batch(Vec<vk::CommandBuffer>, u64, Option<crate::descjob::Ticket>, Vec<std::sync::Arc<crate::tape::Batch>>, SlotWork),
     /// Queue work of its own, run in order with the batches: the present's blit and
     /// vkQueuePresent (vkd3d-proton's `VKD3D_SUBMISSION_QUEUE_USING_CALLBACK`, `queue_call`).
     Call(Box<dyn FnOnce() + Send>),
+}
+
+/// A batch's slot update on its way to the queue: the pieces gathered on the renderer (the rest
+/// comes with the batch's ticket) and the store that records them.
+pub(crate) struct SlotWork {
+    pub(crate) ready: Vec<crate::slotstore::Update>,
+    pub(crate) store: Option<std::sync::Arc<crate::slotstore::Store>>,
 }
 
 /// The submission thread's handle (`VulkanBackend::start_submitter`).
@@ -144,7 +153,11 @@ impl VulkanBackend {
         self.bump_serial();
         // (Never taped here: `take_setup` tapes only with the submission thread.)
         let t0 = crate::tick::Tick::now();
-        let r = self.d.submit(&cbs, Some((self.timeline, self.serial)), vk::Fence::null());
+        let mut with_slots = cbs.clone();
+        if let Some(cb) = self.slot_update_cb(self.serial) {
+            with_slots.insert(0, cb);
+        }
+        let r = self.d.submit(&with_slots, Some((self.timeline, self.serial)), vk::Fence::null());
         self.pf("rec: vkQueueSubmit (setup)", t0);
         if let Err(e) = r {
             self.note("setup submit failed (device lost?)", || e.to_string());
@@ -173,10 +186,15 @@ impl VulkanBackend {
         // The descriptor bytes made aside go first (`descjob`, boxon-gpu-vk `SyncedHeaps::drop`):
         // the submission thread waits for them; without it, the renderer. Writes made after
         // this are collected behind them, whether or not an Execute is under way (a setup flush
-        // comes in the middle of one: descjob's order rule).
-        let ticket = if self.submitter.is_some() { self.aside_send() } else {
+        // comes in the middle of one: descjob's order rule). With a submission to hand over, its
+        // slot update is gathered once those bytes are in the store (slotstore.rs).
+        let submission = {
+            let h = self.held.borrow();
+            (!h.0.is_empty()).then_some(h.1)
+        };
+        let (ticket, ready) = if self.submitter.is_some() { self.aside_send(submission) } else {
             self.aside_join();
-            None
+            (None, vec![])
         };
         let (cbs, serial) = {
             let mut h = self.held.borrow_mut();
@@ -211,13 +229,17 @@ impl VulkanBackend {
         if let Some(sub) = &self.submitter {
             // The submission thread takes it (merging what queues up meanwhile).
             umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).pending += 1;
-            if sub.tx.send(Job::Batch(cbs, serial, ticket, tapes)).is_err() {
+            let slots = SlotWork { ready, store: self.slots.clone() };
+            if sub.tx.send(Job::Batch(cbs, serial, ticket, tapes, slots)).is_err() {
                 self.held_failed.set(true);
             }
             return;
         }
         let t0 = crate::tick::Tick::now();
         crate::tape::resolve(&mut cbs, &tapes);
+        if let Some(cb) = self.slot_update_cb(serial) {
+            cbs.insert(0, cb);
+        }
         let r = self.d.submit(&cbs, Some((self.timeline, serial)), vk::Fence::null());
         self.pf("rec: vkQueueSubmit", t0);
         lat::ev("submit", serial, n);
@@ -257,14 +279,9 @@ impl VulkanBackend {
                     own.set(o);
                 };
                 // Lists and setup jobs alike: after umem's queued binds, publishing the serial (`dev::submit_on`).
-                let mut ticket: Option<crate::descjob::Ticket> = None;
-                let mut submit = |cbs: &mut Vec<vk::CommandBuffer>, serial: u64, ticket: &mut Option<crate::descjob::Ticket>| {
+                let mut submit = |cbs: &mut Vec<vk::CommandBuffer>, serial: u64| {
                     if cbs.is_empty() {
                         return;
-                    }
-                    // The descriptor bytes these read, made aside (`descjob`): the latest round is enough.
-                    if let Some(t) = ticket.take() {
-                        t.wait();
                     }
                     let t0 = std::time::Instant::now();
                     let r = dev::submit_on(&dev, queue, mem.as_deref(), cbs, Some((timeline, serial)), vk::Fence::null());
@@ -277,19 +294,26 @@ impl VulkanBackend {
                 };
                 for j in jobs {
                     match j {
-                        Job::Batch(mut c, s, t, tapes) => {
+                        Job::Batch(mut c, s, t, tapes, slots) => {
                             let t0 = std::time::Instant::now();
                             crate::tape::resolve(&mut c, &tapes);
                             add(1, t0);
+                            // The descriptor bytes these read, made aside (`descjob`), are in the
+                            // store once the batch's round ran; what they changed is the batch's
+                            // slot update, its first command buffer (slotstore.rs, contract C4).
+                            let mut updates = slots.ready;
+                            if let Some(t) = t {
+                                updates.extend(t.wait());
+                            }
+                            if let Some(cb) = slots.store.as_ref().and_then(|st| st.record(&updates, s)) {
+                                cbs.push(cb);
+                            }
                             cbs.extend(c);
                             serial = serial.max(s);
-                            if t.is_some() {
-                                ticket = t;
-                            }
                         }
                         // What came before it goes first (one submission), then the call.
                         Job::Call(f) => {
-                            submit(&mut cbs, serial, &mut ticket);
+                            submit(&mut cbs, serial);
                             let t0 = std::time::Instant::now();
                             f();
                             calls += 1;
@@ -297,7 +321,7 @@ impl VulkanBackend {
                         }
                     }
                 }
-                submit(&mut cbs, serial, &mut ticket);
+                submit(&mut cbs, serial);
                 let mut g = umem::lockwait::lock(&st.0).unwrap_or_else(|p| p.into_inner());
                 g.pending -= n;
                 g.submits += submits;

@@ -195,8 +195,6 @@ pub enum Slot {
     NullView,
     /// Null: the title's bytes at the slot are not a descriptor.
     NotAView,
-    /// Null: an image made while earlier batches may run, shown once they ran (`hold_new`).
-    Held,
     /// Null for a cause that can pass, written again at a later present (`Exit::Retry`).
     Retry,
     /// Null: the texture was refused for want of room (`refused_slots`).
@@ -212,7 +210,7 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [Slot; 13] = [Slot::Unknown, Slot::Texture, Slot::Image, Slot::Buffer, Slot::NullBuffer, Slot::NullView, Slot::NotAView, Slot::Held, Slot::Retry, Slot::Refused, Slot::Dropped, Slot::Final, Slot::Uncached];
+    pub const ALL: [Slot; 12] = [Slot::Unknown, Slot::Texture, Slot::Image, Slot::Buffer, Slot::NullBuffer, Slot::NullView, Slot::NotAView, Slot::Retry, Slot::Refused, Slot::Dropped, Slot::Final, Slot::Uncached];
 
     pub fn from_code(c: u8) -> Slot {
         Slot::ALL.get(c as usize).copied().unwrap_or(Slot::Unknown)
@@ -227,7 +225,6 @@ impl Slot {
             Slot::NullBuffer => "null buffer view (the title's)",
             Slot::NullView => "null view (the title's)",
             Slot::NotAView => "not a descriptor (the title's bytes)",
-            Slot::Held => "held (hold_new)",
             Slot::Retry => "retry owed",
             Slot::Refused => "refused (room)",
             Slot::Dropped => "dropped, not written again",
@@ -239,7 +236,7 @@ impl Slot {
     /// Null because of the renderer (or not explained): the only states the classifier counts as a
     /// null slot.
     pub fn renderer_null(self) -> bool {
-        matches!(self, Slot::Unknown | Slot::Held | Slot::Retry | Slot::Refused | Slot::Dropped | Slot::Final | Slot::Uncached)
+        matches!(self, Slot::Unknown | Slot::Retry | Slot::Refused | Slot::Dropped | Slot::Final | Slot::Uncached)
     }
 }
 
@@ -1403,19 +1400,19 @@ mod tests {
         let mut t = Tracker::default();
         t.on_made(3, 1);
         t.on_filled(3, false, None, 1);
-        for (site, why) in [(1, Slot::Held), (2, Slot::Held), (3, Slot::Dropped), (4, Slot::Unknown)] {
+        for (site, why) in [(1, Slot::Retry), (2, Slot::Retry), (3, Slot::Dropped), (4, Slot::Unknown)] {
             t.frame(1, 1_000, &[draw(site, vec![nb(4, why)])]);
             t.frame(2, 2_000, &[draw(site, vec![nb(4, why)])]);
             t.frame(3, 4_000, &[draw(site, vec![b(4, 3, D)])]);
         }
         assert_eq!(t.anomalies.get(&Anomaly::LateTexture), Some(&4));
         let causes: Vec<&str> = t.events.iter().filter(|e| e.what == Ok(Anomaly::LateTexture)).map(|e| e.cause.as_str()).collect();
-        assert!(causes[0].contains("the slot was null: held (hold_new)"), "{}", causes[0]);
+        assert!(causes[0].contains("the slot was null: retry owed"), "{}", causes[0]);
         assert!(causes[2].contains("dropped, not written again"), "{}", causes[2]);
         assert!(causes[3].contains("no write recorded"), "{}", causes[3]);
         let at = &t.late_by[&(4, 3)];
         assert_eq!((at.episodes, at.sites.len(), at.dur_us, at.longest_us, at.first_frame, at.last_frame), (4, 4, 12_000, 3_000, 3, 3));
-        assert_eq!((at.was[Slot::Held as usize], at.was[Slot::Dropped as usize], at.was[Slot::Unknown as usize]), (2, 1, 1));
+        assert_eq!((at.was[Slot::Retry as usize], at.was[Slot::Dropped as usize], at.was[Slot::Unknown as usize]), (2, 1, 1));
         assert_eq!(t.late_first, 4);
         // The same site again. The texture's first return is a disappearance (not also late); a
         // position that goes on cycling is late again each time the slot was null: an episode
@@ -1430,7 +1427,7 @@ mod tests {
         assert!(e.cause.contains("retry owed") && e.cause.contains("episode 2 at this position"), "{}", e.cause);
         let r = report(&t);
         assert!(r.contains("late\t0x4\t0x3\t5\t4\t"), "{r}");
-        assert!(r.contains("held (hold_new) [null slot]: 4"), "{r}");
+        assert!(r.contains("retry owed [null slot]: 6"), "{r}");
     }
 
     /// A texture that was there and not whole keeps the texture's own cause (its fills' waits).

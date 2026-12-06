@@ -41,7 +41,7 @@ pub(crate) fn was_destroyed(id: u64) -> bool {
 /// How a slot write ended (`write_slot`). Every exit names one, so none leaves live's slot cache
 /// holding the words for a view the slot does not show without a reason (AGENTS.md rule 24): the
 /// cache skips every later read of the same words, so a slot nulled on a failure and left cached
-/// was never written again (audit A2: twelve such exits after the `hold_new` fix 2d4f44a9).
+/// was never written again (audit A2: twelve such exits after the fix 2d4f44a9).
 /// `tests::every_exit_of_write_slot_is_named` walks the exits in this file's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exit {
@@ -620,14 +620,9 @@ impl VulkanBackend {
                     Some(&k) if k.0 == resource => self.twins.get(&k).map(|t| t.image),
                     _ => self.images.get(&resource).map(|i| i.image),
                 };
-                // Before `hold_new`: a slot held null now shows the image later without a write.
                 self.texback_slot(index, (!srv).then_some(resource));
-                // An image made while earlier batches may still run shows only once they ran
-                // (devlost-3, `hold_new`; boxon-gpu-vk show_new_later): null until then.
-                if self.hold_new(v.addr, index, im) {
-                    self.pf_count("be:   hold_new held a new image's slot (count only)");
-                    return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
-                }
+                // (An image made while earlier batches run is shown at once: the slot changes with
+                // the next submission's slot update, which no earlier batch reads, slotstore.rs.)
                 let blob = self.img_blob(binding, view);
                 self.queue_desc(binding, index, &blob);
                 self.show_image(index, im);
@@ -866,7 +861,7 @@ impl VulkanBackend {
     }
 
     /// Fast path for existing texture SRV/UAV writes (`Some(true)` = written & cacheable,
-    /// `Some(false)` = held by `hold_new` & uncached, `None` = fall back to `write_slot`).
+    /// `None` = fall back to `write_slot`).
     pub(crate) fn write_existing_texture_slot(
         &mut self,
         addr: u64,
@@ -922,11 +917,6 @@ impl VulkanBackend {
         }
         let binding = if srv { 0 } else { 1 };
         self.texback_slot(index, (!srv).then_some(resource));
-        if self.hold_new(addr, index, Some(img.image)) {
-            self.pf_count("be:   hold_new held a new image's slot (count only)");
-            self.end_fast_slot(addr);
-            return Some(false);
-        }
         let blob = self.img_blob(binding, view);
         self.queue_desc(binding, index, &blob);
         self.show_image(index, Some(img.image));
@@ -1185,7 +1175,8 @@ mod tests {
         // 32 with vram-3's: a copy let go because its source went, whose memory is not back (`Exit::Retry`).
         // 35 with the three destroyed-resource stale-descriptor exits (`was_destroyed`: `Exit::Final`).
         // 36 with pass B's bisection exit (`VKB_DIRECT_NULL`: an entry descriptor left null).
-        assert_eq!(returns, 36, "write_slot's returns changed: name the new exit and update this count");
+        // 35 without `hold_new`'s (2026-12-06: slots change with a submission's slot update, slotstore.rs).
+        assert_eq!(returns, 35, "write_slot's returns changed: name the new exit and update this count");
         assert_eq!(body.matches("Exit::Retry").count(), 10, "the exits tried again");
     }
 }

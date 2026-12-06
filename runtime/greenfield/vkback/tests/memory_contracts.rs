@@ -1494,6 +1494,237 @@ fn t6_derived_objects_follow_the_stream_position() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// C4: descriptor slots take effect at a queue position (audit P1-10)
+// ---------------------------------------------------------------------------------------------
+
+/// The descriptor heap of the slot tests (object id) and its slot count.
+const SLOT_HEAP: u64 = 0x30;
+const SLOT_HEAP_SLOTS: u32 = 4096;
+/// A D3D12 shader view of a 2D texture: its format, dimension 4, the default component mapping,
+/// from level 0, every level.
+const SRV_2D: [u32; 10] = [RGBA8, 4, 5768, 0, 0, u32::MAX, 0, 0, 0, 0];
+/// What the slot probe stores after the texel (`VulkanBackend::probe_slot`).
+const PROBE_RAN: u32 = 0x600d_600d;
+
+/// The renderer as the live loop starts it (`live.rs`): descriptors written by the CPU side
+/// (`use_direct_descriptors`), submissions on their own thread.
+fn live_rig() -> Rig {
+    let mut r = rig();
+    r.be().use_direct_descriptors();
+    r.be().start_submitter();
+    r
+}
+
+impl Rig {
+    /// The title's shader-visible view heap at `start` (title address of slot 0; 32 bytes a slot).
+    fn view_heap(&mut self, start: usize) {
+        let seq = self.event();
+        let kind = ObjectKind::DescriptorHeap { kind: 0, count: SLOT_HEAP_SLOTS, flags: 1, start: Some(start as u64) };
+        self.be().create_object(&Object { id: SLOT_HEAP, kind, entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
+    }
+
+    /// An Execute as `live.rs` handles it, with the slots the title's side brought up to date
+    /// before the submission (`slots`: slot address, the texture its view names): derived objects
+    /// reached, the index slots written, dirty textures filled again, the list recorded, the
+    /// submission made. The submission's timeline value.
+    fn execute_with_slots(&mut self, slots: &[(usize, u64)], record: impl FnOnce(&mut VulkanBackend)) -> u64 {
+        let seq = self.event();
+        let be = self.be();
+        be.derived_reach();
+        be.index_slots_begin();
+        for &(addr, texture) in slots {
+            let view = frame::views::View::Shader { resource: texture, desc: Some(SRV_2D) };
+            // (The words are the title's record of the view: only their change matters to Live's cache.)
+            be.write_view(&frame::backend::SlotView { addr: addr as u64, words: [seq as u32, texture as u32, 1], resolved: frame::views::Resolved::View(view) });
+        }
+        be.index_slots_end();
+        be.refresh_dirty();
+        be.begin_list(LIST, ALLOCATOR, 0);
+        record(be);
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        be.submitted_serial()
+    }
+}
+
+/// The scene of the slot tests: three textures' memory (tags `tags`), a read-back page, busy work.
+struct SlotScene {
+    title: Title,
+    busy: Pool,
+    tex: [usize; 3],
+    out: usize,
+    scratch: usize,
+    heap: usize,
+}
+
+const SLOT_BUSY: u64 = 0x2011;
+
+fn slot_scene(r: &mut Rig, tags: [u32; 3]) -> SlotScene {
+    let w = window_low(256 * MIB);
+    let mut title = Title::new(&r.mem, 4);
+    let tex = [w, w + MIB as usize, w + 2 * MIB as usize];
+    let (out, heap, scratch) = (w + 16 * MIB as usize, w + 32 * MIB as usize, w + 64 * MIB as usize);
+    for (i, (&at, tag)) in tex.iter().zip(tags).enumerate() {
+        title.map(at, i as u64);
+        fill_words(at, IMG_WORDS, tag);
+    }
+    title.map(out, 3);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    let busy = r.mem.create_pool(Kind::GttCached, 2 * SCRATCH, 4 * MIB).unwrap();
+    r.mem.pool_view(busy, 0, 2 * SCRATCH, scratch).unwrap();
+    r.buffer(SLOT_BUSY, scratch, 2 * SCRATCH);
+    r.view_heap(heap);
+    SlotScene { title, busy, tex, out, scratch, heap }
+}
+
+impl SlotScene {
+    fn slot(&self, index: u32) -> usize {
+        self.heap + index as usize * 32
+    }
+
+    /// The two words probe `n` stored (the texel, the probe's mark).
+    fn probe(&self, n: usize) -> (u32, u32) {
+        unsafe { (rd(self.out + n * 8), rd(self.out + n * 8 + 4)) }
+    }
+
+    fn end(self, r: Rig) {
+        r.mem.unview(self.scratch, 2 * SCRATCH).unwrap();
+        r.mem.destroy_pool(self.busy).unwrap();
+        self.title.end();
+        r.end();
+    }
+}
+
+/// GPU work that keeps a submission running for a while: 1 GiB of buffer copies.
+fn slot_busy_work(be: &mut VulkanBackend) {
+    for _ in 0..64 {
+        be.copy_buffer_region(SLOT_BUSY, SCRATCH, SLOT_BUSY, 0, SCRATCH);
+    }
+}
+
+/// C4 / audit P1-10: a slot write takes effect at a queue position. A long batch (E2) reads slot
+/// `i` at its end; while it runs the title's next Execute (E3) comes with slot `i` showing another
+/// texture. E2 must read the texture the slot showed when E2 was recorded, E3 the new one, and
+/// neither a null descriptor. Written in place, the slot changed under E2: it read E3's texture.
+#[test]
+fn c4_a_batch_in_flight_reads_the_slot_it_was_recorded_with() {
+    let mut r = live_rig();
+    let (ta, tb) = (0xa100_0000u32, 0xb100_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    const A: u64 = 0x1021;
+    const B: u64 = 0x1022;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j) = (7u32, 9u32);
+    let out = s.out as u64;
+    // E1: both textures are shown and read once (their images exist and the GPU is past them).
+    let v = r.execute_with_slots(&[(s.slot(i), A), (s.slot(j), B)], |be| {
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1));
+    // E2: long, reads slot i at its end.
+    let e2 = r.execute_with_slots(&[], |be| {
+        slot_busy_work(be);
+        be.probe_slot(i, out + 16);
+    });
+    // E3, while E2 runs: slot i shows B.
+    let e3 = r.execute_with_slots(&[(s.slot(i), B)], |be| {
+        be.probe_slot(i, out + 24);
+    });
+    let e2_done_at_e3 = r.be().completed_serial() >= e2;
+    r.wait(e3);
+    let (in_e2, in_e3) = (s.probe(2), s.probe(3));
+    s.end(r);
+    assert_eq!(first, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "the slots do not show their textures in step: the test's setup is wrong (texel, mark of slots i and j)");
+    assert!(!e2_done_at_e3, "E2 had completed when E3 was submitted: the test's busy work is too short to show anything");
+    assert_eq!(in_e2, (ta, PROBE_RAN), "C4 (P1-10): the batch in flight did not read the texture slot {i} showed when it was recorded (A {ta:#x}; B {tb:#x}; 0: a null descriptor)");
+    assert_eq!(in_e3, (tb, PROBE_RAN), "C4 (P1-10): the Execute that brought the slot's new view did not read it (B {tb:#x}; A {ta:#x}; 0: a null descriptor)");
+}
+
+/// C4 / audit P1-10, the image made while earlier batches run: its slot shows it in the Execute
+/// that brings the slot, with no null frame, and the batch in flight still reads the slot's
+/// earlier texture. (`hold_new` showed null in both until the GPU had passed the earlier batches.)
+#[test]
+fn c4_a_slot_shows_an_image_made_while_a_batch_is_in_flight_without_a_null_frame() {
+    let mut r = live_rig();
+    let (ta, tc) = (0xa200_0000u32, 0xc200_0000u32);
+    let s = slot_scene(&mut r, [ta, 0, tc]);
+    const A: u64 = 0x1023;
+    const C: u64 = 0x1024;
+    r.texture_with(A, s.tex[0], 0);
+    let i = 11u32;
+    let out = s.out as u64;
+    let v = r.execute_with_slots(&[(s.slot(i), A)], |be| {
+        assert!(be.probe_slot(i, out), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = s.probe(0);
+    let e2 = r.execute_with_slots(&[], |be| {
+        slot_busy_work(be);
+        be.probe_slot(i, out + 8);
+    });
+    // The title makes a texture while E2 runs, and E3 shows it at slot i.
+    r.texture_with(C, s.tex[2], 0);
+    let e3 = r.execute_with_slots(&[(s.slot(i), C)], |be| {
+        be.probe_slot(i, out + 16);
+    });
+    let e2_done_at_e3 = r.be().completed_serial() >= e2;
+    r.wait(e3);
+    let (in_e2, in_e3) = (s.probe(1), s.probe(2));
+    s.end(r);
+    assert_eq!(first, (ta, PROBE_RAN), "the slot does not show its texture in step: the test's setup is wrong");
+    assert!(!e2_done_at_e3, "E2 had completed when E3 was submitted: the test's busy work is too short to show anything");
+    assert_eq!(in_e3, (tc, PROBE_RAN), "C4 (P1-10): the Execute that brought the slot of a texture made while a batch was in flight did not read it (C {tc:#x}; A {ta:#x}; 0: a null descriptor)");
+    assert_eq!(in_e2, (ta, PROBE_RAN), "C4 (P1-10): the batch in flight did not read the texture slot {i} showed when it was recorded (A {ta:#x}; C {tc:#x}; 0: a null descriptor)");
+}
+
+/// C4, the volume of a real Execute: thousands of slots written at once (the descriptor helper's
+/// threads, a slot update of thousands of blocks) all reach the device with that submission, and
+/// all change again with the next one while the first is still running.
+#[test]
+fn c4_a_large_slot_update_reaches_every_slot_at_its_submission() {
+    let mut r = live_rig();
+    let (ta, tb) = (0xa300_0000u32, 0xb300_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    const A: u64 = 0x1025;
+    const B: u64 = 0x1026;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    const N: u32 = 3000;
+    // Slots probed: both ends, neighbours (one 32-byte block can hold two descriptors) and the middle.
+    let probed = [0u32, 1, 2, 1023, 1024, 1500, 1501, N - 2, N - 1];
+    let out = s.out as u64;
+    // E1: even slots show A, odd slots B. Long: its probes run after the busy work.
+    let first: Vec<(usize, u64)> = (0..N).map(|i| (s.slot(i), if i % 2 == 0 { A } else { B })).collect();
+    let e1 = r.execute_with_slots(&first, |be| {
+        slot_busy_work(be);
+        for (n, &i) in probed.iter().enumerate() {
+            assert!(be.probe_slot(i, out + n as u64 * 8), "the slot probe was not recorded");
+        }
+    });
+    // E2, while E1 runs: every slot shows the other texture.
+    let second: Vec<(usize, u64)> = (0..N).map(|i| (s.slot(i), if i % 2 == 0 { B } else { A })).collect();
+    let e2 = r.execute_with_slots(&second, |be| {
+        for (n, &i) in probed.iter().enumerate() {
+            be.probe_slot(i, out + (probed.len() + n) as u64 * 8);
+        }
+    });
+    let e1_done_at_e2 = r.be().completed_serial() >= e1;
+    r.wait(e2);
+    let got: Vec<(u32, u32)> = (0..2 * probed.len()).map(|n| s.probe(n)).collect();
+    let report = r.be().slot_updates_report();
+    s.end(r);
+    println!("  {}", report.unwrap_or_default());
+    assert!(!e1_done_at_e2, "E1 had completed when E2 was submitted: the test's busy work is too short to show anything");
+    for (n, &i) in probed.iter().enumerate() {
+        let (in_e1, in_e2) = if i % 2 == 0 { (ta, tb) } else { (tb, ta) };
+        assert_eq!(got[n], (in_e1, PROBE_RAN), "C4: slot {i} in the first Execute (written with {N} slots, read while the next Execute rewrote them all)");
+        assert_eq!(got[probed.len() + n], (in_e2, PROBE_RAN), "C4: slot {i} in the second Execute");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // T13: Present back-pressure (executable specification)
 // ---------------------------------------------------------------------------------------------
 

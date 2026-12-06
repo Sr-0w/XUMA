@@ -40,9 +40,14 @@
 //! before it. Image descriptors are made on the renderer (the job holds their bytes): an image
 //! view is destroyed by the renderer, a job holding only its handle could outlive it.
 //!
-//! Only with direct descriptors (`use_direct_descriptors`: the CPU writes the descriptor buffer in
-//! place) and batched submission. `VKB_DESC_ASIDE=0`: every job runs at once on the renderer, as
-//! before.
+//! Only with direct descriptors (`use_direct_descriptors`) and batched submission.
+//!
+//! Where the bytes go (2026-12-06, contract C4, slotstore.rs): not into the buffers the GPU reads
+//! but into the slot store, the host copy with a dirty bit per block. A batch for the helper that
+//! belongs to a submission asks for a **gather** after its jobs: the changed blocks go to staging
+//! and come back to the submission through its `Ticket` as the slot update the submission begins
+//! with. The order rule above is about the store now (a snapshot run late would put older bytes
+//! over newer ones in the store); it is unchanged.
 
 use crate::*;
 use std::sync::{Arc, Condvar, Mutex};
@@ -132,8 +137,10 @@ impl Notes {
 
 /// What the bytes part needs of the backend: fixed once descriptors are direct.
 pub(crate) struct Ctx {
-    /// Mapped pointers of the resource and sampler descriptor buffers and the stride table.
-    ptr: [usize; 3],
+    /// The slot store: the host copies of the resource and sampler descriptor buffers and the
+    /// stride table (slotstore.rs). None without direct descriptors: jobs then run on the
+    /// renderer only, their bytes staged (`queue_write`).
+    store: Option<Arc<crate::slotstore::Store>>,
     boff: [u64; 7],
     dsz: [u64; 7],
     /// Slots per binding (`desc_counts`).
@@ -171,11 +178,13 @@ impl Ctx {
         out(0, self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize], blob);
     }
 
-    /// Into the mapped buffers (direct descriptors only).
+    /// Into the slot store (direct descriptors only).
     fn write(&self, sel: u8, off: u64, bytes: &[u8]) {
-        let p = self.ptr[sel as usize];
-        if p != 0 {
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (p as *mut u8).add(off as usize), bytes.len()) };
+        match &self.store {
+            Some(s) => s.write(sel, off, bytes),
+            None => {
+                umem::loud::invariant("descriptor job made aside without a slot store (bytes not written)", || format!("vkback: buffer {sel} +{off:#x} len {}", bytes.len()));
+            }
         }
     }
 
@@ -319,6 +328,9 @@ struct Batch {
     ctx: Arc<Ctx>,
     mem: Option<Arc<umem::Memory>>,
     jobs: BatchJobs,
+    /// After the jobs: the slot update of the submission with this serial is gathered from the
+    /// store (`Shared::updates`, taken through the round's `Ticket`).
+    gather: Option<u64>,
 }
 
 #[derive(Default)]
@@ -335,6 +347,8 @@ struct Shared {
     spare_sharded: Vec<[Vec<Job>; DESC_SHARDS]>,
     /// Microseconds submissions waited for the helper (`Ticket::wait`).
     waited: u64,
+    /// Slot updates gathered and not taken yet, by round, oldest first.
+    updates: std::collections::VecDeque<(u64, Vec<crate::slotstore::Update>)>,
 }
 
 type Helper = Arc<(Mutex<Shared>, Condvar)>;
@@ -343,16 +357,20 @@ type Helper = Arc<(Mutex<Shared>, Condvar)>;
 pub(crate) struct Ticket(Helper, u64);
 
 impl Ticket {
-    /// Waits until the helper has run the round; the microseconds waited.
-    pub(crate) fn wait(&self) -> u64 {
+    /// Waits until the helper has run the round; the slot updates gathered up to it and not
+    /// taken yet, in order (the submission that holds the ticket begins with them).
+    pub(crate) fn wait(&self) -> Vec<crate::slotstore::Update> {
         let t0 = std::time::Instant::now();
         let mut s = lock(&self.0);
         while s.done < self.1 {
             s = self.0.1.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        let us = t0.elapsed().as_micros() as u64;
-        s.waited += us;
-        us
+        s.waited += t0.elapsed().as_micros() as u64;
+        let mut out = vec![];
+        while s.updates.front().is_some_and(|u| u.0 <= self.1) {
+            out.extend(s.updates.pop_front().expect("checked").1);
+        }
+        out
     }
 }
 
@@ -602,6 +620,8 @@ fn start_helper() -> Option<Helper> {
                 let ctx = &batch.ctx;
                 let mem = batch.mem.as_deref();
                 let n = batch.jobs.len() as u64;
+                let gather = batch.gather;
+                let store = batch.ctx.store.clone();
                 let mut panicked = false;
                 let mut spare_flat: Option<Vec<Job>> = None;
                 let mut spare_sharded: Option<[Vec<Job>; DESC_SHARDS]> = None;
@@ -677,7 +697,13 @@ fn start_helper() -> Option<Helper> {
                 if panicked {
                     notes.note("descriptor bytes aside: the helper panicked (batch cut short)", String::new);
                 }
+                // The round's jobs are in the store: the submission's slot update is what changed.
+                let update = gather.zip(store).map(|(serial, store)| store.gather(serial)).filter(|u| !u.is_empty());
                 let mut s = lock(&h2);
+                if let Some(u) = update {
+                    let round = s.done + 1;
+                    s.updates.push_back((round, u));
+                }
                 s.notes.add(notes);
                 s.busy.0 += t0.elapsed().as_nanos() as u64;
                 s.busy.1 += n;
@@ -702,7 +728,7 @@ impl VulkanBackend {
         }
         let l = &self.d.limits;
         let ctx = Arc::new(Ctx {
-            ptr: [self.dbuf0.ptr as usize, self.dbuf1.ptr as usize, self.strides.as_ref().map_or(0, |b| b.ptr as usize)],
+            store: self.slots.clone(),
             boff: std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)),
             dsz: self.dsz,
             cnt: crate::desc_counts(self.cfg.heap_slots),
@@ -895,6 +921,17 @@ impl VulkanBackend {
         }
     }
 
+    /// The collected jobs go to the helper now, ahead of the submission that will ask for their
+    /// update (no gather: the blocks they change wait in the store).
+    fn aside_hand_over(&self) {
+        let has_helper = self.aside.borrow().helper.is_some();
+        if has_helper {
+            let _ = self.aside_send(None);
+        } else {
+            self.aside_join();
+        }
+    }
+
     /// Live, after an Execute's index slots: their jobs go to the helper; later writes are
     /// collected behind them and follow with the next submission (`aside_send`).
     fn aside_hand_off(&mut self) {
@@ -902,13 +939,13 @@ impl VulkanBackend {
             let mut a = self.aside.borrow_mut();
             if !a.collecting || !a.has_pending() || a.helper.is_some() {
                 drop(a);
-                self.aside_send();
+                self.aside_hand_over();
                 return;
             }
             a.helper = start_helper();
             if a.helper.is_some() {
                 drop(a);
-                self.aside_send();
+                self.aside_hand_over();
                 return;
             }
             a.failed = true;
@@ -918,16 +955,24 @@ impl VulkanBackend {
     }
 
     /// What is collected goes to the helper as a batch; later writes are collected behind it
-    /// (the order rule). The ticket: the submission that reads them waits for it (`flush_held`,
-    /// on the submission thread).
-    pub(crate) fn aside_send(&self) -> Option<Ticket> {
+    /// (the order rule). `gather`: the serial of the submission being handed over, whose slot
+    /// update is what the store holds changed once these jobs ran. The update comes back through
+    /// the ticket (the submission thread waits for the round, `flush_held`), or at once when the
+    /// helper has nothing to run and the renderer gathers here.
+    pub(crate) fn aside_send(&self, gather: Option<u64>) -> (Option<Ticket>, Vec<crate::slotstore::Update>) {
         let mut a = self.aside.borrow_mut();
         let Some(h) = a.helper.clone() else {
             // No helper yet (no Execute brought index slots so far): what was collected runs now.
             drop(a);
             self.aside_join();
-            return None;
+            return (None, self.gather_now(gather));
         };
+        if !a.sent && !a.has_pending() {
+            // The helper is idle (joined, or never given a batch) and nothing is collected: the
+            // store is as the renderer wrote it.
+            drop(a);
+            return (None, self.gather_now(gather));
+        }
         let mut s = lock(&h);
         let jobs = if !a.has_pending() {
             None
@@ -938,16 +983,45 @@ impl VulkanBackend {
             let spare = s.spare.pop();
             a.take_batch_jobs(|| spare.unwrap_or_default(), Default::default)
         };
-        if let Some(jobs) = jobs {
+        if jobs.is_some() || gather.is_some() {
             let ctx = a.ctx.clone().expect("jobs are collected after desc_ctx");
             let mem = self.tm.as_ref().map(|t| t.m.clone());
-            s.queue.push_back(Batch { ctx, mem, jobs });
+            s.queue.push_back(Batch { ctx, mem, jobs: jobs.unwrap_or(BatchJobs::Flat(vec![])), gather });
             s.sent += 1;
+            a.sent = true;
             h.1.notify_all();
         }
         let round = a.sent.then_some(s.sent);
         drop(s);
-        round.map(|r| Ticket(h, r))
+        (round.map(|r| Ticket(h, r)), vec![])
+    }
+
+    /// The slot update of the submission with serial `gather`, gathered on the renderer (no
+    /// helper round is under way: `aside_send`, `aside_join`).
+    pub(crate) fn gather_now(&self, gather: Option<u64>) -> Vec<crate::slotstore::Update> {
+        match (gather, &self.slots) {
+            (Some(serial), Some(store)) => store.gather(serial),
+            _ => vec![],
+        }
+    }
+
+    /// Without a submission thread: the slot update of the submission with `serial`, recorded,
+    /// to be its first command buffer (the helper joined first).
+    pub(crate) fn slot_update_cb(&self, serial: u64) -> Option<vk::CommandBuffer> {
+        let store = self.slots.as_ref()?;
+        self.aside_join();
+        let mut updates = self.aside_take_updates();
+        updates.extend(store.gather(serial));
+        store.record(&updates, serial)
+    }
+
+    /// Updates gathered by the helper that no ticket took (none in practice: every gather round
+    /// has its submission's ticket): applied by the next submission rather than lost.
+    fn aside_take_updates(&self) -> Vec<crate::slotstore::Update> {
+        let a = self.aside.borrow();
+        let Some(h) = &a.helper else { return vec![] };
+        let mut s = lock(h);
+        s.updates.drain(..).flat_map(|u| u.1).collect()
     }
 
     /// Waits for the helper and runs what was collected behind its batch on the renderer:
@@ -979,7 +1053,7 @@ impl VulkanBackend {
         let sharded = std::mem::take(&mut a.sharded);
         let ctx = a.ctx.clone();
         drop(a);
-        // Collected only with direct descriptors: into the mapped buffers, as the helper does.
+        // Collected only with direct descriptors: into the slot store, as the helper does.
         let ctx = ctx.expect("jobs are collected after desc_ctx");
         let mem = self.tm.as_ref().map(|t| t.m.clone());
         let mut notes = Notes::default();

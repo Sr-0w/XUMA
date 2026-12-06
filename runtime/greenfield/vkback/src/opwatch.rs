@@ -117,7 +117,8 @@ impl crate::VulkanBackend {
             eprintln!("[watch] table {k:?} handle {t:#x} slot {base}");
             for j in 0..10u32 {
                 let i = base + j;
-                let sd = self.strides.as_ref().map(|b| unsafe { std::ptr::read_volatile((b.ptr as *const u32).add(i as usize)) }).unwrap_or(0);
+                // (As the CPU side wrote it: the slot store's copy; 0 without direct descriptors.)
+                let sd = self.slots.as_ref().map_or(0, |s| s.word(2, u64::from(i)));
                 eprintln!("[watch]   slot {i}: stride {sd:#x} view {}", self.slot_dbg.get(&i).cloned().unwrap_or_else(|| "(none)".into()));
                 // The first dwords at the view's start, for buffer views (in-memory start
                 // address: Placed desc[10] low | desc[11] << 32 as vkback reads it; Constant's
