@@ -1,5 +1,17 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 (latest): closure in progress; roadmap in PLAN.md "Roadmap after the closure".**
+* Work list: docs/xuma/closure.md (groups A-E, E3, DS; decisions). Done and tested: groups A (loud),
+  B (loud), C2/C3/C4 (exact homes), C9-10 serial slot scopes (serial recording by default), D2 owner
+  check, E2 (RT heaps from arena pieces), A2 suspend/restore, DS-0, DS-1, DS-2 (order by physical
+  footprint, leases, no timed waits). Written, tests pending compile: DS-3 (marks, error record),
+  DS-4 (cancel, Query), depth-twin index counter.
+* E3: pass-a-reassessment.md (Fable) approved with S0..S7; S6 deletes the old VRAM homes; S2/S3
+  resolve the deficit (fragmentation and avoidable VRAM allocations, not texture copies).
+* Runs: vk199-vk205 reached the boat without the 77-98 s crash (only XUMA_C9_EVIDENCE runs crashed);
+  vk200: the lead saw no shadow flicker and whole faces. Open: RT relocation by copy (pass E), the
+  bridge loading late, capacity overruns (E3).
+
 **2026-12-06 evening (latest): GPU -> GPU coherence audit FAIL; C9 adopted** (gpu-coherence-audit.md,
 CONTRACTS.md C9, remediation.md "C9", ARCHITECTURE.md section 10).
 * In-place paths sound; gaps at derived copies, descriptors, clamped indirect records, RT structures

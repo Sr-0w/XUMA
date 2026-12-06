@@ -296,6 +296,39 @@ Next for performance: measure GPU time per pass and per pipeline in game (where 
 RT, heavy compute, raster, our own passes) before choosing the next lever; `XUMA_LOWER=5` (NO_DIAG +
 REGIONS) stays a candidate for an in-game A/B with the next grouped re-bake.
 
+## Roadmap after the closure (lead, 2026-12-07)
+
+Order: (1) finish C0-C9 and DS-0..DS-4 (closure.md); (2) bring pass-a-reassessment.md up to date
+against that code; (3) S0..S7 (E3) and the closure validated in STRICT (several consecutive runs, no
+overrun, no corruption, no graphical compromise); (4) then the original passes, in order, each
+re-evaluated on the final architecture, finishing only what remains (nothing validated during the
+memory redesign is redone):
+
+* **A, physical RAM/VRAM placement**: closed with the S6 policy (title pages in RAM from first map to
+  last; derived and GPU-written images, RT structures in VRAM; staging in RAM). Dynamic migrations
+  return in H only if measures justify them, only through ledger transactions, generations, leases
+  and dependencies.
+* **B, direct descriptors**: finish and re-enable the direct path everywhere (parallel recording
+  with call positions, C9-10); remove redundant CPU-side translations, publications and rebuilds.
+* **C, textures**: coherence finished, in-place paths where the layout allows (S5), the conversions
+  that remain necessary (not taken as irreducible), streaming latency.
+* **D, global memory management**: RAM/VRAM budgets controlled (E1-E3), fragmentation (S3),
+  allocations, lifetimes, recycling (D4 page-granular pool recycling).
+* **E, hardware RT**: the remaining BVH traversals converted, missing BLAS/TLAS instances resolved
+  (relocation by copy, P2-H), fidelity of results, the RT modes (OFF, SOFTWARE, HARDWARE, AUTO).
+* **F, graphical fidelity**: LOD, geometry, textures, lighting, GI, shadows, reflections, water,
+  flickering solved structurally; systematic comparison with the console.
+* **G, stability**: show and remove the causes of the remaining corruptions (the 77-98 s crash
+  window, G), then sustained gameplay in STRICT Native Only.
+* **H, global optimisation**: a new full profile; CPU/GPU optimisation, shader lowering,
+  parallelism (parallel list recording with positions), synchronisation, DirectStorage,
+  decompression, caches, RAM/VRAM placement re-evaluated.
+
+Permanent method: grouped structural fixes, non-STRICT inventory, STRICT validation, no silent
+corruption, no Legacy fallback, no graphical compromise. Goal unchanged: 30 fps stable in real
+gameplay, native 2560x1440, Series X profile, hardware RT on, STRICT Native Only, no frame
+generation, RX 7800 XT.
+
 ## Long-term direction (lead, 2026-12-06): RT modes, launcher, three components
 
 Documented now so that current decisions stay compatible; **not implemented now** (apart from the
