@@ -811,12 +811,6 @@ impl VulkanBackend {
             let (set_layouts, pipe_layout) = (layout.sets, layout.pipe);
             let samplers: Vec<vk::Sampler> = vec![];
             let mesh = ash::ext::mesh_shader::Device::new(&d.instance, &d.dev);
-            // Stage M4 adapter (umem derived.rs): title memory umem maps that the page ledger does not
-            // know yet (the title's virtual allocations) is accepted under derived objects.
-            if let Some(t) = &tm {
-                let m = std::sync::Arc::downgrade(&t.m);
-                umem::derived::set_unledgered_oracle(Some(Box::new(move |a| m.upgrade().is_some_and(|m| m.locate(a as usize).is_some()))));
-            }
             // The registry watches the ledger from the renderer's start, not from its first object: a
             // change the title makes before the first registration, ahead of the events the renderer
             // has handled, must be pending when that object is made (T6 behind the title).

@@ -87,10 +87,12 @@ registration. No polling of umem, no comparison of mappings at presents, no fram
 
 ## 4. Adapters, to be replaced by the ledger's owner
 
+(The unledgered adapter is gone, 2026-12-06: committed memory is in the ledger, `Backing::Chunk`; `set_unledgered_oracle`, `Seen::Unledgered` and umem's `unledgered_unmapped` hook are deleted.)
+
+
 | Adapter | Why | Replaced by |
 |---|---|---|
 | `derived::apply_pending`, called by `live.rs` when a queue-ordered page-mapping copy is done | the copy's transitions are stamped with the events sent when the remapper applies them, later than the copy's own event; the parts held behind the copy are recorded right after it | transitions of a queue-ordered copy stamped with the copy's event (request 1); it also applies early any CPU-immediate change recorded by then, which is what the code did before M4 at every Execute |
-| *Unledgered* pages: `set_unledgered_oracle` (vkback: `Memory::locate`), `unledgered_unmapped` called from umem's `carve_with` | the ledger knows the title's physical pages only; memory of the title's virtual allocations is mapped by umem and not in the ledger, and objects are made over it | commit regions in the ledger with transitions for commit, decommit and release; then `Seen::Unledgered`, the oracle and the hook go |
 
 ## 5. Requests to the ledger's owner (M1/M2)
 

@@ -335,6 +335,14 @@ impl VulkanBackend {
     /// under it changed (`derived_reach`): it goes, as a superseded placed texture does (its slots
     /// null and re-resolved, its key forgotten); named again, it is made over the memory there then.
     pub(crate) fn drop_stale_in_place(&mut self, image: vk::Image) {
+        // For the instrument: whether its address still shows memory (remapped: the texture is
+        // due again there) or nothing (the title unmapped it: nothing to make until it maps again).
+        let unmapped = self.in_place.get(&image).is_some_and(|e| self.tm.as_ref().is_some_and(|t| t.locate(e.0).is_none()));
+        if unmapped {
+            if let Some(id) = self.images.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id) {
+                umem::texpath::gone_as(id, umem::texpath::Gone::StaleUnmapped);
+            }
+        }
         self.forget_in_place(image);
         let Some(id) = self.images.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id) else { return };
         self.drop_stale_texture(id, "in-place image dropped: its title address was remapped or freed (made again over the memory there when named)");

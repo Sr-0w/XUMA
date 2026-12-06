@@ -176,3 +176,20 @@ The common gap: identity had an authority (the ledger, M1-M4); content and life 
 * Not done: descriptor republication has no synthetic test (it needs a descriptor heap and placed
   views in the rig); GPU writes by the title's shaders into title memory are not reported; the
   STRICT check of C8.4; refills by written range.
+
+## 9. vk152 (C8 merged): what the three classes are (2026-12-06)
+
+From `texpath.txt` and `mattrack.txt` of the run, read against the code. Nothing here was checked by a
+further run.
+
+| Class in the report | What the lines say | Conclusion |
+|---|---|---|
+| 393 "no address (null placed view) and not in host.bin" | all placed, address 0, none GPU-written | the title's **null placed views**: descriptors with a description and no memory. A null view reads zeros by definition (on the console too): black by the title's design, no fill owed. The instrument now counts them apart and leaves them out of "black now" |
+| 516 "contents taken before the last DirectStorage request ended" | every one of them had its bytes land in the **last second** before the report; up to 16 per 64 KiB page; several with no request of their own | not a loss: fills in flight at the moment of the report, plus neighbours counted because a page-list request is matched by page. What the run does measure: 1,529 copies showed older bytes for a median 88 ms, P95 1.8 s, max 2.2 s before the fill that read them. The report now prints how long before it those bytes landed |
+| 6,126 in-place images dropped, 12 made again | all made within one instant (54.85 s), all dropped within one instant (70.3 s), all 1 KiB, 200 pages packed with 64 of them each, one address range | one block of small linear textures that the title made together and whose memory changed together. **Not determined** whether the title unmapped that memory (then nothing is owed) or remapped it (then they are owed again and the slot re-read fails). The instrument now tells the two apart (`gone_why` 5: the address shows nothing any more) |
+
+The material tracker's anomalies (complete-but-absent 2,815, late 2,491, disappear-reappear 483)
+concern **five textures**, mostly one (`0x80000000000000d8`: a copy, filled once, alive, never
+dropped, not a null view, no late bytes): its slot reads null for 1 to 3 frames at many draw sites
+while the texture is whole. None of them is in the three classes above: they are descriptor timing
+(a slot written after the draw that reads it), not texture memory.

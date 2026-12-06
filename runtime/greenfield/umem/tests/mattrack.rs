@@ -12,7 +12,6 @@ use umem::mattrack::{Anomaly, Bound, Draw, Legit, OpKind, Tracker, pack_desc};
 use umem::texpath::Put;
 
 const A: u64 = 0x10_0000_0000;
-const NONE: &dyn Fn(u64) -> bool = &|_| false;
 
 /// A title with `n` pages allocated, the first mapped at `A`, watched by a registry.
 struct Title {
@@ -37,7 +36,7 @@ impl Title {
 
     /// The owner registers its copy of texture `id` over `[addr, addr + len)` (at its fill).
     fn register(&mut self, id: u64, addr: u64, len: u64) {
-        let d = self.r.register_over_holes(&mut self.l, Kind::TextureCopy, &[(addr, len)], NONE);
+        let d = self.r.register_over_holes(&mut self.l, Kind::TextureCopy, &[(addr, len)]);
         self.copies.push((id, d));
     }
 

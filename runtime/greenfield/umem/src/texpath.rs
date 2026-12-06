@@ -438,6 +438,9 @@ pub enum Gone {
     SourceGone = 3,
     /// Dropped because the title pages under it changed (to be made again when named).
     Stale = 4,
+    /// The same where its address shows nothing any more (the title unmapped it: nothing to make
+    /// again until the title maps memory there).
+    StaleUnmapped = 5,
 }
 
 /// A fill of texture `id` was recorded (`partial`: from the part of its memory that is mapped).
@@ -759,7 +762,10 @@ fn report(s: &State) -> String {
         }
     };
     // (Not those the GPU writes: their contents are what it rendered; no fill is owed.)
-    let black: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.published != 0 && t.fill_full == 0 && !t.in_place && !t.gpu_written).collect();
+    // (Nor the title's null placed views, address 0: a null view reads zeros by definition, on the
+    // console too; they are counted below.)
+    let null_view = |t: &Tex| t.no_source.starts_with("no address");
+    let black: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.published != 0 && t.fill_full == 0 && !t.in_place && !t.gpu_written && !null_view(t)).collect();
     let _ = writeln!(o, "\n## Alive, shown by a slot and never whole (black or partial now): {}", black.len());
     let mut by_cause: Vec<(&'static str, usize, u64)> = Vec::new();
     for t in &black {
@@ -772,7 +778,12 @@ fn report(s: &State) -> String {
     for (c, n, age) in by_cause {
         let _ = writeln!(o, "{c}: {n} (shown so for up to {} ms)", ms(age));
     }
+    let _ = writeln!(o, "null placed views of the title (address 0; read zeros by definition, no fill owed): {}", s.texs.iter().filter(|t| t.gone == 0 && t.published != 0 && null_view(t)).count());
     let late: Vec<&Tex> = s.texs.iter().filter(|t| t.gone == 0 && t.late_bytes != 0).collect();
+    // How long ago those bytes landed: a write of the last moments is a fill in flight, not a loss.
+    let mut ago: Vec<u64> = late.iter().filter(|t| !t.in_place).map(|t| now.saturating_sub(t.late_bytes)).collect();
+    let _ = writeln!(o, "
+(next section: how long before this report those bytes landed: {}; page-list requests are matched by page, so a neighbour's request in the same 64 KiB page counts)", spread_text(&mut ago));
     let _ = writeln!(o, "\n## Alive with contents taken before the last DirectStorage request over their pages ended, and not filled again: {} ({} of them in place: the pages are the image, no fill is owed)", late.len(), late.iter().filter(|t| t.in_place).count());
     for t in late.iter().filter(|t| !t.in_place).take(64) {
         let _ = writeln!(o, "{:#x} at {:#x}+{:#x}: last fill {} ms, bytes landed {} ms ({} ms later), {} fills, {} invalidations", t.id, t.addr, t.len, ms(t.fill_last), ms(t.late_bytes), ms(t.late_bytes - t.fill_last), t.fills, t.invalidated);
@@ -785,11 +796,12 @@ fn report(s: &State) -> String {
         let e = made_at.entry(t.addr).or_default();
         *e = (*e).max(t.made);
     }
-    let dropped: Vec<&Tex> = s.texs.iter().filter(|t| t.gone_why == Gone::Stale as u8).collect();
+    let dropped: Vec<&Tex> = s.texs.iter().filter(|t| t.gone_why == Gone::Stale as u8 || t.gone_why == Gone::StaleUnmapped as u8).collect();
     let _ = writeln!(
         o,
-        "\n## Dropped as their pages changed: {} ({} in place, {} shown by a slot); a texture was made again at the same address for {}",
+        "\n## Dropped as their pages changed: {} ({} whose address shows nothing any more: unmapped by the title, nothing to make again; {} in place, {} shown by a slot); a texture was made again at the same address for {}",
         dropped.len(),
+        dropped.iter().filter(|t| t.gone_why == Gone::StaleUnmapped as u8).count(),
         dropped.iter().filter(|t| t.in_place).count(),
         dropped.iter().filter(|t| t.published != 0).count(),
         dropped.iter().filter(|t| made_at.get(&t.addr).is_some_and(|&m| m >= t.gone)).count()
