@@ -79,7 +79,12 @@ impl VulkanBackend {
         if let Some(u) = self.unnamed.get_mut(&id) {
             *u = (std::time::Instant::now(), self.frame_no);
         }
-        if self.texw.wake_deferred(id) || self.texw.dirty.contains(&id) {
+        // An owed fill (C8.4) is made before this use, wherever the texture waits: deferred, dirty,
+        // or in the retry queue of an earlier refusal (a texture made before its pages arrived: its
+        // first fill was refused, the page shown since owes it one; until 2026-12-06 that fill
+        // waited for the retry's next present and the copy was read empty meanwhile).
+        if self.texw.wake_deferred(id) || self.texw.dirty.contains(&id) || self.derived_fill_owed(id) {
+            self.texw.dirty.insert(id);
             self.texw.forced.insert(id);
             self.refresh_dirty();
         }

@@ -230,3 +230,25 @@ fill can now run before the bind, and what it reads is zeros: black or partly bl
 a wave simulation warm-started from partly zero state. **Not proven in a game run.** The fix
 belongs to umem's bind sequencing (M2): a submission waits for every bind queued before it, pure
 binds included; nothing in the renderer should delay the fill instead.
+
+## 11. A texture made before its pages arrive (2026-12-06, corrects the reading of section 10)
+
+The "fill right after a map reads zeros" of section 10 is **not** the bind order (the lead waited
+for every queued bind in the reproducer: the ordinary copy still read 4,096 zero words). It was the
+renderer, in two parts:
+* **Ordinary copy, fixed.** Made before its page: the first fill is refused and the texture waits
+  in the retry queue (`backoff`). The page shown invalidates it and marks it dirty; `take_dirty`
+  then moved it back to the retry queue ("at most one try a present"), out of the dirty set, and
+  `used_now` (a copy about to read it) looked only at the dirty and deferred sets: the copy was read
+  empty until the next present. Now a fill owed by a page change or a reported write (C8.4, for
+  identity as for content) is remembered until it is made (`derived_fill_owed`), and made before the
+  first use: at `used_now` for the source of a copy, at `slot_set` for a descriptor (ahead of that
+  Execute's lists), whatever queue the texture waits in. The stale-use check covers these too.
+  Test: `an_ordinary_copy_filled_right_after_the_map_holds_its_page` (was all zeros).
+* **GPU-written copy, open.** Its fill is forced at the first Execute after the map and reads back
+  partly zero, a different part each run (896 to 1,728 of 4,096 words); a later fill of the same
+  copy (an exact write) is whole. Not the binds (waited for: same result). Not the order between the
+  pending clear of a never-filled image and its fill: a barrier now follows those clears (two
+  transfer writes of one image in one command buffer had none), and the result is the same.
+  Reproducer: `a_gpu_written_copy_starts_from_its_title_memory` (ignored, open). If it is the
+  renderer's, it is the warm start of the wave simulation read partly as zeros.

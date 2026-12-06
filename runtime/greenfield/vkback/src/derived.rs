@@ -148,6 +148,12 @@ impl crate::VulkanBackend {
         umem::texpath::filled(id, partial);
     }
 
+    /// Whether a fill of texture copy `id` is owed: it was told that its pages changed or that its
+    /// bytes were written, and has not been filled since (C8.4).
+    pub(crate) fn derived_fill_owed(&self, id: u64) -> bool {
+        self.derived.stale.contains(&id)
+    }
+
     /// The renderer writes title memory itself in the work being recorded (a copy into a buffer, a
     /// label, a texture read back or written back, an exact home written back): contract C8, the
     /// bytes are reported at the event being handled, so that every other object made from them is
@@ -247,6 +253,9 @@ impl crate::VulkanBackend {
                         self.derived.acted[2] += 1;
                         self.drop_stale_texture(id, "texture copy dropped: its title pages changed and an image in place is due (made again when named)");
                     } else if self.texw.watched(id) {
+                        // A fill is owed (C8.4, for identity as for content): what its address shows
+                        // now is the texture, and no use at or after this position may come first.
+                        self.derived.stale.insert(id);
                         // What the address shows now is the texture: filled again (registered again
                         // by that fill), with the refills' own order and budget (`refresh_dirty`). A
                         // texture the GPU writes goes first, ahead of the next lists that name it,

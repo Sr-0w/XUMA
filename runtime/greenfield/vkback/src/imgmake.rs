@@ -172,12 +172,22 @@ impl VulkanBackend {
                 let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
                 d.dev.cmd_pipeline_barrier2(cb, &dep);
             }
+            let cleared = !clears.is_empty();
             for (image, range, is_depth) in clears {
                 if is_depth {
                     d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
                 } else {
                     d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]);
                 }
+            }
+            // The clears are ordered before whatever the same setup work writes into these images
+            // next (the fill of a texture whose first fill was refused and whose page arrived before
+            // this work was submitted: clear and fill are two transfer writes of one image, and
+            // without a barrier between them the fill's texels could be cleared again; seen as a
+            // varying part of a GPU-written copy reading zeros, docs/xuma/texture-latency.md 10).
+            if cleared {
+                let m = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+                d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[m], &[], &[]);
             }
         })
     }
