@@ -11,7 +11,7 @@ model). No new redesign: this implements the design already written in memory-le
 | Step | What | Findings | Owner | Status |
 |---|---|---|---|---|
 | 0 | Loudness first: ledger divergence is rule-32; every page of a view recorded; periodic ledger vs xmem check and `Ledger::check` in production; host failures after the books changed are rule-32 (xmem unmap/split/map, umem carve/insert after CPU views, dropped sparse binds unless the device is lost) | P0-1 (part), N-1 (part), P1-13 (loudness) | lead | done 67f4a65e + next commit; vk172 (20 min): 0 divergence |
-| 1 | The ledger is the only writer: view extents in the ledger, xmem's `Physical.views` and umem's `maps` derived from it; transactions validated before the OS, committed after, aborted loudly on failure; `Retiring(serial)` in the ledger | P0-1, P1-13 | lead | design below |
+| 1 | The ledger is the only writer: view extents in the ledger, xmem's `Physical.views` and umem's `maps` derived from it; transactions validated before the OS, committed after, aborted loudly on failure; `Retiring(serial)` in the ledger | P0-1, P1-13 | lead | 1a done 87fa3fd3 (extents; xmem table deleted); vk173 validates; 1b-1d next |
 | 2 | One position per transition: binds released at the stream position (sequencer), inflight always on with generations, CopyPageMappings source at the call | P0-2, P1-14, N-2 | lead | after 1 |
 | 3 | One write path: every writer reports at completion to the registry, ordered by position, no unsubscription, CPU stores into GPU-written textures kept | P0-3, P1-1..P1-5 | Fable (`xuma/one-write-path`) | in progress |
 | 4 | Enforcement and loudness: one budget authority with reclaim before overrun; no null slot without rule-32; descriptors not rewritten under in-flight work; RT references held to completion | P1-8, P1-9, P1-10, P1-11 | after 1-3 | |
@@ -46,3 +46,25 @@ told afterwards (`views_shown` / `views_hidden`). Four books, one of them told l
 checked mirror for one run, then deleted; (b) plan/commit with OS failures loud; (c) Retiring;
 (d) checks. Each with tests through `XMemMapPhysicalPages`/`Scatter`/`Free` on the pool path (the
 `enabled()` test gate removed, audit P1-15).
+
+## Step 2 decision: one clock, the console's (2026-12-06)
+
+The audit (P0-2) offers two corrections: (a) release a transition's binds at its stream position,
+or (b) keep the call's clock and make a conflict with unfinished work that names the pages a
+rule-32 error (C0's lease rule). **(b) is chosen**: on the console the CPU and GPU page tables change
+at the call and every GPU access executing afterwards, including work the title sent earlier,
+translates through the new tables (memory-ledger.md section 1, console-semantics.md 1). Binding at
+the call is that semantics; deferring binds to the stream position would give work sent before the
+call the old pages, which the console does not. What the console relies on, and XUMA must check
+instead of assume, is the title's own discipline: it does not change pages that its sent and
+unfinished work names. So:
+1. in-flight tracking (`umem::inflight`) becomes production: always on, per page with the
+   generation each access saw, sealed per submission, retired by the timeline; its cost measured;
+2. the title's unmap, remap, CopyPageMappings and free paths ask it inside the transaction; a hit is
+   a rule-32 error naming the page, the work (serial, recorded or submitted) and the call;
+3. derived objects take the same clock: a transition invalidates them for all work recorded after
+   it is processed (their owners already act before the next recording), so the copy path and the
+   window path agree for every event;
+4. coverage: addresses a shader computes from data (by-address reads off the memory base) are not
+   set up by the renderer: the declared limit of (1); their pages are covered by the window, which
+   is the console's semantics, and documented as the remaining limit.
