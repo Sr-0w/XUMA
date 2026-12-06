@@ -392,6 +392,12 @@ impl VulkanBackend {
                 }
             } else { own += 1; own_b += approx(i); }
         }
+        // E3 S0: RT heap blocks in the arena, images in place (title pages, no copy), blocks made past
+        // the limit by requester.
+        let rt_pieces: usize = self.arena_buf_pieces.values().sum();
+        let rt_b = rt_pieces as u64 * (crate::arena::block() / 4);
+        let (inplace, inplace_b) = (self.in_place.len(), self.in_place.values().map(|v| v.1).sum::<u64>());
+        let past: Vec<String> = self.arena_past.iter().map(|(w, (n, b))| format!("{w} {n} ({} MB)", b >> 20)).collect();
         let retired = self.retired.iter().filter(|r| r.2.is_some()).count();
         let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
         let (blocks, free) = self.arena.usage();
@@ -419,7 +425,7 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs)
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back; E3 census: RT heap blocks in the arena {rt_pieces} (~{} MB), images in place {inplace} (~{} MB), blocks made past the limit by requester: {}{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs, rt_b >> 20, inplace_b >> 20, if past.is_empty() { "none".to_string() } else { past.join(", ") })
     }
 
     /// The budget line (umem's budget, interface 5): the fragmentation of the renderer's

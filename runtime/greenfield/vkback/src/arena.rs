@@ -129,6 +129,11 @@ impl Arena {
         f
     }
 
+    /// The longest free range of the blocks whose memory type `keep` takes (E3 S0).
+    pub fn largest_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
+        self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty)).map(Block::largest).max().unwrap_or(0)
+    }
+
     /// The free bytes of the blocks whose memory type `keep` takes.
     pub fn free_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
         self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty)).map(|b| b.free.values().sum::<u64>()).sum()
@@ -530,7 +535,7 @@ impl crate::VulkanBackend {
     /// shows are evicted, the GPU waited for, their pieces and empty blocks freed) and the fit is
     /// tried again; when nothing is left to evict the block is made all the same, because the
     /// image is needed, and the books say the overrun aloud (rule 32).
-    pub(crate) fn arena_memory(&mut self, ty: u32, req: vk::MemoryRequirements) -> Option<(vk::DeviceMemory, u64, Piece)> {
+    pub(crate) fn arena_memory(&mut self, ty: u32, req: vk::MemoryRequirements, who: &'static str) -> Option<(vk::DeviceMemory, u64, Piece)> {
         let mut grow = None;
         loop {
             // Split for the frame flight recorder (frec): a block made here is a 256 MiB vkAllocateMemory
@@ -552,6 +557,15 @@ impl crate::VulkanBackend {
                 Got::Full => {
                     if !self.reclaim(req.size, ty, true) {
                         grow = Some(true);
+                        // E3 S0 (audit U1): who asks a block past the limit, and what the type's blocks
+                        // hold free then (the largest range against the sum).
+                        let (largest, free) = (self.arena.largest_where(|t| t == ty), self.arena.free_where(|t| t == ty));
+                        let e = self.arena_past.entry(who).or_default();
+                        e.0 += 1;
+                        e.1 += req.size;
+                        if e.0 <= 8 {
+                            eprintln!("E3 census: an arena block past the limit for {who}: {} KB (alignment {}), memory type {ty}; its blocks hold {} MB free, the largest range {} KB", req.size >> 10, req.alignment, free >> 20, largest >> 10);
+                        }
                     }
                 }
             }
