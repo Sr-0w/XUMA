@@ -373,6 +373,9 @@ pub struct VulkanBackend {
     /// Closure E2: buffer pieces (hardware-RT heap blocks) in each arena block, by block index:
     /// a block holding one cannot be emptied by evicting images.
     pub(crate) arena_buf_pieces: HashMap<usize, usize>,
+    /// C9 evidence (closure C4): twin slots written as index slots and not read by a table since
+    /// (a twin a shader may store to through a computed index, with no per-op hook).
+    pub(crate) twin_indexed: std::collections::HashSet<u32>,
     /// Live: the fills' linear staging, one persistent buffer handed out as a ring.
     fill_ring: Option<(Buf, arena::Ring)>,
     /// Zeros a partial fill reads where a texture's memory is not mapped (`fill::zero_pieces`), and the
@@ -893,6 +896,7 @@ impl VulkanBackend {
                 arena: Default::default(),
                 arena_of: HashMap::new(),
                 arena_buf_pieces: HashMap::new(),
+                twin_indexed: Default::default(),
                 fill_ring: None,
                 fill_zeros: None,
                 life: Default::default(),

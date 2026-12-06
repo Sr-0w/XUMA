@@ -164,6 +164,7 @@ impl VulkanBackend {
     /// depth texture that has a twin reads the depth texture.
     pub(crate) fn twin_read(&mut self, index: u32) {
         if let Some(&key) = self.twin_slots.get(&index) {
+            self.twin_indexed.remove(&index);
             self.twin_bring(key, true);
             let op = self.sync_stats.ops + self.draws + self.dispatches;
             if let Some(t) = self.twins.get_mut(&key) {

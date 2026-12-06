@@ -585,6 +585,11 @@ impl VulkanBackend {
                 match self.twin_view(resource, plane, key) {
                     Some(r) => {
                         self.twin_slots.insert(index, (resource, plane));
+                        // C9 evidence (closure C4): a twin shown in a slot written with the Execute's
+                        // index slots (reached by a computed index) until a table read names it.
+                        if self.index_slots {
+                            self.twin_indexed.insert(index);
+                        }
                         self.read_hooks.insert(index);
                         r
                     }
