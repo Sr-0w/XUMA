@@ -54,6 +54,7 @@ pub fn note(addr: u64, len: u64) {
     if len == 0 {
         return;
     }
+    let _t = crate::span!("inflight note (C0 in-flight tracking)");
     let mut s = lock(&RECORDING[shard()]);
     let mut p = addr / PAGE;
     let end = (addr + len).div_ceil(PAGE);
@@ -65,6 +66,7 @@ pub fn note(addr: u64, len: u64) {
 
 /// What was recorded so far goes with the batch signalling `serial` on the renderer's timeline.
 pub fn seal(serial: u64) {
+    let _t = crate::span!("inflight seal (C0 in-flight tracking)");
     let mut pages = HashSet::new();
     for sh in RECORDING.iter() {
         let mut s = lock(sh);
