@@ -1649,6 +1649,56 @@ impl Memory {
         Some(format!("umem chunk {chunk} offset {off:#x} bound at {} | pending binds {} stale {}", same.join(" "), st.pending.len(), st.stale.len()))
     }
 
+    /// C0 check in production (remediation step 1d; audit N-1, "ledger vs OS"): up to `max` pages of
+    /// the title's mappings (the ledger's extents, taken in turn across calls), each compared three
+    /// ways: the ledger shows a page there exactly when umem's lookup maps it; Windows shows committed
+    /// memory exactly when umem's mapping there is a CPU one; and every address the ledger says shows
+    /// the same page has the same umem backing. Each disagreement is a rule-32 invariant. The caller
+    /// holds the title's mapping lock (xmem), so no transition is seen half done; umem's state lock is
+    /// taken before the ledger's, as the mapping code takes them. Returns the pages looked at.
+    pub fn c0_check_sample(&self, max: usize) -> usize {
+        static CURSOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let st = self.lock_state();
+        let ledger = ledger::lock();
+        let from = CURSOR.load(Relaxed);
+        let extents: Vec<(u64, u64)> = ledger.extents().filter(|e| e.0 >= from).chain(ledger.extents().filter(|e| e.0 < from)).collect();
+        let (mut looked, mut bad) = (0usize, Vec::new());
+        let mut last = from;
+        'outer: for (base, len) in extents {
+            for k in 0..len / ledger::PAGE {
+                if looked >= max {
+                    break 'outer;
+                }
+                let at = base + k * ledger::PAGE;
+                last = base + 1;
+                looked += 1;
+                let Some((number, page)) = ledger.shown_at(at) else { continue };
+                let Some((backing, _)) = self.backing_of(at as usize) else {
+                    bad.push(format!("{at:#x}: the ledger shows page {number:#x}, umem maps nothing"));
+                    continue;
+                };
+                let cpu = st.maps.range(..=at as usize).next_back().filter(|(&s, m)| (at as usize) < s + m.len as usize).map(|(_, m)| m.cpu);
+                if cpu.is_some_and(|cpu| cpu != os::committed(at as usize)) {
+                    let cpu = cpu == Some(true);
+                    bad.push(format!("{at:#x}: umem's mapping is {} but Windows {}", if cpu { "a CPU view" } else { "GPU-only" }, if cpu { "shows no committed memory" } else { "shows committed memory" }));
+                }
+                for &v in page.views.iter().filter(|&&v| v != at) {
+                    match self.backing_of(v as usize) {
+                        Some((b, _)) if b == backing => {}
+                        other => bad.push(format!("{at:#x} and {v:#x} show page {number:#x}; umem backs them with {backing:#x} and {:?}", other.map(|o| o.0))),
+                    }
+                }
+            }
+        }
+        CURSOR.store(last, Relaxed);
+        drop(ledger);
+        drop(st);
+        if !bad.is_empty() {
+            crate::loud::invariant("C0: umem's books, the page ledger and the OS disagree", || format!("{} of {looked} pages: {}", bad.len(), bad[..bad.len().min(6)].join("; ")));
+        }
+        looked
+    }
+
     pub fn backing_of(&self, cpu: usize) -> Option<(u64, u64)> {
         let d = self.lookup.get(cpu as u64)?;
         let delta = cpu as u64 - d.start;

@@ -381,8 +381,12 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
 const FUNCS: [Entry; LIVE_OP_COUNT] = [
     hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync, live_arm,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync, live_arm, c0_check,
 ];
+
+extern "C" fn c0_check(args: *mut c_void) -> i32 {
+    entry(args, |c, m| { c.ret = m.c0_check_sample(c.a[0] as usize) as i64; 0 })
+}
 
 pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {
     &FUNCS

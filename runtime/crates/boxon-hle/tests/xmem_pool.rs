@@ -258,6 +258,31 @@ fn a_split_view_keeps_the_freed_page_it_still_shows() {
   "));
 }
 
+/// Remediation step 1d (audit N-1): the production C0 check (`Memory::c0_check_sample`, run every
+/// report window under xmem's lock) finds nothing on books that agree, and raises a rule-32 error
+/// when umem unmaps a page behind the ledger's back.
+#[test]
+fn the_production_c0_check_sees_umem_apart_from_the_ledger() {
+    const KIND: &str = "C0: umem's books, the page ledger and the OS disagree";
+    let _serial = serial();
+    let h = Harness::new(1);
+    let space = Space::new(3, false);
+    let p = h.new_pages(3);
+    assert!(map(space.base, &p), "one view of three pages");
+    assert!(map_alias(space.slot(2) as u64, space.base as u64, PAGE as u64), "an alias of the first page");
+    let before = umem::loud::count(KIND);
+    let looked = memory().c0_check_sample(usize::MAX);
+    assert!(looked >= 3, "the check looked at {looked} pages");
+    assert_eq!(umem::loud::count(KIND), before, "books that agree: no error");
+    // Behind the ledger's back: umem unmaps the second page.
+    memory().unview(space.slot(1), PAGE as u64).unwrap();
+    memory().c0_check_sample(usize::MAX);
+    let hits = umem::loud::count(KIND) - before;
+    let _ = unmap(space.base, 3);
+    free(&p);
+    assert!(hits >= 1, "umem unmapped a page the ledger shows, and the check said nothing");
+}
+
 /// P1-13 (audit): a host view call (`MapViewOfFile3`, `UnmapViewOfFile2`) fails in the middle of a
 /// mapping transition, injected at the OS boundary (`umem::osfault`). After the call, the four views
 /// agree (nothing changed, or the change is complete) or a rule-32 error was raised (a STRICT run

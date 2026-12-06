@@ -47,7 +47,7 @@ mod codes {
 }
 use codes::{
     Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
-    OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW,
+    OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW, OP_C0_CHECK,
 };
 pub(crate) use codes::GpuPoolOp;
 
@@ -362,6 +362,14 @@ pub(crate) fn commit_range(attributes: u32, host: u32, readwrite: bool, at: usiz
 /// A remap of the title's failed after the old pages were taken away: `[at, at + len)` is left
 /// without pages (those of it mapped before the failure are mapped). Counted (`memoutside`) and
 /// told to umem's timeline (`OP_UNVIEW` a2 bit 0; it unviews nothing).
+/// C0 check of umem's books against the ledger and the OS (`OP_C0_CHECK`, one process only):
+/// pages looked at (each disagreement is raised in umem).
+pub(crate) fn c0_check(max: usize) -> u64 {
+    let Some(Some(c)) = CLIENT.get() else { return 0 };
+    let r = call(c, OP_C0_CHECK, &[max as u64]);
+    r.ret.max(0) as u64
+}
+
 pub(crate) fn remap_failed(at: usize, len: usize) {
     super::memoutside::remap_failed(len);
     let Some(Some(c)) = CLIENT.get() else { return };

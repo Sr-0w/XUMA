@@ -1067,6 +1067,9 @@ pub(crate) fn c0_check() {
     if let Err(e) = umem::ledger::lock().check() {
         umem::loud::invariant("C0: the page ledger's own invariants are broken", || e);
     }
+    // umem's books and the OS against the ledger, 4,096 pages (256 MiB) a window, in turn
+    // (remediation step 1d, audit N-1); under this lock no title mapping call is half done.
+    super::umem::c0_check(4096);
 }
 
 /// See [`pages_written`].

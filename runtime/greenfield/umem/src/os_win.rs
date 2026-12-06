@@ -857,6 +857,15 @@ pub(crate) fn is_committed_private(addr: usize, len: u64) -> bool {
     true
 }
 
+/// Whether Windows shows committed memory at `at` (C0 check: a CPU view is committed, a GPU-only
+/// view and an unmapped page are not).
+pub(crate) fn committed(at: usize) -> bool {
+    // SAFETY: plain query of our own address space.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(at as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n != 0 && mbi.State == MEM_COMMIT
+}
+
 pub(crate) fn check_cpu_view_range(addr: usize, len: u64, off: u64) -> Result<()> {
     check_64k_aligned(addr, len, off)?;
     // A view call changes nothing unless it can map every page (C0; test T10): the whole range must be
