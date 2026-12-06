@@ -159,6 +159,8 @@ pub(crate) struct Stats {
     pub bound_missing: u64,
     /// Structures dropped because the title pages of their console structure changed (`forget`).
     pub forgotten: u64,
+    /// (A2) Suspended bottom levels whose pages came back at their address.
+    pub restored: u64,
     /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
     pub compacted: u64,
     pub compacted_saved: u64,
@@ -249,6 +251,12 @@ pub(crate) struct HwRt {
     pub(crate) unresolved_keys: Vec<u64>,
     pub(crate) built_at: HashMap<u64, u32>,
     pub(crate) forgotten_at: HashMap<u64, u32>,
+    /// C9.7 (audit A2: a structure's identity is its pages): the physical pages each bottom level's
+    /// console structure was built in, page by page (None: nothing shown there).
+    pub(crate) built_pages: HashMap<u64, (u64, Vec<Option<umem::ledger::Backing>>)>,
+    /// Bottom levels whose pages changed, out of the instance table but alive: restored when their
+    /// address shows the pages they were built in again, buried when it shows other pages.
+    pub(crate) suspended: HashMap<u64, (Arc<HostAs>, u64)>,
 }
 
 /// A top-level build in flight: once the timeline passes `serial`, its `keeps` (the instance table
@@ -280,13 +288,15 @@ impl HwRt {
             (p, pl)
         };
         let lease_use = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
-        let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, 64 << 20), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
+        // (The device heap's blocks come from arena pieces: at most a quarter of an arena block,
+        // closure E2.)
+        let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, (64 << 20).min(crate::arena::block() / 4)), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
         // Blocks of an arena piece's size at most (closure E2: the renderer gives them from the arena).
         let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, crate::arena::block() / 4);
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), forgotten_at: HashMap::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), forgotten_at: HashMap::default(), built_pages: HashMap::default(), suspended: HashMap::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -422,8 +432,43 @@ impl HwRt {
             self.version += 1;
         }
         self.stats.forgotten += 1;
-        self.bury(serial, a);
+        if top || !self.built_pages.contains_key(&dest) {
+            self.bury(serial, a);
+        } else {
+            // (A2) Its bytes are the pages it was built in: kept until its address shows them again
+            // or shows other pages (`revalidate`).
+            if let Some((old, s)) = self.suspended.insert(dest, (a, serial)) {
+                self.bury(s, old);
+            }
+        }
         top
+    }
+
+    /// (A2) Suspended bottom levels against what their addresses show now (`shown`: the backing of
+    /// each page of the span, as `built_pages`): those whose pages are back return to the map
+    /// (counted), those whose address shows other pages are buried. Returns the dests restored (the
+    /// renderer registers them again).
+    pub(crate) fn revalidate(&mut self, shown: impl Fn(u64, usize) -> Vec<Option<umem::ledger::Backing>>, serial: u64) -> Vec<u64> {
+        let mut back = vec![];
+        let dests: Vec<u64> = self.suspended.keys().copied().collect();
+        for dest in dests {
+            let Some((_, built)) = self.built_pages.get(&dest) else { continue };
+            let now = shown(dest, built.len());
+            if now == *built {
+                let (a, _) = self.suspended.remove(&dest).expect("listed");
+                if let Some(old) = self.map.insert(dest, a) {
+                    self.bury(serial, old);
+                }
+                self.version += 1;
+                self.stats.restored += 1;
+                back.push(dest);
+            } else if now.iter().zip(built).any(|(n, b)| n.is_some() && n != b) {
+                let (a, s) = self.suspended.remove(&dest).expect("listed");
+                self.bury(s.max(serial), a);
+                self.built_pages.remove(&dest);
+            }
+        }
+        back
     }
 
     /// The registration of the console structure at `dest`, and its span.
@@ -642,7 +687,7 @@ impl VulkanBackend {
     /// then allocates without new device memory, so an RT structure never passes the limit while
     /// room exists inside the arena's blocks (vk199/vk200: 256 MiB blocks overran with 2 GB free
     /// inside image blocks).
-    pub(crate) fn hwrt_provision(&mut self) {
+    pub fn hwrt_provision(&mut self) {
         for which in 0..2 {
             loop {
                 let Some(h) = self.hwrt.as_ref() else { return };
@@ -654,7 +699,12 @@ impl VulkanBackend {
                 let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
                 let Ok(buf) = (unsafe { self.d.dev.create_buffer(&vk::BufferCreateInfo::default().size(block).usage(usage), None) }) else { break };
                 let req = unsafe { self.d.dev.get_buffer_memory_requirements(buf) };
-                let piece = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).and_then(|ty| self.arena_memory(ty, req));
+                // The device-local type the buffer allows whose arena blocks have room first (the
+                // images' blocks), else the first device-local one it allows.
+                let local = |i: u32| req.memory_type_bits & (1 << i) != 0 && self.device_local(i);
+                let n = self.d.mem.memory_type_count;
+                let ty = (0..n).filter(|&i| local(i)).max_by_key(|&i| self.arena.free_where(|t| t == i)).or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
+                let piece = ty.and_then(|ty| self.arena_memory(ty, req));
                 let Some((mem, off, piece)) = piece else {
                     unsafe { self.d.dev.destroy_buffer(buf, None) };
                     self.fail("C9: hardware RT heap: no arena piece for a block (its next allocation takes device memory of its own)", || format!("{block} B"));
@@ -675,6 +725,13 @@ impl VulkanBackend {
                 heap.add_block(crate::dev::Buf { buf, mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: block, addr }, piece);
             }
         }
+    }
+
+    /// The hardware-RT device heaps' longest free ranges (structures, scratch), made if needed:
+    /// tests (closure E2). None without hardware RT.
+    pub fn hwrt_heap_room(&mut self) -> Option<(u64, u64)> {
+        let h = self.hwrt_mut()?;
+        Some((h.store.largest_free(), h.heaps[0].largest_free()))
     }
 
     /// Arena pieces of RT heap blocks emptied: their buffers destroyed (the GPU is past them:
@@ -715,6 +772,7 @@ impl VulkanBackend {
         // Each planned and placed in turn: a top level's instance table names the bottom levels
         // placed before it in the same call.
         let mut records = Vec::new();
+        self.hwrt_revalidate();
         for b in bottoms.into_iter().chain(tops) {
             self.hwrt_provision();
             let placed = self.hwrt_plan(b, bias).and_then(|p| self.hwrt_place(p));
@@ -1097,8 +1155,31 @@ impl VulkanBackend {
         // over partly unmapped destinations): pages showing nothing are holes, and a page appearing there
         // later invalidates the structure like any other change.
         let id = self.derived_register(umem::derived::Kind::RtStructure, &[(dest, span)], crate::derived::Owner::RtStructure(dest), true);
+        let pages = shown_pages(dest, ((dest & (umem::ledger::PAGE - 1)) + span).div_ceil(umem::ledger::PAGE) as usize);
         if let Some(h) = self.hwrt.as_mut() {
             h.set_dest_registration(dest, id, span);
+            h.built_pages.insert(dest, (span, pages));
+            // A structure built there again replaces a suspended one.
+            if let Some((old, s)) = h.suspended.remove(&dest) {
+                h.bury(s, old);
+            }
+        }
+    }
+
+    /// (A2) Suspended bottom levels whose pages are back are restored (and registered again) before
+    /// the instance table is made.
+    fn hwrt_revalidate(&mut self) {
+        let serial = self.serial + 1;
+        let back = match self.hwrt.as_mut() {
+            Some(h) if !h.suspended.is_empty() => h.revalidate(shown_pages, serial),
+            _ => return,
+        };
+        for dest in back {
+            let span = self.hwrt.as_ref().and_then(|h| h.built_pages.get(&dest)).map_or(0, |p| p.0);
+            if let Some(h) = self.hwrt.as_mut() {
+                h.dests.remove(&dest);
+            }
+            self.hwrt_dest(dest, span.max(1));
         }
     }
 
@@ -1350,4 +1431,11 @@ mod tests {
         assert_eq!(&b[36..40], &7u32.to_le_bytes());
         assert_eq!(&b[40..48], &8u64.to_le_bytes());
     }
+}
+
+/// (A2) The physical page each of `n` pages from `dest` (page-aligned down) shows now.
+fn shown_pages(dest: u64, n: usize) -> Vec<Option<umem::ledger::Backing>> {
+    let base = dest & !(umem::ledger::PAGE - 1);
+    let l = umem::ledger::lock();
+    (0..n as u64).map(|i| l.shown_at(base + i * umem::ledger::PAGE).map(|(_, p)| p.backing)).collect()
 }

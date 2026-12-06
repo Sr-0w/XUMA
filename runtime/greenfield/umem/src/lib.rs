@@ -1376,7 +1376,7 @@ impl Memory {
             if !st.pools.values().any(|p| p.block == m.block) {
                 // Committed virtual memory leaves the ledger's views (memory-ledger.md 6).
                 let (from, to) = (ms.max(s) as u64, (ms + m.len as usize).min(e) as u64);
-                if let Err(e) = ledger::lock().unmap(from & !(ledger::PAGE - 1), (to - (from & !(ledger::PAGE - 1))).div_ceil(ledger::PAGE) * ledger::PAGE) {
+                if let Err(e) = ledger::lock().unmap_committed(from & !(ledger::PAGE - 1), (to - (from & !(ledger::PAGE - 1))).div_ceil(ledger::PAGE) * ledger::PAGE) {
                     crate::loud::fail("umem: the page ledger refused an unmap of committed memory", || format!("{from:#x}..{to:#x}: {e:?}"));
                 }
             }

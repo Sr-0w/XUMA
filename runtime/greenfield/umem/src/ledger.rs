@@ -91,6 +91,10 @@ pub enum Refusal {
     BackingTaken(Backing),
     /// A mapping over another one still recorded (base, length).
     ExtentOverlap(u64, u64),
+    /// C0 owner check (closure D2): a change asked by the component that does not own the page
+    /// (the title's calls change its physical pages, Pool and Section; umem changes committed memory,
+    /// Chunk). The page number or address named.
+    NotOwner(u64),
 }
 
 #[derive(Default)]
@@ -209,6 +213,14 @@ impl Ledger {
     /// The title frees pages: those shown nowhere are gone, the others wait for their last view.
     /// Returns the backings that became free.
     pub fn free(&mut self, numbers: &[u64]) -> Result<Vec<Backing>, Refusal> {
+        // The title frees its physical pages only (closure D2: committed memory is umem's).
+        if let Some(&bad) = numbers.iter().find(|n| self.pages.get(n).is_some_and(|p| matches!(p.backing, Backing::Chunk(..)))) {
+            return Err(Refusal::NotOwner(bad));
+        }
+        self.free_any(numbers)
+    }
+
+    fn free_any(&mut self, numbers: &[u64]) -> Result<Vec<Backing>, Refusal> {
         if let Some(&bad) = numbers.iter().find(|n| !self.pages.contains_key(n)) {
             return Err(Refusal::UnknownNumber(bad));
         }
@@ -239,6 +251,10 @@ impl Ledger {
         if let Some(&bad) = numbers.iter().find(|&&n| n != 0 && !self.pages.get(&n).is_some_and(|p| p.state == State::Owned)) {
             return Err(Refusal::UnknownNumber(bad));
         }
+        // The title maps its physical pages only (closure D2).
+        if let Some(&bad) = numbers.iter().find(|&&n| n != 0 && self.pages.get(&n).is_some_and(|p| matches!(p.backing, Backing::Chunk(..)))) {
+            return Err(Refusal::NotOwner(bad));
+        }
         let mut gone = Vec::new();
         for (i, &n) in numbers.iter().enumerate() {
             let addr = at + i as u64 * PAGE;
@@ -264,12 +280,30 @@ impl Ledger {
         }
         let mut gone = Vec::new();
         let addrs: Vec<u64> = self.at.range(at..at + len.div_ceil(PAGE) * PAGE).map(|(&a, _)| a).collect();
+        // The title's unmap takes its physical pages only; committed memory is umem's
+        // (`unmap_committed`): closure D2.
+        if let Some(&bad) = addrs.iter().find(|a| self.at.get(a).and_then(|n| self.pages.get(n)).is_some_and(|p| matches!(p.backing, Backing::Chunk(..)))) {
+            return Err(Refusal::NotOwner(bad));
+        }
         for a in addrs {
             if let Some(b) = self.hide(a) {
                 gone.push(b);
             }
         }
         Ok(gone)
+    }
+
+    /// umem's decommit or release of committed memory: `[at, at + len)` shows nothing any more; only
+    /// committed pages may be there (closure D2: a view of a title page is refused, nothing changes).
+    pub fn unmap_committed(&mut self, at: u64, len: u64) -> Result<Vec<Backing>, Refusal> {
+        if at % PAGE != 0 {
+            return Err(Refusal::Unaligned(at));
+        }
+        let addrs: Vec<u64> = self.at.range(at..at + len.div_ceil(PAGE) * PAGE).map(|(&a, _)| a).collect();
+        if let Some(&bad) = addrs.iter().find(|a| self.at.get(a).and_then(|n| self.pages.get(n)).is_some_and(|p| !matches!(p.backing, Backing::Chunk(..)))) {
+            return Err(Refusal::NotOwner(bad));
+        }
+        Ok(addrs.into_iter().filter_map(|a| self.hide(a)).collect())
     }
 
     fn hide(&mut self, addr: u64) -> Option<Backing> {
@@ -350,6 +384,13 @@ impl Ledger {
     /// A page of committed virtual memory shown at `at` (memory-ledger.md 6): made the first time its
     /// backing is shown, with an internal number; shown at one more address when it is already known.
     pub fn show_committed(&mut self, at: u64, backing: Backing) -> Result<Vec<Backing>, Refusal> {
+        // Committed memory only (closure D2); and over no view of the title's pages.
+        if !matches!(backing, Backing::Chunk(..)) {
+            return Err(Refusal::NotOwner(at));
+        }
+        if self.at.get(&at).and_then(|n| self.pages.get(n)).is_some_and(|p| !matches!(p.backing, Backing::Chunk(..))) {
+            return Err(Refusal::NotOwner(at));
+        }
         if !self.by_backing.contains_key(&backing) {
             let number = self.next_internal;
             self.next_internal += FRAMES;
@@ -362,8 +403,8 @@ impl Ledger {
     /// The committed memory behind these backings is given back (a decommit or release): pages shown
     /// nowhere go, the others when their last view goes.
     pub fn free_committed(&mut self, backings: &[Backing]) -> Vec<Backing> {
-        let numbers: Vec<u64> = backings.iter().filter_map(|b| self.by_backing.get(b).copied()).collect();
-        self.free(&numbers).unwrap_or_default()
+        let numbers: Vec<u64> = backings.iter().filter(|b| matches!(b, Backing::Chunk(..))).filter_map(|b| self.by_backing.get(b).copied()).collect();
+        self.free_any(&numbers).unwrap_or_default()
     }
 
     /// The page number of a backing.
@@ -626,8 +667,9 @@ mod tests {
         assert!(n >= NUMBER_LIMIT, "an internal number, never one of the title's");
         assert_eq!(p.views, vec![0x40_0000_0000, 0x50_0000_0000]);
         assert!(l.free_committed(&[b]).is_empty(), "still shown: freed when its last view goes");
-        l.unmap(0x40_0000_0000, PAGE).unwrap();
-        assert_eq!(l.unmap(0x50_0000_0000, PAGE).unwrap(), vec![b]);
+        // (Committed memory leaves through umem's call: closure D2.)
+        l.unmap_committed(0x40_0000_0000, PAGE).unwrap();
+        assert_eq!(l.unmap_committed(0x50_0000_0000, PAGE).unwrap(), vec![b]);
         assert!(l.is_empty());
         l.check().unwrap();
     }
@@ -761,5 +803,28 @@ mod tests {
         l.show_extent(a, &[pool(0), pool(1)]).unwrap();
         l.unmap(a + PAGE, PAGE).unwrap();
         assert!(l.check().is_err());
+    }
+
+    /// C0 owner check (closure D2): the title's calls change its physical pages only, umem's
+    /// committed-memory calls committed pages only; a refusal changes nothing.
+    #[test]
+    fn each_kind_of_page_is_changed_by_its_owner_only() {
+        let mut l = Ledger::new();
+        let title = l.allocate(1, |_| Backing::Pool(0)).unwrap();
+        l.map(0x10_0000_0000, &[title]).unwrap();
+        l.show_committed(0x20_0000_0000, Backing::Chunk(1, 0)).unwrap();
+        let committed = l.number_of(Backing::Chunk(1, 0)).unwrap();
+        let before = l.seq();
+        assert_eq!(l.free(&[committed]), Err(Refusal::NotOwner(committed)), "the title freed committed memory");
+        assert_eq!(l.map(0x10_0001_0000, &[committed]), Err(Refusal::NotOwner(committed)), "the title mapped committed memory");
+        assert_eq!(l.unmap_committed(0x10_0000_0000, PAGE), Err(Refusal::NotOwner(0x10_0000_0000)), "umem's unmap took a view of a title page");
+        assert_eq!(l.unmap(0x20_0000_0000, PAGE), Err(Refusal::NotOwner(0x20_0000_0000)), "the title's unmap took committed memory");
+        assert_eq!(l.show_committed(0x10_0000_0000, Backing::Chunk(1, PAGE)), Err(Refusal::NotOwner(0x10_0000_0000)), "committed memory shown over a title page");
+        assert_eq!(l.show_committed(0x30_0000_0000, Backing::Pool(PAGE)), Err(Refusal::NotOwner(0x30_0000_0000)), "a title backing shown as committed memory");
+        assert_eq!(l.seq(), before, "a refused change recorded a transition");
+        assert!(l.shown_at(0x10_0000_0000).is_some() && l.shown_at(0x20_0000_0000).is_some());
+        // The owners' own calls go through.
+        l.unmap_committed(0x20_0000_0000, PAGE).unwrap();
+        l.free(&[title]).unwrap();
     }
 }

@@ -419,6 +419,9 @@ fn rig() -> Rig {
     // Image arena blocks of 4 MiB (the renderer's own switch; 256 MiB in a run): the budget tests
     // fill and empty whole blocks with a few megabytes of textures.
     unsafe { std::env::set_var("VKB_ARENA_BLOCK_MB", "4") };
+    // The device as the game makes it with hardware RT (`BOXON_HW_RT=1`, umem reads it once): the
+    // RT heaps exist for the tests that need them (closure E2).
+    unsafe { std::env::set_var("BOXON_HW_RT", "1") };
     // The device as the renderer needs it (descriptor buffers and the rest: `full_features`).
     let cfg = Config { chunk_size: 16 * MIB, vram_headroom: 256 * MIB, full_features: true, log: Arc::new(|s| println!("    [log] {s}")), ..Default::default() };
     let mem = Arc::new(Memory::new(cfg).expect("Memory::new"));
@@ -1910,6 +1913,54 @@ fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
 /// earlier frames. The next textures the title shows, within one frame, need a new image block:
 /// the reclaimer must evict, wait for the GPU to pass the evicted images, free them, and the
 /// allocation must then succeed within the limit, with every slot showing its texture.
+/// P1-11 / closure E2: at the VRAM limit, with room inside the image arena's blocks, the hardware-RT
+/// heaps (structures, scratch) get their blocks from arena pieces: no new device memory, no
+/// overrun. (vk199/vk200: RT structure blocks of 256 MiB overran with 2 GB free inside image
+/// blocks.)
+#[test]
+fn e2_rt_heaps_take_arena_room_at_the_limit_without_an_overrun() {
+    let mut r = live_rig();
+    let w = window_low(64 * MIB);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(w, 0);
+    let out = w + 8 * MIB as usize;
+    title.map(out, 1);
+    fill_words(w, 2 * IMG_WORDS, 0x5100_0000);
+    const TEX: u64 = 0x1301;
+    const OUT: u64 = 0x2301;
+    r.buffer(OUT, out, PAGE);
+    // Two layers: a copy (an image in the arena), as the game's texture copies.
+    r.texture_layers(TEX, w, 0, 2);
+    // One image in a fresh arena block (its first use makes it): the rest of the block is room for
+    // pieces.
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    if r.be().hwrt_heap_room().is_none() {
+        title.end();
+        r.end();
+        println!("no hardware RT on this device: nothing to show");
+        return;
+    }
+    let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+    let held = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, Some(held));
+    let before = books.report();
+    println!("  before: {}
+  {before}", r.be().mem_report());
+    r.be().hwrt_provision();
+    let room = r.be().hwrt_heap_room();
+    let after = books.report();
+    let held_after = books.held_on(Kind::Vram);
+    books.set_cap(Kind::Vram, None);
+    drop(books);
+    title.end();
+    r.end();
+    let block = vkback::arena::block() / 4;
+    assert_eq!(after.overruns, before.overruns, "E2: provisioning the RT heaps at the limit passed it (rule 32)");
+    assert!(held_after <= held, "E2: the RT heaps took new device memory at the limit ({held} -> {held_after})");
+    assert!(room.is_some_and(|(s, t)| s >= block && t >= block), "E2: the RT heaps have no block of room from the arena ({room:?}, block {block})");
+}
+
 /// P1-11: memory made ahead of its use (the image arena's next block) is a prediction, not a need:
 /// at the limit it is not made, books nothing and is no overrun. (The at-limit test below failed
 /// in the full suite when the arena's maker thread made its spare block at the limit: an overrun
