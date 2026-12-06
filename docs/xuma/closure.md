@@ -46,7 +46,8 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 
 | Item | What | Test | State |
 |---|---|---|---|
-| E1 | One enforcing authority: every device allocation within the limit or reclaimed for; device room kept for allocators without a reclaimer (d9a3c02e) | p1_11 tests; vk200: overruns 0 | validating |
+| E1 | One enforcing authority: every device allocation within the limit or reclaimed for; device room kept for allocators without a reclaimer (d9a3c02e) | p1_11 tests; vk200: overruns 0 | partial: vk200 still 5 overruns (RT structure block, RT scratch, upload) |
+| E2 | One device-memory suballocator for images **and** buffers (RT structures, RT scratch, upload rings): their memory comes from the arena's blocks (memory allocated with device addresses), so the room the reclaimer makes inside blocks serves every consumer. Cause: fragmentation; vk200 had 2 GB free inside image blocks while a 256 MiB RT block found no device room (a block with one shown image cannot go back to the device) | memory_contracts: at the limit with fragmented image blocks, an RT structure and a scratch range are made without an overrun | open |
 
 ## Group DS (after A-E)
 
