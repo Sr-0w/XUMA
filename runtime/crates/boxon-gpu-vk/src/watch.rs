@@ -1825,7 +1825,10 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    live_note_exact(at, len);
+    // Reported here too although the bytes may not be there yet (some callers tell before the
+    // write, some after): every writer that calls this also reports when its bytes are there
+    // (files.rs, dstorage.rs `work`), and a report without new bytes only costs a fill.
+    live_wrote(at, len);
     // A placed texture there changes with no descriptor written.
 }
 
@@ -1922,8 +1925,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
-    // vkback refills what it took from there, whatever the D3D12 path does.
-    live_note_exact(at, len);
+    // Contract C8.2: the bytes are there; every object made from them is told.
+    live_wrote(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2186,8 +2189,10 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    // What vkback filled from there is stale.
-    live_note_exact(at, len);
+    // (No write is reported: what the address shows is an identity change, which the derived
+    // registry learns from the ledger's transitions, at this address only. Until 2026-12-06 it
+    // was also sent as an exact write, which reached every other view of the pages and filled
+    // GPU-written copies there again from title memory: audit P1-3, contract C8.1.)
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -2197,8 +2202,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    // What vkback filled from there is stale.
-    live_note_exact(at, len);
+    // (An identity change, not a write: see `title_memory_remapped`.)
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -2317,8 +2321,8 @@ pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
-use live::{live_note, live_note_exact, live_reopen};
-pub(crate) use live::{live_guard, live_take_exact, live_take_written};
+use live::{live_note, live_reopen, live_wrote};
+pub(crate) use live::{live_guard, live_take_written};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
@@ -2470,6 +2474,39 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Audit P1-3 (contract C8.1, docs/xuma/one-write-path.md): a mapping change is an identity
+    /// change, which the derived registry learns from the ledger; it is not reported as a write,
+    /// neither in the guards' notes nor to the registry. A writer that knows its bytes is
+    /// reported to the registry, by those bytes, where it writes. Before the fix the map and unmap
+    /// hooks noted their whole range as written byte for byte.
+    #[test]
+    fn a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes() {
+        // SAFETY: a fresh allocation of two blocks, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let other = p + BLOCK;
+        // vkback guards the first block: the live notes are on from here.
+        live_guard(&[(p as u64, BLOCK as u64)]);
+        let _ = live_take_written();
+        let made = umem::derived::register_over_holes(umem::derived::Kind::TextureCopy, &[(other as u64, BLOCK as u64)]);
+        let version = |id| {
+            umem::derived::advance(umem::ledger::stream_position());
+            umem::derived::content_version(id)
+        };
+        title_memory_remapped(other, BLOCK);
+        title_memory_unmapping(other, BLOCK);
+        let noted = live_take_written();
+        assert!(noted.iter().all(|&(s, e)| e <= other || s >= other + BLOCK), "a mapping change was noted as a write: {noted:x?}");
+        assert_eq!(version(made), Some(0), "a mapping change was reported to the registry as a write");
+        title_memory_written(other + 16, 32, false);
+        assert_eq!(version(made), Some(1), "a write whose bytes are known was not reported to the registry");
+        umem::derived::unregister(made);
+        live_guard(&[(p as u64, BLOCK as u64 | 1 << 63)]);
+        title_memory_freed(p, 2 * BLOCK);
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

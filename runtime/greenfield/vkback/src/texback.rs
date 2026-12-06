@@ -66,6 +66,8 @@ struct Job {
 pub(crate) struct TexBack {
     /// Slots holding an unordered view of a texture of the kinds: slot index -> image id.
     slots: fx::FxMap<u32, u64>,
+    /// Slots holding an unordered view of any texture: slot index -> image id.
+    unordered: fx::FxMap<u32, u64>,
     /// Textures the list being recorded wrote (in first-use order).
     written: Vec<u64>,
     jobs: HashMap<u64, Job>,
@@ -91,6 +93,11 @@ pub(crate) fn wanted(d: &ResourceDesc) -> bool {
 }
 
 impl TexBack {
+    /// Whether an unordered slot shows texture `id` now.
+    pub(crate) fn unordered_shows(&self, id: u64) -> bool {
+        self.unordered.values().any(|v| *v == id)
+    }
+
     pub(crate) fn slots_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -105,6 +112,18 @@ impl VulkanBackend {
     /// Slot `index` is written: from now on it shows image `uav` through an unordered view (`None`:
     /// anything else).
     pub(crate) fn texback_slot(&mut self, index: u32, uav: Option<u64>) {
+        // The authority of copies without a read hook (texwatch.rs): an unordered slot shows it.
+        match uav {
+            Some(id) => {
+                self.texback.unordered.insert(index, id);
+                self.texw.unordered_slot_shows(id);
+            }
+            None => {
+                if !self.texback.unordered.is_empty() {
+                    self.texback.unordered.remove(&index);
+                }
+            }
+        }
         // A linear texture bound in place over its title memory (`make_linear_in_place`: neither
         // its own memory nor the arena's) needs no pass: shaders write the title's bytes.
         let copied = |b: &Self, i: &Img| i.mem != vk::DeviceMemory::null() || b.arena_of.contains_key(&i.image);
@@ -127,6 +146,11 @@ impl VulkanBackend {
         if let Some(&id) = self.texback.slots.get(&index) {
             if !self.texback.written.contains(&id) {
                 self.texback.written.push(id);
+                // The list may store through the slot: the copy is ahead of its title memory until
+                // its write-back at the end of the list (docs/xuma/one-write-path.md section 4). (A
+                // fill owed to it was recorded ahead of this Execute's lists: `derived_reach`
+                // forces the fills of copies with a GPU-written description.)
+                self.texw.gpu_writes(id);
             }
         }
     }
@@ -134,6 +158,7 @@ impl VulkanBackend {
     /// Texture `id` is destroyed: its job goes once the GPU is past it.
     pub(crate) fn texback_gone(&mut self, id: u64) {
         self.texback.slots.retain(|_, v| *v != id);
+        self.texback.unordered.retain(|_, v| *v != id);
         self.texback.written.retain(|v| *v != id);
         self.texback_drop_job(id);
     }
@@ -174,6 +199,8 @@ impl VulkanBackend {
         let wrote: Vec<(u64, u64, u64)> = ready.iter().map(|id| (self.texback.jobs[id].title, self.texback.jobs[id].dst.1, *id)).collect();
         for (address, len, id) in wrote {
             self.derived_gpu_wrote(address, len, Some(id));
+            // From the end of this list on, title memory is what the copy holds.
+            self.texw.synced_by_write_back(id);
         }
         self.end_pass(cb);
         let (pipe, layout) = self.detile;
@@ -216,8 +243,7 @@ impl VulkanBackend {
     /// The job of texture `id`, made or brought up to date. False, noted, when it cannot be made.
     fn texback_job(&mut self, id: u64) -> bool {
         let Some(img) = self.images.get(&id).copied() else { return false };
-        // The texture's key: `tex_keys` forgets a texture a copy wrote (`gpu_wrote`), as the ocean's
-        // height map is (b1: written every frame, no key left), so from the placed key or the object.
+        // The texture's key, from the placed key or the object.
         let key = self.tex_key_of(id);
         let info = match self.fill_info.get(&id) {
             Some(i) => Some((**i).clone()),

@@ -509,13 +509,11 @@ impl Live {
 
     fn event_inner(&mut self, e: Event<'_>) {
         if e.kind == vicrec::event::WRITTEN {
-            let all = crate::texwatch::parse_written_flagged(e.payload);
-            let plain: Vec<(u64, u64)> = all.iter().filter(|r| !r.2).map(|r| (r.0, r.1)).collect();
-            let exact: Vec<(u64, u64)> = all.iter().filter(|r| r.2).map(|r| (r.0, r.1)).collect();
-            self.be.title_written(&plain);
-            if !exact.is_empty() {
-                self.be.title_written_exact(&exact);
-            }
+            // The page guards' notes (one write path, docs/xuma/one-write-path.md): the position
+            // of the event the batch leads is the renderer's from here on, so that the registry
+            // resolves and orders them there.
+            self.be.tick(e.seq);
+            self.be.title_written(&crate::texwatch::parse_written(e.payload));
             return;
         }
         match e.parse() {

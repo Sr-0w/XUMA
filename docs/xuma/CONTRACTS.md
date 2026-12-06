@@ -150,22 +150,40 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   `a_late_write_through_an_alias_or_a_page_list_reaches_the_copy`,
   `a_gpu_write_into_title_memory_reaches_the_copy_made_from_it`,
   `a_refused_fill_follows_the_arrival_of_its_page`,
-  `t6_behind_the_title_no_image_is_bound_over_pages_of_a_later_position`.
+  `t6_behind_the_title_no_image_is_bound_over_pages_of_a_later_position`, and the tests of
+  one-write-path.md section 9 (one per audit finding P0-3, P1-1 to P1-5).
   Run time, never silent (4): `derived_check_stale_uses`, after the refills of each Execute and
   after a copy's own forced refill: a copy a descriptor shows, or the source of a copy being
   recorded, still behind a reported write is the rule-32 error "derived: a texture copy used while
   behind a reported write of its bytes" (an abort under `VKB_STRICT=1`). No synthetic test makes
   it fire yet (every path the tests can drive fills the copy first).
-* **Writers that report today**: DirectStorage (address and page-list destinations, at the write);
-  the event stream's exact notes (kernel reads; `title_written_exact`, one path with the others
-  since 2026-12-06: the texture watch no longer matches them itself); the renderer's own writes at
-  the event being handled: buffer copies into title memory, labels, texture read-backs, write-backs
-  of GPU-written copies (the written texture's own copy is not told), exact-home write-backs.
+* **Writers that report today** (one write path, 2026-12-06: [one-write-path.md](one-write-path.md)
+  section 2; `umem::derived::Writer`): DirectStorage (address and page-list destinations, when the
+  request has run, whatever its result); kernel reads (`ReadFile`, `fread`: when the call
+  returned); the HLE's other writes (`kernel_will_write`, `title_memory_written`); the title's CPU
+  stores as the page guards see them (by 64 KiB block, through the event stream, reported at the
+  event the batch leads and resolved with the views of that position); the renderer's own writes
+  at the event being handled: buffer copies into title memory, labels, texture read-backs,
+  write-backs of GPU-written copies (the written texture's own copy is not told), exact-home
+  write-backs. A mapping change is not a write and is no longer sent as one. Reported writes are
+  applied when the owner reaches their own position, whatever transition was recorded before them.
+* **GPU-written copies** (C8.7 made precise, one-write-path.md section 4): each watched copy is
+  either what its title memory holds or *ahead* of it (the GPU wrote it since the two were last
+  made equal by a fill or a write-back). Not ahead: every reported write, by guard block included,
+  is applied by a fill. Ahead: an exact title write or a page change owes a fill; a store by block
+  cannot be merged and is the rule-32 error "derived: a CPU store reported by page over a texture
+  copy that holds GPU writes not in title memory"; a write by our own GPU work is left (counted).
+  A copy the GPU wrote stays watched (no unsubscription).
 * **Gaps (today)**: stores by the title's shaders through unordered buffer views are not reported:
   the renderer knows the view's range at the slot write, not which op stores through it (direct
   descriptors: slot reads are left out), and reporting a whole view at every op would refill every
   copy under it every frame; needed: the ops' unordered slots from the translator's reflection.
-  The guards report 64 KiB blocks and still go through `title_written` (budgeted, by page).
+  The guards report 64 KiB blocks: a store over a copy that is ahead of its title memory is an
+  error, not a merge (what makes it exact, synchronisation on access, is designed in
+  one-write-path.md 4.3, not built); a store that races a write-back is not detected; the
+  written-back kinds are still a table. A store between a fill and the arming of its guard is not
+  seen (one-write-path.md 8). Overlapped kernel reads have no completion report (a rule-32 error
+  when they are over derived memory).
   Unledgered memory (commit regions) is matched by address only, so a write through an alias of it
   is not seen (request 3 of memory-derived.md). The descriptor republication of a dropped placed
   texture (`retry_slots`) has no synthetic test.
