@@ -30,6 +30,7 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 | C3 (C9-4, P1-D) | Clamp prologue kept only when no op of the epoch can write the indirect record (writer sets), else the clamp at its op | memory_contracts: dispatch stores args through a table view, indirect draw | code: a clamp after any op that may store (since the prologue opened) is put at its own op; staged-copy case rule-32 |
 | C4 (C9-4, P1-E) | Exact homes, depth twins, write-back kinds kept by content version and writer sets, not by table-read hooks | memory_contracts: indexed exact home after a CPU write | exact homes: a stale home (registry, list start) is copied before the next op without a hook (unit test); GPU stores of other ops into those bytes need store destinations (C2 refinement); twins and write-back kinds open |
 | C5 (C9-4, P1-A) | Fill placed at its consumer when a GPU write of its source is in the batch write set (the buffer-copy case already holds: guard test) | guard test + shader-store variant after C2 | open |
+| C9-1 | Console descriptor semantics | vk196: 343 of 33.6 M table-slot reads had other words at the Execute than at the call's recording: record-time capture is faithful; C9.4 fixed in CONTRACTS.md | **closed** |
 | C6 (C9-10) | Descriptor content at queue positions: serial recording done (d9a3c02e, test); parallel recording carries call positions (pass H, disabled until then) | c9_a_slot_changed_inside_an_execute... | serial done |
 
 ## Group D: C0 authority checks (remediation steps 1c, 5)

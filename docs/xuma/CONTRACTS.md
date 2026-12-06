@@ -238,13 +238,12 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
      raw copy, by-address load, RT input) reads the authority, through a view of it or a copy made
      from it at 2's position; a copy ahead of its title memory is never refilled or replaced from
      title memory (audit A1); otherwise the access is a rule-32 error.
-  4. *Descriptors.* An op executes with the descriptor content the console would show it at its
-     queue position. **Open (lead review 2026-12-06):** the console reads the heap at execution,
-     so CPU slot writes made before a submission are seen by every op of it (the slot store's one
-     update per submission matches that), while the audit's P1-C reads "each op with its own
-     record-time words". Which one holds, including for GPU-side descriptor copies and for slots
-     rewritten while the submission is held behind a wait, is established (Ghidra on the title's
-     heap writes, the PE side's per-call capture) before this invariant is fixed.
+  4. *Descriptors.* An op executes with the descriptor content of its own queue position: the title
+     slot words its call read when the title recorded it (the PE side captures them per call; vk196
+     measured 343 of 33.6 M reads whose words differed at the Execute: the capture is the console's
+     content), translated into Vulkan bytes at that position. A slot whose bytes change after ops of
+     the submission were recorded takes effect at a slot scope behind them (C9-10, serial recording;
+     parallel recording is not C9-conformant until it carries call positions).
   5. *Writers are known.* For every program, the destinations it can store to (unordered slots by
      table or index, root views, by-address roots) come from the translator's reflection (C7) and
      are the op's writer set; an op whose set is unknown counts as writing every source it could
