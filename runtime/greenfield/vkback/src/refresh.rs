@@ -158,6 +158,10 @@ impl VulkanBackend {
             }
             let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
                 umem::texpath::put(id, umem::texpath::Put::Unwatched);
+                // No image or no key to fill it from title memory: it leaves the watch, and no fill
+                // can be owed any more (C8.6). vk170: one copy that left the watch this way kept its
+                // owed mark and raised the stale-use error at its next use.
+                self.derived_fill_not_owed(id);
                 self.texw.remove(id);
                 continue;
             };
