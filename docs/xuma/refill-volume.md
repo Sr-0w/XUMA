@@ -139,3 +139,71 @@ by mistake); boxon-gpu-vk watch tests 27 passed; boxon-hle `a_kernel_read_is_rep
 bytes_are_there` passed (the count read is what is reported). No game run was made with the
 branch: the instrument's numbers, the cause of the volume and the cost of the synchronisation on
 CPU access all wait for the run of section 6.
+
+## 8. vk179: what the instrument found, and the two fixes (2026-12-06)
+
+vk179 (the merged branch, 375 s of play): 72 GB refilled.
+
+| Cause | Owed ahead of the lists | Inside the budget |
+|---|---|---|
+| our GPU wrote its title memory | 3,921 fills, 41.7 GB | 0 |
+| guard report inside its bytes | 635, 1.7 GB | 15,990, 13.3 GB |
+| retry or first fill | 85,452, 7.0 GB | 142, 0.1 GB |
+| pages changed | 6,270, 4.5 GB | 5 |
+| guard report reaching outside | 4,095, 0.15 GB | 266,869, 2.4 GB |
+| exact write, part | 1,578, 0.5 GB | 0 |
+| open to CPU stores | 4,558, 0.5 GB | 0 |
+| exact write, whole | 6,777, 0.09 GB | |
+
+**Cause 1: one texture is 40 GB of it.** `0x1e31fa3dd90`, 3840x2160 format 26, a render target
+(flags 0x300001) at 0x435cf0000+0x1fe0000: 1,269 fills, all for "our GPU wrote its title memory".
+It is a copy with a GPU-written description that is **not ahead**: the GPU has not written it
+through its own object since its fill (a target bound, cleared or copied into makes a copy
+ahead, and a copy ahead ignores these reports). So nothing renders to it, and something else
+written by the title's lists lives in the same memory. Step 3 made two changes that meet here:
+a copy that is not ahead is told of our GPU's writes into its memory (before, every GPU-written
+texture ignored them), and a copy with a GPU-written description was filled **ahead of the next
+lists whether or not anything shows it**. The second is the defect: C8.4 owes the fill before the
+first work that uses the copy, and "one nothing names: when it is named".
+
+Fix: the fill owed by a reported write is recorded ahead of the next lists only for a copy a slot
+shows. For any other it stays owed and is made at the copy's next use: when a slot names it, when
+a copy reads it (`used_now`), or just before the GPU writes it (`gpu_wrote` records an owed fill
+first, whatever the copy's authority, so that the write lands over it in order). One fill then
+stands for every write since the last use. Test:
+`gpu_writes_into_the_memory_of_an_unused_gpu_written_copy_fill_it_once_at_its_next_use` (three GPU
+writes into the memory of an unused target: no fill; then a list reads it: one fill, the last
+bytes). Not run against the code before the fix; by reading, that code filled at each write.
+
+**Which writer, and what if a slot shows the texture.** The log does not say which of our writers
+it is, and whether a slot shows this target. Both are now in the `refilled most` lines: "a slot
+shows it", and for copies told of GPU writes the count, the last range and the smallest and
+largest length (a label is 4 or 8 bytes; a copy or a read-back its length). If the next run shows
+this texture named and still filled at each write, the write is small against 32 MB and the
+answer is a fill of the written range only (section 4, not built); bringing the copy up to date
+from the GPU object the bytes came from costs the same blit as the fill from the title window
+(that fill is already a GPU copy, not a trip through the CPU) and saves nothing by itself.
+
+**Cause 2: the cost of slot reads at Execute** (the first 92 windows: vk172 53 s, vk174 122 s,
+vk179 78 s). Two things in step 3 ran in the slot path:
+* forced refills made from inside slot processing for copies told several times of one write
+  (removed by the single report of section 4: 122 s to 78 s);
+* `texback_slot`, called for **every** slot written (hundreds of thousands a frame), did a map
+  insertion for each unordered texture view and a map removal for every other slot, to know which
+  unordered copies a slot shows (the authority of copies without a read hook). Fix: one bit per
+  slot (`SlotBits`); the map is touched only when a slot's state changes.
+Whether the bit accounts for the remaining 25 s is for the run to say: the profile line "live:
+slot_reads at Execute (index slots)" against vk172's.
+
+The other large rows are not step 3's: "guard report inside its bytes" (13.3 GB budgeted) is
+textures the title's CPU writes continuously (for instance a 1280x720 format 61 texture filled 809
+times); they were refilled before step 3 too. They are whole-texture fills for stores that may be
+partial: the partial fill of section 4 is what makes them proportional.
+
+Results of the branch with these two fixes (no game run in progress): boxon builds; vkback lib 192
+passed; `memory_contracts` 19 passed, 1 ignored.
+
+Validation run: the scene of vk179 with `XUMA_TEXPATH=1`. Compare with vk172 and vk179: the
+`refills by cause` line (the GPU-write row should fall to a few fills), the `refilled most` lines
+(this texture: named or not, the writer's lengths), `refreshed N (M MB)` per window, the
+slot-read profile line over the first 92 windows, windows under 5 fps, frame time P50/P95/P99.
