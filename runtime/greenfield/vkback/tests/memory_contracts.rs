@@ -870,15 +870,10 @@ fn a_gpu_written_copy_keeps_its_state_until_the_title_writes_its_memory() {
     assert_eq!(exact.0, 0, "C8: an exact write of its memory by the title's side did not reach the GPU-written copy ({exact:x?})");
 }
 
-/// OPEN (docs/xuma/texture-latency.md 10): a copy made while nothing is at its address, whose page
-/// then arrives with its bytes, is filled by the first submission after the map, with no present
-/// between (since M4/C8 a page that arrives brings its fill at once). The fill reads the page
-/// through the title window and gets zeros: all of them for an ordinary copy, a varying part for a
-/// GPU-written one. With a present and one more Execute between the map and the fill the same
-/// tests read the page's bytes (`a_refused_fill_follows_the_arrival_of_its_page`). What it points
-/// at: the sparse bind of a newly mapped address is not ordered before the submission that reads
-/// it (umem binds: "a pure bind of an unmapped address takes effect at once"). `flags`: 4 a
-/// GPU-written copy (forced fill at the first Execute), 0 an ordinary one (filled when read).
+/// A copy made while nothing is at its address, whose page then arrives with its bytes, read by
+/// the first list after the map with no present between (docs/xuma/texture-latency.md 11): the
+/// streaming case. `flags`: 4 a GPU-written copy (its fill is forced at the first Execute after
+/// the map), 0 an ordinary one (its fill is owed and made when the list's copy names it).
 fn first_fill_right_after_the_map(flags: u32, tag: u32) -> (usize, Option<(usize, u32)>) {
     let mut r = rig();
     let w = window_low(64 * MIB);
@@ -901,14 +896,13 @@ fn first_fill_right_after_the_map(flags: u32, tag: u32) -> (usize, Option<(usize
 }
 
 #[test]
-#[ignore = "open defect, reproduced here: the first fill of a GPU-written copy right after its page is mapped reads back partly zero (896 to 1376 of 4096 words, varying). See docs/xuma/texture-latency.md 10"]
+#[ignore = "open defect, reproduced here and not explained: the first fill of a GPU-written copy after its page arrives reads back partly zero (896 to 1728 of 4096 words, varying), also with every bind waited for and with the pending clear ordered before the fill; a later fill of the same copy is whole. See docs/xuma/texture-latency.md 11"]
 fn a_gpu_written_copy_starts_from_its_title_memory() {
     let (n, first) = first_fill_right_after_the_map(4, 0x8500_0000);
     assert_eq!(n, 0, "C1/C3: a GPU-written copy filled when its page arrived does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?})");
 }
 
 #[test]
-#[ignore = "open defect, reproduced here: the fill made by the first submission after the map reads zeros through the title window (4096 of 4096 words). See docs/xuma/texture-latency.md 10"]
 fn an_ordinary_copy_filled_right_after_the_map_holds_its_page() {
     let (n, first) = first_fill_right_after_the_map(0, 0x8600_0000);
     assert_eq!(n, 0, "C3: a copy filled at the first use after its page arrived does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?})");

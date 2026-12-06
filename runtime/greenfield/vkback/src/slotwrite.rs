@@ -1060,6 +1060,12 @@ impl VulkanBackend {
         }
         if let Some(id) = new {
             umem::texpath::published(id);
+            // A descriptor shows it from now on: an owed fill (C8.4) is made ahead of this
+            // Execute's lists (`refresh_dirty` follows the slot writes).
+            if self.derived_fill_owed(id) {
+                self.texw.dirty.insert(id);
+                self.texw.forced.insert(id);
+            }
         }
         let old = self.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
         if old != 0 {
