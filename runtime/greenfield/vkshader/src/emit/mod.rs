@@ -142,6 +142,7 @@ pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, TLAS_KEYS, TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash,
     TITLE_ADDRESS_BITS, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, direct_desc, USER_HEAP_BASE, VIEWS_AT, VIEW_ENTRIES, VIRT_SLOTS, VIEW_TAG_WORD,
+    MATTRACK_SAMPLED_AT, MATTRACK_SAMPLED_BYTES, MATTRACK_WATCH_AT, PAGE_USAGE_AT, PAGE_USAGE_BYTES, PAGE_WRITER_BYTES, mattrack_spv,
 };
 
 /// The loop limit without an override: 2^20.
@@ -505,6 +506,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(u8::from(early_depth()));
+    // The material tracker's level 3 (`XUMA_MATTRACK_SPV`): not a `BOXON_*` switch, so not in the
+    // build's list.
+    out.push(shader::mattrack_spv());
     out
 }
 

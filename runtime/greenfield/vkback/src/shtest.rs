@@ -42,11 +42,11 @@ pub const TITLE_WINDOW: u64 = 16 << 20;
 /// The heap slot the host word `USER_MEMORY_BASE` (0x100) names: the past-the-window counter sits
 /// at `MEM_BASE + FLAT_PAST` (far above any test's views, below the raw twins).
 pub const MEM_BASE: u32 = 1 << 20;
-/// Bytes of the past-the-window buffer (the count, the per-shader table and the page bitmaps).
+/// Bytes of the past-the-window buffer (the count, the per-shader table, the page bitmaps, the
+/// last writers and the material tracker's level-3 watch and bitmap), as a run's (`flatviews.rs`).
 const PAST_BYTES: u64 = {
-    use boxon_vkshader::emit::{FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, TITLE_ADDRESS_BITS};
-    // (vkshader `PAGE_USAGE_AT` and two bitmaps of `PAGE_USAGE_BYTES`, reads and stores)
-    (FLAT_PAST_TABLE + FLAT_PAST_ENTRIES * 16) as u64 + 2 * (1u64 << (TITLE_ADDRESS_BITS - 16 - 3))
+    use boxon_vkshader::emit::{MATTRACK_SAMPLED_AT, MATTRACK_SAMPLED_BYTES};
+    (MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES) as u64
 };
 /// Where buffer views live in the title window: a run's buffer views are title memory, so their
 /// title addresses (the stride table's, `VIEW_ADDRESSES`) are where their bytes are. A dispatch's
@@ -114,6 +114,11 @@ pub struct Ran {
     pub uavs: Vec<Vec<u32>>,
     /// Accesses by address past the window (dword 0 of the past-the-window buffer).
     pub past_window: u32,
+    /// Material tracker level 3 (`XUMA_MATTRACK_SPV` translations): the heap indices the texel
+    /// reads marked, and the watch header's hits and last shader id.
+    pub sampled: Vec<u32>,
+    pub watch_hits: u32,
+    pub watch_shader: u32,
 }
 
 /// A compute pipeline made from one translation.
@@ -147,6 +152,9 @@ pub struct Host {
     probe: PathBuf,
     tmp: PathBuf,
     made: u64,
+    /// The heap index the level-3 watch looks at in the next dispatches (`u32::MAX`: none, as a
+    /// run starts).
+    watch: std::cell::Cell<u32>,
 }
 
 // SAFETY: the mapped pointers in `Buf` point into memory owned by the host; the host is used from
@@ -221,7 +229,7 @@ impl Host {
             });
             let tmp = std::env::temp_dir().join(format!("xuma-shtest-{}", std::process::id()));
             std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let h = Host { cnt: crate::desc_counts(0), d, layout, dbx, dsz, boff, null, sampler_size, res, smp, window, past, strides, probe, tmp, made: 0 };
+            let h = Host { cnt: crate::desc_counts(0), d, layout, dbx, dsz, boff, null, sampler_size, res, smp, window, past, strides, probe, tmp, made: 0, watch: std::cell::Cell::new(u32::MAX) };
             // Every slot a level-1 program can reach starts null (zeros need not be a null
             // descriptor), as the run's null fill leaves the heap: the views' slots below
             // `MEM_BASE`'s, the null slot the translator clamps to, and the twins of both.
@@ -235,6 +243,12 @@ impl Host {
             }
             Ok(h)
         }
+    }
+
+    /// The heap index the material tracker's level-3 watch looks at from the next dispatch on
+    /// (`u32::MAX`: none).
+    pub fn set_watch(&self, index: u32) {
+        self.watch.set(index);
     }
 
     /// The device address of title address 0 (dxil-probe's `--title-base`).
@@ -409,6 +423,7 @@ impl Host {
         unsafe {
             std::ptr::write_bytes(self.window.ptr, 0, TITLE_WINDOW as usize);
             std::ptr::write_bytes(self.past.ptr, 0, PAST_BYTES as usize);
+            std::ptr::write_volatile(self.past.ptr.add(boxon_vkshader::emit::MATTRACK_WATCH_AT as usize).cast::<u32>(), self.watch.get());
         }
         for (addr, data) in x.memory {
             if addr % 4 != 0 || addr + data.len() as u64 * 4 > VIEWS_AT {
@@ -590,7 +605,18 @@ impl Host {
             .collect();
         // SAFETY: mapped readback memory.
         let past_window = unsafe { *self.past.ptr.cast::<u32>() };
-        Ok(Ran { uavs, past_window })
+        let word = |at: u32| unsafe { std::ptr::read_volatile(self.past.ptr.add(at as usize).cast::<u32>()) };
+        let (at, bytes) = (boxon_vkshader::emit::MATTRACK_SAMPLED_AT, boxon_vkshader::emit::MATTRACK_SAMPLED_BYTES);
+        let mut sampled = vec![];
+        for w in 0..bytes / 4 {
+            let mut v = word(at + 4 * w);
+            while v != 0 {
+                sampled.push(w * 32 + v.trailing_zeros());
+                v &= v - 1;
+            }
+        }
+        let watch = boxon_vkshader::emit::MATTRACK_WATCH_AT;
+        Ok(Ran { uavs, past_window, sampled, watch_hits: word(watch + 4), watch_shader: word(watch + 8) })
     }
 
     fn img_blob(&self, binding: u32, view: vk::ImageView) -> Blob {

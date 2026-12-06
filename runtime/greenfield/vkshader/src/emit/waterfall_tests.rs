@@ -78,9 +78,10 @@ fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
         mesh_stride: 0,
     })
     .expect("lower");
-    // One access with each lane's own heap index, no wave operation.
+    // One access with each lane's own heap index, no wave operation (the material tracker's
+    // marks, `mattrack_marks_*`, add theirs).
     assert_eq!(lowered.nonuniform_handles, 1);
-    assert!(!lowered.wave_ops);
+    assert!(!lowered.wave_ops || super::shader::mattrack_spv() != 0);
     let shader = HostShader {
         ray_queries: Default::default(),
         stage: HwStage::Cs,
@@ -491,4 +492,70 @@ fn immediate_sampler_chosen_by_control_flow() {
             }
         }
     }
+}
+
+/// Material tracker level 3 (docs/xuma/material-tracker.md section 8), on the Vulkan test host: a
+/// program translated with `XUMA_MATTRACK_SPV` at `level` (for this thread), run with the views of
+/// [`sampled`] (textures at heap indices 0 and 1, the UAV at 2) and the watch on `watch`. Both
+/// tables at heap index 0, as [`tables_at_zero`] (which refuses the mark's host word).
+fn marks(words: &[u32], buffers: bool, level: u8, watch: u32, views: &[View]) -> Option<(Vec<u32>, u32, u32)> {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            super::shader::MATTRACK_HERE.set(None);
+        }
+    }
+    super::shader::MATTRACK_HERE.set(Some(level));
+    let off = Off;
+    let shader = build(words, buffers);
+    drop(off);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let vk = Vulkan::new(&shader)?;
+    let d = Dispatch { roots: vec![(0, Root::Constants(vec![0; shader.d3d12.user_data_dwords().max(1) as usize]))], views, samplers: &point_clamp(), groups: [1, 1, 1] };
+    Some(vk.dispatch_marks(&d, watch).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}")))
+}
+
+fn two_textures<R>(f: impl FnOnce(&[View]) -> R) -> R {
+    let first = [[1.0f32, 0.0, 0.0, 1.0]];
+    let second = [[2.0f32, 0.0, 0.0, 1.0]];
+    f(&[View::Texture(1, 1, &first), View::Texture(1, 1, &second), View::RawUav(32)])
+}
+
+/// Texel reads with an index per lane (if/else arms, per-lane offsets, a waterfall narrowed by
+/// v_cmpx: guarded lanes) mark exactly the two slots the lanes sampled.
+#[test]
+fn mattrack_marks_the_slots_texel_reads_used() {
+    use crate::resource::tests::{WATERFALL_INDEXED_WAVE32, WATERFALL_JOINED_WAVE32, cmpx_waterfall};
+    for (name, words) in [("joined", WATERFALL_JOINED_WAVE32.to_vec()), ("indexed", WATERFALL_INDEXED_WAVE32.to_vec()), ("cmpx", cmpx_waterfall(false, false))] {
+        let Some((sampled, hits, _)) = two_textures(|v| marks(&words, false, 1, u32::MAX, v)) else {
+            eprintln!("no Vulkan test host: mattrack marks not checked");
+            return;
+        };
+        assert_eq!(sampled, vec![0, 1], "{name}");
+        assert_eq!(hits, 0, "{name}: level 1 has no watch");
+    }
+}
+
+/// Buffer loads are not texel reads: nothing is marked.
+#[test]
+fn mattrack_leaves_buffer_loads_unmarked() {
+    use crate::resource::tests::WATERFALL_JOINED_BUFFER_WAVE32;
+    let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
+    let second: Vec<u32> = (0..32).map(|i| 200 + i).collect();
+    let views = [View::Buffer { data: &first, stride: Stride::Structured(4) }, View::Buffer { data: &second, stride: Stride::Structured(4) }, View::RawUav(32)];
+    let Some((sampled, _, _)) = marks(WATERFALL_JOINED_BUFFER_WAVE32, true, 1, u32::MAX, &views) else { return };
+    assert!(sampled.is_empty(), "{sampled:?}");
+}
+
+/// Level 2: the watched slot counts the marking lanes that read it and keeps the shader's id; a
+/// slot nothing reads counts none.
+#[test]
+fn mattrack_watch_counts_hits_on_its_slot() {
+    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+    let Some((sampled, hits, shader)) = two_textures(|v| marks(WATERFALL_JOINED_WAVE32, false, 2, 1, v)) else { return };
+    assert_eq!(sampled, vec![0, 1]);
+    assert!(hits >= 1, "hits {hits}");
+    assert_eq!(shader, super::container_id());
+    let Some((_, hits, _)) = two_textures(|v| marks(WATERFALL_JOINED_WAVE32, false, 2, 5, v)) else { return };
+    assert_eq!(hits, 0);
 }
