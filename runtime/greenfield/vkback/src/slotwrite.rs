@@ -424,6 +424,13 @@ impl VulkanBackend {
                         self.at_zero.1 += 1;
                     }
                 }
+                if alias.is_none() && rd.is_some() && address != 0 {
+                    // C9.3 (audit P1-B): a view of another description placed where the GPU writes a
+                    // texture: made from title memory, it would not see the texture's bytes.
+                    if let Some(&target) = self.targets_at.get(&address) {
+                        self.fail("C9: a placed view of another description over a texture the GPU writes (it would read title memory, not the texture)", || format!("view {id:#x} at {address:#x}, texture {target:#x}"));
+                    }
+                }
                 let id = alias.unwrap_or(id);
                 if alias.is_none() {
                     // The level the view starts at, as boxon-gpu-vk's `resource::first_mip`

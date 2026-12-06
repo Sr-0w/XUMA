@@ -79,9 +79,11 @@ impl VulkanBackend {
             .map(|(&(_, other), _)| other)
             .collect();
         for old in gone {
-            // C9 evidence (audit A1): the GPU wrote this copy since it last matched its memory.
+            // C9.3 (audit A1): the GPU wrote this copy since it last matched its memory: dropping it
+            // loses bytes no other holder has.
             if self.texw.gpu_ahead.contains(&old) {
                 self.c9.ahead_replaced += 1;
+                self.fail("C9: a copy ahead of its title memory superseded by a view placed at its memory (its GPU-written bytes are lost)", || format!("{old:#x} by {id:#x} at {address:#x}"));
             }
             let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
             self.count_remade(crate::remade::Why::Supersede, slots.len());
@@ -200,7 +202,11 @@ impl VulkanBackend {
                         self.retry_slots.push(at);
                     }
                     if self.texw.gpu_ahead.contains(&id) {
+                        // C9.3 (audit A1): made again from title memory it would lose the GPU's bytes:
+                        // kept as it is, said aloud.
                         self.c9.ahead_replaced += 1;
+                        self.fail("C9: a copy ahead of its title memory would be made again from title memory for more levels (kept)", || format!("{id:#x} from level {first}"));
+                        return;
                     }
                     self.images.remove(&id);
                     let views = self.take_views(img.image);
@@ -218,7 +224,10 @@ impl VulkanBackend {
                     return;
                 }
                 if self.texw.gpu_ahead.contains(&id) {
+                    // C9.3 (audit A1): refilled from title memory it would lose the GPU's bytes: kept.
                     self.c9.ahead_refilled += 1;
+                    self.fail("C9: a copy ahead of its title memory would be filled again from title memory for more levels (kept)", || format!("{id:#x} from level {first}"));
+                    return;
                 }
                 self.texw.remove(id);
                 self.tex_keys.remove(&id);

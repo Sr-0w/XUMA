@@ -18,8 +18,8 @@ optimisation, no individual visual fix; disabled optimisations are listed at the
 
 | Item | What | Test | State |
 |---|---|---|---|
-| B1 (A1/P1-K) | A copy ahead of its title memory (`gpu_ahead`) is never refilled or replaced from title memory (`hold_lower`, `upload`, `supersede_placed`): the levels it holds are taken from the image (GPU copy) or the op is a rule-32 error | memory_contracts: GPU-copy a pattern into level 2 of a placed texture held from level 2, write a view from level 0, sample level 2 | open |
-| B2 (P1-B) | A placed view of another description over the memory of a GPU-written image (another format width, levels, size, a depth target, another alias address, a buffer view) reads the image's bytes (a view of it where Vulkan allows, a copy from it at the consumer's position) or is rule-32 | memory_contracts: target written by a draw, then (a)-(d) consumers | open |
+| B1 (A1/P1-K) | A copy ahead of its title memory (`gpu_ahead`) is never refilled or replaced from title memory (`hold_lower`, `upload`, `supersede_placed`): the levels it holds are taken from the image (GPU copy) or the op is a rule-32 error | memory_contracts: GPU-copy a pattern into level 2 of a placed texture held from level 2, write a view from level 0, sample level 2 | loud: the three paths are rule-32 and keep the copy (hold_lower, refill) instead of taking older bytes; vk194-vk196 counters: 0 in the game. Carry-over from the image if it ever fires; test open (placed views in the rig) |
+| B2 (P1-B) | A placed view of another description over the memory of a GPU-written image (another format width, levels, size, a depth target, another alias address, a buffer view) reads the image's bytes (a view of it where Vulkan allows, a copy from it at the consumer's position) or is rule-32 | memory_contracts: target written by a draw, then (a)-(d) consumers | loud for the certain case: a view of another description placed at the exact start of a texture the GPU writes is rule-32; partial overlaps need the title-memory footprint of images (not their Vulkan size): open; test open |
 
 ## Group C: order and writers (C9.2, C9.5)
 
