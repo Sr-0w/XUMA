@@ -199,7 +199,12 @@ impl VulkanBackend {
             match got {
                 Some((info, None)) if old == GPU_FILLED => {
                     let t1 = crate::tick::Tick::now();
-                    let prepared = self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, true, true);
+                    // A refill may be put off when the fill ring is full (it has contents already and
+                    // comes again). Not a forced one: it is owed before the lists of this Execute
+                    // (C8.4), so it waits for room in the ring as a first fill does (vk156: fifteen
+                    // forced refills met a full ring, were put off, and their copies drawn behind
+                    // the reported writes).
+                    let prepared = self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, !is_forced, true);
                     self.pf("tex:  of which fill prepare (runs, buffers)", t1);
                     match prepared {
                         Ok(fill::Prepared::Yes) => {
