@@ -417,3 +417,85 @@ them is a separate question that static analysis cannot answer.
   sent for every op.
 * Counters that would size the findings (`wait_stats`, `at_zero`, `copy_missing`, clamp notes,
   exact copies per epoch): they are in run logs, closed in phase 1.
+
+## 7. Phase 2: confrontation with the observed anomalies
+
+Read after the phase-1 commit (c3aef721): `gpu-coherence-audit/observed-anomalies.md`, `STATE.md`,
+`remediation.md`, `runs/2026-12-05-night.md` (vk174-vk192), `water-differential.md`,
+`docs/victory/fidelity/anomalies.md`, `docs/victory/runs/2026-11-27.md`. Phase-1 text above is
+unchanged; corrections are the amendments of 7.1. No link below is established: each is a
+candidate with the evidence that would confirm or refute it. Confidence: *medium* = the finding's
+mechanism produces this picture and something in the logs or the history points the same way;
+*low* = the mechanism could produce it, nothing else supports it; *none* = no finding of this
+audit applies.
+
+### 7.1 Amendments to phase 1
+
+* **A1 (new, P1-K, a case of P1-B found while reading the porcelain history).** A copy that is
+  ahead of its title memory can be refilled or replaced from title memory without the authority
+  test. placed.rs `hold_lower` 157-236: when a view of a placed texture starts at a lower level
+  than the copy holds, the copy is either dropped and made again with more levels (198-206), or
+  filled again through `upload` (213-231); neither asks `gpu_ahead`, and fill.rs `upload` 147 has
+  no such test (only `refresh_dirty`, refresh.rs 173, and `evictable`, lib.rs 2094, have it).
+  The description must be a title-filled one (`r[12] & 7 == 0`), but such textures are GPU copy
+  destinations in volume (the census note "first GPU copy into a texture filled from title memory"
+  counts 16,800-18,600 per run, water-differential.md section 2). The GPU-copied levels are
+  replaced by what title memory holds. Same for `supersede_placed` (placed.rs 65-99), which
+  destroys an ahead copy when a view of another length is placed at its address. Demonstrated
+  mechanism; silent in STRICT. Correction: C9.3 (the image is the authority of those levels: a
+  copy with more levels takes them from the image, at that queue position). Test: fill a placed
+  texture held from level 2, GPU-copy a pattern into level 2, write a view from level 0, sample
+  level 2: must be the pattern.
+* **A2 (P2-H, wider).** Host RT structures are keyed by the console structure's *virtual* address
+  and forgotten when that address shows other pages (hwrt.rs `forget` 390; derived.rs 448-454).
+  A structure whose pages the title shows at another address (no rebuild is needed on the console:
+  the bytes are the structure) has no host structure there. The run notes count 3,175 to 3,995
+  structures forgotten per run. Whether the title names them again at a new address is not
+  established. Identity should be the pages (the ledger's page numbers), not the address.
+* **A3 (P2-F, narrower).** memory-architecture-study.md 2.8 reports "value waits forced 0" in
+  vk135-vk140: the value-wait branch did not fire in those runs. The fence-wait branch
+  (`Held::Wait` released at a present) has no counter, so nothing is known about it.
+* **A4 (P1-C, context).** remediation step 4 / P1-10 is the slot store; before it, slot writes
+  reached the device's buffers at once (167,702 of 186,484 vkback-made rewrites with a submission
+  in flight in vk171, remade.rs). P1-C is what remains of that class after P1-10: within one
+  batch. vk190 and vk191 are the first runs with the store.
+* **A5 (P3-J, confirmed in volume).** vk159: 1,600 barriers per frame, sync 17 % of GPU time,
+  copies 6-11 % (STATE.md): the cost side of the conservative marks listed in P3-J is measured;
+  how much of it has no consumer is not.
+
+### 7.2 Anomaly by anomaly
+
+| Anomaly | Candidate findings | Confidence | What would confirm / refute |
+|---|---|---|---|
+| Headless characters (skin mesh not drawn or black; intermittent; D3D12 path and XUMA) | **P1-C** (the skinning dispatch or the skin draw executes with another op's descriptor; before P1-10 and on the D3D12 path the same class was timing-dependent: slot writes under work in flight, A4). **P1-E(a)** (a mesh shader's unaligned stream read by index keeps its first bytes; exact.rs names mesh shaders as the users of such views). **P1-D** (the skin's G-buffer is one indirect mesh draw, victory runs 2026-11-27: arguments read before their writer). | low to medium for P1-C; low for P1-E and P1-D | P1-C: a counter in the slot store of slot writes with other words after an op of the open batch read the slot, with the pipeline of both ops; 0 over a run with the anomaly refutes it. vk193 (store reverted) with the anomaly present refutes the store itself but not the class. P1-E: per exact home, registry `stale` marks not followed by a copy, and whether its slot is ever read by a table; P1-D: `VKB_CLAMP_VERIFY` extended to every indirect op (compare the record at the op with the clamp's copy). Against a single renderer cause: the anomaly exists on two backends that share only the PE side and the translator; a capture of one bad frame (the deformed vertex buffer's bytes at the draw) separates "vertices not written" from "written, not read" |
+| The same run's crash on garbage pointers (vk190, vk191 at 80-98 s) | P1-C with an unordered buffer view (a store through another op's view lands in memory that is not the skin's) would give both pictures at once | low; vk192 (store on, hardware RT) has neither | the same counter, restricted to unordered views; `VKB_CPU_SPACE_WRITES` on the crashing pages |
+| Indoor shadow flicker (vk192, hardware RT) | **P2-H + A2** (instances that resolve to no host bottom level, structures forgotten when their address shows other pages, copies of a missing source: rays miss where a caster was) ; P1-C for the top-level table is unlikely (the table is written in command order, not through the store) | low to medium | per top-level build: instances resolved (the prep's `used` bitmap) against instances given, `copy_missing`, `forgotten`, `bound_missing` per frame, correlated with the flicker frames; vk193 (store reverted) still flickering clears P1-10 |
+| RT / indirect light flicker (history, Victory; gone when title memory was committed whole) | none: a mapping fault (GPU reads through views of pages that were reserved, not committed), C0/C1 territory | none | — |
+| Water absent (intermittent, decided when the boat scene opens) | **P1-B** (a consumer of the simulation's maps through another description or a buffer view reads title memory; the height map's chain passes through a read-back program); **P1-A** (a copy over memory a write-back of the same batch wrote is one Execute late, or stale for good if made in that batch); **P1-E(c)** (a store into a written-back kind through an indexed view is not written back). water-differential.md's H1 (CPU stores) is CPU->GPU and is not this audit's. | low for each; P2-F is weakened by A3 (0 forced value waits in runs without water) | water-differential's H2 peek (`BOXON_PEEK` on the height map) placed against these: map right and water absent points downstream (P1-B/P1-A readers); a per-texture line "copy made or filled while a GPU write of its source is recorded in the open batch" (P1-A's condition) at F..F+60 frames in a run with and one without water; a list of placed views created over the address range of a GPU-written texture with another description (P1-B's condition): empty in both kinds of run refutes both |
+| Late LODs, low-poly meshes, a bridge missing (at cuts) | **P1-B on the GPU->CPU side**: only 4 texture kinds are written back; if the title's streaming or LOD feedback is another GPU-written texture or one written through an indexed view, its CPU reads stale memory. P1-D (arguments one position early) gives one frame, not "a while". The measured part of the picture is CPU cost at cuts (pass B), not coherence. | low | `BOXON_READ_WATCH` over a cut: title CPU reads of memory whose copy is ahead and is not a written-back kind (a non-empty list confirms the class); DirectStorage latency is already excluded (vk179) |
+| Black flash (every texture black for a fraction of a second; vk187) | none of the GPU->GPU findings; vk187 predates the slot store, when a slot showing an image made under work in flight was held null (`hold_new`, removed by P1-10): a C4 lifecycle event | none (the nearest is P1-C's class, already changed by P1-10) | `XUMA_TEXPATH=1 XUMA_MATTRACK=1` on those scenes, with the store on: null slots per frame at the flash |
+| Porcelain skin (history, Victory) | **A1 / P1-B**: the Victory analysis of the time reads "a texture made again later is filled from title memory, but what the GPU produced into it is not replayed", and counted 4,907 host copies replaced by ones with more levels; vkback's `hold_lower` is that path and has no authority test | medium for the class; not observed on XUMA | a counter in `hold_lower`/`upload`/`supersede_placed` of copies that were `gpu_ahead` when replaced or refilled; A1's synthetic test |
+
+### 7.3 One gap behind several anomalies?
+
+Three of the anomalies (porcelain skin, water, late LODs) have a candidate in the same gap: a
+GPU-written texture is a second holder beside its page, and every path that reaches the bytes
+another way (another description, a refill, a replacement, the CPU outside the 4 kinds) gets the
+other holder (P1-B, A1). Two (headless characters, the crash that goes with them) have a candidate
+in the descriptor's position (P1-C) and are not explained by P1-B. The shadow flicker has its
+candidate in RT structure identity (P2-H, A2). So the anomalies do not reduce to one mechanism;
+what they share is the statement of section 4: objects that stand between a GPU write and a GPU
+read have neither a single authority nor a queue position. That is a statement about the
+architecture, not a diagnosis: no link above is confirmed, and two anomalies (the historical RT
+flicker, the black flash) lie outside this audit's subject.
+
+The cheapest evidence that separates the candidates, none of it permanent tracing: four counters
+(slot rewritten after a read in the open batch; ahead copy refilled or replaced; copy made or
+filled while a GPU write of its source is recorded in the open batch; exact home marked stale and
+not copied), the per-build instance resolution of hardware RT, and the six synthetic tests of
+section 3 plus A1's, which need no game run.
+
+### 7.4 Verdict after phase 2
+
+Unchanged: **FAIL** as a guarantee. Phase 2 adds one mechanism (A1) and widens one (A2); it
+confirms none of the links and refutes none.
