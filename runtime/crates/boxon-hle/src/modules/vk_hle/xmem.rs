@@ -2440,6 +2440,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if !done && op.slice.is_some() {
                     super::umem::remap_failed(op.at, PAGE);
                 }
+                if !done {
+                    // The ledger dropped the old view before the host op (scatter path, not yet
+                    // reordered): the books and the OS may disagree here (audit P1-13).
+                    host_failed(if op.slice.is_some() { "scatter: a page was not mapped" } else { "scatter: a page was not unmapped" }, op.at, PAGE);
+                }
                 ok &= done;
             }
         }

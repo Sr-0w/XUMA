@@ -955,17 +955,28 @@ impl VulkanBackend {
         let updatable = p.flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE);
         let dst = if reuse {
             let a = h.map.get_mut(&dest).unwrap();
-            match Arc::get_mut(a) {
+            let (accel, released) = match Arc::get_mut(a) {
                 Some(m) => {
                     m.built += 1;
                     m.updatable = updatable;
                     m.prims = counts.clone();
-                    *m.keeps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.keeps);
-                    m.accel
+                    let old = std::mem::replace(m.keeps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner), std::mem::take(&mut p.keeps));
+                    (m.accel, old)
                 }
                 // (a refit into its source while a top level holds it: in place, as asked)
-                None => a.accel,
+                None => (a.accel, Vec::new()),
+            };
+            // The bottom levels the old build named stay alive until this rebuild's serial: work
+            // submitted before it still traces the old content (C4; audit P1-8: they were released
+            // at record time and a retire in between could destroy one still traced).
+            // Only those already let go (in the graves) need it; one still in the map is buried at
+            // its own later serial when it leaves it.
+            for k in released {
+                if let Some(e) = h.graves.get_mut(&(Arc::as_ptr(&k) as usize)) {
+                    e.0 = e.0.max(serial);
+                }
             }
+            accel
         } else {
             let mut a = h.create(d, sizes.acceleration_structure_size, top)?;
             a.updatable = updatable;
