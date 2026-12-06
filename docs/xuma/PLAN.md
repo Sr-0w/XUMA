@@ -194,7 +194,9 @@ memory without permanent copies (the 9 GB of copies is the duplication C forbids
   Leaving out `BOXON_HW_RT=1` alone is **not** RT off: the title then loads its own BVH builder
   (52 compute programs) and its translated traversal loops walk its console structures in
   software (software RT; vk188/vk189 were such runs). With `BOXON_BVH_MISS=1` the title's
-  builder still runs (its cost stays); the switch is part of the translation key (a bake).
+  builder still runs (its cost stays), the RT passes' own shaders (ray setup, denoise, composition) still
+  run on 'no hit' results, and the structures' memory stays: BVH_MISS removes the traversal, not the
+  whole RT workload. The switch is part of the translation key (a bake).
 * RT OFF runs develop, diagnose and validate the shared foundations: memory, descriptors, textures,
   geometry, streaming, synchronisation and stability.
 * The method is unchanged: non-STRICT runs inventory the violations, STRICT runs validate the fixes.
