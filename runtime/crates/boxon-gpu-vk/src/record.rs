@@ -365,6 +365,8 @@ struct Open {
     slots: Vec<u8>,
     /// Live: target records the calls read ([`target`]), 48-byte MEMORY payloads.
     targets: Vec<u8>,
+    /// C9 evidence (`XUMA_C9_EVIDENCE=1`): the slots the unit read, with their words.
+    c9: Vec<(u64, [u32; 3])>,
 }
 
 thread_local! {
@@ -427,6 +429,11 @@ impl Drop for Unit {
             o.depth -= 1;
             if o.depth != 0 {
                 return;
+            }
+            if !o.c9.is_empty() {
+                let list = o.calls.first().map_or(0, |c| c.1);
+                let reads = std::mem::take(&mut o.c9);
+                c9_list_reads(list, reads);
             }
             if o.slots.len() > 20 && dedupe_mode() != 2 {
                 coalesce_slot_bytes(&mut o.slots);
@@ -515,6 +522,9 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
         }
         write(CALL, &payload);
         return None;
+    }
+    if entry == Entry::ListReset && c9_on() {
+        c9_list_reset(this as u64);
     }
     if matches!(entry, Entry::ListReset | Entry::ListClose) {
         SENT.with(|m| {
@@ -719,6 +729,14 @@ pub(crate) fn take_noted() -> Vec<u64> {
 /// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
 /// thread (before the window too), else at once inside the window.
 pub(crate) fn slot(handle: u64, words: [u32; 3]) {
+    if c9_on() {
+        OPEN.with(|o| {
+            let mut o = o.borrow_mut();
+            if o.depth > 0 {
+                o.c9.push((handle, words));
+            }
+        });
+    }
     let mut payload = [0u8; 20];
     payload[..8].copy_from_slice(&handle.to_le_bytes());
     for (k, w) in words.iter().enumerate() {
@@ -1020,4 +1038,57 @@ mod loose_tests {
         assert_eq!(packed.len(), 40);
         assert_eq!(u32::from_le_bytes(packed[8..12].try_into().unwrap()), 9);
     }
+}
+
+// --- C9 evidence: table-slot words recorded at the call vs title memory at the Execute -----------
+
+/// `XUMA_C9_EVIDENCE=1` (vkback `c9ev.rs`, remediation C9-1): the table slots each list's calls
+/// read, kept until the list is executed, then compared with title memory at the Execute. The
+/// console's GPU reads the heap when it executes; vkback receives the words read when the call was
+/// recorded. A difference is a slot the title rewrote between the two.
+pub(crate) fn c9_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| boxon_core::env::var("XUMA_C9_EVIDENCE").as_deref() == Some("1"))
+}
+
+static C9_LISTS: Mutex<Option<std::collections::HashMap<u64, Vec<(u64, [u32; 3])>>>> = Mutex::new(None);
+
+/// (slot reads compared at an Execute, of them with other words in title memory, not readable).
+pub(crate) static C9_SLOTS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+fn c9_list_reads(list: u64, reads: Vec<(u64, [u32; 3])>) {
+    let mut g = C9_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default).entry(list).or_default().extend(reads);
+}
+
+fn c9_list_reset(list: u64) {
+    let mut g = C9_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = g.as_mut() {
+        m.remove(&list);
+    }
+}
+
+/// At an Execute (after the heaps are brought up to date): every slot read recorded for `lists`
+/// against title memory now.
+pub(crate) fn c9_check_execute(lists: &[u64]) {
+    let g = C9_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_ref() else { return };
+    let (mut checked, mut changed, mut unreadable) = (0u64, 0u64, 0u64);
+    for l in lists {
+        for &(handle, words) in m.get(l).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let mut b = [0u8; 12];
+            if handle & DEDUPED != 0 || !crate::safecopy::read_into(handle as *const u8, &mut b) {
+                unreadable += 1;
+                continue;
+            }
+            checked += 1;
+            let now: [u32; 3] = std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()));
+            if now != words {
+                changed += 1;
+            }
+        }
+    }
+    C9_SLOTS[0].fetch_add(checked, Relaxed);
+    C9_SLOTS[1].fetch_add(changed, Relaxed);
+    C9_SLOTS[2].fetch_add(unreadable, Relaxed);
 }

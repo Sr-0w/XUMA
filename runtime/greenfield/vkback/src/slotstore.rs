@@ -292,7 +292,14 @@ impl Store {
             bytes.hash(&mut h);
             let h = h.finish();
             if lock(w).insert((sel, off), h).is_some_and(|old| old != h) {
-                self.stats.rewritten.fetch_add(1, Relaxed);
+                let n = self.stats.rewritten.fetch_add(1, Relaxed);
+                if n < 24 {
+                    // The bytes the store holds (the first write) against the new ones.
+                    // SAFETY: inside the shadow (checked above).
+                    let before = unsafe { std::slice::from_raw_parts(s.ptr.add(off as usize), bytes.len()) };
+                    let hex = |b: &[u8]| b.iter().take(32).map(|x| format!("{x:02x}")).collect::<String>();
+                    eprintln!("C9 evidence: slot rewritten within one submission: buffer {sel} +{off:#x} len {}: {} -> {}", bytes.len(), hex(before), hex(bytes));
+                }
             }
         }
         // SAFETY: inside the shadow; writers write disjoint bytes and no gather runs (the module's text).

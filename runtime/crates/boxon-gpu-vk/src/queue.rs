@@ -123,6 +123,12 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
         crate::descriptor::sync_heaps();
     }
     #[cfg(all(windows, feature = "vklive"))]
+    if !lists.is_null() && crate::record::c9_on() {
+        // SAFETY: the title passes `count` lists.
+        let ls: Vec<u64> = unsafe { std::slice::from_raw_parts(lists, count as usize) }.iter().map(|&l| l as u64).collect();
+        crate::record::c9_check_execute(&ls);
+    }
+    #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::Execute, this, count, crate::record::Bytes::of(lists, count as usize));
     if lists.is_null() {
         return;

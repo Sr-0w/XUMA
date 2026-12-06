@@ -898,6 +898,44 @@ fn a_gpu_write_into_title_memory_reaches_the_copy_made_from_it() {
     assert_eq!(stale_uses_now, stale_uses, "C8.4: a copy was used behind a reported write");
 }
 
+/// Contract C9.2 (GPU -> GPU audit P1-A): a texture copy first used in the same list as a GPU write
+/// of its title memory recorded before that use. The console's sampler reads the bytes the copy
+/// wrote; the copy's fill must run after that write (in line at its consumer), not in the batch's
+/// setup ahead of it. Written to fail on the audit's reading; it passes on today's code (2026-12-06):
+/// P1-A is not reproduced through a buffer copy before the first use (kept as a guard; the other
+/// writers of P1-A, shader stores among them, are open).
+#[test]
+fn c9_a_copy_first_used_after_a_gpu_write_of_its_source_in_the_same_list_sees_it() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    title.map(a, 0);
+    const TEX: u64 = 0x1107;
+    const OUT: u64 = 0x2109;
+    const AT_A: u64 = 0x210a;
+    const SRC: u64 = 0x210b;
+    r.buffer(OUT, out, PAGE);
+    r.buffer(AT_A, a, IMG_BYTES);
+    r.buffer(SRC, c, IMG_BYTES);
+    r.texture_with(TEX, a, 0);
+    fill_words(a, IMG_WORDS, 0x7900_0000);
+    fill_words(c, IMG_WORDS, 0x7a00_0000);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    // One list: the title copies C over A on the GPU, then reads the texture at A for the first time.
+    let v = r.execute(|be| {
+        be.copy_buffer_region(AT_A, 0, SRC, 0, IMG_BYTES);
+        be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None);
+    });
+    r.wait(v);
+    let got = wrong_words(out, IMG_WORDS, 0x7a00_0000);
+    title.end();
+    r.end();
+    assert_eq!(got.0, 0, "C9.2: the copy's fill ran ahead of a GPU write of its source recorded before its first use ({got:x?})");
+}
+
 /// Contract C8.7 (the GPU copy is the authority for GPU-written content; the water's wave
 /// simulation, lost from vk149 to vk153): a texture the GPU writes (unordered access), held as a
 /// copy, whose title memory holds older bytes than the copy. Its GPU state must stay through an
