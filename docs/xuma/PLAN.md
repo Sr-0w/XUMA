@@ -224,6 +224,15 @@ DXIL) / C on a5dcdb5a, a47d0bb7, 2dc364df, e8c96235, c4183d3c, f22a76fc, 6d7fe77
 bit-exact, spirv-val, wave32 ISA, SGPR under the cap, >= 25% fewer instructions, then in-game GPU
 A/B; (3) if retained, implement between E's validation and F's acceptance.
 
+**Lowering PoC result (2026-12-06, `lowering-poc.md`, branch `xuma/lowering-poc` 68d0e4c5): criterion
+not met.** A+ removes 1-8% of wave32 instructions on the seven heavy programs (REGIONS carries most of it,
+NO_DIAG 3.5-7% on by-address programs, FINITE < 2% and sign-of-zero caveat, WAVE regresses); SGPRs stay at
+the 107 cap; C (direct SPIR-V) would add only a few percent. The real wave32 ratio to the console is
+1.63-1.97, not 2.06. Consequence: the lowering redesign cannot by itself take the title from ~15 to 30 fps.
+Next for performance: measure GPU time per pass and per pipeline in game (where the ~65 ms/frame goes:
+RT, heavy compute, raster, our own passes) before choosing the next lever; `XUMA_LOWER=5` (NO_DIAG +
+REGIONS) stays a candidate for an in-game A/B with the next grouped re-bake.
+
 ## Permanent methodology (every pass)
 * Grouped structural changes, not a series of micro-fixes.
 * Non-STRICT Native Only runs (Vulkan backend, no `VKB_STRICT`) to inventory recoverable
