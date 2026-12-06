@@ -3263,3 +3263,115 @@ fn the_store_census_of_atomics() {
         println!("{name:<32} {n:>6} instructions in {containers:>5} containers  e.g. {}", some.join(" "));
     }
 }
+
+// Edge cases of the redesigned lowering's own mechanisms (`XUMA_LOWER`, docs/xuma/lowering-poc.md).
+// They hold for today's lowering too: run the suite with `XUMA_LOWER` unset and set to compare.
+
+/// An EXEC region with several VGPR writes, one register written twice, scalar instructions and
+/// `s_nop` between them, and values read after the region: lanes outside keep their old values
+/// (REGIONS lowers the run as one `if` region, the SALU in its head). 32 lanes, `t < s0` inside:
+/// `v5 = t + 1000; v6 = 7; v7 = t; if (t < s0) { v5 += 100; s20 = s1 + 5; v6 = s20 ^ v5;
+/// v5 <<= 1; v7 = v6 + v5 }`; lane t stores v5, v6, v7.
+#[test]
+fn a_region_of_several_writes_keeps_the_old_values_outside() {
+    let mut body = vec![
+        vop2(0x25, 5, LITERAL, 0), 1000, // v_add_nc_u32 v5, 1000, v0
+        vop1(0x001, 6, int(7)),          // v_mov_b32 v6, 7
+        vop1(0x001, 7, vgpr(0)),         // v_mov_b32 v7, v0
+        vopc(0xC4, sgpr(0), 0),          // v_cmp_gt_u32 vcc, s0, v0
+        sop1(S_AND_SAVEEXEC_B32, 13, VCC_LO),
+    ];
+    let region = [
+        vop2(0x25, 5, LITERAL, 5), 100,     // v_add_nc_u32 v5, 100, v5
+        sop2(0, 20, 1, int(5) as u8),       // s_add_u32 s20, s1, 5
+        sopp(0, 0),                         // s_nop 0
+        vop2(0x1D, 6, sgpr(20), 5),         // v_xor_b32 v6, s20, v5
+        vop2(0x1A, 5, int(1), 5),           // v_lshlrev_b32 v5, 1, v5
+        vop2(0x25, 7, vgpr(6), 5),          // v_add_nc_u32 v7, v6, v5
+    ];
+    body.push(sopp(S_CBRANCH_EXECZ, region.len() as i32));
+    body.extend(region);
+    body.push(sop1(0x03, EXEC_LO, 13)); // s_mov_b32 exec_lo, s13
+    body.push(lane_offset(8));
+    body.extend(store_lane(5, 8));
+    body.push(vop2(0x25, 8, LITERAL, 8));
+    body.push(128);
+    body.extend(store_lane(6, 8));
+    body.push(vop2(0x25, 8, LITERAL, 8));
+    body.push(128);
+    body.extend(store_lane(7, 8));
+    body.push(V0_ZERO);
+    let shader = build_cs(&body, 32, 0);
+    let cases: Vec<[u32; 4]> = [0u32, 1, 13, 31, 32].iter().map(|&s0| [s0, 0x55, 0, 0]).collect();
+    run_buffer_cases_on(&shader, &cases, &[("hardware", false)], 97, |backend, _, inp, out| {
+        for t in 0..32u32 {
+            let (mut v5, mut v6, mut v7) = (t + 1000, 7, t);
+            if t < inp[0] {
+                v5 += 100;
+                v6 = (inp[1] + 5) ^ v5;
+                v5 <<= 1;
+                v7 = v6.wrapping_add(v5);
+            }
+            assert_eq!(out[1 + t as usize], v5, "{backend}: s0 = {}, lane {t}: v5", inp[0]);
+            assert_eq!(out[33 + t as usize], v6, "{backend}: s0 = {}, lane {t}: v6", inp[0]);
+            assert_eq!(out[65 + t as usize], v7, "{backend}: s0 = {}, lane {t}: v7", inp[0]);
+        }
+    });
+}
+
+/// Legacy products whose factor is a finite number only across a join (FINITE proves it over the
+/// whole module; today's local check does not): `v8 = float(t - 16)`, and in lanes `t < s0`
+/// `v8 = float(t - 20)`; after the region `v9 = v8 *legacy s1` and `v10 = v8 *legacy float(t)`.
+/// s1 runs over zeros, infinities and NaNs. The D3D9 rule's results: a zero factor gives +0. The
+/// sign of a zero product of two finite factors is the open reference of shader-harness.md
+/// (finding 4): today's lowering already multiplies plainly where it proves both factors finite,
+/// and FINITE does where it proves it, so a zero there may come back -0; everything else is exact.
+#[test]
+fn legacy_products_of_factors_finite_across_a_join() {
+    let f = f32::to_bits;
+    let mut body = vec![
+        vop2(0x27, 10, int(16), 0),  // v_subrev_nc_u32 v10, 16, v0: t - 16
+        vop1(0x05, 8, vgpr(10)),     // v_cvt_f32_i32 v8, v10
+        vopc(0xC4, sgpr(0), 0),      // v_cmp_gt_u32 vcc, s0, v0
+        sop1(S_AND_SAVEEXEC_B32, 13, VCC_LO),
+    ];
+    let region = [
+        vop2(0x27, 10, int(20), 0), // v_subrev_nc_u32 v10, 20, v0
+        vop1(0x05, 8, vgpr(10)),    // v_cvt_f32_i32 v8, v10
+    ];
+    body.push(sopp(S_CBRANCH_EXECZ, region.len() as i32));
+    body.extend(region);
+    body.push(sop1(0x03, EXEC_LO, 13));
+    body.extend([
+        vop2(0x07, 9, vgpr(8), 2),  // v_mul_legacy_f32 v9, v8, v2 (v2 = s1)
+        vop1(0x06, 11, vgpr(0)),    // v_cvt_f32_u32 v11, v0
+        vop2(0x07, 12, vgpr(8), 11), // v_mul_legacy_f32 v12, v8, v11
+    ]);
+    body.push(lane_offset(13));
+    body.extend(store_lane(9, 13));
+    body.push(vop2(0x25, 13, LITERAL, 13));
+    body.push(128);
+    body.extend(store_lane(12, 13));
+    body.push(V0_ZERO);
+    let shader = build_cs(&body, 32, 0);
+    let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let mut cases = Vec::new();
+    for s1 in [0.0f32, -0.0, 2.5, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        for s0 in [0u32, 17, 32] {
+            cases.push([s0, f(s1), 0, 0]);
+        }
+    }
+    run_buffer_cases_on(&shader, &cases, &[("hardware", false)], 65, |backend, _, inp, out| {
+        for t in 0..32u32 {
+            let v8 = if t < inp[0] { t as i32 - 20 } else { t as i32 - 16 } as f32;
+            let s1 = f32::from_bits(inp[1]);
+            for (got, want, what, both_finite) in [
+                (out[1 + t as usize], f(legacy(v8, s1)), "v8 * s1", s1.is_finite()),
+                (out[33 + t as usize], f(legacy(v8, t as f32)), "v8 * t", true),
+            ] {
+                let zero_sign = both_finite && want == 0 && got == 0x8000_0000;
+                assert!(same_float(got, want) || zero_sign, "{backend}: s0 = {}, s1 = {s1:?}, lane {t}: {what} = {got:#010x}, want {want:#010x}", inp[0]);
+            }
+        }
+    });
+}

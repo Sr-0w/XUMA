@@ -134,6 +134,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use bitcode::finite::{Proved, last_proved};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_vkback_host, VKBACK_RAW_VIEWS};
 pub use meta::{stage_name, vkback_meta};
@@ -463,6 +464,68 @@ pub mod rdna {
     pub const ALL: u32 = 15;
 }
 
+/// The redesigned lowering of the shader lowering study (docs/xuma/shader-chain-study.md
+/// section 8, "architecture C", PoC step 2): each improvement behind its own bit, so that each
+/// is measured on its own. `XUMA_LOWER`: a set of [`lowering`]'s bits (decimal or `0x` hex);
+/// none when it is unset (today's lowering, byte for byte). A test or tool picks a value for
+/// its own thread with [`with_lowering`].
+///
+/// Part of the translation: the shader cache keys on it ([`translation_fingerprint`]).
+pub fn lowering() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(bits) = LOWERING_HERE.get() {
+        return bits;
+    }
+    *BITS.get_or_init(|| parse_set(std::env::var("XUMA_LOWER").ok().as_deref(), 0, lowering::ALL))
+}
+
+thread_local! {
+    /// [`with_lowering`]'s choice, for this thread's translations.
+    static LOWERING_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` (translations) with [`lowering`] = `bits` on this thread (tests and offline tools
+/// that compare lowerings in one process).
+pub fn with_lowering<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    let before = LOWERING_HERE.replace(Some(bits & lowering::ALL));
+    let out = f();
+    LOWERING_HERE.set(before);
+    out
+}
+
+thread_local! {
+    static WAVE_TAKEN: std::cell::RefCell<Option<Result<u32, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `XUMA_LOWER` WAVE in the program this thread translated last: `None` not tried (the switch
+/// off, or no branch on a lane mask), the branches taken wave-wide, or why the form failed.
+pub fn wave_taken() -> Option<Result<u32, String>> {
+    WAVE_TAKEN.with(|w| w.borrow().clone())
+}
+
+/// The bits of [`lowering`].
+pub mod lowering {
+    /// No diagnostic in production shaders: an access by address past the title window still
+    /// reads zeros and drops its write (the window's own range check), but is not counted for
+    /// the host (`shader.rs` `FLAT_PAST`, `FLAT_PAST_TABLE`). (ARCHITECTURE.md section 5:
+    /// diagnostics are switches outside production shaders; study S6.)
+    pub const NO_DIAG: u32 = 1;
+    /// A forward finiteness analysis for the legacy multiplies (`v_mul_legacy_f32`,
+    /// `v_fma_legacy_f32`): a factor proven a finite number needs no zero test of the other
+    /// (study S1).
+    pub const FINITE: u32 = 2;
+    /// Runs of vector instructions under one lane guard emitted as one `if` region, the
+    /// registers they write joined after it, instead of a select per written dword
+    /// (study S2).
+    pub const REGIONS: u32 = 4;
+    /// Every branch on a lane mask whose wave-wide meaning is known taken as the console
+    /// takes it, by the whole wave, where the host's wave is the console's (compute at the
+    /// console's wave size): uniform control flow the driver sees, with the scalars it holds
+    /// kept scalar (study S5).
+    pub const WAVE: u32 = 8;
+    pub const ALL: u32 = 15;
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
@@ -509,6 +572,11 @@ pub fn translation_fingerprint() -> Vec<u8> {
     // The material tracker's level 3 (`XUMA_MATTRACK_SPV`): not a `BOXON_*` switch, so not in the
     // build's list.
     out.push(shader::mattrack_spv());
+    // (only when set: an unset switch keeps today's key)
+    if lowering() != 0 {
+        out.extend_from_slice(b"XUMA_LOWER=");
+        out.extend_from_slice(&lowering().to_le_bytes());
+    }
     out
 }
 
@@ -738,6 +806,27 @@ pub fn emit(
     // `widen` itself refuses where a console wave runs as two host waves in a bigger group).
     // Where they cannot be, the translation says so in [`HostShader::kept_per_lane`], which the
     // renderer counts when it makes the pipeline (rule 32: loud at run time, not only here).
+    WAVE_TAKEN.set(None);
+    // `XUMA_LOWER` WAVE (study S5): where the host's wave is the console's, every branch on a
+    // lane mask whose wave-wide meaning is known is taken as the console takes it, by the
+    // whole wave ([`widen`] seeded with all of them). If that form cannot be made, the forms
+    // below are made as without the switch (said in [`wave_taken`]).
+    if lowering() & lowering::WAVE != 0
+        && native.stage == HwStage::Cs
+        && !(native.wave64 && lower::host_max_wave() == 32)
+    {
+        let seed: Vec<usize> = (0..st.wave_any.len()).filter(|&b| st.wave_any[b].is_some()).collect();
+        if !seed.is_empty() {
+            match widen(c, native, p, &seed, crate::env_var_os("BOXON_WAVE_WHY").is_some()) {
+                Ok((shader, wave)) if wave != Some(64) || !native.wave64 => {
+                    WAVE_TAKEN.set(Some(Ok(seed.len() as u32)));
+                    return Ok(shader);
+                }
+                Ok(_) => WAVE_TAKEN.set(Some(Err("needs 64-lane host waves".into()))),
+                Err(e) => WAVE_TAKEN.set(Some(Err(e.to_string()))),
+            }
+        }
+    }
     let mut kept_per_lane = None;
     if native.stage == HwStage::Cs {
         let splits = lower::scalar_splits(p, st).unwrap_or_default();

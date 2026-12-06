@@ -83,6 +83,10 @@ impl Dev {
             let mut pexf = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
             let has_pex = has_ext(&instance, phys, ash::khr::pipeline_executable_properties::NAME);
             let has_m5 = has_ext(&instance, phys, ash::khr::maintenance5::NAME);
+            // The compiled code of a pipeline on AMD's Windows driver, which reports no internal
+            // representation (vk-xlcost's ISA at the run's wave size): only when a tool asks
+            // (`XUMA_SHADER_INFO`, set by vk-xlcost), so other devices stay as they were.
+            let has_info = std::env::var_os("XUMA_SHADER_INFO").is_some() && has_ext(&instance, phys, ash::amd::shader_info::NAME);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13).push_next(&mut dbf).push_next(&mut rob2).push_next(&mut mesh);
             if has_m5 {
                 f2 = f2.push_next(&mut m5f);
@@ -112,6 +116,9 @@ impl Dev {
             }
             if has_pex {
                 exts.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
+            if has_info {
+                exts.push(ash::amd::shader_info::NAME.as_ptr());
             }
             if has_rt {
                 exts.push(ash::khr::acceleration_structure::NAME.as_ptr());

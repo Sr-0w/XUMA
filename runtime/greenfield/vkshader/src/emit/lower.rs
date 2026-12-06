@@ -358,8 +358,27 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// An open `if` region of vector instructions under one lane guard (`XUMA_LOWER` REGIONS).
+struct Region {
+    guard: Bool,
+    /// The block before the region: its branch enters the region where the guard holds.
+    head: usize,
+    join: usize,
+    /// The region's first block, and the guard's value that branches to it.
+    then: usize,
+    cond: V,
+    /// The instructions lowered inside, in order.
+    insts: Vec<(usize, usize)>,
+    /// The values they wrote.
+    written: HashSet<Value>,
+}
+
 struct Lower<'a> {
     s: Shader,
+    /// See [`Region`].
+    region: Option<Region>,
+    /// The instruction being lowered is inside [`Self::region`]: its guard is the region's.
+    region_inst: bool,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
@@ -2257,6 +2276,8 @@ impl<'a> Lower<'a> {
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             src0: None,
+            region: None,
+            region_inst: false,
             console_lanes,
             split_lds,
             lds_meet,
@@ -3045,7 +3066,7 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
-                self.inst(b, i)?;
+                self.region_inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
@@ -3055,6 +3076,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.close_region()?;
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -3827,6 +3849,34 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
+    /// [`Self::memory`]'s count of an address past the title window (rule 5/32 diagnostic).
+    fn count_past(&mut self, lo: V, hi: V, high: V, end: V, guard: Option<V>) {
+        use super::shader::{FLAT_PAST, USER_MEMORY_BASE};
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let mut past = self.s.m.cmp(c, pred::IUGE, high, end);
+        if let Some(g) = guard {
+            past = self.s.m.bin(c, Bin::And, past, g);
+        }
+        let noting = self.begin_guarded(Some(past));
+        let c = self.cur;
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let past_slot = k(self, FLAT_PAST);
+        let at = self.s.m.bin(c, Bin::Add, base, past_slot);
+        let counter = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
+        let (iu, zero, one, four, mask, void) = (self.s.m.undef(i32t), k(self, 0), k(self, 1), k(self, 4), self.s.m.i8(3), self.s.t.void);
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, zero, iu, iu, one]);
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, four, iu, lo, hi, iu, iu, mask, four]);
+        // This shader's entry (by container id) in the per-shader table: count, id, address.
+        let id = super::container_id();
+        let entry = super::shader::FLAT_PAST_TABLE + (id % super::shader::FLAT_PAST_ENTRIES) * 16;
+        let (at_count, at_rest, idv, mask3) = (k(self, entry), k(self, entry + 4), k(self, id), self.s.m.i8(7));
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, at_count, iu, iu, one]);
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four]);
+        self.end_guarded(noting, &[]);
+    }
+
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs` `TITLE_ADDRESS_BITS`): the
     /// title-space root (`shader.rs` `TITLE_SPACE`: one raw buffer at the title space's GPU base,
     /// a constant of the host shader) and the byte offset in it, the address's low 32 bits; its
@@ -3860,27 +3910,11 @@ impl<'a> Lower<'a> {
         let h = self.s.title_handle(if read_only { 0 } else if coherent { 2 } else { 1 });
         self.s.hi_of.insert(lo, high);
         // Past the window: counted, with the address, in a branch (rule 5/32; the count is the
-        // host's stats line, no lane waits on it).
-        let mut past = self.s.m.cmp(c, pred::IUGE, high, end);
-        if let Some(g) = guard {
-            past = self.s.m.bin(c, Bin::And, past, g);
+        // host's stats line, no lane waits on it). Not in production shaders with
+        // `XUMA_LOWER` NO_DIAG: the access still reads zeros and drops its write above.
+        if super::lowering() & super::lowering::NO_DIAG == 0 {
+            self.count_past(lo, hi, high, end, guard);
         }
-        let noting = self.begin_guarded(Some(past));
-        let c = self.cur;
-        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
-        let past_slot = k(self, FLAT_PAST);
-        let at = self.s.m.bin(c, Bin::Add, base, past_slot);
-        let counter = self.s.heap_handle(c, at, false, false, (11 | 0x1000, 0));
-        let (iu, zero, one, four, mask, void) = (self.s.m.undef(i32t), k(self, 0), k(self, 1), k(self, 4), self.s.m.i8(3), self.s.t.void);
-        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, zero, iu, iu, one]);
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, four, iu, lo, hi, iu, iu, mask, four]);
-        // This shader's entry (by container id) in the per-shader table: count, id, address.
-        let id = super::container_id();
-        let entry = super::shader::FLAT_PAST_TABLE + (id % super::shader::FLAT_PAST_ENTRIES) * 16;
-        let (at_count, at_rest, idv, mask3) = (k(self, entry), k(self, entry + 4), k(self, id), self.s.m.i8(7));
-        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[counter, zero, at_count, iu, iu, one]);
-        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[counter, at_rest, iu, idv, lo, hi, iu, mask3, four]);
-        self.end_guarded(noting, &[]);
         // Diagnostic (`BOXON_PAGE_USAGE=1`, pass A v2: what the GPU reads by address): the first
         // active lane of each access marks its 64 KiB page in a bitmap after the per-shader table
         // (`shader.rs` `PAGE_USAGE_AT`), which the host reads and clears each present.
@@ -4909,14 +4943,28 @@ impl<'a> Lower<'a> {
                 }
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, m);
+            let r = self.s.m.select(c, z, zero, m);
+            self.note_legacy(r, z, a, b);
+            return r;
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let r = self.s.m.select(c, z, zero, m);
+        self.note_legacy(r, z, a, b);
+        r
+    }
+
+    /// With `XUMA_LOWER` FINITE: a legacy product's zero test, for the finiteness pass over
+    /// the whole module (`bitcode::finite`).
+    fn note_legacy(&mut self, select: V, test: V, a: V, b: V) {
+        // (on RDNA hosts only, whose form already lets a zero product of finite factors have
+        // either sign, `rdna::LEGACY`; other hosts keep the spelled-out rule)
+        if super::lowering() & super::lowering::FINITE != 0 && host_rdna() & super::rdna::LEGACY != 0 {
+            self.s.m.note_legacy(super::bitcode::finite::Legacy { select, test, a, b });
+        }
     }
 
     /// Flushes f32 subnormals to signed zero, keeping all other values and
@@ -4946,7 +4994,9 @@ impl<'a> Lower<'a> {
         let z = self.s.m.bin(cur, Bin::Or, az, bz);
         // +0 + c, so the sign of a zero addend follows the addition.
         let addend = self.s.m.bin(cur, Bin::Add, zero, c);
-        self.s.m.select(cur, z, addend, fused)
+        let r = self.s.m.select(cur, z, addend, fused);
+        self.note_legacy(r, z, a, b);
+        r
     }
 
     /// Pass E: the lane mask a join at a lifted query's exit takes on the edge from the query
@@ -5544,6 +5594,10 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if self.region_inst {
+            // (the region's branch holds it)
+            return Ok(None);
+        }
         match self.x.st.guards[b][i] {
             None => Ok(None),
             Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
@@ -6644,6 +6698,165 @@ impl<'a> Lower<'a> {
 
     // ---- instructions ----
     // ---- instructions ----
+
+    /// [`Self::inst`], inside, before or after an `if` region of vector instructions under one
+    /// lane guard (`XUMA_LOWER` REGIONS, study S2). Without the switch: [`Self::inst`].
+    ///
+    /// The console masks a vector instruction's writes with EXEC for free; the per-lane form
+    /// gives each guarded VGPR write a select between the new value and the old one. Here a
+    /// run of such instructions under the same guard is lowered once inside `if (guard)`, and
+    /// each register they write is joined after it (the new value where the guard held, the
+    /// value before the region elsewhere): the driver's compiler makes that join an
+    /// EXEC-masked write, as the console's code has it.
+    ///
+    /// Inside: VALU instructions with that guard that write VGPRs only, read no lane mask as
+    /// data and move nothing between lanes (no DPP, lane reads or writes, compares). Scalar
+    /// instructions met while a region is open read nothing it writes (it writes VGPRs only):
+    /// they are lowered before it, in its head, which every lane that reaches the region runs.
+    /// `s_waitcnt` and the like lower to nothing and leave it open. Anything else closes it.
+    fn region_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        if super::lowering() & super::lowering::REGIONS == 0 {
+            return self.inst(b, i);
+        }
+        let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+        let name = inst.name();
+        let sectioned = self.sections.get(&b).is_some_and(|s| s.contains_key(&i));
+        if !sectioned && let Some(g) = self.region_eligible(inst, b, i) {
+            if self.region.as_ref().is_some_and(|r| r.guard != g) {
+                self.close_region()?;
+            }
+            if self.region.is_none() {
+                // (a guard the lowering cannot form: the instruction as without regions, which
+                // says why where its value is read)
+                let Ok(gv) = self.boolean(g, self.cur) else { return self.inst(b, i) };
+                let (head, join) = self.begin_guarded(Some(gv)).expect("a guard");
+                let then = self.cur;
+                self.region = Some(Region { guard: g, head, join, then, cond: gv, insts: Vec::new(), written: HashSet::new() });
+            }
+            self.region_inst = true;
+            let r = self.inst(b, i);
+            self.region_inst = false;
+            let region = self.region.as_mut().expect("open");
+            region.insts.push((b, i));
+            region.written.extend(inst.writes.iter().map(|w| w.1));
+            return r;
+        }
+        if self.region.is_some() && !sectioned {
+            match &inst.fields {
+                Fields::Sopp { .. } if name != "s_barrier" && !name.starts_with("s_cbranch") && !name.starts_with("s_branch") => {
+                    return self.inst(b, i);
+                }
+                // A compare of values from before the region: each lane's bit, as before it.
+                Fields::Valu(v)
+                    if name.starts_with("v_cmp_")
+                        && v.dpp.is_none()
+                        && !self.x.res.waterfall.compares.contains(&(b, i))
+                        && inst.reads.iter().all(|r| !self.region.as_ref().expect("open").written.contains(&r.1)) =>
+                {
+                    let head = self.region.as_ref().expect("open").head;
+                    let inside = self.cur;
+                    self.cur = head;
+                    let r = self.inst(b, i);
+                    if self.cur != head {
+                        let region = self.region.as_mut().expect("open");
+                        self.s.m.terminate(self.cur, Term::CondBr(region.cond, region.then, region.join));
+                        region.head = self.cur;
+                    }
+                    self.cur = inside;
+                    return r;
+                }
+                Fields::Sop { .. } | Fields::Smem { .. } => {
+                    let head = self.region.as_ref().expect("open").head;
+                    let inside = self.cur;
+                    self.cur = head;
+                    let r = self.inst(b, i);
+                    if self.cur != head {
+                        // It made blocks of its own (its branch replaced the head's): the region
+                        // is entered from where it ended.
+                        let region = self.region.as_mut().expect("open");
+                        self.s.m.terminate(self.cur, Term::CondBr(region.cond, region.then, region.join));
+                        region.head = self.cur;
+                    }
+                    self.cur = inside;
+                    return r;
+                }
+                _ => {}
+            }
+        }
+        self.close_region()?;
+        self.inst(b, i)
+    }
+
+    /// The guard of an instruction [`Self::region_inst`] can lower inside a region.
+    fn region_eligible(&self, inst: &Inst, b: usize, i: usize) -> Option<Bool> {
+        let g = self.x.st.guards[b][i]?;
+        let Fields::Valu(v) = &inst.fields else { return None };
+        let name = inst.name();
+        let plain = v.dpp.is_none()
+            && !name.starts_with("v_cmp")
+            && !name.starts_with("v_interp")
+            && !name.starts_with("v_readlane")
+            && !name.starts_with("v_readfirstlane")
+            && !name.starts_with("v_writelane")
+            && !name.starts_with("v_permlane")
+            && !name.starts_with("v_mbcnt")
+            && !self.x.res.waterfall.compares.contains(&(b, i))
+            && !self.rq.dead_sites.contains_key(&(b, i))
+            && !self.rq.attr_loads.contains_key(&(b, i));
+        let vgprs_only = !inst.writes.is_empty() && inst.writes.iter().all(|w| matches!(w.0, Reg::V(_)));
+        let st = self.x.st;
+        // (EXEC itself is the guard's business, not data; a select's mask is read as each
+        // lane's own bit, [`Self::boolean`], which needs no other lane)
+        let select_mask = match (name, v.src.get(2)) {
+            ("v_cndmask_b32", Some(&Operand::Scalar { code, .. })) => Some(code),
+            _ => None,
+        };
+        let no_mask = inst.reads.iter().all(|r| {
+            matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                || matches!((r.0, select_mask), (Reg::S(c), Some(m)) if c == m || c == m + 1)
+                || !st.masks.contains_key(&r.1) && !st.highs.contains_key(&r.1) && !matches!(r.0, Reg::Scc)
+        });
+        let simple = self.halves.is_none() && self.exchange.is_none() && !self.local;
+        (plain && vgprs_only && no_mask && simple).then_some(g)
+    }
+
+    /// Closes [`Self::region`]: each register its instructions wrote is joined, the new value
+    /// from the region and the value before it from its head.
+    fn close_region(&mut self) -> Result<(), Stop> {
+        let Some(region) = self.region.take() else { return Ok(()) };
+        let then = self.cur;
+        self.s.m.terminate(then, Term::Br(region.join));
+        // The value before the region of each value written in it, in the head.
+        let mut outside: HashMap<Value, V> = HashMap::new();
+        let mut joins = Vec::new();
+        for &(b, i) in &region.insts {
+            let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+            for &(reg, new) in &inst.writes {
+                let Some(Val::I32(x)) = self.vals.get(&new).copied() else { continue };
+                let old = match inst.read(reg) {
+                    Some(o) if region.written.contains(&o) => outside.get(&o).copied(),
+                    Some(o) => {
+                        self.cur = region.head;
+                        let r = self.i32_of(o).ok();
+                        self.cur = then;
+                        r
+                    }
+                    None => None,
+                };
+                let old = old.unwrap_or_else(|| self.s.m.i32(0));
+                outside.insert(new, old);
+                joins.push((new, x, old));
+            }
+        }
+        self.cur = region.join;
+        for (new, x, old) in joins {
+            let phi = self.s.m.phi(region.join, self.s.t.i32);
+            self.s.m.set_phi(phi, vec![(x, then), (old, region.head)]);
+            self.vals.insert(new, Val::I32(phi));
+            self.floats.remove(&new);
+        }
+        Ok(())
+    }
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];

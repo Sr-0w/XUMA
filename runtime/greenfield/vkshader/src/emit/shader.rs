@@ -953,6 +953,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        // `XUMA_LOWER` FINITE: the legacy products' zero tests the whole module proves
+        // unnecessary (`bitcode::finite`), before the clean-up drops what they read.
+        let proved = self.m.prove_legacy();
+        super::bitcode::finite::LAST.set(proved);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
