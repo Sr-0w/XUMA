@@ -1434,12 +1434,17 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     let pending_seq = boxon_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
     let physical = PHYSICAL.try_lock().ok()?;
     let Some(slice) = physical.slice_at_try(at) else {
+        // No physical page of the title's (no xmem view): committed memory, umem's, or nothing.
+        // DirectStorage destinations are often there (vk184: G on a resource in committed memory
+        // printed no note): the DS records, the ledger's page and umem's binding still say what
+        // wrote the bytes and when.
         let h = history::describe(at & !(PAGE - 1), None);
-        return match pending_seq {
-            Some(seq) => Some(format!("no page mapped | PENDING REMAP seq {seq}{h}")),
-            None if !h.is_empty() => Some(format!("no page mapped{h}")),
-            None => None,
-        };
+        let mut kept = super::dstorage::kept::note(at, readable_now).unwrap_or_default();
+        kept += &super::dstorage::kept::ledger_note(at, readable_now).unwrap_or_default();
+        kept += &umem::ledger::crash_note(at as u64);
+        let gpu = super::umem::crash_bound_with(at).unwrap_or_else(|| "umem: n/a".into());
+        let pending = pending_seq.map_or(String::new(), |seq| format!(" | PENDING REMAP seq {seq}"));
+        return Some(format!("no physical page of the title's (committed or not mapped) | {gpu}{pending}{h}{kept}"));
     };
     let pool = slice.section.pool.map(|p| p + (slice.index * PAGE) as u64);
     let shown = umem::ledger::global().try_lock().ok().map(|l| addresses_in(&l, &slice)).unwrap_or_default();
