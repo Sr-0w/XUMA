@@ -56,6 +56,8 @@ struct Home {
     off: u64,
     refs: u32,
     due: bool,
+    /// Due because an op reads its slot (a table read), not only because its bytes changed.
+    read: bool,
     /// The sync epoch it was last copied in (`take_due`).
     copied: u64,
 }
@@ -92,7 +94,7 @@ impl Homes {
             return None;
         }
         let off = crate::arena::take(&mut self.free, key.span(), 256)?;
-        self.homes.insert(key, Home { off, refs: 1, due: false, copied: u64::MAX });
+        self.homes.insert(key, Home { off, refs: 1, due: false, read: false, copied: u64::MAX });
         self.slots.insert(index, key);
         Some(off)
     }
@@ -116,6 +118,7 @@ impl Homes {
     pub(crate) fn read(&mut self, index: u32) {
         let Some(key) = self.slots.get(&index) else { return };
         if let Some(h) = self.homes.get_mut(key) {
+            h.read = true;
             if !h.due {
                 h.due = true;
                 self.due.push(*key);
@@ -137,6 +140,14 @@ impl Homes {
         self.due.iter().any(|k| k.kind == ExactKind::Unordered)
     }
 
+    /// `key` is not due (left stale).
+    pub(crate) fn clear_due_of(&mut self, key: Key) {
+        self.due.retain(|k| *k != key);
+        if let Some(h) = self.homes.get_mut(&key) {
+            h.due = false;
+        }
+    }
+
     pub(crate) fn clear_due(&mut self) {
         for k in self.due.drain(..) {
             if let Some(h) = self.homes.get_mut(&k) {
@@ -150,16 +161,22 @@ impl Homes {
     /// two ops) an op is not promised what an earlier one wrote (D3D12's and the console's
     /// contract: a UAV barrier orders them), so one copy per epoch reads what the op may rely on.
     pub(crate) fn take_due(&mut self, epoch: u64) -> Vec<(Key, u64)> {
+        self.take_due_read(epoch).into_iter().map(|(k, off, _)| (k, off)).collect()
+    }
+
+    /// `take_due`, with whether an op reads each (a table read) or only its bytes changed.
+    pub(crate) fn take_due_read(&mut self, epoch: u64) -> Vec<(Key, u64, bool)> {
         let due = std::mem::take(&mut self.due);
         due.into_iter()
             .filter_map(|k| {
                 let h = self.homes.get_mut(&k)?;
                 h.due = false;
+                let read = std::mem::take(&mut h.read);
                 if h.copied == epoch {
                     return None;
                 }
                 h.copied = epoch;
-                Some((k, h.off))
+                Some((k, h.off, read))
             })
             .collect()
     }
@@ -168,14 +185,10 @@ impl Homes {
     /// bytes from the CPU between lists without a barrier the epochs see (the D3D12 path refreshes
     /// its copies per list, shadow.rs:5875-5877).
     pub(crate) fn stale_all(&mut self) {
-        // C9.4 (closure C4): due at the next op whether or not a table read names its slot (a slot
-        // reached by a computed heap index has no per-op hook).
-        for (k, h) in self.homes.iter_mut() {
+        // (Copied at its next read: the CPU's and DirectStorage's writes are reported by bytes, C8,
+        // `stale`; vk203: due at every list start, 103.7 M copies instead of 0.5 M.)
+        for h in self.homes.values_mut() {
             h.copied = u64::MAX;
-            if !h.due {
-                h.due = true;
-                self.due.push(*k);
-            }
         }
     }
 
@@ -391,15 +404,22 @@ impl VulkanBackend {
         }
         // Precise sync: one copy per epoch (`Homes::take_due`); otherwise every op is its own.
         let epoch = if self.precise { self.sync_stats.epochs } else { u64::MAX - 1 - (self.draws + self.dispatches) };
-        let due = self.exact.take_due(epoch);
+        let due = self.exact.take_due_read(epoch);
         if due.is_empty() {
             return;
         }
         let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
         self.end_pass(cb);
         self.barrier_all(cb);
-        for (key, off) in due {
+        for (key, off, read) in due {
             let spans = self.tm.as_ref().map(|t| exact_copy_spans(t, key.addr, key.len)).unwrap_or_default();
+            if spans.is_empty() && !read {
+                // Its bytes changed and are gone, and no op reads it through a table: it stays stale
+                // (copied at a read, which says it aloud if the memory is still gone).
+                self.exact.stale(key);
+                self.exact.clear_due_of(key);
+                continue;
+            }
             if spans.is_empty() {
                 let tl = umem::timeline::hole("buffer view not on 4 bytes: title memory gone before its copy", key.addr);
                 self.fail("buffer view not on 4 bytes: title memory gone before its copy (stale copy read)", || format!("{:#x} {tl}", key.addr));
@@ -527,8 +547,10 @@ mod tests {
         // The title's bytes changed (the registry, C8); no op reads slot 1 through a table.
         h.stale(key(0x2, 100));
         assert_eq!(h.take_due(7), vec![(key(0x2, 100), a)], "a stale home was not copied without a table read");
-        // A list starts: every home is due again.
+        // A list starts: copied again at its next read only (writes are reported by bytes, C8).
         h.stale_all();
+        assert!(h.take_due(8).is_empty());
+        h.read(1);
         assert_eq!(h.take_due(8), vec![(key(0x2, 100), a)]);
     }
 

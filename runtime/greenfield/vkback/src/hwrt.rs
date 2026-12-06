@@ -1434,7 +1434,7 @@ mod tests {
 }
 
 /// (A2) The physical page each of `n` pages from `dest` (page-aligned down) shows now.
-fn shown_pages(dest: u64, n: usize) -> Vec<Option<umem::ledger::Backing>> {
+pub(crate) fn shown_pages(dest: u64, n: usize) -> Vec<Option<umem::ledger::Backing>> {
     let base = dest & !(umem::ledger::PAGE - 1);
     let l = umem::ledger::lock();
     (0..n as u64).map(|i| l.shown_at(base + i * umem::ledger::PAGE).map(|(_, p)| p.backing)).collect()

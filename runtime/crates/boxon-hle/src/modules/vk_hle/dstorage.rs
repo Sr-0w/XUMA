@@ -743,6 +743,7 @@ fn work(scheduler: &'static Scheduler) {
         let traced = Traced::start(&job);
         let reading = boxon_gpu_vk::timeline::span("streaming: a request");
         kept::current(job.lane, job.seq);
+        check_destination_identity(&job.request, &job.note);
         let result = execute(&job.request);
         reading.end();
         if result.is_ok() && let Some((s, e)) = destination_range(&job.request) {
@@ -839,6 +840,14 @@ impl Lanes {
             .filter(|(_, l, _)| l.class == class)
             .filter_map(|(&id, l, at)| Some((l.clock, l.reads.get(at)?.0, id, at)))
             .min()?;
+        // DS-0: two queues writing the same bytes at once land in no defined order (DS-2 orders them
+        // by physical identity); until then, said aloud.
+        if let Some((s, e)) = self.lanes.get(&id).and_then(|l| l.reads.get(at)).and_then(|(_, r)| destination_range(&r.request)) {
+            let other = self.lanes.iter().filter(|(l, _)| **l != id).flat_map(|(&l, ln)| ln.writing.values().map(move |&(os, oe)| (l, os, oe))).find(|&(_, os, oe)| os < e && s < oe);
+            if let Some((l, os, oe)) = other {
+                crate::loud::fail("DS-0: two DirectStorage queues write the same bytes at once", || format!("queue {id:#x} {s:#x}..{e:#x}, queue {l:#x} {os:#x}..{oe:#x}"));
+            }
+        }
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.get(at)?;
         let staging = staging_bytes(&request);
@@ -1085,6 +1094,9 @@ fn trace() -> u8 {
 struct Note {
     /// Streaming log only: what title memory showed at an address destination when it was enqueued.
     ids_enqueued: Option<(u64, [(usize, usize); 4])>,
+    /// DS-0 (C0): the ledger's identity of an address destination's pages at the title's Submit (a
+    /// hash of page numbers and generations, and how many pages it knew), checked at the write.
+    ledger_at_submit: Option<(u64, u32)>,
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
@@ -1116,6 +1128,9 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
+        if request.options & PAGE_DESTINATION == 0 && !request.destination.is_null() {
+            self.ledger_at_submit = Some(ledger_print(&ledger_ids(request.destination as usize, request.destination_size.max(request.source_size) as usize)));
+        }
         if trace() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
         }
@@ -1123,6 +1138,42 @@ impl Note {
             self.at_submit = list_hash(request);
         }
     }
+}
+
+/// DS-0 (C0: identity is the ledger's): page number and generation of each 64 KiB page of
+/// `[addr, addr + len)` as the ledger shows them now; None for a page it does not know.
+fn ledger_ids(addr: usize, len: usize) -> Vec<Option<(u64, u32)>> {
+    let base = addr & !0xffff;
+    let n = (addr - base + len.max(1)).div_ceil(0x10000);
+    let l = umem::ledger::lock();
+    (0..n).map(|i| l.shown_at((base + i * 0x10000) as u64).map(|(num, p)| (num, p.r#gen))).collect()
+}
+
+/// DS-0: an address destination against its identity at the title's Submit, right before the write:
+/// a page the ledger knew at Submit that is gone or shows another page or generation now is a
+/// rule-32 error (the bytes would go where the title no longer has its destination). Pages the
+/// ledger knows at neither moment are memory it does not track (the title's plain CPU memory).
+fn check_destination_identity(request: &Request, note: &Note) {
+    let Some((was, known)) = note.ledger_at_submit else { return };
+    if known == 0 {
+        return;
+    }
+    let (at, len) = (request.destination as usize, request.destination_size.max(request.source_size) as usize);
+    let now = ledger_ids(at, len);
+    let (h, k) = ledger_print(&now);
+    if h != was {
+        crate::loud::fail("DS-0 (C0): a DirectStorage destination's pages changed between the title's Submit and the write", || format!("{at:#x}+{len:#x}: {known} pages known at Submit, {k} now; now {now:?}"));
+    }
+}
+
+/// A hash of a destination's ledger identities (a page the ledger does not know counts as 0) and how
+/// many pages it knows.
+fn ledger_print(ids: &[Option<(u64, u32)>]) -> (u64, u32) {
+    let h = ids.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, id| {
+        let (n, g) = id.unwrap_or((0, 0));
+        (h ^ n ^ u64::from(g) << 48).wrapping_mul(0x0100_0000_01b3)
+    });
+    (h, ids.iter().filter(|i| i.is_some()).count() as u32)
 }
 
 /// A hash of the page numbers a request's list holds now; 0 without one.
@@ -2155,6 +2206,43 @@ mod tests {
 
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    /// DS-0 (C0): a destination page the ledger knew at the title's Submit that shows another page
+    /// at the write is a rule-32 error; memory the ledger does not track (here the test's own) is
+    /// not checked.
+    #[test]
+    fn ds0_a_destination_whose_pages_changed_since_submit_is_loud() {
+        const KIND: &str = "DS-0 (C0): a DirectStorage destination's pages changed between the title's Submit and the write";
+        // A page of the title's at an address of the test's own (never written: the check reads the ledger only).
+        let at: usize = 0x7d00_0000_0000;
+        let (first, second) = {
+            let mut l = umem::ledger::lock();
+            let a = l.allocate(1, |_| umem::ledger::Backing::Pool(0x7d00_0000_0000)).unwrap();
+            let b = l.allocate(1, |_| umem::ledger::Backing::Pool(0x7d00_0001_0000)).unwrap();
+            l.map(at as u64, &[a]).unwrap();
+            (a, b)
+        };
+        let r = request(0, at as *mut c_void, 0x100, std::ptr::null(), 0, 0x100);
+        let mut note = Note::default();
+        note.submitted(&r, false);
+        let before = crate::loud::count(KIND);
+        check_destination_identity(&r, &note);
+        assert_eq!(crate::loud::count(KIND), before, "an unchanged destination was reported");
+        // The title shows another page there before the write.
+        umem::ledger::lock().map(at as u64, &[second]).unwrap();
+        check_destination_identity(&r, &note);
+        assert_eq!(crate::loud::count(KIND), before + 1, "DS-0: a destination whose page changed since Submit was not reported");
+        // Memory the ledger does not track: not checked.
+        let mut own = vec![0u8; 0x100];
+        let r2 = request(0, own.as_mut_ptr().cast(), 0x100, std::ptr::null(), 0, 0x100);
+        let mut note2 = Note::default();
+        note2.submitted(&r2, false);
+        check_destination_identity(&r2, &note2);
+        assert_eq!(crate::loud::count(KIND), before + 1, "memory the ledger does not track was reported");
+        let mut l = umem::ledger::lock();
+        l.unmap(at as u64, 0x10000).unwrap();
+        l.free(&[first, second]).unwrap();
     }
 
     #[test]

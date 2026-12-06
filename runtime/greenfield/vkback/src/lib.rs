@@ -1523,7 +1523,17 @@ impl VulkanBackend {
             self.hwrt_return_pieces(pieces);
             if now > 0 {
                 // C9.7 (audit P2-H): a ray misses geometry the console's structure holds.
-                let what: Vec<String> = self.hwrt.as_ref().map(|h| h.unresolved_keys.iter().take(6).map(|k| format!("{k:#x} (built there {}, forgotten there {})", h.built_at.get(k).copied().unwrap_or(0), h.forgotten_at.get(k).copied().unwrap_or(0))).collect()).unwrap_or_default();
+                let what: Vec<String> = self.hwrt.as_ref().map(|h| h.unresolved_keys.iter().take(6).map(|k| {
+                    // (A2) What its address shows now against the pages it was built in.
+                    let pages = match h.built_pages.get(k) {
+                        Some((_, built)) => {
+                            let now = crate::hwrt::shown_pages(*k, built.len());
+                            if now == *built { "same pages".to_string() } else if now.iter().all(Option::is_none) { "nothing shown".to_string() } else { format!("other pages ({} of {} differ)", now.iter().zip(built).filter(|(a, b)| a != b).count(), built.len()) }
+                        }
+                        None => "pages not recorded".to_string(),
+                    };
+                    format!("{k:#x} (built there {}, forgotten there {}, suspended {}, now: {pages})", h.built_at.get(k).copied().unwrap_or(0), h.forgotten_at.get(k).copied().unwrap_or(0), h.suspended.contains_key(k))
+                }).collect()).unwrap_or_default();
                 self.fail("C9: hardware RT top level: an instance names an address with no host bottom level (inactive)", || format!("{now} instances in the builds the GPU finished up to serial {done}; addresses: {}", what.join(", ")));
             }
         }
