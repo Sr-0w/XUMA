@@ -187,6 +187,24 @@ placement rule for derived data under pressure (an explicit, counted GTT placeme
 already are, never a silent fallback); (3) the lasting answer, pass C: textures sampled from title
 memory without permanent copies (the 9 GB of copies is the duplication C forbids).
 
+**Run profile rule: development runs are RT OFF by default until pass E is validated (lead, 2026-12-06).**
+* **RT OFF by default** (no `BOXON_HW_RT=1`) for every development run whose work does not concern
+  ray tracing directly, as long as the hardware ray-tracing implementation is not finished.
+* RT OFF runs develop, diagnose and validate the shared foundations: memory, descriptors, textures,
+  geometry, streaming, synchronisation and stability.
+* The method is unchanged: non-STRICT runs inventory the violations, STRICT runs validate the fixes.
+* **RT ON** (`BOXON_HW_RT=1`) when a change concerns ray tracing directly: BLAS/TLAS, their
+  dependencies, their lifetime, or the memory pressure they bring.
+* **Periodic RT ON validations** as well, to catch regressions across components.
+* Performance is compared only between runs with the same RT profile and equivalent conditions.
+* Turning RT off is only a development and diagnostic tool, never a solution to an architectural or
+  graphical defect.
+* Once pass E is finished and validated, RT ON becomes the default again.
+* The final goal is strictly unchanged: 30 fps stable in real gameplay, native 2560x1440, Xbox Series
+  X profile, **RT on**, STRICT Native Only, no frame generation, no architectural or graphical
+  compromise.
+
+
 **Closing gate of the memory redesign (lead, 2026-12-06): independent global validation.** Before any
 further performance or visual work, the memory redesign (M0-M5, C8 and every fix since) is closed
 only when: (1) an independent audit (a fresh Fable agent, clean context, worktree `wt-audit`, branch
