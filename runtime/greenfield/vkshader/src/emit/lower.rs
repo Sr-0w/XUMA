@@ -1890,6 +1890,12 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// Buffer atomics with no DXIL operation of their own (`buffer_atomic_sub`, `_inc`, `_dec`): codes
+/// past DXIL's atomic operations (0-8) and below compare-exchange's `u32::MAX`.
+const ATOMIC_SUB: u32 = u32::MAX - 3;
+const ATOMIC_INC: u32 = u32::MAX - 2;
+const ATOMIC_DEC: u32 = u32::MAX - 1;
+
 impl<'a> Lower<'a> {
     #[cfg(test)]
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
@@ -4155,7 +4161,7 @@ impl<'a> Lower<'a> {
             "umin" => Some((6, v)),
             "umax" => Some((7, v)),
             "swap" => Some((8, v)),
-            "fmin" | "fmax" => None,
+            "fmin" | "fmax" | "inc" | "dec" => None,
             _ => return Err(name),
         };
         let at = self.begin_guarded(guard);
@@ -4171,6 +4177,8 @@ impl<'a> Lower<'a> {
                     &[h, code, byte, iu, iu, x],
                 )
             }
+            // RDNA's wrapping forms, as for buffers.
+            None if op == "inc" || op == "dec" => self.buffer_wrap_atomic(h, [byte, iu, iu], v, op == "inc"),
             None => {
                 // A float minimum or maximum has no atomic operation on
                 // the host: the dword is exchanged for the smaller (larger)
@@ -6422,6 +6430,44 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// `buffer_atomic_inc` (`inc`) or `buffer_atomic_dec` (and `global_atomic_inc`/`_dec` over title
+    /// memory) on the dword at `coords` of the buffer
+    /// `h` with `data`: RDNA's wrapping forms (ISA: inc `mem = mem >= data ? 0 : mem + 1`, dec
+    /// `mem = mem == 0 || mem > data ? data : mem - 1`, unsigned), which DXIL lacks, as a
+    /// compare-exchange loop from the dword's value (an OR of 0); the old value returns.
+    fn buffer_wrap_atomic(&mut self, h: V, coords: [V; 3], data: V, inc: bool) -> V {
+        let i32t = self.s.t.i32;
+        let pre = self.cur;
+        let (or, zero, one) = (self.s.m.i32(2), self.s.m.i32(0), self.s.m.i32(1));
+        let mut args = vec![h, or];
+        args.extend(coords);
+        args.push(zero);
+        let init = self.s.op(pre, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let old = self.s.m.phi(lp, i32t);
+        let new = if inc {
+            let wrap = self.s.m.cmp(lp, pred::IUGE, old, data);
+            let up = self.s.m.bin(lp, Bin::Add, old, one);
+            self.s.m.select(lp, wrap, zero, up)
+        } else {
+            let at_zero = self.s.m.cmp(lp, pred::EQ, old, zero);
+            let above = self.s.m.cmp(lp, pred::IUGT, old, data);
+            let wrap = self.s.m.bin(lp, Bin::Or, at_zero, above);
+            let down = self.s.m.bin(lp, Bin::Sub, old, one);
+            self.s.m.select(lp, wrap, data, down)
+        };
+        let mut args = vec![h];
+        args.extend(coords);
+        args.extend([old, new]);
+        let prev = self.s.op(lp, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &args);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
@@ -13199,10 +13245,15 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let store = name.starts_with("buffer_store_");
         // DXIL atomic operations: add, and, or, xor, signed and unsigned
-        // min and max, exchange; compare-exchange apart.
+        // min and max, exchange; compare-exchange apart. `sub` is an add of
+        // the negated data; RDNA's wrapping `inc` and `dec`, which DXIL
+        // lacks, are compare-exchange loops (`buffer_wrap_atomic`).
         let atomic = match name.strip_prefix("buffer_atomic_") {
             None => None,
             Some("add") => Some(0),
+            Some("sub") => Some(ATOMIC_SUB),
+            Some("inc") => Some(ATOMIC_INC),
+            Some("dec") => Some(ATOMIC_DEC),
             Some("and") => Some(1),
             Some("or") => Some(2),
             Some("xor") => Some(3),
@@ -13524,10 +13575,19 @@ impl<'a> Lower<'a> {
                     79,
                     &args,
                 )
+            } else if op == ATOMIC_INC || op == ATOMIC_DEC {
+                self.buffer_wrap_atomic(h, coords, vals[0], op == ATOMIC_INC)
             } else {
+                let (op, data) = if op == ATOMIC_SUB {
+                    // mem - data = mem + (0 - data), modulo 2^32; the old value returns.
+                    let zero = self.s.m.i32(0);
+                    (0, self.s.m.bin(self.cur, Bin::Sub, zero, vals[0]))
+                } else {
+                    (op, vals[0])
+                };
                 let mut args = vec![h, self.s.m.i32(op)];
                 args.extend(coords);
-                args.push(vals[0]);
+                args.push(data);
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
             };

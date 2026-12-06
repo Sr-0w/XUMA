@@ -3030,7 +3030,7 @@ fn lds_exchange_and_lds_atomics_across_waves() {
 
 /// 64 threads, buffer atomics without return on dwords of a zeroed UAV: add 1, umax `5 t`, or
 /// `1 << (t & 31)`, xor `t + 1`, smin `t - 20`, smax `t - 40` (from 0: 23); and an add of 1 by the odd lanes
-/// alone (`v_cmpx`). (`buffer_atomic_sub`, `inc` and `dec` the lowering refuses: not here.)
+/// alone (`v_cmpx`). (`sub`, `inc` and `dec`: `buffer_atomic_sub_inc_dec_return_the_old_value_and_wrap`.)
 #[test]
 fn buffer_atomics_from_every_lane_and_from_an_exec_mask() {
     let mut body = vec![vop1(0x001, 5, int(0)), vop1(0x001, 7, int(1)), vop1(0x001, 6, int(1))];
@@ -3109,4 +3109,157 @@ fn wave_operations_under_a_partial_exec_and_lane_moves() {
             assert_eq!(out[33 + t as usize], mirror | rev << 8, "{backend}: lane {t}: row_mirror, dpp8");
         }
     });
+}
+
+const BUFFER_ATOMIC_SUB: u8 = 0x33;
+const BUFFER_ATOMIC_INC: u8 = 0x3C;
+const BUFFER_ATOMIC_DEC: u8 = 0x3D;
+
+/// [`mubuf_offen`] with `glc`: an atomic that returns the value from before in `vdata`.
+const fn mubuf_offen_glc(op: u8, vdata: u8, vaddr: u8, off: u16) -> [u32; 2] {
+    let [w0, w1] = mubuf_offen(op, vdata, vaddr, off);
+    [w0 | 1 << 14, w1]
+}
+
+/// What RDNA 2 leaves in memory after `buffer_atomic_{sub,inc,dec}` on `mem` with `data` (ISA:
+/// unsigned; inc wraps to 0 at or past `data`, dec to `data` at 0 or past it).
+fn wrap_atomic_ref(op: u8, mem: u32, data: u32) -> u32 {
+    match op {
+        BUFFER_ATOMIC_SUB => mem.wrapping_sub(data),
+        BUFFER_ATOMIC_INC => if mem >= data { 0 } else { mem + 1 },
+        BUFFER_ATOMIC_DEC => if mem == 0 || mem > data { data } else { mem - 1 },
+        _ => unreachable!(),
+    }
+}
+
+/// One thread: dword 1 = s0, then `buffer_atomic_{sub,inc,dec}` of s1 on it with `glc`; dword 2
+/// the value it returned, dword 1 what it left. Wrap-around at both ends of the range and of `data`.
+#[test]
+fn buffer_atomic_sub_inc_dec_return_the_old_value_and_wrap() {
+    let mut cases = Vec::new();
+    for (mem, data) in [
+        (0u32, 0u32),
+        (5, 10),
+        (9, 10),
+        (10, 10),
+        (11, 10),
+        (1, 10),
+        (7, 0),
+        (0, 7),
+        (u32::MAX, u32::MAX),
+        (u32::MAX - 1, u32::MAX),
+        (u32::MAX, 3),
+        (0x8000_0000, 0x8000_0001),
+        (0, 0x8000_0000),
+    ] {
+        cases.push([mem, data, 0, 0]);
+    }
+    for (op, name) in [(BUFFER_ATOMIC_SUB, "sub"), (BUFFER_ATOMIC_INC, "inc"), (BUFFER_ATOMIC_DEC, "dec")] {
+        let mut body = vec![vop1(0x001, 5, int(0))];
+        body.extend(mubuf_offen(BUFFER_STORE_DWORD, 1, 5, 4)); // dword 1 = s0
+        body.push(vop1(0x001, 6, vgpr(2))); // v6 = s1
+        body.extend(mubuf_offen_glc(op, 6, 5, 4));
+        body.extend(mubuf_offen(BUFFER_STORE_DWORD, 6, 5, 8)); // dword 2 = the old value
+        body.push(V0_ZERO);
+        let shader = build_cs(&body, 1, 0);
+        run_buffer_cases_on(&shader, &cases, &[("hardware", false), ("warp", true)], 3, |backend, _, inp, out| {
+            let want = wrap_atomic_ref(op, inp[0], inp[1]);
+            assert_eq!(out[1..3], [want, inp[0]], "{backend}: buffer_atomic_{name} of {:#x} on {:#x}: left, returned", inp[1], inp[0]);
+        });
+    }
+}
+
+/// 64 threads on one dword from 0, each with `glc`: `inc` and `dec` of 9 (the dword cycles through
+/// ten values), `sub` of `t + 1`. In whatever order the lanes come, the values returned are the
+/// cycle's first 64 steps and the dword ends where 64 steps lead.
+#[test]
+fn buffer_atomic_inc_dec_wrap_under_contention() {
+    for (op, name) in [(BUFFER_ATOMIC_SUB, "sub"), (BUFFER_ATOMIC_INC, "inc"), (BUFFER_ATOMIC_DEC, "dec")] {
+        let mut body = vec![vop1(0x001, 5, int(0)), lane_offset(4)];
+        if op == BUFFER_ATOMIC_SUB {
+            body.push(vop2(0x25, 6, int(1), 0)); // v6 = t + 1
+        } else {
+            body.push(vop1(0x001, 6, int(9)));
+        }
+        body.extend(mubuf_offen_glc(op, 6, 5, 4));
+        body.extend(mubuf_offen(BUFFER_STORE_DWORD, 6, 4, 8)); // dword 2 + t = the old value
+        body.push(V0_ZERO);
+        let shader = build_cs(&body, 64, 0);
+        run_buffer_cases_on(&shader, &[[0; 4]], &[("hardware", false), ("warp", true)], 66, |backend, _, _, out| {
+            let mut returned = out[2..66].to_vec();
+            returned.sort_unstable();
+            if op == BUFFER_ATOMIC_SUB {
+                // The old values depend on the order; the end does not.
+                assert_eq!(out[1], 0u32.wrapping_sub((1..=64).sum()), "{backend}: sub, the end");
+                return;
+            }
+            let mut steps = Vec::new();
+            let mut mem = 0u32;
+            for _ in 0..64 {
+                steps.push(mem);
+                mem = wrap_atomic_ref(op, mem, 9);
+            }
+            steps.sort_unstable();
+            assert_eq!(returned, steps, "{backend}: {name}, the values returned");
+            assert_eq!(out[1], mem, "{backend}: {name}, the end");
+        });
+    }
+}
+
+/// A tool (`--ignored`): how many of the title's programs in the local shader store use each
+/// buffer, global and LDS atomic, to know which refused ones matter (buffer `sub`, `inc`, `dec`
+/// were refused until 2026-12-05). The store: `XUMA_CENSUS_STORE`, else
+/// `%USERPROFILE%/.local/share/boxon/shader-store` (`source.sqlite`, read only). Prints counts and
+/// short container hashes only.
+#[test]
+#[ignore = "a tool: reads the local shader store"]
+fn the_store_census_of_atomics() {
+    use std::collections::BTreeMap;
+    let dir = std::env::var_os("XUMA_CENSUS_STORE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".local/share/boxon/shader-store")))
+        .expect("a store");
+    let src = dir.join("source.sqlite");
+    let (mut programs, mut unreadable) = (0usize, 0usize);
+    // instruction name -> (instructions, containers, a few container hashes)
+    let mut seen: BTreeMap<&'static str, (usize, usize, Vec<String>)> = BTreeMap::new();
+    vkback::shaderdb::with_readonly(&src, vkback::shaderdb::Kind::Source, |db| {
+        for (stage, hash, _) in db.containers()? {
+            let Some(bytes) = db.container(&stage, &hash)? else { continue };
+            let progs = crate::Container::parse(&bytes)
+                .ok()
+                .and_then(|c| c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)).map(|p| crate::native_programs(p.data)));
+            let Some(Ok(progs)) = progs else {
+                unreadable += 1;
+                continue;
+            };
+            let mut here: BTreeMap<&'static str, usize> = BTreeMap::new();
+            for p in progs {
+                programs += 1;
+                let Ok(insts) = crate::gfx10::decode(&p.code) else {
+                    unreadable += 1;
+                    continue;
+                };
+                for name in insts.iter().filter_map(|i| i.name()) {
+                    if name.contains("_atomic_") || name.starts_with("ds_") && (name.contains("_inc") || name.contains("_dec") || name.contains("_sub") || name.contains("_rsub")) {
+                        *here.entry(name).or_default() += 1;
+                    }
+                }
+            }
+            for (name, n) in here {
+                let e = seen.entry(name).or_default();
+                e.0 += n;
+                e.1 += 1;
+                if e.2.len() < 4 {
+                    e.2.push(format!("{stage}-{}", &hash[..8]));
+                }
+            }
+        }
+        Ok(())
+    })
+    .expect("the store's source database");
+    println!("{programs} programs, {unreadable} unreadable");
+    for (name, (n, containers, some)) in &seen {
+        println!("{name:<32} {n:>6} instructions in {containers:>5} containers  e.g. {}", some.join(" "));
+    }
 }
