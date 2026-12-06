@@ -951,13 +951,54 @@ fn backing(section: &Section, index: usize) -> umem::ledger::Backing {
     }
 }
 
-/// Stage M1 mirror: the page ledger and xmem's own tables disagree (rule 32: counted, the first
-/// lines and then powers of two logged; the mirror goes at the end of M1).
+/// The page ledger and xmem's own tables disagree: a broken invariant of C0 (rule 32, aborts in
+/// STRICT). Until the ledger is the only writer (remediation step 1, audit P0-1) both are updated
+/// and any disagreement is loud; it was a rate-limited warning before (audit 2026-12-06).
 fn ledger_divergence(what: &str, detail: std::fmt::Arguments) {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 20 || n.is_power_of_two() {
-        tracing::warn!(n, what, "xmem: the page ledger disagrees with xmem's tables: {detail}");
+    let d = detail.to_string();
+    umem::loud::invariant("C0: the page ledger disagrees with xmem's tables", || format!("{what}: {d}"));
+}
+
+/// C0 check (CONTRACTS.md C0, "ledger vs the components' books"; audit N-1): every view xmem holds
+/// shows, page by page, the backing the ledger has at that address, and every title-page address
+/// the ledger shows (pool or section backings: committed memory is umem's, not xmem's) is in one of
+/// xmem's views with that backing; and the ledger's own invariants hold. Run at each report window
+/// (5 s). Locks: xmem's views, then the ledger, as the mapping paths take them.
+pub(crate) fn c0_check() {
+    let physical = physical();
+    let ledger = umem::ledger::lock();
+    if let Err(e) = ledger.check() {
+        umem::loud::invariant("C0: the page ledger's own invariants are broken", || e);
+    }
+    let mut bad: Vec<String> = Vec::new();
+    let mut n_bad = 0u64;
+    for (&base, (len, slice)) in &physical.views {
+        for k in 0..len / PAGE {
+            let at = (base + k * PAGE) as u64;
+            let want = backing(&slice.section, slice.index + k);
+            let got = ledger.shown_at(at).map(|(_, p)| p.backing);
+            if got != Some(want) {
+                n_bad += 1;
+                if bad.len() < 8 {
+                    bad.push(format!("{at:#x}: xmem shows {want:?}, the ledger {got:?}"));
+                }
+            }
+        }
+    }
+    for (at, page) in ledger.shown() {
+        if matches!(page.backing, umem::ledger::Backing::Chunk(..)) {
+            continue;
+        }
+        let got = physical.slice_at(at as usize).map(|s| backing(&s.section, s.index));
+        if got != Some(page.backing) {
+            n_bad += 1;
+            if bad.len() < 8 {
+                bad.push(format!("{at:#x}: the ledger shows {:?}, xmem {got:?}", page.backing));
+            }
+        }
+    }
+    if n_bad > 0 {
+        umem::loud::invariant("C0: the page ledger disagrees with xmem's tables", || format!("{n_bad} pages at the check: {}", bad.join("; ")));
     }
 }
 
@@ -969,12 +1010,10 @@ fn views_shown(base: usize, len: usize, slice: &Slice) {
     {
         let mut ledger = umem::ledger::lock();
         for k in 0..len / PAGE {
+            // Every page is tried: a refusal of one does not leave the others unrecorded.
             match ledger.map_backing((base + k * PAGE) as u64, backing(&slice.section, slice.index + k)) {
                 Ok(g) => gone.extend(g),
-                Err(e) => {
-                    ledger_divergence("view shown", format_args!("{:#x}: {e:?}", base + k * PAGE));
-                    break;
-                }
+                Err(e) => ledger_divergence("view shown", format_args!("{:#x}: {e:?}", base + k * PAGE)),
             }
         }
     }

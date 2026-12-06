@@ -276,6 +276,8 @@ fn summary() {
         if let Some(l) = super::memoutside::line() {
             tracing::info!("{l}");
         }
+        // C0 check of the books still kept beside the ledger (xmem's views), every report window.
+        super::xmem::c0_check();
         if let Some(p) = POOL.get().and_then(Option::as_ref) {
             // What umem holds in use beyond our commits is the pool's backing (window included).
             let used: u64 = (0..3).map(|k| call(c, OP_BUDGET, &[k]).o[3]).sum();

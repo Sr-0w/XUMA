@@ -369,6 +369,12 @@ impl Ledger {
         Some((n, &self.pages[&n]))
     }
 
+    /// Every title address the ledger shows a page at, with the page (C0 checks: compared with the
+    /// tables of the components that still keep mapping facts).
+    pub fn shown(&self) -> impl Iterator<Item = (u64, &Page)> + '_ {
+        self.at.iter().map(|(&a, n)| (a, &self.pages[n]))
+    }
+
     pub fn page(&self, number: u64) -> Option<&Page> {
         self.pages.get(&number)
     }
