@@ -257,6 +257,7 @@ impl VulkanBackend {
         self.since.0 |= st;
         self.since.1 |= acc;
         self.body_ops += 1;
+        self.scope_ops += 1;
         if is_copy {
             self.after_barrier = true;
         }

@@ -356,6 +356,27 @@ type Helper = Arc<(Mutex<Shared>, Condvar)>;
 /// A round of the helper a submission waits for (boxon-gpu-vk `SyncedHeaps`).
 pub(crate) struct Ticket(Helper, u64);
 
+/// C9-10: a slot scope begins at `at` (a position among the submission's command buffers); the
+/// update of the scope before it is what the round of `ticket` gathered, after `ready` (gathered
+/// on the renderer).
+pub(crate) struct SlotCut {
+    pub(crate) at: usize,
+    pub(crate) ticket: Option<Ticket>,
+    pub(crate) ready: Vec<crate::slotstore::Update>,
+}
+
+/// C9-10: what a job writes, as one number (a slot whose job changes gets other bytes).
+fn job_hash(job: &Job) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match job {
+        Job::Bytes { sel, len, off, data } => (0u8, sel, len, off, &data[..*len as usize]).hash(&mut h),
+        Job::Null { index, zero_stride } => (1u8, index, zero_stride).hash(&mut h),
+        Job::Buf(b) => (2u8, b.index, b.kind, b.cbv, b.twin, b.addr, b.len, b.texel, b.entry).hash(&mut h),
+    }
+    h.finish()
+}
+
 impl Ticket {
     /// Waits until the helper has run the round; the slot updates gathered up to it and not
     /// taken yet, in order (the submission that holds the ticket begins with them).
@@ -780,8 +801,63 @@ impl VulkanBackend {
         self.run_job(job, false)
     }
 
+    /// C9-10 (contract C9.4): `job` is about to change a slot. If ops of the submission were
+    /// recorded since the current slot scope began, they read the slot's earlier content: a new
+    /// scope begins here. What was written before goes to the store now and is the earlier scope's
+    /// update (`SlotCut`), applied at that scope's start; the command buffer is cut so that the
+    /// new scope's update runs between the ops before and after.
+    pub(crate) fn slot_scope_check(&mut self, job: &Job) {
+        if !self.direct || self.slots.is_none() {
+            return;
+        }
+        // One key per slot and kind of write: its descriptor (a view, a null, the bytes of an image
+        // or a sampler), its stride entry, its view address (several writes make one slot).
+        let slot = slot_key(&std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)), &self.dsz, job);
+        let class = match job {
+            Job::Bytes { sel: 1, off, .. } => return self.slot_scope_key((off / 32) << 2 | 3, job_hash(job)),
+            Job::Bytes { sel: 2, off, .. } if *off >= VIEW_ADDRESSES => 2,
+            Job::Bytes { sel: 2, .. } => 1,
+            _ => 0,
+        };
+        self.slot_scope_key(u64::from(slot) << 2 | class, job_hash(job));
+    }
+
+    fn slot_scope_key(&mut self, key: u64, h: u64) {
+        let changed = self.slot_last.insert(key, h) != Some(h);
+        if changed && self.scope_ops > 0 {
+            self.open_slot_scope();
+        }
+    }
+
+    fn open_slot_scope(&mut self) {
+        // The writes so far (the scope that ends here): to the helper with a gather, or gathered now.
+        let (ticket, ready) = self.aside_send(Some(self.serial + 1));
+        if let Some(cb) = self.cb.take() {
+            unsafe {
+                self.end_pass(cb);
+                self.mark(cb, "end");
+                self.ts(cb);
+                self.vk.end(cb);
+            }
+            self.ended.push(cb);
+            let body = self.vk.new_cb();
+            self.bound.0 = vk::CommandBuffer::null();
+            self.cb = Some(body);
+            self.ts(body);
+            self.cb_gen += 1;
+            self.mark(body, "other (list start, non-op commands)");
+        }
+        self.slot_cuts.push(SlotCut { at: self.ended.len(), ticket, ready });
+        self.scope_ops = 0;
+        self.sync_stats.slot_scopes += 1;
+    }
+
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, job: Job, now: bool) -> Located {
+        // (A job run here writes through `queue_write`, which checks each write.)
+        if !now && self.collecting() {
+            self.slot_scope_check(&job);
+        }
         if !now && self.aside.get_mut().collect(job) {
             return Located::Yes;
         }
@@ -1013,6 +1089,11 @@ impl VulkanBackend {
         let mut updates = self.aside_take_updates();
         updates.extend(store.gather(serial));
         store.record(&updates, serial)
+    }
+
+    /// `aside_take_updates` for the submission path with slot scopes.
+    pub(crate) fn aside_take_updates_pub(&self) -> Vec<crate::slotstore::Update> {
+        self.aside_take_updates()
     }
 
     /// Updates gathered by the helper that no ticket took (none in practice: every gather round

@@ -24,6 +24,31 @@ pub(crate) enum Job {
 pub(crate) struct SlotWork {
     pub(crate) ready: Vec<crate::slotstore::Update>,
     pub(crate) store: Option<std::sync::Arc<crate::slotstore::Store>>,
+    /// C9-10: the batch's slot scopes after the first (positions among its command buffers).
+    pub(crate) cuts: Vec<crate::descjob::SlotCut>,
+}
+
+/// C9-10 (contract C9.4): the slot updates of a batch's scopes, each recorded and put at the start
+/// of its scope among `cbs`: scope 0 at the head, scope k at cut k. Cut k carries the update of
+/// scope k - 1 (what was written before the cut); `last` is the update of the last scope.
+pub(crate) fn place_slot_scopes(store: &crate::slotstore::Store, serial: u64, cbs: &mut Vec<vk::CommandBuffer>, cuts: Vec<crate::descjob::SlotCut>, last: Vec<crate::slotstore::Update>) {
+    let mut starts = vec![0usize];
+    starts.extend(cuts.iter().map(|c| c.at));
+    let mut updates: Vec<Vec<crate::slotstore::Update>> = Vec::with_capacity(cuts.len() + 1);
+    for c in cuts {
+        let mut u = c.ready;
+        if let Some(t) = c.ticket {
+            u.extend(t.wait());
+        }
+        updates.push(u);
+    }
+    updates.push(last);
+    // From the last scope to the first, so that earlier positions stay valid.
+    for (at, u) in starts.into_iter().zip(updates).rev() {
+        if let Some(cb) = store.record(&u, serial) {
+            cbs.insert(at.min(cbs.len()), cb);
+        }
+    }
 }
 
 /// The submission thread's handle (`VulkanBackend::start_submitter`).
@@ -223,6 +248,10 @@ impl VulkanBackend {
                 self.d.dev.end_command_buffer(two[1]).unwrap();
                 self.vk.ledger.submitted(&two, serial);
                 cbs.insert(0, two[0]);
+                // (C9-10: the scopes' cuts move with the command buffers.)
+                for c in self.held_cuts.borrow_mut().iter_mut() {
+                    c.at += 1;
+                }
                 cbs.push(two[1]);
                 self.lat_pending.borrow_mut().push((serial, q, [two[0], two[1]]));
             }
@@ -230,7 +259,8 @@ impl VulkanBackend {
         if let Some(sub) = &self.submitter {
             // The submission thread takes it (merging what queues up meanwhile).
             umem::lockwait::lock(&sub.state.0).unwrap_or_else(|p| p.into_inner()).pending += 1;
-            let slots = SlotWork { ready, store: self.slots.clone() };
+            let cuts = std::mem::take(&mut *self.held_cuts.borrow_mut());
+            let slots = SlotWork { ready, store: self.slots.clone(), cuts };
             if sub.tx.send(Job::Batch(cbs, serial, ticket, tapes, slots)).is_err() {
                 self.held_failed.set(true);
             }
@@ -296,19 +326,39 @@ impl VulkanBackend {
                 for j in jobs {
                     match j {
                         Job::Batch(mut c, s, t, tapes, slots) => {
-                            let t0 = std::time::Instant::now();
-                            crate::tape::resolve(&mut c, &tapes);
-                            add(1, t0);
                             // The descriptor bytes these read, made aside (`descjob`), are in the
                             // store once the batch's round ran; what they changed is the batch's
                             // slot update, its first command buffer (slotstore.rs, contract C4).
                             let mut updates = slots.ready;
+                            // C9-10: the cuts' rounds come before the batch's own (in order).
+                            let mut cuts = slots.cuts;
+                            let mut early: Vec<Vec<crate::slotstore::Update>> = vec![];
+                            for cut in &mut cuts {
+                                let mut u = std::mem::take(&mut cut.ready);
+                                if let Some(t) = cut.ticket.take() {
+                                    u.extend(t.wait());
+                                }
+                                early.push(u);
+                            }
                             if let Some(t) = t {
                                 updates.extend(t.wait());
                             }
-                            if let Some(cb) = slots.store.as_ref().and_then(|st| st.record(&updates, s)) {
-                                cbs.push(cb);
+                            if let Some(st) = slots.store.as_ref() {
+                                if cuts.is_empty() {
+                                    if let Some(cb) = st.record(&updates, s) {
+                                        cbs.push(cb);
+                                    }
+                                } else {
+                                    for (cut, u) in cuts.iter_mut().zip(early) {
+                                        cut.ready = u;
+                                    }
+                                    place_slot_scopes(st, s, &mut c, cuts, updates);
+                                }
                             }
+                            // (After the scopes are placed: resolving may drop empty taped buffers.)
+                            let t0 = std::time::Instant::now();
+                            crate::tape::resolve(&mut c, &tapes);
+                            add(1, t0);
                             cbs.extend(c);
                             serial = serial.max(s);
                         }

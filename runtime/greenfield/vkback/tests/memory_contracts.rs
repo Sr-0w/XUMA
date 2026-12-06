@@ -1693,6 +1693,45 @@ fn c4_a_batch_in_flight_reads_the_slot_it_was_recorded_with() {
     assert_eq!(in_e3, (tb, PROBE_RAN), "C4 (P1-10): the Execute that brought the slot's new view did not read it (B {tb:#x}; A {ta:#x}; 0: a null descriptor)");
 }
 
+/// C9.4 / C9-10: a slot whose content changes inside one Execute, after an op that reads it was
+/// recorded. The op recorded before the change reads the slot's earlier texture, the op after it
+/// the new one (on the console each op reads the heap at its own place in the queue; here a slot
+/// rewritten in a list, as a supersede or a derived object remade between two calls does). With
+/// one slot update at the head of the submission both read the new texture.
+#[test]
+fn c9_a_slot_changed_inside_an_execute_shows_each_op_its_content_at_that_op() {
+    let mut r = live_rig();
+    let (ta, tb) = (0xa300_0000u32, 0xb300_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    const A: u64 = 0x1031;
+    const B: u64 = 0x1032;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j) = (11u32, 13u32);
+    let out = s.out as u64;
+    // E1: both textures shown and read once (their images exist).
+    let v = r.execute_with_slots(&[(s.slot(i), A), (s.slot(j), B)], |be| {
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1));
+    // E2: probe slot i (shows A), then slot i comes to show B inside the list, then probe it again.
+    let seq = r.event();
+    let addr = s.slot(i) as u64;
+    let e2 = r.execute_with_slots(&[], |be| {
+        be.probe_slot(i, out + 16);
+        let view = frame::views::View::Shader { resource: B, desc: Some(SRV_2D) };
+        be.write_view(&frame::backend::SlotView { addr, words: [seq as u32, B as u32, 1], resolved: frame::views::Resolved::View(view) });
+        be.probe_slot(i, out + 24);
+    });
+    r.wait(e2);
+    let (before, after) = (s.probe(2), s.probe(3));
+    s.end(r);
+    assert_eq!(first, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "the slots do not show their textures in step: the test's setup is wrong");
+    assert_eq!(before, (ta, PROBE_RAN), "C9.4 (C9-10): the op recorded before the slot changed read its later content (A {ta:#x}; B {tb:#x}; 0: null)");
+    assert_eq!(after, (tb, PROBE_RAN), "C9.4: the op recorded after the slot changed did not read the new content (B {tb:#x}; A {ta:#x}; 0: null)");
+}
+
 /// C4 / audit P1-10, the image made while earlier batches run: its slot shows it in the Execute
 /// that brings the slot, with no null frame, and the batch in flight still reads the slot's
 /// earlier texture. (`hold_new` showed null in both until the GPU had passed the earlier batches.)

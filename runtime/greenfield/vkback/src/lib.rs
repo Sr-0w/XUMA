@@ -693,6 +693,15 @@ pub struct VulkanBackend {
     /// Live: command buffers of an Execute on their way to the submission thread, and the serial
     /// the submission signals (`flush_held`).
     held: std::cell::RefCell<(Vec<vk::CommandBuffer>, u64)>,
+    /// C9-10 slot scopes of the held command buffers: (position in `held.0` where a scope begins,
+    /// the update of the scope before it: its round's ticket and what was gathered on the renderer).
+    held_cuts: std::cell::RefCell<Vec<crate::descjob::SlotCut>>,
+    /// C9-10: ops recorded in the current slot scope (a slot change after one opens a new scope).
+    pub(crate) scope_ops: u64,
+    /// C9-10: the last job of each slot (its hash), across submissions.
+    pub(crate) slot_last: crate::fx::HashMap<u64, u64>,
+    /// C9-10: scope cuts of the command buffers in `ended` (positions in `ended`).
+    pub(crate) slot_cuts: Vec<crate::descjob::SlotCut>,
     held_failed: std::cell::Cell<bool>,
     /// The submission thread (`start_submitter`).
     pub(crate) submitter: Option<Submitter>,
@@ -777,6 +786,8 @@ pub struct SyncStats {
     pub clamp_prologues: u64,
     /// `VKB_CLAMP_VERIFY=1`: in-line checks of indirect dispatches' records (sync.rs `verify_clamp`).
     pub clamp_verifies: u64,
+    /// C9-10: slot scopes opened inside submissions (a slot changed after ops that read it).
+    pub slot_scopes: u64,
     pub(crate) pending: sync::SyncScopes,
 }
 
@@ -1051,6 +1062,10 @@ impl VulkanBackend {
                 cb_gen: 0,
                 direct: false,
                 held: Default::default(),
+                held_cuts: Default::default(),
+                scope_ops: 0,
+                slot_last: Default::default(),
+                slot_cuts: Vec::new(),
                 held_failed: Default::default(),
                 submitter: None,
                 warm: None,
@@ -1223,8 +1238,13 @@ impl VulkanBackend {
                 self.note("descriptor bytes written on the renderer while a helper batch is in flight (order lost)", || format!("+{off:#x} len {}; index slots {index_slots}, in a list {in_list}", bytes.len()));
             }
             // Into the slot store: the next submission's slot update carries them (slotstore.rs).
-            if let (Some(sel), Some(store)) = (self.sel_of(buf), self.slots.as_ref()) {
-                store.write(sel, off, bytes);
+            if let Some(sel) = self.sel_of(buf).filter(|_| self.slots.is_some()) {
+                let mut data = [0u8; DESC_MAX];
+                data[..bytes.len()].copy_from_slice(bytes);
+                self.slot_scope_check(&descjob::Job::Bytes { sel, len: bytes.len() as u8, off, data });
+                if let Some(store) = self.slots.as_ref() {
+                    store.write(sel, off, bytes);
+                }
                 return;
             }
         }
@@ -3179,10 +3199,15 @@ impl Backend for VulkanBackend {
             return;
         }
         let mut cbs = std::mem::take(&mut self.ended);
+        let mut cuts = std::mem::take(&mut self.slot_cuts);
+        self.scope_ops = 0;
         // The setup work (image init, uploads, fills) goes first, in the same submission.
         let setup = self.take_setup();
         if let Some((first, _)) = &setup {
             cbs.splice(0..0, first.iter().copied());
+            for c in &mut cuts {
+                c.at += first.len();
+            }
         }
         let seq = self.cur_seq;
         if crate::envc!("VKB_TRACE").is_ok() {
@@ -3196,6 +3221,11 @@ impl Backend for VulkanBackend {
         let tapes = self.vk.take(&cbs, self.serial, self.timeline);
         let r = if self.submitter.is_some() && self.batch {
             self.vk.pending.borrow_mut().extend(tapes);
+            let base = self.held.borrow().0.len();
+            self.held_cuts.borrow_mut().extend(cuts.into_iter().map(|mut c| {
+                c.at += base;
+                c
+            }));
             self.held.borrow_mut().0.extend_from_slice(&cbs);
             self.held.borrow_mut().1 = self.serial;
             self.flush_held();
@@ -3205,9 +3235,16 @@ impl Backend for VulkanBackend {
             let t0 = crate::tick::Tick::now();
             let mut real = cbs.clone();
             tape::resolve(&mut real, tapes.as_slice());
-            // The submission begins with its slot update (slotstore.rs).
-            if let Some(cb) = self.slot_update_cb(self.serial) {
-                real.insert(0, cb);
+            // The submission begins with its slot update (slotstore.rs); C9-10: each later scope's
+            // update at its cut.
+            if cuts.is_empty() {
+                if let Some(cb) = self.slot_update_cb(self.serial) {
+                    real.insert(0, cb);
+                }
+            } else if let Some(store) = self.slots.clone() {
+                self.aside_join();
+                let last = self.aside_take_updates_pub().into_iter().chain(self.gather_now(Some(self.serial))).collect();
+                crate::submit::place_slot_scopes(&store, self.serial, &mut real, cuts, last);
             }
             let r = self.d.submit(&real, Some((self.timeline, self.serial)), vk::Fence::null());
             self.pf("rec: vkQueueSubmit", t0);
