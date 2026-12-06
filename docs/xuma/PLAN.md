@@ -187,6 +187,24 @@ placement rule for derived data under pressure (an explicit, counted GTT placeme
 already are, never a silent fallback); (3) the lasting answer, pass C: textures sampled from title
 memory without permanent copies (the 9 GB of copies is the duplication C forbids).
 
+**Closing gate of the memory redesign (lead, 2026-12-06): independent global validation.** Before any
+further performance or visual work, the memory redesign (M0-M5, C8 and every fix since) is closed
+only when: (1) an independent audit (a fresh Fable agent, clean context, worktree `wt-audit`, branch
+`xuma/audit-independent`) is favourable; phase 1 from the code and the contract statements alone
+(`docs/xuma/audit-independent/brief.md`, `contracts-statement.md`), committed before it reads any
+history, audit or run note; phase 2 confronts it with them; findings P0-P3, verdict PASS /
+CONDITIONAL PASS / FAIL; no code change during the audit; (2) every P0 and P1 is fixed at the root
+(sound primitives kept, no new redesign without demonstrated need); (3) the contracts are enforced
+on the production paths; (4) T1-T13 run, C8's missing tests written, every ignored or incomplete
+test justified, tests of concurrency, recycling, memory pressure, budget saturation, progress and
+no starvation on the production paths; (5) several consecutive STRICT runs with scene changes and
+representative memory pressure, no visual or significant performance regression; (6) the memory
+budget is controlled (enforced, not only observed); (7) remaining limits documented. Corruption G
+stays open until its cause is shown and fixed, even with zero rule-32 errors. Then ARCHITECTURE.md,
+CONTRACTS.md, PLAN.md and STATE.md state the final architecture and the guarantees demonstrated.
+**New optimisations that could change the foundations are suspended until then**; diagnostic tools
+may go on.
+
 ## Transversal directive: XUMA as one coherent architecture (lead, 2026-12-05)
 
 XUMA is one architecture we own end to end, not a pile of patches on Boxon/VKtory. Recent bugs
