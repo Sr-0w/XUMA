@@ -861,8 +861,7 @@ fn a_gpu_written_copy_keeps_its_state_until_the_title_writes_its_memory() {
     let exact = read(&mut r, 0x8400_0000);
     title.end();
     r.end();
-    // (The first fill itself is `a_gpu_written_copy_starts_from_its_title_memory`'s subject.)
-    let _ = warm;
+    assert_eq!(warm.0, 0, "the GPU-written copy did not start from its title memory (C1) ({warm:x?})");
     assert_eq!(written.0, 0, "the GPU's write is not in the copy: setup wrong ({written:x?})");
     assert_eq!(alias.0, 0, "C8.7: an alias of its page elsewhere replaced the GPU-written state ({alias:x?})");
     assert_eq!(gpu_copy.0, 0, "C8.7: a write by our own GPU work into its title memory replaced the GPU-written state with older bytes ({gpu_copy:x?})");
@@ -896,7 +895,6 @@ fn first_fill_right_after_the_map(flags: u32, tag: u32) -> (usize, Option<(usize
 }
 
 #[test]
-#[ignore = "open defect, reproduced here and not explained: the first fill of a GPU-written copy after its page arrives reads back partly zero (896 to 1728 of 4096 words, varying), also with every bind waited for and with the pending clear ordered before the fill; a later fill of the same copy is whole. See docs/xuma/texture-latency.md 11"]
 fn a_gpu_written_copy_starts_from_its_title_memory() {
     let (n, first) = first_fill_right_after_the_map(4, 0x8500_0000);
     assert_eq!(n, 0, "C1/C3: a GPU-written copy filled when its page arrived does not hold the page's bytes ({n} of {IMG_WORDS} words; first {first:x?})");

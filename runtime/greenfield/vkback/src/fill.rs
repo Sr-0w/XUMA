@@ -680,7 +680,21 @@ impl VulkanBackend {
     /// (Through the tape: `cb` may be a taped one, `take_setup`.)
     pub(crate) fn record_fill_phases(&self, cb: vk::CommandBuffer, work: &[FillWork]) {
         record_detile(&self.vk, self.detile.1, cb, work);
+        // One setup job may hold several fills of one image, in the order they were made: the fill
+        // of zeros a texture gets when it is made before its pages arrive (a partial fill), then
+        // the fill from the page that arrived before the job was sent. Two copies into one image
+        // are two writes: without a barrier between them they are not ordered, and the image kept
+        // blocks of the older fill (8-texel runs of zeros, a different set each time: the first
+        // fill of a texture made before its page, docs/xuma/texture-latency.md 14). The later fill
+        // is ordered behind the earlier one.
+        let mut written: Vec<vk::Image> = Vec::with_capacity(work.len());
         for w in work {
+            if written.contains(&w.image) {
+                let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                unsafe { self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]) };
+            } else {
+                written.push(w.image);
+            }
             unsafe { self.vk.cmd_copy_buffer_to_image(cb, w.lin, w.image, vk::ImageLayout::GENERAL, &w.regions) };
         }
     }
