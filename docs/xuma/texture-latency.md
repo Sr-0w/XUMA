@@ -312,3 +312,31 @@ page arrives, which invalidates it again.
 **vk154's GPU-written textures**: 788 with title memory, none invalidated, none dropped, none
 partial or refused; 435 filled a second time shortly after they were made (as in vk153 and, by the
 exact-write counters, before M4); none filled every frame any more (C8.7).
+
+## 14. The partly zero first fill: found and fixed (2026-12-06)
+
+Traced in the reproducer (which fills are queued, by whom, into which command buffer):
+* A GPU-written texture made **before its pages arrive** is not refused its first fill: it gets a
+  *partial fill* with nothing mapped, that is a fill of zeros (`gpu_fill_prepare`: a first fill with
+  no memory there is a partial fill; an ordinary texture's is refused instead). In the live
+  renderer a fill is queued (`setup_fills`) and recorded when the setup job is taken, at the next
+  submission.
+* The page arrives before that submission. M4/C8 owe the copy a fill at once (forced, for a
+  GPU-written copy): a second fill of the same image is queued in the same setup job.
+* `record_fill_phases` recorded every detile dispatch, then every `cmd_copy_buffer_to_image`, one
+  after the other. The two copies into the one image had **no barrier between them**: two writes of
+  one image that nothing ordered. The image kept blocks of the zero fill: runs of 8 texels, a
+  different set each time (what sections 10-13 measured).
+* With the image's first fill submitted one submission earlier, the result is whole (probe).
+
+Fixed: in a setup job, a fill of an image already written by an earlier fill of the same job is
+recorded behind a barrier. `a_gpu_written_copy_starts_from_its_title_memory` passes un-ignored
+(4 of 4 runs; it failed 12 of 12 before), and the C8.7 test checks its warm start again.
+
+In the game this is the streaming case and the wave simulation's warm start: a texture made, its
+zero fill queued, its page (or the DirectStorage write: an exact write owes a GPU-written copy a
+forced fill) arriving before the setup job is sent. Before M4 the second fill came at least a batch
+later, inside the refresh budget, in another submission. **Not proven in a game run** that this is
+the water's loss; it is the one defect found that corrupts GPU-written state since M4.
+The same race exists for any two fills of one image in one setup job (an ordinary texture filled
+at its creation and again by a forced fill before the job is sent): same fix.
