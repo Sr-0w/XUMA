@@ -154,6 +154,14 @@ impl crate::VulkanBackend {
         self.derived.stale.contains(&id)
     }
 
+    /// No fill of texture copy `id` can be owed now: the memory it would be filled from is not
+    /// there (the title unmapped it: deliberately non-resident, the copy keeps its last contents),
+    /// or nothing more of it is mapped than at its last fill. Not staleness (C8.6).
+    pub(crate) fn derived_fill_not_owed(&mut self, id: u64) {
+        self.derived.stale.remove(&id);
+        self.derived.stale_said.remove(&id);
+    }
+
     /// The renderer writes title memory itself in the work being recorded (a copy into a buffer, a
     /// label, a texture read back or written back, an exact home written back): contract C8, the
     /// bytes are reported at the event being handled, so that every other object made from them is

@@ -285,3 +285,30 @@ yet. To check when the machine is free, without changing the product: in the rep
 empty submission after the map and wait for the binds *after* it, then let the forced fill come
 with the next one (for example by mapping the page before the texture is told of it); whole then
 means the bind's effect lags its signal at the flushing submission.
+
+## 13. Probe results (2026-12-06): section 12's bind reading is withdrawn
+
+* **Not the binds.** `wait_binds` flushes what is queued (`bind_wait`) and waits for it on the CPU:
+  with it before the first Execute, the GPU-written copy still reads back partly zero. Section 12's
+  "the bind is only prepared at the first submission's flush" was wrong.
+* **Not the pending clear.** With the clear of the never-filled image dropped when its fill is
+  recorded, the result is the same (change not kept).
+* **What the zeros are** (measured in the reproducer): the **image** holds them (a second read-back
+  in another Execute returns the same words); title memory at the address is intact; they are
+  **runs of 8 texels (32 bytes) at columns 8-15 and 56-63 of the rows**, about 120 to 216 runs of
+  the 512 a 64x64 texture has, a different number each run. So the fill itself skips or zeroes
+  whole runs: the detile pass copies run by run, one run per invocation. Not explained further:
+  the run table read while it is still being written, the dispatch's group count, or the zero
+  pieces of a partial fill are the places to look. An ordinary copy filled one submission later
+  from the same page reads whole.
+
+**vk154's 16 stale uses**: copies whose pages changed once (a mapping change) and that were then
+never filled (`fills` 1, hundreds of retries by timer, thousands of budget waits): their refill
+came due and was skipped because nothing more of their memory was mapped than at their last fill
+(`partial_unchanged`), or refused because none was. The fill stayed "owed" and every later use was
+reported. That is the title's streaming, not staleness (C8.6): such a copy now owes no fill until a
+page arrives, which invalidates it again.
+
+**vk154's GPU-written textures**: 788 with title memory, none invalidated, none dropped, none
+partial or refused; 435 filled a second time shortly after they were made (as in vk153 and, by the
+exact-write counters, before M4); none filled every frame any more (C8.7).
