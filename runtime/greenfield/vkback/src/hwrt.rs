@@ -484,10 +484,37 @@ impl HwRt {
         let graves: u64 = self.graves.iter().map(|(_, a)| a.buf.size).sum();
         let named = self.graves.iter().filter(|(_, a)| Arc::strong_count(a) > 1);
         let (nn, nnb) = named.fold((0usize, 0u64), |(n, b), (_, a)| (n + 1, b + a.buf.size));
+        // Who names the graves still named: the map (a copy's alias at another destination), a
+        // top level's keeps (in the map or a grave), the instance table, or none of those.
+        let ptr = |a: &Arc<HostAs>| Arc::as_ptr(a) as usize;
+        let in_map: std::collections::HashSet<usize> = self.map.values().map(ptr).collect();
+        let mut in_keeps = std::collections::HashSet::new();
+        for a in self.map.values().chain(self.graves.iter().map(|(_, a)| a)).filter(|a| a.top) {
+            for k in a.keeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+                in_keeps.insert(ptr(k));
+            }
+        }
+        let in_table: std::collections::HashSet<usize> = self.table.iter().flat_map(|t| t.3.iter().map(ptr)).collect();
+        let (mut by_map, mut by_keeps, mut by_table, mut by_none) = ((0usize, 0u64), (0usize, 0u64), (0usize, 0u64), (0usize, 0u64));
+        let mut seen = std::collections::HashSet::new();
+        for (_, a) in self.graves.iter().filter(|(_, a)| Arc::strong_count(a) > 1) {
+            let p = ptr(a);
+            if !seen.insert(p) {
+                continue;
+            }
+            let slot = if in_map.contains(&p) { &mut by_map } else if in_keeps.contains(&p) { &mut by_keeps } else if in_table.contains(&p) { &mut by_table } else { &mut by_none };
+            slot.0 += 1;
+            slot.1 += a.buf.size;
+        }
+        let dup = self.graves.len() - self.graves.iter().map(|(_, a)| ptr(a)).collect::<std::collections::HashSet<_>>().len();
+        let who = format!(
+            "by the map {} {:.1} MiB, a top's keeps {} {:.1} MiB, the table {} {:.1} MiB, other {} {:.1} MiB; graves listed twice {dup}",
+            by_map.0, mib(by_map.1), by_keeps.0, mib(by_keeps.1), by_table.0, mib(by_table.1), by_none.0, mib(by_none.1)
+        );
         let largest = self.map.values().map(|a| a.buf.size).max().unwrap_or(0);
         let (_, store_held, store_used) = self.store.usage();
         format!(
-            "held: bottom {nb} {:.1} MiB, top {nt} {:.1} MiB, graves {} {:.1} MiB (still named elsewhere {nn} {:.1} MiB), largest {:.1} MiB; store {:.1} MiB held {:.1} MiB in use",
+            "held: bottom {nb} {:.1} MiB, top {nt} {:.1} MiB, graves {} {:.1} MiB (still named elsewhere {nn} {:.1} MiB: {who}), largest {:.1} MiB; store {:.1} MiB held {:.1} MiB in use",
             mib(bot), mib(top), self.graves.len(), mib(graves), mib(nnb), mib(largest), mib(store_held), mib(store_used)
         )
     }
