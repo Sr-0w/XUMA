@@ -117,6 +117,12 @@ impl VulkanBackend {
         for id in self.texw.take_dirty() {
             if self.texw.forced.remove(&id) {
                 active.push((id, true));
+            } else if self.naming.contains_key(&id) && self.tex_keys.get(&id).is_some_and(|k| k.1 == GPU_UNFILLED) {
+                // Never filled and a slot shows it: its first fill is owed before the next lists
+                // (C3: the bytes are in title memory; C8.4), not inside the refresh budget. vk166:
+                // 4,218 textures a slot showed were never filled (black for up to 470 s): the budget
+                // went to forced refills every present and their turn never came.
+                active.push((id, true));
             } else if self.naming.contains_key(&id) {
                 normal.push((id, false));
             } else {
