@@ -26,6 +26,7 @@ layout(push_constant) uniform P {
     uint limit;     // vertex count (indices), source stride (positions), table entries (6)
     uint mode;
     uint fmt;       // mode 3: vertex format code (hwrt.rs `VertexKind`); mode 2: 1 flips the winding
+    uint64_t used;  // mode 6: bitmap, one bit per table entry, set for each entry an instance names
 } p;
 layout(local_size_x = 64) in;
 
@@ -173,7 +174,8 @@ void transform(uint i) {
     }
 }
 
-uint64_t host_of(uint64_t key) {
+// The table entry of console address `key`, or `p.limit` when it has none.
+uint entry_of(uint64_t key) {
     Pairs t = Pairs(p.aux);
     uint lo = 0u;
     uint hi = p.limit;
@@ -190,11 +192,10 @@ uint64_t host_of(uint64_t key) {
     if (lo < p.limit) {
         uvec2 k = t.p[lo * 2u];
         if ((uint64_t(k.x) | (uint64_t(k.y) << 32)) == key) {
-            uvec2 h = t.p[lo * 2u + 1u];
-            return uint64_t(h.x) | (uint64_t(h.y) << 32);
+            return lo;
         }
     }
-    return 0ul;
+    return p.limit;
 }
 
 // D3D12_RAYTRACING_INSTANCE_DESC and VkAccelerationStructureInstanceKHR share their layout
@@ -206,7 +207,14 @@ void instance(uint i) {
         d.w[i * 16u + k] = word_at(at + uint64_t(k) * 4u);
     }
     uint64_t key = uint64_t(word_at(at + 56u)) | (uint64_t(word_at(at + 60u)) << 32);
-    uint64_t host = key == 0ul ? 0ul : host_of(key);
+    uint e = key == 0ul ? p.limit : entry_of(key);
+    uint64_t host = 0ul;
+    if (e < p.limit) {
+        uvec2 h = Pairs(p.aux).p[e * 2u + 1u];
+        host = uint64_t(h.x) | (uint64_t(h.y) << 32);
+        // The renderer keeps alive only the bottom levels some instance names (hwrt.rs `narrow_keeps`).
+        atomicOr(Words(p.used).w[e >> 5u], 1u << (e & 31u));
+    }
     d.w[i * 16u + 14u] = uint(host);
     d.w[i * 16u + 15u] = uint(host >> 32);
 }

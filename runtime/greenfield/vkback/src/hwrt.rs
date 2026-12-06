@@ -104,9 +104,14 @@ pub(crate) struct HostAs {
     built: u64,
     /// Primitives per geometry (what a refit must keep).
     prims: Vec<u32>,
-    /// A top level: the bottom levels it may name (kept alive until it is built again).
-    keeps: Vec<Arc<HostAs>>,
+    /// A top level: the bottom levels it names. At the build, every bottom level of the instance
+    /// table (what the GPU resolves is not known yet); once the build completed, only those its
+    /// instances resolved to (`HwRt::narrow_keeps`). Kept until it is built again or destroyed.
+    keeps: std::sync::Mutex<Vec<Arc<HostAs>>>,
 }
+
+/// Bytes of the prep push block.
+const PREP_BYTES: u32 = 48;
 
 /// One prep dispatch: the push block of `hwrt_prep.comp`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,11 +123,13 @@ pub(crate) struct Prep {
     pub limit: u32,
     pub mode: u32,
     pub fmt: u32,
+    /// Mode 6: a bitmap (one bit per table entry) where each instance marks the entry it resolved to.
+    pub used: u64,
 }
 
 impl Prep {
-    pub(crate) fn bytes(&self) -> [u8; 40] {
-        let mut b = [0u8; 40];
+    pub(crate) fn bytes(&self) -> [u8; PREP_BYTES as usize] {
+        let mut b = [0u8; PREP_BYTES as usize];
         b[0..8].copy_from_slice(&self.src.to_le_bytes());
         b[8..16].copy_from_slice(&self.dst.to_le_bytes());
         b[16..24].copy_from_slice(&self.aux.to_le_bytes());
@@ -130,6 +137,7 @@ impl Prep {
         b[28..32].copy_from_slice(&self.limit.to_le_bytes());
         b[32..36].copy_from_slice(&self.mode.to_le_bytes());
         b[36..40].copy_from_slice(&self.fmt.to_le_bytes());
+        b[40..48].copy_from_slice(&self.used.to_le_bytes());
         b
     }
 }
@@ -160,6 +168,10 @@ pub(crate) struct Stats {
     pub compact_changed: u64,
     pub compact_query_failed: u64,
     pub compact_small_saving: u64,
+    /// Top levels whose kept bottom levels were cut to those their instances name, and the entries
+    /// cut (`narrow_keeps`).
+    pub keeps_narrowed: u64,
+    pub keeps_dropped: u64,
 }
 
 /// The smallest lease handed out.
@@ -223,7 +235,19 @@ pub(crate) struct HwRt {
     /// its span; and the inputs of builds not yet completed, by the serial of their submission.
     dests: HashMap<u64, (umem::derived::DerivedId, u64)>,
     inputs: Vec<(u64, umem::derived::DerivedId)>,
+    /// Top-level builds whose instance bitmap is read once they completed (`narrow_keeps`).
+    named: Vec<Named>,
     pub(crate) stats: Stats,
+}
+
+/// A top-level build in flight: once the timeline passes `serial`, its `keeps` (the instance table
+/// at the build) shrink to the entries its instances marked in `used`, if the structure was not
+/// built again since (`built`).
+struct Named {
+    serial: u64,
+    top: std::sync::Weak<HostAs>,
+    built: u64,
+    used: Sub,
 }
 
 impl HwRt {
@@ -237,7 +261,7 @@ impl HwRt {
         let prep = unsafe {
             let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/hwrt_prep.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
             let m = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
-            let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(40)];
+            let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(PREP_BYTES)];
             let pl = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
             let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
             let p = d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
@@ -250,7 +274,7 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], stats: Stats::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: vec![], empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -266,6 +290,7 @@ impl HwRt {
 
     /// The timeline passed `done`: leases and structures let go before it are free.
     pub(crate) fn retire(&mut self, d: &Dev, done: u64) {
+        self.narrow_keeps(done);
         let mut keep = vec![];
         for (s, b, h) in std::mem::take(&mut self.leases) {
             if s <= done {
@@ -293,11 +318,41 @@ impl HwRt {
         self.store.trim(d, 1);
     }
 
+    /// Top-level builds the timeline passed: each keeps only the bottom levels its instances
+    /// resolved to (vk159: tops not built again held every bottom level of their old instance table,
+    /// 1.4 GB of structures the title had let go). An entry no instance names is dropped; a bottom
+    /// level still in the map or another table stays alive through them.
+    fn narrow_keeps(&mut self, done: u64) {
+        let mut later = vec![];
+        for n in std::mem::take(&mut self.named) {
+            if n.serial > done {
+                later.push(n);
+                continue;
+            }
+            if let Some(top) = n.top.upgrade().filter(|t| t.built == n.built) {
+                let mut keeps = top.keeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let before = keeps.len();
+                // SAFETY: host visible and mapped; the build that wrote it completed (`done`).
+                let words = unsafe { std::slice::from_raw_parts(n.used.ptr as *const u32, before.div_ceil(32).max(1)) };
+                let mut i = 0usize;
+                keeps.retain(|_| {
+                    let named = words[i / 32] >> (i % 32) & 1 != 0;
+                    i += 1;
+                    named
+                });
+                self.stats.keeps_narrowed += 1;
+                self.stats.keeps_dropped += (before - keeps.len()) as u64;
+            }
+            self.leases.push((0, n.used, true));
+        }
+        self.named = later;
+    }
+
     fn destroy(&mut self, a: HostAs) {
         unsafe { self.accel.destroy_acceleration_structure(a.accel, None) };
         self.store.free(a.buf);
         // Its bottom levels go with the last top level holding them (graves, in turn).
-        drop(a.keeps);
+        drop(a.keeps.into_inner());
     }
 
     /// A host structure of `size` bytes and type `top`, in the structure heap.
@@ -314,7 +369,7 @@ impl HwRt {
             }
         };
         let addr = unsafe { self.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
-        Ok(HostAs { accel, buf, addr, top, updatable: false, built: 0, prims: vec![], keeps: vec![] })
+        Ok(HostAs { accel, buf, addr, top, updatable: false, built: 0, prims: vec![], keeps: std::sync::Mutex::new(vec![]) })
     }
 
     /// The title pages under the console structure at `dest` changed (its registration was
@@ -442,7 +497,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {})",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -463,6 +518,8 @@ impl HwRt {
             s.compact_changed,
             s.compact_query_failed,
             s.compact_small_saving,
+            s.keeps_narrowed,
+            s.keeps_dropped,
         )
     }
 }
@@ -482,6 +539,8 @@ struct Planned {
     keeps: Vec<Arc<HostAs>>,
     /// The title memory the build reads (address, bytes): geometry, transforms, instances.
     inputs: Vec<(u64, u64)>,
+    /// A top level: the bitmap its instances mark (one bit per entry of `keeps`), host visible.
+    used: Option<Sub>,
 }
 
 /// The device address of title address `va` through the title window.
@@ -625,9 +684,17 @@ impl VulkanBackend {
                 }
             }
         }
-        // Leases back after this submission.
+        // Leases back after this submission; a top level's bitmap is read first (`narrow_keeps`).
         let h = self.hwrt.as_mut().unwrap();
         for (p, ..) in records {
+            if let Some(used) = p.used {
+                // `p.keeps` taken: the structure's keeps are this build's table (not a refit in
+                // place of a structure another holder names, which keeps its own).
+                match h.map.get(&p.build.dest).filter(|a| a.top && p.keeps.is_empty()) {
+                    Some(a) => h.named.push(Named { serial, top: Arc::downgrade(a), built: a.built, used }),
+                    None => h.release(used, true, serial),
+                }
+            }
             for (b, host) in p.leases {
                 h.release(b, host, serial);
             }
@@ -647,7 +714,7 @@ impl VulkanBackend {
         // SAFETY: `self.d` is not touched through `h` (a separate field).
         let d = unsafe { &*d };
         let mut flags = vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F);
-        let mut p = Planned { build: b, geoms: vec![], ranges: vec![], preps: vec![], leases: vec![], flags, refit_of: None, keeps: vec![], inputs: vec![] };
+        let mut p = Planned { build: b, geoms: vec![], ranges: vec![], preps: vec![], leases: vec![], flags, refit_of: None, keeps: vec![], inputs: vec![], used: None };
         if p.build.is_top() {
             let n = p.build.num_descs;
             // The instance table: every bottom level, sorted by console address.
@@ -675,8 +742,14 @@ impl VulkanBackend {
             p.keeps = keeps.clone();
             let out = h.lease(d, u64::from(n.max(1)) * 64, false)?;
             if n > 0 && p.build.instances != 0 {
+                // The entries the instances resolve to, marked by the prep (read at retire).
+                let words = u64::from(entries.div_ceil(32).max(1));
+                let used = h.lease(d, words * 4, true)?;
+                // SAFETY: host visible, mapped, `words` u32 inside the lease; no GPU work uses it yet.
+                unsafe { std::ptr::write_bytes(used.ptr, 0, (words * 4) as usize) };
                 p.inputs.push((p.build.instances, u64::from(n) * 64));
-                p.preps.push(Prep { src: window(bias, p.build.instances), dst: out.addr, aux: table_addr, count: n, limit: entries, mode: mode::INSTANCES, fmt: 0 });
+                p.preps.push(Prep { src: window(bias, p.build.instances), dst: out.addr, aux: table_addr, count: n, limit: entries, mode: mode::INSTANCES, fmt: 0, used: used.addr });
+                p.used = Some(used);
             }
             let n = if p.build.instances == 0 { 0 } else { n };
             p.geoms.push(crate::tape::AsGeom::Instances { flags: vk::GeometryFlagsKHR::empty(), data: out.addr });
@@ -729,9 +802,9 @@ impl VulkanBackend {
                     let stride = (g.vertex_stride() & 0x7FFF) as u32;
                     p.inputs.push((g.vertex_buffer(), u64::from(vcount) * u64::from(stride.max(8))));
                     if kind == u32::MAX {
-                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride.max(8), mode: mode::QUANT24, fmt: 0 });
+                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride.max(8), mode: mode::QUANT24, fmt: 0, used: 0 });
                     } else {
-                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride, mode: mode::POSITIONS, fmt: kind });
+                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride, mode: mode::POSITIONS, fmt: kind, used: 0 });
                     }
                     let mut indices = 0;
                     if let Some(m) = imode {
@@ -743,7 +816,7 @@ impl VulkanBackend {
                         };
                         p.inputs.push((g.index_buffer(), index_bytes));
                         let ib = h.lease(d, u64::from(tris) * 12, false)?;
-                        p.preps.push(Prep { src: window(bias, g.index_buffer()), dst: ib.addr, aux: 0, count: tris, limit: vcount, mode: m, fmt: 0 });
+                        p.preps.push(Prep { src: window(bias, g.index_buffer()), dst: ib.addr, aux: 0, count: tris, limit: vcount, mode: m, fmt: 0, used: 0 });
                         indices = ib.addr;
                         p.leases.push((ib, false));
                     }
@@ -751,7 +824,7 @@ impl VulkanBackend {
                     if g.transform() != 0 {
                         p.inputs.push((g.transform(), 48));
                         let t = h.lease(d, 64, false)?;
-                        p.preps.push(Prep { src: window(bias, g.transform()), dst: t.addr, aux: 0, count: 12, limit: 0, mode: mode::TRANSFORM, fmt: 0 });
+                        p.preps.push(Prep { src: window(bias, g.transform()), dst: t.addr, aux: 0, count: 12, limit: 0, mode: mode::TRANSFORM, fmt: 0, used: 0 });
                         transform = t.addr;
                         p.leases.push((t, false));
                     }
@@ -851,7 +924,7 @@ impl VulkanBackend {
                     m.built += 1;
                     m.updatable = updatable;
                     m.prims = counts.clone();
-                    m.keeps = std::mem::take(&mut p.keeps);
+                    *m.keeps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut p.keeps);
                     m.accel
                 }
                 // (a refit into its source while a top level holds it: in place, as asked)
@@ -861,7 +934,7 @@ impl VulkanBackend {
             let mut a = h.create(d, sizes.acceleration_structure_size, top)?;
             a.updatable = updatable;
             a.prims = counts.clone();
-            a.keeps = std::mem::take(&mut p.keeps);
+            a.keeps = std::sync::Mutex::new(std::mem::take(&mut p.keeps));
             let accel = a.accel;
             if top {
                 h.pending_tops.push((dest, a.addr));
@@ -1135,10 +1208,11 @@ mod tests {
 
     #[test]
     fn the_prep_push_block_is_the_shaders() {
-        let p = Prep { src: 1, dst: 2, aux: 3, count: 4, limit: 5, mode: 6, fmt: 7 };
+        let p = Prep { src: 1, dst: 2, aux: 3, count: 4, limit: 5, mode: 6, fmt: 7, used: 8 };
         let b = p.bytes();
         assert_eq!(&b[0..8], &1u64.to_le_bytes());
         assert_eq!(&b[16..24], &3u64.to_le_bytes());
         assert_eq!(&b[36..40], &7u32.to_le_bytes());
+        assert_eq!(&b[40..48], &8u64.to_le_bytes());
     }
 }
