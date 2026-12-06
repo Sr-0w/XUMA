@@ -1184,7 +1184,7 @@ impl VulkanBackend {
     }
 
     /// `Call::HwRtCopy`: the destination names the source's host structure (no GPU copy).
-    pub(crate) fn hwrt_copy(&mut self, dest: u64, src: u64, mode: u32) {
+    pub fn hwrt_copy(&mut self, dest: u64, src: u64, mode: u32) {
         let serial = self.serial + 1;
         // D3D12 copy modes: 0 clone, 1 compact; 2 visualisation, 3 serialise, 4 deserialise are
         // tools' modes no title path here takes.

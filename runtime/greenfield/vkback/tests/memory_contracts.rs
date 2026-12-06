@@ -2168,3 +2168,22 @@ fn t13_present_back_pressure() {
     let lag = largest_lag(&ReturnsAtOnce, 200, frame_time);
     assert!(lag <= DEPTH, "T13 (C6, study 1.7): a title that never waits got {lag} frames ahead of the GPU at the return of Present; the bound is the swap depth, {DEPTH}");
 }
+
+
+/// Closure A2 (C9.7, audit P2-H): a hardware-RT copy whose source has no host structure (its
+/// destination would name nothing) is a rule-32 error, not a silent count.
+#[test]
+fn a2_an_rt_copy_of_a_missing_structure_is_loud() {
+    const KIND: &str = "C9: hardware RT copy of a structure that has no host structure";
+    let mut r = rig();
+    if r.be().hwrt_heap_room().is_none() {
+        r.end();
+        println!("no hardware RT on this device: nothing to show");
+        return;
+    }
+    let before = umem::loud::count(KIND);
+    r.be().hwrt_copy(0x9_0000_0000, 0x8_0000_0000, 0);
+    let after = umem::loud::count(KIND);
+    r.end();
+    assert_eq!(after, before + 1, "A2: a copy of a missing RT structure was not said aloud");
+}
