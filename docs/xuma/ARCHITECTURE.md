@@ -162,3 +162,19 @@ Rules that follow:
 * Dependencies end when they hold, never at a frame boundary by default.
 * RT structures are identified by their pages, not by a virtual address.
 * The descriptor read semantics (per submission vs per op) follow the console, established first.
+
+## 11. Long-term shape (lead, 2026-12-06; direction, not implemented)
+
+* **Components.** XUMA Runtime (execution, translation, rendering; runs on its own), XUMA Launcher
+  (library of titles, per-title configuration, launch; no rendering logic), XUMA Tools
+  (diagnostics, benchmarks, shader caches and pipeline warm-up). The runtime takes one structured,
+  documented, validated configuration per title (console profile, resolutions, RT mode, fps limit,
+  graphics settings, memory budgets, cache policy, STRICT and diagnostics), replacing environment
+  variables; the launcher and the tools write and read it, never the runtime's internals.
+* **RT modes.** OFF (the title's own non-RT path, where the title allows it), SOFTWARE (the title's
+  traversal, maintained), HARDWARE (Vulkan acceleration, the reference), AUTO (chosen from the
+  hardware and the title, stated). Each mode is a full path under C0-C9: no silent fallback, no
+  contract waived; a mode the title or the hardware cannot do is refused aloud.
+* **Today's constraint.** Settings get one reader and one name; whatever changes translation is in
+  the translation key; diagnostics stay outside the rendering path. The current target remains
+  native 1440p, Series X profile, hardware RT, STRICT Native Only.

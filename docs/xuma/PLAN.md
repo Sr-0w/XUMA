@@ -296,6 +296,42 @@ Next for performance: measure GPU time per pass and per pipeline in game (where 
 RT, heavy compute, raster, our own passes) before choosing the next lever; `XUMA_LOWER=5` (NO_DIAG +
 REGIONS) stays a candidate for an in-game A/B with the next grouped re-bake.
 
+## Long-term direction (lead, 2026-12-06): RT modes, launcher, three components
+
+Documented now so that current decisions stay compatible; **not implemented now** (apart from the
+real RT OFF study already under way). The priority stays the closure of C0-C9, fidelity, stability
+and 30 fps stable at native 1440p, Series X profile, hardware RT on.
+
+1. **Four officially maintained RT modes**, none a silent fallback, none a way around C0-C9:
+   * **RT OFF**: the title's own rendering path without RT, where the title allows it (modest
+     hardware). Not "every ray misses" (BOXON_BVH_MISS is not this mode).
+   * **RT SOFTWARE**: the title's software traversal kept and maintained, for GPUs strong enough
+     without compatible hardware RT.
+   * **RT HARDWARE**: Vulkan hardware acceleration (pass E), the current fidelity and performance
+     target.
+   * **AUTO**: chosen from the hardware's capabilities and what the title allows; the choice is
+     stated (logged and shown), never silent.
+2. **A future XUMA Launcher**: a modern GUI with a library of several titles and per-title
+   settings: console profile (Series S / Series X), render and output resolution, RT mode, fps
+   limit, supported graphics settings, memory budgets and their automatic management, shader caches
+   and pipeline warm-up, diagnostics, STRICT mode and benchmarks, hardware detection and
+   recommended profiles.
+3. **Three independent components**: **XUMA Runtime** (execution, translation, rendering),
+   **XUMA Launcher** (library, configuration, launch; no rendering logic), **XUMA Tools**
+   (diagnostics, benchmarks, cache management). The runtime runs on its own from a structured,
+   documented and validated configuration, not from an accumulation of environment variables.
+
+Consequences for today's work (compatibility rules, no refactor now):
+* A new behaviour switch is a named, documented setting with one reader (C7 "switches that change
+  translation"), so that it can move into the structured configuration; no new ad-hoc variable
+  whose meaning depends on another's.
+* RT mode, console profile, resolutions and budgets are runtime settings the renderer reads once,
+  not compile-time or scattered checks; the translation key (shader cache) names every setting that
+  changes translation.
+* Diagnostics (counters, STRICT, benchmarks, cache tools) stay separable from the rendering path.
+* Goal: XUMA usable by the general public, adaptable to varied hardware, universal enough for
+  several titles.
+
 ## Permanent methodology (every pass)
 * Grouped structural changes, not a series of micro-fixes.
 * Non-STRICT Native Only runs (Vulkan backend, no `VKB_STRICT`) to inventory recoverable
