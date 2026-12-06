@@ -15,7 +15,7 @@ model). No new redesign: this implements the design already written in memory-le
 | 2 | One clock (the console's, decision below): inflight always on, conflicts rule-32; derived objects on the same clock; CopyPageMappings source at the call | P0-2, P1-14, N-2 | lead | inflight always on + rule-32 3fe15ee8 (vk175 measures cost and hits); generations, derived clock, CopyPageMappings next |
 | 3 | One write path: every writer reports at completion to the registry, ordered by position, no unsubscription, CPU stores into GPU-written textures kept | P0-3, P1-1..P1-5 | Fable (`xuma/one-write-path`) | merged 9265feb2 (P1-1..P1-4, P1-5b-d; P0-3 partly: CPU-access sync and P1-5a left) |
 | 4 | Enforcement and loudness: one budget authority with reclaim before overrun; no null slot without rule-32; descriptors not rewritten under in-flight work; RT references held to completion | P1-8, P1-9, P1-10, P1-11 | lead | P1-8 done 2c4a9226 (its HwRt test with step 5); rest next |
-| 5 | Tests through the real entry points (`XMem*`, DirectStorage, the renderer) on the pool path, renderer held behind the title; C0 STRICT checks (owner check, poison binding, ledger vs OS) | P1-15, N-1 | with each step | |
+| 5 | Tests through the real entry points (`XMem*`, DirectStorage, the renderer) on the pool path, renderer held behind the title; C0 STRICT checks (owner check, poison binding, ledger vs OS) | P1-15, N-1 | with each step | pool-path harness, P0-1/P1-13/P1-12/concurrency/in-flight tests and T13 on the real gate: [step5-tests.md](step5-tests.md) (`xuma/step5-tests`); defects D1-D4 found, renderer-behind and STRICT checks open |
 
 ## Step 1 design: the ledger as the only writer
 
