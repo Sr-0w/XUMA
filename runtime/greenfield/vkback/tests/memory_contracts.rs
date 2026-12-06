@@ -396,6 +396,9 @@ struct Rig {
     be: Option<VulkanBackend>,
     mem: Arc<Memory>,
     textures: Arc<Mutex<std::collections::HashMap<u64, (ResourceDesc, u64)>>>,
+    /// The provider gives the bytes read by the CPU (as the live provider does for memory that is
+    /// not umem's) instead of leaving the fill to the GPU.
+    cpu_reads: Arc<std::sync::atomic::AtomicBool>,
     /// The title's event stream position (the sequence number of the last event handled).
     seq: u64,
     dir: std::path::PathBuf,
@@ -429,14 +432,24 @@ fn rig() -> Rig {
     be.live = true;
     let textures: Arc<Mutex<std::collections::HashMap<u64, (ResourceDesc, u64)>>> = Arc::default();
     let known = textures.clone();
+    let cpu_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cpu = cpu_reads.clone();
     be.set_texture_provider(Box::new(move |k| {
         let frame::texture::TexKey::Object(id) = k else { return None };
         let (desc, address) = *known.lock().unwrap().get(id)?;
-        frame::texture::TextureInfo::build(*k, desc, Some(address), None, 0).map(|i| (i, None))
+        let info = frame::texture::TextureInfo::build(*k, desc, Some(address), None, 0)?;
+        if !cpu.load(std::sync::atomic::Ordering::Acquire) {
+            return Some((info, None));
+        }
+        let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Some((info, None)) };
+        // SAFETY: the test's title memory, mapped and CPU readable for the whole of the texture.
+        let tiled = unsafe { std::slice::from_raw_parts(address as *const u8, tiled_bytes as usize) }.to_vec();
+        let data = info.detile_counted(&tiled);
+        Some((info, data))
     }));
     // One title stream for the process (the registry's position is the process's, as in the game):
     // a rig goes on from the last event of the one before it.
-    Rig { be: Some(be), mem, textures, seq: STREAM_SEQ.load(std::sync::atomic::Ordering::Acquire), dir, _guard: guard }
+    Rig { be: Some(be), mem, textures, cpu_reads, seq: STREAM_SEQ.load(std::sync::atomic::Ordering::Acquire), dir, _guard: guard }
 }
 
 impl Rig {
@@ -461,7 +474,12 @@ impl Rig {
 
     /// The same with the description's flags (4: unordered access; 0: a texture the title only reads).
     fn texture_with(&mut self, id: u64, address: usize, flags: u32) {
-        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: 1, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags };
+        self.texture_layers(id, address, flags, 1)
+    }
+
+    /// The same with `layers` array layers (more than one: never an image in place, always a copy).
+    fn texture_layers(&mut self, id: u64, address: usize, flags: u32, layers: u16) {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: layers, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags };
         self.textures.lock().unwrap().insert(id, (desc, address as u64));
         let seq = self.event();
         let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
@@ -703,6 +721,45 @@ fn bytes_written_exactly_after_a_fill_reach_the_copy() {
     r.end();
     assert_eq!(first, 0, "the copy was not filled from its page in the first place ({first} words): the test's setup is wrong");
     assert_eq!(n, 0, "C3: after an exact write of its memory the copy still holds older bytes ({n} of {IMG_WORDS} words; first {got:x?})");
+}
+
+/// C8.4 with the fill method following the memory: a copy the CPU filled first (the provider read
+/// its bytes) whose memory the GPU fills afterwards (umem memory: the provider gives no bytes, as
+/// the live provider does). An exact write of its memory owes the copy a fill; it must be made by
+/// the GPU, not left stale "without contents from the provider" (vk158, vk162: STRICT aborts).
+#[test]
+fn a_copy_the_cpu_filled_is_filled_by_the_gpu_once_its_memory_is_the_gpus() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(out, 1);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    const TEX: u64 = 0x1015;
+    const OUT: u64 = 0x2017;
+    r.buffer(OUT, out, PAGE);
+    // A copy (two layers: never an image in place) of a page there at its creation, filled by the
+    // CPU (the provider reads the bytes).
+    title.map(a, 0);
+    fill_words(a, IMG_WORDS, 0x7400_0000);
+    r.cpu_reads.store(true, std::sync::atomic::Ordering::Release);
+    r.texture_layers(TEX, a, 0, 2);
+    assert_eq!(r.be().in_place_images(), 0);
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let (first, first_got) = wrong_words(out, IMG_WORDS, 0x7400_0000);
+    // From now on its memory is the GPU's to fill: the provider gives no bytes.
+    r.cpu_reads.store(false, std::sync::atomic::Ordering::Release);
+    fill_words(a, IMG_WORDS, 0x7500_0000);
+    r.event();
+    r.be().title_written_exact(&[(a as u64, IMG_BYTES)]);
+    let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+    r.wait(v);
+    let (n, got) = wrong_words(out, IMG_WORDS, 0x7500_0000);
+    title.end();
+    r.end();
+    assert_eq!(first, 0, "the copy was not filled by the CPU in the first place ({first} words; first {first_got:x?}): the test's setup is wrong");
+    assert_eq!(n, 0, "C8.4: after an exact write, a copy whose memory the GPU fills now still holds older bytes ({n} of {IMG_WORDS} words; first {got:x?})");
 }
 
 /// Contract C8 (content, not identity) with C1 (aliases) and C3: a copy made from page P at A.

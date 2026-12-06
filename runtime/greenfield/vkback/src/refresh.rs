@@ -295,9 +295,47 @@ impl VulkanBackend {
                         }
                     }
                 }
-                // The provider has no contents for it now (its memory is not readable, or it gives
-                // a description without bytes for a texture the CPU detiled before): stale, tried again.
-                _ => self.refill_refused(id, "texture refresh without contents from the provider: stale (tried again later)"),
+                // A texture the CPU filled before whose memory the GPU fills now (umem memory, or not
+                // readable by the CPU): how a texture is filled follows its memory as it is now, not
+                // the way its first fill went. Filled again as a first fill (`upload`: the GPU fill,
+                // its refusal when the memory is not there, C8.6, and the watch), as a retry of a
+                // refused first fill is (vk158, vk162: such a copy stayed behind a reported write,
+                // "without contents from the provider", until a STRICT abort).
+                Some((info, None)) if matches!(info.source, frame::texture::Source::TitleMemory { .. }) => {
+                    self.tex_keys.remove(&id);
+                    match self.upload(id, &img, Some(k)) {
+                        Err(e) => {
+                            self.note("texture refill failed: its memory is filled by the GPU now and the fill could not be made (tried again later)", || format!("{id:#x}: {e}"));
+                            self.tex_keys.insert(id, (k, old));
+                            self.texw.refused(id);
+                        }
+                        Ok(()) if self.tex_filled(id) => {
+                            self.refreshed.0 += 1;
+                            self.refreshed.1 += info.contents_bytes;
+                            self.texw.refresh_bytes += info.contents_bytes;
+                            self.note("texture filled by the GPU at a refill (filled by the CPU before; its memory is the GPU's now)", || format!("{id:#x}"));
+                        }
+                        // Not now (its memory is not there: not owed, C8.6) or refused: the copy keeps
+                        // its last contents and its key; the next page brings the next try.
+                        Ok(()) => {
+                            if !self.tex_keys.contains_key(&id) {
+                                self.tex_keys.insert(id, (k, old));
+                            }
+                        }
+                    }
+                }
+                // The description has no source in title memory now (no address: the object's
+                // memory is gone; or not filled from title memory at all): nothing it could be
+                // filled from, so no fill is owed (C8.6); it keeps its last contents.
+                Some((info, None)) => {
+                    self.derived_fill_not_owed(id);
+                    let tries = self.texw.refused(id);
+                    self.note("texture refresh without a source in title memory now: the last contents kept", || format!("{id:#x} {:?} (try {tries})", info.source));
+                }
+                None => {
+                    self.derived_fill_not_owed(id);
+                    self.refill_refused(id, "texture refresh without a description now (its object is gone): the last contents kept");
+                }
             }
         }
         self.texw.in_refresh = false;
