@@ -109,6 +109,11 @@ impl crate::VulkanBackend {
     /// past its memory); it is then told when something appears there.
     pub(crate) fn derived_register(&mut self, kind: Kind, ranges: &[(u64, u64)], owner: Owner, holes: bool) -> DerivedId {
         umem::derived::advance(self.cur_seq);
+        // C9 evidence (P1-A): the copy's fill runs ahead of a GPU write of its source recorded earlier
+        // in the open batch.
+        if ranges.iter().any(|&(a, l)| self.batch_gpu_writes.iter().any(|&(wa, wl)| a < wa + wl && wa < a + l)) {
+            self.c9.registered_after_batch_write += 1;
+        }
         let id = if holes { umem::derived::register_over_holes(kind, ranges) } else { umem::derived::register(kind, ranges) };
         self.derived.by_id.insert(id, owner);
         id
@@ -232,6 +237,9 @@ impl crate::VulkanBackend {
     /// queue). `own`: the texture whose write-back this is, which holds the bytes and is not told.
     pub(crate) fn derived_gpu_wrote(&mut self, addr: u64, len: u64, own: Option<u64>) {
         let except = own.and_then(|id| self.derived.copies.get(&id).copied());
+        if self.batch_gpu_writes.len() < 4096 {
+            self.batch_gpu_writes.push((addr, len));
+        }
         umem::derived::wrote_at(addr, len, self.cur_seq, except, umem::derived::Writer::Gpu);
     }
 

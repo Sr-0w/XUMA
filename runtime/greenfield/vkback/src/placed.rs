@@ -79,6 +79,10 @@ impl VulkanBackend {
             .map(|(&(_, other), _)| other)
             .collect();
         for old in gone {
+            // C9 evidence (audit A1): the GPU wrote this copy since it last matched its memory.
+            if self.texw.gpu_ahead.contains(&old) {
+                self.c9.ahead_replaced += 1;
+            }
             let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
             self.count_remade(crate::remade::Why::Supersede, slots.len());
             for s in slots {
@@ -195,6 +199,9 @@ impl VulkanBackend {
                         self.uncache.push(at);
                         self.retry_slots.push(at);
                     }
+                    if self.texw.gpu_ahead.contains(&id) {
+                        self.c9.ahead_replaced += 1;
+                    }
                     self.images.remove(&id);
                     let views = self.take_views(img.image);
                     self.retire_image(img, views, "image replaced by one with more levels while descriptors show it");
@@ -209,6 +216,9 @@ impl VulkanBackend {
                     // Already deferred as GPU_UNFILLED and image covers `first`; `held_from` now
                     // holds `first` so the pending fill in `refresh_dirty` will start there.
                     return;
+                }
+                if self.texw.gpu_ahead.contains(&id) {
+                    self.c9.ahead_refilled += 1;
                 }
                 self.texw.remove(id);
                 self.tex_keys.remove(&id);

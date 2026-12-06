@@ -1008,7 +1008,14 @@ impl Live {
                             }
                             met || all
                         }
-                        Some(Held::Wait { fence, value }) => all || self.fence_values.get(fence).copied().unwrap_or(0) >= *value,
+                        Some(Held::Wait { fence, value }) => {
+                            let met = self.fence_values.get(fence).copied().unwrap_or(0) >= *value;
+                            if all && !met {
+                                // C9 evidence (audit P2-F): a dependency given up at a present.
+                                self.be.c9.fence_waits_given_up += 1;
+                            }
+                            all || met
+                        }
                         Some(Held::Signal { .. }) => true,
                         // Handled above.
                         Some(Held::Remap { .. }) => false,

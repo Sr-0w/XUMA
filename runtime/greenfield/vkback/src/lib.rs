@@ -16,6 +16,7 @@ macro_rules! envc {
 }
 
 pub mod collect;
+pub mod c9ev;
 pub mod cpusync;
 pub mod tape;
 pub mod crumbs;
@@ -618,6 +619,11 @@ pub struct VulkanBackend {
     fill_info: HashMap<u64, std::sync::Arc<frame::texture::TextureInfo>>,
     refresh_at: u64,
     pub refreshed: (u64, u64),
+    /// Contract C9 evidence counters (`c9ev.rs`).
+    pub c9: c9ev::C9Evidence,
+    /// GPU writes of title memory recorded in the open batch (title address, length): C9 evidence
+    /// for fills placed ahead of them (cleared at each submission's serial).
+    pub(crate) batch_gpu_writes: Vec<(u64, u64)>,
     /// Live: the textures filled from title memory that the PE side's write reports mark dirty
     /// (`texwatch`); only those are filled again (`VKB_TEX_POLL=1`: the old turns at presents).
     pub texw: texwatch::TexWatch,
@@ -1030,6 +1036,8 @@ impl VulkanBackend {
                 sstore: Default::default(),
                 pipe_stats: (0, 0),
                 refreshed: (0, 0),
+                c9: Default::default(),
+                batch_gpu_writes: Vec::new(),
                 skip_hashes: HashSet::new(),
                 builders: HashSet::default(),
                 prof: Default::default(),
@@ -1910,6 +1918,11 @@ impl VulkanBackend {
     /// direct descriptors.
     pub fn slot_updates_report(&self) -> Option<String> {
         self.slots.as_ref().map(|s| s.report())
+    }
+
+    /// C9 evidence: slot bytes rewritten with other bytes within one submission (`XUMA_C9_EVIDENCE=1`).
+    pub fn slots_rewritten(&self) -> Option<u64> {
+        self.slots.as_ref().and_then(|s| s.rewritten())
     }
 
     /// The CPU time profile (`pf`) so far by label: (seconds, count).

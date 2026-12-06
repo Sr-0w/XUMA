@@ -168,6 +168,9 @@ struct Stats {
     gather_ns: AtomicU64,
     /// Bytes of the store that were not zeros at the load (the rest was never touched then).
     loaded: AtomicU64,
+    /// C9 evidence (audit P1-C, `XUMA_C9_EVIDENCE=1`): writes of bytes already written with other
+    /// bytes since the last gather (the same slot rewritten within one submission).
+    rewritten: AtomicU64,
 }
 
 pub(crate) struct Store {
@@ -182,6 +185,9 @@ pub(crate) struct Store {
     stage: Mutex<Stage>,
     cbs: Mutex<Cbs>,
     stats: Stats,
+    /// The bytes written since the last gather, by (buffer, offset): a hash of them
+    /// (`XUMA_C9_EVIDENCE=1` only; cleared by `gather`).
+    written: Option<Mutex<std::collections::HashMap<(u8, u64), u64>>>,
 }
 
 // SAFETY: the shadows are plain memory written at disjoint bytes by the writers (each slot's jobs
@@ -249,6 +255,7 @@ impl Store {
                 stage: Mutex::new(Stage { chunks: vec![first], cur: 0, done: 0, ty }),
                 cbs: Mutex::new(Cbs { pool, free: vec![], used: vec![] }),
                 stats: Stats::default(),
+                written: crate::c9ev::on().then(|| Mutex::new(std::collections::HashMap::new())),
             })
         }
     }
@@ -279,6 +286,15 @@ impl Store {
             }
             return;
         }
+        if let Some(w) = &self.written {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            let h = h.finish();
+            if lock(w).insert((sel, off), h).is_some_and(|old| old != h) {
+                self.stats.rewritten.fetch_add(1, Relaxed);
+            }
+        }
         // SAFETY: inside the shadow; writers write disjoint bytes and no gather runs (the module's text).
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), s.ptr.add(off as usize), bytes.len()) };
         let bits = &self.bits[sel as usize];
@@ -306,6 +322,9 @@ impl Store {
     /// name disjoint blocks). Empty: nothing changed.
     pub(crate) fn gather(&self, serial: u64) -> Vec<Update> {
         let t0 = std::time::Instant::now();
+        if let Some(w) = &self.written {
+            lock(w).clear();
+        }
         let mut dirty: [Vec<(u32, u64)>; 3] = Default::default();
         let mut total = 0u64;
         for (sel, d) in dirty.iter_mut().enumerate() {
@@ -453,6 +472,11 @@ impl Store {
     }
 
     /// For the stats line: updates, blocks, staging held.
+    /// C9 evidence: slot bytes rewritten with other bytes within one submission (None: not counted).
+    pub(crate) fn rewritten(&self) -> Option<u64> {
+        self.written.as_ref().map(|_| self.stats.rewritten.load(Relaxed))
+    }
+
     pub(crate) fn report(&self) -> String {
         let (chunks, shadow) = (lock(&self.stage).chunks.len() as u64, self.shadow.iter().map(|s| s.len as u64).sum::<u64>());
         let (updates, blocks) = (self.stats.updates.load(Relaxed), self.stats.blocks.load(Relaxed));
