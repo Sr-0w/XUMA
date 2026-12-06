@@ -306,6 +306,14 @@ fn write(kind: u8, payload: &[u8]) {
     write_all(&[(kind, payload)]);
 }
 
+/// A `SYNC` event (`crate::vklive::sync_access`), in the stream's order behind every event sent so
+/// far, handed to the unix side at once. Called from the write-fault handler: this thread's own
+/// buffered list events are left where they are (they are no GPU work until their Execute).
+pub(crate) fn sync_event(payload: &[u8]) {
+    crate::vklive::write(&[(crate::vklive::SYNC, payload)], &SEQUENCE);
+    crate::vklive::flush_events();
+}
+
 /// Events written together: no other thread's event comes between them.
 fn write_all(events: &[(u8, &[u8])]) {
     flush_tls_list();

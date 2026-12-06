@@ -16,6 +16,7 @@ macro_rules! envc {
 }
 
 pub mod collect;
+pub mod cpusync;
 pub mod tape;
 pub mod crumbs;
 pub mod bufheap;
@@ -3179,6 +3180,7 @@ impl Backend for VulkanBackend {
         self.last_draw_serial = self.serial;
         // The authority of the copies (texwatch.rs): fills recorded from now on run after these lists.
         self.texw.submitted();
+        let cpu_open = !self.texw.cpu_open.is_empty();
         // Taped lists go to the recording threads now; the submission waits for them (tape.rs).
         let tapes = self.vk.take(&cbs, self.serial, self.timeline);
         let r = if self.submitter.is_some() && self.batch {
@@ -3212,6 +3214,10 @@ impl Backend for VulkanBackend {
             self.inflight_temps.push((self.serial, temps));
         }
         self.submits += 1;
+        if cpu_open {
+            // Title memory stays the authority of the copies the CPU is storing into (texback.rs).
+            self.cpu_open_after_submit();
+        }
         if !self.batch || crate::envc!("VKB_PEEK").is_ok() {
             self.wait_gpu();
         }

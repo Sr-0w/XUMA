@@ -83,6 +83,9 @@ pub struct Invalidation {
     /// from (a fill from title memory then takes nothing but written bytes). False for a write of
     /// part of it, and for every other cause.
     pub whole: bool,
+    /// A content cause: the first reported range of the batch that touched the object (address at
+    /// one of the object's own views, length). (0, 0) otherwise.
+    pub at: (u64, u64),
 }
 
 /// Who wrote title memory (contract C8.2; docs/xuma/one-write-path.md section 2).
@@ -370,14 +373,14 @@ impl Registry {
         // freed by the title, and the last change there.
         let mut after: HashMap<u64, (Option<u64>, bool, u64, u64)> = HashMap::new();
         let mut gone: Vec<(u64, u64, u64)> = Vec::new();
-        let mut written: Vec<(u64, u64, u64, Writer)> = Vec::new();
+        let mut written: Vec<(u64, u64, u64, Writer, (u64, u64))> = Vec::new();
         for p in batch {
             if p.content {
                 self.stats.content_changes += 1;
                 for a in pages_of(&[(p.addr, p.len)]) {
                     for id in self.by_addr.get(&a).into_iter().flatten() {
                         if *id != p.except && self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
-                            written.push((p.seq, p.stream, *id, p.by));
+                            written.push((p.seq, p.stream, *id, p.by, (p.addr, p.len)));
                         }
                     }
                 }
@@ -418,7 +421,7 @@ impl Registry {
         // is (or becomes) invalid, whose owner drops it anyway.
         written.sort_unstable_by_key(|w| (w.0, w.1, w.2));
         let mut told: Vec<u64> = Vec::new();
-        for &(seq, stream, id, _) in &written {
+        for &(seq, stream, id, _, at) in &written {
             if told.contains(&id) || gone.iter().any(|g| g.2 == id) {
                 continue;
             }
@@ -437,7 +440,7 @@ impl Registry {
                     Cause::GpuContent
                 };
                 let whole = cause == Cause::Content && covered(&o.ranges, batch.iter().filter(|p| p.content && p.by == Writer::Title && p.except != id).map(|p| (p.addr, p.len)));
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole });
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole, at });
             }
         }
         // In the order of the transitions (an object goes at the first one that changed it).
@@ -447,7 +450,7 @@ impl Registry {
             if o.invalid.is_none() {
                 o.invalid = Some((seq, stream));
                 self.stats.invalidated[o.kind.index()] += 1;
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping, whole: false });
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping, whole: false, at: (0, 0) });
             }
         }
     }
@@ -591,6 +594,19 @@ impl Registry {
         unknown
     }
 
+    /// The objects registered over bytes of `[addr, addr + len)` (through this address).
+    pub fn over(&self, addr: u64, len: u64) -> Vec<DerivedId> {
+        let mut out: Vec<DerivedId> = Vec::new();
+        for a in pages_of(&[(addr, len)]) {
+            for id in self.by_addr.get(&a).into_iter().flatten() {
+                if !out.contains(&DerivedId(*id)) && self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < addr + len && addr < r.0 + r.1)) {
+                    out.push(DerivedId(*id));
+                }
+            }
+        }
+        out
+    }
+
     /// Whether an object is registered over bytes of `[addr, addr + len)` (through this address).
     pub fn any_over(&self, addr: u64, len: u64) -> bool {
         pages_of(&[(addr, len)]).any(|a| self.by_addr.get(&a).into_iter().flatten().any(|id| self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < addr + len && addr < r.0 + r.1))))
@@ -700,6 +716,14 @@ pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by:
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         with(|r, l| r.wrote_at(l, addr, len, stream, except, by));
     }
+}
+
+/// See [`Registry::over`] (nothing while no registry exists).
+pub fn over(addr: u64, len: u64) -> Vec<DerivedId> {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    with(|r, _| r.over(addr, len))
 }
 
 /// See [`Registry::any_over`] (false while no registry exists).

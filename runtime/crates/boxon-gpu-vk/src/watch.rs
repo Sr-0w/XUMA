@@ -1825,10 +1825,10 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // Reported here too although the bytes may not be there yet (some callers tell before the
-    // write, some after): every writer that calls this also reports when its bytes are there
-    // (files.rs, dstorage.rs `work`), and a report without new bytes only costs a fill.
-    live_wrote(at, len);
+    // (No bytes are reported here: this is a notice before the write. The writer reports the
+    // bytes it wrote, once, when they are there: files.rs `kernel_read_done`, dstorage.rs `work`.
+    // Until 2026-12-06 this also reported the whole range, so one request was told two or three
+    // times at different positions and each telling filled the copies again.)
     // A placed texture there changes with no descriptor written.
 }
 
@@ -1925,8 +1925,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
-    // Contract C8.2: the bytes are there; every object made from them is told.
-    live_wrote(at, len);
+    // (The writer that calls this reports its bytes itself, once: dstorage.rs `work`, files.rs.)
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2321,7 +2320,7 @@ pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
-use live::{live_note, live_reopen, live_wrote};
+use live::{live_note, live_reopen};
 pub(crate) use live::{live_guard, live_take_written};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -2366,6 +2365,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // Before the block is opened (or the store made beside it): memory of a texture copy the
+        // GPU writes is brought up to date first (docs/xuma/cpu-access-sync.md).
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            live::sync_before_store(block);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -2477,11 +2481,11 @@ mod tests {
 
     /// Audit P1-3 (contract C8.1, docs/xuma/one-write-path.md): a mapping change is an identity
     /// change, which the derived registry learns from the ledger; it is not reported as a write,
-    /// neither in the guards' notes nor to the registry. A writer that knows its bytes is
-    /// reported to the registry, by those bytes, where it writes. Before the fix the map and unmap
-    /// hooks noted their whole range as written byte for byte.
+    /// neither in the guards' notes nor to the registry. Nor do the guards' own hooks around a
+    /// writer of ours report bytes: the writer does, once, where it writes (dstorage.rs, files.rs).
+    /// Before the fix the map and unmap hooks noted their whole range as written byte for byte.
     #[test]
-    fn a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes() {
+    fn a_mapping_change_is_not_a_write_and_the_guard_hooks_report_no_bytes() {
         // SAFETY: a fresh allocation of two blocks, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
@@ -2499,13 +2503,32 @@ mod tests {
         let noted = live_take_written();
         assert!(noted.iter().all(|&(s, e)| e <= other || s >= other + BLOCK), "a mapping change was noted as a write: {noted:x?}");
         assert_eq!(version(made), Some(0), "a mapping change was reported to the registry as a write");
+        writing(other + 16, 32);
         title_memory_written(other + 16, 32, false);
-        assert_eq!(version(made), Some(1), "a write whose bytes are known was not reported to the registry");
+        assert_eq!(version(made), Some(0), "the guards' hooks around a writer reported bytes (the writer reports them, once)");
         umem::derived::unregister(made);
         live_guard(&[(p as u64, BLOCK as u64 | 1 << 63)]);
         title_memory_freed(p, 2 * BLOCK);
         // SAFETY: allocated above.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// docs/xuma/cpu-access-sync.md: vkback names the ranges whose stores are synchronised first
+    /// (a request with the SYNC bit); the mark is per block, counted, and is not a guard request.
+    #[test]
+    fn the_blocks_of_gpu_written_copies_are_marked_for_synchronisation() {
+        const SYNC: u64 = 1 << 62;
+        const UNGUARD: u64 = 1 << 63;
+        // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
+        let base = (1usize << 41) + 64 * BLOCK;
+        let range = |blocks: usize, flags: u64| [(base as u64, (blocks * BLOCK) as u64 | flags)];
+        live_guard(&range(2, SYNC));
+        live_guard(&range(1, SYNC));
+        assert!(live::sync_marked(base / BLOCK) && live::sync_marked(base / BLOCK + 1) && !live::sync_marked(base / BLOCK + 2));
+        live_guard(&range(2, SYNC | UNGUARD));
+        assert!(live::sync_marked(base / BLOCK) && !live::sync_marked(base / BLOCK + 1), "the first block is still another copy's");
+        live_guard(&range(1, SYNC | UNGUARD));
+        assert!(!live::sync_marked(base / BLOCK));
     }
 
     #[test]

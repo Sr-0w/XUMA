@@ -11,8 +11,8 @@ use super::*;
 // see come to it: every guard fault and every block whose guard was opened is noted, and at each
 // batch handed to the unix side ([`live_take_written`]) the notes go along and the blocks are
 // guarded again. These notes are by block: a store somewhere in 64 KiB. The writers that know
-// their bytes (kernel reads, DirectStorage, [`writing`], [`title_memory_written`]) do not travel
-// here: they report to `umem::derived::wrote` where they write (one write path,
+// their bytes (kernel reads, DirectStorage) do not travel here: they report to
+// `umem::derived::wrote` where they write, once, when the bytes are there (one write path,
 // docs/xuma/one-write-path.md; until 2026-12-06 a second, "exact" list went with each batch, and
 // remappings were sent in it as if they were writes).
 // Blocks the D3D12 path guards stay its own: a block guarded again here is left out of its clean
@@ -32,6 +32,43 @@ struct LiveGuards {
     /// How many `covers` entries the last pruning kept: the next one waits until there are twice
     /// as many ([`live_guard`]).
     covers_kept: usize,
+    /// Blocks of texture copies the GPU writes, with the number of such ranges in each: a store
+    /// into one is synchronised first ([`sync_before_store`]).
+    sync: BTreeMap<usize, u32>,
+}
+
+/// The blocks of [`LiveGuards::sync`], for the fault handler's look without a lock.
+static SYNCED: Bits = Bits::new();
+
+/// Blocks of other views of a [`SYNCED`] block's pages (`live_cover`; never cleared: a set bit
+/// only says to look the block up).
+static SYNC_COVER: Bits = Bits::new();
+
+/// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md), called by the write-fault handler
+/// before it opens guarded block `block`, with no lock of ours held: if the block (or the block of
+/// a texture whose pages this view shows) is memory a GPU-written texture copy is made from, the
+/// renderer first writes the copies that are ahead back into title memory, and this thread waits
+/// for it. The store then lands over what the GPU wrote.
+pub(super) fn sync_before_store(block: usize) {
+    let target = if SYNCED.any(block, block + 1) {
+        Some(block)
+    } else if SYNC_COVER.any(block, block + 1) {
+        // Written through another view of such a texture's pages (the bit may be stale: looked up).
+        let l = live();
+        l.covers.get(&block).copied().filter(|b| l.sync.contains_key(b))
+    } else {
+        None
+    };
+    if let Some(_block) = target {
+        #[cfg(feature = "vklive")]
+        crate::vklive::sync_access(_block * BLOCK, BLOCK);
+    }
+}
+
+/// Whether a store into `block` is synchronised first (tests).
+#[cfg(test)]
+pub(super) fn sync_marked(block: usize) -> bool {
+    SYNCED.any(block, block + 1)
 }
 
 static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
@@ -39,6 +76,7 @@ static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
     rearm: BTreeSet::new(),
     covers: BTreeMap::new(),
     covers_kept: 0,
+    sync: BTreeMap::new(),
 });
 
 /// Written since the last batch: (start, end). A lock of its own, held only to add or take, never
@@ -52,18 +90,6 @@ static LIVE_WRITTEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 fn live_written() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A writer of ours put bytes into title memory `[at, at + len)` (a kernel read, DirectStorage):
-/// reported to the derived registry here, at the write, by the bytes written (contract C8.2). The
-/// blocks under it that vkback guards are guarded again with the next batch ([`live_note`]: the
-/// writer opened them, so a store of the title's there is not seen until then).
-pub(super) fn live_wrote(at: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    umem::derived::wrote(at as u64, len as u64);
-    live_note(at, len);
 }
 
 static LIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -189,6 +215,9 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
             // Every view, not up to the first that fails.
             let covered = others.into_iter().fold(true, |all, other| {
                 covers.insert(other / BLOCK, block);
+                if SYNCED.any(block, block + 1) {
+                    SYNC_COVER.set(other / BLOCK);
+                }
                 protect_alias(g, other / BLOCK) & all
             });
             if !covered {
@@ -221,6 +250,7 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
 /// intro (tex-r3: 7.6 s of refills per 5 s).
 pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     const UNGUARD: u64 = 1 << 63;
+    const SYNC: u64 = 1 << 62;
     if ranges.is_empty() {
         return;
     }
@@ -233,7 +263,24 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     let mut fresh = vec![];
     for &(a, n) in ranges {
         let unguard = n & UNGUARD != 0;
-        let (a, n) = (a as usize, (n & !UNGUARD) as usize);
+        let sync = n & SYNC != 0;
+        let (a, n) = (a as usize, (n & !(UNGUARD | SYNC)) as usize);
+        if sync {
+            // Not a guard request: which blocks a store is synchronised for (vkback texwatch.rs `SYNC`).
+            for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
+                if !unguard {
+                    *l.sync.entry(b).or_default() += 1;
+                    SYNCED.set(b);
+                } else if let Some(c) = l.sync.get_mut(&b) {
+                    *c -= 1;
+                    if *c == 0 {
+                        l.sync.remove(&b);
+                        SYNCED.clear(b);
+                    }
+                }
+            }
+            continue;
+        }
         for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
             if unguard {
                 if let Some(c) = l.blocks.get_mut(&b) {

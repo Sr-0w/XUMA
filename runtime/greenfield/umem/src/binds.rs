@@ -308,6 +308,7 @@ impl Memory {
         if o.sender.get().is_some() { return; }
         let weak = std::sync::Arc::downgrade(self);
         let t = std::thread::Builder::new().name("umem-binds".into()).spawn(move || loop {
+            crate::runtime_thread::mark();
             {
                 let Some(m) = weak.upgrade() else { return };
                 let o = m.order();

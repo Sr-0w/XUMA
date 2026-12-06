@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// The unix/bridge library's call codes and argument block: one definition for both sides.
 pub(crate) use crate::unixgate::codes;
-use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_WINDOW};
+use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_SYNC, OP_LIVE_WINDOW};
 /// Event kind (`vicrec::event::WRITTEN`): blocks of title memory in which the page guards saw a
 /// store, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
@@ -503,9 +503,65 @@ pub(crate) fn overlay_sync() {
     }
 }
 
+/// Event kind (`vicrec::event::SYNC`): a store into memory GPU-written copies are made from waits.
+pub(crate) const SYNC: u8 = 11;
+
+/// Synchronisations before a CPU store, since the start: made, the time the storing threads
+/// waited (ns), and those not made because the thread was already inside one.
+pub(crate) static SYNCS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md): this thread is about to store
+/// into title memory `[at, at + len)`, which texture copies the GPU writes are made from. A `SYNC`
+/// event goes to the renderer behind everything sent so far, and the thread waits until the
+/// renderer has written the copies that are ahead of their title memory back into it and the GPU
+/// has run that. Then the store lands over what the GPU wrote, as on the console. False: not
+/// synchronised (no renderer, the renderer stopped, or this thread is already inside a
+/// synchronisation); the store goes on and the guards' report says what the renderer can do with it.
+pub(crate) fn sync_access(at: usize, len: usize) -> bool {
+    thread_local! {
+        static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let Some(c) = client() else { return false };
+    // A thread the renderer waits on never waits for the renderer.
+    if umem::runtime_thread::is() {
+        SYNCS[2].fetch_add(1, Relaxed);
+        return false;
+    }
+    if INSIDE.with(|i| i.replace(true)) {
+        SYNCS[2].fetch_add(1, Relaxed);
+        return false;
+    }
+    static TOKEN: AtomicU64 = AtomicU64::new(0);
+    let token = TOKEN.fetch_add(1, Relaxed) + 1;
+    let began = std::time::Instant::now();
+    let mut payload = [0u8; 24];
+    payload[..8].copy_from_slice(&(at as u64).to_le_bytes());
+    payload[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+    payload[16..].copy_from_slice(&token.to_le_bytes());
+    // In the stream's order, and with the unix side before this thread waits.
+    crate::record::sync_event(&payload);
+    let mut call = Call::default();
+    call.a[0] = token;
+    // SAFETY: as in `send`.
+    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_SYNC, (&raw mut call).cast()) };
+    INSIDE.with(|i| i.set(false));
+    let n = SYNCS[0].fetch_add(1, Relaxed) + 1;
+    let ns = SYNCS[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed) + began.elapsed().as_nanos() as u64;
+    if n.is_power_of_two() && n >= 64 {
+        tracing::info!(n, mean_us = ns / n / 1000, "stores into the memory of GPU-written copies that waited for the copies' write-back");
+    }
+    st == 0 && call.ret == 0
+}
+
 /// Whether the unix side is there (vkback live runs the title's GPU work).
 pub(crate) fn live() -> bool {
     client().is_some()
+}
+
+/// Hands what is buffered to the unix side as a batch that is not a queue call's: the guards'
+/// notes stay for the next queue call's batch, in front of its work.
+pub(crate) fn flush_events() {
+    hand_over(lock_counted(&BUF, 0), false);
 }
 
 /// Hands what is buffered to the unix side.
