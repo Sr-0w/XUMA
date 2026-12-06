@@ -1,5 +1,18 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-06 midday (latest): independent audit verdict FAIL** (docs/xuma/audit-independent/
+report-phase1.md, report-final.md). The earlier line "M0-M5 merged" overstated it: what landed is
+the observation half of the redesign (ledger told after xmem/umem decide, transition stream,
+derived registry, budget books, CPU-side bind waits, retiring pieces, Present gate); the authority
+half is missing: the ledger is not the writer, no Retiring state, leases or stream-ordered
+sequencer, inflight off by default, no C0 STRICT checks (owner check, poison binding, ledger vs
+OS), budget observed not enforced, tests not on the production pool path. A STRICT-clean run does
+not see these. P0: P0-1 (ledger not the authority), P0-3 (CPU stores into GPU-written copies
+dropped; 390,165 in vk171). P1: 15 items (report-final.md section 5). Remediation order: report
+section 6 (1 ledger as writer with transactions; 2 one position per transition; 3 one write path;
+4 enforcement and loudness; 5 tests through the real entry points). Optimisations suspended.
+vk171 (STRICT): 25 min, 0 rule-32, 15.4 fps (not an acceptance, see above).
+
 **Early 2026-12-06 (latest):**
 * M0-M5 merged. STRICT: vk161 clean 25 min (0 rule-32); vk162 aborted on a CPU-filled copy whose memory
   became umem's (fixed 47414673 + synthetic test); vk163 (non-STRICT) 0 rule-32; vk164 = STRICT check.
