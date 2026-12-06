@@ -3220,16 +3220,14 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
-/// M0 instrument E4 (memory-architecture-study.md 3.5, `XUMA_E4=1`): the title changes pages that its
+/// C0 in-flight check (always on; was the instrument E4 behind `XUMA_E4=1`): the title changes pages that its
 /// own GPU work, recorded or submitted and not completed, still names. Counted; the first lines and
 /// then powers of two are logged with the work's state.
 fn gpu_work_check(what: &'static str, base: usize, len: usize) {
-    static HITS: AtomicU64 = AtomicU64::new(0);
     if let Some(state) = boxon_gpu_vk::gpu_work_over(base as u64, len as u64) {
-        let n = HITS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 50 || n.is_power_of_two() {
-            tracing::warn!(n, what, at = format_args!("{base:#x}"), len, state, "xmem: the title changes pages its unfinished GPU work names (E4)");
-        }
+        // C0 (remediation step 2): the console changes page tables at the call and leaves it to the
+        // title not to change pages its sent, unfinished work names; XUMA checks that discipline.
+        umem::loud::fail("C0: the title changes pages its unfinished GPU work names", || format!("{what} {base:#x}+{len:#x}: {state}"));
     }
 }
 

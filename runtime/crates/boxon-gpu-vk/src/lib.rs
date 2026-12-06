@@ -186,7 +186,7 @@ pub use watch::{
     writing as kernel_will_write,
 };
 
-/// M0 instrument E4 (`XUMA_E4=1`, umem inflight.rs): unfinished GPU work (recorded, or submitted and
+/// C0 in-flight tracking (umem inflight.rs, always on): unfinished GPU work (recorded, or submitted and
 /// not completed) that names a page of `[at, at + len)`, as a log word.
 #[cfg(windows)]
 pub fn gpu_work_over(at: u64, len: u64) -> Option<String> {
