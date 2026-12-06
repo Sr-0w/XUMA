@@ -309,7 +309,10 @@ impl Store {
                     // SAFETY: inside the shadow (checked above).
                     let before = unsafe { std::slice::from_raw_parts(s.ptr.add(off as usize), bytes.len()) };
                     let hex = |b: &[u8]| b.iter().take(32).map(|x| format!("{x:02x}")).collect::<String>();
-                    eprintln!("C9 evidence: slot rewritten within one submission: buffer {sel} +{off:#x} len {}: {} -> {} (Executes {old_exec} -> {exec})", bytes.len(), hex(before), hex(bytes));
+                    // Who writes it (the first 24 only): the renderer's frames, its own crates only.
+                    let bt = std::backtrace::Backtrace::force_capture().to_string();
+                    let frames: Vec<&str> = bt.lines().map(str::trim).filter(|l| l.contains("vkback::") && !l.contains("slotstore::") && !l.contains("backtrace")).take(8).collect();
+                    eprintln!("C9 evidence: slot rewritten within one submission: buffer {sel} +{off:#x} len {}: {} -> {} (Executes {old_exec} -> {exec}); by {}", bytes.len(), hex(before), hex(bytes), frames.join(" < "));
                 }
             }
         }
