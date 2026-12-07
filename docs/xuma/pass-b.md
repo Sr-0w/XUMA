@@ -233,6 +233,15 @@ Why 1-4 are not in this branch: each is a translator or residency design whose r
 picture and a STRICT run can validate, and 2 alone touches every buffer access form of a
 15,000-line lowering. The switches stay off; nothing here is a fallback to keep.
 
+### Lead's decisions (2026-12-07 evening)
+* Item 3 (release of a placed texture's entry): **a Ghidra audit first** of how the title makes,
+  copies and recycles its placed views (its descriptor writers, the heap ring, the frame-ring
+  buffers of vk109), before a rule is chosen. Fable's proposal (released with its image, the
+  generation in the record, C9.4's third kind as the guard) stands as the candidate.
+* Item 4 ("in use" for the budget without per-slot events): **a use bit per entry written by the
+  shaders** (as `BOXON_PAGE_USAGE` does per page), with the entries' lifetime for resources: the
+  use measured on the GPU, not the draws' reflection.
+
 ### Offline check (2026-12-08)
 The store's 25,889 containers translated with this branch's translator (a private build of
 `translate-dir`, `BOXON_HW_RT=1`, four threads): 25,694 translated and 195 refused without
