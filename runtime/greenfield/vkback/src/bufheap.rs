@@ -56,13 +56,16 @@ impl BufHeap {
     /// A range of `size` bytes aligned to `align` (a power of two).
     pub fn alloc(&mut self, d: &Dev, size: u64, align: u64) -> Result<Sub, String> {
         let size = size.max(1).next_multiple_of(align.max(1));
-        if size <= self.block / 2 {
-            for (i, b) in self.blocks.iter_mut().enumerate() {
-                let Some(b) = b else { continue };
-                if let Some(off) = b.free.alloc(size, align) {
-                    b.used += size;
-                    return Ok(sub(&b.buf, i as u32, off, size));
-                }
+        // Any block with room, whatever the size (a block made for one large object, from an arena
+        // piece of its size, holds it).
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let Some(b) = b else { continue };
+            if b.free.largest() < size {
+                continue;
+            }
+            if let Some(off) = b.free.alloc(size, align) {
+                b.used += size;
+                return Ok(sub(&b.buf, i as u32, off, size));
             }
         }
         let cap = if size <= self.block / 2 { self.block } else { size.next_multiple_of(align) };

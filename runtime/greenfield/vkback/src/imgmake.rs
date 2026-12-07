@@ -233,7 +233,7 @@ impl VulkanBackend {
             return Ok(None);
         }
         // The memory behind the address now (umem: one identity per page, C1).
-        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { return Ok(None) };
+        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_in_place(address as usize, bytes)) else { return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return Ok(None);

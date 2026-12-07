@@ -301,9 +301,9 @@ impl HwRt {
         let lease_use = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR | vk::BufferUsageFlags::TRANSFER_DST;
         // (The device heap's blocks come from arena pieces: at most a quarter of an arena block,
         // closure E2.)
-        let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, (64 << 20).min(crate::arena::block() / 4)), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
+        let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, rt_block()), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
         // Blocks of an arena piece's size at most (closure E2: the renderer gives them from the arena).
-        let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, crate::arena::block() / 4);
+        let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, rt_block());
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
@@ -720,12 +720,22 @@ impl VulkanBackend {
     /// room exists inside the arena's blocks (vk199/vk200: 256 MiB blocks overran with 2 GB free
     /// inside image blocks).
     pub fn hwrt_provision(&mut self) {
+        self.hwrt_provision_for(0, 0);
+    }
+
+    /// `hwrt_provision` with room for one structure of `store` bytes and a scratch of `scratch`
+    /// bytes: a heap whose longest free range is shorter gets an arena piece of that size (above a
+    /// block). RT heap blocks are `rt_block()` (16 MiB): vk219-vk227's overruns were 64 MiB blocks
+    /// asked while the arena held ~3 GB free in holes of at most 64.6 MiB.
+    pub(crate) fn hwrt_provision_for(&mut self, store: u64, scratch: u64) {
         for which in 0..2 {
             loop {
                 let Some(h) = self.hwrt.as_ref() else { return };
                 let heap = if which == 0 { &h.store } else { &h.heaps[0] };
-                let (block, usage) = (heap.block_size(), heap.usage_flags());
-                if heap.largest_free() >= block {
+                let need = if which == 0 { store } else { scratch };
+                let usage = heap.usage_flags();
+                let block = heap.block_size().max(need.next_multiple_of(1 << 16));
+                if heap.largest_free() >= block.max(heap.block_size()) || (need > 0 && heap.largest_free() >= need) {
                     break;
                 }
                 let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -1114,6 +1124,11 @@ impl VulkanBackend {
             None => (vk::BuildAccelerationStructureModeKHR::BUILD, vk::AccelerationStructureKHR::null()),
         };
         let scratch_need = if p.refit_of.is_some() { sizes.update_scratch_size } else { sizes.build_scratch_size };
+        // (RT memory, vk219-vk227: room for this structure and its scratch as arena pieces of
+        // their own size where a block would not hold them.)
+        let (as_need, sc_need) = (sizes.acceleration_structure_size.next_multiple_of(256), scratch_need + h.scratch_align);
+        self.hwrt_provision_for(as_need, sc_need);
+        let h = self.hwrt.as_mut().unwrap();
         let scratch = h.lease(d, scratch_need + h.scratch_align, false)?;
         let scratch_addr = scratch.addr.next_multiple_of(h.scratch_align);
         p.leases.push((scratch, false));
@@ -1213,7 +1228,19 @@ impl VulkanBackend {
             return b.told;
         }
         let mut hdr = [0u8; 8];
-        if !crate::selfread::read_self(b.dest, &mut hdr) {
+        let read = crate::selfread::read_self(b.dest, &mut hdr);
+        {
+            // (Diagnostic, RT audit step 1: what the destination and the packed source hold at the
+            // call; the first 24 calls.)
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                let mut src = [0u8; 16];
+                let sread = b.source != 0 && crate::selfread::read_self(b.source, &mut src);
+                let w = |x: &[u8], i: usize| u32::from_le_bytes(x[i * 4..i * 4 + 4].try_into().unwrap());
+                eprintln!("RT footprint: rehydrate dest {:#x} told {:#x}: dest {} {:#010x} {:#010x}; source {:#x} {} {:#010x} {:#010x} {:#010x} {:#010x}", b.dest, b.told, if read { "read" } else { "unreadable" }, w(&hdr, 0), w(&hdr, 1), b.source, if sread { "read" } else { "unreadable" }, w(&src, 0), w(&src, 1), w(&src, 2), w(&src, 3));
+            }
+        }
+        if !read {
             return b.told;
         }
         let (w0, n) = (u32::from_le_bytes(hdr[..4].try_into().unwrap()), u32::from_le_bytes(hdr[4..].try_into().unwrap()));
@@ -1520,6 +1547,12 @@ mod tests {
         assert_eq!(&b[36..40], &7u32.to_le_bytes());
         assert_eq!(&b[40..48], &8u64.to_le_bytes());
     }
+}
+
+/// The block of the device RT heaps (structures, scratch): 16 MiB, a quarter of an arena block at
+/// most. A structure or scratch above it takes an arena piece of its own size (`hwrt_provision_for`).
+pub(crate) fn rt_block() -> u64 {
+    (16u64 << 20).min(crate::arena::block() / 4)
 }
 
 /// (A2) The physical page each of `n` pages from `dest` (page-aligned down) shows now.
