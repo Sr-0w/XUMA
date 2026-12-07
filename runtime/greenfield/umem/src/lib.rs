@@ -21,11 +21,14 @@ pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod binds;
 mod inplace;
+pub use inplace::InPlace;
 mod create;
 mod extents;
 pub(crate) use extents::try_alloc_extents;
 pub mod switches;
 mod mapping;
+mod publish;
+pub use publish::observe_publications;
 pub mod loud;
 pub mod osfault;
 
@@ -329,14 +332,20 @@ struct BlockState {
     mappings: BTreeSet<usize>,
 }
 
-struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: Vec<Option<(u32, Kind)>> }
+/// `title`: the pool holds title pages the ledger knows: the backing the ledger names the page at
+/// pool offset 0 by ([`Memory::pool_title_pages`]); the page at offset `o` is `title.nth(o / 64 KiB)`.
+struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: Vec<Option<(u32, Kind)>>, title: Option<ledger::Backing> }
 
 /// `run`: bytes from the mapping's start that stay one GPU range (it and the mappings that follow at
 /// the following CPU addresses and chunk offsets); the lookup record holds a copy (`RecordData::run`).
 /// `cpu`: the range is mapped for the CPU too (`map_fd` at its title address); false: a GPU-only view
 /// ([`Memory::pool_view_gpu_only`]), bound on the GPU with nothing mapped for the CPU (the caller's
 /// reservation stays as it was).
-struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool }
+/// `title`: a view of title pages at a title address (a pool of title pages, not the caller's own
+/// window): the ledger's backing of its first page. The ledger shows those pages at those addresses
+/// exactly while the mapping is in the book: both change in one critical section (contract C0,
+/// `publish_title`, `unpublish_title`).
+struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, title: Option<ledger::Backing> }
 
 /// `UMEM_LAZY_UNBIND`: a title range unviewed but still bound on the GPU (`State::stale`, by start).
 #[derive(Clone)]
@@ -410,6 +419,10 @@ struct State {
     /// The caller's own address space (start -> end, merged; [`Memory::host_range`]): never a title
     /// address, so no shader reaches it and the title window need not hold it.
     host: BTreeMap<usize, usize>,
+    /// Title ranges (start -> end) whose host view is being made again ([`Memory::title_keeps`]):
+    /// the title still holds their pages there, so the ledger goes on showing them while the book
+    /// does not map them. Empty between the title's mapping calls.
+    transit: BTreeMap<usize, usize>,
 }
 
 impl State {
@@ -442,7 +455,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new() }
     }
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
@@ -941,16 +954,20 @@ impl Memory {
             let _q = crate::span!("book queue_bind");
             self.queue_bind(st, start, len, mem, chunk_off, overwrite)?;
         }
-        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
+        let title = Self::title_backing(st, start, len, block, chunk, chunk_off);
+        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu, title });
         st.stats.maps_entered += 1;
         if update_runs {
             self.set_runs_before(st, start);
         }
         st.blocks.get_mut(&block).unwrap().mappings.insert(start);
         self.check_reach(st, start, len);
-        // Committed virtual memory goes into the page ledger here (memory-ledger.md 6); pool pages
-        // are the title's physical pages, which xmem records (their single writer).
-        if !st.pools.values().any(|p| p.block == block) {
+        // What the address shows goes into the page ledger here, in the critical section that put
+        // it in the book (C0: one publication point): the title's pool pages, and committed
+        // virtual memory (memory-ledger.md 6).
+        if let Some(first) = title {
+            self.publish_title(st, start, len, first);
+        } else if !st.pools.values().any(|p| p.block == block) {
             let mut ledger = ledger::lock();
             let mut k = 0;
             while k < len {
@@ -981,7 +998,10 @@ impl Memory {
         let mut left_ms = None;
         for ms in hits {
             let m = st.maps.remove(&ms).unwrap();
-            if !st.pools.values().any(|p| p.block == m.block) {
+            if m.title.is_some() {
+                // The title's pages leave the ledger's views with the book's mapping (C0).
+                self.unpublish_title(st, ms.max(s), (ms + m.len as usize).min(e));
+            } else if !st.pools.values().any(|p| p.block == m.block) {
                 // Committed virtual memory leaves the ledger's views (memory-ledger.md 6).
                 let (from, to) = (ms.max(s) as u64, (ms + m.len as usize).min(e) as u64);
                 if let Err(e) = ledger::lock().unmap_committed(from & !(ledger::PAGE - 1), (to - (from & !(ledger::PAGE - 1))).div_ceil(ledger::PAGE) * ledger::PAGE) {
@@ -1254,6 +1274,10 @@ impl Memory {
         let from = CURSOR.load(Relaxed);
         let extents: Vec<(u64, u64)> = ledger.extents().filter(|e| e.0 >= from).chain(ledger.extents().filter(|e| e.0 < from)).collect();
         let (mut looked, mut bad) = (0usize, Vec::new());
+        // No title mapping call is half done (the caller's lock): nothing is in transit.
+        if let Some((&s, &e)) = st.transit.iter().next() {
+            bad.push(format!("{s:#x}..{e:#x}: kept by the title through an unview and never mapped again ({} ranges)", st.transit.len()));
+        }
         let mut last = from;
         'outer: for (base, len) in extents {
             for k in 0..len / ledger::PAGE {
@@ -1263,12 +1287,23 @@ impl Memory {
                 let at = base + k * ledger::PAGE;
                 last = base + 1;
                 looked += 1;
-                let Some((number, page)) = ledger.shown_at(at) else { continue };
+                let Some((number, page)) = ledger.shown_at(at) else {
+                    // (umem hides the pages with its mapping; the extent is its owner's to remove.)
+                    bad.push(format!("{at:#x}: in an extent of the title's views ({base:#x}+{len:#x}), but the ledger shows no page there"));
+                    continue;
+                };
                 let Some((backing, _)) = self.backing_of(at as usize) else {
                     bad.push(format!("{at:#x}: the ledger shows page {number:#x}, umem maps nothing"));
                     continue;
                 };
-                let cpu = st.maps.range(..=at as usize).next_back().filter(|(&s, m)| (at as usize) < s + m.len as usize).map(|(_, m)| m.cpu);
+                let mapping = st.maps.range(..=at as usize).next_back().filter(|(&s, m)| (at as usize) < s + m.len as usize);
+                // The page the book maps there is the page the ledger names.
+                if let Some(named) = mapping.and_then(|(&s, m)| m.title.map(|t| t.nth((at - s as u64) / ledger::PAGE))) {
+                    if named != page.backing {
+                        bad.push(format!("{at:#x}: the ledger shows page {number:#x} ({:?}), umem's book maps {named:?}", page.backing));
+                    }
+                }
+                let cpu = mapping.map(|(_, m)| m.cpu);
                 if cpu.is_some_and(|cpu| cpu != os::committed(at as usize)) {
                     let cpu = cpu == Some(true);
                     bad.push(format!("{at:#x}: umem's mapping is {} but Windows {}", if cpu { "a CPU view" } else { "GPU-only" }, if cpu { "shows no committed memory" } else { "shows committed memory" }));

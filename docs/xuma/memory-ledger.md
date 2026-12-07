@@ -98,8 +98,11 @@ Design:
 * **Owner**: umem, at the one place that books a block's mappings (`insert_mapping_with` for a block
   that is not a pool view, and `carve_with`), records them in the ledger in the same step: commit ->
   `allocate` + `map` per page; a partial decommit or an unview -> `unmap` of those addresses; a block's
-  release -> `free` (pages shown nowhere then). Pool views are **not** recorded there: xmem records them
-  (`views_shown`), the single writer of physical-page facts.
+  release -> `free` (pages shown nowhere then). Pool views (the title's physical pages) are recorded
+  there too since 2026-12-07 (`publish_title`, `unpublish_title`: one publication point for what an
+  address shows, [ledger-publication-audit.md](ledger-publication-audit.md)); xmem allocates and frees
+  the pages and records the extents over what umem published. (Before: xmem recorded pool views after
+  umem's call returned, and a renderer thread saw the book and the ledger apart: vk233.)
 * **Aliases**: a view of a committed block at a second address (umem `view`) is a `map_backing` of the
   same backings: a write through either address reaches objects at both (C8 by bytes and views).
 * **Transitions**: the same stream (Shown / Hidden / Freed) with the stream position; the derived

@@ -1,5 +1,23 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 evening: the publication of a mapping (branch `xuma/ledger-publication`, not merged,
+not run in the game).** Audit and fix of vk233's cause:
+[ledger-publication-audit.md](ledger-publication-audit.md).
+* Cause: the title's pool pages were recorded in the ledger by xmem after umem's call returned
+  (and taken out after umem's unview). A test at umem's publication step shows the three windows
+  on 2b40eb44: the book maps a page the ledger does not show (vk233), the ledger names the old
+  page under a new one in the book (a view replaced), the ledger shows a page the book no longer
+  maps (unmap); and a fourth for the kept parts of a split view (out of the book, then in again).
+* Fix: umem publishes what an address shows in the ledger in the critical section that changes its
+  book (`publish.rs`; the pool is declared the title's pages); xmem records the extents over
+  published pages; in process a split unviews the cut alone; `make_linear_in_place` asks one
+  question (`Memory::in_place`: registry, state and ledger locks together). `unknown_over`
+  (2b40eb44's check in the consumer) is removed: with the guarantee it could only hide its breach.
+* Also found: the in-process bridge ignored `OP_UNVIEW`'s failed-remap flag (it unviewed);
+  `change` took GPU-only unmaps for done before their batch ran.
+* Suites green (umem, vkback with policy, boxon-hle). To do: merge, a non-STRICT run (the lock
+  report's `held pool_view`, rule-32 counts), then STRICT.
+
 **2026-12-07 afternoon, after vk231 (latest): RT step 2, residency, STRICT.**
 * vk231 (2bcbb224): rule-32 0 over a whole non-STRICT run; vk232 = first STRICT run (no build
   change). Lead: zero rule-32 is not the closure; every guarantee must be shown.

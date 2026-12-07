@@ -760,7 +760,9 @@ struct Slice {
 /// xmem's own state beside the ledger: only the host placeholders (an OS fact of the executor).
 /// The title's views are the page ledger's extents (C0, remediation step 1: xmem kept its own
 /// `views` table and told the ledger afterwards, audit P0-1); the methods below read and change
-/// them there. The lock of this struct serialises the title's mapping calls.
+/// them there. What each address of a pool view shows is published in the ledger by umem, with its
+/// mapping book (docs/xuma/ledger-publication-audit.md): the extents recorded here lie over pages
+/// umem has shown. The lock of this struct serialises the title's mapping calls.
 #[derive(Default)]
 struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
@@ -808,19 +810,31 @@ impl Physical {
         self.view_containing(at).map(|(base, _, s)| Slice { index: s.index + (at - base) / PAGE, section: s.section })
     }
 
-    /// A view of `len` bytes from `slice` on is shown at `base` (the host mapped it): recorded in the
-    /// ledger as one extent, each page's new address learnt (C0); the page history notes it.
+    /// A view of `len` bytes from `slice` on is shown at `base` (the host mapped it). Pool pages:
+    /// umem showed them in the ledger when it entered the view in its mapping book (C0, one
+    /// publication point: docs/xuma/ledger-publication-audit.md); the extent is recorded over them
+    /// here, and refused when a page is not shown there (the publication did not happen: rule 32).
+    /// Pages on a section of their own (past the pool), which umem does not map: pages and extent
+    /// together, here. The page history notes it.
     fn view_insert(&mut self, base: usize, len: usize, slice: &Slice) {
         let backings: Vec<_> = (0..len / PAGE).map(|k| backing(&slice.section, slice.index + k)).collect();
-        let r = umem::ledger::lock().show_extent(base as u64, &backings);
-        match r {
-            Ok((gone, refused)) => {
-                for (at, e) in refused {
-                    ledger_divergence("view shown", format_args!("{at:#x}: {e:?}"));
-                }
-                release_backings(gone);
+        if slice.section.pool.is_some() {
+            let r = umem::ledger::lock().record_extent(base as u64, &backings);
+            if let Err(e) = r {
+                ledger_divergence("view recorded", format_args!("{base:#x}+{len:#x}: {e:?}"));
             }
-            Err(e) => ledger_divergence("view shown", format_args!("{base:#x}+{len:#x}: {e:?}")),
+            settle_released();
+        } else {
+            let r = umem::ledger::lock().show_extent(base as u64, &backings);
+            match r {
+                Ok((gone, refused)) => {
+                    for (at, e) in refused {
+                        ledger_divergence("view shown", format_args!("{at:#x}: {e:?}"));
+                    }
+                    release_backings(gone);
+                }
+                Err(e) => ledger_divergence("view shown", format_args!("{base:#x}+{len:#x}: {e:?}")),
+            }
         }
         if *history::ON && len / PAGE <= 4096 {
             let section = Arc::as_ptr(&slice.section) as usize;
@@ -830,16 +844,21 @@ impl Physical {
         }
     }
 
-    /// The host hid the view at `base` and is re-making the parts outside `[cut_from, cut_to)` as
-    /// views of their own: the ledger drops only the cut pages and keeps the rest as extents, their
-    /// pages untouched (audit step 5, D1).
-    fn view_split(&mut self, base: usize, cut_from: usize, cut_to: usize) {
-        let Some((len, slice)) = self.view_get(base) else { return };
+    /// The host cut `[cut_from, cut_to)` out of the view at `base` (`len` bytes from `slice` on) and
+    /// keeps the rest: the extent is cut likewise, the parts outside staying extents of their own,
+    /// their pages untouched (audit step 5, D1). Pool pages: umem hid the cut pages with its
+    /// mapping; pages on a section of their own are hidden here.
+    fn view_split(&mut self, base: usize, len: usize, slice: &Slice, cut_from: usize, cut_to: usize) {
         let (from, to) = (cut_from.max(base), cut_to.min(base + len));
         if from < to {
             gpu_work_check("hide", from, to - from);
         }
-        if let Some(gone) = umem::ledger::lock().split_extent(base as u64, from as u64, to as u64) {
+        if slice.section.pool.is_some() {
+            if !umem::ledger::lock().cut_extent(base as u64, from as u64, to as u64) {
+                ledger_divergence("view cut", format_args!("{base:#x}+{len:#x}: no extent starts there"));
+            }
+            settle_released();
+        } else if let Some(gone) = umem::ledger::lock().split_extent(base as u64, from as u64, to as u64) {
             release_backings(gone);
         }
         if *history::ON && (to.saturating_sub(from)) / PAGE <= 4096 {
@@ -850,12 +869,34 @@ impl Physical {
         }
     }
 
-    /// The view at `base` is gone (the host is about to hide it): its length and slice; the ledger
-    /// drops the extent and its pages' addresses. `None`: no view starts there.
-    fn view_remove(&mut self, base: usize) -> Option<(usize, Slice)> {
-        let (len, slice) = self.view_get(base)?;
+    /// A host operation on the pool view at `base` failed midway (said aloud by the caller): umem's
+    /// book and the ledger's pages hold what it left; the extent is cut to the pages still shown.
+    fn view_failed(&mut self, base: usize) {
+        umem::ledger::lock().trim_extent(base as u64);
+        settle_released();
+    }
+
+    /// The view at `base` (`len` bytes from `slice` on) is gone (the host hid it): its extent goes.
+    /// Pool pages: umem hid them with its mapping; pages on a section of their own are hidden here.
+    fn view_remove(&mut self, base: usize, len: usize, slice: &Slice) {
         gpu_work_check("hide", base, len);
-        if let Some((_, gone)) = umem::ledger::lock().hide_extent(base as u64) {
+        if slice.section.pool.is_some() {
+            if umem::ledger::lock().forget_extent(base as u64).is_none() {
+                ledger_divergence("view removed", format_args!("{base:#x}+{len:#x}: no extent starts there"));
+            }
+            settle_released();
+        } else {
+            let mut ledger = umem::ledger::lock();
+            // A pool page shown there since (the view was replaced, and umem published the new
+            // one): only the old view's extent goes.
+            let replaced = ledger.shown_at(base as u64).is_some_and(|(_, p)| matches!(p.backing, umem::ledger::Backing::Pool(_)));
+            let gone = if replaced {
+                ledger.forget_extent(base as u64);
+                Vec::new()
+            } else {
+                ledger.hide_extent(base as u64).map_or(Vec::new(), |(_, gone)| gone)
+            };
+            drop(ledger);
             release_backings(gone);
         }
         if *history::ON && len / PAGE <= 4096 {
@@ -864,7 +905,6 @@ impl Physical {
                 history::note(b'H', base + k * PAGE, section, slice.index + k);
             }
         }
-        Some((len, slice))
     }
 }
 
@@ -951,6 +991,13 @@ fn release_backings(gone: Vec<umem::ledger::Backing>) {
     }
     let dead = SECTIONS.write().unwrap_or_else(|e| e.into_inner()).release(&gone);
     drop(dead);
+}
+
+/// Title pages that left the ledger when umem took a view out of its book (pages freed earlier,
+/// their last view gone): their sections' counts.
+fn settle_released() {
+    let gone = umem::ledger::lock().take_released();
+    release_backings(gone);
 }
 
 /// Where the title sees the page at `slice` (each address, one page), from the ledger.
@@ -2167,22 +2214,24 @@ struct Op {
     own: bool,
     /// The view to unmap shows umem's pool pages ([`show_pool`]).
     pool: bool,
+    /// What the view to unmap shows.
+    was: Option<Slice>,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false, pool: false }
+        Op { at, slice, had: false, own: false, pool: false, was: None }
     }
 
     /// The system calls; whether the host did as asked.
     fn run(&self) -> bool {
-        if self.had && !counted(Call::Unmap, || hide(self.at, PAGE, self.pool)) {
+        if self.had && !counted(Call::Unmap, || hide(self.at, PAGE, self.pool, (self.at, self.at + PAGE))) {
             return false;
         }
         let Some(slice) = &self.slice else {
             return true;
         };
-        show(self.at, PAGE, slice, self.own)
+        show(self.at, PAGE, slice, self.own, false)
     }
 }
 
@@ -2206,10 +2255,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         let there = physical.view_containing(op.at).map(|(base, len, _)| (base, len));
         match there {
             Some((base, PAGE)) if base == op.at => {
-                // Removed from the ledger after the host op, for what the host did (C0 transaction
-                // order, audit P1-13): see the completion loop below.
+                // Its extent goes after the host op, for what the host did (C0 transaction order,
+                // audit P1-13): see the completion loop below.
                 if let Some((_, slice)) = physical.view_get(op.at) {
                     op.pool = slice.section.pool.is_some();
+                    op.was = Some(slice);
                 }
                 boxon_gpu_vk::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
@@ -2257,6 +2307,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     let mut done = Vec::with_capacity(gpu_maps.len() + gpu_unmaps.len() + cpu_pool_maps.len() + cpu_pool_unmaps.len() + other.len());
     let mut batch_ops = Vec::new();
     let mut pending_maps: Vec<Vec<Op>> = Vec::new();
+    let mut pending_unmaps: Vec<Op> = Vec::new();
     if !gpu_unmaps.is_empty() {
         gpu_unmaps.sort_by_key(|op| op.at);
         let mut iter = gpu_unmaps.into_iter().peekable();
@@ -2272,9 +2323,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             super::viewspace::hidden(run_start, run_len);
             batch_ops.push(super::umem::gpu_only_unmap_op(run_start, run_len));
-            for op in run {
-                done.push((op, true));
-            }
+            pending_unmaps.extend(run);
         }
     }
     if !gpu_maps.is_empty() {
@@ -2308,6 +2357,12 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     if !batch_ops.is_empty() {
         let kind = if pending_maps.is_empty() { Call::Unmap } else { Call::Map };
         let ok_batch = counted(kind, || super::umem::pool_gpu_only_batch(&batch_ops));
+        if !ok_batch {
+            // What the batch mapped before it failed goes: an address it was to map shows nothing.
+            revert_maps(&batch_ops);
+        }
+        // (Before: the unmaps were taken for done whatever the batch's result.)
+        done.extend(pending_unmaps.into_iter().map(|op| (op, ok_batch)));
         for run in pending_maps {
             if ok_batch {
                 for op in &run {
@@ -2347,7 +2402,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         cpu_pool_maps.sort_by_key(|op| op.at);
         let mut prepared = Vec::with_capacity(cpu_pool_maps.len());
         for op in cpu_pool_maps {
-            if op.had && !op.pool && !counted(Call::Unmap, || hide(op.at, PAGE, false)) {
+            if op.had && !op.pool && !counted(Call::Unmap, || hide(op.at, PAGE, false, (op.at, op.at + PAGE))) {
                 done.push((op, false));
                 continue;
             }
@@ -2415,6 +2470,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     if !cpu_batch_ops.is_empty() {
         let kind = if pending_cpu_maps.is_empty() { Call::Unmap } else { Call::Map };
         let ok_batch = counted(kind, || super::umem::pool_cpu_batch(&cpu_batch_ops, false));
+        if !ok_batch {
+            // What the batch mapped before it failed goes: an address it was to map shows nothing.
+            revert_maps(&cpu_batch_ops);
+        }
         for run in pending_cpu_unmaps {
             for op in run {
                 let freed = if in_proc {
@@ -2469,9 +2528,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     }
     let mut ok = true;
     for (op, done) in done {
-        // The host replaced or removed the page's own view: the ledger follows (it still held it).
-        if op.had && done {
-            physical.view_remove(op.at);
+        // The host replaced or removed the page's own view: its extent goes.
+        if let (true, true, Some(was)) = (op.had, done, &op.was) {
+            physical.view_remove(op.at, PAGE, was);
         }
         match op.slice {
             Some(slice) if done => {
@@ -2490,9 +2549,13 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     super::umem::remap_failed(op.at, PAGE);
                 }
                 if !done {
-                    // The old view stays recorded; the host may have removed it before the new
-                    // one failed (`Op::run` unmaps first): loud, the books may disagree (P1-13).
+                    // Loud: the host may have removed the old view before the new one failed
+                    // (`Op::run` unmaps first; P1-13). The extent of an old pool view follows what
+                    // umem's book and the ledger's pages still hold of it.
                     host_failed(if op.slice.is_some() { "scatter: a page was not mapped" } else { "scatter: a page was not unmapped" }, op.at, PAGE);
+                    if op.had && op.pool {
+                        physical.view_failed(op.at);
+                    }
                 }
                 ok &= done;
             }
@@ -2614,10 +2677,19 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, pool: op.pool };
+                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own, pool: op.pool, was: op.was.clone() };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
+    }
+}
+
+/// A batch of pool views failed midway: what umem mapped of it goes (its book and the ledger's
+/// pages with it), so that an address the failed call was to map shows nothing, in every book
+/// (the caller says the failure aloud). A failure here is loud in umem.
+fn revert_maps(ops: &[super::umem::GpuPoolOp]) {
+    for op in ops.iter().filter(|op| op.offset != u64::MAX) {
+        let _ = super::umem::pool_hide(op.at as usize, op.len as usize);
     }
 }
 
@@ -2638,6 +2710,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 batch_ops.push(super::umem::gpu_only_map_op(off, len, at));
             }
             if !counted(Call::Map, || super::umem::pool_gpu_only_batch(&batch_ops)) {
+                revert_maps(&batch_ops);
                 super::umem::remap_failed(runs[0].0, fail_end - runs[0].0);
                 return false;
             }
@@ -2690,6 +2763,7 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
                 prepared.push((at, len, slice));
             }
             if !counted(Call::Map, || super::umem::pool_cpu_batch(&batch_ops, false)) {
+                revert_maps(&batch_ops);
                 let first_at = prepared[0].0;
                 if !in_proc {
                     for (at, len, _) in prepared {
@@ -2739,15 +2813,15 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     map_with(physical, base, len, slice, true)
 }
 
-/// [`map`] of a part of a split view: the host makes it a view of its own again, the ledger keeps
-/// it as it was (`view_split`).
+/// [`map`] of a part of a split view: the host makes it a view of its own again where it took it
+/// away ([`show_pool`]), the ledger keeps it as it was (`view_split`).
 fn map_kept(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     map_with(physical, base, len, slice, false)
 }
 
 fn map_with(physical: &mut Physical, base: usize, len: usize, slice: Slice, record: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show(base, len, &slice, own) {
+    if !show(base, len, &slice, own, !record) {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -2777,10 +2851,10 @@ fn split(base: usize, len: usize) {
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
-/// long already.
-fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
+/// long already; `kept`: a part of a split view, made again ([`map_kept`]).
+fn show(base: usize, len: usize, slice: &Slice, own: bool, kept: bool) -> bool {
     if let Some(pool) = slice.section.pool {
-        return counted(Call::Map, || show_pool(base, len, pool + (slice.index * PAGE) as u64));
+        return counted(Call::Map, || show_pool(base, len, pool + (slice.index * PAGE) as u64, kept));
     }
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
@@ -2825,13 +2899,19 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 /// own pages, readable by the title's threads before umem's are over them.
 /// The placeholder becomes a private commit, no access until umem's pages are
 /// there, then read-write (a fault in between waits for the change).
-fn show_pool(base: usize, len: usize, offset: u64) -> bool {
+///
+/// `kept`: a part of a split view. In process umem never took it away ([`pool_hide_cut`]): it is in
+/// umem's book, in the ledger and mapped for the CPU as before, and only our own notes of the view
+/// are made again.
+fn show_pool(base: usize, len: usize, offset: u64, kept: bool) -> bool {
+    let remake = !(kept && boxon_gpu_vk::unixgate::use_in_process());
     if gpu_only_space(base, len) {
         // A view in a GPU-only space: the GPU's mapping alone ([`gpu_only_space`]). No Wine call: the
         // placeholder stays as it is, and no CPU mapping is made.
         super::viewspace::shown(base, len, offset);
-        if !super::umem::pool_show_gpu_only(offset, len, base) {
+        if remake && !super::umem::pool_show_gpu_only(offset, len, base) {
             tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown (GPU-only view)");
+            let _ = super::umem::pool_hide(base, len); // what was mapped of it goes: loud in umem
             return false;
         }
         boxon_gpu_vk::title_gpu_only_mapped(base, len, true);
@@ -2840,11 +2920,14 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
     if boxon_gpu_vk::unixgate::use_in_process() {
         // Native Windows `umem` (`MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`)
         // requires the target region to remain a `MEM_RESERVE_PLACEHOLDER`, not private commit.
-        // SAFETY: splits an enclosing placeholder if needed; harmless when already exact.
-        unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        if remake {
+            // SAFETY: splits an enclosing placeholder if needed; harmless when already exact.
+            unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+        }
         super::viewspace::shown(base, len, offset);
-        if !super::umem::pool_show(offset, len, base) {
+        if remake && !super::umem::pool_show(offset, len, base) {
             tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown");
+            let _ = super::umem::pool_hide(base, len); // what was mapped of it goes: loud in umem
             return false;
         }
         boxon_gpu_vk::title_umem_mapped(base, len, true);
@@ -2891,19 +2974,49 @@ fn show_pool(base: usize, len: usize, offset: u64) -> bool {
     true
 }
 
+/// What umem is asked when the pool view `[at, at + len)` is hidden and the title keeps what lies
+/// outside `cut` (a split view; `cut` is all of it otherwise).
+///
+/// In process umem unviews the cut alone: its views are 64 KiB each, so the kept parts stay in its
+/// book, in the ledger and mapped for the CPU, and nothing is made again ([`show_pool`], `kept`).
+/// Through Wine's unix library the commit under the view is one allocation and goes whole: umem
+/// is told first which parts the title keeps, so that the ledger goes on showing them while the
+/// host makes them again (`umem::Memory::title_keeps`; a page freed by the title and still shown
+/// there would leave the ledger with its last view otherwise, audit step 5, D1).
+fn pool_hide_cut(at: usize, len: usize, cut: (usize, usize)) -> bool {
+    if boxon_gpu_vk::unixgate::use_in_process() {
+        return super::umem::pool_hide(cut.0, cut.1 - cut.0);
+    }
+    pool_keep_outside(at, len, cut);
+    super::umem::pool_hide(at, len)
+}
+
+/// Tells umem the parts of the pool view `[at, at + len)` outside `cut` that the title keeps
+/// through the unview of the whole view that comes next ([`pool_hide_cut`]).
+fn pool_keep_outside(at: usize, len: usize, cut: (usize, usize)) {
+    if cut.0 > at {
+        super::umem::pool_keep(at, cut.0 - at);
+    }
+    if cut.1 < at + len {
+        super::umem::pool_keep(cut.1, at + len - cut.1);
+    }
+}
+
 /// Takes the view at `at` (`len` bytes) away, back to a placeholder: a view
-/// of a section, or pool pages ([`show_pool`]), umem's first.
-fn hide(at: usize, len: usize, pool: bool) -> bool {
+/// of a section, or pool pages ([`show_pool`]), umem's first. `cut`: the part
+/// the title's call takes away (the rest of a split view is mapped again by
+/// the caller, [`map_kept`]).
+fn hide(at: usize, len: usize, pool: bool, cut: (usize, usize)) -> bool {
     if pool && gpu_only_space(at, len) {
         // A GPU-only view ([`show_pool`]): only umem's GPU mapping goes; Wine's placeholder was never touched.
         boxon_gpu_vk::title_gpu_only_mapped(at, len, false);
         super::viewspace::hidden(at, len);
-        return super::umem::pool_hide(at, len);
+        return pool_hide_cut(at, len, cut);
     }
     if pool {
         boxon_gpu_vk::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
-        let hidden = super::umem::pool_hide(at, len);
+        let hidden = pool_hide_cut(at, len, cut);
         if boxon_gpu_vk::unixgate::use_in_process() {
             // In-process Windows `umem` already restored the placeholder via `UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)`.
             return hidden;
@@ -3040,7 +3153,7 @@ fn commit_limit_message(
 }
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
-/// are mapped again outside it.
+/// keep what lies outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
@@ -3053,26 +3166,32 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // inside (the GPU's page mappings make one view per page).
     let first = physical.view_containing(base).map(|(at, _, _)| at);
     let hit: Vec<usize> = first.into_iter().chain(physical.views_starting_in(base + 1, end)).collect();
+    // What of the view `[at, at + size)` the call cuts out.
+    let cut = |at: usize, size: usize| (at.max(base), (at + size).min(end));
     if hit.len() <= 1 {
         for at in hit {
-            // The host first, then the ledger, for what the host did (C0 transaction order, audit
-            // P1-13): a view the host did not hide stays recorded, so the books still equal the OS.
+            // The host and umem's book (with the ledger's pages) first, then the extent, for what
+            // the host did (C0 transaction order, audit P1-13): a view the host did not hide stays
+            // recorded.
             let Some((size, slice)) = physical.view_get(at) else {
                 continue;
             };
-            if at < base || at + size > end {
+            let split = at < base || at + size > end;
+            if split {
                 boxon_gpu_vk::title_memory_splitting(at, size);
             }
             boxon_gpu_vk::title_memory_unmapping(at, size);
-            let gone = counted(Call::Unmap, || hide(at, size, slice.section.pool.is_some()));
-            let split = at < base || at + size > end;
+            let gone = counted(Call::Unmap, || hide(at, size, slice.section.pool.is_some(), cut(at, size)));
             if !gone {
                 host_failed("unmap: the view was not hidden (it stays recorded)", at, size);
+                if slice.section.pool.is_some() {
+                    physical.view_failed(at);
+                }
                 continue;
             } else if split {
-                physical.view_split(at, base, end);
+                physical.view_split(at, size, &slice, base, end);
             } else {
-                physical.view_remove(at);
+                physical.view_remove(at, size, &slice);
             }
             if gone && at >= base && at + size <= end {
                 physical.holes.insert(at, size);
@@ -3094,7 +3213,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let mut cpu_pool = Vec::new();
     let mut non_pool = Vec::new();
     let mut overhangs = Vec::new();
-    // The host first, then the ledger for each view the host hid (see the single-view case above).
+    // The host first, then the extent of each view the host hid (see the single-view case above).
     for at in hit {
         let Some((size, slice)) = physical.view_get(at) else {
             continue;
@@ -3106,18 +3225,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         boxon_gpu_vk::title_memory_unmapping(at, size);
         if slice.section.pool.is_some() {
             if gpu_only_space(at, size) {
-                gpu_pool.push((at, size));
+                gpu_pool.push((at, size, slice));
             } else {
-                cpu_pool.push((at, size));
+                cpu_pool.push((at, size, slice));
             }
         } else {
-            non_pool.push((at, size));
+            non_pool.push((at, size, slice));
         }
     }
+    let in_process = boxon_gpu_vk::unixgate::use_in_process();
+    // umem's unview of a pool view, of which the title keeps what lies outside the call's range
+    // (`pool_hide_cut`).
     let push_unmap = |ops: &mut Vec<super::umem::GpuPoolOp>, at: usize, size: usize| {
-        let op = super::umem::pool_unmap_op(at, size);
+        let (from, to) = cut(at, size);
+        let op = if in_process {
+            super::umem::pool_unmap_op(from, to - from)
+        } else {
+            pool_keep_outside(at, size, (from, to));
+            super::umem::pool_unmap_op(at, size)
+        };
         if let Some(last) = ops.last_mut()
-            && (last.at as usize) + (last.len as usize) == at
+            && (last.at as usize) + (last.len as usize) == op.at as usize
         {
             last.len += op.len;
         } else {
@@ -3126,7 +3254,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     };
     if !gpu_pool.is_empty() {
         let mut ops = Vec::new();
-        for &(at, size) in &gpu_pool {
+        for &(at, size, _) in &gpu_pool {
             boxon_gpu_vk::title_gpu_only_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
@@ -3135,15 +3263,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if !ok {
             host_failed("unmap: a GPU-only batch failed (its views stay recorded)", base, len);
         }
-        for (at, size) in gpu_pool {
+        for (at, size, slice) in gpu_pool {
             if !ok {
+                physical.view_failed(at);
                 overhangs.retain(|o| o.0 != at);
                 continue;
             }
             if at < base || at + size > end {
-                physical.view_split(at, base, end);
+                physical.view_split(at, size, &slice, base, end);
             } else {
-                physical.view_remove(at);
+                physical.view_remove(at, size, &slice);
             }
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
@@ -3151,16 +3280,15 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
     }
     if !cpu_pool.is_empty() {
-        let in_proc = boxon_gpu_vk::unixgate::use_in_process();
         let mut ops = Vec::new();
-        for &(at, size) in &cpu_pool {
+        for &(at, size, _) in &cpu_pool {
             boxon_gpu_vk::title_umem_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
         let ok_batch = counted(Call::Unmap, || super::umem::pool_cpu_batch(&ops, false));
-        for (at, size) in cpu_pool {
-            let gone = if in_proc {
+        for (at, size, slice) in cpu_pool {
+            let gone = if in_process {
                 ok_batch
             } else {
                 // SAFETY: a commit of ours over a placeholder; it becomes one again.
@@ -3168,30 +3296,31 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             };
             if !gone {
                 host_failed("unmap: a CPU pool view was not hidden (it stays recorded)", at, size);
+                physical.view_failed(at);
                 overhangs.retain(|o| o.0 != at);
                 continue;
             }
             if at < base || at + size > end {
-                physical.view_split(at, base, end);
+                physical.view_split(at, size, &slice, base, end);
             } else {
-                physical.view_remove(at);
+                physical.view_remove(at, size, &slice);
             }
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
         }
     }
-    for (at, size) in non_pool {
-        let gone = counted(Call::Unmap, || hide(at, size, false));
+    for (at, size, slice) in non_pool {
+        let gone = counted(Call::Unmap, || hide(at, size, false, (at, at + size)));
         if !gone {
             host_failed("unmap: the view was not hidden (it stays recorded)", at, size);
             overhangs.retain(|o| o.0 != at);
             continue;
         }
         if at < base || at + size > end {
-            physical.view_split(at, base, end);
+            physical.view_split(at, size, &slice, base, end);
         } else {
-            physical.view_remove(at);
+            physical.view_remove(at, size, &slice);
         }
         if at >= base && at + size <= end {
             physical.holes.insert(at, size);

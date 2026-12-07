@@ -373,7 +373,7 @@ pub(crate) fn c0_check(max: usize) -> u64 {
 pub(crate) fn remap_failed(at: usize, len: usize) {
     super::memoutside::remap_failed(len);
     let Some(Some(c)) = CLIENT.get() else { return };
-    call(c, OP_UNVIEW, &[at as u64, len as u64, 1]);
+    call(c, OP_UNVIEW, &[at as u64, len as u64, codes::UNVIEW_FAILED_REMAP]);
 }
 
 /// Whether `at` lies in a block umem committed for the title (`commit_range`): the GPU sees it.
@@ -469,7 +469,9 @@ fn create_pool(c: &Client) -> Option<PagePool> {
     let chunk = 64 * MIB;
     // GTT cached; chunks first shown through a write-combined space go to VRAM ([`pool_show`]).
     let kind = 1;
-    let r = call(c, OP_POOL_CREATE, &[kind, POOL_SPACE, chunk]);
+    // The pool's pages are the title's physical pages (`XMemAllocatePhysicalPages`): umem
+    // publishes every view of them at a title address in the page ledger (C0).
+    let r = call(c, OP_POOL_CREATE, &[kind, POOL_SPACE, chunk, codes::POOL_TITLE_PAGES]);
     if r.ret != 0 {
         tracing::warn!(ret = r.ret, error = %last_error(c), "umem: no page pool, the pages stay on sections");
         return None;
@@ -765,6 +767,14 @@ pub(crate) fn pool_hide(at: usize, len: usize) -> bool {
     }
     POOL_HIDDEN.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// The title keeps its pages at `[at, at + len)` through the unview of the whole view that comes
+/// next (xmem `pool_hide_cut`: a split view whose host view cannot be cut): the ledger goes on
+/// showing them (umem `title_keeps`).
+pub(crate) fn pool_keep(at: usize, len: usize) {
+    let Some(Some(c)) = CLIENT.get() else { return };
+    call(c, OP_UNVIEW, &[at as u64, len as u64, codes::UNVIEW_KEEPS]);
 }
 
 /// Striped mutexes for [`pool_window`]'s slow path, keyed by `chunk_idx % 64`.

@@ -260,7 +260,9 @@ fn a_split_view_keeps_the_freed_page_it_still_shows() {
 
 /// Remediation step 1d (audit N-1): the production C0 check (`Memory::c0_check_sample`, run every
 /// report window under xmem's lock) finds nothing on books that agree, and raises a rule-32 error
-/// when umem unmaps a page behind the ledger's back.
+/// when a page of a view xmem records is unmapped behind xmem's back. (umem publishes its book in
+/// the ledger, docs/xuma/ledger-publication-audit.md: the ledger's pages cannot be left behind any
+/// more; what is left is xmem's extent over a page nobody shows.)
 #[test]
 fn the_production_c0_check_sees_umem_apart_from_the_ledger() {
     const KIND: &str = "C0: umem's books, the page ledger and the OS disagree";
@@ -274,13 +276,14 @@ fn the_production_c0_check_sees_umem_apart_from_the_ledger() {
     let looked = memory().c0_check_sample(usize::MAX);
     assert!(looked >= 3, "the check looked at {looked} pages");
     assert_eq!(umem::loud::count(KIND), before, "books that agree: no error");
-    // Behind the ledger's back: umem unmaps the second page.
+    // Behind xmem's back: umem unmaps the second page. The ledger's pages follow umem's book.
     memory().unview(space.slot(1), PAGE as u64).unwrap();
+    assert!(umem::ledger::lock().shown_at(space.slot(1) as u64).is_none(), "umem unmapped a page and the ledger still shows it");
     memory().c0_check_sample(usize::MAX);
     let hits = umem::loud::count(KIND) - before;
     let _ = unmap(space.base, 3);
     free(&p);
-    assert!(hits >= 1, "umem unmapped a page the ledger shows, and the check said nothing");
+    assert!(hits >= 1, "umem unmapped a page of a view xmem records, and the check said nothing");
 }
 
 /// P1-13 (audit): a host view call (`MapViewOfFile3`, `UnmapViewOfFile2`) fails in the middle of a

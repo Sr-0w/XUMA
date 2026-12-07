@@ -28,15 +28,26 @@ pub const OP_COMMIT: u32 = 5;
 pub const OP_COMMIT_ATTR: u32 = 6;
 /// a0 = block, a1 = offset, a2 = len, a3 = at.
 pub const OP_VIEW: u32 = 7;
-/// a0 = at, a1 = len. a2 bit 0: unview nothing, only tell umem's timeline (`UMEM_TIMELINE`) that a
-/// remap of the PE side failed and left `[at, at + len)` unmapped (xmem.rs, memtimeline).
+/// a0 = at, a1 = len. a2 [`UNVIEW_FAILED_REMAP`]: unview nothing, only tell umem's timeline
+/// (`UMEM_TIMELINE`) that a remap of the PE side failed and left `[at, at + len)` unmapped (xmem.rs,
+/// memtimeline). a2 [`UNVIEW_KEEPS`]: unview nothing; the title keeps its pages at `[at, at + len)`
+/// through the unview that comes next (umem `title_keeps`).
 pub const OP_UNVIEW: u32 = 8;
+/// `OP_UNVIEW` a2 bit: nothing is unviewed, the timeline is told of a failed remap.
+pub const UNVIEW_FAILED_REMAP: u64 = 1 << 0;
+/// `OP_UNVIEW` a2 bit: nothing is unviewed; the range is a part of a view the host takes away whole
+/// and maps again at once, and the page ledger goes on showing its pages (umem `title_keeps`).
+pub const UNVIEW_KEEPS: u64 = 1 << 1;
 /// a0 = block.
 pub const OP_DECOMMIT: u32 = 9;
 /// a0 = addr, a1 = len, a2 = prot.
 pub const OP_PROTECT: u32 = 10;
-/// a0 = kind, a1 = size, a2 = chunk size. o0 = pool.
+/// a0 = kind, a1 = size, a2 = chunk size, a3 [`POOL_TITLE_PAGES`]. o0 = pool.
 pub const OP_POOL_CREATE: u32 = 11;
+/// `OP_POOL_CREATE` a3 bit: the pool holds the title's physical pages, the page ledger's
+/// `Backing::Pool(offset)`: umem publishes its views at title addresses in the ledger (umem
+/// `pool_title_pages`).
+pub const POOL_TITLE_PAGES: u64 = 1 << 0;
 /// a0 = pool, a1 = offset, a2 = len, a3 = at, a4 = kind for the chunks this view backs (0: the pool's, else kind + 1).
 /// a5 [`POOL_VIEW_HOST_RANGE`]: `at` is the caller's own window over the pool, never a title address (umem `host_range`);
 /// a5 [`POOL_VIEW_GPU_ONLY`]: bound for the GPU only, nothing mapped for the CPU (umem `pool_view_gpu_only`).

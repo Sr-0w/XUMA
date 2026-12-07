@@ -221,7 +221,17 @@ extern "C" fn view(args: *mut c_void) -> i32 {
 }
 
 extern "C" fn unview(args: *mut c_void) -> i32 {
-    entry(args, |c, m| m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0))
+    entry(args, |c, m| {
+        if c.a[2] & UNVIEW_FAILED_REMAP != 0 {
+            umem::timeline::left_by_failed_remap(c.a[0], c.a[1]);
+            return 0;
+        }
+        if c.a[2] & UNVIEW_KEEPS != 0 {
+            m.title_keeps(c.a[0] as usize, c.a[1]);
+            return 0;
+        }
+        m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0)
+    })
 }
 
 extern "C" fn decommit(args: *mut c_void) -> i32 {
@@ -238,7 +248,14 @@ extern "C" fn protect(args: *mut c_void) -> i32 {
 extern "C" fn pool_create(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
         let Some(k) = kind_of(c.a[0]) else { return -22 };
-        match m.create_pool(k, c.a[1], c.a[2]) { Ok(p) => { c.o[0] = p.0; 0 } Err(e) => fail(e) }
+        let p = match m.create_pool(k, c.a[1], c.a[2]) { Ok(p) => p, Err(e) => return fail(e) };
+        if c.a[3] & POOL_TITLE_PAGES != 0 {
+            if let Err(e) = m.pool_title_pages(p, umem::ledger::Backing::Pool(0)) {
+                return fail(e);
+            }
+        }
+        c.o[0] = p.0;
+        0
     })
 }
 extern "C" fn pool_view(args: *mut c_void) -> i32 {

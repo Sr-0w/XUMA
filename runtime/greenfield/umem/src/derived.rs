@@ -28,8 +28,9 @@
 //! * Rule 32 (never silent): the use of an object after its invalidation ([`check_use`]), a
 //!   registration over pages nobody knows.
 //!
-//! Lock order: the registry's lock, then the ledger's (never the reverse; the ledger never calls
-//! here). Nothing here calls Vulkan or the OS.
+//! Lock order: the registry's lock, then umem's state lock where a question needs the mapping book
+//! too (`Memory::in_place`), then the ledger's (never the reverse; neither umem's mapping code nor
+//! the ledger calls here). Nothing here calls Vulkan or the OS.
 //!
 //! Adapters, to be replaced by the ledger's owner (M1/M2; listed in docs/xuma/memory-derived.md):
 //! * [`apply_pending`]: the changes of a queue-ordered page-mapping copy are applied when the copy
@@ -301,8 +302,13 @@ impl Registry {
         if !unknown.is_empty() && !holes {
             self.stats.unknown_registrations += 1;
             crate::loud::fail("derived: an object registered over title pages nobody knows", || {
-                let shown: Vec<String> = unknown.iter().take(8).map(|a| format!("{a:#x}")).collect();
-                format!("{kind:?} over {ranges:x?}: {} of {} pages unknown to the ledger and to umem ({}{})", unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
+                // Each with what the ledger shows there now: a page shown after the owner's position
+                // (the title mapped it after the event being handled) or nothing at all.
+                let shown: Vec<String> = unknown.iter().take(8).map(|a| match ledger.shown_at(*a) {
+                    Some((n, _)) => format!("{a:#x} (page {n:#x} shown after the position)"),
+                    None => format!("{a:#x} (no page)"),
+                }).collect();
+                format!("{kind:?} over {ranges:x?} at position {}: {} of {} pages show nothing in the ledger at the position: {}{}", self.position, unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
             });
         }
         if self.pending.iter().any(|p| pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
@@ -326,13 +332,17 @@ impl Registry {
         pages_of(ranges).any(|a| self.pending.iter().any(|p| p.addr <= a && a < p.addr + p.len))
     }
 
-    /// Whether a page of `ranges` showed nothing the ledger knows at the owner's position (the
-    /// ledger is authoritative: umem's mapping book may already hold a title page whose ledger
-    /// record its single writer, xmem, makes just after; vk233). An object made in place over such
-    /// a page would be registered over pages nobody knows.
-    pub fn unknown_over(&mut self, ledger: &mut Ledger, ranges: &[(u64, u64)]) -> bool {
+    /// What each page of `ranges` showed at the owner's position: its address and the backing of
+    /// the page there (`None`: nothing the ledger knows). The identity an object made of those
+    /// pages is checked against (`Memory::in_place`).
+    pub fn backings_at_position(&mut self, ledger: &mut Ledger, ranges: &[(u64, u64)]) -> Vec<(u64, Option<ledger::Backing>)> {
         self.advance(ledger, self.position);
-        pages_of(ranges).any(|a| self.seen(ledger, a) == Seen::Unknown)
+        pages_of(ranges)
+            .map(|a| match self.seen(ledger, a) {
+                Seen::Page { number, .. } => (a, ledger.page(number).map(|p| p.backing)),
+                Seen::Unknown => (a, None),
+            })
+            .collect()
     }
 
     /// The owner is about to handle event number `position` of the title's stream: every change made
@@ -706,8 +716,15 @@ static GLOBAL: Mutex<Option<Global>> = Mutex::new(None);
 /// Set once a registry exists: writes are reported only then.
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn with<R>(f: impl FnOnce(&mut Registry, &mut Ledger) -> R) -> R {
+    with_between(|| (), |r, l, _| f(r, l))
+}
+
+/// The registry and the ledger, with the caller's own lock taken between the two (module note:
+/// umem's state lock, for a question that needs the mapping book as well).
+pub(crate) fn with_between<G, R>(between: impl FnOnce() -> G, f: impl FnOnce(&mut Registry, &mut Ledger, &G) -> R) -> R {
     let mut g = GLOBAL.lock().unwrap_or_else(|p| p.into_inner());
     let g = g.get_or_insert_with(|| Global { registry: Registry::new(), watching: false });
+    let between = between();
     let mut ledger = ledger::lock();
     if !g.watching {
         // The one consumer of the transition stream (interface 2).
@@ -715,7 +732,7 @@ fn with<R>(f: impl FnOnce(&mut Registry, &mut Ledger) -> R) -> R {
         g.watching = true;
         ACTIVE.store(true, std::sync::atomic::Ordering::Release);
     }
-    f(&mut g.registry, &mut ledger)
+    f(&mut g.registry, &mut ledger, &between)
 }
 
 /// See [`Registry::register`].
@@ -731,11 +748,6 @@ pub fn register_over_holes(kind: Kind, ranges: &[(u64, u64)]) -> DerivedId {
 /// See [`Registry::pending_over`].
 pub fn pending_over(ranges: &[(u64, u64)]) -> bool {
     with(|r, l| r.pending_over(l, ranges))
-}
-
-/// See [`Registry::unknown_over`].
-pub fn unknown_over(ranges: &[(u64, u64)]) -> bool {
-    with(|r, l| r.unknown_over(l, ranges))
 }
 
 /// See [`Registry::advance`].
@@ -1125,22 +1137,24 @@ mod tests {
         assert!(r.take_invalidated().is_empty());
     }
 
-    /// An in-place object needs every page of its range known to the ledger at the owner's
-    /// position: a hole, or a page the title shows after the position, is unknown there.
+    /// The pages of a range as the ledger showed them at the owner's position: a hole, or a page
+    /// the title shows after the position, is nothing there; a page it hides after the position
+    /// is still that page.
     #[test]
-    fn a_range_is_known_only_where_the_ledger_shows_pages_at_the_position() {
+    fn the_backings_of_a_range_are_those_of_the_position() {
         let (mut l, mut r, n) = setup(2);
-        assert!(!r.unknown_over(&mut l, &[(A + 0x100, 2 * PAGE - 0x200)]));
-        assert!(r.unknown_over(&mut l, &[(A + PAGE, 2 * PAGE)]), "the third page is a hole");
-        // Shown ahead of the owner (stream 9): unknown at position 0, known from 9 on.
+        assert_eq!(r.backings_at_position(&mut l, &[(A + 0x100, 2 * PAGE - 0x200)]), vec![(A, Some(pool(0))), (A + PAGE, Some(pool(1)))]);
+        assert_eq!(r.backings_at_position(&mut l, &[(A + PAGE, 2 * PAGE)]), vec![(A + PAGE, Some(pool(1))), (A + 2 * PAGE, None)], "the third page is a hole");
+        // Shown, and another hidden, ahead of the owner (stream 9): position 0 sees neither change.
         l.map(B, &[n[1]]).unwrap();
+        l.unmap(A, PAGE).unwrap();
         r.drain(&mut l);
         for p in r.pending.iter_mut() {
             p.stream = 9;
         }
-        assert!(r.unknown_over(&mut l, &[(B, 0x10)]));
+        assert_eq!(r.backings_at_position(&mut l, &[(B, 0x10), (A, 0x10)]), vec![(B, None), (A, Some(pool(0)))]);
         r.advance(&mut l, 9);
-        assert!(!r.unknown_over(&mut l, &[(B, 0x10)]));
+        assert_eq!(r.backings_at_position(&mut l, &[(B, 0x10), (A, 0x10)]), vec![(B, Some(pool(1))), (A, None)]);
     }
 
     /// RT audit 4.4: a structure is named by every address that shows all its pages in order at

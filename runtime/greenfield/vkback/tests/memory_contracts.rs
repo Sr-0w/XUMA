@@ -364,9 +364,9 @@ const USE_AFTER: &str = "derived: use of an object after its title pages changed
 const UNKNOWN_PAGES: &str = "derived: an object registered over title pages nobody knows";
 
 /// The title's physical pages and its mapping calls, as xmem makes them
-/// (`XMemAllocatePhysicalPages`: pages in the ledger, backed by a umem pool;
-/// `XMemMapPhysicalPages`: umem's view, then the ledger learns the address; unmap: the ledger, then
-/// umem's view goes).
+/// (`XMemAllocatePhysicalPages`: pages in the ledger, backed by a umem pool declared the title's
+/// pages; `XMemMapPhysicalPages` and its unmap: umem's view, which umem publishes in the ledger
+/// with its mapping book, contract C0).
 struct Title {
     mem: Arc<Memory>,
     pool: Pool,
@@ -381,13 +381,13 @@ impl Title {
         let section = (u64::from(std::process::id()) << 32) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pool = mem.create_pool(Kind::GttCached, (pages * PAGE).next_multiple_of(4 * MIB), 4 * MIB).unwrap();
         ledger::lock().allocate(pages, |i| Backing::Section(section, i)).expect("the ledger takes the title's pages");
+        mem.pool_title_pages(pool, Backing::Section(section, 0)).expect("the pool holds the title's pages");
         Title { mem: mem.clone(), pool, section, mapped: vec![] }
     }
 
     /// The title shows its page `index` at `at` (in place of what `at` showed).
     fn map(&mut self, at: usize, index: u64) {
         self.mem.pool_view(self.pool, index * PAGE, PAGE, at).unwrap();
-        ledger::lock().map_backing(at as u64, Backing::Section(self.section, index)).expect("the ledger maps the page");
         if !self.mapped.contains(&at) {
             self.mapped.push(at);
         }
@@ -400,7 +400,6 @@ impl Title {
 
     /// The title unmaps `at`.
     fn unmap(&mut self, at: usize) {
-        ledger::lock().unmap(at as u64, PAGE).expect("the ledger unmaps the address");
         self.mem.unview(at, PAGE).unwrap();
         self.mapped.retain(|a| *a != at);
     }
