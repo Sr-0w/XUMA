@@ -147,16 +147,21 @@ extern "system" fn rehydrate_batched(this: *mut c_void, list: *const c_void, num
     hwrt::rehydrate_batched2(list.cast(), num_descs, descs, std::ptr::null())
 }
 
-/// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX(...)`: the CPU form; the host
-/// rebuilds from the source geometry on the GPU path, nothing to do here.
+/// `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX(...)`: the CPU form. The host makes
+/// structures on the GPU path only (`rehydrate_batched*`): a CPU rehydrate leaves its destination
+/// without a host structure, whatever the title's DLL writes into the console bytes (RT audit F8:
+/// it returned success silently). Rule 32 (counted; STRICT stops); forwarded when the DLL is kept.
 extern "system" fn rehydrate_cpu(this: *mut c_void, device: *const c_void, desc: *const XboxBuildDesc) -> i32 {
+    crate::loud::fail("hardware RT: a CPU rehydrate (no host structure is made at its destination)", || format!("desc {desc:p}, device {device:p}"));
     if let Some(f) = real::<extern "system" fn(*mut c_void, *const c_void, *const XboxBuildDesc) -> i32>(REHYDRATE_CPU) {
         return f(this, device, desc);
     }
     S_OK
 }
 
-/// `XboxBvhBuilder::ValidateRehydrateAccelerationStructureBuildDesc(...)`.
+/// `XboxBvhBuilder::ValidateRehydrateAccelerationStructureBuildDesc(...)`: a check of the
+/// description only: no structure is made or changed, so answering it changes nothing on the host
+/// side (RT audit F8 reviewed).
 extern "system" fn validate_rehydrate(this: *mut c_void, desc: *const XboxBuildDesc) -> i32 {
     if let Some(f) = real::<extern "system" fn(*mut c_void, *const XboxBuildDesc) -> i32>(VALIDATE) {
         return f(this, desc);

@@ -75,10 +75,10 @@ pub(crate) fn note_translation(container: &[u8], shader: &boxon_vkshader::emit::
     }
     SOFTWARE_PROGRAMS.fetch_add(1, Relaxed);
     if FORWARDING.get() == Some(&false) {
-        tracing::error!(
-            software = q.found() - q.lifted(),
-            "hardware RT: a program keeps loops on the software walk while the title's builder is off (its rays read structures nobody wrote)"
-        );
+        // RT audit F4: its rays would read console structures nobody wrote (every node missed): a
+        // made-up "no hit", said aloud as rule 32 (counted; STRICT stops).
+        let software = q.found() - q.lifted();
+        umem::loud::fail("hardware RT: a program keeps loops on the software walk while the title's builder is off (its rays read structures nobody wrote)", || format!("{software} software loops, container {}", hash.iter().map(|b| format!("{b:02x}")).collect::<String>()));
     }
     if let Some(p) = note_path("software") {
         let line: String = hash.iter().map(|b| format!("{b:02x}")).collect();
