@@ -379,6 +379,38 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
   and the Execute is read rewritten there too (pass-b.md "The stability check").
 * **Status.** Not implemented. Findings and their place in the plan: remediation.md "C9".
 
+## C10. Hardware ray-query lift: every substituted value proven (lead, 2026-12-07 night)
+
+Owner: vkshader `emit/rayquery.rs` (analysis, `finalize_candidate`) and its emission
+(`emit_ray_query`, `emit_rq_attr_load`). A traversal loop is replaced by a ray query only if every
+value the replaced code would have produced, and that the rest of the program can observe, is
+either what the query gives with the same meaning, or a value whose uses are proven to read only
+what the query gives. No ground, no lift: the loop stays the software walk (named in the reason,
+`BOXON_HW_RT_WHY=1`). Validation on the title's own rays: XUMA_RT_PARITY (PLAN.md G2 step 2).
+
+The proof tool: `observable_past` / `observed_past` (rayquery.rs), a forward dependence closure
+over the SSA form to a fixed point with the lifted program's shape (`Replaced`): the walk's
+blocks (replaced; its callback kept), the other lifted walks (their query inputs observable,
+their other reads not), the replaced sites (attribute loads, dead sites). Observable: memory
+accesses (loads included), exports, messages, EXEC writes, branches. An old destination is a read
+unless the instruction overwrites the whole VGPR in every lane that runs it (plain VALU,
+unguarded, outside wave-wide regions; `overwrites_whole`, as `Lower::write_placed` lowers it).
+
+| Substituted value | Given as | Ground | Status |
+|---|---|---|---|
+| live-out read after the walk, no meaning recognised (`DeadZero`) | 0 | nothing observable depends on it (closure) | **proven** (step 11); the scratch and implicit-old-destination rules are removed |
+| committed node pointer (`CommittedHitSentinel`) | `hit ? miss ^ 1 : miss`, `miss` the walk's start value | uses: replaced attribute loads, equality with `miss` (closure, `Tests::EqualTo`) | **proven** (step 12); was `hit ? 8 : 0` |
+| callback: candidate node pointers, flags | 8, 0 | read only by replaced candidate attribute loads | **proven** (step 13) |
+| callback: `1 / denom` | +1 or -1 from the front face | read only by ordered tests against zero | **proven** (step 13) |
+| callback: committed pointers so far | `hit ? miss ^ 1 : miss` | equality with `miss` | **proven** (step 13); was `hit ? 8 : 0` |
+| callback: old destinations of guarded writes | 0 | nothing observable depends on them | **proven** (step 13) |
+| ray T, barycentrics, front face (`0xfe`/`0xff`), instance, geometry, primitive, object-to-world | the query's committed or candidate getters | same meaning; numeric equality to check | XUMA_RT_PARITY |
+| iteration-overflow flag (`IterOverflowZero`) | 0 | the hardware walk always completes; the console's flag is set only when its walk stops early (a truncated result) | stated; XUMA_RT_PARITY counts console overflows |
+| pre-callback lane bits (`PreboundLane`), callback mask joins | constants, the candidate's front face | `eval_pre_callback_lane_bit` | **to prove** |
+| triangle-id word (`ConstU32(0x04040404)`) | identity rotation | the query's barycentrics are in the geometry's vertex order | **to prove** (its uses permute barycentrics only) |
+| BLAS quantisation header (`ConstU32(0x00ffffff)`), triangle vertices (`SynthTriVertex`) | "unquantised", a basis facing the ray | none: a fidelity loss | **to replace**: real vertices through a host geometry table (G2 step 3) |
+| dead sites (root word +48 → 1, LDS stack set-up, BLAS base loads) | constants, removed | their results feed only the replaced walk | **to prove** with the closure |
+
 ## Integration tests (game-independent), status
 | Test | Covers | Status |
 |---|---|---|

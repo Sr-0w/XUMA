@@ -1,5 +1,35 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08 (latest): G2 step 1, every substituted value of the ray-query lift proven
+(CONTRACTS.md C10), and XUMA_RT_PARITY built (step 2), not yet run in the game.** Lead's order
+(PLAN.md "G2: hardware ray queries, order of work"): soundness, parity, real triangle vertices,
+path-sensitive analysis, full conversion, builder removal. External review:
+g2-external-review.md.
+* `observable_past` (rayquery.rs): a forward dependence closure with the lifted program's
+  shape (the walk replaced, its callback kept, the other walks' inputs, replaced sites, whole
+  VGPR overwrites as `Lower::write_placed` lowers them). `DeadZero` only with it (the scratch and
+  implicit-old-destination rules are removed); the committed node pointer is `hit ? start ^ 1 :
+  start` (was `hit ? 8 : 0`) with its uses proven to be equality tests against `start` and the
+  replaced attribute loads; the callback's candidate pointers, flags, `1 / denom` (sign only),
+  committed pointers so far and old destinations proven likewise; `expand_ptr_vals` follows
+  explicit copies only (dakisback2 5485daf).
+* Coverage after the proofs (store, 64 programs with walks, Vulkan host settings): 10 of 397
+  loops lifted (4 programs fully, 6 partly); it was 362 before (unproven); the drop is accepted
+  by the lead until the path-sensitive analysis (step 4). Details: g2-ray-queries.md.
+* XUMA_RT_PARITY=1 (translation switch, in the fingerprint): every loop the lift would replace
+  keeps its walk; its query is traced at the exit from inputs read at the end of the entry block
+  and compared (hit status, T, barycentrics, front face; attribute loads against the query's,
+  ties told apart by an equal T; synthetic words counted apart; console overflow; no host
+  structure). Counters per (program, loop) in the diagnostic buffer (`RT_PARITY_AT`), reported
+  every 150 presents (vkback flatviews.rs `rt_parity_report`; a functional divergence is a
+  rule-32 error once per loop). Candidate callbacks covered (lowered again for the query on
+  fresh blocks). Not covered: exits shared with other code, several entries (named at
+  translation, BOXON_HW_RT_WHY=1). All 10 lifted loops of the store are covered; every parity
+  translation validates (dxil.dll). Suites: vkshader 369, vkback 209 + integration, 0 failed.
+* Fable: pass B continues to its full closure on xuma/pass-b2 (lead 2026-12-08); audit before
+  the merge, then the common bake (B, G1, G2) with performance runs kept apart from RT
+  diagnostic (parity) runs.
+
 **2026-12-07 night (latest): G1 done offline** (g1-legacy-multiply.md): the console's legacy
 multiply and multiply-add are the hardware's own instruction (`rdna::DX9_MUL`, the idiom AMD's
 compiler recognises; the factors' abs/neg on the sign bit so every modifier combination is one
