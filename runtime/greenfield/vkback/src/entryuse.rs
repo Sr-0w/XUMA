@@ -19,9 +19,12 @@
 
 use crate::VulkanBackend;
 
-/// Presents an index must have gone unmarked to count as idle in the periodic line (not a rule
-/// of the budget: the count that says what such a rule would see).
-pub(crate) const IDLE_PRESENTS: u64 = 120;
+/// Presents a view-table entry must have gone unmarked (and unwritten) for the texture copy it
+/// shows to count as idle for the budget (residency.rs). The slot path's rule is "no slot names
+/// it and no list of this frame used it": one frame. A mark is after the fact, so the rule by
+/// marks waits far longer: a copy evicted and sampled again is read null until it is made again,
+/// which is a rule-32 error (`entry_use_take`), not a cost to accept.
+pub const IDLE_PRESENTS: u64 = 120;
 
 #[derive(Default)]
 pub(crate) struct EntryUse {
@@ -34,6 +37,19 @@ pub(crate) struct EntryUse {
     window: [u64; 3],
     /// Since the start: presents with a take.
     takes: u64,
+    /// Marks and writes in the order they came: (present, index). An index whose newest stamp
+    /// leaves this queue (older than [`IDLE_PRESENTS`]) has gone idle (`gone_idle`).
+    recent: std::collections::VecDeque<(u32, u32)>,
+    /// View-table entries whose texture copy the budget evicted as idle: host index -> (texture,
+    /// the present of the eviction). An index here that is marked was sampled with a null
+    /// descriptor.
+    pub(crate) evicted: std::collections::HashMap<u32, (u64, u64)>,
+    /// Since the start: copies evicted as idle by their entries' marks, and marks of an evicted
+    /// entry (a null read: rule 32).
+    pub(crate) counts: [u64; 2],
+    /// Texture copies an entry of which has gone idle, and since when: the budget's candidates
+    /// by use (checked again when it looks: `VulkanBackend::entry_idle`).
+    pub(crate) idle_copies: std::collections::HashMap<u64, std::time::Instant>,
 }
 
 impl EntryUse {
@@ -44,17 +60,46 @@ impl EntryUse {
 
     /// Records the marks `indices` (sorted) of present `present`.
     fn note(&mut self, present: u64, indices: Vec<u32>) {
-        let stamp = (present as u32).wrapping_add(1).max(1);
-        if let Some(&most) = indices.last()
-            && self.last.len() <= most as usize
-        {
-            self.last.resize(most as usize + 1, 0);
-        }
         for &i in &indices {
-            self.last[i as usize] = stamp;
+            self.touch(i, present);
         }
         self.taken = indices;
         self.takes += 1;
+    }
+
+    /// Index `index` is in use at present `present`: a texel read marked it, or its descriptor
+    /// was written (a view just shown counts as used: the frames that will sample it are still
+    /// to come).
+    pub(crate) fn touch(&mut self, index: u32, present: u64) {
+        let stamp = (present as u32).wrapping_add(1).max(1);
+        if self.last.len() <= index as usize {
+            self.last.resize(index as usize + 1, 0);
+        }
+        if self.last[index as usize] != stamp {
+            self.last[index as usize] = stamp;
+            self.recent.push_back((stamp, index));
+        }
+    }
+
+    /// Whether `index` was neither marked nor written for [`IDLE_PRESENTS`] before `present`.
+    pub(crate) fn idle(&self, index: u32, present: u64) -> bool {
+        self.last(index).is_none_or(|p| p + IDLE_PRESENTS < present)
+    }
+
+    /// The indices that have just gone idle at present `present`: their newest stamp is now
+    /// older than [`IDLE_PRESENTS`] (each once, when it happens).
+    pub(crate) fn gone_idle(&mut self, present: u64) -> Vec<u32> {
+        let mut out = vec![];
+        while let Some(&(stamp, index)) = self.recent.front() {
+            if u64::from(stamp) - 1 + IDLE_PRESENTS >= present {
+                break;
+            }
+            self.recent.pop_front();
+            if self.last.get(index as usize) == Some(&stamp) {
+                out.push(index);
+            }
+        }
+        out
     }
 }
 
@@ -87,8 +132,32 @@ impl VulkanBackend {
         crate::direct_desc() || umem::mattrack::spv()
     }
 
+    /// Test stimulus (tests/direct_contracts.rs): sets host index `index`'s use bit in the
+    /// device's buffer, as a translated shader's texel read does on the GPU (`emit_mark`). False
+    /// without the buffer.
+    #[doc(hidden)]
+    pub fn use_mark_as_a_shader(&mut self, index: u32) -> bool {
+        let Some(p) = self.flat_past.as_ref().map(|b| b.ptr) else { return false };
+        if index >= crate::RAW_TWIN {
+            return false;
+        }
+        // SAFETY: inside the bitmap (`SAMPLED_BYTES` covers every index below the raw twins).
+        unsafe {
+            let w = (p.add(crate::flatviews::SAMPLED_AT as usize) as *mut u32).add(index as usize / 32);
+            std::ptr::write_volatile(w, std::ptr::read_volatile(w) | 1 << (index % 32));
+        }
+        true
+    }
+
+    /// Copies evicted as idle by their entries' marks, texel reads that met such an entry
+    /// (rule 32), entries still null from an eviction.
+    pub fn entry_use_counts(&self) -> [u64; 3] {
+        [self.entry_use.counts[0], self.entry_use.counts[1], self.entry_use.evicted.len() as u64]
+    }
+
     /// Once per present, before any consumer: the host indices marked since the last take.
-    pub(crate) fn entry_use_take(&mut self, present: u64) {
+    pub fn entry_use_take(&mut self, present: u64) {
+        self.entry_use_present = present;
         if !Self::use_marks_on() {
             return;
         }
@@ -100,7 +169,85 @@ impl VulkanBackend {
         let null = indices.iter().filter(|&&i| !self.non_null_slots.contains(i)).count() as u64;
         let w = &mut self.entry_use.window;
         *w = [w[0] + indices.len() as u64, w[1] + entries, w[2] + null];
+        // A mark of an entry whose copy the budget evicted as idle: its texel read met a null
+        // descriptor. Said aloud (rule 32: the picture of those frames is wrong), and the entry
+        // is written again at the next Execute, which makes the copy again.
+        if !self.entry_use.evicted.is_empty() {
+            for &i in &indices {
+                let Some((id, at)) = self.entry_use.evicted.remove(&i) else { continue };
+                self.entry_use.counts[1] += 1;
+                self.fail("pass B: a texture copy the budget evicted as idle was sampled through its view-table entry (read null until made again)", || {
+                    format!("entry index {i} texture {id:#x}, evicted at present {at}, sampled by present {present}")
+                });
+                if let Some(e) = i.checked_sub(crate::VIEWS_AT) {
+                    self.retry_slots.push(crate::VIRT_SLOTS + u64::from(e) * 32);
+                }
+            }
+        }
+        // A copy one of whose entries is marked is in use again.
+        if !self.entry_use.idle_copies.is_empty() {
+            for &i in &indices {
+                if let Some(&id) = self.slot_img.get(i as usize).filter(|&&id| id != 0) {
+                    self.entry_use.idle_copies.remove(&id);
+                }
+            }
+        }
         self.entry_use.note(present, indices);
+        // Entries that have just gone idle: the copies they show may be the budget's to evict
+        // now (one of the reserve's inputs: `Reserve::gains`).
+        if crate::direct_desc() {
+            let mut any = false;
+            for i in self.entry_use.gone_idle(present) {
+                if !crate::entry_index(i) {
+                    continue;
+                }
+                if let Some(&id) = self.slot_img.get(i as usize).filter(|&&id| id != 0) {
+                    self.entry_use.idle_copies.entry(id).or_insert_with(std::time::Instant::now);
+                    any = true;
+                }
+            }
+            if any {
+                self.reserve.gains += 1;
+            }
+        }
+    }
+
+    /// Whether texture copy `id` is shown only by view-table entries, none of them marked or
+    /// written for [`IDLE_PRESENTS`]: idle by the shaders' own account (pass B item 4). A copy a
+    /// title slot shows is the slot path's (named until the slot is rewritten).
+    pub(crate) fn entry_idle(&self, id: u64) -> bool {
+        if !crate::direct_desc() {
+            return false;
+        }
+        let present = self.entry_use_present;
+        let mut any = false;
+        for &s in self.img_slots.get(&id).map_or(&[][..], |v| v.as_slice()) {
+            if self.slot_img.get(s as usize) != Some(&id) {
+                continue;
+            }
+            if !crate::entry_index(s) || !self.entry_use.idle(s, present) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// The budget evicts copy `id`, idle by its entries' marks (`entry_idle`): its entries show
+    /// nothing from now on (null, with the next submission's slot update: the image retires
+    /// behind it), and each is remembered, so that a texel read that still reaches one is said
+    /// (`entry_use_take`).
+    pub(crate) fn entry_idle_evicted(&mut self, id: u64) {
+        let present = self.entry_use_present;
+        let slots: Vec<u32> = self.img_slots.get(&id).map_or(vec![], |v| v.iter().copied().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect());
+        for s in slots {
+            self.slot_reset(s);
+            self.write_null_slot(s);
+            self.entry_use.evicted.insert(s, (id, present));
+        }
+        self.stride_zeros_owed();
+        self.entry_use.idle_copies.remove(&id);
+        self.entry_use.counts[0] += 1;
     }
 
     /// The periodic line (every 300 presents, with direct descriptors): what the marks say, and
@@ -124,7 +271,10 @@ impl VulkanBackend {
             }
         }
         Some(format!(
-            "  pass B use marks (texel reads, per host index; sums over the last 300 presents): marked {marked}, of them view-table entries {entries}, read with a null descriptor {null}; entries showing a texture copy now {showing}, of them unmarked for {IDLE_PRESENTS} presents {idle}; takes {}",
+            "  pass B use marks (texel reads, per host index; sums over the last 300 presents): marked {marked}, of them view-table entries {entries}, read with a null descriptor {null}; entries showing a texture copy now {showing}, of them unmarked for {IDLE_PRESENTS} presents {idle}; copies evicted as idle by their entries' marks {} so far, sampled after such an eviction {} (rule 32), entries still null from one {}; takes {}",
+            self.entry_use.counts[0],
+            self.entry_use.counts[1],
+            self.entry_use.evicted.len(),
             self.entry_use.takes
         ))
     }
@@ -145,6 +295,24 @@ mod tests {
         assert_eq!(words, [0; 4]);
         // SAFETY: as above.
         assert!(unsafe { take_bits(words.as_mut_ptr(), 4) }.is_empty());
+    }
+
+    /// Pass B item 4: an index goes idle once, `IDLE_PRESENTS` after its last mark or write, and
+    /// not while it is marked again.
+    #[test]
+    fn an_index_goes_idle_once_long_after_its_last_use() {
+        let mut u = EntryUse::default();
+        u.touch(9, 10);
+        u.note(12, vec![4, 9]);
+        assert!(!u.idle(9, 12 + IDLE_PRESENTS) && u.idle(9, 13 + IDLE_PRESENTS));
+        assert!(u.gone_idle(12 + IDLE_PRESENTS).is_empty(), "the stamp of present 10 is not index 9's newest");
+        assert_eq!(u.gone_idle(13 + IDLE_PRESENTS), vec![4, 9]);
+        assert!(u.gone_idle(500 + IDLE_PRESENTS).is_empty(), "told once");
+        // Marked again: in use, and idle again later.
+        u.note(600, vec![9]);
+        assert!(!u.idle(9, 601));
+        assert_eq!(u.gone_idle(601 + IDLE_PRESENTS), vec![9]);
+        assert!(u.idle(77, 0), "never marked, never written");
     }
 
     #[test]

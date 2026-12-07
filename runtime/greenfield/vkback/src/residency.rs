@@ -210,6 +210,25 @@ impl VulkanBackend {
                 Some((at, id, img_bytes(img), block, kind))
             })
             .collect();
+        // Pass B item 4: the copies shown only by view-table entries none of which a texel read
+        // marked for `entryuse::IDLE_PRESENTS` (direct descriptors: no slot write says a texture
+        // is out of use any more; the shaders' marks do).
+        for (&id, &at) in &self.entry_use.idle_copies {
+            if !self.evictable(id) || !self.entry_idle(id) {
+                continue;
+            }
+            let Some(img) = self.images.get(&id) else { continue };
+            let block = self.arena_of.get(&img.image).map(|p| p.0);
+            let vram = match block {
+                Some(b) => match self.arena.block_use(b) {
+                    Some(u) => self.device_local(u.0),
+                    None => continue,
+                },
+                None => true,
+            };
+            let kind = if vram { umem::Kind::Vram } else { umem::Kind::GttWriteCombined };
+            v.push((at, id, img_bytes(img), block, kind));
+        }
         v.sort_unstable_by_key(|c| (c.0, c.1));
         v
     }
@@ -262,6 +281,10 @@ impl VulkanBackend {
     /// Lets copy `id` go (made again from title memory when next named): its image retires once
     /// the timeline passed the work that may read it. Its bytes.
     fn evict(&mut self, id: u64) -> u64 {
+        // Idle by its entries' marks: its entries show nothing from here on (entryuse.rs).
+        if self.entry_use.idle_copies.contains_key(&id) && self.entry_idle(id) {
+            self.entry_idle_evicted(id);
+        }
         let Some(img) = self.images.remove(&id) else { return 0 };
         self.unnamed_drop(id);
         let bytes = img_bytes(&img);

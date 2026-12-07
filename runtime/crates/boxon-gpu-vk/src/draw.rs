@@ -220,6 +220,13 @@ impl State {
         }
     }
 
+}
+
+/// Pass B item 4: table reads of calls not sent because the shaders read the view directly and
+/// the renderer does nothing at the read (`descriptor::read_is_sent`); for the frame line.
+pub(crate) static READS_NOT_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl State {
     /// Something a repeated table read depends on changed (a barrier, a copy, a sync).
     pub(crate) fn changed(&mut self) {
         self.epoch += 1;
@@ -232,6 +239,13 @@ impl State {
         for handle in reads {
             // SAFETY: a descriptor slot in a title heap (`reads` checks).
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            // Pass B item 4: a view the shaders read from the record alone, at whose read the
+            // renderer has nothing to do, is not sent (`descriptor::read_is_sent`).
+            #[cfg(all(windows, feature = "vklive"))]
+            if !crate::descriptor::read_is_sent(words) {
+                READS_NOT_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             crate::record::slot(handle, words);
         }
         for handle in left_out {

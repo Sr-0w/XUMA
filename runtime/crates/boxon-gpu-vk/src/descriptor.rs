@@ -933,7 +933,77 @@ fn live_entry(i: u32, generation: u32, view: &View) {
     // Samplers keep the sampler heap's slots (shaders index samplers by slot).
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     if direct_desc() && !sampler && i < boxon_vkshader::emit::VIEW_ENTRIES {
+        entry_acts(i, view_acts_at_reads(view));
         crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [VIEW_TAG, i, generation]);
+    }
+}
+
+/// Pass B item 4 (the hooks re-keyed, direct descriptors with the skip): whether the renderer
+/// acts when a call reads a slot that shows `view`, so that the read must still be sent with the
+/// call. It does for what a program can store through (an unordered view: the depth twins, the
+/// write-backs: the store reflection at the call), for a view the host still copies or looks up
+/// at its use (a typed buffer view, a constant buffer view that is an entry, a ray-tracing
+/// structure's view: the exact copies of unaligned views, the top-level lookup), and for a view
+/// whose kind is not told here (a resource's own default view). It does not for a texture's
+/// shader view or a raw or structured buffer view: the shaders read those from the record and
+/// the entry alone.
+#[cfg(all(windows, feature = "vklive"))]
+fn view_acts_at_reads(view: &View) -> bool {
+    let shader = |d: &[u32; 10]| match d[1] {
+        1 => {
+            let (stride, raw) = range::buffer_stride_raw(false, d);
+            !boxon_vkshader::emit::buffer_view_by_address(d[0], stride, raw)
+        }
+        11 => true,
+        _ => false,
+    };
+    match view {
+        View::Unordered(..) | View::Constant(..) | View::Shader(_, None) => true,
+        View::Shader(_, Some(d)) => shader(d),
+        View::Placed(true, ..) => true,
+        View::Placed(false, _, d) => shader(d[..10].try_into().expect("a placed description has 16 words")),
+        View::Sampler(_) | View::ConsoleSampler(_) => true,
+    }
+}
+
+/// Per view-table entry: `view_acts_at_reads` of the view it holds (no lock on the recording
+/// path: one flag per entry, written under the table's lock when the entry is made).
+#[cfg(all(windows, feature = "vklive"))]
+static ENTRY_ACTS: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>> = std::sync::OnceLock::new();
+
+#[cfg(all(windows, feature = "vklive"))]
+fn entry_acts(i: u32, acts: bool) {
+    let flags = ENTRY_ACTS.get_or_init(|| (0..boxon_vkshader::emit::VIEW_ENTRIES).map(|_| std::sync::atomic::AtomicBool::new(true)).collect());
+    if let Some(f) = flags.get(i as usize) {
+        f.store(acts, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether a call's read of a slot holding the record `words` is sent to the renderer (pass B
+/// item 4). Without direct descriptors and the skip, always. With them, not when the shaders
+/// read the view from the record alone and the renderer has nothing to do at the read: a
+/// constant buffer view named whole, a raw or structured view of placed memory, a view-table
+/// entry of a texture's shader view or of such a buffer view. While the stability check of
+/// those records needs the words of each call (`VKB_STRICT`, `XUMA_C9_EVIDENCE=1`: vkback
+/// slotstable.rs), every read is sent.
+#[cfg(all(windows, feature = "vklive"))]
+pub(crate) fn read_is_sent(words: [u32; 3]) -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| {
+        let skip = direct_desc() && boxon_core::env::var_os("BOXON_DIRECT_SKIP").is_some_and(|v| v == "1");
+        // (std::env: `VKB_STRICT` and `XUMA_C9_EVIDENCE` are the renderer's names, read as it reads them.)
+        let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v.trim() != "0" && !v.trim().is_empty());
+        let evidence = std::env::var("XUMA_C9_EVIDENCE").is_ok_and(|v| v == "1");
+        !skip || strict || evidence
+    });
+    if all || words[0] != VIEW_TAG {
+        return true;
+    }
+    match words[2] >> views::KIND_SHIFT {
+        0 => ENTRY_ACTS.get().and_then(|f| f.get(words[1] as usize)).is_none_or(|f| f.load(std::sync::atomic::Ordering::Acquire)),
+        views::CONSTANT => false,
+        views::PLACED => !views::SHAPE_BY_ADDRESS.get(((words[2] >> 8) & 0x3f_ffff) as usize).is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
+        _ => true,
     }
 }
 
