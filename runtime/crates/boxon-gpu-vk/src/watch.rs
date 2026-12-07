@@ -2316,7 +2316,7 @@ pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
 use live::{live_note, live_reopen};
-pub(crate) use live::{live_arm_now, live_guard, live_take_written};
+pub(crate) use live::{live_arm_now, live_guard, live_take_written, sync_early};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
@@ -2524,6 +2524,22 @@ mod tests {
         assert!(live::sync_marked(base / BLOCK) && !live::sync_marked(base / BLOCK + 1), "the first block is still another copy's");
         live_guard(&range(1, SYNC | UNGUARD));
         assert!(!live::sync_marked(base / BLOCK));
+    }
+
+    /// C8.7 (vk214): a GPU write into a texture recorded by the PE side marks its blocks before the
+    /// renderer, behind it, asks for its own marks; the first store there is synchronised and the
+    /// early mark goes with it (the next recorded write marks again).
+    #[test]
+    fn a_recorded_gpu_write_marks_its_blocks_until_a_store_is_synchronised() {
+        // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
+        let base = (1usize << 41) + 96 * BLOCK;
+        sync_early(base + 10, BLOCK);
+        assert!(live::sync_early_marked(base / BLOCK) && live::sync_early_marked(base / BLOCK + 1) && !live::sync_early_marked(base / BLOCK + 2));
+        // (The synchronisation needs the renderer; the mark's taking is what is checked.)
+        assert!(live::take_early_for_test(base / BLOCK), "a store into a marked block is synchronised");
+        assert!(!live::sync_early_marked(base / BLOCK), "the synchronisation took the early mark");
+        assert!(!live::take_early_for_test(base / BLOCK), "the next store is not, until a write marks again");
+        assert!(live::sync_early_marked(base / BLOCK + 1), "a block not stored into keeps its mark");
     }
 
     /// Audit P1-5a (docs/xuma/step4.md): guard requests the renderer hands over on its own thread

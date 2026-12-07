@@ -324,6 +324,7 @@ pub(crate) extern "system" fn copy_buffer_region(
 pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::CopyResource, this, dst, src);
+    gpu_writes_texture(dst);
     let _ = (dst, src);
     changed(this);
 }
@@ -333,6 +334,17 @@ pub(crate) extern "system" fn copy_resource_x(this: This, dst: This, src: This, 
     crate::record::call!(crate::record::Entry::CopyResourceX, this, dst, src, _flags);
     copy_resource(this, dst, src);
 }
+/// Contract C8.7 (cpu-access-sync.md): the list being recorded writes texture `dst` on the GPU;
+/// a store of the title's into its memory is synchronised from now on, before the renderer, which
+/// runs behind, has recorded the write (`watch::sync_early`).
+fn gpu_writes_texture(dst: This) {
+    #[cfg(windows)]
+    if let Some((at, len)) = crate::resource::texture_range(dst) {
+        crate::watch::sync_early(at, len);
+    }
+    let _ = dst;
+}
+
 /// A copy location as titles pass it, laid out as the host's: a resource,
 /// then a subresource index (type 0) or a placed footprint (type 1).
 #[repr(C)]
@@ -356,6 +368,10 @@ pub(crate) extern "system" fn copy_texture_region(
 ) {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::CopyTextureRegion, this, crate::record::Bytes::of(dst, 1), x, y, z, crate::record::Bytes::of(src, 1), crate::record::Bytes::of(source_box, 1));
+    // SAFETY: the title's copy location (null tolerated); a subresource names a texture.
+    if let Some(d) = unsafe { dst.as_ref() }.filter(|d| d.kind == 0) {
+        gpu_writes_texture(d.resource);
+    }
     let _ = (dst, x, y, z, src, source_box);
     changed(this);
 }
@@ -386,6 +402,7 @@ pub(crate) extern "system" fn resolve(
 ) {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::Resolve, this, dst, dst_sub, src, src_sub, format);
+    gpu_writes_texture(dst);
     let _ = (dst, dst_sub, src, src_sub, format);
     changed(this);
 }

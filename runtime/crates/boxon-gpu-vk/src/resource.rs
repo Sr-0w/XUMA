@@ -859,6 +859,20 @@ struct Resource {
 }
 
 
+/// The title memory a texture lies in: (address, bytes of its console layout). `None` for
+/// buffers (read by address, no copy) and textures of no known layout.
+pub(crate) fn texture_range(this: This) -> Option<(usize, usize)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let size = footprint(&r.desc)?.size;
+    Some((r.data() as usize, size as usize))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

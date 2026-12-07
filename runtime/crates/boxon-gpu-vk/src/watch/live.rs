@@ -44,6 +44,25 @@ struct LiveGuards {
 /// The blocks of [`LiveGuards::sync`], for the fault handler's look without a lock.
 static SYNCED: Bits = Bits::new();
 
+/// Blocks of textures the title's lists write on the GPU (copies, resolves) recorded since the
+/// renderer last synchronised a store there: marked by the PE side when it records the write, so a
+/// store the title makes before the renderer, behind it, reaches that write and asks for its own
+/// marks ([`LiveGuards::sync`]) is synchronised too (vk214: 16 stores a run came 5,000-17,000
+/// events after such a write and were not). Cleared by the synchronisation it causes; the next
+/// recorded write marks again. An extra synchronisation costs a round trip and finds nothing
+/// ahead; it never changes a result.
+static SYNC_EARLY: Bits = Bits::new();
+
+/// The PE side records a GPU write into texture memory `[at, at + len)` (see [`SYNC_EARLY`]).
+pub(crate) fn sync_early(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for b in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+        SYNC_EARLY.set(b);
+    }
+}
+
 /// Blocks of other views of a [`SYNCED`] block's pages (`live_cover`; never cleared: a set bit
 /// only says to look the block up).
 static SYNC_COVER: Bits = Bits::new();
@@ -53,8 +72,18 @@ static SYNC_COVER: Bits = Bits::new();
 /// a texture whose pages this view shows) is memory a GPU-written texture copy is made from, the
 /// renderer first writes the copies that are ahead back into title memory, and this thread waits
 /// for it. The store then lands over what the GPU wrote.
+/// Whether `block` carries an early mark, which the synchronisation about to be made takes.
+fn take_early(block: usize) -> bool {
+    let early = SYNC_EARLY.any(block, block + 1);
+    if early {
+        SYNC_EARLY.clear(block);
+    }
+    early
+}
+
 pub(super) fn sync_before_store(block: usize) {
-    let target = if SYNCED.any(block, block + 1) {
+    let early = take_early(block);
+    let target = if SYNCED.any(block, block + 1) || early {
         Some(block)
     } else if SYNC_COVER.any(block, block + 1) {
         // Written through another view of such a texture's pages (the bit may be stale: looked up).
@@ -67,6 +96,18 @@ pub(super) fn sync_before_store(block: usize) {
         #[cfg(feature = "vklive")]
         crate::vklive::sync_access(_block * BLOCK, BLOCK);
     }
+}
+
+/// Whether `block` carries an early mark (tests).
+#[cfg(test)]
+pub(super) fn sync_early_marked(block: usize) -> bool {
+    SYNC_EARLY.any(block, block + 1)
+}
+
+/// `take_early` for the tests (the synchronisation itself needs the renderer).
+#[cfg(test)]
+pub(super) fn take_early_for_test(block: usize) -> bool {
+    take_early(block)
 }
 
 /// Whether a store into `block` is synchronised first (tests).
