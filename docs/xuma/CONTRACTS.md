@@ -188,8 +188,40 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
      that title memory (a buffer copy, a label, a read-back, a write-back) is not: the copy is left
      as it is. Known deviation, listed: a raw GPU copy by the title into the memory of a GPU-written
      texture does not reach its copy (C1 gap: such textures live in copies, not in their pages).
+  8. *Whether a CPU write waits for the renderer is a fact of the physical page* (C8 step 3,
+     2026-12-07). The ledger keeps, with each page, two marks: **written** (a texture copy the GPU
+     writes is made from the page: set by the renderer for the pages the copy's address showed at
+     the renderer's position, under an owner token, and moved when the copy is registered again)
+     and **early** (the title executed a list that writes a texture over the page and the renderer
+     has not acknowledged a later position). Every address that shows the page shares them; a
+     writer resolves what it writes to pages (an address through the ledger, a page list by its
+     numbers) and asks the page. The renderer answers a synchronisation by page too: the copies
+     are those made from the page through any address that showed it at the event's position. No
+     component keeps a mark by address. A page that leaves the ledger loses its marks.
+  9. *One pre-write entry* (C8 step 5, 2026-12-07): every writer of title memory that can reach a
+     GPU-written copy passes one entry before its bytes change, with four steps kept apart:
+     intent and synchronisation (by page, 8); authorisation (the guards over the destination are
+     opened: by the fault handler for a store, for the kernel until the publication, not at all
+     for a write through a view of the runtime's own); the modification; publication (the bytes
+     reported to this contract once, where they are, and the renderer told the write is over).
+     From the synchronisation to the publication the renderer keeps title memory the authority of
+     the copies concerned (written back behind each submission that writes them), so no GPU write
+     recorded meanwhile leaves a copy ahead of the bytes being written. Never after the bytes: a
+     notice that follows them neither synchronises nor opens a guard. A write that cannot be
+     synchronised (a thread the renderer waits on, a thread already inside a synchronisation) goes
+     on and stays the rule-32 error of its report (a store by page, or an exact partial write, over
+     a copy that holds GPU writes not in title memory).
+  10. *A mapping is not a write* (C8 step 6, 2026-12-07): a mapping change produces no write
+     note. A view mapped over a guarded page is read-only at once, with the page. A block a store
+     can reach without a fault (opened by a mapping change or for a write of ours, left open
+     because the kernel writes it or the runtime changes it, or with a view that cannot be made
+     read-only) is **watched by its bytes**: guarded and covered again with each batch, and told
+     as written only when its bytes changed outside those our own writes under way fill.
 * **Owner**: `umem::derived` (the registry: identity from the ledger's transitions, content from
-  `wrote`). Consumers: vkback (`derived_reach`: copies, exact homes), later RT inputs.
+  `wrote`). Consumers: vkback (`derived_reach`: copies, exact homes, RT structures), later RT
+  inputs. 8: `umem::pagesync` (the marks, in the ledger). 9 and 10: boxon-gpu-vk
+  `watch/prewrite.rs` (`title_write`, `title_write_pages`, `TitleWrite::published`, `store` for
+  the fault handler) and `watch/live.rs` (the guards and the watch by bytes).
 * **Check**: `umem/src/derived.rs` tests (a write tells the objects made from its bytes and leaves
   them valid; through an alias and by page number; at the owner's position; yields to a mapping
   change; a writer that is a derived object is not told of its own write).
@@ -199,15 +231,35 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   `a_refused_fill_follows_the_arrival_of_its_page`,
   `t6_behind_the_title_no_image_is_bound_over_pages_of_a_later_position`, and the tests of
   one-write-path.md section 9 (one per audit finding P0-3, P1-1 to P1-5).
+  8: `umem/src/pagesync.rs` tests (every view of a marked page owes the synchronisation, partial
+  pages and page lists, a page marked until its last copy goes, early marks by position, marks
+  ending with the page), `derived.rs`
+  `a_page_reaches_the_copies_made_from_it_through_every_view_of_the_position`; boxon-gpu-vk
+  `the_synchronisation_of_a_write_is_owed_by_the_page_through_every_view`; on the GPU,
+  `memory_contracts.rs` `a_cpu_store_through_another_view_of_a_gpu_written_copys_page_waits_and_is_merged`.
+  9: boxon-gpu-vk `a_mapping_change_is_not_a_write_and_a_write_of_ours_is_reported_once`,
+  `a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported`,
+  `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`; boxon-hle
+  `dstorage.rs` (a page-list destination announced at every view before its bytes change);
+  `memory_contracts.rs` `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both`
+  (bytes checked, with the unsynchronised control), vkback `texwatch.rs`
+  `a_copy_is_open_for_an_exact_write_until_that_write_is_published`.
+  10: boxon-gpu-vk `a_view_mapped_over_a_guarded_page_is_no_store_and_is_guarded_at_once`,
+  `a_view_mapped_beside_a_guarded_one_is_guarded_with_it`,
+  `a_view_that_cannot_be_guarded_is_watched_by_its_bytes`,
+  `a_guarded_block_opened_by_a_mapping_change_is_told_only_if_stored_into`.
   Run time, never silent (4): `derived_check_stale_uses`, after the refills of each Execute and
   after a copy's own forced refill: a copy a descriptor shows, or the source of a copy being
   recorded, still behind a reported write is the rule-32 error "derived: a texture copy used while
   behind a reported write of its bytes" (an abort under `VKB_STRICT=1`). No synthetic test makes
   it fire yet (every path the tests can drive fills the copy first).
 * **Writers that report today** (one write path, 2026-12-06: [one-write-path.md](one-write-path.md)
-  section 2; `umem::derived::Writer`): DirectStorage (address and page-list destinations, when the
-  request has run, whatever its result); kernel reads (`ReadFile`, `fread`: when the call
-  returned); the HLE's other writes (`kernel_will_write`, `title_memory_written`); the title's CPU
+  section 2; `umem::derived::Writer`), each through the pre-write entry's publication (9):
+  DirectStorage (address destinations read by the kernel or copied by a worker, GPU-only
+  destinations, page lists whole and in part: at the write; a request that failed part way for
+  its whole destination); kernel reads (`ReadFile`, `fread`: when the call returned); the
+  runtime's own writes of title memory (xmem `write_title`: the GPU writes we emulate, the
+  queue's timestamps and fence values among them, which reported nothing before); the title's CPU
   stores as the page guards see them (by 64 KiB block, through the event stream, reported at the
   event the batch leads and resolved with the views of that position); the renderer's own writes
   at the event being handled: buffer copies into title memory, labels, texture read-backs,
@@ -225,12 +277,17 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   the renderer knows the view's range at the slot write, not which op stores through it (direct
   descriptors: slot reads are left out), and reporting a whole view at every op would refill every
   copy under it every frame; needed: the ops' unordered slots from the translator's reflection.
-  The guards report 64 KiB blocks: a store over a copy that is ahead of its title memory is an
-  error, not a merge (what makes it exact, synchronisation on access, is designed in
-  one-write-path.md 4.3, not built); a store that races a write-back is not detected; the
-  written-back kinds are still a table. A store between a fill and the arming of its guard is not
-  seen (one-write-path.md 8). Overlapped kernel reads have no completion report (a rule-32 error
-  when they are over derived memory).
+  The guards report 64 KiB blocks: a store over a copy that is ahead of its title memory is
+  synchronised first (8, 9); one that was not (refused, or made through a view that could not be
+  guarded) is the error, not a merge; a store that races a write-back is not detected; the
+  written-back kinds are still a table. Overlapped kernel reads have no completion report (a
+  rule-32 error when they are over derived memory). Left of 10: a view that is part of a split
+  (`title_memory_splitting`) or that the runtime unmapped earlier in the same change cannot be
+  made read-only until the change is done: its page is watched by its bytes meanwhile, so a store
+  through it is told but was not synchronised (the rule-32 error if its copy is ahead). Another
+  view of a guarded page that a fault opened rests before it is made read-only again
+  (`BOXON_GUARD_REST`, 3 ms): stores through it in the rest are told by their bytes, not
+  synchronised.
   Unledgered memory (commit regions) is matched by address only, so a write through an alias of it
   is not seen (request 3 of memory-derived.md). The descriptor republication of a dropped placed
   texture (`retry_slots`) has no synthetic test.

@@ -358,7 +358,8 @@ fn gpu_writes_texture(this: This, dst: This) {
 }
 
 /// The title's ExecuteCommandLists of `lists`: the textures they write are marked for
-/// synchronisation from this position of the stream (`watch::sync_early`) until the renderer has
+/// synchronisation from this position of the stream (`umem::pagesync::early`: the mark is the
+/// pages', so a store through any address that shows them owes it) until the renderer has
 /// acknowledged a later one (a store before the renderer reaches this Execute and marks the copies
 /// itself is synchronised; vk223: early marks taken by the first synchronisation left that gap).
 pub(crate) fn lists_executed(lists: &[This]) {
@@ -368,7 +369,7 @@ pub(crate) fn lists_executed(lists: &[This]) {
         let at = crate::record::stream_position();
         for l in lists {
             for &(a, n) in w.get(&(*l as usize)).into_iter().flatten() {
-                crate::watch::sync_early(a, n, at);
+                umem::pagesync::early(a as u64, n as u64, at);
             }
         }
     }

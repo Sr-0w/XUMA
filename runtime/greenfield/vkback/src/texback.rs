@@ -267,39 +267,57 @@ impl VulkanBackend {
     /// point of the queue the two are equal, so the store that follows, reported by the guards, is
     /// applied by a fill without undoing a GPU write. Called by the live loop for a `SYNC` event,
     /// between Executes. The timeline value to wait for (0: nothing was written back).
-    pub fn sync_cpu_access(&mut self, ranges: &[(u64, u64)]) -> u64 {
+    ///
+    /// `pages`: the physical pages about to be written, by ledger number, with the bytes of each
+    /// the write touches (C8 step 3): the copies are found through every address that showed a
+    /// page at this position, whatever address the writer goes through and whatever address a
+    /// copy was made through. `write`: the token of a writer that reports its own bytes (step 5);
+    /// its copies stay open until [`Self::cpu_write_published`] with that token. `None`: a store
+    /// through the guards, whose copies stay open until the guards report it.
+    pub fn sync_cpu_access(&mut self, pages: &[umem::pagesync::Owed], write: Option<u64>) -> u64 {
         self.texback.synced[0] += 1;
         if self.cb.is_some() {
-            self.fail("cpu sync: asked while a list is being recorded (nothing written back)", || format!("{ranges:x?}"));
+            self.fail("cpu sync: asked while a list is being recorded (nothing written back)", || format!("{pages:x?}"));
             return 0;
         }
         // The objects as they are at this position of the stream.
         self.derived_reach();
         let mut ids: Vec<u64> = Vec::new();
-        for &(addr, len) in ranges {
-            for did in umem::derived::over(addr, len) {
-                if let Some(id) = self.derived_copy_of(did).filter(|id| self.texw.watched(*id) && !ids.contains(id)) {
-                    ids.push(id);
-                }
+        for did in umem::derived::over_pages_at_position(pages) {
+            if let Some(id) = self.derived_copy_of(did).filter(|id| self.texw.watched(*id) && !ids.contains(id)) {
+                ids.push(id);
             }
         }
-        // From here until the guards report the store, the title's CPU may write these copies'
-        // memory at any time: title memory is kept their authority (`TexWatch::cpu_open`).
-        for id in &ids {
-            self.texw.cpu_open.insert(*id);
+        // From here until the store is reported (by the guards, or by the writer itself), the
+        // CPU may write these copies' memory at any time: title memory is kept their authority
+        // (`TexWatch::cpu_open`, `TexWatch::cpu_writes`).
+        match write {
+            Some(token) => self.texw.cpu_write_begins(token, &ids),
+            None => self.texw.cpu_open.extend(ids.iter().copied()),
         }
         ids.retain(|id| self.texw.gpu_ahead.contains(id));
         self.write_back_now(ids)
+    }
+
+    /// C8 step 5, publication: the writer whose synchronisation was `token` reported its bytes
+    /// (`umem::derived::wrote`, stamped before this event): the copies it opened are closed on
+    /// its account. The fill its report owes them is the registry's to tell, at its position.
+    pub fn cpu_write_published(&mut self, token: u64) {
+        if !self.texw.cpu_write_ends(token) {
+            self.fail("cpu sync: the publication of a write the renderer was never asked to synchronise", || format!("token {token}"));
+        }
     }
 
     /// After a submission: the copies whose memory the title's CPU may be writing (`cpu_open`)
     /// that the submission's lists wrote, or may have, are written back right behind it, so that
     /// title memory stays what they hold.
     pub(crate) fn cpu_open_after_submit(&mut self) {
-        if self.texw.cpu_open.is_empty() {
+        if !self.texw.cpu_open_any() {
             return;
         }
-        let ids: Vec<u64> = self.texw.cpu_open.iter().copied().filter(|id| self.texw.gpu_ahead.contains(id)).collect();
+        let mut ids: Vec<u64> = self.texw.cpu_open.iter().chain(self.texw.cpu_writes.keys()).copied().filter(|id| self.texw.gpu_ahead.contains(id)).collect();
+        ids.sort_unstable();
+        ids.dedup();
         self.write_back_now(ids);
     }
 
@@ -384,6 +402,13 @@ impl VulkanBackend {
     /// copies written back, copies that could not be.
     pub fn cpu_syncs(&self) -> [u64; 4] {
         self.texback.synced
+    }
+
+    /// Copies whose title memory is kept their authority for a CPU write under way: for a store
+    /// through the guards (until the guards' report), for a writer that reports its own bytes
+    /// (until its publication).
+    pub fn cpu_open_now(&self) -> (usize, usize) {
+        (self.texw.cpu_open.len(), self.texw.cpu_writes.len())
     }
 
     /// The job of texture `id`, made or brought up to date. False, noted, when it cannot be made.

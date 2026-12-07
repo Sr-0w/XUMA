@@ -472,8 +472,8 @@ impl Live {
             let e = Event { kind: *kind, seq: *seq, payload: &d.bytes[at.clone()] };
             if e.kind == vicrec::event::SYNC {
                 // Nothing is written back any more: the waiting thread goes on.
-                if let Some((_, _, token)) = crate::cpusync::parse(e.payload) {
-                    crate::cpusync::done(token, 0);
+                if let Some(r) = crate::cpusync::parse(e.payload).filter(|r| r.what != crate::cpusync::what::PUBLISHED) {
+                    crate::cpusync::done(r.token, 0);
                 }
                 continue;
             }
@@ -530,12 +530,18 @@ impl Live {
         if e.kind == vicrec::event::SYNC {
             // A title thread waits to store into the memory of GPU-written copies (cpusync.rs).
             self.be.tick(e.seq);
-            if let Some((addr, len, token)) = crate::cpusync::parse(e.payload) {
-                let serial = self.be.sync_cpu_access(&[(addr, len)]);
-                // C8 step 4: the marks this position's GPU writes asked for are at the PE side before
-                // the answer, which acknowledges the position (boxon-gpu-vk `early_acknowledged`).
-                self.be.texw.publish();
-                crate::cpusync::done(token, serial);
+            match crate::cpusync::parse(e.payload) {
+                // C8 step 5, publication: the writer of this token reported its bytes.
+                Some(r) if r.what == crate::cpusync::what::PUBLISHED => self.be.cpu_write_published(r.token),
+                Some(r) => {
+                    let serial = self.be.sync_cpu_access(&r.pages, (r.what == crate::cpusync::what::WRITE).then_some(r.token));
+                    // C8 step 4: the marks of this position's GPU writes are the pages' (set in
+                    // the ledger when each write was recorded, `TexWatch::sync_on_store`) before
+                    // the answer, which acknowledges the position (`umem::pagesync::acknowledged`).
+                    self.be.texw.publish();
+                    crate::cpusync::done(r.token, serial);
+                }
+                None => self.be.fail("cpu sync: a SYNC event whose payload is not a request (nothing written back, nobody answered)", || format!("{} bytes", e.payload.len())),
             }
             return;
         }

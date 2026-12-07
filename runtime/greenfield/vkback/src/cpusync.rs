@@ -23,10 +23,56 @@ static STATE: Mutex<State> = Mutex::new(State { done: BTreeMap::new(), stopped: 
 static ANSWERED: Condvar = Condvar::new();
 static TIMELINE: OnceLock<(ash::Device, vk::Semaphore)> = OnceLock::new();
 
-/// The payload of a `SYNC` event: (address, length, token).
-pub fn parse(p: &[u8]) -> Option<(u64, u64, u64)> {
-    let w = |i: usize| p.get(i * 8..i * 8 + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
-    Some((w(0)?, w(1)?, w(2)?))
+/// What a `SYNC` event says (PLAN.md "C8 CPU-store coherence", step 5: the one pre-write entry of
+/// the PE side, boxon-gpu-vk watch/prewrite.rs).
+pub mod what {
+    /// A store of the title's is about to land through a guard (a write fault): the copies made
+    /// from the pages are written back and stay open to the CPU until the guards report the
+    /// store by page. Answered.
+    pub const STORE: u64 = 0;
+    /// A writer that reports its own bytes (a kernel read, DirectStorage, a write of the
+    /// runtime's) is about to write: the copies are written back and stay open to the CPU until
+    /// that writer has published its bytes ([`PUBLISHED`] with the same token). Answered.
+    pub const WRITE: u64 = 1;
+    /// The writer of `token` reported its bytes: its copies are no longer open on its account.
+    /// Not answered (nobody waits).
+    pub const PUBLISHED: u64 = 2;
+}
+
+/// A `SYNC` event's request.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Request {
+    pub token: u64,
+    /// One of [`what`].
+    pub what: u64,
+    /// The physical pages about to be written, by their ledger numbers, with the bytes of each
+    /// the write touches (C8 step 3: a write is a write of the page; the copies it concerns are
+    /// those made from the page through any address).
+    pub pages: Vec<umem::pagesync::Owed>,
+}
+
+/// The payload of a `SYNC` event: token, what, then (page number, offset << 32 | length) pairs.
+/// `None`: not this layout (a 24-byte payload is the layout of before 2026-12-07, address,
+/// length, token, which nothing sends any more).
+pub fn parse(p: &[u8]) -> Option<Request> {
+    if p.len() < 16 || p.len() % 16 != 0 {
+        return None;
+    }
+    let w = |i: usize| u64::from_le_bytes(p[i * 8..i * 8 + 8].try_into().unwrap());
+    let pages = (1..p.len() / 16).map(|k| umem::pagesync::Owed { number: w(2 * k), offset: (w(2 * k + 1) >> 32) as u32, len: w(2 * k + 1) as u32 }).collect();
+    Some(Request { token: w(0), what: w(1), pages })
+}
+
+/// The payload [`parse`] reads.
+pub fn payload(token: u64, what: u64, pages: &[umem::pagesync::Owed]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(16 + 16 * pages.len());
+    p.extend_from_slice(&token.to_le_bytes());
+    p.extend_from_slice(&what.to_le_bytes());
+    for o in pages {
+        p.extend_from_slice(&o.number.to_le_bytes());
+        p.extend_from_slice(&(u64::from(o.offset) << 32 | u64::from(o.len)).to_le_bytes());
+    }
+    p
 }
 
 /// The renderer's device and timeline, for the waiting threads.
@@ -77,8 +123,12 @@ mod tests {
 
     #[test]
     fn a_token_is_answered_once_and_a_stop_releases_the_rest() {
-        assert_eq!(parse(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]), Some((1, 2, 3)));
-        assert_eq!(parse(&[0; 23]), None);
+        let pages = [umem::pagesync::Owed { number: 0x10_0010, offset: 0x100, len: 0x40 }, umem::pagesync::Owed { number: 0x10_0020, offset: 0, len: 1 << 16 }];
+        assert_eq!(parse(&payload(3, what::WRITE, &pages)), Some(Request { token: 3, what: what::WRITE, pages: pages.to_vec() }));
+        assert_eq!(parse(&payload(4, what::PUBLISHED, &[])), Some(Request { token: 4, what: what::PUBLISHED, pages: vec![] }));
+        // The layout of before (address, length, token) is not read as a request.
+        assert_eq!(parse(&[0; 24]), None);
+        assert_eq!(parse(&[0; 15]), None);
         // Nothing to wait for on the GPU: answered with 0.
         let t = std::thread::spawn(|| wait(0xffff_0001));
         done(0xffff_0001, 0);

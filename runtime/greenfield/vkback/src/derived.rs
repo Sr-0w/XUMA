@@ -142,6 +142,9 @@ impl crate::VulkanBackend {
         }
         let did = self.derived_register(Kind::TextureCopy, &[range], Owner::Copy(id), true);
         self.derived.copies.insert(id, did);
+        // C8 step 3: the synchronisation mark of a GPU-written copy is on the pages it is made
+        // from, which are those of this registration.
+        self.texw.sync_pages_again(id);
     }
 
     /// The write-back job of texture `id` writes `range`: registered if it is not.

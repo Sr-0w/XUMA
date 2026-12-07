@@ -2983,7 +2983,7 @@ impl Backend for VulkanBackend {
         self.retired.iter_mut().filter(|r| r.0 == crate::hwrt::HwRt::OPEN).for_each(|r| r.0 = serial);
         // The authority of the copies (texwatch.rs): fills recorded from now on run after these lists.
         self.texw.submitted();
-        let cpu_open = !self.texw.cpu_open.is_empty();
+        let cpu_open = self.texw.cpu_open_any();
         // Taped lists go to the recording threads now; the submission waits for them (tape.rs).
         let tapes = self.vk.take(&cbs, self.serial, self.timeline);
         let r = if self.submitter.is_some() && self.batch {

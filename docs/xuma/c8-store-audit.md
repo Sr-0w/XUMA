@@ -278,3 +278,22 @@ Tests (game-independent, on the production entry points; none loosens an invaria
 * The one RGBA8 render target: its `SYNC` request is made when the copy is watched; a guard and
   its `SYNC` request split over two 1,024-pair chunks of `written_first` (`vklive.rs:388-405`)
   would leave its cover without the bit (hole 1); not shown.
+
+## 9. Status of section 7 (2026-12-07 night, branch `xuma/closure-c8-rt`; tests green, no game run)
+
+| Section 7 item | State | Where |
+|---|---|---|
+| 1. The mark belongs to the page | done | `umem/src/pagesync.rs` (marks in the ledger: written by owner token, early by position; gone with the page); `SYNCED`, `SYNC_EARLY`, `SYNC_COVER`, `LiveGuards::sync` and the `SYNC` guard-request flag are deleted; a GPU-only address needs no special case |
+| 2. The early mark lives until the renderer passed it | done before (65fb0ad7), now by page | `umem::pagesync::early` at the Execute (`list.rs` `lists_executed`), `acknowledged` after a synchronisation's answer (`vklive.rs` `sync_access`) |
+| 3. One entry for "a write is about to land" | done | boxon-gpu-vk `watch/prewrite.rs`: the fault handler (`store`), `live_reopen` (A5) and `came_back` (A6) through it; `title_write` (kernel reads, DirectStorage address and GPU-only destinations, `write_title`), `title_write_pages` (page lists, C3). `put_beside` (A7) stays behind the fault handler's synchronisation (off unless `BOXON_STORE_BESIDE=1`); the block-by-block copies of `titlewrite` (off unless `BOXON_COPY_BESIDE=1`) pass `store` before each guarded block |
+| 4. A note is a store | done for mapping facts and uncovered views | B1: `live::views_mapped` covers the new view at once; B2-B4: fingerprinted, no note (as since baca5cf0); B5: an uncovered view is watched by its bytes (`Unwatched`); B6: put-off blocks fingerprinted (as since e80d5a85). Not done: "a first guarding that was put off" as a P1-5a acknowledgement; notes told for want of a fingerprint (`UNKNOWN`) remain, counted by origin |
+| 5. The renderer answers by page | done | `umem::derived::over_pages_at_position`, vkback `texback.rs` `sync_cpu_access` (C4) |
+| 6. Two error texts (a missed synchronisation or a renderer defect) | not done | the report still has one text; the origin mask and the `synchronisation before a CPU store refused` count tell them apart |
+| Section 6 (a synchronisation after the bytes) | done | the entry is before the bytes for every writer; the notice after them (`landed_at`) neither synchronises nor opens a guard |
+
+The tests section 7 asked for exist under these names: boxon-gpu-vk
+`the_synchronisation_of_a_write_is_owed_by_the_page_through_every_view` (holes 1 and 2),
+`a_view_mapped_over_a_guarded_page_is_no_store_and_is_guarded_at_once` (B1), umem
+`an_early_mark_is_the_pages_and_goes_with_a_later_acknowledgement` (A2), vkback
+`a_cpu_store_through_another_view_of_a_gpu_written_copys_page_waits_and_is_merged` (C4, on the
+GPU), `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both` (section 6, on the GPU).

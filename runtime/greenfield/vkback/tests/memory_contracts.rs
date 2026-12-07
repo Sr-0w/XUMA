@@ -563,15 +563,40 @@ impl Rig {
         self.be().title_written(&[(addr as u64 & !(PAGE - 1), PAGE)]);
     }
 
-    /// A thread of the title is about to store into the 64 KiB block of `addr` and waits: the `SYNC`
-    /// event as the live loop handles it (`live.rs` -> `sync_cpu_access`), then the wait for the
-    /// submission that holds the write-backs (the bridge's `OP_LIVE_SYNC`).
-    fn sync_before_store(&mut self, addr: usize) {
+    /// A thread of the title is about to store into the 64 KiB block of `addr` and waits: what the
+    /// PE side's pre-write entry does (boxon-gpu-vk watch/prewrite.rs). It asks the ledger's marks
+    /// which pages of the block owe a synchronisation (`umem::pagesync::owed`: the mark is the
+    /// page's, whatever address the store goes through); for those the `SYNC` event as the live
+    /// loop handles it (`live.rs` -> `sync_cpu_access`), then the wait for the submission that
+    /// holds the write-backs (the bridge's `OP_LIVE_SYNC`). Whether a synchronisation was owed.
+    fn sync_before_store(&mut self, addr: usize) -> bool {
         self.event();
-        let serial = self.be().sync_cpu_access(&[(addr as u64 & !(PAGE - 1), PAGE)]);
+        let owed = umem::pagesync::owed(addr as u64 & !(PAGE - 1), PAGE);
+        if owed.is_empty() {
+            return false;
+        }
+        let serial = self.be().sync_cpu_access(&owed, None);
         if serial != 0 {
             self.wait(serial);
         }
+        true
+    }
+
+    /// A writer that reports its own bytes (DirectStorage, a kernel read) is about to write
+    /// `owed` (the marked pages of its destination) and waits: the pre-write entry's first step
+    /// for it (`SYNC` event, `WRITE`), under `token`.
+    fn sync_before_write(&mut self, owed: &[umem::pagesync::Owed], token: u64) {
+        self.event();
+        let serial = self.be().sync_cpu_access(owed, Some(token));
+        if serial != 0 {
+            self.wait(serial);
+        }
+    }
+
+    /// That writer published its bytes (`SYNC` event, `PUBLISHED`), after its report.
+    fn write_published(&mut self, token: u64) {
+        self.event();
+        self.be().cpu_write_published(token);
     }
 
     /// A Present, as far as the renderer's clock goes (`live/present.rs`: the tick of its retries).
@@ -1222,8 +1247,8 @@ fn a_cpu_store_over_gpu_writes_waits_for_the_write_back_and_is_merged() {
     let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
     r.wait(v);
     let before = wrong_words(a, IMG_WORDS, 0xc100_0000);
-    // The store faults on the guard: synchronised first.
-    r.sync_before_store(a);
+    // The store faults on the guard: synchronised first (the page carries the copy's mark).
+    assert!(r.sync_before_store(a), "C8 step 3: the page of a GPU-written copy carries no synchronisation mark");
     let synced = wrong_words(a, IMG_WORDS, 0xc200_0000);
     // The store: the first half of the texture.
     const HALF: usize = IMG_WORDS / 2;
@@ -1260,6 +1285,174 @@ fn a_cpu_store_over_gpu_writes_waits_for_the_write_back_and_is_merged() {
     assert_eq!(after_report.0, 0, "the guards' report after the synchronisation replaced the texture with other bytes ({after_report:x?})");
     assert_eq!((syncs[0], syncs[2], syncs[3]), (1, 2, 0), "synchronisations asked, copies written back (the synchronisation's and the one behind the GPU write), copies that could not be");
     assert_eq!(conflicts_now, conflicts, "rule 32: a store that was synchronised raised the error of a store that cannot be merged");
+}
+
+/// C8 step 3 (docs/xuma/c8-store-audit.md: holes 1-3 and C4), data integrity through an alias:
+/// the texture's page is shown at a second address, and the title stores through that one. The
+/// synchronisation is owed by the **page** (the copy marked the page it is made from, in the
+/// ledger), the renderer finds the copy **through the page** whatever address the store uses,
+/// title memory then holds the GPU's bytes, the store lands over them, and the guards' report at
+/// the alias is applied. Before: the mark was a bit of the texture's own address (a store through
+/// another view was not synchronised unless a cover bit happened to be set), and a
+/// synchronisation asked through another view reached no copy (`umem::derived::over`).
+#[test]
+fn a_cpu_store_through_another_view_of_a_gpu_written_copys_page_waits_and_is_merged() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, b, c, out) = (w, w + 4 * MIB as usize, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    let conflicts = umem::loud::count(STORE_CONFLICT);
+    const TEX: u64 = 0x1041;
+    const OUT: u64 = 0x2041;
+    const SRC: u64 = 0x2042;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1);
+    title.map(a, 0);
+    title.map(b, 0); // the same page at B
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0xd100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    // (A copy with a GPU-written description is watched, and asked to synchronise, before the
+    // title maps its memory: the mark is on the pages its registration is over, once they are.)
+    let marked = umem::pagesync::owed(b as u64, PAGE).len();
+    // The GPU writes the texture: its copy holds 0xd2.., its title memory still 0xd1...
+    fill_words(c, IMG_WORDS, 0xd200_0000);
+    let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+    r.wait(v);
+    let before = wrong_words(b, IMG_WORDS, 0xd100_0000);
+    // The store faults on the guard of the other view: synchronised first, by the page.
+    let owed = r.sync_before_store(b);
+    let synced = wrong_words(b, IMG_WORDS, 0xd200_0000);
+    let open = r.be().cpu_open_now();
+    // The store, through the other view: the first half of the texture.
+    const HALF: usize = IMG_WORDS / 2;
+    fill_words(b, HALF, 0xd300_0000);
+    let mut read = |r: &mut Rig| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        let low = wrong_words(out, HALF, 0xd300_0000).0;
+        let high = (HALF..IMG_WORDS).filter(|i| unsafe { rd(out + i * 4) } != 0xd200_0000 | *i as u32).count();
+        (low, high)
+    };
+    let merged_early = read(&mut r);
+    // The guards report the store where it was made (the other view's block).
+    r.guard_reported(b);
+    let merged = read(&mut r);
+    let (syncs, conflicts_now, closed) = (r.be().cpu_syncs(), umem::loud::count(STORE_CONFLICT), r.be().cpu_open_now());
+    title.end();
+    r.end();
+    assert_eq!(marked, 1, "a copy the GPU may write, watched before its memory was mapped, did not mark the page it is made from (through every view)");
+    assert_eq!(before.0, 0, "title memory changed before any synchronisation: the test's setup is wrong ({before:x?})");
+    assert!(owed, "C8 step 3: a store through another view of a GPU-written copy's page owes no synchronisation");
+    assert_eq!(synced.0, 0, "C3: after the synchronisation asked through the other view, title memory does not hold what the GPU wrote ({synced:x?})");
+    assert_eq!(open, (1, 0), "the copy is not open to the store after its synchronisation");
+    assert_eq!(merged_early, (0, 0), "C1: the list after the store did not read the store over the GPU's bytes (wrong words in the stored half, in the other half)");
+    assert_eq!(merged, (0, 0), "the guards' report at the other view replaced the texture with other bytes");
+    assert_eq!((syncs[0], syncs[2], syncs[3]), (1, 1, 0), "synchronisations asked, copies written back, copies that could not be");
+    assert_eq!(closed, (0, 0), "the guards' report did not close the copy");
+    assert_eq!(conflicts_now, conflicts, "rule 32: a store through another view that was synchronised raised the error of a store that cannot be merged");
+}
+
+const PART_OVER_GPU: &str = "derived: an exact title write of part of a texture copy that holds GPU writes not in title memory (the fill from title memory replaces all of it)";
+
+/// C8 steps 2 and 5, data integrity of a writer that reports its own bytes (a DirectStorage
+/// page list, in part) over a page that holds **newer GPU data**: the pre-write entry asks the
+/// page by number, the copy is written back before the bytes change, the bytes land over the
+/// GPU's, and the publication (the exact report, then the end of the write) brings the copy to
+/// the merged bytes with no rule-32 error. While the write is under way a GPU write of the copy
+/// is written back behind its submission (title memory stays the authority from the
+/// authorisation to the publication); after the publication the copy is open for nobody.
+/// Without the synchronisation the same write is the rule-32 error of a partial exact write
+/// over GPU writes that are not in title memory (the control at the end).
+#[test]
+fn an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both() {
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, c, out) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(out, 1);
+    title.map(c, 2);
+    let (conflicts, parts) = (umem::loud::count(STORE_CONFLICT), umem::loud::count(PART_OVER_GPU));
+    const TEX: u64 = 0x1051;
+    const OUT: u64 = 0x2051;
+    const SRC: u64 = 0x2052;
+    r.buffer(OUT, out, PAGE);
+    r.texture_with(TEX, a, 1);
+    title.map(a, 0);
+    r.buffer(SRC, c, IMG_BYTES);
+    fill_words(a, IMG_WORDS, 0xe100_0000);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    r.present();
+    const HALF: usize = IMG_WORDS / 2;
+    let number = title.number(0);
+    let gpu_writes = |r: &mut Rig, tag: u32| {
+        fill_words(c, IMG_WORDS, tag);
+        let v = r.execute(|be| be.copy_texture_region(whole(TEX), 0, 0, 0, footprint(SRC, 0), None));
+        let behind = r.be().submitted_serial();
+        r.wait(v.max(behind));
+    };
+    let read = |r: &mut Rig, low: u32, high: u32| {
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
+        r.wait(v);
+        (wrong_words(out, HALF, low).0, (HALF..IMG_WORDS).filter(|i| unsafe { rd(out + i * 4) } != high | *i as u32).count())
+    };
+    // The GPU writes the texture: its copy holds 0xe2.., its title memory still 0xe1...
+    gpu_writes(&mut r, 0xe200_0000);
+    // The writer's destination: the first half of the texture, by page number.
+    let owed = umem::pagesync::owed_pages(&[number], 0, (HALF * 4) as u64);
+    r.sync_before_write(&owed, 71);
+    let synced = wrong_words(a, IMG_WORDS, 0xe200_0000);
+    let open = r.be().cpu_open_now();
+    // The bytes (through a view of the runtime's own in the game; the page is the page).
+    fill_words(a, HALF, 0xe300_0000);
+    // Published: the exact report by page number, then the end of the write.
+    r.event();
+    umem::derived::wrote_pages(&[number], 0, (HALF * 4) as u64);
+    r.write_published(71);
+    let closed = r.be().cpu_open_now();
+    let merged = read(&mut r, 0xe300_0000, 0xe200_0000);
+    let in_memory = (wrong_words(a, HALF, 0xe300_0000).0, (HALF..IMG_WORDS).filter(|i| unsafe { rd(a + i * 4) } != 0xe200_0000 | *i as u32).count());
+    // A second write; the GPU writes the copy while it is under way: title memory follows.
+    let owed_again = umem::pagesync::owed_pages(&[number], 0, (HALF * 4) as u64);
+    r.sync_before_write(&owed_again, 72);
+    gpu_writes(&mut r, 0xe400_0000);
+    let followed = wrong_words(a, IMG_WORDS, 0xe400_0000);
+    fill_words(a, HALF, 0xe500_0000);
+    r.event();
+    umem::derived::wrote_pages(&[number], 0, (HALF * 4) as u64);
+    r.write_published(72);
+    let merged_again = read(&mut r, 0xe500_0000, 0xe400_0000);
+    let (syncs, conflicts_now, parts_now, closed_again) = (r.be().cpu_syncs(), umem::loud::count(STORE_CONFLICT), umem::loud::count(PART_OVER_GPU), r.be().cpu_open_now());
+    // The control: the same partial write over newer GPU data with no synchronisation.
+    gpu_writes(&mut r, 0xe600_0000);
+    fill_words(a, HALF, 0xe700_0000);
+    r.event();
+    umem::derived::wrote_pages(&[number], 0, (HALF * 4) as u64);
+    let v = r.execute(|_| {});
+    r.wait(v);
+    let parts_control = umem::loud::count(PART_OVER_GPU);
+    title.end();
+    r.end();
+    assert_eq!(owed.len(), 1, "C8 step 3: a page list naming the page of a GPU-written copy owes no synchronisation");
+    assert_eq!(synced.0, 0, "the copy was not written back before the writer's bytes ({synced:x?})");
+    assert_eq!(open, (0, 1), "the copy is not open for the write after its synchronisation (stores, writes)");
+    assert_eq!(closed, (0, 0), "the publication did not close the copy");
+    assert_eq!(merged, (0, 0), "the copy does not hold the written bytes over the GPU's (wrong words in the written half, in the other half)");
+    assert_eq!(in_memory, (0, 0), "title memory does not hold the written bytes over the GPU's");
+    assert_eq!(owed_again.len(), 1, "the page lost its mark while its copy lives");
+    assert_eq!(followed.0, 0, "a GPU write while the write is under way was not written back behind its submission ({followed:x?})");
+    assert_eq!(merged_again, (0, 0), "the copy does not hold the second write over the GPU's later bytes");
+    assert_eq!(closed_again, (0, 0), "the second publication did not close the copy");
+    assert_eq!((syncs[0], syncs[2]), (2, 2), "synchronisations asked, copies written back (the first synchronisation's and the one behind the GPU write)");
+    assert_eq!((conflicts_now, parts_now), (conflicts, parts), "rule 32: a synchronised write raised an error");
+    assert_eq!(parts_control, parts + 1, "the control: an unsynchronised partial write over newer GPU data is said aloud");
 }
 
 /// docs/xuma/refill-volume.md section 8 (vk179: one 3840x2160 target filled 1,269 times, 40 GB):

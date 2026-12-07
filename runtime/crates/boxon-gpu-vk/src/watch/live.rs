@@ -38,83 +38,42 @@ struct LiveGuards {
     /// How many `covers` entries the last pruning kept: the next one waits until there are twice
     /// as many ([`live_guard`]).
     covers_kept: usize,
-    /// Blocks of texture copies the GPU writes, with the number of such ranges in each: a store
-    /// into one is synchronised first ([`sync_before_store`]).
-    sync: BTreeMap<usize, u32>,
 }
 
-/// The blocks of [`LiveGuards::sync`], for the fault handler's look without a lock.
-static SYNCED: Bits = Bits::new();
+// (C8 step 3, 2026-12-07: whether a store is synchronised first is no longer kept here. It was
+// three bit sets by virtual block, `SYNCED`, `SYNC_EARLY`, `SYNC_COVER`, set for the texture's
+// own address and looked up for other views through the section book; it is a mark of the
+// physical page, kept in the ledger and shared by every address that shows the page:
+// `umem::pagesync`, asked by the one pre-write entry, prewrite.rs.)
 
-/// Blocks of textures the title's lists write on the GPU (copies, resolves) recorded since the
-/// renderer last synchronised a store there: marked by the PE side when it records the write, so a
-/// store the title makes before the renderer, behind it, reaches that write and asks for its own
-/// marks ([`LiveGuards::sync`]) is synchronised too (vk214: 16 stores a run came 5,000-17,000
-/// events after such a write and were not). Cleared by the synchronisation it causes; the next
-/// recorded write marks again. An extra synchronisation costs a round trip and finds nothing
-/// ahead; it never changes a result.
-static SYNC_EARLY: Bits = Bits::new();
-
-/// The stream position of each early mark (its Execute's): cleared only by an acknowledgement of a
-/// later position (`early_acknowledged`), never by a synchronisation alone (C8 step 4).
-static EARLY_AT: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
-
-/// The title executes a list that writes texture memory `[at, at + len)` on the GPU, at stream
-/// position `position` (see [`SYNC_EARLY`]).
-pub(crate) fn sync_early(at: usize, len: usize, position: u64) {
-    if len == 0 {
-        return;
-    }
-    let mut e = EARLY_AT.lock().unwrap_or_else(|e| e.into_inner());
-    for b in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let p = e.entry(b).or_insert(0);
-        *p = (*p).max(position);
-        SYNC_EARLY.set(b);
-    }
-}
-
-/// The renderer answered a synchronisation sent at stream position `position`: it handled every
-/// Execute before it and published its own marks for the copies they write (vkback live.rs
-/// answers after `TexWatch::publish`). Early marks of Executes before that position are covered and
-/// go; later ones stay.
-pub(crate) fn early_acknowledged(position: u64) {
-    let mut e = EARLY_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let done: Vec<usize> = e.iter().filter(|&(_, &p)| p < position).map(|(&b, _)| b).collect();
-    for b in done {
-        e.remove(&b);
-        SYNC_EARLY.clear(b);
-    }
-}
-
-/// Blocks of other views of a [`SYNCED`] block's pages (`live_cover`; never cleared: a set bit
-/// only says to look the block up).
-static SYNC_COVER: Bits = Bits::new();
-
-/// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md), called by the write-fault handler
-/// before it opens guarded block `block`, with no lock of ours held: if the block (or the block of
-/// a texture whose pages this view shows) is memory a GPU-written texture copy is made from, the
-/// renderer first writes the copies that are ahead back into title memory, and this thread waits
-/// for it. The store then lands over what the GPU wrote.
-/// The blocks that show the physical page `block` shows: itself and every other view of it (C8 step
-/// 3: a synchronisation is a fact of the page, and every alias gets it; vk222: 16 of 26 C8 errors
-/// were writes through another view of a marked page).
+/// The blocks that show the physical page `block` shows: itself and every other address of it,
+/// by the ledger (C0: the one authority on what an address shows; until 2026-12-07 the section
+/// book the runtime tells after each mapping, sections.rs, which lags the ledger).
 fn same_page(block: usize) -> Vec<usize> {
-    let mut v: Vec<usize> = crate::sections::pages_of(block * BLOCK).into_iter().map(|a| a / BLOCK).collect();
+    let mut v: Vec<usize> = umem::pagesync::views_at((block * BLOCK) as u64).into_iter().map(|a| a as usize / BLOCK).collect();
     if !v.contains(&block) {
         v.push(block);
     }
     v
 }
 
-/// Whether the page `block` shows carries an early mark through any of its views (they stay
-/// until the renderer acknowledges a later position: `early_acknowledged`).
-fn take_early(block: usize) -> bool {
-    same_page(block).into_iter().any(|b| SYNC_EARLY.any(b, b + 1))
-}
-
-/// Whether the page `block` shows is memory a GPU-written copy is made from, through any view.
-fn page_synced(block: usize) -> bool {
-    same_page(block).into_iter().any(|b| SYNCED.any(b, b + 1))
+/// For each of `blocks` whose page other addresses show too: the block and the blocks of those
+/// addresses (one look at the ledger). Every view, however many (a view left out is a writer
+/// nothing sees).
+fn other_views(blocks: &[usize]) -> Vec<(usize, Vec<usize>)> {
+    if !view_guard() || blocks.is_empty() {
+        return Vec::new();
+    }
+    let l = umem::ledger::lock();
+    blocks
+        .iter()
+        .filter_map(|&b| {
+            // (Most pages have one view: nothing is made for those.)
+            let (_, page) = l.shown_at((b * BLOCK) as u64).filter(|(_, page)| page.views.len() > 1)?;
+            let others: Vec<usize> = page.views.iter().map(|&a| a as usize / BLOCK).filter(|&o| o != b).collect();
+            (!others.is_empty()).then_some((b, others))
+        })
+        .collect()
 }
 
 /// A change of what `[at, at + len)` shows is done: blocks whose guarding was put off (or that a
@@ -132,96 +91,33 @@ pub(super) fn mapped_now(at: usize, len: usize) {
         l.fresh_put_off.insert(b, page_print(b));
     }
     drop(l);
-    for (b, print, ex) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-        if print.is_none() && (first..last).contains(b) {
-            *print = page_print_ex(*b, *ex);
+    for u in unwatched().iter_mut() {
+        if u.print.is_none() && (first..last).contains(&u.block) {
+            u.print = page_print_ex(u.block, &spans(&u.ex));
         }
     }
 }
 
-/// The guard and synchronisation marks of `block` now (`c8trace`).
+/// The guard of `block` and the synchronisation marks of the page it shows now (`c8trace`).
 pub(super) fn block_state(block: usize) -> u64 {
     use super::c8trace as t;
     let mut s = 0;
     if super::PROTECTED.any(block, block + 1) {
         s |= t::PROTECTED;
     }
-    if SYNCED.any(block, block + 1) {
-        s |= t::SYNCED;
-    }
-    if SYNC_EARLY.any(block, block + 1) {
-        s |= t::EARLY;
-    }
-    if SYNC_COVER.any(block, block + 1) {
-        s |= t::COVER;
-    }
-    s
-}
-
-/// `sync_before_store`, saying what the synchronisation did (`c8trace::SYNC_*`).
-pub(super) fn sync_before_store(block: usize) -> u64 {
-    let early = take_early(block);
-    let target = if page_synced(block) || early {
-        Some(block)
-    } else if SYNC_COVER.any(block, block + 1) {
-        // Written through another view of such a texture's pages (the bit may be stale: looked up).
-        let l = live();
-        l.covers.get(&block).copied().filter(|b| l.sync.contains_key(b))
-    } else {
-        None
-    };
-    let Some(_block) = target else { return super::c8trace::SYNC_NONE };
-    #[cfg(feature = "vklive")]
-    if crate::vklive::sync_access(_block * BLOCK, BLOCK) {
-        return super::c8trace::SYNC_MADE;
-    }
-    super::c8trace::SYNC_REFUSED
-}
-
-/// Synchronisation on CPU access for a write the kernel makes (a file read into title memory:
-/// `kernel_writing`, `writing`): the kernel does not fault into our handler, so the blocks it
-/// opens were never synchronised and its write was noted by page over copies still ahead (vk215:
-/// all 16 errors of the class a run). Before the guards open, on the thread about to have the
-/// kernel write: one synchronisation for the range when a block of it is memory a GPU-written
-/// copy is made from (or carries an early mark). The file's bytes then land over what the GPU
-/// wrote, as on the console. A runtime thread (a DirectStorage worker) is not synchronised here
-/// (`vklive::sync_access` refuses it): its requests are ordered by DS-2.
-pub(super) fn sync_before_kernel_write(at: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut any = false;
-    for b in first..last {
-        any |= take_early(b) | page_synced(b);
-    }
-    if !any && SYNC_COVER.any(first, last) {
-        let l = live();
-        any = (first..last).any(|b| l.covers.get(&b).is_some_and(|c| l.sync.contains_key(c)));
-    }
-    let state = block_state(first);
-    let mut done = super::c8trace::SYNC_NONE;
-    if any {
-        done = super::c8trace::SYNC_REFUSED;
-        #[cfg(feature = "vklive")]
-        if crate::vklive::sync_access(at, len) {
-            done = super::c8trace::SYNC_MADE;
+    if umem::pagesync::any() {
+        let page = umem::pagesync::state((block * BLOCK) as u64);
+        if page.written {
+            s |= t::SYNCED;
+        }
+        if page.early.is_some() {
+            s |= t::EARLY;
+        }
+        if page.views > 1 {
+            s |= t::COVER;
         }
     }
-    // (The trace's instruction field holds the length for a kernel write: no instruction.)
-    super::c8trace::note(super::c8trace::Path::Kernel, at, len, state, done);
-}
-
-/// Whether `block` carries an early mark (tests).
-#[cfg(test)]
-pub(super) fn sync_early_marked(block: usize) -> bool {
-    SYNC_EARLY.any(block, block + 1)
-}
-
-/// `page_synced` for the tests.
-#[cfg(test)]
-pub(super) fn page_synced_for_test(block: usize) -> bool {
-    page_synced(block)
+    s
 }
 
 /// `page_print` and `block_print` for the tests.
@@ -230,25 +126,12 @@ pub(super) fn prints_for_test(block: usize) -> (Option<u64>, Option<u64>) {
     (block_print(block), page_print(block))
 }
 
-/// `take_early` for the tests (the synchronisation itself needs the renderer).
-#[cfg(test)]
-pub(super) fn take_early_for_test(block: usize) -> bool {
-    take_early(block)
-}
-
-/// Whether a store into `block` is synchronised first (tests).
-#[cfg(test)]
-pub(super) fn sync_marked(block: usize) -> bool {
-    SYNCED.any(block, block + 1)
-}
-
 static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
     blocks: BTreeMap::new(),
     rearm: BTreeSet::new(),
     fresh_put_off: BTreeMap::new(),
     covers: BTreeMap::new(),
     covers_kept: 0,
-    sync: BTreeMap::new(),
 });
 
 /// Written since the last batch: (start, end). A lock of its own, held only to add or take, never
@@ -314,51 +197,228 @@ pub(super) fn fault_opened(_dropped: ()) {
     crate::vklive::LIVE_WAITS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Blocks a mapping change opened (`unguard` with origin `MAPPING`), with their fingerprint then:
-/// not a store (C8, step 6: a mapping fact is no write note), guarded again with the next batch and
-/// told as written only if their bytes changed meanwhile ([`live_take_written`]). Its own lock, as
-/// `LIVE_WRITTEN`'s: taken under the guards' lock, never with [`LIVE`].
-/// Entries: (block, fingerprint, the block-relative byte span left out of it).
-static LIVE_UNWATCHED: Mutex<Vec<(usize, Option<u64>, (usize, usize))>> = Mutex::new(Vec::new());
-
-std::thread_local! {
-    /// The range our own write (a kernel read, DirectStorage's copy) is about to fill: its bytes are
-    /// reported exactly by the writer, at their position (C8.2), not by the guards.
-    static OWN_WRITE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+/// A block of vkback's (or another view of its page) that a store can reach without a fault, and
+/// that no store was seen in: opened by a mapping change or for our own write, not guarded again
+/// yet, or with a view that could not be made read-only. Such a block is **watched by its bytes**:
+/// its fingerprint when the watch began, the block-relative byte spans left out of it (the bytes
+/// our own writes under way fill: their writers report them exactly), and whether bytes outside
+/// those spans were seen changed since (a store of another thread). With each batch it is
+/// guarded and covered again, then looked at: told as written only if its bytes changed
+/// ([`live_take_written`]); it stays here while it cannot be guarded or covered.
+struct Unwatched {
+    block: usize,
+    /// The ledger's number of the page the block showed when the watch began (0: none): our own
+    /// write into that page through another address, or by page number, is this block's too.
+    page: u64,
+    print: Option<u64>,
+    /// The spans left out, each with the write of ours it belongs to ([`OWN_WRITES`]).
+    ex: Vec<(u64, (usize, usize))>,
+    changed: bool,
+    /// Changed, as far as is known: there was no fingerprint to compare with.
+    unknown: bool,
+    /// Why it is watched: a view of its page could not be made read-only (else: it was opened).
+    uncovered: bool,
 }
 
-/// Runs `f` (which opens blocks for our own write of `[at, at + len)`) with that range known.
-pub(crate) fn with_own_write<R>(at: usize, len: usize, f: impl FnOnce() -> R) -> R {
-    let before = OWN_WRITE.with(|c| c.replace((at, at.saturating_add(len))));
-    let r = f();
-    OWN_WRITE.with(|c| c.set(before));
-    r
+impl Unwatched {
+    /// The watch of `block` from now: without the bytes of our own writes under way into its page.
+    fn new(block: usize, uncovered: bool) -> Unwatched {
+        let page = umem::pagesync::state((block * BLOCK) as u64).number;
+        let ex: Vec<(u64, (usize, usize))> = own_writes().iter().filter(|p| p.touches(block, page)).map(|p| (p.write, p.span)).collect();
+        let print = page_print_ex(block, &spans(&ex));
+        Unwatched { block, page, print, ex, changed: false, unknown: false, uncovered }
+    }
+
+    /// Looks at the block now: bytes that changed outside the spans left out are a store. A block
+    /// that cannot be read now is not mapped: no store can have landed. One that could not be
+    /// read before and can now: unknown, told. The fingerprint is the one just read from here on.
+    fn look(&mut self) {
+        let now = page_print_ex(self.block, &spans(&self.ex));
+        match (self.print, now) {
+            (_, None) => return,
+            (Some(x), Some(y)) => self.changed |= x != y,
+            (None, Some(_)) => {
+                self.changed = true;
+                self.unknown = true;
+            }
+        }
+        self.print = now;
+    }
+}
+
+/// The blocks vkback wants guarded ([`LiveGuards::blocks`]) and the other views made read-only
+/// for them ([`LiveGuards::covers`], stale entries included until the next pruning): a look
+/// without [`LIVE`] for `unguard`, which holds the guards' lock.
+static LIVE_BLOCKS: Bits = Bits::new();
+
+/// The blocks watched by their bytes ([`Unwatched`]; C8 step 6: a mapping fact is no write note,
+/// our own write is reported by its writer, a view that cannot be guarded is no store). Its own
+/// lock, as `LIVE_WRITTEN`'s: taken under the guards' lock, never with [`LIVE`]; the ledger's is
+/// taken under it.
+static LIVE_UNWATCHED: Mutex<Vec<Unwatched>> = Mutex::new(Vec::new());
+/// How many are (a look without the lock for the writers that begin).
+static LIVE_UNWATCHED_ANY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct UnwatchedGuard(std::sync::MutexGuard<'static, Vec<Unwatched>>);
+
+impl std::ops::Deref for UnwatchedGuard {
+    type Target = Vec<Unwatched>;
+    fn deref(&self) -> &Vec<Unwatched> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for UnwatchedGuard {
+    fn deref_mut(&mut self) -> &mut Vec<Unwatched> {
+        &mut self.0
+    }
+}
+
+impl Drop for UnwatchedGuard {
+    fn drop(&mut self) {
+        LIVE_UNWATCHED_ANY.store(self.0.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn unwatched() -> UnwatchedGuard {
+    UnwatchedGuard(LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn spans(ex: &[(u64, (usize, usize))]) -> Vec<(usize, usize)> {
+    ex.iter().map(|e| e.1).collect()
+}
+
+/// The part of `[s, e)` in `block`, relative to it.
+fn span_in(block: usize, s: usize, e: usize) -> (usize, usize) {
+    let lo = block * BLOCK;
+    let hi = lo.saturating_add(BLOCK);
+    (s.clamp(lo, hi) - lo, e.clamp(lo, hi) - lo)
 }
 
 /// `unguard` is about to open `block` with no store seen (C8 step 6): for a mapping change, or for
 /// our own write, whose bytes its writer reports exactly (vk225: every remaining C8 error was a
 /// kernel read's open told late as a page note over a copy the GPU wrote after the read). The
-/// block's fingerprint now, before it is writable (for our own write, without the bytes it fills),
-/// and it is guarded again with the next batch and told as written only if those bytes changed
-/// meanwhile: a store of another thread through the opened block.
+/// block is watched by its bytes from now, before it is writable (without the bytes of our own
+/// writes under way: [`OWN_WRITES`]).
 pub(super) fn opened_without_store(block: usize) -> bool {
     let o = ORIGIN.with(std::cell::Cell::get);
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) || !(o == origin::MAPPING || o == origin::KERNEL) {
         return false;
     }
-    let ex = if o == origin::KERNEL {
-        let (s, e) = OWN_WRITE.with(std::cell::Cell::get);
-        if s >= e {
-            return false;
-        }
-        let (lo, hi) = (block * BLOCK, (block + 1) * BLOCK);
-        (s.clamp(lo, hi) - lo, e.clamp(lo, hi) - lo)
-    } else {
-        (0, 0)
-    };
-    let print = page_print_ex(block, ex);
-    LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).push((block, print, ex));
+    // A block that is neither vkback's nor another view of one of its pages has nothing to
+    // watch (and nothing to tell: not a store). One that becomes vkback's later is guarded and
+    // filled anew then.
+    if !LIVE_BLOCKS.any(block, block + 1) {
+        return true;
+    }
+    let u = Unwatched::new(block, false);
+    unwatched().push(u);
     true
+}
+
+/// One 64 KiB piece of a write of ours under way: the write, the block it goes through (a
+/// write at an address), the ledger page it lands in (0: none known), the bytes of it.
+pub(super) struct Piece {
+    write: u64,
+    block: Option<usize>,
+    page: u64,
+    span: (usize, usize),
+}
+
+impl Piece {
+    /// Whether the piece lands in `block` (which shows page `page`).
+    fn touches(&self, block: usize, page: u64) -> bool {
+        self.span.0 < self.span.1 && (self.block == Some(block) || (self.page != 0 && self.page == page))
+    }
+}
+
+/// Our own writes of title memory under way (the pre-write entry, prewrite.rs: from a write's
+/// authorisation to its publication), by 64 KiB piece: their bytes are reported exactly by their
+/// writers (C8.2), so a block watched by its bytes leaves them out of its fingerprint while the
+/// write is under way, whether the watch began before the write or after it (two writes of ours
+/// into one block, a write into a block a mapping change opened, a write through a view that
+/// cannot be guarded: none is a store of the title's). Its own lock, held to add, take or read;
+/// never with another taken under it.
+static OWN_WRITES: Mutex<Vec<Piece>> = Mutex::new(Vec::new());
+
+fn own_writes() -> std::sync::MutexGuard<'static, Vec<Piece>> {
+    OWN_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The pieces of a write of title memory `[at, at + len)`.
+fn pieces_at(at: usize, len: usize) -> Vec<(Option<usize>, u64, (usize, usize))> {
+    let end = at.saturating_add(len);
+    let l = umem::ledger::lock();
+    (at / BLOCK..end.div_ceil(BLOCK)).map(|b| (Some(b), l.shown_at((b * BLOCK) as u64).map_or(0, |(n, _)| n), span_in(b, at, end))).collect()
+}
+
+/// The pieces of a write of bytes `[offset, offset + len)` of the run of pages `numbers`.
+fn pieces_of_pages(numbers: &[u64], offset: usize, len: usize) -> Vec<(Option<usize>, u64, (usize, usize))> {
+    let end = offset.saturating_add(len);
+    (offset / BLOCK..end.div_ceil(BLOCK)).filter_map(|i| numbers.get(i).map(|&page| (None, page, span_in(i, offset, end)))).collect()
+}
+
+/// Our own write of title memory `[at, at + len)` begins: what [`own_write_done`] takes.
+pub(super) fn own_write_begins_at(at: usize, len: usize) -> u64 {
+    own_write_begins(pieces_at(at, len))
+}
+
+/// Our own write of bytes `[offset, offset + len)` of the run of pages `numbers` begins.
+pub(super) fn own_write_begins_pages(numbers: &[u64], offset: usize, len: usize) -> u64 {
+    own_write_begins(pieces_of_pages(numbers, offset, len))
+}
+
+fn own_write_begins(pieces: Vec<(Option<usize>, u64, (usize, usize))>) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if pieces.is_empty() || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    // On the list first: a watch that begins from here on takes the spans from it
+    // (`Unwatched::new`). Then the blocks watched already: what changed outside the spans until
+    // now is kept, and the write's bytes are left out from here. (The list's lock is not held
+    // while the watched blocks' is taken.)
+    own_writes().extend(pieces.iter().map(|&(block, page, span)| Piece { write, block, page, span }));
+    if any_unwatched() {
+        for u in unwatched().iter_mut() {
+            if u.ex.iter().any(|e| e.0 == write) {
+                continue; // began after the write was listed: it has the spans
+            }
+            let (block, page) = (u.block, u.page);
+            let mine: Vec<(usize, usize)> = pieces.iter().filter(|p| p.2.0 < p.2.1 && (p.0 == Some(block) || (p.1 != 0 && p.1 == page))).map(|p| p.2).collect();
+            if !mine.is_empty() {
+                u.look();
+                u.ex.extend(mine.into_iter().map(|span| (write, span)));
+                u.print = page_print_ex(u.block, &spans(&u.ex));
+            }
+        }
+    }
+    write
+}
+
+/// Our own write `write` is published: its bytes are in the fingerprints again, so that a store of
+/// the title's into them from here on is seen like any other. What changed outside them until
+/// now is kept.
+pub(super) fn own_write_done(write: u64) {
+    if write == 0 {
+        return;
+    }
+    own_writes().retain(|p| p.write != write);
+    if any_unwatched() {
+        for u in unwatched().iter_mut() {
+            if u.ex.iter().any(|e| e.0 == write) {
+                u.look();
+                u.ex.retain(|e| e.0 != write);
+                u.print = page_print_ex(u.block, &spans(&u.ex));
+            }
+        }
+    }
+}
+
+/// Whether a block is watched by its bytes (one atomic load: the writers look before they
+/// resolve their pieces).
+pub(super) fn any_unwatched() -> bool {
+    LIVE_UNWATCHED_ANY.load(std::sync::atomic::Ordering::Acquire) != 0
 }
 
 /// A change of what title memory shows ended: the blocks that were not readable when their
@@ -376,9 +436,9 @@ pub(super) fn remapping_done() {
         }
     }
     drop(l);
-    for (b, print, ex) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-        if print.is_none() {
-            *print = page_print_ex(*b, *ex);
+    for u in unwatched().iter_mut() {
+        if u.print.is_none() {
+            u.print = page_print_ex(u.block, &spans(&u.ex));
         }
     }
 }
@@ -390,11 +450,11 @@ pub(crate) static PUT_OFF_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// For the blocks whose first guarding was put off: equal before and after means no store landed
 /// in between.
 fn block_print(block: usize) -> Option<u64> {
-    block_print_ex(block, (0, 0))
+    block_print_ex(block, &[])
 }
 
-/// `block_print` without the block-relative bytes `[ex.0, ex.1)`.
-fn block_print_ex(block: usize, ex: (usize, usize)) -> Option<u64> {
+/// `block_print` without the block-relative byte spans `ex`.
+fn block_print_ex(block: usize, ex: &[(usize, usize)]) -> Option<u64> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
     let mut at = start;
@@ -409,7 +469,7 @@ fn block_print_ex(block: usize, ex: (usize, usize)) -> Option<u64> {
     }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for w in (start..end).step_by(8) {
-        if (ex.0..ex.1).contains(&(w - start)) {
+        if ex.iter().any(|e| (e.0..e.1).contains(&(w - start))) {
             continue;
         }
         // SAFETY: committed, readable memory (checked above); a read races no write of ours.
@@ -423,11 +483,11 @@ fn block_print_ex(block: usize, ex: (usize, usize)) -> Option<u64> {
 /// can read (vk224: 28 C8 errors were blocks of a GPU-only view, which has no CPU mapping, told as
 /// written for want of a fingerprint; a store reaches such a page only through a CPU view).
 fn page_print(block: usize) -> Option<u64> {
-    page_print_ex(block, (0, 0))
+    page_print_ex(block, &[])
 }
 
-/// `page_print` without the block-relative bytes `[ex.0, ex.1)` (the same offsets at every view).
-fn page_print_ex(block: usize, ex: (usize, usize)) -> Option<u64> {
+/// `page_print` without the block-relative byte spans `ex` (the same offsets at every view).
+fn page_print_ex(block: usize, ex: &[(usize, usize)]) -> Option<u64> {
     block_print_ex(block, ex).or_else(|| same_page(block).into_iter().find_map(|b| block_print_ex(b, ex)))
 }
 
@@ -442,20 +502,20 @@ pub(super) fn live_note(at: usize, len: usize) {
 
 /// A write fault at `at` in a block vkback has guarded that the guards no longer hold as
 /// read-only (a remapping cleared their note after we protected it): write access back, noted.
-pub(super) fn live_reopen(at: usize) -> bool {
+/// A store like any other (C8 step 5; audit A5: this path opened the block with no
+/// synchronisation): `ours` false, it passes the pre-write entry first, with no lock held.
+pub(super) fn live_reopen(at: usize, ours: bool) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
     let block = at / BLOCK;
-    let l = live();
-    if !l.blocks.contains_key(&block) {
+    if !live().blocks.contains_key(&block) {
         return false;
     }
-    {
-        // (c8trace: a store reopening a block vkback guards, with no synchronisation on this path.)
-        super::c8trace::note(super::c8trace::Path::Reopen, at, 0, block_state(block), super::c8trace::SYNC_NONE);
-    }
+    let state = block_state(block);
+    let synced = if ours { super::c8trace::SYNC_NONE } else { super::prewrite::store(at) };
+    super::c8trace::note(super::c8trace::Path::Reopen, at, 0, state, synced);
     let mut old = 0;
     // SAFETY: a block of title memory we may have made read-only.
     let ok = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
@@ -466,7 +526,8 @@ pub(super) fn live_reopen(at: usize) -> bool {
 }
 
 /// Diagnostics, since the start: blocks vkback guards whose pages other views show (covered as
-/// [`cover`] does), and of those, the times one could not be covered (then told as written).
+/// [`cover`] does), and of those, the times one could not be covered (then watched by its bytes:
+/// [`Unwatched`]).
 pub(crate) static LIVE_ALIASES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Makes the blocks read-only that are not already, and notes them guarded (not clean: the D3D12
@@ -479,8 +540,8 @@ pub(crate) static LIVE_ALIASES: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// [`cover`]: the title writes a texture's pages through another view of them (the Bink intro's
 /// planes: guarded, read-only and never faulting while the video played, b3/b5), and [`open`]
 /// then opens and notes every view, the texture's own among them. Returns the guarded blocks
-/// whose other views could not all be made read-only: a write through those would not be seen,
-/// so the caller tells them as written until they can be ([`cover`]: "not clean").
+/// whose other views could not all be made read-only: a write through those does not fault, so
+/// the caller watches them by their bytes until they can be ([`Unwatched`]).
 fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: impl Iterator<Item = usize>) -> Vec<usize> {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let busy = |b: usize| g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to);
@@ -523,36 +584,26 @@ fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: imp
 
 /// [`cover`] for vkback's blocks (in order): the other views of those of them that are guarded
 /// now are made read-only ([`protect_alias`]) and noted in `covers`. Returns the blocks not all of
-/// whose views could be.
+/// whose views could be. The views are the ledger's (C8 step 3: every address that shows the
+/// page, [`other_views`]).
 fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usize]) -> Vec<usize> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut uncovered = vec![];
-    let mut i = 0;
-    while i < blocks.len() {
-        let mut k = i + 1;
-        while k < blocks.len() && blocks[k] == blocks[k - 1] + 1 {
-            k += 1;
+    for (block, others) in other_views(blocks) {
+        if !g.protected.contains(block) {
+            continue;
         }
-        for (page, others) in elsewhere(blocks[i] * BLOCK, (blocks[k - 1] + 1 - blocks[i]) * BLOCK) {
-            let block = page / BLOCK;
-            if !g.protected.contains(block) {
-                continue;
-            }
-            LIVE_ALIASES[0].fetch_add(1, Relaxed);
-            g.aliased.insert(block);
-            // Every view, not up to the first that fails.
-            let covered = others.into_iter().fold(true, |all, other| {
-                covers.insert(other / BLOCK, block);
-                if SYNCED.any(block, block + 1) {
-                    SYNC_COVER.set(other / BLOCK);
-                }
-                protect_alias(g, other / BLOCK) & all
-            });
-            if !covered {
-                uncovered.push(block);
-            }
+        LIVE_ALIASES[0].fetch_add(1, Relaxed);
+        g.aliased.insert(block);
+        // Every view, not up to the first that fails.
+        let covered = others.into_iter().fold(true, |all, other| {
+            covers.insert(other, block);
+            LIVE_BLOCKS.set(other);
+            protect_alias(g, other) & all
+        });
+        if !covered {
+            uncovered.push(block);
         }
-        i = k;
     }
     if !uncovered.is_empty() {
         let n = LIVE_ALIASES[1].fetch_add(uncovered.len() as u64, Relaxed);
@@ -562,11 +613,71 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
                 block = format_args!("{:#x}", uncovered[0] * BLOCK),
                 so_far = n + uncovered.len() as u64,
                 "vkback guards: another view of a guarded texture page could not be made read-only; \
-                 told as written at each batch until it can (counted in LIVE_ALIASES)"
+                 watched by its bytes at each batch until it can (counted in LIVE_ALIASES)"
             );
         }
     }
     uncovered
+}
+
+/// The runtime mapped `[at, at + len)` (the ledger shows it already): a block of it that shows a
+/// page guarded through another address is made read-only with it at once, before the title can
+/// store through it (C8 step 6: a mapping is not a write; until 2026-12-07 every guarded view of
+/// the page was opened instead and the new view stayed writable until the next batch, so the
+/// stores that followed through it were not synchronised). Where the new view cannot be made
+/// read-only now (the runtime is still changing it), the guarded views of its page are opened as
+/// a mapping change opens them: fingerprinted, guarded and covered again with the next batch.
+pub(super) fn views_mapped(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let blocks: Vec<usize> = (at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let pairs = other_views(&blocks);
+    // (A block is noted in `PROTECTED` ahead of the look at its page's views.)
+    if !pairs.iter().any(|(_, others)| others.iter().any(|&o| PROTECTED.any(o, o + 1))) {
+        return;
+    }
+    let mut g = guards();
+    let mut l = live();
+    let mut open = vec![];
+    for (block, others) in pairs {
+        let guarded: Vec<usize> = others.into_iter().filter(|&o| g.protected.contains(o)).collect();
+        if guarded.is_empty() || g.protected.contains(block) {
+            continue;
+        }
+        if protect_alias(&mut g, block) {
+            // The block of vkback's this view covers from now on (none: a tracker's guard).
+            let target = guarded.iter().find_map(|o| if l.blocks.contains_key(o) { Some(*o) } else { l.covers.get(o).copied().filter(|t| l.blocks.contains_key(t)) });
+            if let Some(target) = target {
+                l.covers.insert(block, target);
+                LIVE_BLOCKS.set(block);
+            }
+        } else {
+            open.extend(guarded);
+        }
+    }
+    drop(l);
+    if !open.is_empty() {
+        open.sort_unstable();
+        open.dedup();
+        with_origin(origin::MAPPING, || super::unguard(&mut g, &open));
+    }
+}
+
+/// Blocks of vkback's a store can reach without a fault: guarded ones one of whose other views
+/// could not be made read-only (`uncovered`, `live_cover`), or ones left open. Watched by their
+/// bytes from now ([`Unwatched`]).
+fn watch_uncovered(blocks: Vec<usize>, uncovered: bool) {
+    if blocks.is_empty() {
+        return;
+    }
+    let mut un = unwatched();
+    for b in blocks {
+        if !un.iter().any(|u| u.block == b) {
+            let u = Unwatched::new(b, uncovered);
+            un.push(u);
+        }
+    }
 }
 
 /// vkback's guard requests: (start, length) ranges to guard, or to stop guarding with
@@ -578,7 +689,6 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
 /// intro (tex-r3: 7.6 s of refills per 5 s).
 pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     const UNGUARD: u64 = 1 << 63;
-    const SYNC: u64 = 1 << 62;
     if ranges.is_empty() {
         return;
     }
@@ -589,42 +699,40 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     let mut g = guards();
     let mut l = live();
     let mut fresh = vec![];
+    let mut began = vec![];
     for &(a, n) in ranges {
         let unguard = n & UNGUARD != 0;
-        let sync = n & SYNC != 0;
-        let (a, n) = (a as usize, (n & !(UNGUARD | SYNC)) as usize);
-        if sync {
-            // Not a guard request: which blocks a store is synchronised for (vkback texwatch.rs `SYNC`).
-            for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
-                if !unguard {
-                    *l.sync.entry(b).or_default() += 1;
-                    SYNCED.set(b);
-                } else if let Some(c) = l.sync.get_mut(&b) {
-                    *c -= 1;
-                    if *c == 0 {
-                        l.sync.remove(&b);
-                        SYNCED.clear(b);
-                    }
-                }
-            }
-            continue;
-        }
+        let (a, n) = (a as usize, (n & !UNGUARD) as usize);
         for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
             if unguard {
                 if let Some(c) = l.blocks.get_mut(&b) {
                     *c -= 1;
                     if *c == 0 {
                         l.blocks.remove(&b);
+                        if !l.covers.contains_key(&b) {
+                            LIVE_BLOCKS.clear(b);
+                        }
                     }
                 }
             } else {
-                *l.blocks.entry(b).or_default() += 1;
+                let n = l.blocks.entry(b).or_default();
+                *n += 1;
+                if *n == 1 {
+                    began.push(b);
+                }
+                LIVE_BLOCKS.set(b);
                 fresh.push(b);
             }
         }
     }
     fresh.sort_unstable();
     fresh.dedup();
+    // A block vkback did not want until now: what was watched of it by its bytes belongs to a
+    // guard that went (a mapping change opened it since). The copy this guard is for is filled
+    // after the guard is up, so every store until now is in that fill: nothing of before is told.
+    if !began.is_empty() && any_unwatched() {
+        unwatched().retain(|u| !began.contains(&u.block));
+    }
     // Entries of blocks vkback let go: dropped now and then, not per unguard (no reverse index).
     // Stale ones are skipped where they are read, so how often this runs changes no outcome; once
     // the map has grown to twice what the last pruning kept, the cost stays a constant per entry.
@@ -636,7 +744,13 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     if l.covers.len() > floor {
         let began = std::time::Instant::now();
         let LiveGuards { covers, blocks, covers_kept, .. } = &mut *l;
-        covers.retain(|_, b| blocks.contains_key(b));
+        covers.retain(|other, b| {
+            let kept = blocks.contains_key(b);
+            if !kept && !blocks.contains_key(other) {
+                LIVE_BLOCKS.clear(*other);
+            }
+            kept
+        });
         *covers_kept = covers.len();
         #[cfg(feature = "vklive")]
         {
@@ -647,8 +761,18 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         let _ = began;
     }
     if reading.is_some() {
-        let uncovered = live_protect(&mut g, &mut l.covers, fresh.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
+        // A view that cannot be made read-only now: the block is watched by its bytes from here
+        // (its own guard is up; the look comes after it). C8 step 6: until 2026-12-07 such a block
+        // was told as written at every batch, a note with no store behind it.
+        let uncovered = live_protect(&mut g, &mut l.covers, fresh.iter().copied());
+        watch_uncovered(uncovered, true);
+        // A new block the kernel writes or the runtime changes right now was left open: watched
+        // by its bytes too, and guarded with a later batch. (Until 2026-12-07 it was left out
+        // and nothing guarded it afterwards: stores into it were seen by nothing. A block that
+        // is not mapped needs no watch: no store can land, and its mapping is an identity
+        // change the ledger tells.)
+        let busy: Vec<usize> = fresh.iter().copied().filter(|&b| !g.protected.contains(b) && g.left_alone(b)).collect();
+        watch_uncovered(busy, false);
     } else {
         for &b in &fresh {
             l.fresh_put_off.entry(b).or_insert_with(|| page_print(b));
@@ -683,8 +807,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     let mut g = guards();
     let mut l = live();
     let mut w = std::mem::take(&mut *live_written());
-    let unwatched_any = !LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    if w.is_empty() && !unwatched_any && (l.rearm.is_empty() || reading.is_none()) {
+    if w.is_empty() && !any_unwatched() && (l.rearm.is_empty() || reading.is_none()) {
         return vec![];
     }
     w.sort_unstable();
@@ -704,14 +827,25 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     // since (or cannot be read). The look comes after the guard is up: a store before it changed
     // the bytes, a store after it faults.
     let put_off = if reading.is_some() { std::mem::take(&mut l.fresh_put_off) } else { BTreeMap::new() };
-    // Blocks opened by mapping changes: guarded again (when vkback still wants them), looked at after.
-    let unwatched: Vec<(usize, Option<u64>, (usize, usize))> = std::mem::take(&mut *LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()));
-    let unwatched: Vec<(usize, Option<u64>, (usize, usize))> = unwatched.into_iter().filter(|(b, _, _)| l.blocks.contains_key(b)).collect();
-    if reading.is_none() {
+    // Blocks watched by their bytes (opened by mapping changes or our own writes, or with a view
+    // that could not be covered): guarded and covered again (when vkback still wants them),
+    // looked at after. One that is another view of a vkback block's page (a kernel read or a
+    // mapping change through an alias) names that block: guarding it again covers the view
+    // again, and a store seen there is told at the block. (Until 2026-12-07 such a view was
+    // dropped here and stayed writable: the title's later stores through it were seen by nothing.)
+    let watched: Vec<(Unwatched, usize)> = if reading.is_some() {
+        std::mem::take(&mut *unwatched())
+            .into_iter()
+            .filter_map(|u| {
+                let target = if l.blocks.contains_key(&u.block) { Some(u.block) } else { l.covers.get(&u.block).copied().filter(|t| l.blocks.contains_key(t)) };
+                target.map(|t| (u, t))
+            })
+            .collect()
+    } else {
         // A remapping is under way: next batch.
-        LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).extend(unwatched.iter().copied());
-    }
-    want.extend(unwatched.iter().map(|&(b, _, _)| b));
+        Vec::new()
+    };
+    want.extend(watched.iter().map(|(_, t)| *t));
     let mut through_other_views = vec![];
     for &(s, e, o) in &merged {
         want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
@@ -727,24 +861,38 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     }
     merged.extend(through_other_views);
     if reading.is_some() {
-        // Blocks that fail are not mapped now: a mapping is noted written when it comes, and
-        // guarded again then.
-        // Blocks with a view left writable: told as written with the next batch too.
+        // Blocks that fail are not mapped now: a mapping is an identity change the ledger tells,
+        // and they are guarded again then.
         #[cfg(feature = "vklive")]
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
         let changed: Vec<(usize, bool)> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != page_print(*b))).map(|(b, before)| (b, before.is_none())).collect();
         PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
         merged.extend(changed.into_iter().map(|(b, unknown)| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF | if unknown { origin::UNKNOWN } else { 0 })));
         // (A block unreadable now is not mapped: no store can have landed; its next mapping is an
         // identity change the ledger tells. Readable now but not then: unknown, told.)
-        let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before, ex)| match (before, page_print_ex(b, ex)) {
-            (_, None) => false,
-            (Some(x), Some(y)) => x != y,
-            (None, Some(_)) => true,
-        }).map(|(b, _, _)| b).collect();
-        merged.extend(moved.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNWATCHED)));
+        // The looks come after the guards are up: a store before changed the bytes, a store
+        // after faults. A block that could not be guarded again (the kernel writes it, the
+        // runtime changes it, it is not mapped), or one of whose views could not be covered,
+        // stays watched by its bytes: a store there is seen by them, and only then told.
+        let mut kept: Vec<Unwatched> = Vec::new();
+        for (mut u, target) in watched {
+            u.look();
+            if std::mem::take(&mut u.changed) {
+                let why = if u.uncovered { origin::UNCOVERED } else { origin::UNWATCHED };
+                merged.push((target * BLOCK, (target + 1) * BLOCK, why | if target == u.block { 0 } else { origin::OTHER_VIEW } | if std::mem::take(&mut u.unknown) { origin::UNKNOWN } else { 0 }));
+            }
+            // Still open because the kernel writes it or the runtime changes it (one that is not
+            // mapped needs no watch: no store can land there).
+            let open = !g.protected.contains(u.block) && g.left_alone(u.block);
+            u.uncovered = !open && uncovered.contains(&target);
+            if (open || u.uncovered) && !kept.iter().any(|k| k.block == u.block) {
+                kept.push(u);
+            }
+        }
+        let fresh: Vec<usize> = uncovered.into_iter().filter(|b| !kept.iter().any(|k| k.block == *b)).collect();
+        unwatched().extend(kept);
+        watch_uncovered(fresh, true);
     } else {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;

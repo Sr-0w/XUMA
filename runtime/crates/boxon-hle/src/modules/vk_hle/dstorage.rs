@@ -748,24 +748,20 @@ fn work(scheduler: &'static Scheduler) {
         if result.is_ok() && let Some((s, e)) = destination_range(&job.request) {
             super::e1watch::after_ds_write(s, e - s);
         }
-        // Contract C8 (docs/xuma/CONTRACTS.md): the bytes are in the pages; every object derived from
-        // them (texture copies, exact homes) learns it here, at the write, by the bytes written and
-        // through every address that shows those pages (`umem::derived::wrote`). With them,
+        // Contract C8 (docs/xuma/CONTRACTS.md): the bytes were reported where they were written, by
+        // the pre-write entry's publication (`into_destination`, `into_pages`: every object
+        // derived from them learns it by the bytes written and through every address that shows
+        // those pages; a request that failed part way is reported for its whole destination).
         // `XUMA_TEXPATH=1` notes when the request was enqueued, started and done.
-        // A request that failed is reported too (audit P1-5d): it may have written part of its
-        // destination before failing, and a report without new bytes only costs a fill.
         {
             let bytes = u64::from(job.request.destination_size);
             match destination_range(&job.request) {
                 Some((s, e)) => {
-                    umem::derived::wrote(s as u64, (e - s) as u64);
                     umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Range(s as u64, (e - s) as u64), bytes, job.class);
                 }
                 None if !job.request.destination.is_null() => {
                     let offset = (job.request.page_offset & 0xffff) as usize;
                     let pages = read_list(job.request.destination.cast(), offset, job.request.destination_size as usize);
-                    let numbers: Vec<u64> = pages.iter().map(|&p| p as u64).collect();
-                    umem::derived::wrote_pages(&numbers, offset as u64, bytes);
                     umem::texpath::ds_done(job.note.enqueued, started, umem::texpath::Dest::Pages(&pages), bytes, job.class);
                 }
                 None => {}
@@ -1973,7 +1969,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             break Err(from_win32(&error));
         }
         tries += 1;
-        boxon_gpu_vk::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
+        // (The destination was authorised for the kernel's write by the pre-write entry and is
+        // left alone until its publication; opened again all the same before the next try.)
+        boxon_gpu_vk::title_write_reopen(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
@@ -2008,15 +2006,8 @@ fn into_destination(
         let at = request.destination as usize;
         let mut data = vec![0u8; len];
         let n = fill(&mut data)?.min(len);
-        let written = timed(Stage::Notice, || {
-            let ok = super::xmem::write_title(at, &data[..n]);
-            if super::xmem::stream_notice() {
-                boxon_gpu_vk::kernel_will_write(at, len);
-            } else {
-                boxon_gpu_vk::title_memory_written(at, len, false);
-            }
-            ok
-        });
+        // (`write_title` passes the pre-write entry and publishes the bytes.)
+        let written = timed(Stage::Notice, || super::xmem::write_title(at, &data[..n]));
         return if written { Ok(()) } else { Err(windows_sys::Win32::Foundation::E_FAIL) };
     }
     if request.options & PAGE_DESTINATION == 0 {
@@ -2038,16 +2029,12 @@ fn into_destination(
         // copy as before. Upstream and the D3D12 path open every address destination
         // User-space copy path for compressed/memory-source reads (`BOXON_DSTORAGE_USER_COPY`).
         let kernel = request.options & (ZLIB | BCPACK | MEMORY_SOURCE) == 0;
-        let writing = if kernel {
-            Some(timed(Stage::Notice, || boxon_gpu_vk::kernel_writing(request.destination as usize, len)))
-        } else {
-            // Its guarded blocks opened ahead, under one take of the guards' lock (none when no
-            // block there is guarded, a lock-free look), instead of a fault into the guard per
-            // block during the copy (dstor n1: 0.29 ms a request).
-            // (C8 step 5: before the worker's copy, synchronised by page.)
-            timed(Stage::Notice, || boxon_gpu_vk::about_to_write(request.destination as usize, len));
-            None
-        };
+        // C8 step 5: the one pre-write entry, before the bytes: synchronised by page, then the
+        // guarded blocks opened (for the kernel's write until the publication; for the worker's
+        // copy ahead, under one take of the guards' lock, instead of a fault into the guard per
+        // block during the copy: dstor n1, 0.29 ms a request).
+        let by = if kernel { boxon_gpu_vk::TitleWriteBy::Kernel } else { boxon_gpu_vk::TitleWriteBy::Copy };
+        let writing = timed(Stage::Notice, || boxon_gpu_vk::title_write(request.destination as usize, len, by));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         // Pass A (umem homes): the file read below is the kernel's write into title memory, which a
@@ -2061,16 +2048,10 @@ fn into_destination(
         }
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
-        timed(Stage::Notice, || {
-            drop(writing);
-            // Again now that the bytes are there: a texture looked at in between
-            // was uploaded without them (`xmem::pages_written`).
-            if super::xmem::stream_notice() {
-                boxon_gpu_vk::kernel_will_write(request.destination as usize, len);
-            } else {
-                boxon_gpu_vk::title_memory_written(request.destination as usize, len, false);
-            }
-        });
+        // Publication (a request that failed too: part of it may be there, audit P1-5d): the
+        // bytes reported where they are, the guards told they landed, the renderer told the
+        // write is over.
+        timed(Stage::Notice, || writing.published(len));
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -2106,14 +2087,16 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    // C8 step 2: synchronised before the bytes change, at every address the pages show.
-    timed(Stage::Notice, || super::xmem::pages_about_to_write(pages, offset, len));
+    // C8 steps 2 and 5: the one pre-write entry, before the bytes change: synchronised by page
+    // (the pages' numbers: whatever addresses show them, or none). Published when the bytes are
+    // there; dropped on a failure, it publishes the whole destination (part may be written).
+    let writing = timed(Stage::Notice, || super::xmem::pages_write(pages, offset, len));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = timed(Stage::Map, || super::xmem::page_window(pages, offset, len)) {
         let filled = fill(window.bytes()).map(drop);
         timed(Stage::Map, || drop(window));
-        timed(Stage::Notice, || super::xmem::pages_written(pages, offset, len));
+        timed(Stage::Notice, || writing.published(len));
         return filled;
     }
     let mut data = vec![0; len];
@@ -2135,7 +2118,7 @@ fn into_pages(
         crate::loud::fail("DS-2: a DirectStorage destination's physical pages could not be written", || format!("{} pages from offset {offset}, {len} bytes", pages.len()));
     }
     if written {
-        timed(Stage::Notice, || super::xmem::pages_written(pages, offset, n));
+        timed(Stage::Notice, || writing.published(n));
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }

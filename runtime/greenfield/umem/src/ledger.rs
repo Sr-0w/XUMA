@@ -151,6 +151,9 @@ pub struct Ledger {
     /// DS-2 (C0): write leases: pages a DirectStorage request will write, from the title's Submit to
     /// its report (count per page number). Hiding or freeing a leased page is a rule-32 error.
     leases: HashMap<u64, u32>,
+    /// C8 step 3: the synchronisation marks of the pages (pagesync.rs), kept with them: a page that
+    /// leaves the ledger loses its marks (`drop_page`).
+    pub(crate) sync: crate::pagesync::Marks,
 }
 
 static STREAM: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
@@ -363,6 +366,7 @@ impl Ledger {
     fn drop_page(&mut self, n: u64) -> Backing {
         let b = self.pages.remove(&n).expect("present").backing;
         self.by_backing.remove(&b);
+        self.sync.page_gone(n);
         b
     }
 

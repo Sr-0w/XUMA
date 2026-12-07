@@ -635,6 +635,45 @@ impl Registry {
         pages_of(&[(addr, len)]).any(|a| self.by_addr.get(&a).into_iter().flatten().any(|id| self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < addr + len && addr < r.0 + r.1))))
     }
 
+    /// C8 step 3 (pagesync.rs): the copy `owner`, made from `ranges`, is GPU-written from now on.
+    /// The pages those addresses showed **at the owner's position** carry its mark in the ledger:
+    /// a CPU write into one of them is synchronised first, through any address that shows it.
+    /// How many pages were marked (an address that showed nothing marks nothing: no page, no
+    /// write).
+    pub fn sync_written(&mut self, ledger: &mut Ledger, owner: u64, ranges: &[(u64, u64)]) -> usize {
+        self.drain(ledger);
+        let numbers: Vec<u64> = pages_of(ranges)
+            .filter_map(|a| match self.seen(ledger, a) {
+                Seen::Page { number, .. } => Some(number),
+                Seen::Unknown => None,
+            })
+            .collect();
+        ledger.sync_written(owner, &numbers);
+        numbers.len()
+    }
+
+    /// The objects made from bytes of `pages` (number, offset in the page, length), through
+    /// **every address that showed the page at the owner's position** (C8 step 3: a CPU write is a
+    /// write of the page; the copies it concerns are those made from the page, whatever address
+    /// they were registered through and whatever address the writer used). [`Self::over`] answers
+    /// through one address only (audit c8-store-audit.md C4: a synchronisation asked through
+    /// another view reached no copy).
+    pub fn over_pages_at_position(&mut self, ledger: &mut Ledger, pages: &[(u64, u64, u64)]) -> Vec<DerivedId> {
+        self.drain(ledger);
+        let mut out: Vec<DerivedId> = Vec::new();
+        for &(number, offset, len) in pages {
+            for view in self.views_at_position(ledger, number) {
+                let (from, to) = (view + offset, view + offset + len);
+                for id in self.by_addr.get(&view).into_iter().flatten() {
+                    if !out.contains(&DerivedId(*id)) && self.objects.get(id).is_some_and(|o| o.invalid.is_none() && o.ranges.iter().any(|r| r.0 < to && from < r.0 + r.1)) {
+                        out.push(DerivedId(*id));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Changes when the views at the owner's position may have changed (a page transition applied):
     /// what `other_addresses_at_position` answered stands while it is the same.
     pub fn views_epoch(&self) -> u64 {
@@ -785,6 +824,24 @@ pub fn over(addr: u64, len: u64) -> Vec<DerivedId> {
         return Vec::new();
     }
     with(|r, _| r.over(addr, len))
+}
+
+/// See [`Registry::sync_written`]: on the process's registry and ledger.
+pub fn sync_written(owner: u64, ranges: &[(u64, u64)]) -> usize {
+    with(|r, l| {
+        let n = r.sync_written(l, owner, ranges);
+        crate::pagesync::changed(l);
+        n
+    })
+}
+
+/// See [`Registry::over_pages_at_position`] (nothing while no registry exists).
+pub fn over_pages_at_position(pages: &[crate::pagesync::Owed]) -> Vec<DerivedId> {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let pages: Vec<(u64, u64, u64)> = pages.iter().map(|p| (p.number, u64::from(p.offset), u64::from(p.len))).collect();
+    with(|r, l| r.over_pages_at_position(l, &pages))
 }
 
 /// See [`Registry::any_over`] (false while no registry exists).
@@ -1331,6 +1388,42 @@ mod tests {
 
     /// An exact write tells whether it holds every byte of the object (`Invalidation::whole`): a
     /// fill from title memory after a write of part of it takes bytes nobody wrote.
+    /// C8 step 3: a synchronisation names pages; the copies it concerns are found through every
+    /// address that showed the page at the owner's position, and a copy is marked by the pages its
+    /// address showed at that position, not by what the title made the address show since.
+    #[test]
+    fn a_page_reaches_the_copies_made_from_it_through_every_view_of_the_position() {
+        let (mut l, mut r, n) = setup(3);
+        let (own, alias) = (0x4000_0000u64, 0x6000_0000u64);
+        l.map(own, &n[..2]).unwrap();
+        l.map(alias, &n[1..2]).unwrap();
+        r.advance(&mut l, 0);
+        let copy = r.register(&mut l, Kind::TextureCopy, &[(own + PAGE + 0x100, 0x200)]);
+        let neighbour = r.register(&mut l, Kind::TextureCopy, &[(own + PAGE + 0x8000, 0x100)]);
+        // The page named, whatever address the writer used: both copies over it; a byte range of
+        // the page: the copy made from those bytes.
+        assert_eq!(r.over(alias, PAGE), vec![], "through the alias address alone: nothing is registered there");
+        assert_eq!(r.over_pages_at_position(&mut l, &[(n[1], 0, PAGE)]), vec![copy, neighbour]);
+        assert_eq!(r.over_pages_at_position(&mut l, &[(n[1], 0x180, 0x10)]), vec![copy]);
+        assert_eq!(r.over_pages_at_position(&mut l, &[(n[0], 0, PAGE), (n[2], 0, PAGE)]), vec![]);
+        // The marks: by the pages of the position.
+        assert_eq!(r.sync_written(&mut l, 41, &[(own + PAGE + 0x100, 0x200)]), 1);
+        assert_eq!(l.sync_owed(alias + 0x100, 8).len(), 1, "a store through the other view owes the synchronisation");
+        l.sync_written_end(41);
+        // The title, ahead of the owner, shows another page at the copy's address: for the owner,
+        // still behind, the copy is made from the old page, and that is the page it marks and is
+        // found by; the alias, which still shows it, owes the synchronisation.
+        l.map(own + PAGE, &n[2..]).unwrap();
+        r.drain(&mut l);
+        for p in r.pending.iter_mut() {
+            p.stream = 9;
+        }
+        assert_eq!(r.sync_written(&mut l, 42, &[(own + PAGE + 0x100, 0x200)]), 1);
+        assert!(l.sync_owed(own + PAGE, PAGE).is_empty(), "the address shows a page no copy is made from yet");
+        assert_eq!(l.sync_owed(alias, PAGE).len(), 1);
+        assert_eq!(r.over_pages_at_position(&mut l, &[(n[1], 0, PAGE)]), vec![copy, neighbour]);
+    }
+
     #[test]
     fn an_exact_write_says_whether_it_covers_the_object() {
         let (mut l, mut r, _) = setup(1);

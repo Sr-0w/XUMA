@@ -1685,203 +1685,19 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     }
 }
 
-/// Before our own write into title memory `[at, at + len)` through the
-/// kernel (which does not fault into our handler): opens its guarded blocks.
-/// The runtime calls it (as `kernel_will_write`) before the title's kernel
-/// reads into its own memory.
-pub fn writing(at: usize, len: usize) {
-    // (No synchronisation here: DirectStorage also calls this after its bytes landed
-    // (dstorage.rs, `kernel_will_write` after `write_title`); a write-back then would land over
-    // them. 0058feec did, audit docs/xuma/c8-store-audit.md: reverted. `kernel_writing`, called
-    // before the kernel writes, synchronises.)
-    // The length is the title's (`fread`'s size times count, saturated).
-    let last = at.saturating_add(len).div_ceil(BLOCK);
-    if !light() || PROTECTED.any(at / BLOCK, last) {
-        let mut g = guards_timed();
-        let opened = live::with_own_write(at, len, || with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len))));
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(6, opened as u64);
-        }
-        let _ = opened;
+// (Our own writes of title memory, the kernel's among them, pass the one pre-write entry:
+// watch/prewrite.rs, `title_write` and `title_write_pages`. Until 2026-12-07 this file had three
+// entries for them, `writing`, `about_to_write` and `kernel_writing`, of which only two
+// synchronised, and an alternative notice, `title_memory_written` with `BOXON_PAGE_WRITES`, that
+// told an exact write as a store by page as well.)
+
+/// The runtime mapped a view at `[at, at + len)` (`crate::sections::title_memory_view`; the
+/// ledger shows it already): where it shows a page that is guarded through another address, it
+/// is made read-only with it at once (`live::views_mapped`). A mapping is not a write.
+pub(crate) fn views_mapped(at: usize, len: usize) {
+    if view_guard() {
+        live::views_mapped(at, len);
     }
-    // (No bytes are reported here: this is a notice before the write. The writer reports the
-    // bytes it wrote, once, when they are there: files.rs `kernel_read_done`, dstorage.rs `work`.
-    // Until 2026-12-06 this also reported the whole range, so one request was told two or three
-    // times at different positions and each telling filled the copies again.)
-    // A placed texture there changes with no descriptor written.
-}
-
-/// C8 step 5: our own write into title memory `[at, at + len)` is about to be made, by a thread
-/// that does not fault into the guards' handler for it (a DirectStorage worker's copy opened
-/// ahead, a write through the pool window): synchronised first by page (every view of the pages
-/// written: a GPU-written copy made from them is written back), then the guarded blocks opened
-/// for it. Before the bytes, never after (`writing` is the notice that may come after them; it
-/// never synchronises: 0058feec's silent loss).
-pub fn about_to_write(at: usize, len: usize) {
-    let seen = PRE_WRITE_SEEN.load(std::sync::atomic::Ordering::Acquire);
-    if !seen.is_null() {
-        // SAFETY: a `fn(usize, usize)` stored by `see_pre_writes`.
-        let f: fn(usize, usize) = unsafe { std::mem::transmute(seen) };
-        f(at, len);
-    }
-    live::sync_before_kernel_write(at, len.min(usize::MAX - at));
-    writing(at, len);
-}
-
-/// An observer of [`about_to_write`] (data-integrity tests of the writers: they check the entry is
-/// called for every address of the destination before its bytes change). One atomic load when unset.
-static PRE_WRITE_SEEN: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-/// Sets (or with `None` clears) the observer of [`about_to_write`].
-pub fn see_pre_writes(f: Option<fn(usize, usize)>) {
-    PRE_WRITE_SEEN.store(f.map_or(std::ptr::null_mut(), |f| f as *mut ()), std::sync::atomic::Ordering::Release);
-}
-
-/// The kernel writes title memory `[at, at + len)` until what this returns
-/// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
-
-/// The runtime is about to have the kernel write title memory
-/// `[at, at + len)` (a file read): its guarded blocks are opened, as by
-/// [`writing`], and no refresh guards them again before what this returns is
-/// dropped, at the end of that call. One that did would make the kernel's
-/// write fail (the kernel does not fault into our handler): a read cut
-/// short, which the title takes for what the file holds.
-pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    live::sync_before_kernel_write(at, len.min(usize::MAX - at));
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        live::with_own_write(at, len, || with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len))));
-        if len != 0 {
-            // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
-            g.kernel.push((first, last));
-        }
-    }
-    KernelWrite(first, if len == 0 { first } else { last })
-}
-
-impl Drop for KernelWrite {
-    fn drop(&mut self) {
-        if self.0 == self.1 {
-            return;
-        }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
-        }
-    }
-}
-
-/// What `BOXON_PAGE_WRITES` asks to be done with a write the guards do
-/// not see once its bytes are there ([`title_memory_written`]), as bits:
-/// 1, the guarded blocks under it are opened and count as written (host
-/// copies of buffers and textures read through tables take them again);
-/// 2, the placed textures picked by index that lie under it are due again;
-/// 4, both also for reads to plain addresses when they have finished.
-/// Unset or `guards`: bit 1 alone. `0`: nothing, counted only (the default
-/// until run 199). `1`: bits 1 and 2. `slots`: bit 2 alone. `all`:
-/// everything.
-/// (Bit 1 by default: in every run 10,000 to 50,000 guarded blocks of host
-/// copies lay under such writes and kept the bytes from before; runs 197
-/// and 198 opened them, 9,766 and 10,796 blocks, with nothing worse for
-/// it. Bit 2 makes texture slots due and is the one that flooded the
-/// queue in an earlier form: still asked for by name.)
-pub(crate) fn page_writes() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match boxon_core::env::var_result("BOXON_PAGE_WRITES").as_deref().map(str::trim) {
-        Ok("0") => 0,
-        Ok("1") => 3,
-        Ok("slots") => 2,
-        Ok("all") => 7,
-        _ => 1,
-    })
-}
-
-/// Since the start: writes into physical pages through the runtime's own
-/// views that landed at addresses the title has mapped (one for each run
-/// of addresses); their bytes; guarded blocks that lay under them (host
-/// copies that would otherwise keep the bytes from before); reads to
-/// plain addresses that finished.
-pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// The bytes of a write the guards do not see are there: title memory
-/// `[at, at + len)`. `pages`: DirectStorage wrote them into physical pages
-/// through a view of the runtime's own, and this is an address where the
-/// title has those pages mapped (no title address faulted, nothing was
-/// mapped or unmapped; the shortcut this file's header names). Otherwise a
-/// read to a plain address has finished, of which [`writing`] was told
-/// before it began.
-///
-/// Upstream's c75fdba does the same for its trackers (its `Writing` marks
-/// the pages once more when dropped; page destinations are reported at
-/// each address showing them). Here it is counted always and acted on as
-/// [`page_writes`] says. Called without the runtime's page-table lock;
-/// takes the guards' lock, then, alone, the lock of the ranges kept for
-/// the texture pass.
-pub fn title_memory_written(at: usize, len: usize, pages: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if len == 0 {
-        return;
-    }
-    // (The writer that calls this reports its bytes itself, once: dstorage.rs `work`, files.rs.)
-    let mode = page_writes();
-    let end = at.saturating_add(len);
-    if pages {
-        WRITTEN[0].fetch_add(1, Relaxed);
-        WRITTEN[1].fetch_add(len as u64, Relaxed);
-    } else {
-        WRITTEN[3].fetch_add(1, Relaxed);
-        if mode & 4 == 0 {
-            return;
-        }
-    }
-    {
-        let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            with_origin(origin::EXACT, || open(&mut g, at, end));
-        }
-    }
-    // A placed texture there changed with no descriptor written.
-}
-
-/// The runtime mapped a view of the physical bytes `[offset, offset + len)`
-/// of `section` (`crate::sections::title_memory_view`): the view is
-/// writable, so the same bytes guarded at another view must be checked
-/// again - and are, the pages noted written, which also has the next check
-/// guard the new view ([`cover`]).
-pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    if !view_guard() {
-        return;
-    }
-    let ranges = crate::sections::views_of_section(section, offset, len);
-    // (A block is noted in `PROTECTED` ahead of the look at its page's views
-    // that did not find this one yet.)
-    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
-        return;
-    }
-    // All of them, once one is guarded: another may have been made clean
-    // since that look, relying on those that are opened here. And all
-    // together: none may be writable while another is clean (who asks about
-    // that one by its bits takes no lock).
-    let mut g = guards();
-    let blocks: Vec<usize> =
-        ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
-    #[cfg(feature = "diagnostics")]
-    ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    with_origin(origin::MAPPING, || unguard(&mut g, &blocks));
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -2015,8 +1831,11 @@ fn came_back(at: usize, write: bool) -> bool {
         if !write {
             return readable_view(at);
         }
-        // (A refresh may have guarded the page that came back.)
-        open(&mut guards(), at, at + 1) != 0 || writable(at)
+        // (A refresh may have guarded the page that came back: a store like any other, C8 step 5.)
+        if PROTECTED.any(at / BLOCK, at / BLOCK + 1) {
+            prewrite::store(at);
+        }
+        with_origin(origin::FAULT, || open(&mut guards(), at, at + 1)) != 0 || writable(at)
     };
     let before = changes();
     if there() || again_after_change(before, there) {
@@ -2241,8 +2060,11 @@ mod live;
 mod guard;
 use guard::guard;
 mod c8trace;
+mod prewrite;
+pub use prewrite::{By, TitleWrite, see_pre_writes, title_write, title_write_pages, title_write_reopen};
+pub(crate) use prewrite::store as store_without_fault;
 use live::{live_note, live_reopen};
-pub(crate) use live::{early_acknowledged, live_arm_now, live_guard, live_take_written, sync_early};
+pub(crate) use live::{live_arm_now, live_guard, live_take_written};
 use live::{origin, with_origin};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -2294,7 +2116,7 @@ pub(crate) fn install() {
         let rip = r.ExceptionAddress as usize;
         let mut synced = c8trace::SYNC_NONE;
         if ours.is_none() && PROTECTED.any(block, block + 1) {
-            synced = live::sync_before_store(block);
+            synced = prewrite::store(at);
         }
         c8trace::note(if ours.is_some() { c8trace::Path::OursFault } else { c8trace::Path::Fault }, at, rip, state, synced);
         if ours.is_none()
@@ -2325,7 +2147,7 @@ pub(crate) fn install() {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
-        if live_reopen(at) {
+        if live_reopen(at, ours.is_some()) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
@@ -2402,19 +2224,26 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::prewrite::writing;
 
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+    /// The pre-write entry for a write the kernel makes: the blocks stay open until what it
+    /// returns is published or dropped.
+    fn kernel_writing(at: usize, len: usize) -> TitleWrite {
+        title_write(at, len, By::Kernel)
+    }
+
     /// Audit P1-3 (contract C8.1, docs/xuma/one-write-path.md): a mapping change is an identity
     /// change, which the derived registry learns from the ledger; it is not reported as a write,
-    /// neither in the guards' notes nor to the registry. Nor do the guards' own hooks around a
-    /// writer of ours report bytes: the writer does, once, where it writes (dstorage.rs, files.rs).
+    /// neither in the guards' notes nor to the registry. A write of ours is reported once, by the
+    /// publication of the pre-write entry it began with (C8 step 5), and not by the guards.
     /// Before the fix the map and unmap hooks noted their whole range as written byte for byte.
     #[test]
-    fn a_mapping_change_is_not_a_write_and_the_guard_hooks_report_no_bytes() {
+    fn a_mapping_change_is_not_a_write_and_a_write_of_ours_is_reported_once() {
         let _serial = super::live_serial();
         // SAFETY: a fresh allocation of two blocks, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
@@ -2433,9 +2262,15 @@ mod tests {
         let noted = live_take_written();
         assert!(noted.iter().all(|&(s, e, _)| e <= other || s >= other + BLOCK), "a mapping change was noted as a write: {noted:x?}");
         assert_eq!(version(made), Some(0), "a mapping change was reported to the registry as a write");
-        writing(other + 16, 32);
-        title_memory_written(other + 16, 32, false);
-        assert_eq!(version(made), Some(0), "the guards' hooks around a writer reported bytes (the writer reports them, once)");
+        let write = title_write(other + 16, 32, By::Copy);
+        assert_eq!(version(made), Some(0), "the entry reported bytes before its publication");
+        write.published(32);
+        assert_eq!(version(made), Some(1), "the publication of a write of ours did not report its bytes once");
+        // Dropped without a publication (the writer failed half way): reported all the same.
+        drop(title_write(other + 16, 32, By::Kernel));
+        assert_eq!(version(made), Some(2), "a write dropped without a publication was not reported");
+        let noted = live_take_written();
+        assert!(noted.iter().all(|&(s, e, _)| e <= other || s >= other + BLOCK), "a write of ours was noted by the guards as a store: {noted:x?}");
         umem::derived::unregister(made);
         live_guard(&[(p as u64, BLOCK as u64 | 1 << 63)]);
         title_memory_freed(p, 2 * BLOCK);
@@ -2443,42 +2278,46 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
-    /// docs/xuma/cpu-access-sync.md: vkback names the ranges whose stores are synchronised first
-    /// (a request with the SYNC bit); the mark is per block, counted, and is not a guard request.
+    /// C8 step 3 (the first broken link of docs/xuma/c8-store-audit.md): whether a write is
+    /// synchronised first is asked of the physical page, through whatever address the writer
+    /// uses. A copy made through one address marks its pages (the renderer's mark, set for the
+    /// pages of its position); a store through another view of the page, a write that names the
+    /// page by number, and a store into a page whose Execute the renderer has not reached, all
+    /// owe the synchronisation; a page beside it does not. Before: the mark was a bit of the
+    /// texture's own virtual block, and the other views were looked up in a mapping book of the
+    /// PE side's (a store through a view covered before the mark came was not synchronised).
+    /// (What the entry asks is checked here; the synchronisation itself needs the renderer:
+    /// vkback tests/memory_contracts.rs.)
     #[test]
-    fn the_blocks_of_gpu_written_copies_are_marked_for_synchronisation() {
+    fn the_synchronisation_of_a_write_is_owed_by_the_page_through_every_view() {
         let _serial = super::live_serial();
-        const SYNC: u64 = 1 << 62;
-        const UNGUARD: u64 = 1 << 63;
-        // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
-        let base = (1usize << 41) + 64 * BLOCK;
-        let range = |blocks: usize, flags: u64| [(base as u64, (blocks * BLOCK) as u64 | flags)];
-        live_guard(&range(2, SYNC));
-        live_guard(&range(1, SYNC));
-        assert!(live::sync_marked(base / BLOCK) && live::sync_marked(base / BLOCK + 1) && !live::sync_marked(base / BLOCK + 2));
-        live_guard(&range(2, SYNC | UNGUARD));
-        assert!(live::sync_marked(base / BLOCK) && !live::sync_marked(base / BLOCK + 1), "the first block is still another copy's");
-        live_guard(&range(1, SYNC | UNGUARD));
-        assert!(!live::sync_marked(base / BLOCK));
-    }
-
-    /// C8.7 (vk214): a GPU write into a texture recorded by the PE side marks its blocks before the
-    /// renderer, behind it, asks for its own marks; the first store there is synchronised and the
-    /// early mark goes with it (the next recorded write marks again).
-    #[test]
-    fn an_executed_gpu_write_marks_its_blocks_until_a_later_position_is_acknowledged() {
-        let _serial = super::live_serial();
-        // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
-        let base = (1usize << 41) + 96 * BLOCK;
-        sync_early(base + 10, BLOCK, 1000);
-        assert!(live::sync_early_marked(base / BLOCK) && live::sync_early_marked(base / BLOCK + 1) && !live::sync_early_marked(base / BLOCK + 2));
-        assert!(live::take_early_for_test(base / BLOCK), "a store into a marked block is synchronised");
-        assert!(live::sync_early_marked(base / BLOCK), "a synchronisation alone took the early mark (C8 step 4: only an acknowledgement does)");
-        // An acknowledgement of a position before the Execute does not clear it (generations).
-        early_acknowledged(1000);
-        assert!(live::sync_early_marked(base / BLOCK), "an older acknowledgement cleared a newer mark");
-        early_acknowledged(1001);
-        assert!(!live::sync_early_marked(base / BLOCK) && !live::sync_early_marked(base / BLOCK + 1), "an acknowledgement of a later position left the mark");
+        let (section, one, two) = two_views(2 * BLOCK);
+        let owed = |at: usize, len: usize| prewrite::owed(&prewrite::Dest::At(at, len));
+        assert_eq!((owed(one, 2 * BLOCK), owed(two, 2 * BLOCK)), (0, 0));
+        // The copy at `one + BLOCK` is GPU-written.
+        umem::derived::advance(umem::ledger::stream_position());
+        let owner = umem::pagesync::new_owner();
+        assert_eq!(umem::derived::sync_written(owner, &[((one + BLOCK + 0x100) as u64, 0x200)]), 1);
+        assert_eq!(owed(one, 2 * BLOCK), 1);
+        assert_eq!(owed(two + BLOCK + 8, 4), 1, "a store through the other view of a marked page is not synchronised");
+        assert_eq!(owed(two, BLOCK), 0, "the page beside it");
+        let state = live::block_state(two / BLOCK + 1);
+        assert!(state & c8trace::SYNCED != 0 && state & c8trace::COVER != 0, "the trace does not show the page's marks at its other view: {state:#x}");
+        // By page number (a DirectStorage page list), in part.
+        let numbers = view_numbers(section, 2);
+        assert_eq!(prewrite::owed(&prewrite::Dest::Pages(&numbers, BLOCK - 4, 8)), 1);
+        assert_eq!(prewrite::owed(&prewrite::Dest::Pages(&numbers, 0, BLOCK)), 0);
+        umem::pagesync::written_end(owner);
+        assert_eq!(owed(two, 2 * BLOCK), 0);
+        // Step 4: the title executed a list that writes the texture at `one`; until the renderer
+        // acknowledges a later position, a store through either view is synchronised.
+        umem::pagesync::early(one as u64, BLOCK as u64, 5);
+        assert_eq!(owed(two + 16, 1), 1, "an early mark placed through one view does not hold at another");
+        umem::pagesync::acknowledged(5);
+        assert_eq!(owed(two + 16, 1), 1, "an acknowledgement of an earlier position cleared the mark");
+        umem::pagesync::acknowledged(6);
+        assert_eq!(owed(two + 16, 1), 0);
+        drop_views(section, &[one, two], 2 * BLOCK);
     }
 
     /// Audit P1-5a (docs/xuma/step4.md): guard requests the renderer hands over on its own thread
@@ -3214,10 +3053,53 @@ mod tests {
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             assert_ne!(one, 0);
             assert_ne!(two, 0);
+            // As the runtime does: the ledger shows the views (umem's publication), then the
+            // guards are told.
+            let id = VIEW_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            VIEW_SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(section as usize, (id, bytes / BLOCK));
+            let numbers = {
+                let mut l = umem::ledger::lock();
+                let first = l.allocate((bytes / BLOCK) as u64, |i| umem::ledger::Backing::Section(id, i)).expect("pages for the test's section");
+                let numbers: Vec<u64> = (0..(bytes / BLOCK) as u64).map(|i| first + i * umem::ledger::FRAMES).collect();
+                l.map(one as u64, &numbers).unwrap();
+                l.map(two as u64, &numbers).unwrap();
+                numbers
+            };
+            let _ = numbers;
             crate::sections::title_memory_view(one, bytes, section as usize, 0);
             crate::sections::title_memory_view(two, bytes, section as usize, 0);
             (section as usize, one, two)
         }
+    }
+
+    /// What the guards noted since the last batch in the blocks of `views` (`bytes` each): other
+    /// tests of this process note stores of their own meanwhile.
+    fn noted_in(views: &[usize], bytes: usize) -> Vec<(usize, usize, u16)> {
+        live_take_written().into_iter().filter(|&(s, e, _)| views.iter().any(|&v| s < v + bytes && v < e)).collect()
+    }
+
+    /// The identities in the ledger of the sections [`two_views`] made (one per section: the
+    /// ledger is the process's), and how many pages each has.
+    static VIEW_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7e57_0000_0000);
+    static VIEW_SECTIONS: Mutex<BTreeMap<usize, (u64, usize)>> = Mutex::new(BTreeMap::new());
+
+    /// The ledger's numbers of the first `n` pages of a section of [`two_views`].
+    fn view_numbers(section: usize, n: usize) -> Vec<u64> {
+        let (id, _) = VIEW_SECTIONS.lock().unwrap_or_else(|e| e.into_inner())[&section];
+        let l = umem::ledger::lock();
+        (0..n as u64).map(|i| l.number_of(umem::ledger::Backing::Section(id, i)).expect("a page of the section")).collect()
+    }
+
+    /// One more view of a section of [`two_views`], shown by the ledger and not yet told to the
+    /// guards (the caller tells them as the runtime does).
+    fn third_view(section: usize, bytes: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        // SAFETY: one more view of the test's section.
+        let at = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, 0, bytes).Value as usize };
+        assert_ne!(at, 0);
+        let numbers = view_numbers(section, bytes / BLOCK);
+        umem::ledger::lock().map(at as u64, &numbers).unwrap();
+        at
     }
 
     /// The section of [`two_views`] is closed and its views unmapped; the
@@ -3227,12 +3109,18 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {
             title_memory_remapped(view, bytes);
+            umem::ledger::lock().unmap(view as u64, bytes as u64).unwrap();
             // SAFETY: a view of the section mapped by `two_views`.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: view as *mut _,
                 })
             };
+        }
+        if let Some((id, n)) = VIEW_SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&section) {
+            let mut l = umem::ledger::lock();
+            let numbers: Vec<u64> = (0..n as u64).filter_map(|i| l.number_of(umem::ledger::Backing::Section(id, i))).collect();
+            let _ = l.free(&numbers);
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
@@ -3258,10 +3146,11 @@ mod tests {
         drop_views(section, &[guarded, other], SIZE);
     }
 
-    /// A view of guarded pages is mapped anew: it is writable, so the
-    /// guarded view checks its pages again (and guards the new view).
+    /// A view of guarded pages is mapped anew: it is read-only at once, with
+    /// the guarded one, which stays clean (a mapping is not a write: C8 step
+    /// 6); a write through it is the guard's to see.
     #[test]
-    fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
+    fn a_view_mapped_beside_a_guarded_one_is_guarded_with_it() {
         let _serial = super::live_serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
@@ -3269,10 +3158,217 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
         title_memory_remapped(other, SIZE);
+        assert!(writable(other), "a view the runtime mapped anew is read-write when it is told");
         crate::sections::title_memory_view(other, SIZE, section, 0);
-        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
-        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        assert!(!writable(other) && !writable(other + BLOCK), "a view mapped beside a guarded one was left writable");
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "a mapping was told as a write");
+        // SAFETY: the new view, opened by the handler.
+        unsafe { ((other + BLOCK + 8) as *mut u8).write(1) };
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]), "a write through the new view was not seen at the guarded one");
         drop_views(section, &[guarded, other], SIZE);
+    }
+
+    /// C8 step 6, for vkback's guards (audit B1): the runtime maps one more view of a page a
+    /// texture copy is guarded through. The mapping is no store: nothing is noted, the texture's
+    /// own block stays guarded, and the new view is read-only before the title can use it, so
+    /// the first store through it faults (and passes the pre-write entry) and is told at the
+    /// texture's block. Before: every guarded view was opened and the new one stayed writable
+    /// until the next batch; stores through it meanwhile were not synchronised.
+    #[test]
+    fn a_view_mapped_over_a_guarded_page_is_no_store_and_is_guarded_at_once() {
+        let _serial = super::live_serial();
+        let (section, one, two) = two_views(BLOCK);
+        // (What an earlier test left watched at these addresses goes with a batch.)
+        let _ = live_take_written();
+        live_guard(&[(one as u64, BLOCK as u64)]);
+        let _ = live_take_written();
+        assert!(guarded(one, one + BLOCK) && !writable(two), "the texture's block and its other view are guarded");
+        let three = third_view(section, BLOCK);
+        title_memory_remapped(three, BLOCK);
+        crate::sections::title_memory_view(three, BLOCK, section, 0);
+        assert!(!writable(three), "the new view of a guarded page was left writable");
+        assert!(guarded(one, one + BLOCK), "a mapping opened the texture's own guard");
+        let noted = noted_in(&[one, two, three], BLOCK);
+        assert!(noted.is_empty(), "a mapping was noted as a store: {noted:x?}");
+        // A store through the new view.
+        // SAFETY: the new view, opened by the handler.
+        unsafe { std::ptr::write_volatile((three + 0x40) as *mut u32, 0xc6) };
+        let noted = live_take_written();
+        assert!(noted.iter().any(|&(s, e, o)| s <= one && one + BLOCK <= e && o & live::origin::OTHER_VIEW != 0 && o & live::origin::FAULT != 0), "a store through the new view was not told at the texture's block: {noted:x?}");
+        assert!(!writable(three) && guarded(one, one + BLOCK), "the views are not guarded again after the store");
+        live_guard(&[(one as u64, BLOCK as u64 | 1 << 63)]);
+        drop_views(section, &[one, two, three], BLOCK);
+    }
+
+    /// C8 step 6: a view of a guarded page that cannot be made read-only (here: the kernel is
+    /// writing through it) is not a store. The block is watched by its bytes: nothing is told
+    /// while they are unchanged (before: told as written at every batch, a note with no store
+    /// behind it), our own write under way through that view is not told by the guards (its
+    /// writer reports it), a store of the title's through it is told, and once the view can be
+    /// guarded it is, with nothing more told.
+    #[test]
+    fn a_view_that_cannot_be_guarded_is_watched_by_its_bytes() {
+        let _serial = super::live_serial();
+        let (section, one, two) = two_views(BLOCK);
+        // (What an earlier test left watched at these addresses goes with a batch.)
+        let _ = live_take_written();
+        // SAFETY: both views show the page, read-write.
+        unsafe { std::ptr::write_bytes(one as *mut u8, 0x11, BLOCK) };
+        // The kernel writes [two + 64, two + 192) for a while.
+        let write = kernel_writing(two + 64, 128);
+        live_guard(&[(one as u64, BLOCK as u64)]);
+        assert!(guarded(one, one + BLOCK) && writable(two), "the view the kernel writes was made read-only under it");
+        for _ in 0..2 {
+            let noted = noted_in(&[one, two], BLOCK);
+            assert!(noted.is_empty(), "a view that could not be guarded was told as written with no store: {noted:x?}");
+        }
+        // The kernel's bytes land (ours: reported by the writer, not by the guards).
+        // SAFETY: the view left open for the kernel's write.
+        unsafe { std::ptr::write_bytes((two + 64) as *mut u8, 0x22, 128) };
+        let noted = noted_in(&[one, two], BLOCK);
+        assert!(noted.is_empty(), "our own write through the open view was told by the guards as a store: {noted:x?}");
+        // A store of the title's through the open view, beside our bytes.
+        // SAFETY: as above.
+        unsafe { std::ptr::write_volatile((two + 0x4000) as *mut u32, 0x33) };
+        let noted = noted_in(&[one, two], BLOCK);
+        assert!(noted.iter().any(|&(s, e, o)| s <= one && one + BLOCK <= e && o & live::origin::UNCOVERED != 0), "a store through a view that could not be guarded was not told: {noted:x?}");
+        write.published(128);
+        let noted = noted_in(&[one, two], BLOCK);
+        assert!(noted.is_empty(), "the publication of our write was told as a store: {noted:x?}");
+        assert!(!writable(two), "the view is not guarded once the kernel's write is over");
+        // From here on a store into the bytes we wrote is a store like any other: it faults.
+        // SAFETY: the view, opened by the handler.
+        unsafe { std::ptr::write_volatile((two + 64) as *mut u8, 0x44) };
+        let noted = noted_in(&[one, two], BLOCK);
+        assert!(noted.iter().any(|&(s, e, o)| s <= one && one + BLOCK <= e && o & live::origin::FAULT != 0), "a store into the bytes of a published write was not told: {noted:x?}");
+        // SAFETY: the page, through its first view.
+        let bytes = unsafe { std::slice::from_raw_parts(one as *const u8, BLOCK) };
+        assert!(bytes[64] == 0x44 && bytes[65..192].iter().all(|&b| b == 0x22) && bytes[..64].iter().all(|&b| b == 0x11), "the page does not hold what was written");
+        live_guard(&[(one as u64, BLOCK as u64 | 1 << 63)]);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// C8 step 5, data integrity through an alias: our own write (a kernel read) goes through
+    /// another view of a guarded texture's page. The bytes land, the guards tell nothing (the
+    /// writer reports them, once, and the report reaches the texture's own address); when the
+    /// write is published the view is guarded again, and a store of the title's through it
+    /// afterwards is told at the texture's block. Before: the view opened for the write was
+    /// dropped from the guards' books and stayed writable, so later stores through it were seen
+    /// by nothing.
+    #[test]
+    fn a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported() {
+        let _serial = super::live_serial();
+        let (section, one, two) = two_views(2 * BLOCK);
+        // (What an earlier test left watched at these addresses goes with a batch.)
+        let _ = live_take_written();
+        // SAFETY: both views show the pages, read-write.
+        unsafe { std::ptr::write_bytes(one as *mut u8, 0x55, 2 * BLOCK) };
+        umem::derived::advance(umem::ledger::stream_position());
+        let copy = umem::derived::register(umem::derived::Kind::TextureCopy, &[((one + 0x100) as u64, 0x400)]);
+        let version = |id| {
+            umem::derived::advance(umem::ledger::stream_position());
+            umem::derived::content_version(id)
+        };
+        live_guard(&[(one as u64, 2 * BLOCK as u64)]);
+        let _ = live_take_written();
+        assert!(!writable(two) && !writable(two + BLOCK));
+        // A partial write across the two pages, through the other view.
+        let (at, len) = (two + BLOCK - 0x300, 0x500);
+        let write = kernel_writing(at, len);
+        assert!(writable(two) && writable(two + BLOCK), "the view is not open for the kernel");
+        assert!(guarded(one, one + 2 * BLOCK), "the texture's own blocks were opened for a write through another view");
+        // SAFETY: the view opened for the write.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0x66, len) };
+        write.published(len);
+        assert_eq!(version(copy), Some(0), "a write beside the copy's bytes was reported to it");
+        let noted = noted_in(&[one, two], 2 * BLOCK);
+        assert!(noted.is_empty(), "our own write was told by the guards: {noted:x?}");
+        assert!(!writable(two) && !writable(two + BLOCK), "the view written through is not guarded again");
+        // The bytes, at both views, and nothing beside them.
+        for view in [one, two] {
+            // SAFETY: the pages, read.
+            let bytes = unsafe { std::slice::from_raw_parts(view as *const u8, 2 * BLOCK) };
+            let (from, to) = (BLOCK - 0x300, BLOCK + 0x200);
+            assert!(bytes[from..to].iter().all(|&b| b == 0x66) && bytes[..from].iter().chain(&bytes[to..]).all(|&b| b == 0x55), "the view at {view:#x} does not hold the write, or bytes beside it changed");
+        }
+        // A write over the copy's bytes, through the other view: reported at the copy's address.
+        let write = title_write(two + 0x180, 0x10, By::Copy);
+        // SAFETY: the view opened for the write.
+        unsafe { std::ptr::write_bytes((two + 0x180) as *mut u8, 0x77, 0x10) };
+        write.published(0x10);
+        assert_eq!(version(copy), Some(1), "a write through another view of the copy's page did not reach it");
+        let _ = live_take_written();
+        // A store of the title's through the view, after our write.
+        // SAFETY: the view, opened by the handler.
+        unsafe { std::ptr::write_volatile((two + 0x180) as *mut u8, 0x88) };
+        let noted = noted_in(&[one, two], 2 * BLOCK);
+        assert!(noted.iter().any(|&(s, e, o)| s <= one && one + BLOCK <= e && o & live::origin::OTHER_VIEW != 0), "a store through the view after our write was not told: {noted:x?}");
+        umem::derived::unregister(copy);
+        live_guard(&[(one as u64, 2 * BLOCK as u64 | 1 << 63)]);
+        drop_views(section, &[one, two], 2 * BLOCK);
+    }
+
+    /// C8 step 5, a write into physical pages through a view of the runtime's own (a
+    /// DirectStorage page list, here in part and across two pages): the title's views keep
+    /// their guards, the bytes are reported once at every address that shows the pages, the
+    /// guards tell nothing, and bytes beside the write are untouched.
+    #[test]
+    fn a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view() {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+        let _serial = super::live_serial();
+        let (section, one, two) = two_views(2 * BLOCK);
+        // (What an earlier test left watched at these addresses goes with a batch.)
+        let _ = live_take_written();
+        // SAFETY: both views show the pages, read-write.
+        unsafe { std::ptr::write_bytes(one as *mut u8, 0x12, 2 * BLOCK) };
+        umem::derived::advance(umem::ledger::stream_position());
+        let at_one = umem::derived::register(umem::derived::Kind::TextureCopy, &[((one + BLOCK - 0x80) as u64, 0x100)]);
+        let at_two = umem::derived::register(umem::derived::Kind::TextureCopy, &[((two + BLOCK) as u64, 0x40)]);
+        let beside = umem::derived::register(umem::derived::Kind::TextureCopy, &[((one + 0x1000) as u64, 0x40)]);
+        let version = |id| {
+            umem::derived::advance(umem::ledger::stream_position());
+            umem::derived::content_version(id)
+        };
+        live_guard(&[(one as u64, 2 * BLOCK as u64)]);
+        let _ = live_take_written();
+        static ANNOUNCED: Mutex<Vec<(usize, usize, u8)>> = Mutex::new(Vec::new());
+        fn announced(at: usize, len: usize) {
+            // SAFETY: an address the test's views show, read before the write.
+            let first = unsafe { std::ptr::read_volatile(at as *const u8) };
+            ANNOUNCED.lock().unwrap().push((at, len, first));
+        }
+        ANNOUNCED.lock().unwrap().clear();
+        see_pre_writes(Some(announced));
+        let numbers = view_numbers(section, 2);
+        let (offset, len) = (BLOCK - 0x40, 0x80);
+        let write = title_write_pages(&numbers, offset, len);
+        see_pre_writes(None);
+        // The runtime's own view of the pages.
+        // SAFETY: one more view of the test's section, unmapped below.
+        let own = unsafe { MapViewOfFile(section as *mut _, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize };
+        assert_ne!(own, 0);
+        // SAFETY: the runtime's view.
+        unsafe { std::ptr::write_bytes((own + offset) as *mut u8, 0x34, len) };
+        assert!(guarded(one, one + 2 * BLOCK) && !writable(two) && !writable(two + BLOCK), "a write through the runtime's own view opened the title's views");
+        write.published(len);
+        // SAFETY: mapped above.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: own as *mut _ }) };
+        let seen: Vec<(usize, usize, u8)> = ANNOUNCED.lock().unwrap().clone();
+        for view in [one, two] {
+            assert!(seen.contains(&(view + offset, len, 0x12)), "the view at {view:#x} was not announced before its bytes changed: {seen:x?}");
+            // SAFETY: the pages, read.
+            let bytes = unsafe { std::slice::from_raw_parts(view as *const u8, 2 * BLOCK) };
+            assert!(bytes[offset..offset + len].iter().all(|&b| b == 0x34) && bytes[..offset].iter().chain(&bytes[offset + len..]).all(|&b| b == 0x12), "the view at {view:#x} does not hold the write, or bytes beside it changed");
+        }
+        assert_eq!((version(at_one), version(at_two), version(beside)), (Some(1), Some(1), Some(0)), "the write was not reported once to the copies made from its bytes, through each view");
+        assert!(guarded(one, one + 2 * BLOCK) && !writable(two), "the guards went with the publication");
+        let noted = noted_in(&[one, two], 2 * BLOCK);
+        assert!(noted.is_empty(), "a write by page number was told by the guards as a store: {noted:x?}");
+        for id in [at_one, at_two, beside] {
+            umem::derived::unregister(id);
+        }
+        live_guard(&[(one as u64, 2 * BLOCK as u64 | 1 << 63)]);
+        drop_views(section, &[one, two], 2 * BLOCK);
     }
 
     /// A write of the runtime's own, told at one view of the pages
@@ -3319,28 +3415,6 @@ mod tests {
         assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
         assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
         drop_views(section, &[one, two], SIZE);
-    }
-
-    /// C8 step 3: a synchronisation mark is a fact of the physical page: a write through another
-    /// view of a page whose copy is GPU-written is synchronised as one through the marked view is,
-    /// and an early mark on one view is taken by a write through another.
-    #[test]
-    fn every_view_of_a_marked_page_is_synchronised() {
-        let _serial = super::live_serial();
-        const SYNC: u64 = 1 << 62;
-        const UNGUARD: u64 = 1 << 63;
-        let (section, one, two) = two_views(BLOCK);
-        assert!(!live::page_synced_for_test(two / BLOCK));
-        live_guard(&[(one as u64, BLOCK as u64 | SYNC)]);
-        assert!(live::page_synced_for_test(one / BLOCK));
-        assert!(live::page_synced_for_test(two / BLOCK), "the other view of a marked page is not synchronised");
-        live_guard(&[(one as u64, BLOCK as u64 | SYNC | UNGUARD)]);
-        assert!(!live::page_synced_for_test(two / BLOCK));
-        sync_early(one, BLOCK, 5);
-        assert!(live::take_early_for_test(two / BLOCK), "an early mark on one view does not synchronise a write through another");
-        early_acknowledged(6);
-        assert!(!live::sync_early_marked(one / BLOCK));
-        drop_views(section, &[one, two], BLOCK);
     }
 
     /// C8 (vk224): the fingerprint of a page a view cannot read (a GPU-only view has no CPU mapping)
@@ -3807,7 +3881,7 @@ mod many_askers_tests {
             &|| super::title_memory_remapped(at, PAGE),
             // SAFETY: the view.
             &|| unsafe { ((at + 8) as *mut u8).write_volatile(1) },
-            &|| super::writing(at, 1),
+            &|| super::prewrite::writing(at, 1),
             // (Told again, as of a view mapped there next: it is read-only.)
             &|| {
                 super::title_memory_unmapping(at, PAGE);

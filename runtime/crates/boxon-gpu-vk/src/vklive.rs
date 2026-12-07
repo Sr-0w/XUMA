@@ -530,34 +530,54 @@ fn refused(i: usize, why: &'static str, at: usize, len: usize) {
     }
 }
 
-/// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md): this thread is about to store
-/// into title memory `[at, at + len)`, which texture copies the GPU writes are made from. A `SYNC`
-/// event goes to the renderer behind everything sent so far, and the thread waits until the
-/// renderer has written the copies that are ahead of their title memory back into it and the GPU
-/// has run that. Then the store lands over what the GPU wrote, as on the console. False: not
-/// synchronised (no renderer, the renderer stopped, or this thread is already inside a
-/// synchronisation); the store goes on and the guards' report says what the renderer can do with it.
-pub(crate) fn sync_access(at: usize, len: usize) -> bool {
+/// What a `SYNC` event says (vkback cpusync.rs `what`: one layout, written here and read there).
+const SYNC_STORE: u64 = 0;
+const SYNC_WRITE: u64 = 1;
+const SYNC_PUBLISHED: u64 = 2;
+
+/// The payload of a `SYNC` event (vkback cpusync.rs `parse`): token, what, then one (page
+/// number, offset << 32 | length) pair per page.
+fn sync_payload(token: u64, what: u64, pages: &[umem::pagesync::Owed]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(16 + 16 * pages.len());
+    p.extend_from_slice(&token.to_le_bytes());
+    p.extend_from_slice(&what.to_le_bytes());
+    for o in pages {
+        p.extend_from_slice(&o.number.to_le_bytes());
+        p.extend_from_slice(&(u64::from(o.offset) << 32 | u64::from(o.len)).to_le_bytes());
+    }
+    p
+}
+
+/// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md; the pre-write entry's first step,
+/// watch/prewrite.rs): this thread is about to write the physical pages `pages` (ledger numbers,
+/// with the bytes of each), which texture copies the GPU writes are made from. A `SYNC` event
+/// goes to the renderer behind everything sent so far, and the thread waits until the renderer
+/// has written the copies that are ahead of their title memory back into it and the GPU has run
+/// that. Then the write lands over what the GPU wrote, as on the console. `write`: the writer
+/// reports its own bytes and tells when it has ([`write_published`] with the token returned).
+/// `None`: not synchronised (no renderer, the renderer stopped, or this thread is one the
+/// renderer waits on or is already inside a synchronisation); the write goes on, and its report
+/// says what the renderer can do with it (a copy still ahead then is the rule-32 error of a
+/// write that cannot be ordered).
+pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], write: bool) -> Option<u64> {
     thread_local! {
         static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    let Some(c) = client() else { return false };
+    let c = client()?;
+    let (at, len) = pages.first().map_or((0, 0), |p| (p.number as usize, p.len as usize));
     // A thread the renderer waits on never waits for the renderer.
     if umem::runtime_thread::is() {
-        refused(2, "a thread the renderer waits on", at, len);
-        return false;
+        refused(2, "a thread the renderer waits on (page number, bytes)", at, len);
+        return None;
     }
     if INSIDE.with(|i| i.replace(true)) {
-        refused(3, "the thread is inside a synchronisation already", at, len);
-        return false;
+        refused(3, "the thread is inside a synchronisation already (page number, bytes)", at, len);
+        return None;
     }
     static TOKEN: AtomicU64 = AtomicU64::new(0);
     let token = TOKEN.fetch_add(1, Relaxed) + 1;
     let began = std::time::Instant::now();
-    let mut payload = [0u8; 24];
-    payload[..8].copy_from_slice(&(at as u64).to_le_bytes());
-    payload[8..16].copy_from_slice(&(len as u64).to_le_bytes());
-    payload[16..].copy_from_slice(&token.to_le_bytes());
+    let payload = sync_payload(token, if write { SYNC_WRITE } else { SYNC_STORE }, pages);
     // In the stream's order, and with the unix side before this thread waits.
     let position = crate::record::stream_position();
     crate::record::sync_event(&payload);
@@ -567,15 +587,23 @@ pub(crate) fn sync_access(at: usize, len: usize) -> bool {
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_SYNC, (&raw mut call).cast()) };
     INSIDE.with(|i| i.set(false));
     if st == 0 && call.ret == 0 {
-        // The renderer passed every Execute before this event and published its marks (C8 step 4).
-        crate::watch::early_acknowledged(position);
+        // The renderer passed every Execute before this event and set its marks (C8 step 4).
+        umem::pagesync::acknowledged(position);
     }
     let n = SYNCS[0].fetch_add(1, Relaxed) + 1;
     let ns = SYNCS[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed) + began.elapsed().as_nanos() as u64;
     if n.is_power_of_two() && n >= 64 {
-        tracing::info!(n, mean_us = ns / n / 1000, "stores into the memory of GPU-written copies that waited for the copies' write-back");
+        tracing::info!(n, mean_us = ns / n / 1000, "writes into the memory of GPU-written copies that waited for the copies' write-back");
     }
-    st == 0 && call.ret == 0
+    (st == 0 && call.ret == 0).then_some(token)
+}
+
+/// The pre-write entry's last step for a writer that reports its own bytes: the write that was
+/// synchronised with `token` is published. In the stream's order behind its report; nobody waits.
+pub(crate) fn write_published(token: u64) {
+    if client().is_some() {
+        crate::record::sync_event(&sync_payload(token, SYNC_PUBLISHED, &[]));
+    }
 }
 
 /// Whether the unix side is there (vkback live runs the title's GPU work).

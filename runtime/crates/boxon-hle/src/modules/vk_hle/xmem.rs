@@ -1122,13 +1122,6 @@ pub(crate) fn c0_check() {
     super::umem::c0_check(4096);
 }
 
-/// See [`pages_written`].
-pub(crate) fn stream_notice() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| boxon_core::env::enabled_unless_zero("BOXON_STREAM_NOTICE"));
-    *ON
-}
-
 /// The views, changed by the title's mapping calls; held for as long as
 /// those take (the host maps, commits and unmaps under it).
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
@@ -1614,38 +1607,13 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
-/// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
-/// memory, through a view of our own: the GPU side is told where the title
-/// sees them, so that what it copied there before they arrived (a texture
-/// uploaded when its view was written holds whatever the pages held then)
-/// is copied again. Call when the bytes are there.
-/// `BOXON_STREAM_NOTICE=0`: not told; what is then done is
-/// `BOXON_PAGE_WRITES`' to say (`boxon_gpu_vk::title_memory_written`).
-/// C8 step 2: our own write into `len` bytes of physical `pages` from `offset` is about to be
-/// made: synchronised before the bytes change, at every title address that shows those pages
-/// (`boxon_gpu_vk::about_to_write`). The notice after them is [`pages_written`], which never
-/// synchronises (a write-back then would land over the bytes: 0058feec).
-pub(crate) fn pages_about_to_write(pages: &[usize], offset: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    for (at, bytes) in shown_at(pages, offset, len) {
-        boxon_gpu_vk::about_to_write(at, bytes);
-    }
-}
-
-pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let shown = super::dstorage::stream_log::timed(super::dstorage::stream_log::Stage::Look, || shown_at(pages, offset, len));
-    for (at, bytes) in shown {
-        if stream_notice() {
-            boxon_gpu_vk::kernel_will_write(at, bytes);
-        } else {
-            boxon_gpu_vk::title_memory_written(at, bytes, true);
-        }
-    }
+/// Our own write into `len` bytes of physical `pages` from `offset` is about to be made through a
+/// view of the runtime's own (a DirectStorage page list, whole or in part): the one pre-write
+/// entry (C8 step 5, boxon-gpu-vk watch/prewrite.rs), which synchronises by page before the
+/// bytes change. What it returns is published by the writer when the bytes are there.
+pub(crate) fn pages_write(pages: &[usize], offset: usize, len: usize) -> boxon_gpu_vk::TitleWrite {
+    let numbers: Vec<u64> = pages.iter().map(|&p| p as u64).collect();
+    boxon_gpu_vk::title_write_pages(&numbers, offset, len)
 }
 
 /// What the title's mapping calls cost since the last asking, for the
@@ -3061,9 +3029,10 @@ pub(crate) fn gpu_only_touched(at: usize, len: usize) -> bool {
 /// window where the address shows a GPU-only pool view ([`gpu_only_space`], nothing mapped for the
 /// CPU), in place elsewhere. False if a GPU-only address shows no page (nothing written there).
 pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
-    // C8 step 5: the pre-write entry first (synchronised by page at every view, guards opened):
-    // before the bytes change, whatever the path they take below.
-    boxon_gpu_vk::about_to_write(at, data.len());
+    // C8 step 5: the one pre-write entry first (synchronised by page, guards opened), before the
+    // bytes change, whatever the path they take below; published when they are there (the bytes
+    // reported to the derived registry: an emulated GPU write is a write like any other, C8.2).
+    let write = boxon_gpu_vk::title_write(at, data.len(), boxon_gpu_vk::TitleWriteBy::Copy);
     let mut done = 0;
     let mut ok = true;
     while done < data.len() {
@@ -3089,6 +3058,7 @@ pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
         }
         done += n;
     }
+    write.published(data.len());
     ok
 }
 
@@ -4242,7 +4212,7 @@ mod tests {
                             let looked = began.elapsed();
                             window.bytes().fill(t as u8);
                             let began = Instant::now();
-                            pages_written(page, 0, PAGE);
+                            pages_write(page, 0, PAGE).published(PAGE);
                             let took = (looked + began.elapsed()).as_nanos() as u64;
                             waited.fetch_add(took, Ordering::Relaxed);
                             worst.fetch_max(took, Ordering::Relaxed);
