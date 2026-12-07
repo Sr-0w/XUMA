@@ -1786,7 +1786,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     for &block in blocks {
         // C8 step 6: a block opened by a mapping change is not a store; fingerprinted before it is
         // writable, guarded again with the next batch (`live::opened_by_mapping`).
-        let mapping = live::opened_by_mapping(block);
+        let mapping = live::opened_without_store(block);
         let mut old = 0;
         // SAFETY: a block we made read-only (a GPU-only one was never protected: nothing to give back).
         unsafe {
@@ -1822,7 +1822,7 @@ pub fn writing(at: usize, len: usize) {
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let mut g = guards_timed();
-        let opened = with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len)));
+        let opened = live::with_own_write(at, len, || with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len))));
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -1862,7 +1862,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
-        with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len)));
+        live::with_own_write(at, len, || with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len))));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -2644,6 +2644,42 @@ mod tests {
         assert!(guarded(p, q + BLOCK), "a block a mapping change opened is not guarded again with the next batch");
         assert!(!noted.iter().any(|&(s, e, _)| s <= p && p + BLOCK <= e), "a mapping change was told as a write: {noted:x?}");
         assert!(noted.iter().any(|&(s, e, o)| s <= q && q + BLOCK <= e && o & live::origin::UNWATCHED != 0), "a store into a block a mapping change opened was not told: {noted:x?}");
+        live_guard(&[(p as u64, 2 * BLOCK as u64 | 1 << 63)]);
+        title_memory_freed(p, 2 * BLOCK);
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// C8 (vk225): a guarded block opened for our own write (a kernel read) is not told as written
+    /// by the guards (the writer reports its bytes exactly, at their position); a store of another
+    /// thread elsewhere in the block while it is open is told.
+    #[test]
+    fn a_block_opened_for_our_own_write_is_told_only_for_stores_outside_it() {
+        let _serial = super::live_serial();
+        // SAFETY: a fresh allocation of two blocks, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let q = p + BLOCK;
+        live_guard(&[(p as u64, 2 * BLOCK as u64)]);
+        let _ = live_take_written();
+        // Our write fills [p + 64, p + 4096): the kernel's bytes, reported by the writer.
+        let w = kernel_writing(p + 64, 4096 - 64);
+        // SAFETY: our own memory, opened for the write.
+        unsafe { std::ptr::write_bytes((p + 64) as *mut u8, 0xab, 4096 - 64) };
+        drop(w);
+        let noted = live_take_written();
+        assert!(!noted.iter().any(|&(s, e, _)| s <= p && p + BLOCK <= e), "our own write was told as a store by the guards: {noted:x?}");
+        assert!(guarded(p, p + BLOCK), "the block opened for our write is not guarded again");
+        // Again, with a store of another thread outside the range while the block is open.
+        let w = kernel_writing(q + 64, 1024);
+        // SAFETY: as above.
+        unsafe {
+            std::ptr::write_bytes((q + 64) as *mut u8, 0xcd, 1024);
+            std::ptr::write_volatile((q + 0x8000) as *mut u32, 0x51);
+        }
+        drop(w);
+        let noted = live_take_written();
+        assert!(noted.iter().any(|&(s, e, o)| s <= q && q + BLOCK <= e && o & live::origin::UNWATCHED != 0), "a store beside our own write was not told: {noted:x?}");
         live_guard(&[(p as u64, 2 * BLOCK as u64 | 1 << 63)]);
         title_memory_freed(p, 2 * BLOCK);
         // SAFETY: allocated above.

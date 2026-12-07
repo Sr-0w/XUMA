@@ -132,9 +132,9 @@ pub(super) fn mapped_now(at: usize, len: usize) {
         l.fresh_put_off.insert(b, page_print(b));
     }
     drop(l);
-    for (b, print) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+    for (b, print, ex) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
         if print.is_none() && (first..last).contains(b) {
-            *print = page_print(*b);
+            *print = page_print_ex(*b, *ex);
         }
     }
 }
@@ -318,15 +318,46 @@ pub(super) fn fault_opened(_dropped: ()) {
 /// not a store (C8, step 6: a mapping fact is no write note), guarded again with the next batch and
 /// told as written only if their bytes changed meanwhile ([`live_take_written`]). Its own lock, as
 /// `LIVE_WRITTEN`'s: taken under the guards' lock, never with [`LIVE`].
-static LIVE_UNWATCHED: Mutex<Vec<(usize, Option<u64>)>> = Mutex::new(Vec::new());
+/// Entries: (block, fingerprint, the block-relative byte span left out of it).
+static LIVE_UNWATCHED: Mutex<Vec<(usize, Option<u64>, (usize, usize))>> = Mutex::new(Vec::new());
 
-/// `unguard` is about to open `block` for a mapping change: its fingerprint, before it is writable.
-pub(super) fn opened_by_mapping(block: usize) -> bool {
-    if ORIGIN.with(std::cell::Cell::get) != origin::MAPPING || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+std::thread_local! {
+    /// The range our own write (a kernel read, DirectStorage's copy) is about to fill: its bytes are
+    /// reported exactly by the writer, at their position (C8.2), not by the guards.
+    static OWN_WRITE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Runs `f` (which opens blocks for our own write of `[at, at + len)`) with that range known.
+pub(crate) fn with_own_write<R>(at: usize, len: usize, f: impl FnOnce() -> R) -> R {
+    let before = OWN_WRITE.with(|c| c.replace((at, at.saturating_add(len))));
+    let r = f();
+    OWN_WRITE.with(|c| c.set(before));
+    r
+}
+
+/// `unguard` is about to open `block` with no store seen (C8 step 6): for a mapping change, or for
+/// our own write, whose bytes its writer reports exactly (vk225: every remaining C8 error was a
+/// kernel read's open told late as a page note over a copy the GPU wrote after the read). The
+/// block's fingerprint now, before it is writable (for our own write, without the bytes it fills),
+/// and it is guarded again with the next batch and told as written only if those bytes changed
+/// meanwhile: a store of another thread through the opened block.
+pub(super) fn opened_without_store(block: usize) -> bool {
+    let o = ORIGIN.with(std::cell::Cell::get);
+    if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) || !(o == origin::MAPPING || o == origin::KERNEL) {
         return false;
     }
-    let print = page_print(block);
-    LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).push((block, print));
+    let ex = if o == origin::KERNEL {
+        let (s, e) = OWN_WRITE.with(std::cell::Cell::get);
+        if s >= e {
+            return false;
+        }
+        let (lo, hi) = (block * BLOCK, (block + 1) * BLOCK);
+        (s.clamp(lo, hi) - lo, e.clamp(lo, hi) - lo)
+    } else {
+        (0, 0)
+    };
+    let print = page_print_ex(block, ex);
+    LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).push((block, print, ex));
     true
 }
 
@@ -345,9 +376,9 @@ pub(super) fn remapping_done() {
         }
     }
     drop(l);
-    for (b, print) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+    for (b, print, ex) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
         if print.is_none() {
-            *print = page_print(*b);
+            *print = page_print_ex(*b, *ex);
         }
     }
 }
@@ -359,6 +390,11 @@ pub(crate) static PUT_OFF_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// For the blocks whose first guarding was put off: equal before and after means no store landed
 /// in between.
 fn block_print(block: usize) -> Option<u64> {
+    block_print_ex(block, (0, 0))
+}
+
+/// `block_print` without the block-relative bytes `[ex.0, ex.1)`.
+fn block_print_ex(block: usize, ex: (usize, usize)) -> Option<u64> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
     let mut at = start;
@@ -373,6 +409,9 @@ fn block_print(block: usize) -> Option<u64> {
     }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for w in (start..end).step_by(8) {
+        if (ex.0..ex.1).contains(&(w - start)) {
+            continue;
+        }
         // SAFETY: committed, readable memory (checked above); a read races no write of ours.
         let v = unsafe { std::ptr::read_volatile(w as *const u64) };
         h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
@@ -384,7 +423,12 @@ fn block_print(block: usize) -> Option<u64> {
 /// can read (vk224: 28 C8 errors were blocks of a GPU-only view, which has no CPU mapping, told as
 /// written for want of a fingerprint; a store reaches such a page only through a CPU view).
 fn page_print(block: usize) -> Option<u64> {
-    block_print(block).or_else(|| same_page(block).into_iter().find_map(block_print))
+    page_print_ex(block, (0, 0))
+}
+
+/// `page_print` without the block-relative bytes `[ex.0, ex.1)` (the same offsets at every view).
+fn page_print_ex(block: usize, ex: (usize, usize)) -> Option<u64> {
+    block_print_ex(block, ex).or_else(|| same_page(block).into_iter().find_map(|b| block_print_ex(b, ex)))
 }
 
 /// Notes `[at, at + len)` written, for vkback.
@@ -661,13 +705,13 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     // the bytes, a store after it faults.
     let put_off = if reading.is_some() { std::mem::take(&mut l.fresh_put_off) } else { BTreeMap::new() };
     // Blocks opened by mapping changes: guarded again (when vkback still wants them), looked at after.
-    let unwatched: Vec<(usize, Option<u64>)> = std::mem::take(&mut *LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()));
-    let unwatched: Vec<(usize, Option<u64>)> = unwatched.into_iter().filter(|(b, _)| l.blocks.contains_key(b)).collect();
+    let unwatched: Vec<(usize, Option<u64>, (usize, usize))> = std::mem::take(&mut *LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    let unwatched: Vec<(usize, Option<u64>, (usize, usize))> = unwatched.into_iter().filter(|(b, _, _)| l.blocks.contains_key(b)).collect();
     if reading.is_none() {
         // A remapping is under way: next batch.
         LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).extend(unwatched.iter().copied());
     }
-    want.extend(unwatched.iter().map(|&(b, _)| b));
+    want.extend(unwatched.iter().map(|&(b, _, _)| b));
     let mut through_other_views = vec![];
     for &(s, e, o) in &merged {
         want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
@@ -695,11 +739,11 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         merged.extend(changed.into_iter().map(|(b, unknown)| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF | if unknown { origin::UNKNOWN } else { 0 })));
         // (A block unreadable now is not mapped: no store can have landed; its next mapping is an
         // identity change the ledger tells. Readable now but not then: unknown, told.)
-        let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before)| match (before, page_print(b)) {
+        let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before, ex)| match (before, page_print_ex(b, ex)) {
             (_, None) => false,
             (Some(x), Some(y)) => x != y,
             (None, Some(_)) => true,
-        }).map(|(b, _)| b).collect();
+        }).map(|(b, _, _)| b).collect();
         merged.extend(moved.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNWATCHED)));
     } else {
         // A remapping is under way: protecting now could outlive its note; next batch.

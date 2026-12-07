@@ -309,23 +309,23 @@ accesses stay explicit rule-32; the physical-page ledger is the source of truth;
 before performance. Audit instrumentation (`XUMA_C8_TRACE`, origin masks) stays until validated.
 
 Checklist (in order):
-1. [ ] Baseline: origin bit mask in every WRITTEN note (top 16 bits of the address,
+1. [x] Baseline (vk219-vk222: origin masks, all errors counted by origin, refusals 0): origin bit mask in every WRITTEN note (top 16 bits of the address,
    boxon-gpu-vk watch/live.rs `origin`), PE-side refusals (`SYNCS[2]`) exposed, instrumented run:
    the real distribution of C8 origins. (STRICT aborts at the first rule-32: the distribution is
    taken non-STRICT, then STRICT confirms the first one.)
-2. [ ] DirectStorage silent corruption of 0058feec: synchronisation before destination bytes
+2. [~] DirectStorage silent corruption of 0058feec (fixed: `writing()` never synchronises; `about_to_write` before the bytes; page-list destinations and the integrity tests still to do): synchronisation before destination bytes
    change, never after (`writing()` no longer synchronises; DS calls it after `write_title`).
    Deterministic data-integrity tests: page-list destinations, partial writes, aliases, pages
    holding newer GPU data; byte contents checked.
-3. [ ] Synchronisation owned by the physical-page ledger: marks keyed by page, every alias of a
+3. [~] Synchronisation owned by the physical-page ledger (decided through every view of the page, `same_page`; fingerprints of the page, `page_print`; keyed by views of sections today, the ledger key still to do): marks keyed by page, every alias of a
    page gets the same guarantee; `sync_cpu_access` resolves copies through page views.
-4. [ ] Protection lifetime: early mark at the Execute, kept until the renderer acknowledges that
+4. [x] Protection lifetime (65fb0ad7: marks at the Execute with its position, cleared by an acknowledgement of a later one; kernel + other view 39 -> 19): early mark at the Execute, kept until the renderer acknowledges that
    execution position; marks carry a generation/position so an older acknowledgement cannot clear
    a newer protection.
-5. [ ] One CPU write path: a single pre-write entry point with four steps kept apart (intent and
+5. [~] One CPU write path (`about_to_write` for DirectStorage; the single entry for every writer still to do): a single pre-write entry point with four steps kept apart (intent and
    synchronisation; authorisation; the modification; publication), no new GPU write able to break
    the guarantee between authorisation and completion.
-6. [ ] Mapping events are not writes: remap, split, cover, reopen produce no store notification;
+6. [~] Mapping events are not writes (mapping opens fingerprinted and rearmed, put-off blocks fingerprinted; uncovered views still notes): remap, split, cover, reopen produce no store notification;
    affected resources resolved through physical pages and their views.
 7. [ ] Validation: alias stores, concurrent CPU/GPU access, partial writes, remapping, protection
    lifetime, DirectStorage, overlapping execution generations; then repeated STRICT runs.
