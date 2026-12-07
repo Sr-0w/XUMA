@@ -45,12 +45,27 @@ pub struct BufHeap {
     host: bool,
     block: u64,
     blocks: Vec<Option<Block>>,
+    /// Whether `alloc` may make a block of memory of its own when none has room. False for a heap
+    /// whose blocks are arena pieces given by its owner ahead of the allocation (the RT structure
+    /// store: `VulkanBackend::hwrt_provision_for`, through the budget's reclaimer): memory of its
+    /// own would pass the budget's limit without the reclaimer (vk239: a compacted structure of
+    /// 20.4 MiB above the 16 MiB blocks, rule-32 overruns at the VRAM limit).
+    grows: bool,
 }
+
+/// `BufHeap::alloc` of a heap that does not grow found no room: the owner provisions and asks again.
+pub const NO_ROOM: &str = "bufheap: no block has room (the owner provisions first)";
 
 impl BufHeap {
     /// `block`: bytes of a block; an object larger than half a block gets a block of its own size.
     pub fn new(account: umem::budget::Account, usage: vk::BufferUsageFlags, host: bool, block: u64) -> BufHeap {
-        BufHeap { account, usage, host, block, blocks: vec![] }
+        BufHeap { account, usage, host, block, blocks: vec![], grows: true }
+    }
+
+    /// A heap that holds only the blocks its owner gives it (`add_piece`), never memory of its own.
+    pub fn provisioned(mut self) -> BufHeap {
+        self.grows = false;
+        self
     }
 
     /// A range of `size` bytes aligned to `align` (a power of two).
@@ -67,6 +82,9 @@ impl BufHeap {
                 b.used += size;
                 return Ok(sub(&b.buf, i as u32, off, size));
             }
+        }
+        if !self.grows {
+            return Err(NO_ROOM.to_string());
         }
         let cap = if size <= self.block / 2 { self.block } else { size.next_multiple_of(align) };
         let buf = d.buffer(self.account, cap, self.usage, self.host)?;

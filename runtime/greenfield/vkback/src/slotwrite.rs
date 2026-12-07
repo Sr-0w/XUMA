@@ -428,7 +428,11 @@ impl VulkanBackend {
                     // C9.3 (audit P1-B): a view of another description placed where the GPU writes a
                     // texture: made from title memory, it would not see the texture's bytes.
                     if let Some(&target) = self.targets_at.get(&address) {
-                        self.fail("C9: a placed view of another description over a texture the GPU writes (it would read title memory, not the texture)", || format!("view {id:#x} at {address:#x}, texture {target:#x}"));
+                        // Both descriptions, to tell the title's aliasing of a placed heap from a
+                        // stale record (dimension, size, levels, format, flags).
+                        let d = |r: &ResourceDesc| format!("dim {} {}x{}x{} mips {} fmt {} flags {:#x}", r.dimension, r.width, r.height, r.depth_or_array, r.mips, r.format, r.flags);
+                        let (view, tex) = (rd.as_ref().map(d).unwrap_or_default(), self.images.get(&target).map(|i| d(&i.desc)).unwrap_or_else(|| "no image".into()));
+                        self.fail("C9: a placed view of another description over a texture the GPU writes (it would read title memory, not the texture)", || format!("view {id:#x} at {address:#x} ({view}), texture {target:#x} ({tex})"));
                     }
                 }
                 let id = alias.unwrap_or(id);
