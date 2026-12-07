@@ -5157,6 +5157,13 @@ impl<'a> Lower<'a> {
                 break;
             }
         }
+        // G2: what the loop leaves in the register, proven to change nothing the program does
+        // ([`Self::unobservable_past_loop`]: a forward dependence closure over the SSA form, through
+        // every instruction and join past the exit, none reaching memory, an export, EXEC, a branch
+        // or another lifted loop). Then no lanes is as good as any value: given.
+        if self.unobservable_past_loop(phi.value, loop_blocks).is_ok() {
+            return Ok(Some(Bool::FALSE));
+        }
         for (bb, blk) in p.blocks.iter().enumerate() {
             if loop_blocks.contains(&bb) || self.rq.skipped_blocks.contains(&bb) {
                 continue;
@@ -5173,12 +5180,62 @@ impl<'a> Lower<'a> {
                         }
                     }
                     eprintln!("   query header B{} entry {:?} active {:?}", query.header, query.entry_preds, query.active_mask);
+                    eprintln!("   dependence past the loop: {:?}", self.unobservable_past_loop(phi.value, loop_blocks));
                     self.debug_dump();
                 }
                 return Err("a lane mask a lifted query's loop made, read after it");
             }
         }
         Ok(Some(Bool::FALSE))
+    }
+
+    /// Whether the value `start` (what a lifted loop leaves in a register at its exit) can change
+    /// anything the program does past the loop. A forward dependence closure over the SSA form
+    /// (each value is one definition: the reaching definitions are explicit), to a fixed point:
+    /// a join that takes a dependent value is dependent; an instruction that reads one makes
+    /// every value it writes dependent (SCC, VCC and EXEC included: implicit operands are in
+    /// `reads`/`writes`). `Err` names the first dependent read that is observable or not
+    /// modelled: any memory access (stores, atomics, and loads too: a dependent address could
+    /// fault), an export or message, a write of EXEC, a branch, an instruction of a lifted loop
+    /// (its blocks are replaced by the query, whose inputs they would feed). `Ok`: no value the
+    /// program can observe depends on it, on any path, so the lift may give any value there.
+    fn unobservable_past_loop(&self, start: Value, loop_blocks: &HashSet<usize>) -> Result<(), String> {
+        let p = self.x.p;
+        let mut dep: HashSet<Value> = HashSet::from([start]);
+        let observable = |inst: &Inst| -> bool {
+            let n = inst.name();
+            let mem = ["buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_", "gds_", "s_load_", "s_buffer_", "s_store_", "s_atomic_", "s_scratch_", "exp", "s_sendmsg", "s_cbranch", "s_setpc", "s_swappc", "s_getpc", "s_call", "s_trap", "s_rfe", "s_dcache", "s_icache", "s_memtime", "s_memrealtime"];
+            mem.iter().any(|m| n.starts_with(m)) || inst.writes.iter().any(|(r, _)| matches!(r, Reg::S(c) if *c == EXEC || *c == EXEC + 1))
+        };
+        loop {
+            let mut grew = false;
+            for (bb, blk) in p.blocks.iter().enumerate() {
+                let replaced = loop_blocks.contains(&bb) || self.rq.skipped_blocks.contains(&bb);
+                for ph in &blk.phis {
+                    if !dep.contains(&ph.value) && ph.args.iter().any(|a| dep.contains(a)) {
+                        if replaced {
+                            return Err(format!("B{bb}: a join of a lifted loop takes it"));
+                        }
+                        dep.insert(ph.value);
+                        grew = true;
+                    }
+                }
+                for inst in &blk.insts {
+                    if !inst.reads.iter().any(|(_, v)| dep.contains(v)) {
+                        continue;
+                    }
+                    if replaced || observable(inst) {
+                        return Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), if replaced { " (a lifted loop's block)" } else { "" }));
+                    }
+                    for &(_, w) in &inst.writes {
+                        grew |= dep.insert(w);
+                    }
+                }
+            }
+            if !grew {
+                return Ok(());
+            }
+        }
     }
 
     /// Diagnostics: the atoms of `b` made in `blocks`.
