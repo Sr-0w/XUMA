@@ -1,13 +1,48 @@
 # Vulkan backend: state (read first after a compaction)
 
-**2026-12-07 night (latest): G1 done offline** (g1-legacy-multiply.md): the console's legacy
-multiply and multiply-add are the hardware's own instruction (`rdna::DX9_MUL`, the idiom AMD's
-compiler recognises; the factors' abs/neg on the sign bit so every modifier combination is one
-VOP3 instruction, bit-exact, probe `vk-idiomprobe`); -17.9 % driver instructions on the 44
-heaviest compute programs (time-weighted -16.0 %). In-game measure with pass B and G2, one bake.
-Next: G2 (the 35 software traversal loops of 10 programs: 27 a lane mask the walk made read after
-it, 8 an unrecognised live-out; then the title's builder), coordinated with Fable's pass B
-(lower.rs).
+**2026-12-08 (later): pass B, second branch (`xuma/pass-b2`, worktree wt-passb2, not merged, not
+run in the game).** Details: [pass-b.md](pass-b.md) "Second branch" and "Runs to make after the
+second branch".
+* **Item 1 done**: constant buffer views named whole in their record are read by address, bounded
+  by the record's size, in every access path (scalar from a table, scalar from a picked view,
+  per-lane arrays; any descriptor source). vkshader `lower.rs` `constant_dwords`,
+  `source_record`, `title_slot`. Test on the Vulkan test host with records in title memory.
+* **Item 4, part**: the use bit per entry is the material tracker's mark, now emitted with direct
+  descriptors (`shader::use_marks`) and taken once per present (vkback `entryuse.rs`; line "pass
+  B use marks" every 300 presents). **The budget does not act on it**: a mark is after the fact,
+  so an image evicted as idle and used again is read null for at least a frame, which the slot
+  path never shows. To decide on the run's counts ("read with a null descriptor", "unmarked for
+  120 presents"). Depth twins and write-backs are not re-keyed (they need the store reflection
+  at the call; with the skip they still run on the in-list reads).
+* **Item 2 not built** (placed buffers by address): designed against the code in pass-b.md (one
+  by-address form through `root_memory` for every raw or structured buffer access, sizes by
+  host index and a shape table in t255, typed views kept on descriptors). It changes every
+  buffer access form at once and needs the test host to carry sizes and shapes first.
+* **So the audit's acceptance is still out of reach**: the host still writes constant and placed
+  slots (the PE-side filter comes with item 2); what the next direct runs can show is the
+  picture, the rule-32 inventory, the device loss or its report, and the use counts.
+* vk244's crash in `vkQueueSubmit` (the pass-b merge was in that build): nothing in those commits
+  hands a submission a command buffer, a semaphore or an object; with direct mode and
+  `XUMA_C9_EVIDENCE` off the completion hook returns at once, the entry retries and slot changes
+  are direct mode's. C3 changes when the reserve's search runs, not what it evicts; if a change
+  of the sets were missed the eviction would move to the reclaimer at the limit (the memory
+  line's "at the limit N times", "reserve searches at presents N, left out M"), and an arena
+  piece count out of step says "arena: a piece given back to a block that counts none taken"
+  (rule 32c). Both are in the run's log if they happened.
+* Offline, before the merge of G1 (private `translate-dir`, the store's 25,889 containers,
+  `BOXON_HW_RT=1`): without direct mode 25,694 translated, 195 refused, and **every one of the
+  25,694 translations is byte-identical to the merged first branch's** (the two commits change
+  nothing without `BOXON_DIRECT_DESC=1`); with it 25,694 translated, the same 195 refused. Driver
+  compiles (private `vk-xlcost`, a copy of the probe): 60 direct compute translations compile on
+  the RX 7800 XT; the tool then dies (segmentation fault) at the same program on the direct and
+  on the classic translations alike: not followed up, not direct mode's.
+* After the merges of vulkan/xmem-windows (G1 942f9ab9, G2 9de58f8b), same tool and store: 25,694
+  translated and 195 refused without direct mode, the same with it, identical failure lists (the
+  translations themselves are G1's and G2's from here: not compared byte for byte any more).
+* Suites before the merge: boxon-vkshader 371 passed, vkback 261 (policy and `memory_contracts`
+  on the RX 7800 XT included), umem 160, frame 19, boxon-gpu-vk `--features vklive --lib` 147,
+  boxon-hle 175; 0 failed. After the merges of vulkan/xmem-windows
+  (G1 942f9ab9, G2 9de58f8b): the same counts, 0 failed.
 
 **2026-12-08: pass B prerequisites, direct mode's audit, and the reserve scan (branch
 `xuma/pass-b`, worktree wt-passb, not merged, not run in the game).** From

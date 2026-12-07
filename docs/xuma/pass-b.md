@@ -242,11 +242,106 @@ picture and a STRICT run can validate, and 2 alone touches every buffer access f
   shaders** (as `BOXON_PAGE_USAGE` does per page), with the entries' lifetime for resources: the
   use measured on the GPU, not the draws' reflection.
 
+### Second branch (2026-12-08, `xuma/pass-b2`, not run in the game)
+Paths relative to `runtime/greenfield/`.
+
+**Item 1, done: constant buffer views by address in every access path.** One helper
+(`vkshader/src/emit/lower.rs` `constant_dwords`) serves the three places a constant buffer view
+is read through a heap descriptor: the scalar load from a table (`smem`), the scalar load from a
+view the program picks from the heap (the arm the stride table sends to a constant buffer), and
+the per-lane load of a dynamically indexed array (`buffer`). The slot's record is found for any
+descriptor source (`source_record`: the same in every lane, each lane's own, chosen by a
+condition or by control flow; `title_slot` gives the title's slot first). Where the record names
+the view whole (tag, kind 1) the dwords come from title memory at the record's address, each
+bounded by the record's size (a dword past it reads 0, as a constant buffer read past its end);
+for any other record the host's descriptor is read, as before. Only one of the two runs.
+Left on the slot path: a constant buffer view too large or too unaligned for the inline record
+(boxon-gpu-vk `constant_words` refuses 4 MiB and more: it is a view-table entry then, read
+through its entry's descriptor).
+
+**Item 4, part: the use bit.** The mark exists since the material tracker's level 3: a texel
+read (sample, gather, load) through a heap descriptor sets one bit per host index, under the
+reading lanes' guard, at most one atomic per distinct index per wave (`emit_mark`,
+`MATTRACK_SAMPLED_AT`: 2^21 bits, so a view-table entry's own index has its bit). It is now on
+with direct descriptors as well (`emit/shader.rs` `use_marks`), and the host takes the bits once
+per present for every consumer (`vkback/src/entryuse.rs`: `entry_use_take`, the present each
+index was last marked at, the tracker reads the same list). Line every 300 presents: "pass B use
+marks: marked, of them view-table entries, read with a null descriptor; entries showing a
+texture copy now, of them unmarked for 120 presents".
+Not done, and why:
+* **The budget does not act on the marks yet.** In direct mode with the skip an image is shown
+  by its entry's descriptor for as long as the entry lives, so the reserve never finds it idle
+  (`naming` never falls to 0). A rule "unmarked for N presents => may go" needs an eviction that
+  nulls the entry's descriptor and makes the image again when it is next used. **The marks say
+  that after the fact**: the first frames that sample an evicted entry read a null descriptor
+  (at least one frame, until the next take, the image creation and its fill). The slot path
+  never shows such a frame (a slot write names the texture before its use). So the rule trades
+  a possible wrong frame for memory; the line's "read with a null descriptor" and "unmarked for
+  120 presents" counts say how often that would be and how much memory is at stake. To decide
+  with those numbers: N, whether entries of resources (alive as long as the title's object) are
+  ever evicted, and whether a null read after an eviction is a rule-32 error.
+* **Depth twins and write-backs.** Both act on reads of *unordered* slots (`twin_read`,
+  `texback_read`) and must run before the list closes (the write-back's bytes are in title
+  memory before the fences move), so a mark read at the next present is too late for them. They
+  need what closure C2 lists: the slots a program can store through, from the translator's
+  reflection, read at the call by the PE side (a few per program, not every table read). With
+  the skip they work today: in-list reads are still sent and run the hooks on the entry's index.
+* **Exact homes** go with item 2.
+
+**Item 2, not done: placed buffers by address.** Read for it: `buffer` (every vector buffer
+load, store and atomic), `smem` (scalar loads), `descriptor_data` (the record count), `slot_word`
+(the stride of a picked buffer), `view_address` and `heap_view_address` (the address words),
+`root_memory` and `root_address` (the existing by-address form for root views: the handle
+becomes the title window's, the offset the title byte, the bound `inside`). The design that
+fits the code:
+* One by-address form for every raw or structured buffer access in direct mode, whatever the
+  record's kind, through the existing `root_memory` machinery: address and size from the record
+  (CONSTANT: inline; PLACED: the record's address plus the shape's first element times its
+  stride, size from the shape; TABLE: the entry's address from `VIEW_ADDRESSES` and its size
+  from a new table by host index), the console's range rule as `inside` (mode 3: first byte for
+  a load, every byte for a store), no descriptor and no exact copy.
+* Host tables in the t255 buffer after the TLAS keys: `VIEW_SIZES` (a dword per host index,
+  written by `write_buffer` beside the stride and the address) and `SHAPES` (16 bytes per shape:
+  byte offset, bytes, stride and flags; written once at the `ViewShape` event, which vkback
+  already applies to its view table). boxon-gpu-vk keeps inline placed records only for shapes
+  below the table's size.
+* Typed buffer views (a format the driver converts: `bufferLoad` through a texel buffer view)
+  stay on descriptors: the PE side keeps sending the slots of placed shapes with a typed
+  format; raw and structured shapes are no longer sent.
+* The five consumers of a host answer by slot change together: the stride of a picked buffer,
+  the record count, the two address words, the raw twin.
+Why it is not in this branch: it changes every buffer access form at once, and its test needs
+the Vulkan test host to carry records, sizes and shapes (it carries records and title memory
+today: the item 1 test). Shipping part of it would leave shaders with two bound rules. Next
+step, in order: the test host's tables, the scalar SRV path, `buffer`, then the PE filter.
+
 ### Offline check (2026-12-08)
 The store's 25,889 containers translated with this branch's translator (a private build of
 `translate-dir`, `BOXON_HW_RT=1`, four threads): 25,694 translated and 195 refused without
 direct mode; 25,694 translated and the same 195 refused with `BOXON_DIRECT_DESC=1` (identical
 failure lists). Not done: a driver compile of the direct translations (`vk-xlcost`).
+
+**Offline, second branch.** Before the merge of G1: every one of the store's 25,694 translations
+without direct mode is byte-identical to the first branch's; with `BOXON_DIRECT_DESC=1` 25,694
+translated, the same 195 refused. After the merges of G1 and G2: the same counts and identical
+failure lists. 60 direct compute translations compile on the driver (`vk-xlcost`; the tool then
+dies at one program on the direct and the classic translations alike).
+
+### Runs to make after the second branch (2026-12-08)
+The four runs below stand; with `xuma/pass-b2` merged, runs 2 to 4 (one bake) also carry item 1
+and the use marks. What they must show in addition:
+* Run 2 (`BOXON_DIRECT_DESC=1 VKB_BREADCRUMB=1`): the picture equal with constant buffer views
+  read by address (a wrong constant shows at once: transforms, colours, exposure); "addresses
+  past the title window" (`past_report`) not higher than without direct mode (a record whose
+  address is no title memory reads zeros and is counted there); the line "pass B use marks":
+  "marked" and "of them view-table entries" above 0 in play, "read with a null descriptor" (how
+  many texel reads met a null entry: with the slot path's rule every one is a texture not shown).
+* Run 3 (`+ BOXON_DIRECT_SKIP=1`): the same line's "entries showing a texture copy now" against
+  "of them unmarked for 120 presents": the memory a rule by use would free, to decide the
+  budget's rule on (item 4). No acceptance on it.
+* Not measurable yet: "slot reads at the Execute" under 5 ms (constant and placed slots are
+  still written by the host: the shaders stop reading the constant ones, the host does not know
+  that yet; the PE-side filter comes with item 2, when no handle path is left for buffers).
 
 ### Runs to make (in order; each on the reference save, `BOXON_HW_RT=1`)
 1. **Evidence, slot path, no bake** (commits without the translator change): `XUMA_C9_EVIDENCE=1`,

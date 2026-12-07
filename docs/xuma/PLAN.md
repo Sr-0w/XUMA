@@ -35,6 +35,11 @@ investigations unless they block the architecture or compromise its integrity.
   buffer views in every path, placed buffers by address with a GPU shape table, placed textures
   as entries with a release rule, the slot-read hooks re-keyed by image and store reflection,
   then the deletion of the slot pipeline. Runs to make: pass-b.md "Runs to make".
+* State (2026-12-08, branch `xuma/pass-b2`): constant buffer views by address in every access
+  path (item 1) done; the use bit per entry (item 4, lead's decision) is set by the shaders and
+  taken by the host, the budget does not act on it yet (a mark is after the fact: the rule has
+  to be decided on the run's counts); placed buffers by address (item 2) designed against the
+  code, not built; item 3 waits for the Ghidra audit of the title's placed views.
 
 ## C. Textures
 * Track modifications precisely by subresource, mip and slice.
