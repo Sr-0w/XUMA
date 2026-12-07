@@ -627,13 +627,17 @@ impl VulkanBackend {
 
     /// `words` in host-visible memory the detile passes read by device address, kept for the session: cut
     /// from a table block (`TABLE_BLOCK`), else a buffer of its own. The device address.
+    ///
+    /// E3 S2: host memory, not the card's BAR window. The CPU writes a table once; a fill reads each
+    /// entry once (12 bytes per run of at least 256 bytes of texture: under 5% of the fill's own
+    /// traffic over PCIe). vk209: ~530 MB of VRAM were tables.
     fn table_bytes(&mut self, words: &[u32]) -> Result<u64, String> {
         let len = (words.len() as u64 * 4).max(4);
         let at = if len <= TABLE_BLOCK {
             // 16-byte aligned pieces of the last block; a new block when it is full (the rest stays unused).
             let off = self.runs.used.next_multiple_of(16);
             if self.runs.tables.last().is_none_or(|b| b.size != TABLE_BLOCK) || off + len > TABLE_BLOCK {
-                let b = self.d.buffer_bar(umem::budget::Account::Upload, TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(umem::budget::Account::Upload, TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
+                let b = self.d.buffer(umem::budget::Account::Upload, TABLE_BLOCK, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
                 self.pf_count("tex:  of which detile table blocks made (count only)");
                 self.runs.tables.push(b);
                 self.runs.used = 0;
@@ -643,7 +647,7 @@ impl VulkanBackend {
             let b = self.runs.tables.last().expect("a table block");
             (b.ptr, b.addr, off)
         } else {
-            let b = self.d.buffer_bar(umem::budget::Account::Upload, len, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(umem::budget::Account::Upload, len, vk::BufferUsageFlags::STORAGE_BUFFER, true))?;
+            let b = self.d.buffer(umem::budget::Account::Upload, len, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
             self.pf_count("tex:  of which detile tables with a buffer of their own (count only)");
             let out = (b.ptr, b.addr, 0);
             self.runs.tables.push(b);
