@@ -93,7 +93,7 @@ impl SentSlots {
         let _held = self.locks[Self::stripe(index)].0.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the handle is a descriptor slot in title memory, at least 16 bytes.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        if let Some(nulled) = self.note(index, words[0] == super::VIEW_TAG) {
+        if let Some(nulled) = self.note(index, host_view(words)) {
             SENT[if nulled { NULLED } else { VIEWS }].fetch_add(1, Relaxed);
             crate::record::slot(handle, words);
         }
@@ -136,7 +136,7 @@ impl SentSlots {
                     let handle = start + u64::from(index) * step;
                     // SAFETY: the handle is a descriptor slot in title memory, at least 16 bytes.
                     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                    if let Some(is_null) = self.note(index, words[0] == super::VIEW_TAG) {
+                    if let Some(is_null) = self.note(index, host_view(words)) {
                         if is_null { nulled += 1; } else { views += 1; }
                         out.push((handle, 0, words));
                     }
@@ -174,6 +174,15 @@ impl SentSlots {
             Some(true)
         }
     }
+}
+
+/// Whether the renderer keeps something at a slot whose record is `words`: a view, unless the
+/// shaders read it from the record alone (pass B, direct descriptors with the skip:
+/// `sync::read_directly`). A slot that held a view of the renderer's and now holds such a record
+/// is sent once more (the renderer lets go of what it kept there) and then counts as never
+/// sent: neither that record's later changes nor its end are the renderer's business.
+fn host_view(words: [u32; 3]) -> bool {
+    words[0] == super::VIEW_TAG && !super::sync::read_directly(words)
 }
 
 /// With the frame line: what went to vkback per frame over `frames`.

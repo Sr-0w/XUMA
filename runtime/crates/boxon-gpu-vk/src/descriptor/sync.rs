@@ -281,14 +281,6 @@ pub(crate) fn sync_heaps() {
             wait.append(&mut part.wait);
             if !part.loose.is_empty() {
                 census(&part.loose);
-                // Pass B step 3 (`BOXON_DIRECT_SKIP=1`): a heap slot that now names a view-table entry
-                // the shaders read directly is not sent (vkback would leave it out anyway).
-                // Pass B item 2: nor a slot whose record names a buffer view the shaders read by
-                // address alone (a constant buffer view named whole, a raw or structured view of
-                // placed memory): the host writes nothing for it.
-                if direct_skip() {
-                    part.loose.retain(|&(_, _, w)| !direct_entry(w) && !by_address(w));
-                }
                 loose_chunks.push(part.loose);
             }
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
@@ -340,6 +332,14 @@ fn direct_skip() -> bool {
 /// (vkshader `heap_index`, vkback `direct_entry`).
 fn direct_entry(w: [u32; 3]) -> bool {
     w[0] == crate::descriptor::VIEW_TAG && w[2] >> super::views::KIND_SHIFT == 0 && w[1] < boxon_vkshader::emit::VIEW_ENTRIES
+}
+
+/// Pass B (`BOXON_DIRECT_DESC=1 BOXON_DIRECT_SKIP=1`): a record the shaders read themselves, for
+/// which the renderer keeps nothing at the slot: a view-table entry (its descriptor is at the
+/// entry's own index, written once) or a buffer view read by address. `sent::host_view` leaves
+/// such slots out of what is sent: no slot work on either side for them.
+pub(super) fn read_directly(w: [u32; 3]) -> bool {
+    direct_skip() && (direct_entry(w) || by_address(w))
 }
 
 /// A record of a buffer view a direct shader reads by address from the record alone (vkback
