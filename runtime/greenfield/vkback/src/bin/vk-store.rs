@@ -76,12 +76,13 @@ pub fn run(args: Vec<String>) {
         Some("import") => import(&store, &args[1..]),
         Some("stat") => stat(&store, args.get(1).is_some_and(|a| a == "--check")),
         Some("gc") => gc(&store, &args[1..]),
+        Some("canon") => canon(&store, args.get(1).is_some_and(|a| a == "--dry-run")),
         Some("bake-compute") => bake_compute(&store, &args[1..]),
         Some("bake-pipelines") => bake_pipelines(&store, &args[1..]),
         _ => {
             eprintln!(
                 "usage: vk-store warm | vk-store seed <dir>... | vk-store import [<cache folder>... | -] | vk-store stat [--check] | \
-                 vk-store gc [--dry-run] | \
+                 vk-store gc [--dry-run] | vk-store canon [--dry-run] | \
                  vk-store bake-compute [--jobs N] [--db <tr-*.sqlite>] [--limit N] | \
                  vk-store bake-pipelines [--jobs N] [--db <tr-*.sqlite>] [--merge <source.sqlite>] [--limit N]"
             );
@@ -998,6 +999,22 @@ fn plan_gc(base: &Path, active_db: &Path) -> (Vec<(PathBuf, u64)>, u64) {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     (out, total)
+}
+
+/// `vk-store canon [--dry-run]`: the store's states in their canonical form and its pipelines merged
+/// by them (vkback `storecanon`). Run when no run writes the store.
+fn canon(store: &Path, dry_run: bool) -> Result<(), String> {
+    let c = vkback::storecanon::canon(&store.join("source.sqlite"), dry_run)?;
+    println!(
+        "vk-store canon{}: states {} -> {}, pipelines {} -> {} ({} lines that did not parse kept)",
+        if dry_run { " (dry run)" } else { "" },
+        c.states_before,
+        c.states_after,
+        c.pipelines_before,
+        c.pipelines_after,
+        c.unparsed
+    );
+    Ok(())
 }
 
 fn gc(store: &Path, raw_args: &[String]) -> Result<(), String> {

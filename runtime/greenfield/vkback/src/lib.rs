@@ -101,6 +101,7 @@ mod pipewait;
 mod imgmake;
 mod xlate;
 pub mod shaderstore;
+pub mod storecanon;
 pub mod shaderdb;
 pub mod shtest;
 

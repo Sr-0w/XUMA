@@ -138,6 +138,36 @@ impl Tail {
     }
 }
 
+/// The blob with the bytes that carry no state made the same in every blob, so that one state has
+/// one blob, one hash and one key: the padding after each render target's write mask (3 bytes of
+/// `D3D12_RENDER_TARGET_BLEND_DESC`) and after the depth-stencil description's stencil masks (2
+/// bytes), and the render targets' blend descriptions past the first while `IndependentBlendEnable`
+/// is false (D3D12 reads only the first then; they become copies of it). The title leaves those
+/// bytes as its memory had them: the shader store's 24,268 states were 1,533 states, and its
+/// 1,225,501 pipelines 88,579 (2026-12-07), every run adding new ones the bake compiled again.
+/// The owner of the blob's form; vkback applies it where a blob comes in (`live.rs`, the store's
+/// hash) and `vk-store canon` to what is stored. A blob too short to be one is returned as is.
+pub fn canonical(b: &[u8]) -> Vec<u8> {
+    const BLEND: usize = 8 + 8 * 40;
+    let mut c = b.to_vec();
+    if c.len() < BLEND + 4 + 44 + 52 {
+        return c;
+    }
+    for i in 0..8 {
+        let o = 8 + 40 * i;
+        c[o + 37..o + 40].fill(0);
+    }
+    if u32_at(&c, 4) == 0 {
+        let first: [u8; 40] = c[8..48].try_into().unwrap();
+        for i in 1..8 {
+            c[8 + 40 * i..48 + 40 * i].copy_from_slice(&first);
+        }
+    }
+    let d = BLEND + 4 + 44;
+    c[d + 18..d + 20].fill(0);
+    c
+}
+
 impl GraphicsState {
     pub fn parse(b: &[u8]) -> Option<GraphicsState> {
         const BLEND: usize = 8 + 8 * 40;
@@ -171,6 +201,11 @@ impl GraphicsState {
                 logic_op: u32_at(b, o + 32),
                 write_mask: b[o + 36],
             };
+        }
+        // One description for every target while independent blending is off (as `canonical`):
+        // what D3D12 reads then, whatever the other seven hold.
+        if u32_at(b, 4) == 0 {
+            blend = [blend[0]; 8];
         }
         let mut at = BLEND;
         let sample_mask = u32_at(b, at);
@@ -267,6 +302,41 @@ mod tests {
     fn the_tail_layout_is_d3d12s() {
         assert_eq!((size_of::<RtFormatArray>(), size_of::<FixedTail>()), (36, 56));
         assert_eq!(std::mem::offset_of!(FixedTail, depth_format), 44);
+    }
+
+    /// Bytes that carry no state (padding the title leaves as its memory had it, the targets past the
+    /// first while independent blending is off) do not make another blob or another state.
+    #[test]
+    fn padding_and_unread_targets_make_no_other_state() {
+        let a = blob();
+        let mut b = a.clone();
+        for i in 0..8 {
+            b[8 + 40 * i + 37..8 + 40 * i + 40].copy_from_slice(&[0xab, 0xcd, 0xef]);
+        }
+        b[8 + 320 + 48 + 18] = 0x5a;
+        b[8 + 320 + 48 + 19] = 0xa5;
+        assert_ne!(a, b);
+        assert_eq!(canonical(&a), canonical(&b));
+        assert_eq!(GraphicsState::parse(&a), GraphicsState::parse(&b));
+        // Independent blending off: targets 1-7 are not read, whatever they hold.
+        let mut c = a.clone();
+        c[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let mut d = c.clone();
+        d[8 + 40 * 3 + 8] ^= 0x7;
+        assert_eq!(canonical(&c), canonical(&d));
+        assert_eq!(GraphicsState::parse(&c), GraphicsState::parse(&d));
+        // On: they are.
+        let mut e = a.clone();
+        e[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let mut f = e.clone();
+        f[8 + 40 * 3 + 8] ^= 0x7;
+        assert_ne!(canonical(&e), canonical(&f));
+        // A meaningful byte (a write mask) still makes another state.
+        let mut g = a.clone();
+        g[8 + 36] ^= 0x1;
+        assert_ne!(canonical(&a), canonical(&g));
+        // Canonical is a fixed point.
+        assert_eq!(canonical(&canonical(&b)), canonical(&b));
     }
 
     #[test]
