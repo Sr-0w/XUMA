@@ -98,6 +98,33 @@ pub(super) fn sync_before_store(block: usize) {
     }
 }
 
+/// Synchronisation on CPU access for a write the kernel makes (a file read into title memory:
+/// `kernel_writing`, `writing`): the kernel does not fault into our handler, so the blocks it
+/// opens were never synchronised and its write was noted by page over copies still ahead (vk215:
+/// all 16 errors of the class a run). Before the guards open, on the thread about to have the
+/// kernel write: one synchronisation for the range when a block of it is memory a GPU-written
+/// copy is made from (or carries an early mark). The file's bytes then land over what the GPU
+/// wrote, as on the console. A runtime thread (a DirectStorage worker) is not synchronised here
+/// (`vklive::sync_access` refuses it): its requests are ordered by DS-2.
+pub(super) fn sync_before_kernel_write(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut any = false;
+    for b in first..last {
+        any |= take_early(b) | SYNCED.any(b, b + 1);
+    }
+    if !any && SYNC_COVER.any(first, last) {
+        let l = live();
+        any = (first..last).any(|b| l.covers.get(&b).is_some_and(|c| l.sync.contains_key(c)));
+    }
+    if any {
+        #[cfg(feature = "vklive")]
+        crate::vklive::sync_access(at, len);
+    }
+}
+
 /// Whether `block` carries an early mark (tests).
 #[cfg(test)]
 pub(super) fn sync_early_marked(block: usize) -> bool {
