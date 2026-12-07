@@ -138,7 +138,7 @@ impl VulkanBackend {
     fn defer_first_fill(&mut self, id: u64, img: &Img, k: frame::texture::TexKey, info: &frame::texture::TextureInfo) {
         self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
         self.watch_texture(id, img, info);
-        self.tex_keys.insert(id, (k, GPU_UNFILLED));
+        self.tex_key_put(id, (k, GPU_UNFILLED));
         self.texw.dirty.insert(id);
     }
 
@@ -158,7 +158,7 @@ impl VulkanBackend {
                         self.count_tiling(&info);
                     }
                     if self.live && matches!(info.source, frame::texture::Source::TitleMemory { .. }) {
-                        self.tex_keys.insert(id, (k, hash_bytes(&data)));
+                        self.tex_key_put(id, (k, hash_bytes(&data)));
                         self.watch_texture(id, img, &info);
                     }
                     let r = self.upload_info(img, &info, &data);
@@ -225,7 +225,7 @@ impl VulkanBackend {
                                 self.watch_texture(id, img, &info);
                             }
                             if self.texw.refused(id) != 0 {
-                                self.tex_keys.insert(id, (k, GPU_UNFILLED));
+                                self.tex_key_put(id, (k, GPU_UNFILLED));
                                 self.texw.stale_mark(id, crate::texwatch::Stale::Empty);
                             }
                         }
@@ -240,7 +240,7 @@ impl VulkanBackend {
                     self.pf("fill:  of which submit into the setup work (incl. its flushes)", ts);
                     r?;
                     let ts = crate::tick::Tick::now();
-                    self.tex_keys.insert(id, (k, GPU_FILLED));
+                    self.tex_key_put(id, (k, GPU_FILLED));
                     self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
                     self.watch_texture(id, img, &info);
                     if !self.texw.in_refresh {
@@ -281,6 +281,15 @@ impl VulkanBackend {
 
     /// Whether `id` has contents filled from title memory (a key, and not one whose first fill is
     /// still owed, `GPU_UNFILLED`).
+    /// Texture `id`'s key and contents hash from now on (every write of `tex_keys`): a texture
+    /// that counts as filled from here is one the budget's reserve may now evict (`Reserve::gains`).
+    pub(crate) fn tex_key_put(&mut self, id: u64, key: (frame::texture::TexKey, u64)) {
+        if key.1 != GPU_UNFILLED && !self.tex_filled(id) {
+            self.reserve.gains += 1;
+        }
+        self.tex_keys.insert(id, key);
+    }
+
     pub(crate) fn tex_filled(&self, id: u64) -> bool {
         self.tex_keys.get(&id).is_some_and(|&(_, h)| h != GPU_UNFILLED)
     }

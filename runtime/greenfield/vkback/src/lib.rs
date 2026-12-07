@@ -419,6 +419,8 @@ pub struct VulkanBackend {
     lazy: HashMap<u64, (ResourceDesc, frame::texture::TexKey)>,
     naming: HashMap<u64, u32>,
     unnamed: HashMap<u64, (std::time::Instant, u64)>,
+    /// The budget reserve's memory of its searches and the signatures of the sets it decides from (residency.rs).
+    pub(crate) reserve: residency::Reserve,
     frame_no: u64,
     /// What the budget's reclaimer did (residency.rs).
     pub(crate) reclaimed: residency::Reclaimed,
@@ -909,6 +911,7 @@ impl VulkanBackend {
                 lazy: HashMap::new(),
                 naming: HashMap::new(),
                 unnamed: HashMap::new(),
+                reserve: Default::default(),
                 frame_no: 0,
                 reclaimed: Default::default(),
                 pool_trimmed: std::time::Instant::now(),
@@ -2272,6 +2275,7 @@ impl Backend for VulkanBackend {
                     match self.make_image(&d, obj.id, Some(frame::texture::TexKey::Object(obj.id))) {
                         Ok(i) => {
                             self.images.insert(obj.id, i);
+                            self.reserve.gains += 1;
                             // Written by the GPU: what views placed at its address show (`alias_at`).
                             if d.flags & 7 != 0 {
                                 if let Some(a) = r.address.or(obj.addresses.first().copied()).or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
@@ -2282,7 +2286,7 @@ impl Backend for VulkanBackend {
                                 }
                             }
                             if self.live {
-                                self.unnamed.insert(obj.id, (std::time::Instant::now(), self.frame_no));
+                                self.unnamed_put(obj.id);
                             }
                         }
                         Err(e) => self.note("image creation failed", || format!("{:#x}: {e}", obj.id)),
@@ -2356,9 +2360,11 @@ impl Backend for VulkanBackend {
         if self.target_ids.remove(&id).is_some() {
             self.targets_at.retain(|_, v| *v != id);
         }
-        self.naming.remove(&id);
+        if self.naming.remove(&id).is_some() {
+            self.reserve.naming.del(id);
+        }
         crate::slotwrite::destroyed(id, self.frame_no);
-        self.unnamed.remove(&id);
+        self.unnamed_drop(id);
         self.buffers.remove(&id);
         self.pipelines.remove(&id);
         // A pipeline being made for it is dropped when it comes (`collect_made`).

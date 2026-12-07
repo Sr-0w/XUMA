@@ -73,6 +73,9 @@ pub struct TexWatch {
     /// title memory is at least as new for every byte, so any reported write of it, exact or by
     /// guard block, is brought into the copy by a fill without undoing anything.
     pub gpu_ahead: std::collections::HashSet<u64>,
+    /// `gpu_ahead` as a signature, kept with every change of it (`ahead_set`, `ahead_clear`): one
+    /// of the budget reserve's inputs (residency.rs `ReserveStamp`).
+    pub(crate) ahead_sig: crate::residency::SetSig,
     /// The stream position (event) at which each copy of `gpu_ahead` became ahead: a store reported
     /// at an earlier position came before the GPU write on the console's order (C8 class, pass C).
     pub ahead_since: std::collections::HashMap<u64, u64>,
@@ -232,7 +235,7 @@ impl TexWatch {
         self.outbox.push(title);
         self.of.insert(id, title);
         if ahead {
-            self.gpu_ahead.insert(id);
+            self.ahead_set(id);
         }
         if batch {
             self.gpu_wrote_batch.insert(id);
@@ -256,12 +259,28 @@ impl TexWatch {
         self.of.is_empty()
     }
 
+    /// Copy `id` is ahead of its title memory from now on; whether it was not before.
+    fn ahead_set(&mut self, id: u64) -> bool {
+        let new = self.gpu_ahead.insert(id);
+        if new {
+            self.ahead_sig.add(id);
+        }
+        new
+    }
+
+    /// Copy `id` is no longer ahead of its title memory.
+    fn ahead_clear(&mut self, id: u64) {
+        if self.gpu_ahead.remove(&id) {
+            self.ahead_sig.del(id);
+        }
+    }
+
     /// No longer watched: the texture is destroyed, let go or superseded. (Never because the GPU
     /// wrote it: audit P1-2. A copy the GPU wrote stays here, ahead of its title memory.)
     pub fn remove(&mut self, id: u64) {
         let Some(title) = self.of.remove(&id) else { return };
         self.dirty.remove(&id);
-        self.gpu_ahead.remove(&id);
+        self.ahead_clear(id);
         self.ahead_since.remove(&id);
         self.gpu_wrote_batch.remove(&id);
         self.unordered_unhooked.remove(&id);
@@ -346,7 +365,7 @@ impl TexWatch {
     /// the copy is ahead of its title memory.
     pub fn gpu_writes(&mut self, id: u64) {
         if self.of.contains_key(&id) {
-            if self.gpu_ahead.insert(id) {
+            if self.ahead_set(id) {
                 self.ahead_since.insert(id, self.stream);
             }
             self.gpu_wrote_batch.insert(id);
@@ -359,7 +378,7 @@ impl TexWatch {
     /// holds, unless one of those lists wrote it after.
     pub fn synced_by_fill(&mut self, id: u64) {
         if !self.gpu_wrote_batch.contains(&id) {
-            self.gpu_ahead.remove(&id);
+            self.ahead_clear(id);
             self.ahead_since.remove(&id);
         }
     }
@@ -367,7 +386,7 @@ impl TexWatch {
     /// The write-back of copy `id` into its title memory was recorded at the end of the list being
     /// recorded: title memory is what the copy holds from that point of the queue on.
     pub fn synced_by_write_back(&mut self, id: u64) {
-        self.gpu_ahead.remove(&id);
+        self.ahead_clear(id);
         self.ahead_since.remove(&id);
         self.gpu_wrote_batch.remove(&id);
     }
@@ -386,6 +405,7 @@ impl TexWatch {
         if !self.unordered_named.is_empty() {
             for &id in &self.unordered_named {
                 if self.gpu_ahead.insert(id) {
+                    self.ahead_sig.add(id);
                     self.ahead_since.insert(id, self.stream);
                 }
             }

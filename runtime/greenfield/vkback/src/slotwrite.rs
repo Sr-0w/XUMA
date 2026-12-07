@@ -491,7 +491,8 @@ impl VulkanBackend {
                     match made {
                         Ok(i) => {
                             self.images.insert(id, i);
-                            self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
+                            self.reserve.gains += 1;
+                            self.unnamed_put(id);
                             let ta = crate::tick::Tick::now();
                             self.supersede_placed(id, address, *r, v.addr - u64::from(index) * 32);
                             self.pf("be:   placed: supersede_placed", ta);
@@ -1073,7 +1074,8 @@ impl VulkanBackend {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     self.naming.remove(&old);
-                    self.unnamed.insert(old, (std::time::Instant::now(), self.frame_no));
+                    self.reserve.naming.del(old);
+                    self.unnamed_put(old);
                 }
             }
         }
@@ -1085,6 +1087,9 @@ impl VulkanBackend {
             self.image_slots.insert(index);
             if !self.twins.is_empty() && self.has_twin(id) {
                 self.read_hooks.insert(index);
+            }
+            if !self.naming.contains_key(&id) {
+                self.reserve.naming.add(id);
             }
             let n = self.naming.entry(id).or_insert(0);
             *n += 1;
@@ -1100,7 +1105,7 @@ impl VulkanBackend {
                 slots.sort_unstable();
                 slots.dedup();
             }
-            self.unnamed.remove(&id);
+            self.unnamed_drop(id);
             if self.texw.wake_deferred(id) && !self.index_slots {
                 self.refresh_dirty();
             }

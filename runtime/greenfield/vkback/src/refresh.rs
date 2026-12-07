@@ -200,7 +200,7 @@ impl VulkanBackend {
                 let r = self.upload(id, &img, Some(k));
                 if let Err(e) = r {
                     self.note("texture first fill failed at a retry (tried again later)", || format!("{id:#x}: {e}"));
-                    self.tex_keys.insert(id, (k, GPU_UNFILLED));
+                    self.tex_key_put(id, (k, GPU_UNFILLED));
                     self.texw.refused(id);
                 } else if self.tex_filled(id) {
                     self.refreshed.0 += 1;
@@ -323,7 +323,7 @@ impl VulkanBackend {
                     // upload leaves the texture as it was, to be tried again.
                     match self.upload_info(&img, &info, &data) {
                         Ok(()) => {
-                            self.tex_keys.insert(id, (k, hash_bytes(&data)));
+                            self.tex_key_put(id, (k, hash_bytes(&data)));
                             self.derived_copy(id, (fill::address_of(&info), fill::tiled_of(&info)));
                             self.derived_copy_filled(id, false);
                             self.refreshed.0 += 1;
@@ -349,7 +349,7 @@ impl VulkanBackend {
                     match self.upload(id, &img, Some(k)) {
                         Err(e) => {
                             self.note("texture refill failed: its memory is filled by the GPU now and the fill could not be made (tried again later)", || format!("{id:#x}: {e}"));
-                            self.tex_keys.insert(id, (k, old));
+                            self.tex_key_put(id, (k, old));
                             self.texw.refused(id);
                         }
                         Ok(()) if self.tex_filled(id) => {
@@ -363,7 +363,7 @@ impl VulkanBackend {
                         // its last contents and its key; the next page brings the next try.
                         Ok(()) => {
                             if !self.tex_keys.contains_key(&id) {
-                                self.tex_keys.insert(id, (k, old));
+                                self.tex_key_put(id, (k, old));
                             }
                         }
                     }
@@ -455,7 +455,7 @@ impl VulkanBackend {
             // hash differs again and the texture is uploaded then.
             match self.upload_info(&img, &info, &data) {
                 Ok(()) => {
-                    self.tex_keys.insert(id, (k, h));
+                    self.tex_key_put(id, (k, h));
                     self.refreshed.0 += 1;
                     self.refreshed.1 += data.len() as u64;
                 }

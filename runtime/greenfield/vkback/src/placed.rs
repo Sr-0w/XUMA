@@ -120,6 +120,7 @@ impl VulkanBackend {
                 *n -= 1;
                 if *n == 0 {
                     self.shown.1.remove(&old);
+                    self.reserve.shown.del(old);
                     // The last slot of an image kept for its slots (`retire_image`) shows something else.
                     if let Some((views, img)) = self.kept_shown.remove(&old) {
                         self.forget_in_place(img.image);
@@ -130,6 +131,9 @@ impl VulkanBackend {
         }
         if let Some(m) = image {
             self.image_slots.insert(index);
+            if !self.shown.1.contains_key(&m.as_raw()) {
+                self.reserve.shown.add(m.as_raw());
+            }
             *self.shown.1.entry(m.as_raw()).or_insert(0) += 1;
         }
     }
