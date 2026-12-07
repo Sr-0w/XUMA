@@ -239,6 +239,8 @@ fn direct_constants_named_whole_are_read_by_address_within_their_size() {
         ("no record at the slot: the host's descriptor", vec![(0x1000u64, &in_title_memory[..])], [0xAAAA_0002u32, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
         ("a record naming 32 bytes: title memory", vec![(0, &record(32)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0x7171_0004, 0x7171_0005]),
         ("a record naming 16 bytes: the dwords past them read 0", vec![(0, &record(16)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0, 0]),
+        // A view that begins two bytes into a dword: the console reads from that very byte.
+        ("a record naming 32 bytes at an address not on 4 bytes: title memory from that byte", vec![(0, &[tag, 0x1002u32, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0x0003_7171, 0x0004_7171, 0x0005_7171, 0x0006_7171]),
         ("bytes that are no record (no tag): the host's descriptor", vec![(0, &[7u32, 0x1000, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
     ] {
         for (label, out) in backends.each_at(&dispatch, &memory, None) {
