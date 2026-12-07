@@ -749,7 +749,12 @@ impl VulkanBackend {
     /// block). RT heap blocks are `rt_block()` (16 MiB): vk219-vk227's overruns were 64 MiB blocks
     /// asked while the arena held ~3 GB free in holes of at most 64.6 MiB.
     pub(crate) fn hwrt_provision_for(&mut self, store: u64, scratch: u64) {
-        for which in 0..2 {
+        // The scratch heap first, the structure store last: getting a piece may reclaim, and the
+        // reclaim's retire trims each heap's empty blocks beyond one, so a store block provisioned
+        // first could be given back before the structure is made in it (vk240: builds dropped,
+        // "no block has room"). After the store's piece nothing reclaims before the caller's
+        // `create` (the scratch lease grows by itself).
+        for which in [1, 0] {
             loop {
                 let Some(h) = self.hwrt.as_ref() else { return };
                 let heap = if which == 0 { &h.store } else { &h.heaps[0] };
