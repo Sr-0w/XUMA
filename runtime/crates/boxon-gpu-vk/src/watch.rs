@@ -2317,12 +2317,14 @@ pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
 use umemranges::{umem_has, umem_overlaps};
 mod live;
+mod c8trace;
 use live::{live_note, live_reopen};
 pub(crate) use live::{live_arm_now, live_guard, live_take_written, sync_early};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
+    c8trace::start();
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -2364,14 +2366,19 @@ pub(crate) fn install() {
         let block = at / BLOCK;
         // Before the block is opened (or the store made beside it): memory of a texture copy the
         // GPU writes is brought up to date first (docs/xuma/cpu-access-sync.md).
+        let state = live::block_state(block);
+        let rip = r.ExceptionAddress as usize;
+        let mut synced = c8trace::SYNC_NONE;
         if ours.is_none() && PROTECTED.any(block, block + 1) {
-            live::sync_before_store(block);
+            synced = live::sync_before_store(block);
         }
+        c8trace::note(if ours.is_some() { c8trace::Path::OursFault } else { c8trace::Path::Fault }, at, rip, state, synced);
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            c8trace::note(c8trace::Path::Beside, at, rip, state, synced);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted

@@ -204,6 +204,14 @@ through the title window (then the index table), not by the address. Any relocat
 makes (it copies the structure's bytes, whatever the engine) carries the token; an address whose
 token is absent or stale stays a loud unresolved instance. Test: a structure whose bytes are copied
 by the CPU to other pages, then shown at its address, resolves.
+**vk217 (4646e1e0, tokens written by the GPU into the console bytes at each bottom-level build):
+device lost at present 1605, in gameplay. Reverted.** The console bytes of a structure are not
+ours to write: translated programs that keep a traversal loop on the software walk read them (the
+hybrid builder's note: "loops left on the software walk read structures nobody writes"), and a
+token is a header they follow. Identity by content needs either every traversal lifted to RayQuery
+(then nothing reads those bytes; to verify by the translator's census before trying again) or a
+token outside the structure's bytes (a side table keyed by the title's pages and their copies,
+which brings back the question of how the title copies them).
 
 
 DS-0 evidence, DS-1 lifetimes, DS-2 destination leases and cross-queue order (P1-6), DS-3 one

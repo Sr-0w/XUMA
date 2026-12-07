@@ -81,7 +81,27 @@ fn take_early(block: usize) -> bool {
     early
 }
 
-pub(super) fn sync_before_store(block: usize) {
+/// The guard and synchronisation marks of `block` now (`c8trace`).
+pub(super) fn block_state(block: usize) -> u64 {
+    use super::c8trace as t;
+    let mut s = 0;
+    if super::PROTECTED.any(block, block + 1) {
+        s |= t::PROTECTED;
+    }
+    if SYNCED.any(block, block + 1) {
+        s |= t::SYNCED;
+    }
+    if SYNC_EARLY.any(block, block + 1) {
+        s |= t::EARLY;
+    }
+    if SYNC_COVER.any(block, block + 1) {
+        s |= t::COVER;
+    }
+    s
+}
+
+/// `sync_before_store`, saying what the synchronisation did (`c8trace::SYNC_*`).
+pub(super) fn sync_before_store(block: usize) -> u64 {
     let early = take_early(block);
     let target = if SYNCED.any(block, block + 1) || early {
         Some(block)
@@ -92,10 +112,12 @@ pub(super) fn sync_before_store(block: usize) {
     } else {
         None
     };
-    if let Some(_block) = target {
-        #[cfg(feature = "vklive")]
-        crate::vklive::sync_access(_block * BLOCK, BLOCK);
+    let Some(_block) = target else { return super::c8trace::SYNC_NONE };
+    #[cfg(feature = "vklive")]
+    if crate::vklive::sync_access(_block * BLOCK, BLOCK) {
+        return super::c8trace::SYNC_MADE;
     }
+    super::c8trace::SYNC_REFUSED
 }
 
 /// Synchronisation on CPU access for a write the kernel makes (a file read into title memory:
@@ -119,10 +141,16 @@ pub(super) fn sync_before_kernel_write(at: usize, len: usize) {
         let l = live();
         any = (first..last).any(|b| l.covers.get(&b).is_some_and(|c| l.sync.contains_key(c)));
     }
+    let state = block_state(first);
+    let mut done = super::c8trace::SYNC_NONE;
     if any {
+        done = super::c8trace::SYNC_REFUSED;
         #[cfg(feature = "vklive")]
-        crate::vklive::sync_access(at, len);
+        if crate::vklive::sync_access(at, len) {
+            done = super::c8trace::SYNC_MADE;
+        }
     }
+    super::c8trace::note(super::c8trace::Path::Kernel, at, 0, state, done);
 }
 
 /// Whether `block` carries an early mark (tests).
@@ -200,6 +228,10 @@ pub(super) fn live_reopen(at: usize) -> bool {
     let l = live();
     if !l.blocks.contains_key(&block) {
         return false;
+    }
+    {
+        // (c8trace: a store reopening a block vkback guards, with no synchronisation on this path.)
+        super::c8trace::note(super::c8trace::Path::Reopen, at, 0, block_state(block), super::c8trace::SYNC_NONE);
     }
     let mut old = 0;
     // SAFETY: a block of title memory we may have made read-only.

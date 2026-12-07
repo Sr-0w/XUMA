@@ -4,9 +4,11 @@
 * S2 (tables and run ring in host memory, no GPU cost), S3 (arena classes as a preference), S5
   (in-place linear shapes), S6 (pass A v1 homes, devheap, pins, GTT spill deleted), DS-0 by page.
 * S7 (STRICT) blocked by two rule-32 classes, 16 a run each, both analysed in closure.md:
-  C8 stores not synchronised (not faults: next, the noting path) and RT bottom levels whose
-  pages the title replaces without a raw copy (pass E design: identity by a token in the
-  structure's bytes).
+  C8 stores not synchronised: early PE marks (eeb23090) and kernel-write sync (0058feec) changed
+  nothing; line stopped after three attempts, next approach = name the writer in the report.
+  RT bottom levels whose pages the title replaces: raw-copy relocation refuted (vk213); tokens in
+  the structures' console bytes (4646e1e0) measured by vk217.
+* Runs now use `timeout` around watch.sh and builds (a test of mine hung ~3.5 h unwatched).
 * Perf (vk215): GPU ms/frame P50 ~81, CPU prep P50 ~85; texture refreshes 267k / 15 GB a run.
 
 **2026-12-07 night: E3 under way** (closure.md "E3 steps, state").

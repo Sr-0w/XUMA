@@ -186,3 +186,4 @@ BOXON_WAVE_OWN_BITS                    gpu
 BOXON_WAVE_WIDE                        gpu
 BOXON_WRITE_SITES                      gpu
 XUMA_VRAM_CAP_MB       debug  cuts the VRAM limit of the budget below the device's (a run at a smaller budget: the reclaimer at work; residency.rs `budget_caps`)
+XUMA_C8_TRACE          debug  every write the guards see, to a file, for the C8 store class (watch/c8trace.rs)

@@ -259,6 +259,8 @@ impl crate::VulkanBackend {
         let (frame, seq) = (self.frame_no, self.cur_seq);
         // The order on the console: a store before the GPU write that put the copy ahead came first
         // (its bytes, then the GPU's texels); a store after it missed its synchronisation.
+        // (C8 trace) The page the reported block shows and every address that shows it (aliases).
+        let page = umem::ledger::lock().shown_at(at.0 & !(umem::ledger::PAGE - 1)).map(|(n, p)| format!("page {n} gen {} views {:x?}", p.r#gen, p.views)).unwrap_or_else(|| "no page in the ledger".into());
         let since = self.texw.ahead_since.get(&id).copied();
         let order = match since {
             Some(a) if stream < a => format!("the store (stream {stream}) came before the GPU write that put the copy ahead (stream {a})"),
@@ -266,7 +268,7 @@ impl crate::VulkanBackend {
             None => "when the copy became ahead is not known".to_string(),
         };
         self.fail("derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)", || {
-            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; reported range {:#x}+{:#x}: {})", title.0, title.1, at.0, at.1, if own { "wholly inside the texture's own bytes" } else { "reaches outside the texture: a neighbour in the block may be what was written" }) + "; " + &order
+            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; reported range {:#x}+{:#x}: {})", title.0, title.1, at.0, at.1, if own { "wholly inside the texture's own bytes" } else { "reaches outside the texture: a neighbour in the block may be what was written" }) + "; " + &order + "; " + &page
         });
     }
 

@@ -165,8 +165,6 @@ pub(crate) struct Stats {
     /// structure follows), and suspended ones restored from the structure their new pages hold.
     pub relocated: u64,
     pub restored_by_pages: u64,
-    /// (Pass E) Suspended bottom levels restored because their address shows their token.
-    pub restored_by_token: u64,
     /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
     pub compacted: u64,
     pub compacted_saved: u64,
@@ -263,27 +261,6 @@ pub(crate) struct HwRt {
     /// Bottom levels whose pages changed, out of the instance table but alive: restored when their
     /// address shows the pages they were built in again, buried when it shows other pages.
     pub(crate) suspended: HashMap<u64, (Arc<HostAs>, u64)>,
-    /// (Pass E, identity by content) The token last written into the console bytes of the bottom
-    /// level at each destination (`hwrt_write_token`), and the next token's number.
-    pub(crate) tokens: HashMap<u64, u32>,
-    pub(crate) next_token: u32,
-}
-
-/// The token a bottom level's console bytes begin with (16 bytes): magic, number, its complement,
-/// magic. The title relocates structures by copying their bytes (any engine) and then showing the
-/// new pages at the old address (vk204-vk213): the token travels with the bytes.
-pub(crate) fn token_bytes(n: u32) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    for (i, w) in [0x544F_4B58u32, n, !n, 0x414D_5558].into_iter().enumerate() {
-        b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    b
-}
-
-/// The token number in 16 console bytes, if they are a token.
-pub(crate) fn token_of(b: &[u8; 16]) -> Option<u32> {
-    let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
-    (w(0) == 0x544F_4B58 && w(3) == 0x414D_5558 && w(2) == !w(1)).then(|| w(1))
 }
 
 /// A top-level build in flight: once the timeline passes `serial`, its `keeps` (the instance table
@@ -323,7 +300,7 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), forgotten_at: HashMap::default(), built_pages: HashMap::default(), suspended: HashMap::default(), tokens: HashMap::default(), next_token: 1 })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), forgotten_at: HashMap::default(), built_pages: HashMap::default(), suspended: HashMap::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -475,10 +452,7 @@ impl HwRt {
     /// each page of the span, as `built_pages`): those whose pages are back return to the map
     /// (counted), those whose address shows other pages are buried. Returns the dests restored (the
     /// renderer registers them again).
-    /// `token_at`: the token the console bytes at an address hold now (pass E, identity by
-    /// content): a suspended bottom level whose address shows other pages that hold its token is
-    /// the same structure, its bytes copied there by the title.
-    pub(crate) fn revalidate(&mut self, shown: impl Fn(u64, usize) -> Vec<Option<umem::ledger::Backing>>, token_at: impl Fn(u64) -> Option<u32>, serial: u64) -> Vec<u64> {
+    pub(crate) fn revalidate(&mut self, shown: impl Fn(u64, usize) -> Vec<Option<umem::ledger::Backing>>, serial: u64) -> Vec<u64> {
         let mut back = vec![];
         let dests: Vec<u64> = self.suspended.keys().copied().collect();
         for dest in dests {
@@ -493,17 +467,6 @@ impl HwRt {
                 self.stats.restored += 1;
                 back.push(dest);
             } else if now.iter().zip(&built).any(|(n, b)| n.is_some() && n != b) {
-                // Its own token at its address on the new pages: the title copied its bytes there.
-                if self.tokens.get(&dest).is_some_and(|&t| token_at(dest) == Some(t)) {
-                    let (a, _) = self.suspended.remove(&dest).expect("listed");
-                    if let Some(old) = self.map.insert(dest, a) {
-                        self.bury(serial, old);
-                    }
-                    self.version += 1;
-                    self.stats.restored_by_token += 1;
-                    back.push(dest);
-                    continue;
-                }
                 let (a, s) = self.suspended.remove(&dest).expect("listed");
                 self.bury(s.max(serial), a);
                 // (P2-H) The address shows other pages: the structure those pages hold, if a raw
@@ -659,7 +622,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {} (restored {}, from other pages {}, by their token {}; relocated by copies {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {} (restored {}, from other pages {}; relocated by copies {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -676,7 +639,6 @@ impl HwRt {
             s.forgotten,
             s.restored,
             s.restored_by_pages,
-            s.restored_by_token,
             s.relocated,
             s.compacted,
             s.compacted_saved as f64 / 1048576.0,
@@ -843,9 +805,6 @@ impl VulkanBackend {
                     // The console structure lives in title memory at its destination: the host
                     // structure follows those pages (derived.rs).
                     self.hwrt_dest(r.0.build.dest, r.0.build.told.max(1));
-                    if !r.0.build.is_top() {
-                        self.hwrt_write_token(r.0.build.dest, r.0.build.told);
-                    }
                     records.push(r)
                 }
                 Err(e) => self.fail("hardware RT build not made (dropped)", || e),
@@ -1231,39 +1190,12 @@ impl VulkanBackend {
         }
     }
 
-    /// (Pass E, identity by content) The console bytes of the bottom level at `dest` begin with a
-    /// token naming it, written by the GPU in the list's order as the console builder writes its
-    /// header (the bytes are the structure's: its own registration is not told). A relocation
-    /// the title makes copies it with the structure (`HwRt::revalidate`).
-    fn hwrt_write_token(&mut self, dest: u64, told: u64) {
-        let Some(cb) = self.cb else { return };
-        if told < 16 {
-            return;
-        }
-        let Some(d) = self.tm.as_ref().and_then(|t| t.locate_span(dest, 16)) else { return };
-        if d.remaining < 16 || d.offset % 4 != 0 {
-            return;
-        }
-        let Some(h) = self.hwrt.as_mut() else { return };
-        let n = h.next_token;
-        h.next_token = h.next_token.wrapping_add(1).max(1);
-        h.tokens.insert(dest, n);
-        let own = h.dest_registration(dest).map(|r| r.0);
-        if self.batch_gpu_writes.len() < 4096 {
-            self.batch_gpu_writes.push((dest, 16));
-        }
-        umem::derived::wrote_at(dest, 16, self.cur_seq, own, umem::derived::Writer::Gpu);
-        let cb = self.pre_op(cb, "op: copy");
-        unsafe { self.vk.cmd_update_buffer(cb, d.buffer, d.offset, &token_bytes(n)) };
-        self.dirty = true;
-    }
-
     /// (A2) Suspended bottom levels whose pages are back are restored (and registered again) before
     /// the instance table is made.
     fn hwrt_revalidate(&mut self) {
         let serial = self.serial + 1;
         let back = match self.hwrt.as_mut() {
-            Some(h) if !h.suspended.is_empty() => h.revalidate(shown_pages, token_at, serial),
+            Some(h) if !h.suspended.is_empty() => h.revalidate(shown_pages, serial),
             _ => return,
         };
         for dest in back {
@@ -1536,18 +1468,6 @@ mod tests {
         assert_eq!(vertex_kind(87), None);
     }
 
-    /// Pass E: a bottom level's token reads back as its number; other bytes are no token.
-    #[test]
-    fn a_structure_token_names_its_structure_and_nothing_else_is_one() {
-        for n in [1u32, 7, 0xffff_fffe] {
-            assert_eq!(token_of(&token_bytes(n)), Some(n));
-        }
-        assert_eq!(token_of(&[0u8; 16]), None);
-        let mut b = token_bytes(5);
-        b[8] ^= 1;
-        assert_eq!(token_of(&b), None, "a token whose complement does not match is none");
-    }
-
     #[test]
     fn the_prep_push_block_is_the_shaders() {
         let p = Prep { src: 1, dst: 2, aux: 3, count: 4, limit: 5, mode: 6, fmt: 7, used: 8 };
@@ -1557,15 +1477,6 @@ mod tests {
         assert_eq!(&b[36..40], &7u32.to_le_bytes());
         assert_eq!(&b[40..48], &8u64.to_le_bytes());
     }
-}
-
-
-/// (Pass E) The token the console bytes at `dest` hold now, read on the CPU (title memory, as the
-/// title left it; `None`: no token or unreadable).
-fn token_at(dest: u64) -> Option<u32> {
-    let mut b = [0u8; 16];
-    crate::selfread::read_self(dest, &mut b).then_some(())?;
-    token_of(&b)
 }
 
 /// (A2) The physical page each of `n` pages from `dest` (page-aligned down) shows now.
