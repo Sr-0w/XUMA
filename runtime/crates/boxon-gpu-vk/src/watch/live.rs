@@ -207,6 +207,9 @@ pub(crate) mod origin {
     pub(crate) const EXACT: u16 = 512;
     /// Bytes that changed while a mapping change had the block open (a store nothing else saw).
     pub(crate) const UNWATCHED: u16 = 1024;
+    /// With PUT_OFF or UNWATCHED: no fingerprint before (not mapped then, nor when the remapping
+    /// ended): told because unknown, not because changed.
+    pub(crate) const UNKNOWN: u16 = 2048;
 }
 
 std::thread_local! {
@@ -611,9 +614,9 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
-        let changed: Vec<usize> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != block_print(*b))).map(|(b, _)| b).collect();
+        let changed: Vec<(usize, bool)> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != block_print(*b))).map(|(b, before)| (b, before.is_none())).collect();
         PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        merged.extend(changed.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF)));
+        merged.extend(changed.into_iter().map(|(b, unknown)| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF | if unknown { origin::UNKNOWN } else { 0 })));
         // (A block unreadable now is not mapped: no store can have landed; its next mapping is an
         // identity change the ledger tells. Readable now but not then: unknown, told.)
         let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before)| match (before, block_print(b)) {

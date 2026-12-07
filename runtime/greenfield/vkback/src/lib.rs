@@ -655,6 +655,8 @@ pub struct VulkanBackend {
     pub in_place_shapes: u64,
     /// Why the PE side noted each 64 KiB block written last (C8 diagnosis; refresh.rs).
     pub(crate) write_origin: HashMap<u64, u16>,
+    /// C8 errors by the origin mask of their note (all of them, not only the first said).
+    pub conflict_origins: std::collections::BTreeMap<u16, u64>,
     /// The pipeline cache (saved under ~/.cache/boxon/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
     pcache: vk::PipelineCache,
@@ -1056,6 +1058,7 @@ impl VulkanBackend {
                 tex_in_place: 0,
                 in_place_shapes: 0,
                 write_origin: HashMap::default(),
+                conflict_origins: Default::default(),
                 pcache: vk::PipelineCache::null(),
                 pcache_path: None,
                 pcache_off: None,

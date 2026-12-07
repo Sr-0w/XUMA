@@ -262,8 +262,9 @@ impl crate::VulkanBackend {
         // (C8 trace) The page the reported block shows and every address that shows it (aliases).
         let page = umem::ledger::lock().shown_at(at.0 & !(umem::ledger::PAGE - 1)).map(|(n, p)| format!("page {n} gen {} views {:x?}", p.r#gen, p.views)).unwrap_or_else(|| "no page in the ledger".into());
         let since = self.texw.ahead_since.get(&id).copied();
+        *self.conflict_origins.entry(self.write_origin.get(&(at.0 >> 16)).copied().unwrap_or(0)).or_default() += 1;
         let origin = self.write_origin.get(&(at.0 >> 16)).copied().map_or_else(|| "origin unknown".to_string(), |o| {
-            let names = ["fault", "kernel", "reopen", "mapping", "beside", "put off", "uncovered", "other view", "other", "exact"];
+            let names = ["fault", "kernel", "reopen", "mapping", "beside", "put off", "uncovered", "other view", "other", "exact", "unwatched", "unknown"];
             let n: Vec<&str> = names.iter().enumerate().filter(|(i, _)| o & (1 << i) != 0).map(|(_, n)| *n).collect();
             format!("noted by: {}", n.join("+"))
         });
