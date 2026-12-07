@@ -326,6 +326,15 @@ impl Registry {
         pages_of(ranges).any(|a| self.pending.iter().any(|p| p.addr <= a && a < p.addr + p.len))
     }
 
+    /// Whether a page of `ranges` showed nothing the ledger knows at the owner's position (the
+    /// ledger is authoritative: umem's mapping book may already hold a title page whose ledger
+    /// record its single writer, xmem, makes just after; vk233). An object made in place over such
+    /// a page would be registered over pages nobody knows.
+    pub fn unknown_over(&mut self, ledger: &mut Ledger, ranges: &[(u64, u64)]) -> bool {
+        self.advance(ledger, self.position);
+        pages_of(ranges).any(|a| self.seen(ledger, a) == Seen::Unknown)
+    }
+
     /// The owner is about to handle event number `position` of the title's stream: every change made
     /// before that event was sent (stream position `<= position`) is applied, in order. A position
     /// never goes back: a smaller one applies what is before the position reached so far.
@@ -724,6 +733,11 @@ pub fn pending_over(ranges: &[(u64, u64)]) -> bool {
     with(|r, l| r.pending_over(l, ranges))
 }
 
+/// See [`Registry::unknown_over`].
+pub fn unknown_over(ranges: &[(u64, u64)]) -> bool {
+    with(|r, l| r.unknown_over(l, ranges))
+}
+
 /// See [`Registry::advance`].
 pub fn advance(position: u64) {
     with(|r, l| r.advance(l, position))
@@ -1109,6 +1123,24 @@ mod tests {
         // No mapping changed: nothing more to tell.
         r.advance(&mut l, 0);
         assert!(r.take_invalidated().is_empty());
+    }
+
+    /// An in-place object needs every page of its range known to the ledger at the owner's
+    /// position: a hole, or a page the title shows after the position, is unknown there.
+    #[test]
+    fn a_range_is_known_only_where_the_ledger_shows_pages_at_the_position() {
+        let (mut l, mut r, n) = setup(2);
+        assert!(!r.unknown_over(&mut l, &[(A + 0x100, 2 * PAGE - 0x200)]));
+        assert!(r.unknown_over(&mut l, &[(A + PAGE, 2 * PAGE)]), "the third page is a hole");
+        // Shown ahead of the owner (stream 9): unknown at position 0, known from 9 on.
+        l.map(B, &[n[1]]).unwrap();
+        r.drain(&mut l);
+        for p in r.pending.iter_mut() {
+            p.stream = 9;
+        }
+        assert!(r.unknown_over(&mut l, &[(B, 0x10)]));
+        r.advance(&mut l, 9);
+        assert!(!r.unknown_over(&mut l, &[(B, 0x10)]));
     }
 
     /// RT audit 4.4: a structure is named by every address that shows all its pages in order at

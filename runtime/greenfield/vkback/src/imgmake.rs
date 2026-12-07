@@ -232,6 +232,14 @@ impl VulkanBackend {
             self.derived.declined = true;
             return Ok(None);
         }
+        // Every page known to the ledger at the event being handled (the ledger decides, not umem's
+        // mapping book: vk233, a title page in the book whose ledger record came just after; the
+        // in-place registration then met a page nobody knew). Else a copy over holes, told when
+        // the page appears.
+        if umem::derived::unknown_over(&[(address, bytes)]) {
+            self.note("linear texture not in place: a page of it is unknown to the ledger at the event being handled (a copy until it is known)", || format!("{w}x{h} fmt {} at {address:#x}+{bytes:#x}", desc.format));
+            return Ok(None);
+        }
         // The memory behind the address now (umem: one identity per page, C1).
         let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_in_place(address as usize, bytes)) else { return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
