@@ -1,6 +1,13 @@
 # Vulkan backend: state (read first after a compaction)
 
-**2026-12-07 (latest): closure in progress; roadmap in PLAN.md "Roadmap after the closure".**
+**2026-12-07 night (latest): E3 under way** (closure.md "E3 steps, state").
+* S0 census (vk207): the overruns are 64 MiB RT heap blocks against an arena cut into holes of at
+  most 52-58 MiB while ~2 GB is free: fragmentation, not capacity.
+* S1 (`vk-linprobe`): LINEAR images match the console's linear layout byte for byte with levels,
+  layers and 3D; BC and depth cannot be linear here (CONTRACTS.md C1).
+* S3 (586fcacd): arena blocks by class; vk208 is its non-STRICT inventory. Next: S2.
+
+**2026-12-07: closure in progress; roadmap in PLAN.md "Roadmap after the closure".**
 * Work list: docs/xuma/closure.md (groups A-E, E3, DS; decisions). Done and tested: groups A (loud),
   B (loud), C2/C3/C4 (exact homes), C9-10 serial slot scopes (serial recording by default), D2 owner
   check, E2 (RT heaps from arena pieces), A2 suspend/restore, DS-0, DS-1, DS-2 (order by physical

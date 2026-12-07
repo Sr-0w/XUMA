@@ -268,12 +268,9 @@ impl VulkanBackend {
     /// False: nothing is left to evict (the caller allocates all the same; the books say the
     /// overrun).
     ///
-    /// E3 S3: only a texture copy is served by pieces evicted inside blocks (its class's: evicted
-    /// copies leave holes in copy blocks only). Any other class is served by whole blocks emptied
-    /// (an empty block takes any class), as memory from the device is: never by the sum of holes
-    /// in blocks it may not use.
+    /// E3 S3: the arena's classes are a preference (`Arena::fit`): room evicted anywhere may serve
+    /// any class with a range long enough.
     pub(crate) fn reclaim(&mut self, bytes: u64, ty: u32, piece: Option<crate::arena::Class>) -> bool {
-        let holes = piece == Some(crate::arena::Class::Copy);
         let piece = piece.is_some();
         let tick = crate::tick::Tick::now();
         self.reclaimed.at_limit += 1;
@@ -287,7 +284,7 @@ impl VulkanBackend {
         let kind = if self.device_local(ty) { umem::Kind::Vram } else { umem::Kind::GttWriteCombined };
         // (For a piece: at least half a block's worth at a time, so that one wait serves the
         // images that follow.)
-        let (n, _) = self.evict_for(if piece { bytes.max(crate::arena::block() / 2) } else { need }, kind, !holes);
+        let (n, _) = self.evict_for(if piece { bytes.max(crate::arena::block() / 2) } else { need }, kind, !piece);
         if n == 0 {
             self.reclaimed.nothing += 1;
             return freed > 0;
@@ -341,7 +338,7 @@ impl VulkanBackend {
         // heap's room and the free bytes of its blocks together below the reserve.
         for kind in [umem::Kind::Vram, umem::Kind::GttWriteCombined] {
             let vram = kind == umem::Kind::Vram;
-            let inside = self.arena.free_where(Some(crate::arena::Class::Copy), |ty| self.device_local(ty) == vram) as i64;
+            let inside = self.arena.free_where(None, |ty| self.device_local(ty) == vram) as i64;
             let short = reserve() as i64 - books.room(kind).max(0) - inside;
             if short <= 0 {
                 continue;
@@ -407,6 +404,9 @@ impl VulkanBackend {
         let (inplace, inplace_b) = (self.in_place.len(), self.in_place.values().map(|v| v.1).sum::<u64>());
         let past: Vec<String> = self.arena_past.iter().map(|(w, (n, b))| format!("{w} {n} ({} MB)", b >> 20)).collect();
         // E3 S3: blocks by class (blocks, MB free, the longest free range in MB), then the empty ones.
+        // E3 S2: each ring's most bytes in use against its size, and how often it was full.
+        let ring = |name: &str, r: Option<&crate::arena::Ring>| r.map(|r| format!("{name} {}/{} MB (full {})", r.peak >> 20, r.size >> 20, r.full));
+        let rings: Vec<String> = [ring("fill", self.fill_ring.as_ref().map(|x| &x.1)), ring("detile runs", self.run_ring.as_ref().map(|x| &x.1)), ring("upload", self.upload_ring.as_ref().map(|x| &x.1))].into_iter().flatten().collect();
         let classes: Vec<String> = self.arena.by_class().iter().map(|&(c, n, f, l)| format!("{} {n} ({} MB free, largest {} MB)", c.map_or("empty", crate::arena::Class::name), f >> 20, l >> 20)).collect();
         let retired = self.retired.iter().filter(|r| r.2.is_some()).count();
         let retired_b: u64 = self.retired.iter().filter_map(|r| r.2.as_ref()).map(approx).sum();
@@ -435,7 +435,7 @@ impl VulkanBackend {
             let parts: Vec<String> = by.iter().map(|(b, [w, r])| format!("{:#x}: written {} sampled {}", b << 28, w >> 20, r >> 20)).collect();
             format!("{report}; placed textures by address (MB): {}", parts.join(", "))
         };
-        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back; E3 census: RT heap blocks in the arena {rt_pieces} (~{} MB), images in place {inplace} (~{} MB), blocks made past the limit by requester: {}; arena blocks by class: {}{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs, rt_b >> 20, inplace_b >> 20, if past.is_empty() { "none".to_string() } else { past.join(", ") }, classes.join(", "))
+        format!("images own memory {own} (~{} MB), in the arena {ar} (~{} MB; GPU-written {ar_t} ~{} MB, texture copies {} ~{} MB); retired, not freed yet {retired} (~{} MB); kept for the slots showing them {} (~{} MB); depth twins {}; temporary buffers ~{} MB; arena blocks {blocks} ({} MB free, {empty} empty, largest free range {} MB){heaps}; CPU uploads {} ({} MB); copies of views not on 4 bytes: {} held ({} KB), {} made, {} written back; E3 census: RT heap blocks in the arena {rt_pieces} (~{} MB), images in place {inplace} (~{} MB), blocks made past the limit by requester: {}; arena blocks by class: {}; rings used at most: {}{report}", own_b >> 20, ar_b >> 20, ar_t_b >> 20, ar - ar_t, (ar_b - ar_t_b) >> 20, retired_b >> 20, self.kept_shown.len(), kept_b >> 20, self.twins.len(), temps >> 20, free >> 20, largest >> 20, self.cpu_uploads.0, self.cpu_uploads.1 >> 20, self.exact.usage().0, self.exact.usage().1 >> 10, self.exact_copies, self.exact_backs, rt_b >> 20, inplace_b >> 20, if past.is_empty() { "none".to_string() } else { past.join(", ") }, classes.join(", "), if rings.is_empty() { "none".to_string() } else { rings.join(", ") })
     }
 
     /// The budget line (umem's budget, interface 5): the fragmentation of the renderer's

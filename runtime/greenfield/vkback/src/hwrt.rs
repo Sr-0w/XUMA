@@ -703,7 +703,7 @@ impl VulkanBackend {
                 // images' blocks), else the first device-local one it allows.
                 let local = |i: u32| req.memory_type_bits & (1 << i) != 0 && self.device_local(i);
                 let n = self.d.mem.memory_type_count;
-                let ty = (0..n).filter(|&i| local(i)).max_by_key(|&i| self.arena.free_where(Some(crate::arena::Class::Rt), |t| t == i)).or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
+                let ty = (0..n).filter(|&i| local(i)).max_by_key(|&i| self.arena.free_where(None, |t| t == i)).or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
                 let piece = ty.and_then(|ty| self.arena_memory(ty, crate::arena::Class::Rt, req, "an RT heap block"));
                 let Some((mem, off, piece)) = piece else {
                     unsafe { self.d.dev.destroy_buffer(buf, None) };

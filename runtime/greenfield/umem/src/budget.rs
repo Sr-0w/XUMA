@@ -253,6 +253,8 @@ impl Fragments {
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     held: u64,
+    /// Of `held`, the bytes on the card's heap (E3 S2: which accounts take VRAM).
+    vram: u64,
     peak: u64,
     retiring: u64,
     count: u64,
@@ -389,6 +391,9 @@ impl Accounts {
         }
         let a = st.accounts.entry(b.account).or_default();
         a.held += b.bytes;
+        if b.kind == Kind::Vram {
+            a.vram += b.bytes;
+        }
         a.count += 1;
         a.peak = a.peak.max(a.held);
     }
@@ -403,6 +408,9 @@ impl Accounts {
         }
         let a = st.accounts.get_mut(&b.account).unwrap();
         a.held -= b.bytes;
+        if b.kind == Kind::Vram {
+            a.vram = a.vram.saturating_sub(b.bytes);
+        }
         a.count -= 1;
         if let Some(h) = st.heaps.get_mut(b.heap as usize) {
             h.held -= b.bytes;
@@ -555,7 +563,7 @@ impl Accounts {
             .into_iter()
             .map(|account| {
                 let h = st.accounts.get(&account).copied().unwrap_or_default();
-                AccountReport { account, held: h.held, peak: h.peak, retiring: h.retiring, count: h.count, frag: frag.get(&account).copied().unwrap_or_default() }
+                AccountReport { account, held: h.held, vram: h.vram, peak: h.peak, retiring: h.retiring, count: h.count, frag: frag.get(&account).copied().unwrap_or_default() }
             })
             .collect();
         accounts.sort_by(|a, b| b.held.cmp(&a.held).then_with(|| a.account.to_string().cmp(&b.account.to_string())));
@@ -595,6 +603,8 @@ pub struct HeapReport {
 pub struct AccountReport {
     pub account: Account,
     pub held: u64,
+    /// Of `held`, the bytes on the card's heap.
+    pub vram: u64,
     pub peak: u64,
     pub retiring: u64,
     pub count: u64,
@@ -639,7 +649,7 @@ impl fmt::Display for Report {
             write!(f, "; title {}/{} MB ({console})", mb(held), mb(limit))?;
         }
         for a in &self.accounts {
-            write!(f, "; {} {} MB (peak {}, retiring {}, {} objects", a.account, mb(a.held), mb(a.peak), mb(a.retiring), a.count)?;
+            write!(f, "; {} {} MB (VRAM {}, peak {}, retiring {}, {} objects", a.account, mb(a.held), mb(a.vram), mb(a.peak), mb(a.retiring), a.count)?;
             if a.frag.units > 0 {
                 write!(f, "; {} MB free in {} of {} partly used units", mb(a.frag.free), a.frag.partial, a.frag.units)?;
             }

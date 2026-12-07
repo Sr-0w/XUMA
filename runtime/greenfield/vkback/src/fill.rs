@@ -544,10 +544,12 @@ impl VulkanBackend {
                     if t0 < t1 { words.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]); }
                 }
                 if words.is_empty() { continue; }
-            // The piece's runs: in the host-visible run ring (live), else a buffer of their own.
+            // The piece's runs: in the host-visible run ring (live), else a buffer of their own. E3
+            // S2: the CPU writes them, the GPU reads them once (this fill): host memory, not the
+            // card's (they were in its BAR window: 64 MiB of VRAM).
             let bytes = words.len() as u64 * 4;
             if self.live && self.run_ring.is_none() {
-                if let Ok(b) = self.d.buffer_bar(umem::budget::Account::Upload, 64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER).or_else(|_| self.d.buffer(umem::budget::Account::Upload, 64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true)) {
+                if let Ok(b) = self.d.buffer(umem::budget::Account::Upload, 64 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, true) {
                     self.run_ring = Some((b, arena::Ring::new(64 << 20)));
                 }
             }
