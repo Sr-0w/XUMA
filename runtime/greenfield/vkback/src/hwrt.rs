@@ -254,6 +254,10 @@ pub(crate) struct HwRt {
     /// pages showed something else: A2 of the GPU audit).
     pub(crate) unresolved_keys: Vec<u64>,
     pub(crate) built_at: HashMap<u64, u32>,
+    /// (Diagnostic, RT audit's first step: no behaviour depends on it) how the last bottom level at
+    /// each destination was made (1 built, 2 rehydrated, 3 copied) and the footprint it was
+    /// registered over (`told`).
+    pub(crate) made_how: HashMap<u64, (u8, u64)>,
     pub(crate) forgotten_at: HashMap<u64, u32>,
     /// C9.7 (audit A2: a structure's identity is its pages): the physical pages each bottom level's
     /// console structure was built in, page by page (None: nothing shown there).
@@ -300,7 +304,7 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), forgotten_at: HashMap::default(), built_pages: HashMap::default(), suspended: HashMap::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), built_pages: HashMap::default(), suspended: HashMap::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -1157,6 +1161,7 @@ impl VulkanBackend {
             }
             if !top {
                 *h.built_at.entry(dest).or_default() += 1;
+                h.made_how.insert(dest, (if p.build.rehydrate { 2 } else { 1 }, p.build.told));
             }
             if let Some(old) = h.map.insert(dest, a) {
                 h.bury(serial, old);
@@ -1258,6 +1263,9 @@ impl VulkanBackend {
         }
         // The copy lives at `dest` with the source's span.
         let span = h.dest_registration(src).map_or(1, |r| r.1);
+        if !top {
+            h.made_how.insert(dest, (3, span));
+        }
         self.hwrt_dest(dest, span);
         if top {
             if let Some(cb) = self.cb {

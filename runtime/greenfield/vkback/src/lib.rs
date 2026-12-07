@@ -1548,7 +1548,19 @@ impl VulkanBackend {
                         }
                         None => "pages not recorded".to_string(),
                     };
-                    format!("{k:#x} (built there {}, forgotten there {}, suspended {}, now: {pages})", h.built_at.get(k).copied().unwrap_or(0), h.forgotten_at.get(k).copied().unwrap_or(0), h.suspended.contains_key(k))
+                    // (RT audit, first step: measured only.) How it was made, its registered footprint
+                    // against the title's mapping extent at its address, which pages differ, and the
+                    // first header words of the console bytes there.
+                    let (how, told) = h.made_how.get(k).copied().unwrap_or((0, 0));
+                    let how = ["?", "built", "rehydrated", "copied"][how as usize];
+                    let extent = umem::ledger::lock().extent_at(*k).map_or_else(|| "no extent".to_string(), |(b, l)| format!("extent {b:#x}+{l:#x}, footprint {} its end by {:#x}", if *k + told > b + l { "passes" } else { "within" }, (*k + told).abs_diff(b + l)));
+                    let differ: Vec<usize> = h.built_pages.get(k).map(|(_, built)| {
+                        let now = crate::hwrt::shown_pages(*k, built.len());
+                        now.iter().zip(built).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).take(8).collect()
+                    }).unwrap_or_default();
+                    let mut hdr = [0u8; 8];
+                    let words = if crate::selfread::read_self(*k, &mut hdr) { format!("{:#010x} {:#010x}", u32::from_le_bytes(hdr[..4].try_into().unwrap()), u32::from_le_bytes(hdr[4..].try_into().unwrap())) } else { "unreadable".into() };
+                    format!("{k:#x} (built there {}, forgotten there {}, suspended {}, now: {pages}; {how}, told {told:#x}, {extent}; differing pages {differ:?}; header {words})", h.built_at.get(k).copied().unwrap_or(0), h.forgotten_at.get(k).copied().unwrap_or(0), h.suspended.contains_key(k))
                 }).collect()).unwrap_or_default();
                 self.fail("C9: hardware RT top level: an instance names an address with no host bottom level (inactive)", || format!("{now} instances in the builds the GPU finished up to serial {done}; addresses: {}", what.join(", ")));
             }
