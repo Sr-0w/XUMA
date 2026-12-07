@@ -129,12 +129,12 @@ pub(super) fn mapped_now(at: usize, len: usize) {
     let mut l = live();
     let keys: Vec<usize> = l.fresh_put_off.range(first..last).filter(|(_, p)| p.is_none()).map(|(&b, _)| b).collect();
     for b in keys {
-        l.fresh_put_off.insert(b, block_print(b));
+        l.fresh_put_off.insert(b, page_print(b));
     }
     drop(l);
     for (b, print) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
         if print.is_none() && (first..last).contains(b) {
-            *print = block_print(*b);
+            *print = page_print(*b);
         }
     }
 }
@@ -208,7 +208,8 @@ pub(super) fn sync_before_kernel_write(at: usize, len: usize) {
             done = super::c8trace::SYNC_MADE;
         }
     }
-    super::c8trace::note(super::c8trace::Path::Kernel, at, 0, state, done);
+    // (The trace's instruction field holds the length for a kernel write: no instruction.)
+    super::c8trace::note(super::c8trace::Path::Kernel, at, len, state, done);
 }
 
 /// Whether `block` carries an early mark (tests).
@@ -221,6 +222,12 @@ pub(super) fn sync_early_marked(block: usize) -> bool {
 #[cfg(test)]
 pub(super) fn page_synced_for_test(block: usize) -> bool {
     page_synced(block)
+}
+
+/// `page_print` and `block_print` for the tests.
+#[cfg(test)]
+pub(super) fn prints_for_test(block: usize) -> (Option<u64>, Option<u64>) {
+    (block_print(block), page_print(block))
 }
 
 /// `take_early` for the tests (the synchronisation itself needs the renderer).
@@ -318,7 +325,7 @@ pub(super) fn opened_by_mapping(block: usize) -> bool {
     if ORIGIN.with(std::cell::Cell::get) != origin::MAPPING || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    let print = block_print(block);
+    let print = page_print(block);
     LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).push((block, print));
     true
 }
@@ -334,13 +341,13 @@ pub(super) fn remapping_done() {
     let mut l = live();
     for (&b, print) in l.fresh_put_off.iter_mut() {
         if print.is_none() {
-            *print = block_print(b);
+            *print = page_print(b);
         }
     }
     drop(l);
     for (b, print) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
         if print.is_none() {
-            *print = block_print(*b);
+            *print = page_print(*b);
         }
     }
 }
@@ -371,6 +378,13 @@ fn block_print(block: usize) -> Option<u64> {
         h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
     }
     Some(h)
+}
+
+/// The fingerprint of the physical page `block` shows, read through any view of it that the CPU
+/// can read (vk224: 28 C8 errors were blocks of a GPU-only view, which has no CPU mapping, told as
+/// written for want of a fingerprint; a store reaches such a page only through a CPU view).
+fn page_print(block: usize) -> Option<u64> {
+    block_print(block).or_else(|| same_page(block).into_iter().find_map(block_print))
 }
 
 /// Notes `[at, at + len)` written, for vkback.
@@ -593,7 +607,7 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
     } else {
         for &b in &fresh {
-            l.fresh_put_off.entry(b).or_insert_with(|| block_print(b));
+            l.fresh_put_off.entry(b).or_insert_with(|| page_print(b));
         }
         l.rearm.extend(fresh);
     }
@@ -676,12 +690,12 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
-        let changed: Vec<(usize, bool)> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != block_print(*b))).map(|(b, before)| (b, before.is_none())).collect();
+        let changed: Vec<(usize, bool)> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != page_print(*b))).map(|(b, before)| (b, before.is_none())).collect();
         PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
         merged.extend(changed.into_iter().map(|(b, unknown)| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF | if unknown { origin::UNKNOWN } else { 0 })));
         // (A block unreadable now is not mapped: no store can have landed; its next mapping is an
         // identity change the ledger tells. Readable now but not then: unknown, told.)
-        let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before)| match (before, block_print(b)) {
+        let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before)| match (before, page_print(b)) {
             (_, None) => false,
             (Some(x), Some(y)) => x != y,
             (None, Some(_)) => true,

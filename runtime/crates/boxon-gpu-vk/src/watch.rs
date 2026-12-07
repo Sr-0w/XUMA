@@ -3414,6 +3414,26 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// C8 (vk224): the fingerprint of a page a view cannot read (a GPU-only view has no CPU mapping)
+    /// is read through another view of it, so a put-off guard there is not told as written for
+    /// want of one.
+    #[test]
+    fn a_page_unreadable_at_one_view_is_fingerprinted_through_another() {
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+        let _serial = super::live_serial();
+        let (section, one, two) = two_views(BLOCK);
+        let mut old = 0;
+        // SAFETY: our own view, made unreadable as a GPU-only view is.
+        assert_ne!(unsafe { VirtualProtect(one as *const _, BLOCK, PAGE_NOACCESS, &mut old) }, 0);
+        let (own, page) = live::prints_for_test(one / BLOCK);
+        assert!(own.is_none(), "an unreadable view was fingerprinted");
+        assert!(page.is_some(), "the page was not fingerprinted through its other view");
+        assert_eq!(page, live::prints_for_test(two / BLOCK).0, "the page's fingerprint is not its bytes'");
+        // SAFETY: as above.
+        unsafe { VirtualProtect(one as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     /// A write opens the view it goes through and no other: the others stay
     /// read-only, are told as written, and take writes of their own.
     #[test]
