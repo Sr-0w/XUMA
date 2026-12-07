@@ -28,6 +28,26 @@ lands.
   every GPU write at completion, poison binding of unbound pages, ledger vs OS comparison.
 * **Gaps (today)**: no such ledger: page identity is kept in eight tables under five namespaces,
   without state or owner (study 2.1); M0-M5 builds it.
+* **Publication (2026-12-07, [ledger-publication-audit.md](ledger-publication-audit.md))**. What a
+  title address shows is published in the ledger by **umem**, in the critical section (its state
+  lock) that changes its mapping book, for committed memory and for the title's pool pages
+  (`Memory::pool_title_pages`; umem `publish.rs`): no thread sees a page in the book that the
+  ledger does not show, or the reverse. The one declared exception: a part of a view the host
+  takes away whole to cut it and maps again at once (`Memory::title_keeps`; not in process, where
+  umem unviews the cut alone). Each fact of the ledger has one writer: the pages (`allocate`,
+  `free`): xmem; what an address shows: umem; the extents: xmem, over published pages
+  (`record_extent` refuses otherwise). An owner that makes an object *of* the pages (an image in
+  place) asks `Memory::in_place`, which holds the derived registry's lock, the state lock and the
+  ledger's (in that order) and answers for the owner's position; the lock-free lookup answers
+  where an address is on the GPU, never which page it is.
+  **Owner**: umem (`publish.rs`, `inplace.rs`). **Check**: run-time: `C0: umem's book maps title
+  memory whose pages the ledger does not show` (`in_place`), `C0: the page ledger refused a title
+  view umem mapped`, `C0: the page ledger disagrees with xmem's tables` (an extent over a page not
+  shown), the C0 check of each report window (the book's page is the ledger's, nothing in
+  transit, no extent over a hidden page). Tests: boxon-hle `ledger_publication.rs`
+  (`a_consumer_never_sees_umems_book_apart_from_the_ledger`: the observation is made at umem's
+  publication step, `umem::observe_publications`; it fails on the order before),
+  `the_kept_parts_of_a_split_view_never_leave_the_books`; umem `publication.rs`.
 
 ## C1. Physical identity of title memory
 * **Contract**: every title page has exactly one physical identity (a umem pool page); every view
@@ -296,6 +316,7 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
 | CPU write -> GPU read -> CPU read, window and in-place image | C1, C2, C3 | to add |
 | free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); descriptor slots rewritten under a batch in flight: `memory_contracts` `c4_*` (done, step 4); umem pieces: to add |
 | remap under an image/descriptor/structure | C5 | to add |
+| a consumer at the publication step of a mapping call (map, replace, copy, unmap, split; CPU and GPU-only spaces) | C0 publication | **done**: boxon-hle `ledger_publication.rs`, umem `publication.rs` (ledger-publication-audit.md) |
 | BLAS/TLAS build, publish, query hit/miss | E | to add (structures now suballocated: bufheap.rs) |
 | streaming: status => bytes present; pending remap over a destination | C3, G | to add |
 
