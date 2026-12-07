@@ -161,6 +161,10 @@ pub(crate) struct Stats {
     pub forgotten: u64,
     /// (A2) Suspended bottom levels whose pages came back at their address.
     pub restored: u64,
+    /// (P2-H) Bottom levels whose console bytes a raw memory copy took to another address (the host
+    /// structure follows), and suspended ones restored from the structure their new pages hold.
+    pub relocated: u64,
+    pub restored_by_pages: u64,
     /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
     pub compacted: u64,
     pub compacted_saved: u64,
@@ -452,9 +456,9 @@ impl HwRt {
         let mut back = vec![];
         let dests: Vec<u64> = self.suspended.keys().copied().collect();
         for dest in dests {
-            let Some((_, built)) = self.built_pages.get(&dest) else { continue };
+            let Some(built) = self.built_pages.get(&dest).map(|b| b.1.clone()) else { continue };
             let now = shown(dest, built.len());
-            if now == *built {
+            if now == built {
                 let (a, _) = self.suspended.remove(&dest).expect("listed");
                 if let Some(old) = self.map.insert(dest, a) {
                     self.bury(serial, old);
@@ -462,10 +466,27 @@ impl HwRt {
                 self.version += 1;
                 self.stats.restored += 1;
                 back.push(dest);
-            } else if now.iter().zip(built).any(|(n, b)| n.is_some() && n != b) {
+            } else if now.iter().zip(&built).any(|(n, b)| n.is_some() && n != b) {
                 let (a, s) = self.suspended.remove(&dest).expect("listed");
                 self.bury(s.max(serial), a);
-                self.built_pages.remove(&dest);
+                // (P2-H) The address shows other pages: the structure those pages hold, if a raw
+                // copy put a structure's bytes there (`relocate`: registered at its copy address
+                // with these pages), is the one at this address now. A structure follows its pages.
+                let span = built.len();
+                let held = self.built_pages.iter().filter(|&(&other, (_, pages))| other != dest && pages.len() >= span && pages[..span] == now[..] && now.iter().all(Option::is_some)).find_map(|(&other, _)| self.map.get(&other).filter(|o| !o.top).cloned());
+                if let Some(o) = held {
+                    if let Some(old) = self.map.insert(dest, o) {
+                        self.bury(serial, old);
+                    }
+                    self.version += 1;
+                    self.stats.restored_by_pages += 1;
+                    back.push(dest);
+                    if let Some(b) = self.built_pages.get_mut(&dest) {
+                        b.1 = now;
+                    }
+                } else {
+                    self.built_pages.remove(&dest);
+                }
             }
         }
         back
@@ -601,7 +622,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {} (restored {}, from other pages {}; relocated by copies {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -616,6 +637,9 @@ impl HwRt {
             s.bound,
             s.bound_missing,
             s.forgotten,
+            s.restored,
+            s.restored_by_pages,
+            s.relocated,
             s.compacted,
             s.compacted_saved as f64 / 1048576.0,
             s.compact_queried,
@@ -1180,6 +1204,28 @@ impl VulkanBackend {
                 h.dests.remove(&dest);
             }
             self.hwrt_dest(dest, span.max(1));
+        }
+    }
+
+    /// (P2-H, gpu-coherence-audit.md) A raw copy of title memory `[src, src + len)` to `dst`: the
+    /// console bytes of each bottom level that starts in the source now also lie at the same offset
+    /// from `dst`; the structure exists there (the title relocates structures by copying their bytes
+    /// and then showing the new pages at the old address: vk204-vk211 "now: other pages"). The host
+    /// structure follows, as a clone copy (mode 0) would make it.
+    pub(crate) fn hwrt_relocate(&mut self, dst: u64, src: u64, len: u64) {
+        let Some(h) = self.hwrt.as_ref() else { return };
+        if dst == src || len == 0 {
+            return;
+        }
+        let moved: Vec<u64> = h.map.iter().filter(|&(&d, a)| !a.top && d >= src && d < src + len).map(|(&d, _)| d).collect();
+        for d in moved {
+            let to = dst + (d - src);
+            if let Some(h) = self.hwrt.as_mut() {
+                h.stats.relocated += 1;
+                // (Counted as a relocation, not as a title copy call.)
+                h.stats.copies = h.stats.copies.saturating_sub(1);
+            }
+            self.hwrt_copy(to, d, 0);
         }
     }
 

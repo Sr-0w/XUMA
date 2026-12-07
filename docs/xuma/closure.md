@@ -149,6 +149,15 @@ C4 measure (vk206): **329 depth-twin slots reached only by a computed index** (n
 
 C3 cost (vk206): 1,004,166 clamps put at their own op (conservative rule), P95/P99 unchanged (236/462 ms); listed with the disabled optimisations.
 
+C8 open item, analysed 2026-12-07 (vk211/vk212: 16 a run, BC3 sRGB and RGBA8 render-target copies,
+reported range wholly inside the texture, no "cpu sync" line): the synchronisation on CPU access
+(cpusync.rs) did not run for these stores; cpu-access-sync.md names the case "a copy that became
+GPU-written after its guards were set". Next step: the report's stream position against the
+position at which the copy became ahead (TexWatch to record it): a store earlier in the stream than
+the GPU write is ordered before it (the console's bytes are the store's, then the GPU's texels),
+which a page-range refill made before that GPU write would give; a store later is a missed
+synchronisation. Pass C.
+
 C8 open item (every run, ~50 a run): "a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)": the title's CPU stores into memory whose GPU-written copy is ahead; loud; the merge of such stores (cpusync, step 3) does not cover these cases: to classify (which textures) and resolve in pass C.
 
 Pass E open item (from C9-7): bottom levels whose bytes the title relocates into other physical pages at
