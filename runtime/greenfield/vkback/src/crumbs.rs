@@ -83,15 +83,9 @@ pub fn offset(seq: u32, end: bool) -> u64 {
     ((usize::from(end) * RING + seq as usize % RING) * 4) as u64
 }
 
-/// After a device loss: the ops started and not finished (newest first, at most 24), and the
-/// newest finished one.
-pub fn report() -> Option<String> {
-    let info = INFO.get()?;
-    let p = MARKS.load(Ordering::Acquire) as *const u32;
-    if p.is_null() {
-        return None;
-    }
-    let issued = SEQ.load(Ordering::Relaxed);
+/// The markers as the device left them: the ops started and not finished (newest first), the
+/// newest started and the newest finished.
+fn scan(p: *const u32) -> (Vec<u32>, u32, u32) {
     // SAFETY: `p` maps 2 * RING u32 for the process; the GPU no longer writes after the loss
     // (volatile reads: the memory is written by the device).
     let read = |k: usize| unsafe { std::ptr::read_volatile(p.add(k)) };
@@ -112,6 +106,38 @@ pub fn report() -> Option<String> {
         }
     }
     open.sort_unstable_by(|a, b| b.cmp(a));
+    (open, last_started, last_done)
+}
+
+/// After a device loss: the title pipelines of the ops started and not finished, each once, in
+/// the order of [`report`] (newest op first; 0, the renderer's own dispatches, left out). The
+/// caller names their programs (`VulkanBackend::pipeline_desc`): the faulting program is among
+/// them, and its container can be translated and read offline.
+pub fn open_pipelines() -> Vec<u64> {
+    let (Some(info), p) = (INFO.get(), MARKS.load(Ordering::Acquire) as *const u32) else { return vec![] };
+    if p.is_null() {
+        return vec![];
+    }
+    let mut out = vec![];
+    for q in scan(p).0 {
+        let id = info.pipeline[q as usize % RING].load(Ordering::Relaxed);
+        if id != 0 && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// After a device loss: the ops started and not finished (newest first, at most 24), and the
+/// newest finished one.
+pub fn report() -> Option<String> {
+    let info = INFO.get()?;
+    let p = MARKS.load(Ordering::Acquire) as *const u32;
+    if p.is_null() {
+        return None;
+    }
+    let issued = SEQ.load(Ordering::Relaxed);
+    let (open, last_started, last_done) = scan(p);
     let describe = |seq: u32| {
         let i = seq as usize % RING;
         let w = info.what[i].load(Ordering::Relaxed);

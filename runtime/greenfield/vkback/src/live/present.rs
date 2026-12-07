@@ -30,7 +30,7 @@ impl Live {
             (self.log)(&format!("  pass B: descriptors written at view-table entry indices: {} so far", crate::VIRTUAL_DESC_WRITES.load(std::sync::atomic::Ordering::Relaxed)));
         }
         if crate::direct_skip() && self.stats.presents % 300 == 0 {
-            (self.log)(&format!("  pass B step 2: title view-heap slot reads left out (entry read directly): {} so far", super::slots::DIRECT_SKIPPED.load(std::sync::atomic::Ordering::Relaxed)));
+            (self.log)(&format!("  pass B step 2: title view-heap slot reads left out (entry read directly): {} so far; slots whose earlier view was let go for an entry {}", super::slots::DIRECT_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), super::slots::DIRECT_LET_GO.load(std::sync::atomic::Ordering::Relaxed)));
         }
         if self.stats.presents % 300 == 0
             && let Some(line) = crate::slotstable::report()
