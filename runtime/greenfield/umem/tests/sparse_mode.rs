@@ -7,22 +7,38 @@ use umem::*;
 
 fn cfg() -> Config { small_cfg() }
 
-/// The title window (flatimpl): one sparse buffer from title address 0 to `1 << TITLE_ADDRESS_BITS`
-/// whose byte `a` is title address `a`, where every mapping below that end lands; shaders read title
-/// memory through views of it (vkback `flatviews.rs`).
+/// The title window (flatimpl): title addresses 0 to `1 << TITLE_ADDRESS_BITS` as one flat device
+/// range whose byte `a` is title address `a` (device address = title address + one constant), where
+/// every mapping below that end lands; shaders read title memory through views of it (vkback
+/// `flatviews.rs`). One sparse buffer elsewhere; on Windows eight back-to-back 16 GiB buffers
+/// (AMD's driver makes capture/replay sparse buffers of at most 16 GiB: umem lib.rs `WIN_SHIFT`,
+/// 7dd8522d), so there the location's buffer is the window that holds the address and its offset
+/// is the address within that window. (The test asserted one buffer until 2026-12-07, failing on
+/// Windows since that change.)
 #[test]
 fn the_title_window_holds_every_title_address_at_its_own_offset() {
+    #[cfg(windows)]
+    const WIN: u64 = 1 << 34;
+    #[cfg(not(windows))]
+    const WIN: u64 = 1 << TITLE_ADDRESS_BITS;
     let h = harness(cfg());
     let (buffer, da) = h.mem.title_window().expect("a title window in sparse mode");
     assert_eq!(h.mem.title_window(), Some((buffer, da)), "made once");
     // (window_low may lie past 2^37: the pid spreads it over 4 TiB.)
     let w = (0x18_0000_0000usize..1 << TITLE_ADDRESS_BITS).step_by(0x1000_0000).find_map(|a| reserve(Some(a), 64 * MIB).ok()).unwrap();
     let a = h.mem.commit(Kind::GttCached, w, 4 * MIB).unwrap();
-    let l = h.mem.locate(w + 4096).unwrap();
-    assert_eq!(l.buffer, buffer, "a mapping below the window's end lands in the title window");
-    assert_eq!(l.offset, w as u64 + 4096);
-    assert_eq!(l.device_address, da + w as u64 + 4096);
+    let at = w as u64 + 4096;
+    let l = h.mem.locate(at as usize).unwrap();
+    assert_eq!(l.device_address, da + at, "device address = title address + the title window's constant");
     assert_eq!(h.mem.device_bias(), da);
+    assert_eq!(l.offset, at % WIN, "the address is not at its own offset in its window");
+    if at < WIN {
+        assert_eq!(l.buffer, buffer, "an address of the first window lands in it");
+    }
+    // Another address of the same window: the same buffer, the same constant.
+    let l2 = h.mem.locate(w + 2 * MIB as usize).unwrap();
+    assert_eq!(l2.buffer, l.buffer, "one window holds one 16 GiB stretch of title addresses");
+    assert_eq!(l2.device_address, da + w as u64 + 2 * MIB);
     h.mem.decommit(&a).unwrap();
 }
 

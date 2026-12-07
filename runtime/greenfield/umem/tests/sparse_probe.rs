@@ -55,8 +55,13 @@ fn sparse_window_aliases_title_pages() {
         let req = h.mem.device().get_buffer_memory_requirements({
             let (b, _) = sparse_buffer(&h, MIB, 0).unwrap(); b });
         println!("  sparse buffer alignment {} KiB, memory_type_bits {:#x}, block memory_offset {:#x}", req.alignment >> 10, req.memory_type_bits, ext.memory_offset);
-        let t1 = BIAS + 0x10_0000_0000u64;
-        let t2 = BIAS + 0x20_0000_0000u64;
+        // (AMD's Windows driver makes capture/replay sparse buffers only below 2^48 and of at most
+        // 16 GiB (umem lib.rs `WIN_SHIFT`): there the two windows take the addresses it gives; the
+        // aliasing they show is the same.)
+        #[cfg(windows)]
+        let (t1, t2) = (0u64, 0u64);
+        #[cfg(not(windows))]
+        let (t1, t2) = (BIAS + 0x10_0000_0000u64, BIAS + 0x20_0000_0000u64);
         let (s1, a1) = sparse_buffer(&h, GIB, t1).unwrap();
         let (s2, a2) = sparse_buffer(&h, GIB, t2).unwrap();
         println!("  windows at {a1:#x} and {a2:#x}");

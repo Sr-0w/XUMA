@@ -1,5 +1,30 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 afternoon (latest): interface layouts, test suites, RT footprint.**
+* Interface versions in one process (lead: prove no wrong method resolution in production). The
+  list and queue tables differ by layout (`ID3D12Device11` titles: two more methods, later slots).
+  Evidence and invariant (gpu-vk `device.rs` `Layout`):
+  - a table is chosen when its object is made and never changes (`Object::new(&table)`);
+  - lists and queues are made only by device methods, and the device pointer comes only from its
+    creation, so the layout is known before any list or queue exists; making one without it is
+    refused (rule-32);
+  - the first creation fixes the layout for the process (`fix_layout`, compare-exchange); a later
+    creation at the other level is refused (rule-32, `E_NOINTERFACE`), never followed; queries at
+    any level never change it;
+  - the title creates its device once per run (vk226, vk228, vk230: one "D3D12.X device" line,
+    version 0x20004), and one executable calls through one set of headers.
+  Before: a process-wide flag set by any creation at the newer level, so a second creation could
+  have given objects of one interface two tables. Tests: `the_first_creation_fixes_one_layout_per_process`
+  (each order, other levels, queries); list and queue tests create the title's device first and
+  check the newer slots unconditionally (no more test outcome depending on test order).
+* Mechanical splits (size rule 1500): vkback retire/setup/hwrt ident/live release/execworker
+  indirect, gpu-vk watch guard, umem create/extents.
+* umem `sparse_mode`/`sparse_probe` rewritten for the Windows title window (8 sparse buffers of
+  16 GiB; the driver chooses addresses above 2^48): same invariants (address = base + offset, one
+  buffer per window, aliasing seen by the CPU).
+* RT footprint: rehydrated structures are packed at the call (0x81020006) or unpacked
+  (0x80020006); both read now (vk230: the packed form was missed, 0 matches).
+
 **2026-12-07 late morning (latest): C8 at 0 in vk226** (PLAN.md "C8 CPU-store coherence":
 result, causes, what is left). RT audit delivered (docs/xuma/rt-architecture-audit.md: identity by
 the structure's exact footprint at the build's position; awaiting the lead's review before any RT

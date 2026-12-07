@@ -256,7 +256,9 @@ fn list_commands_go_through_the_tape() {
     let direct = ["self.d.dev.cmd_", "self.mesh.cmd_", "self.dbx.cmd_", "m5.cmd_", "be.d.dev.cmd_"];
     let mut failures = vec![];
     for (rel, text) in sources() {
-        if !rel.starts_with("greenfield/vkback/src/") || rel.ends_with("/tape.rs") || rel.contains("/present") {
+        // (shtest.rs: the shader test harness records its own one-shot command buffers, never a
+        // title list; it has no tape.)
+        if !rel.starts_with("greenfield/vkback/src/") || rel.ends_with("/tape.rs") || rel.contains("/present") || rel.ends_with("/shtest.rs") {
             continue;
         }
         for (i, l) in non_test(&rel, &text).iter().enumerate() {

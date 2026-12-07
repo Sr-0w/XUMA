@@ -7,6 +7,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 
 use crate::object::{
     self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, HRESULT, Iid, Object, S_FALSE, S_OK, Table, This,
@@ -126,6 +128,17 @@ pub(crate) fn device() -> This {
 /// with the interface version; the rest (ring and scratch sizes, features
 /// to leave out) does not matter to us yet.
 pub extern "system" fn create(
+    adapter: *const c_void,
+    parameters: *const u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    create_in(&LAYOUT, adapter, parameters, iid, out)
+}
+
+/// `create` with the layout kept in `layout` (the process's `LAYOUT`; a test's own).
+fn create_in(
+    layout: &AtomicU8,
     _adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -150,22 +163,62 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
-    if *iid == LEVEL_IIDS[8] {
-        NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
+    let wanted = if *iid == LEVEL_IIDS[8] { Layout::Newer } else { Layout::Older };
+    if let Err(fixed) = fix_layout(layout, wanted) {
+        tracing::error!(iid = %guid_text(iid), ?fixed, ?wanted, "rule32: the device created again at another level: its lists and queues would have two layouts in one process");
+        return E_NOINTERFACE;
     }
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
-/// Set when the title creates the device as `ID3D12Device11`. Its lists and
-/// queues then have the newer layouts (two more methods each; see
-/// `list` and `queue`), although the interface version stays 2.4.
-/// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (newer `ID3D12Device11` targets vs. older D3D12.X builds);
-/// look for a better one if a target breaks the rule.
-static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The method layouts of the lists and queues of a process. A device created as `ID3D12Device11`
+/// has the newer ones (two more methods each, see `list` and `queue`), although the interface
+/// version stays 2.4; any other level the older ones.
+///
+/// One layout per process, fixed by the first device creation (`LAYOUT`), before any list or
+/// queue can exist (they are made by device methods, and the device is handed out by its
+/// creation only). A table is chosen when its object is made and never changes. The layout is the
+/// title's compile-time choice: every call site of one executable uses the same headers. A later
+/// creation at the other level would give objects of the same interface two tables: it is
+/// refused (rule-32), not followed.
+/// shortcut: the creation interface is the only sign of the newer layouts we have (newer
+/// `ID3D12Device11` targets vs. older D3D12.X builds); look for a better one if a target breaks
+/// the rule.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Layout {
+    Older = 1,
+    Newer = 2,
+}
 
-pub(crate) fn newer() -> bool {
-    NEWER.load(std::sync::atomic::Ordering::Relaxed)
+/// 0 until the device is created, then a `Layout`.
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
+
+/// Fixes `slot` to `wanted` if no layout is fixed yet. `Err`: the other layout was fixed first.
+fn fix_layout(slot: &AtomicU8, wanted: Layout) -> Result<(), Layout> {
+    match slot.compare_exchange(0, wanted as u8, AcqRel, Acquire) {
+        Ok(_) => Ok(()),
+        Err(v) if v == wanted as u8 => Ok(()),
+        Err(_) => Err(if wanted == Layout::Newer { Layout::Older } else { Layout::Newer }),
+    }
+}
+
+/// The layout of the lists and queues made now; `None` before the device is created (no title
+/// can make one then).
+pub(crate) fn layout() -> Option<Layout> {
+    match LAYOUT.load(Acquire) {
+        1 => Some(Layout::Older),
+        2 => Some(Layout::Newer),
+        _ => None,
+    }
+}
+
+/// Creates the device as the title does (`ID3D12Device11`), for the tests that make lists and
+/// queues: they then have the title's layout.
+#[cfg(test)]
+pub(crate) fn create_for_tests() {
+    let (version, mut device) = (CHECKED_VERSION, std::ptr::null());
+    assert_eq!(create(std::ptr::null(), &version, &LEVEL_IIDS[8], &mut device), S_OK);
 }
 
 /// The device, or its DXGI side.
@@ -481,11 +534,45 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
-    fn create_as(iid: &Iid) -> (HRESULT, This) {
+    /// Creates the device as `iid` with a layout of the test's own (`layout`).
+    fn create_in_as(layout: &AtomicU8, iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
         let mut device = std::ptr::null();
-        let hr = create(std::ptr::null(), &version, iid, &mut device);
+        let hr = create_in(layout, std::ptr::null(), &version, iid, &mut device);
         (hr, device)
+    }
+
+    fn create_as(iid: &Iid) -> (HRESULT, This) {
+        create_in_as(&AtomicU8::new(0), iid)
+    }
+
+    /// The first creation fixes the layout of the process's lists and queues; creating the
+    /// device again at the same level is answered, at the other level refused, so no two
+    /// objects of one interface can have different tables.
+    #[test]
+    fn the_first_creation_fixes_one_layout_per_process() {
+        for (first, second) in [(&LEVEL_IIDS[8], &IID), (&IID, &LEVEL_IIDS[8]), (&LEVEL_IIDS[3], &LEVEL_IIDS[8])] {
+            let layout = AtomicU8::new(0);
+            assert_eq!(create_in_as(&layout, first).0, S_OK);
+            let fixed = layout.load(Acquire);
+            assert_eq!(fixed, if *first == LEVEL_IIDS[8] { Layout::Newer } else { Layout::Older } as u8);
+            assert_eq!(create_in_as(&layout, first).0, S_OK);
+            let mut out = std::ptr::null();
+            let version = CHECKED_VERSION;
+            assert_eq!(create_in(&layout, std::ptr::null(), &version, second, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+            assert_eq!(layout.load(Acquire), fixed);
+            // Other levels of the same layout are the same device.
+            for iid in std::iter::once(&IID).chain(&LEVEL_IIDS[..8]) {
+                assert_eq!(create_in_as(&layout, iid).0, if fixed == Layout::Older as u8 { S_OK } else { E_NOINTERFACE });
+            }
+        }
+        // Queries never change the layout: only the creation chooses it.
+        let layout = AtomicU8::new(0);
+        let (_, device) = create_in_as(&layout, &IID);
+        let mut same = std::ptr::null();
+        assert_eq!(query_interface(device, &LEVEL_IIDS[8], &mut same), S_OK);
+        assert_eq!(layout.load(Acquire), Layout::Older as u8);
     }
 
     #[test]

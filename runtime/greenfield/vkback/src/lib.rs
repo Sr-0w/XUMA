@@ -16,6 +16,8 @@ macro_rules! envc {
 }
 
 pub mod collect;
+mod retire;
+mod setup;
 pub mod c9ev;
 pub mod cpusync;
 pub mod tape;
@@ -1160,73 +1162,6 @@ impl VulkanBackend {
         }
     }
 
-    /// t255, the zeroed buffer, and the views over title memory (`flatviews.rs`).
-    fn setup_root_buffers(&mut self) -> Result<(), String> {
-        self.null_fill()?;
-        let dz = self.d.buffer(umem::budget::Account::Other("zeros"), 16 << 20, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
-        self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, dz.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        self.zero_buf = Some(dz);
-        // Device-local: entries are written in command order through the staging copies (a CPU write would race recorded ops).
-        let st = self.d.buffer(umem::budget::Account::Descriptor, SLOT_STRIDES_BYTES.next_multiple_of(slotstore::BLOCK), vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, false)?;
-        self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        // Pass E: the heap RTAS buffer and its descriptor at set 0 binding 7 (written once; entries in
-        // command order by hwrt.rs). Entry 0 is the empty top level once hardware RT makes it.
-        let tb = self.d.buffer(umem::budget::Account::RtStructure, u64::from(boxon_vkshader::emit::TLAS_TABLE_ENTRIES) * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
-        self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, tb.buf, 0, vk::WHOLE_SIZE, 0) })?;
-        let blob = self.buf_blob(4, tb.addr, tb.size, vk::Format::UNDEFINED);
-        let off = unsafe { self.dbx.get_descriptor_set_layout_binding_offset(self.set_layouts[0], crate::layout::SET0_RTAS) };
-        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), self.stage.ptr, blob.len()) };
-        let (sb, db, n) = (self.stage.buf, self.dbuf0.buf, blob.len() as u64);
-        self.one_shot_timed(|cb| unsafe { self.vk.cmd_copy_buffer(cb, sb, db, &[vk::BufferCopy { src_offset: 0, dst_offset: off, size: n }]) })?;
-        self.tlas_addrs = Some(tb);
-        let bar = crate::envc!("VKB_ROOT_VRAM").map_or(true, |v| v != "0");
-        let scratch = (bar.then(|| self.d.buffer_bar(umem::budget::Account::Other("scratch slots"), SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER).ok()).flatten()).map_or_else(|| self.d.buffer(umem::budget::Account::Other("scratch slots"), SCRATCH_SLOTS * 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, true), Ok)?;
-        self.scratch = Some(scratch);
-        unsafe {
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/clamp.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
-            let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
-            let pl = self.d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
-            // The report buffer's address as the shader's specialization constants 0 and 1 (clampreport.rs).
-            let rep = self.d.buffer_readback(umem::budget::Account::Other("clamp report"), clampreport::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-            std::ptr::write_bytes(rep.ptr, 0, clampreport::BYTES as usize);
-            let words = [rep.addr as u32, (rep.addr >> 32) as u32];
-            let entries = [vk::SpecializationMapEntry::default().constant_id(0).offset(0).size(4), vk::SpecializationMapEntry::default().constant_id(1).offset(4).size(4)];
-            let data: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let spec = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-            self.clamp_rep = Some(rep);
-            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main").specialization_info(&spec)).layout(pl);
-            let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
-            self.d.dev.destroy_shader_module(m, None);
-            self.clamp = (p, pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/rect.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
-            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
-            let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
-            self.d.dev.destroy_shader_module(m, None);
-            self.rect = (p, pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/writeback.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
-            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl);
-            let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
-            self.d.dev.destroy_shader_module(m, None);
-            self.writeback = (p, pl);
-            let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            let m = self.d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| e.to_string())?;
-            let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(32)];
-            let pl2 = self.d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(|e| e.to_string())?;
-            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(pl2);
-            let p = self.d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| e.to_string())?[0];
-            self.d.dev.destroy_shader_module(m, None);
-            self.detile = (p, pl2);
-            self.runs.rows_pipe = self.make_detile_rows(pl2)?;
-        }
-        self.rect_buf = Some(self.d.buffer(umem::budget::Account::Other("rects"), RECT_SLOTS * RECT_SLOT, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER, false)?);
-        self.strides = Some(st);
-        self.write_flat_views();
-        Ok(())
-    }
-
     /// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
     fn buf_blob(&self, binding: u32, addr: u64, range: u64, format: vk::Format) -> Blob {
         descjob::buf_blob(&self.dbx, &self.dsz, binding, addr, range, format)
@@ -1483,118 +1418,6 @@ impl VulkanBackend {
     /// with the current serial at the latest, which is submitted already.
     pub(crate) fn note_frame_end(&mut self, frame: u64) {
         self.frame_ends.push_back((frame, self.serial));
-    }
-
-    fn retire(&mut self) {
-        let done = unsafe { self.d.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-        umem::inflight::retire(done);
-        umem::texpath::completed(done);
-        umem::budget::retire(self.d.dev.handle(), done);
-        if let Some(s) = &self.slots {
-            s.retire(done);
-        }
-        while self.frame_ends.front().is_some_and(|&(_, s)| s <= done) {
-            let (f, _) = self.frame_ends.pop_front().unwrap();
-            umem::set_gpu_done_frame(f);
-        }
-        self.lat_collect(done);
-        self.fill_clock_collect(done);
-        let mut keep = vec![];
-        for (s, cbs) in std::mem::take(&mut self.inflight) {
-            if s <= done {
-                // Taped ones are the recording threads' (they reuse them, tape.rs). Setup buffers are
-                // kept for the next setup work (cbpool.rs).
-                self.vk.ledger.free(&self.d.dev, self.d.pool, &cbs, done);
-            } else {
-                keep.push((s, cbs));
-            }
-        }
-        self.inflight = keep;
-        self.cb_notes();
-        self.trim_pool();
-        let mut keep = vec![];
-        for (s, bufs) in std::mem::take(&mut self.inflight_temps) {
-            if s <= done {
-                for b in bufs {
-                    self.d.free_buf(b);
-                }
-            } else {
-                keep.push((s, bufs));
-            }
-        }
-        self.inflight_temps = keep;
-        if let Some((_, r)) = self.fill_ring.as_mut() {
-            r.retire(done);
-        }
-        self.exact.retire(done);
-        self.derived_exact_gone();
-        if let Some(h) = self.hwrt.as_mut() {
-            let unresolved = h.stats.unresolved_instances;
-            let pieces = h.retire(&self.d, done);
-            let now = h.stats.unresolved_instances - unresolved;
-            let gone = h.inputs_done(done);
-            for id in gone {
-                self.derived_drop(id);
-            }
-            self.hwrt_return_pieces(pieces);
-            if now > 0 {
-                // C9.7 (audit P2-H): a ray misses geometry the console's structure holds.
-                let what: Vec<String> = self.hwrt.as_ref().map(|h| h.unresolved_keys.iter().take(6).map(|k| {
-                    // (A2) What its address shows now against the pages it was built in.
-                    let pages = match h.built_pages.get(k) {
-                        Some((_, built)) => {
-                            let now = crate::hwrt::shown_pages(*k, built.len());
-                            if now == *built { "same pages".to_string() } else if now.iter().all(Option::is_none) { "nothing shown".to_string() } else { format!("other pages ({} of {} differ)", now.iter().zip(built).filter(|(a, b)| a != b).count(), built.len()) }
-                        }
-                        None => "pages not recorded".to_string(),
-                    };
-                    // (RT audit, first step: measured only.) How it was made, its registered footprint
-                    // against the title's mapping extent at its address, which pages differ, and the
-                    // first header words of the console bytes there.
-                    let (how, told) = h.made_how.get(k).copied().unwrap_or((0, 0));
-                    let how = ["?", "built", "rehydrated", "copied"][how as usize];
-                    let extent = umem::ledger::lock().extent_at(*k).map_or_else(|| "no extent".to_string(), |(b, l)| format!("extent {b:#x}+{l:#x}, footprint {} its end by {:#x}", if *k + told > b + l { "passes" } else { "within" }, (*k + told).abs_diff(b + l)));
-                    let differ: Vec<usize> = h.built_pages.get(k).map(|(_, built)| {
-                        let now = crate::hwrt::shown_pages(*k, built.len());
-                        now.iter().zip(built).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).take(8).collect()
-                    }).unwrap_or_default();
-                    let mut hdr = [0u8; 8];
-                    let words = if crate::selfread::read_self(*k, &mut hdr) { format!("{:#010x} {:#010x}", u32::from_le_bytes(hdr[..4].try_into().unwrap()), u32::from_le_bytes(hdr[4..].try_into().unwrap())) } else { "unreadable".into() };
-                    format!("{k:#x} (built there {}, forgotten there {}, suspended {}, now: {pages}; {how}, told {told:#x}, {extent}; differing pages {differ:?}; header {words})", h.built_at.get(k).copied().unwrap_or(0), h.forgotten_at.get(k).copied().unwrap_or(0), h.suspended.contains_key(k))
-                }).collect()).unwrap_or_default();
-                self.fail("C9: hardware RT top level: an instance names an address with no host bottom level (inactive)", || format!("{now} instances in the builds the GPU finished up to serial {done}; addresses: {}", what.join(", ")));
-            }
-        }
-        if let Some((_, r)) = self.run_ring.as_mut() {
-            r.retire(done);
-        }
-        if let Some((_, r)) = self.upload_ring.as_mut() {
-            r.retire(done);
-        }
-        if self.retired.iter().any(|r| r.0 <= done) {
-            // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
-            // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
-            let mut freed_arena = false;
-            let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
-            for (_, views, img) in passed {
-                unsafe {
-                    for v in views {
-                        self.d.dev.destroy_image_view(v, None);
-                    }
-                    if let Some(i) = img {
-                        self.d.dev.destroy_image(i.image, None);
-                        umem::budget::free_memory(&self.d.dev, i.mem);
-                        if let Some(p) = self.arena_of.remove(&i.image) {
-                            self.arena.free(p);
-                            freed_arena = true;
-                        }
-                    }
-                }
-            }
-            if freed_arena {
-                self.arena.reclaim_empty(&self.d.dev, true);
-            }
-        }
     }
 
     /// Before an op: applies queued descriptor/stride writes in command order (staging copy + barriers),
@@ -1924,72 +1747,6 @@ impl VulkanBackend {
         self.lost
     }
 
-    /// Live: descriptors, samplers and stride-table entries are written by the CPU from now on
-    /// (`direct`), into the slot store, and reach the device's buffers with each submission's slot
-    /// update (slotstore.rs, contract C4): at a queue position, never under work in flight. The
-    /// store starts as what the buffers hold now. Not when precise sync is off (the staged path
-    /// then serves).
-    pub fn use_direct_descriptors(&mut self) {
-        if !self.precise || self.direct {
-            return;
-        }
-        self.wait_gpu();
-        let made = (|| -> Result<slotstore::Store, String> {
-            let st = self.strides.as_ref().ok_or("no stride table")?;
-            let bufs = [&self.dbuf0, &self.dbuf1, st];
-            let store = slotstore::Store::new(&self.d, bufs)?;
-            // What the device's buffers hold (the null fill, the views over title memory, the
-            // top-level table's descriptor): read back part by part.
-            const PART: u64 = 32 << 20;
-            let back = match self.d.buffer_readback(umem::budget::Account::Staging, PART, vk::BufferUsageFlags::TRANSFER_DST) {
-                Ok(b) => b,
-                Err(e) => {
-                    store.destroy();
-                    return Err(e);
-                }
-            };
-            let mut read = Ok(());
-            'bufs: for (sel, b) in bufs.iter().enumerate() {
-                let mut done = 0;
-                while done < b.size {
-                    let n = PART.min(b.size - done);
-                    let (src, dst) = (b.buf, back.buf);
-                    read = self.d.one_shot(|cb| unsafe { self.vk.cmd_copy_buffer(cb, src, dst, &[vk::BufferCopy { src_offset: done, dst_offset: 0, size: n }]) });
-                    if read.is_err() {
-                        break 'bufs;
-                    }
-                    // SAFETY: the readback buffer is mapped and `PART` bytes; the GPU is idle (`one_shot`).
-                    store.load(sel as u8, done, unsafe { std::slice::from_raw_parts(back.ptr, n as usize) });
-                    done += n;
-                }
-            }
-            self.d.free_buf(back);
-            if let Err(e) = read {
-                store.destroy();
-                return Err(e);
-            }
-            Ok(store)
-        })();
-        let store = match made {
-            Ok(s) => std::sync::Arc::new(s),
-            Err(e) => {
-                self.note("direct descriptors unavailable (staged writes stay)", || e);
-                return;
-            }
-        };
-        self.slots = Some(store.clone());
-        // Staged writes not flushed yet go into the store, in their order: the first slot update
-        // carries them (before the switch they were copied at the next op's epoch).
-        for w in std::mem::take(&mut self.pending) {
-            match self.sel_of(w.buf) {
-                Some(sel) => store.write(sel, w.off, &w.data[..w.len as usize]),
-                None => self.fail("staged descriptor write to a buffer the direct switch does not know (dropped)", || format!("+{:#x} len {}", w.off, w.len)),
-            }
-        }
-        self.direct = true;
-        self.desc_ctx_reset();
-    }
-
     /// The slot store's line for the stats (updates, blocks, staging; slotstore.rs). None without
     /// direct descriptors.
     pub fn slot_updates_report(&self) -> Option<String> {
@@ -2053,67 +1810,6 @@ impl VulkanBackend {
             }
             None => "unknown".into(),
         }
-    }
-
-    /// The resource a target handle resolved to, its image size and format (live trace).
-    /// Diagnostics (live trace frame): every render target, depth or UAV texture (2D, one sample,
-    /// not depth), mip 0 layer 0 read back after the GPU is idle: id, size, format, the share of
-    /// sampled texels that are non-zero, and for 16-bit float formats the largest finite value and
-    /// the NaN/Inf count. Finds the first stage of a frame whose outputs are empty.
-    pub fn target_census(&mut self) -> Vec<String> {
-        self.wait_gpu();
-        let ids: Vec<u64> = self.images.iter().filter(|(_, i)| i.desc.flags & 7 != 0 && i.desc.dimension == 3 && i.desc.samples <= 1 && !i.depth).map(|(&id, _)| id).collect();
-        let mut out = vec![];
-        for id in ids {
-            let Some(i) = self.images.get(&id) else { continue };
-            let (img, w, h, fmt, bpp) = (i.image, i.desc.width as u32, i.desc.height.max(1), i.fmt, i.bpp.max(1));
-            let bytes = u64::from(w) * u64::from(h) * u64::from(bpp);
-            if bytes == 0 || bytes > (256 << 20) {
-                continue;
-            }
-            let Ok(buf) = self.d.buffer(umem::budget::Account::Staging, bytes, vk::BufferUsageFlags::TRANSFER_DST, true) else { continue };
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-            let r = self.d.one_shot(|cb| unsafe {
-                let b = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-                self.vk.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[b], &[], &[]);
-                self.vk.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::GENERAL, buf.buf, &[region]);
-            });
-            if r.is_ok() {
-                let data = unsafe { std::slice::from_raw_parts(buf.ptr, bytes as usize) };
-                let texels = (bytes / u64::from(bpp)) as usize;
-                let step = (texels / 20000).max(1);
-                let (mut nz, mut n, mut maxf, mut bad) = (0usize, 0usize, 0f32, 0usize);
-                let half = matches!(fmt, vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16_SFLOAT | vk::Format::R16_SFLOAT);
-                let single = matches!(fmt, vk::Format::R32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32G32B32A32_SFLOAT);
-                let (mut minf, mut maxs) = (f32::INFINITY, f32::NEG_INFINITY);
-                for t in (0..texels).step_by(step) {
-                    let px = &data[t * bpp as usize..(t + 1) * bpp as usize];
-                    n += 1;
-                    if px.iter().any(|&b| b != 0) {
-                        nz += 1;
-                    }
-                    if single {
-                        for c in px.chunks_exact(4) {
-                            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                            if v.is_finite() { minf = minf.min(v); maxs = maxs.max(v); } else { bad += 1; }
-                        }
-                    }
-                    if half {
-                        for c in px.chunks_exact(2) {
-                            let v = half_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                            if v.is_finite() { maxf = maxf.max(v.abs()); } else { bad += 1; }
-                        }
-                    }
-                }
-                let flags = i.desc.flags & 7;
-                out.push(format!("{id:#x} {w}x{h} {fmt:?} flags {flags} non-zero {:.1}%{}", 100.0 * nz as f64 / n.max(1) as f64, if half { format!(" max {maxf:.3} nan/inf {bad}") } else if single { format!(" min {minf} max {maxs} nan/inf {bad}") } else { String::new() }));
-            }
-            self.d.free_buf(buf);
-        }
-        out.sort();
-        out
     }
 
     pub fn image_info(&self, id: u64) -> Option<(u32, u32, vk::Format)> {

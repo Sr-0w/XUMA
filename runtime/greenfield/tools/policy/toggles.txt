@@ -187,3 +187,40 @@ BOXON_WAVE_WIDE                        gpu
 BOXON_WRITE_SITES                      gpu
 XUMA_VRAM_CAP_MB       debug  cuts the VRAM limit of the budget below the device's (a run at a smaller budget: the reclaimer at work; residency.rs `budget_caps`)
 XUMA_C8_TRACE          debug  every write the guards see, to a file, for the C8 store class (watch/c8trace.rs)
+
+# --- registered 2026-12-07 (policy debt cleared; each read where noted)
+BOXON_HW_RT            mode   1 = hardware ray tracing (boxon-gpu-vk hwrt.rs, shader_cache.rs; umem lib.rs): the dev-run profile, until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
+BOXON_HW_RT_BUILDER    ab     1 = the title's builder DLL kept behind ours (hybrid builder: console structures written too) for loops left on the software walk (rt-architecture-audit.md F3, F4)
+BOXON_HW_RT_LIFT       ab     lifting of traversal loops to RayQuery (shader_cache.rs): pass E
+BOXON_HW_RT_REFIT      ab     1 = refits (PERFORM_UPDATE) instead of rebuilding updates whole (vkback hwrt.rs)
+BOXON_BVH_MISS         debug  legacy forced miss of traversal loops (shader_cache.rs): not an RT OFF mode; never used for runs (lead 2026-12-06)
+BOXON_DESC_CENSUS      debug  descriptor census (boxon-gpu-vk descriptor/sync.rs)
+BOXON_DIRECT_DESC      gpu    direct descriptor path (boxon-gpu-vk descriptor.rs, sync.rs, shader_cache.rs; vkback lib.rs): pass B
+BOXON_DIRECT_PLACED    gpu    direct placed views (boxon-gpu-vk descriptor/views.rs): pass B
+BOXON_DIRECT_SKIP      gpu    skips of the direct path (boxon-gpu-vk descriptor/sync.rs; vkback lib.rs): pass B
+BOXON_PAGE_USAGE       debug  page usage marks of shaders (shader_cache.rs)
+BOXON_REMAP_IDCHECK    debug  identity check of page-mapping copies (boxon-gpu-vk maporder.rs)
+BOXON_REMAP_SYNC       debug  1 = a CopyPageMappings call returns once its remap is applied (maporder.rs; corruption G causal test)
+BOXON_SHADER_CENSUS    debug  shader census of the lowering proof of concept (translate lowering-poc.rs)
+BOXON_TRACE_AT         debug  trace of one address (umem os_win.rs)
+UMEM_NO_GPU_RANGE      debug  <lo hex>:<hi hex>: CPU views there not bound for the GPU (umem lib.rs; corruption G)
+USERPROFILE            external the user's profile directory (shtest.rs: the installed translator)
+VKB_BREADCRUMB         debug  breadcrumbs of umem's binds (umem lib.rs)
+VKB_CPU_SPACE_WRITES   debug  census of CPU-space writes (cpuwrites.rs)
+VKB_NO_TEXBACK         ab     1 = no texture write-backs (texback.rs)
+VKB_PIPE_FP            debug  pipeline fingerprints (pipejob.rs)
+VKB_STORE_WARM         tune   warming of the pipeline store at start (live/storestart.rs)
+VKB_USAGE              debug  per-frame page usage of the GPU (usage.rs)
+VKB_WATCH_WRITER       debug  names the writer of a watched address (usage.rs)
+VKS_PROGRESS           debug  progress lines of the vk-store tool (bin/vk-store.rs)
+XUMA_C9_EVIDENCE       debug  C9 evidence counters (boxon-gpu-vk record.rs, vkback c9ev.rs): CPU-costly, never for measurement runs
+XUMA_DXIL_PROBE        test   dxil-probe for the shader tests (shtest.rs)
+XUMA_MATTRACK          debug  material tracking (umem mattrack.rs)
+XUMA_MATTRACK_FILE     path   material tracking output (umem mattrack.rs)
+XUMA_MATTRACK_SPV      debug  material tracking of SPIR-V (umem mattrack.rs)
+XUMA_PRESENT_DEPTH     tune   frames a present may run ahead (boxon-gpu-vk queue.rs)
+XUMA_SHADER_INFO       debug  shader statistics of the driver (dev.rs)
+XUMA_SHTEST_KEEP       test   keeps the shader test files (shtest.rs)
+XUMA_SHTEST_NAN_PRESERVE test 1 = the shader tests preserve NaNs (shtest.rs)
+XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
+XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)

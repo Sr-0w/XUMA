@@ -1,0 +1,233 @@
+//! Memory creation (`Memory::new`): the Vulkan instance and device, the memory types and the
+//! title window.
+
+use super::*;
+
+impl Memory {
+    pub fn new(cfg: Config) -> Result<Memory> {
+        unsafe {
+            let entry = os::load_entry()?;
+            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+            // full_features (a renderer on this device): the surface extensions too, so it can present.
+            let iexts_avail = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+            let ihas = |n: &std::ffi::CStr| iexts_avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
+            let mut iexts = vec![];
+            if cfg.full_features {
+                for n in os::instance_surface_exts() {
+                    if ihas(n) { iexts.push(n.as_ptr()); }
+                }
+            }
+            // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
+            let surface = !iexts.is_empty();
+            let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
+            if va_report { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
+            if va_report { bindlog::attach(&entry, &instance); }
+            let pdevs = instance.enumerate_physical_devices()?;
+            let pdev = match cfg.device_index {
+                Some(i) => *pdevs.get(i).ok_or(Error::Setup("no such device".into()))?,
+                None => *pdevs.iter().find(|p| instance.get_physical_device_properties(**p).device_type
+                    == vk::PhysicalDeviceType::DISCRETE_GPU).ok_or(Error::Setup("no discrete GPU".into()))?,
+            };
+            let avail = instance.enumerate_device_extension_properties(pdev)?;
+            let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
+            let mut exts = vec![];
+            #[cfg(unix)]
+            {
+                for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
+                    if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
+                    exts.push(need.as_ptr());
+                }
+            }
+            #[cfg(windows)]
+            {
+                if !has(ash::ext::external_memory_host::NAME) {
+                    return Err(Error::Setup("missing device extension \"VK_EXT_external_memory_host\"".into()));
+                }
+                exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            let has_budget = has(ash::ext::memory_budget::NAME);
+            if has_budget { exts.push(ash::ext::memory_budget::NAME.as_ptr()); }
+            let va_report = va_report && has(ash::ext::device_address_binding_report::NAME);
+            if va_report { exts.push(ash::ext::device_address_binding_report::NAME.as_ptr()); }
+            let mut vaf = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(va_report);
+            let qf = instance.get_physical_device_queue_family_properties(pdev).iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::TRANSFER)
+                    || q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                .ok_or(Error::Setup("no graphics queue".into()))? as u32;
+            let mut sup12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut sup = vk::PhysicalDeviceFeatures2::default().push_next(&mut sup12);
+            instance.get_physical_device_features2(pdev, &mut sup);
+            let sparse_ok = {
+                let f = instance.get_physical_device_features(pdev);
+                f.sparse_binding == vk::TRUE && f.sparse_residency_buffer == vk::TRUE
+            };
+            let capture_replay = sup12.buffer_device_address_capture_replay == vk::TRUE;
+            // Timeline semaphores: sparse binds are ordered on the GPU (`binds`).
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true)
+                .buffer_device_address_capture_replay(capture_replay).timeline_semaphore(true);
+            let prio = [1.0f32];
+            let prio2 = [1.0f32, 1.0f32];
+            let qfs = instance.get_physical_device_queue_family_properties(pdev);
+            // Binds go through their own queue (a compute family if there is one),
+            // so they never need the caller's queue.
+            let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+                && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
+            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            if let Some(b) = bind_qf {
+                let p: &[f32] = if qfs[b as usize].queue_count >= 2 { &prio2 } else { &prio };
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(p));
+            }
+            let feats = vk::PhysicalDeviceFeatures::default()
+                .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
+            let device = if cfg.full_features {
+                let mut g11 = vk::PhysicalDeviceVulkan11Features::default();
+                let mut g12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut g13 = vk::PhysicalDeviceVulkan13Features::default();
+                let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+                let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+                let mut quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
+                let mut maxrec = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+                let mut rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                let mut descbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
+                let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+                let mut minlod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+                let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+                let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+                let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                let mut exts = exts.clone();
+                let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
+                if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
+                if has(ash::khr::fragment_shader_barycentric::NAME) { exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr()); g2 = g2.push_next(&mut bary); }
+                if has(ash::khr::shader_quad_control::NAME) { exts.push(ash::khr::shader_quad_control::NAME.as_ptr()); g2 = g2.push_next(&mut quad); }
+                if has(ash::khr::shader_maximal_reconvergence::NAME) { exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr()); g2 = g2.push_next(&mut maxrec); }
+                if has(ash::khr::swapchain::NAME) && surface { exts.push(ash::khr::swapchain::NAME.as_ptr()); }
+                if has(ash::ext::descriptor_buffer::NAME) { exts.push(ash::ext::descriptor_buffer::NAME.as_ptr()); g2 = g2.push_next(&mut descbuf); }
+                if has(ash::ext::robustness2::NAME) { exts.push(ash::ext::robustness2::NAME.as_ptr()); g2 = g2.push_next(&mut rob2); }
+                // Sized index buffer binds (vkCmdBindIndexBuffer2KHR), as vkd3d-proton requires it (device.c:2653):
+                // without a size an index view reads on to its buffer object's end (spans review #6).
+                if has(ash::khr::maintenance5::NAME) { exts.push(ash::khr::maintenance5::NAME.as_ptr()); g2 = g2.push_next(&mut m5); }
+                // ResourceMinLODClamp of texture SRVs (VkImageViewMinLodCreateInfoEXT), as vkd3d-proton maps it
+                // (resource.c vkd3d_setup_texture_view): streamed textures clamp sampling above levels not loaded yet.
+                if has(ash::ext::image_view_min_lod::NAME) { exts.push(ash::ext::image_view_min_lod::NAME.as_ptr()); g2 = g2.push_next(&mut minlod); }
+                // Fragment shader interlock: rasterizer ordered views (`boxon-vkshader` makes the console's
+                // ordered sections into them, the hair cards), as vkd3d-proton enables it (device.c:133, 1587) and
+                // reports ROVs with pixel and sample interlock (device.c:9306).
+                if has(ash::ext::fragment_shader_interlock::NAME) { exts.push(ash::ext::fragment_shader_interlock::NAME.as_ptr()); g2 = g2.push_next(&mut interlock); }
+                // Conservative rasterization (D3D12 ConservativeRaster), as vkd3d-proton enables it (device.c:112) and
+                // applies it per pipeline (state.c:3757-3770). No feature struct.
+                if has(ash::ext::conservative_rasterization::NAME) { exts.push(ash::ext::conservative_rasterization::NAME.as_ptr()); }
+                // Depth clip apart from depth clamp (D3D12 DepthClipEnable; D3D always clamps), as vkd3d-proton
+                // enables it (device.c) and applies it per pipeline (state.c:3772-3782).
+                if has(ash::ext::depth_clip_enable::NAME) { exts.push(ash::ext::depth_clip_enable::NAME.as_ptr()); g2 = g2.push_next(&mut depth_clip); }
+                // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
+                // (resource.c:8505-8540, without format).
+                if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                // Pass E (`BOXON_HW_RT=1`, off by default): hardware ray tracing. Acceleration
+                // structures (built by vkback `hwrt.rs` from the title's builder calls) and ray queries
+                // (the translator's lifted traversal loops: SPV_KHR_ray_query). Only with the switch:
+                // off, the device is created as before.
+                let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                if hw_rt_requested() && has(ash::khr::acceleration_structure::NAME) && has(ash::khr::ray_query::NAME) && has(ash::khr::deferred_host_operations::NAME) {
+                    exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+                    exts.push(ash::khr::ray_query::NAME.as_ptr());
+                    exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+                    g2 = g2.push_next(&mut accel_f).push_next(&mut rq_f);
+                }
+                // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
+                // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
+                // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
+                // Device memory by owner (UMEM_MEMREPORT=1, diagnostics; memreport.rs): full_features devices only.
+                let report = memreport::enabled() && has(ash::ext::device_memory_report::NAME) && {
+                    let mut f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f));
+                    f.device_memory_report == vk::TRUE
+                };
+                let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+                // The GPU's own account of a device loss (faulting addresses, VK_EXT_device_fault): `fault_report`.
+                let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
+                if has(ash::ext::device_fault::NAME) { exts.push(ash::ext::device_fault::NAME.as_ptr()); g2 = g2.push_next(&mut fault_f); }
+                // GPU breadcrumbs (`VKB_BREADCRUMB=1`, diagnostics; vkback crumbs.rs): markers written
+                // at the start and end of each draw/dispatch name the ops in flight at a device loss.
+                if breadcrumbs_requested() && has(ash::amd::buffer_marker::NAME) {
+                    exts.push(ash::amd::buffer_marker::NAME.as_ptr());
+                    BUFFER_MARKER.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
+                instance.get_physical_device_features2(pdev, &mut g2);
+                let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
+                let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
+                if va_report { dci = dci.push_next(&mut vaf); }
+                if report { dci = dci.push_next(&mut report_ci); }
+                instance.create_device(pdev, &dci, None)?
+            } else {
+                let mut dci = vk::DeviceCreateInfo::default()
+                    .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
+                if va_report { dci = dci.push_next(&mut vaf); }
+                instance.create_device(pdev, &dci, None)?
+            };
+            let mut ext = os::create_ext_dev(&instance, &device);
+
+            if !(sparse_ok && capture_replay) {
+                return Err(Error::Setup("umem needs sparse binding + capture replay (the title windows)".into()));
+            }
+            let sparse_queue = match bind_qf {
+                Some(b) => device.get_device_queue(b, 0),
+                None => return Err(Error::Setup("no queue family for sparse binds".into())),
+            };
+            let present_queue = bind_qf
+                .filter(|&b| qfs[b as usize].queue_count >= 2)
+                .map(|b| (device.get_device_queue(b, 1), b));
+            let order = binds::Order::new(&device)?;
+            let mp = instance.get_physical_device_memory_properties(pdev);
+            type F = vk::MemoryPropertyFlags;
+            let find = |want: F, not: F| (0..mp.memory_type_count).find(|&i| {
+                let f = mp.memory_types[i as usize].property_flags;
+                f.contains(want) && !f.intersects(not)
+            });
+            let types = [
+                find(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, F::HOST_CACHED),
+                find(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED, F::DEVICE_LOCAL),
+                find(F::HOST_VISIBLE | F::HOST_COHERENT, F::DEVICE_LOCAL | F::HOST_CACHED),
+            ];
+            // Before the first allocation (the import probe): every allocation is booked.
+            budget::register_device(&instance, pdev, &device, has_budget, true);
+            os::probe_device(&device, &mut ext, &types);
+            let heaps = types.map(|t| t.map(|t| mp.memory_types[t as usize].heap_index).unwrap_or(0));
+            #[cfg(windows)]
+            let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            let mut p11 = vk::PhysicalDeviceMaintenance3Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+            #[cfg(windows)]
+            {
+                p2 = p2.push_next(&mut host_props);
+            }
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            #[cfg(windows)]
+            if host_props.min_imported_host_pointer_alignment == 0
+                || host_props.min_imported_host_pointer_alignment > os::WIN_GRAN
+            {
+                return Err(Error::Setup(format!(
+                    "VK_EXT_external_memory_host min alignment {} exceeds 64 KiB",
+                    host_props.min_imported_host_pointer_alignment
+                )));
+            }
+            let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
+            let mem = Memory {
+                cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, present_queue, order, device_bias: 0.into(),
+                types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
+                held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
+            };
+            // The title windows take their fixed device addresses (capture/replay) before anything else
+            // of ours is placed in the device's address space: made later, on first use, the driver
+            // could have put another object there (vk155: window 2 refused with ERROR_UNKNOWN mid-run,
+            // a page mapping failed and the title stopped). A refusal now is a setup error, said at start.
+            if mem.capture_replay {
+                let mut st = mem.lock_state();
+                mem.window(&mut st, 0)?;
+            }
+            Ok(mem)
+        }
+    }
+}

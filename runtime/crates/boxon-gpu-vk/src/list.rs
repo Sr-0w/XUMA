@@ -219,8 +219,15 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    let Some(layout) = crate::device::layout() else {
+        tracing::error!(kind, "rule32: a command list made before the device: its layout is not known");
+        return E_INVALIDARG;
+    };
     let list = Box::new(List {
-        object: if crate::device::newer() { Object::new(&NEWER_LIST_FUNCTIONS) } else { Object::new(&LIST_FUNCTIONS) },
+        object: match layout {
+            crate::device::Layout::Newer => Object::new(&NEWER_LIST_FUNCTIONS),
+            crate::device::Layout::Older => Object::new(&LIST_FUNCTIONS),
+        },
         kind,
         put: [0; 5],
         reserved: [0; 64],
@@ -876,6 +883,15 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_DRAWS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The draws this thread recorded (tests: the process's counters are also taken by presents of
+    /// other tests' devices, on threads of their own).
+    static THREAD_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Without Windows: draws and dispatches only counted.
@@ -1125,6 +1141,7 @@ mod tests {
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
+        crate::device::create_for_tests();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
@@ -1169,6 +1186,7 @@ mod tests {
     /// query destination buffer.
     #[test]
     fn resolve_queries_rejects_overflowing_offset() {
+        crate::device::create_for_tests();
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
@@ -1192,7 +1210,8 @@ mod tests {
     #[cfg(all(windows, feature = "vklive"))]
     #[test]
     fn dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording() {
-        let _ = take_counts();
+        crate::device::create_for_tests();
+        let before = THREAD_DRAWS.with(std::cell::Cell::get);
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
@@ -1216,17 +1235,20 @@ mod tests {
 
         type DispatchMeshFn = extern "system" fn(This, u32, u32, u32);
         type DispatchMeshXFn = extern "system" fn(This, u32, u64, u64, u64);
-        slot::<DispatchMeshFn>(list, 0x3f8)(list, 4, 2, 1);
-        slot::<DispatchMeshXFn>(list, 0x310)(list, 8, 0, 0, 0x1000);
+        // The title's device is an `ID3D12Device11`: its lists' methods sit at `newer_slot`.
+        let at = |s: usize| 8 * newer_slot(s);
+        slot::<DispatchMeshFn>(list, at(127))(list, 4, 2, 1);
+        slot::<DispatchMeshXFn>(list, at(98))(list, 8, 0, 0, 0x1000);
         // Indirect DispatchMeshX logs and returns safely without panicking.
-        slot::<DispatchMeshXFn>(list, 0x310)(list, 8, 0, 0x2000, 0x1000);
+        slot::<DispatchMeshXFn>(list, at(98))(list, 8, 0, 0x2000, 0x1000);
         // Shading rate slot accepts null or two combiners safely.
         let combiners = [1u32, 3u32];
         type ShadingRateFn = extern "system" fn(This, u32, *const u32);
-        slot::<ShadingRateFn>(list, 0x3e0)(list, 0x5, combiners.as_ptr());
-        slot::<ShadingRateFn>(list, 0x3e0)(list, 0x0, std::ptr::null());
+        slot::<ShadingRateFn>(list, at(124))(list, 0x5, combiners.as_ptr());
+        slot::<ShadingRateFn>(list, at(124))(list, 0x0, std::ptr::null());
 
-        let (draws, _) = take_counts();
+        // (This thread's draws: the process's counters are taken by other tests' presents too.)
+        let draws = THREAD_DRAWS.with(std::cell::Cell::get) - before;
         assert_eq!(draws, 3);
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);

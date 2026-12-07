@@ -55,11 +55,14 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "command queue");
+    let Some(layout) = crate::device::layout() else {
+        tracing::error!(?desc, "rule32: a command queue made before the device: its layout is not known");
+        return E_INVALIDARG;
+    };
     let queue = Box::new(Queue {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_FUNCTIONS)
-        } else {
-            Object::new(&FUNCTIONS)
+        object: match layout {
+            crate::device::Layout::Newer => Object::new(&NEWER_FUNCTIONS),
+            crate::device::Layout::Older => Object::new(&FUNCTIONS),
         },
         kind: desc.kind,
         desc,
@@ -762,6 +765,7 @@ mod tests {
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
+        crate::device::create_for_tests();
         let null = std::ptr::null();
         let desc = QueueDescX {
             kind: 2,
