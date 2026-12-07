@@ -128,6 +128,17 @@ A diagnostic run, never mixed with performance measurements, on the reference sa
 
 XUMA_RT_PARITY's `SUBSTITUTED` count must then fall to 0 on those loads.
 
+**Vertex roles, a finding (2026-12-08):** today `classify_tri_vertex_loads` guesses which load
+is v0, v1, v2 from data flow (the vertex subtracted twice; a `v_mad_f32` operand position) and
+falls back to a fixed order ("[1, 0, 2]", named after one program): a heuristic, not a proof.
+With real vertices the order decides the normal's sign. The ground to use instead: each load's
+address is `triangle node + 12 * index`, `index` decoded from the triangle-id word the lift gives
+as a constant; a constant evaluation of that index (every other input unknown) that yields one
+constant k per load proves the load reads vertex k; otherwise the loop is not lifted. Host side
+done in the working tree (not committed until the translator uses it): umem and vkback's tool
+device enable `VK_KHR_ray_tracing_position_fetch` with ray tracing, bottom levels are built with
+`ALLOW_DATA_ACCESS` (`HwRt::data_access`).
+
 Rejected alternatives:
 - a host geometry table over the title's vertex and index buffers (VIctory-AMD-4K): a second path to the same geometry, with its own decode and generation tracking;
 - a per-triangle normal table (VIctory-RTX): a copy.
