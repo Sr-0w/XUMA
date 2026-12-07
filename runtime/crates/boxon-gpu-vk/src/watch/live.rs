@@ -74,13 +74,55 @@ static SYNC_COVER: Bits = Bits::new();
 /// a texture whose pages this view shows) is memory a GPU-written texture copy is made from, the
 /// renderer first writes the copies that are ahead back into title memory, and this thread waits
 /// for it. The store then lands over what the GPU wrote.
-/// Whether `block` carries an early mark, which the synchronisation about to be made takes.
+/// The blocks that show the physical page `block` shows: itself and every other view of it (C8 step
+/// 3: a synchronisation is a fact of the page, and every alias gets it; vk222: 16 of 26 C8 errors
+/// were writes through another view of a marked page).
+fn same_page(block: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = crate::sections::pages_of(block * BLOCK).into_iter().map(|a| a / BLOCK).collect();
+    if !v.contains(&block) {
+        v.push(block);
+    }
+    v
+}
+
+/// Whether the page `block` shows carries an early mark through any of its views; the
+/// synchronisation about to be made takes them.
 fn take_early(block: usize) -> bool {
-    let early = SYNC_EARLY.any(block, block + 1);
-    if early {
-        SYNC_EARLY.clear(block);
+    let mut early = false;
+    for b in same_page(block) {
+        if SYNC_EARLY.any(b, b + 1) {
+            SYNC_EARLY.clear(b);
+            early = true;
+        }
     }
     early
+}
+
+/// Whether the page `block` shows is memory a GPU-written copy is made from, through any view.
+fn page_synced(block: usize) -> bool {
+    same_page(block).into_iter().any(|b| SYNCED.any(b, b + 1))
+}
+
+/// A change of what `[at, at + len)` shows is done: blocks whose guarding was put off (or that a
+/// mapping change opened) without a fingerprint, for want of a mapping, get it now that they
+/// show memory: no store can have landed before (vk222: 10 of 26 C8 errors were put-off blocks
+/// told for want of a fingerprint).
+pub(super) fn mapped_now(at: usize, len: usize) {
+    if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) || len == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut l = live();
+    let keys: Vec<usize> = l.fresh_put_off.range(first..last).filter(|(_, p)| p.is_none()).map(|(&b, _)| b).collect();
+    for b in keys {
+        l.fresh_put_off.insert(b, block_print(b));
+    }
+    drop(l);
+    for (b, print) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        if print.is_none() && (first..last).contains(b) {
+            *print = block_print(*b);
+        }
+    }
 }
 
 /// The guard and synchronisation marks of `block` now (`c8trace`).
@@ -105,7 +147,7 @@ pub(super) fn block_state(block: usize) -> u64 {
 /// `sync_before_store`, saying what the synchronisation did (`c8trace::SYNC_*`).
 pub(super) fn sync_before_store(block: usize) -> u64 {
     let early = take_early(block);
-    let target = if SYNCED.any(block, block + 1) || early {
+    let target = if page_synced(block) || early {
         Some(block)
     } else if SYNC_COVER.any(block, block + 1) {
         // Written through another view of such a texture's pages (the bit may be stale: looked up).
@@ -137,7 +179,7 @@ pub(super) fn sync_before_kernel_write(at: usize, len: usize) {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut any = false;
     for b in first..last {
-        any |= take_early(b) | SYNCED.any(b, b + 1);
+        any |= take_early(b) | page_synced(b);
     }
     if !any && SYNC_COVER.any(first, last) {
         let l = live();
@@ -159,6 +201,12 @@ pub(super) fn sync_before_kernel_write(at: usize, len: usize) {
 #[cfg(test)]
 pub(super) fn sync_early_marked(block: usize) -> bool {
     SYNC_EARLY.any(block, block + 1)
+}
+
+/// `page_synced` for the tests.
+#[cfg(test)]
+pub(super) fn page_synced_for_test(block: usize) -> bool {
+    page_synced(block)
 }
 
 /// `take_early` for the tests (the synchronisation itself needs the renderer).

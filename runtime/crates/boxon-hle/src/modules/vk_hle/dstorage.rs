@@ -2008,6 +2008,9 @@ fn into_destination(
         let at = request.destination as usize;
         let mut data = vec![0u8; len];
         let n = fill(&mut data)?.min(len);
+        // C8 step 5: synchronised before the bytes change (the write through the pool window
+        // faults into nothing).
+        timed(Stage::Notice, || boxon_gpu_vk::about_to_write(at, len));
         let written = timed(Stage::Notice, || {
             let ok = super::xmem::write_title(at, &data[..n]);
             if super::xmem::stream_notice() {
@@ -2044,7 +2047,8 @@ fn into_destination(
             // Its guarded blocks opened ahead, under one take of the guards' lock (none when no
             // block there is guarded, a lock-free look), instead of a fault into the guard per
             // block during the copy (dstor n1: 0.29 ms a request).
-            timed(Stage::Notice, || boxon_gpu_vk::kernel_will_write(request.destination as usize, len));
+            // (C8 step 5: before the worker's copy, synchronised by page.)
+            timed(Stage::Notice, || boxon_gpu_vk::about_to_write(request.destination as usize, len));
             None
         };
         // SAFETY: the title's destination holds `destination_size` bytes, at

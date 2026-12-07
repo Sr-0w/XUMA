@@ -1836,6 +1836,17 @@ pub fn writing(at: usize, len: usize) {
     // A placed texture there changes with no descriptor written.
 }
 
+/// C8 step 5: our own write into title memory `[at, at + len)` is about to be made, by a thread
+/// that does not fault into the guards' handler for it (a DirectStorage worker's copy opened
+/// ahead, a write through the pool window): synchronised first by page (every view of the pages
+/// written: a GPU-written copy made from them is written back), then the guarded blocks opened
+/// for it. Before the bytes, never after (`writing` is the notice that may come after them; it
+/// never synchronises: 0058feec's silent loss).
+pub fn about_to_write(at: usize, len: usize) {
+    live::sync_before_kernel_write(at, len.min(usize::MAX - at));
+    writing(at, len);
+}
+
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
 pub struct KernelWrite(usize, usize);
@@ -2199,6 +2210,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // was also sent as an exact write, which reached every other view of the pages and filled
     // GPU-written copies there again from title memory: audit P1-3, contract C8.1.)
     with_origin(origin::MAPPING, || open(&mut title_memory_changed(at, len), at, at.saturating_add(len)));
+    live::mapped_now(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -3375,6 +3387,27 @@ mod tests {
         assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
         assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
         drop_views(section, &[one, two], SIZE);
+    }
+
+    /// C8 step 3: a synchronisation mark is a fact of the physical page: a write through another
+    /// view of a page whose copy is GPU-written is synchronised as one through the marked view is,
+    /// and an early mark on one view is taken by a write through another.
+    #[test]
+    fn every_view_of_a_marked_page_is_synchronised() {
+        let _serial = super::live_serial();
+        const SYNC: u64 = 1 << 62;
+        const UNGUARD: u64 = 1 << 63;
+        let (section, one, two) = two_views(BLOCK);
+        assert!(!live::page_synced_for_test(two / BLOCK));
+        live_guard(&[(one as u64, BLOCK as u64 | SYNC)]);
+        assert!(live::page_synced_for_test(one / BLOCK));
+        assert!(live::page_synced_for_test(two / BLOCK), "the other view of a marked page is not synchronised");
+        live_guard(&[(one as u64, BLOCK as u64 | SYNC | UNGUARD)]);
+        assert!(!live::page_synced_for_test(two / BLOCK));
+        sync_early(one, BLOCK);
+        assert!(live::take_early_for_test(two / BLOCK), "an early mark on one view is not taken by a write through another");
+        assert!(!live::sync_early_marked(one / BLOCK), "the early mark was not taken from the marked view");
+        drop_views(section, &[one, two], BLOCK);
     }
 
     /// A write opens the view it goes through and no other: the others stay

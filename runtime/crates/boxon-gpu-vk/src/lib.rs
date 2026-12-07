@@ -170,7 +170,7 @@ pub use watch::{
     kernel_writing, lock_waits, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     title_gpu_only_mapped, title_placeholder_reserved, title_umem_mapped,
-    writing as kernel_will_write,
+    writing as kernel_will_write, about_to_write,
 };
 
 /// C0 in-flight tracking (umem inflight.rs, always on): unfinished GPU work (recorded, or submitted and
