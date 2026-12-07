@@ -99,7 +99,7 @@ impl VulkanBackend {
     pub(crate) fn texture_place(&mut self) -> Place {
         let Some(books) = self.books() else { return Place::Vram };
         let block = crate::arena::block() as i64;
-        let inside = |be: &VulkanBackend, vram: bool| be.arena.free_where(|ty| be.device_local(ty) == vram) as i64;
+        let inside = |be: &VulkanBackend, vram: bool| be.arena.free_where(Some(crate::arena::Class::Copy), |ty| be.device_local(ty) == vram) as i64;
         if books.room(umem::Kind::Vram) >= block || inside(self, true) >= block / 4 || self.evictable_any(umem::Kind::Vram) {
             return Place::Vram;
         }

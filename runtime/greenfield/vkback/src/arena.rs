@@ -19,9 +19,39 @@ pub fn block() -> u64 {
     *B.get_or_init(|| crate::envc!("VKB_ARENA_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&m| m >= 4).unwrap_or(256) << 20)
 }
 
+/// What a block's pieces hold (E3 S3, pass-a-reassessment.md R2): pieces of one lifetime and size
+/// together, so that a hole serves the next piece of its class and a block empties whole. vk207
+/// (S0): every block made past the limit was a 64 MiB RT heap block asked while the arena's blocks
+/// held ~2 GB free whose largest range was 52 MiB, cut by texture copies of every size and age.
+/// A block is of the class of the piece that first took it; once empty it is anyone's again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Class {
+    /// Hardware-RT heap blocks (structures, scratch: `arena::block() / 4` each, given back whole).
+    Rt,
+    /// Images the GPU writes (render targets, depth, unordered access): made with the title's
+    /// placed resources, kept while it uses them, never evicted.
+    Written,
+    /// Copies of title textures (conversions): short-lived, evicted least recently used first.
+    Copy,
+}
+
+impl Class {
+    pub const ALL: [Class; 3] = [Class::Rt, Class::Written, Class::Copy];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Rt => "RT heap blocks",
+            Class::Written => "GPU-written images",
+            Class::Copy => "texture copies",
+        }
+    }
+}
+
 struct Block {
     memory: vk::DeviceMemory,
     ty: u32,
+    /// The class of its pieces (meaningless while it is empty).
+    class: Class,
     /// Free ranges: offset -> length.
     free: BTreeMap<u64, u64>,
     /// The same ranges' lengths, counted: the largest free range without a scan.
@@ -31,6 +61,14 @@ struct Block {
 impl Block {
     fn largest(&self) -> u64 {
         self.sizes.last_key_value().map_or(0, |(&l, _)| l)
+    }
+
+    fn live(&self) -> bool {
+        self.memory != vk::DeviceMemory::null()
+    }
+
+    fn empty(&self) -> bool {
+        self.live() && self.free.get(&0) == Some(&block())
     }
 }
 
@@ -129,20 +167,37 @@ impl Arena {
         f
     }
 
-    /// The longest free range of the blocks whose memory type `keep` takes (E3 S0).
-    pub fn largest_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
-        self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty)).map(Block::largest).max().unwrap_or(0)
+    /// The longest free range a piece of `class` can take among the blocks whose memory type
+    /// `keep` takes: its class's blocks and the empty ones (E3 S0, S3).
+    pub fn largest_where(&self, class: Class, keep: impl Fn(u32) -> bool) -> u64 {
+        self.blocks.iter().filter(|b| b.live() && keep(b.ty) && (b.class == class || b.empty())).map(Block::largest).max().unwrap_or(0)
     }
 
-    /// The free bytes of the blocks whose memory type `keep` takes.
-    pub fn free_where(&self, keep: impl Fn(u32) -> bool) -> u64 {
-        self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && keep(b.ty)).map(|b| b.free.values().sum::<u64>()).sum()
+    /// The free bytes a piece of `class` can take among the blocks whose memory type `keep` takes:
+    /// its class's blocks and the empty ones (`None`: every block's).
+    pub fn free_where(&self, class: Option<Class>, keep: impl Fn(u32) -> bool) -> u64 {
+        self.blocks.iter().filter(|b| b.live() && keep(b.ty) && class.is_none_or(|c| b.class == c || b.empty())).map(|b| b.free.values().sum::<u64>()).sum()
+    }
+
+    /// Per class, the blocks that hold its pieces, their free bytes and their longest free range
+    /// (the census, E3 S3), then the empty blocks: `(class or None for empty, blocks, free, largest)`.
+    pub fn by_class(&self) -> Vec<(Option<Class>, usize, u64, u64)> {
+        let mut out: Vec<(Option<Class>, usize, u64, u64)> = Class::ALL.iter().map(|&c| (Some(c), 0, 0, 0)).collect();
+        out.push((None, 0, 0, 0));
+        for b in self.blocks.iter().filter(|b| b.live()) {
+            let i = if b.empty() { Class::ALL.len() } else { Class::ALL.iter().position(|&c| c == b.class).unwrap_or(0) };
+            let e = &mut out[i];
+            e.1 += 1;
+            e.2 += b.free.values().sum::<u64>();
+            e.3 = e.3.max(b.largest());
+        }
+        out
     }
 
     /// Blocks with nothing in them, and the largest free range of any block (diagnostics: what
     /// freeing empty blocks would give back, and how fragmented the free bytes are).
     pub fn empty_and_largest(&self) -> (usize, u64) {
-        let empty = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.free.get(&0) == Some(&block())).count();
+        let empty = self.blocks.iter().filter(|b| b.empty()).count();
         let largest = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).flat_map(|b| b.free.values().copied()).max().unwrap_or(0);
         (empty, largest)
     }
@@ -227,24 +282,15 @@ impl Arena {
     /// to evict and the image is needed: the books then say the overrun aloud). `ahead`: the next
     /// block may be asked of the maker (made only within the limit when it is made:
     /// `budget::allocate_memory_within`).
-    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, req: vk::MemoryRequirements, grow: bool, ahead: bool) -> Got {
+    ///
+    /// `class` (E3 S3): the piece goes into a block of its class, else into an empty block (which
+    /// takes the class), else into a new block; never into a block of another class.
+    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, class: Class, req: vk::MemoryRequirements, grow: bool, ahead: bool) -> Got {
         if req.size > block() / 4 {
             return Got::Own;
         }
-        let fit = |blocks: &mut Vec<Block>| {
-            // (A block whose largest free range is shorter than the image is passed: the first fit
-            // would scan all its ranges for nothing.)
-            for (i, b) in blocks.iter_mut().enumerate().filter(|(_, b)| b.memory != vk::DeviceMemory::null() && b.ty == ty) {
-                if b.largest() < req.size {
-                    continue;
-                }
-                if let Some(off) = take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment) {
-                    return Some((b.memory, off, (i, off, req.size)));
-                }
-            }
-            None
-        };
-        let mut got = fit(&mut self.blocks);
+        let fit = |a: &mut Arena| a.fit(ty, class, req);
+        let mut got = fit(self);
         if got.is_none() {
             // The block asked ahead, if any (waited for rather than a second one made here), else a new one.
             if !(self.pending.contains(&ty) && self.adopt(Some(ty))) {
@@ -255,15 +301,16 @@ impl Arena {
                     return Got::Own;
                 }
             }
-            got = fit(&mut self.blocks);
+            got = fit(self);
         }
         let Some((m, off, piece)) = got else { return Got::Own };
         // The next block(s), asked of the maker while this one still has room. During an active
-        // burst (a block allocated/adopted for `ty` within 2 s), allow up to 2 spares ahead.
-        let room: u64 = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty).map(Block::largest).max().unwrap_or(0);
+        // burst (a block allocated/adopted for `ty` within 2 s), allow up to 2 spares ahead. (A
+        // spare is empty: any class takes it.)
+        let room: u64 = self.blocks.iter().filter(|b| b.live() && b.ty == ty && b.class == class && !b.empty()).map(Block::largest).max().unwrap_or(0);
         let burst = self.last_new_block.get(&ty).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
         let max_spares = if burst { 2 } else { 1 };
-        let empty_spares = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null() && b.ty == ty && b.free.get(&0) == Some(&block())).count();
+        let empty_spares = self.blocks.iter().filter(|b| b.empty() && b.ty == ty).count();
         let pending_spares = self.pending.iter().filter(|&&t| t == ty).count();
         if ahead && room < block() * 3 / 4 && empty_spares + pending_spares < max_spares {
             if self.maker.is_none() {
@@ -278,6 +325,25 @@ impl Arena {
             }
         }
         Got::Piece(m, off, piece)
+    }
+
+    /// First fit of `req` for a piece of `class` in memory type `ty`, among the blocks of that class
+    /// (by address, in block order), else in the first empty block, which takes the class. No block
+    /// is made here.
+    fn fit(&mut self, ty: u32, class: Class, req: vk::MemoryRequirements) -> Option<(vk::DeviceMemory, u64, Piece)> {
+        // (A block whose largest free range is shorter than the piece is passed: the first fit
+        // would scan all its ranges for nothing.)
+        let take = |i: usize, b: &mut Block| take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment).map(|off| (b.memory, off, (i, off, req.size)));
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            if b.live() && b.ty == ty && b.class == class && !b.empty() && b.largest() >= req.size {
+                if let Some(got) = take(i, b) {
+                    return Some(got);
+                }
+            }
+        }
+        let (i, b) = self.blocks.iter_mut().enumerate().find(|(_, b)| b.empty() && b.ty == ty)?;
+        b.class = class;
+        take(i, b)
     }
 
     /// Takes the blocks the maker made. With `wait_for`: blocks until that memory type's block
@@ -320,7 +386,7 @@ impl Arena {
         self.last_new_block.insert(ty, std::time::Instant::now());
         let mut free = BTreeMap::new();
         free.insert(0, block());
-        let b = Block { memory, ty, free, sizes: BTreeMap::from([(block(), 1)]) };
+        let b = Block { memory, ty, class: Class::Copy, free, sizes: BTreeMap::from([(block(), 1)]) };
         if let Some(slot) = self.blocks.iter_mut().find(|b| b.memory == vk::DeviceMemory::null()) {
             *slot = b;
         } else {
@@ -368,12 +434,16 @@ impl Arena {
         Some((b.ty, self::block() - b.free.values().sum::<u64>()))
     }
 
+    /// The class of block `block`'s pieces (None: no such block, or it is empty).
+    pub fn block_class(&self, block: usize) -> Option<Class> {
+        self.blocks.get(block).filter(|b| b.live() && !b.empty()).map(|b| b.class)
+    }
+
     fn reclaim_empty_with(&mut self, spares: bool, mut free_mem: impl FnMut(vk::DeviceMemory)) -> usize {
-        let blk = block();
         let mut kept: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let mut freed = 0usize;
         for b in &mut self.blocks {
-            if b.memory == vk::DeviceMemory::null() || b.free.get(&0) != Some(&blk) {
+            if !b.empty() {
                 continue;
             }
             let max_keep = if !spares {
@@ -494,7 +564,7 @@ impl crate::VulkanBackend {
     pub(crate) fn own_memory(&mut self, req: vk::MemoryRequirements) -> Result<vk::DeviceMemory, String> {
         if let Some(ty) = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
             if !self.budget_fits(req.size, ty) {
-                self.reclaim(req.size, ty, false);
+                self.reclaim(req.size, ty, None);
             }
         }
         let t0 = crate::tick::Tick::now();
@@ -535,7 +605,11 @@ impl crate::VulkanBackend {
     /// shows are evicted, the GPU waited for, their pieces and empty blocks freed) and the fit is
     /// tried again; when nothing is left to evict the block is made all the same, because the
     /// image is needed, and the books say the overrun aloud (rule 32).
-    pub(crate) fn arena_memory(&mut self, ty: u32, req: vk::MemoryRequirements, who: &'static str) -> Option<(vk::DeviceMemory, u64, Piece)> {
+    ///
+    /// `class` (E3 S3): the block class the piece goes in. At the limit, a copy is made room for
+    /// with copies evicted inside its class's blocks; another class's piece only by blocks emptied
+    /// whole (an emptied block takes any class), never by summed fragments of other classes.
+    pub(crate) fn arena_memory(&mut self, ty: u32, class: Class, req: vk::MemoryRequirements, who: &'static str) -> Option<(vk::DeviceMemory, u64, Piece)> {
         let mut grow = None;
         loop {
             // Split for the frame flight recorder (frec): a block made here is a 256 MiB vkAllocateMemory
@@ -545,7 +619,7 @@ impl crate::VulkanBackend {
             let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
             let may = grow.unwrap_or_else(|| self.budget_fits(block(), ty));
             let ahead = grow.is_none() && may && self.budget_fits(2 * block(), ty);
-            let got = self.arena.alloc(&self.d.dev, ty, req, may, ahead);
+            let got = self.arena.alloc(&self.d.dev, ty, class, req, may, ahead);
             if self.arena.blocks() > n0 {
                 self.pf(if self.device_local(ty) { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
             } else {
@@ -555,16 +629,16 @@ impl crate::VulkanBackend {
                 Got::Piece(m, off, piece) => return Some((m, off, piece)),
                 Got::Own => return None,
                 Got::Full => {
-                    if !self.reclaim(req.size, ty, true) {
+                    if !self.reclaim(req.size, ty, Some(class)) {
                         grow = Some(true);
                         // E3 S0 (audit U1): who asks a block past the limit, and what the type's blocks
                         // hold free then (the largest range against the sum).
-                        let (largest, free) = (self.arena.largest_where(|t| t == ty), self.arena.free_where(|t| t == ty));
+                        let (largest, free) = (self.arena.largest_where(class, |t| t == ty), self.arena.free_where(Some(class), |t| t == ty));
                         let e = self.arena_past.entry(who).or_default();
                         e.0 += 1;
                         e.1 += req.size;
                         if e.0 <= 8 {
-                            eprintln!("E3 census: an arena block past the limit for {who}: {} KB (alignment {}), memory type {ty}; its blocks hold {} MB free, the largest range {} KB", req.size >> 10, req.alignment, free >> 20, largest >> 10);
+                            eprintln!("E3 census: an arena block past the limit for {who}: {} KB (alignment {}), memory type {ty}; its class's and the empty blocks hold {} MB free, the largest range {} KB", req.size >> 10, req.alignment, free >> 20, largest >> 10);
                         }
                     }
                 }
@@ -644,6 +718,61 @@ mod tests {
         assert_eq!(r.alloc(256, 4), None);
         r.retire(2);
         assert_eq!(r.alloc(256, 4), Some(512));
+    }
+
+    /// E3 S3: pieces of interleaved lifetimes and sizes do not cut the RT heap blocks' room. Texture
+    /// copies of mixed sizes come and go beside RT heap blocks (a quarter block each, given back
+    /// whole); afterwards the RT heap blocks still find their pieces without a new block, a copy
+    /// never lands in an RT block, and a block emptied of one class serves another.
+    #[test]
+    fn s3_classes_keep_whole_ranges_for_rt_heap_blocks_among_interleaved_copies() {
+        use ash::vk::Handle;
+        let mut a = Arena::default();
+        for m in 1..=3u64 {
+            a.push_block(vk::DeviceMemory::from_raw(200 + m), 0);
+        }
+        let q = block() / 4;
+        let req = |size: u64, alignment: u64| vk::MemoryRequirements { size, alignment, memory_type_bits: 1 };
+        // Two RT heap blocks first: they take one block, which becomes the RT class's.
+        let rt1 = a.fit(0, Class::Rt, req(q, 4)).expect("an RT heap block in an empty block").2;
+        let rt2 = a.fit(0, Class::Rt, req(q, 4)).expect("a second RT heap block beside it").2;
+        assert_eq!(rt1.0, rt2.0);
+        let rt_block = rt1.0;
+        // Copies of mixed sizes and lifetimes (a deterministic sequence): about half freed again,
+        // in another order than made.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut live: Vec<Piece> = vec![];
+        for i in 0..400 {
+            let size = [64 << 10, 256 << 10, 1 << 20, 4 << 20, 11 << 20][(next() % 5) as usize];
+            if let Some((_, _, p)) = a.fit(0, Class::Copy, req(size, 4096)) {
+                assert_ne!(p.0, rt_block, "a texture copy landed in an RT heap block's block");
+                live.push(p);
+            }
+            if i % 3 == 0 && !live.is_empty() {
+                let k = (next() as usize) % live.len();
+                a.free(live.swap_remove(k));
+            }
+        }
+        // The copies cut their own blocks, never the RT class's: two more RT heap blocks fit
+        // without a new block.
+        let rt3 = a.fit(0, Class::Rt, req(q, 4)).expect("S3: the third RT heap block needed a new block");
+        let rt4 = a.fit(0, Class::Rt, req(q, 4)).expect("S3: the fourth RT heap block needed a new block");
+        assert_eq!((rt3.2.0, rt4.2.0), (rt_block, rt_block));
+        // A fifth has no room in its class and may not take the copies' holes.
+        assert!(a.fit(0, Class::Rt, req(q, 4)).is_none_or(|g| a.block_class(g.2.0) == Some(Class::Rt) && g.2.0 != rt_block), "S3: an RT heap block took room in a copy block");
+        // Its block emptied, it serves the copies.
+        for p in [rt1, rt2, rt3.2, rt4.2] {
+            a.free(p);
+        }
+        assert_eq!(a.block_class(rt_block), None, "an emptied block keeps no class");
+        let big = a.fit(0, Class::Copy, req(q, 4096)).expect("S3: an emptied block serves another class");
+        assert_eq!(a.block_class(big.2.0), Some(Class::Copy));
     }
 
     #[test]

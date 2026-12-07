@@ -1908,15 +1908,13 @@ fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
     assert!(after.reclaimed.1 > before.reclaimed.1, "P1-11: nothing was evicted although {} MiB of copies were made within {} MiB: the limit did not bind (the test shows nothing)", textures as u64 * TEX_BYTES >> 20, 12);
 }
 
-/// Audit P1-11, at the limit: memory becomes short at once (the limit is cut to exactly what the
-/// renderer holds, as when another owner took the room) while copies no slot shows are held from
-/// earlier frames. The next textures the title shows, within one frame, need a new image block:
-/// the reclaimer must evict, wait for the GPU to pass the evicted images, free them, and the
-/// allocation must then succeed within the limit, with every slot showing its texture.
-/// P1-11 / closure E2: at the VRAM limit, with room inside the image arena's blocks, the hardware-RT
-/// heaps (structures, scratch) get their blocks from arena pieces: no new device memory, no
-/// overrun. (vk199/vk200: RT structure blocks of 256 MiB overran with 2 GB free inside image
-/// blocks.)
+/// P1-11 / closure E2 / E3 S3: at the VRAM limit the hardware-RT heaps (structures, scratch) get
+/// their blocks from the image arena, never as new device memory past the limit (vk199/vk200: RT
+/// structure blocks of 256 MiB overran with 2 GB free inside image blocks). With arena classes
+/// (S3) they take no room inside a block of texture copies (vk207: those holes were at most 52 MiB
+/// against 64 MiB RT heap blocks, cut by copies of every size and age): the copies of earlier
+/// frames that no slot shows are evicted by whole blocks, and the emptied block serves the RT
+/// class. No overrun, no more memory held.
 #[test]
 fn e2_rt_heaps_take_arena_room_at_the_limit_without_an_overrun() {
     let mut r = live_rig();
@@ -1931,10 +1929,12 @@ fn e2_rt_heaps_take_arena_room_at_the_limit_without_an_overrun() {
     r.buffer(OUT, out, PAGE);
     // Two layers: a copy (an image in the arena), as the game's texture copies.
     r.texture_layers(TEX, w, 0, 2);
-    // One image in a fresh arena block (its first use makes it): the rest of the block is room for
-    // pieces.
+    // One copy in a fresh arena block of the copy class (its first use makes it): the rest of the
+    // block is room for copies only.
     let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
     r.wait(v);
+    // A frame passes: no slot shows the copy, it may go for the budget.
+    r.present();
     if r.be().hwrt_heap_room().is_none() {
         title.end();
         r.end();
@@ -1996,6 +1996,11 @@ fn p1_11_memory_made_ahead_never_passes_the_limit() {
     assert!(made_within, "P1-11: memory made ahead within the limit was not made");
 }
 
+/// Audit P1-11, at the limit: memory becomes short at once (the limit is cut to exactly what the
+/// renderer holds, as when another owner took the room) while copies no slot shows are held from
+/// earlier frames. The next textures the title shows, within one frame, need a new image block:
+/// the reclaimer must evict, wait for the GPU to pass the evicted images, free them, and the
+/// allocation must then succeed within the limit, with every slot showing its texture.
 #[test]
 fn p1_11_an_allocation_at_the_limit_evicts_waits_for_the_gpu_and_succeeds() {
     let mut r = live_rig();

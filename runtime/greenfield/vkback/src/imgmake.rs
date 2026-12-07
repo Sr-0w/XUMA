@@ -106,8 +106,8 @@ impl VulkanBackend {
             let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
             let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
             // (E3 S0: the requester, for the census of blocks made past the limit.)
-            let who = if desc.flags & 7 != 0 { "a GPU-written image" } else { "a texture copy" };
-            let sub = if self.live { ty.and_then(|ty| self.arena_memory(ty, req, who)) } else { None };
+            let (class, who) = if desc.flags & 7 != 0 { (crate::arena::Class::Written, "a GPU-written image") } else { (crate::arena::Class::Copy, "a texture copy") };
+            let sub = if self.live { ty.and_then(|ty| self.arena_memory(ty, class, req, who)) } else { None };
             let mem = match sub {
                 Some((m, off, piece)) => {
                     let tb = crate::tick::Tick::now();

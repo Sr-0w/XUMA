@@ -833,12 +833,10 @@ impl VulkanBackend {
         // The writes so far (the scope that ends here): to the helper with a gather, or gathered now.
         let (ticket, ready) = self.aside_send(Some(self.serial + 1));
         if let Some(cb) = self.cb.take() {
-            unsafe {
-                self.end_pass(cb);
-                self.mark(cb, "end");
-                self.ts(cb);
-                self.vk.end(cb);
-            }
+            self.end_pass(cb);
+            self.mark(cb, "end");
+            self.ts(cb);
+            self.vk.end(cb);
             self.ended.push(cb);
             let body = self.vk.new_cb();
             self.bound.0 = vk::CommandBuffer::null();
