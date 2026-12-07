@@ -13776,6 +13776,9 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
+            // (Without direct descriptors the handle is made first, as it always was: the
+            // translation is the same code, instruction for instruction.)
+            let made = if super::shader::direct_desc() { None } else { Some(self.handle(site, src, false, (13, 0x1_0000))?) };
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -13787,7 +13790,16 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            // (Pass B: by address where the slot's record names a constant buffer view whole.)
+            if let Some(h) = made {
+                for k in 0..count {
+                    let four = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, byte, four);
+                    let x = self.cbuffer_dword(h, a);
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            // Pass B: by address where the slot's record names a constant buffer view whole.
             let values = self.constant_dwords(src, byte, count, |l| {
                 let h = l.handle(site, src, false, (13, 0x1_0000))?;
                 Ok((0..count)
