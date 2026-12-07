@@ -52,45 +52,6 @@ impl VulkanBackend {
         size.min(b.told)
     }
 
-    /// (P2-H, gpu-coherence-audit.md) A raw copy of title memory `[src, src + len)` to `dst`: the
-    /// console bytes of each bottom level that starts in the source now also lie at the same offset
-    /// from `dst`; the structure exists there (the title relocates structures by copying their bytes
-    /// and then showing the new pages at the old address: vk204-vk211 "now: other pages"). The host
-    /// structure follows, as a clone copy (mode 0) would make it.
-    pub(crate) fn hwrt_relocate(&mut self, dst: u64, src: u64, len: u64) {
-        let Some(h) = self.hwrt.as_ref() else { return };
-        if dst == src || len == 0 {
-            return;
-        }
-        let moved: Vec<u64> = h.map.iter().filter(|&(&d, a)| !a.top && d >= src && d < src + len).map(|(&d, _)| d).collect();
-        for d in moved {
-            let to = dst + (d - src);
-            if let Some(h) = self.hwrt.as_mut() {
-                h.stats.relocated += 1;
-                // (Counted as a relocation, not as a title copy call.)
-                h.stats.copies = h.stats.copies.saturating_sub(1);
-            }
-            self.hwrt_copy(to, d, 0);
-        }
-    }
-
-    /// (A2) Suspended bottom levels whose pages are back are restored (and registered again) before
-    /// the instance table is made.
-    pub(crate) fn hwrt_revalidate(&mut self) {
-        let serial = self.serial + 1;
-        let back = match self.hwrt.as_mut() {
-            Some(h) if !h.suspended.is_empty() => h.revalidate(shown_pages, serial),
-            _ => return,
-        };
-        for dest in back {
-            let span = self.hwrt.as_ref().and_then(|h| h.built_pages.get(&dest)).map_or(0, |p| p.0);
-            if let Some(h) = self.hwrt.as_mut() {
-                h.dests.remove(&dest);
-            }
-            self.hwrt_dest(dest, span.max(1));
-        }
-    }
-
     /// The console structure at `dest` (`span` bytes of title memory) has a host structure: its
     /// registration over those pages, made if there is none (one invalidated left with `forget`).
     pub(crate) fn hwrt_dest(&mut self, dest: u64, span: u64) {
@@ -101,14 +62,8 @@ impl VulkanBackend {
         // over partly unmapped destinations): pages showing nothing are holes, and a page appearing there
         // later invalidates the structure like any other change.
         let id = self.derived_register(umem::derived::Kind::RtStructure, &[(dest, span)], crate::derived::Owner::RtStructure(dest), true);
-        let pages = shown_pages(dest, ((dest & (umem::ledger::PAGE - 1)) + span).div_ceil(umem::ledger::PAGE) as usize);
         if let Some(h) = self.hwrt.as_mut() {
             h.set_dest_registration(dest, id, span);
-            h.built_pages.insert(dest, (span, pages));
-            // A structure built there again replaces a suspended one.
-            if let Some((old, s)) = h.suspended.remove(&dest) {
-                h.bury(s, old);
-            }
         }
     }
 }

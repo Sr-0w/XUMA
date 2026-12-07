@@ -75,8 +75,6 @@ impl crate::VulkanBackend {
         let (dst0, src0, len0) = (dst, src, len);
         crate::cpuwrites::note(self.rec.cur_pipeline, dst, len, b'c');
         self.derived_gpu_wrote(dst, len, None);
-        // P2-H: RT structures whose console bytes this copy takes elsewhere follow them.
-        self.hwrt_relocate(dst, src, len);
         rtcheck::copy(dst, src, len);
         crate::maporder::check(src, len);
         crate::maporder::check(dst, len);

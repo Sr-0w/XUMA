@@ -1,5 +1,25 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 afternoon, after vk231 (latest): RT step 2, residency, STRICT.**
+* vk231 (2bcbb224): rule-32 0 over a whole non-STRICT run; vk232 = first STRICT run (no build
+  change). Lead: zero rule-32 is not the closure; every guarantee must be shown.
+* RT audit step 2 written (not yet built or run): `umem::derived::other_addresses_at_position`
+  (an object named by every address that shows all its pages in order at the owner's position;
+  test), `views_epoch` (the instance table is made again when a bottom level or the views at the
+  position change), instance table rows at every such address (counted: "instance rows at other
+  views"; two structures at one address = rule-32). Deleted (audit 4.6, counters 0 in vk231):
+  A2 suspension/revalidation, `built_pages`, `shown_pages`, P2-H `hwrt_relocate`.
+* 42 top levels bound before any build (vk226 42, vk230 46, vk231 42), all in the first ~2 s of
+  ray tracing; the ray query then reads the empty top level (every ray misses). Not yet shown
+  legitimate: diagnostic written (console address, its bytes at the bind, a later build of the
+  address) to decide against the console's semantics (what a never-built structure's bytes give).
+* Residency: vk231's 2.9 GB of copies evicted at the limit for +141 MiB of RT residency had a
+  structural cause: for any arena piece the reclaimer evicted at least half a block (128 MiB) of
+  least recently used copies scattered over the blocks (room not contiguous: 19 reclaims in one
+  burst). Now `Arena::cheapest_room`/`cheapest_window`: the idle copies of the cheapest
+  contiguous window that makes the piece's range, exactly them (test); whole blocks only when a
+  new block is needed. Budget unchanged.
+
 **2026-12-07 afternoon (latest): interface layouts, test suites, RT footprint.**
 * Interface versions in one process (lead: prove no wrong method resolution in production). The
   list and queue tables differ by layout (`ID3D12Device11` titles: two more methods, later slots).

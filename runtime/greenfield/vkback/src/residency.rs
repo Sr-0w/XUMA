@@ -243,31 +243,38 @@ impl VulkanBackend {
         done
     }
 
-    /// The budget's reclaimer at the limit (the module's text): an allocation of `bytes` of
-    /// memory type `ty` would pass the heap's limit. `piece`: a piece of that arena class (room
-    /// inside a block of its class serves it), else (None) memory from the device. Evicts, waits
-    /// for the GPU to pass what was evicted, frees it. True: room was made, the caller tries again.
-    /// False: nothing is left to evict (the caller allocates all the same; the books say the
-    /// overrun).
+    /// The budget's reclaimer at the limit (the module's text): an allocation `req` of memory type
+    /// `ty` would pass the heap's limit. `piece`: a piece of that arena class, else (None) memory
+    /// from the device. Evicts, waits for the GPU to pass what was evicted, frees it. True: room
+    /// was made, the caller tries again. False: nothing is left to evict (the caller allocates all
+    /// the same; the books say the overrun).
     ///
-    /// E3 S3: the arena's classes are a preference (`Arena::fit`): room evicted anywhere may serve
-    /// any class with a range long enough.
-    pub(crate) fn reclaim(&mut self, bytes: u64, ty: u32, piece: Option<crate::arena::Class>) -> bool {
+    /// A piece needs a free range of its size, not device memory: the idle copies of the cheapest
+    /// contiguous window that makes one go (`Arena::cheapest_room`), exactly them. vk231: half a
+    /// block of least recently used copies scattered over the blocks at each call (2.9 GB evicted
+    /// for 21 calls, ~140 MB each, for 16 MiB RT heap blocks and images) gave room that was not
+    /// contiguous and copies made again. Without such a window the piece needs a new block: whole
+    /// blocks go back to the device. E3 S3: the arena's classes are a preference (`Arena::fit`).
+    pub(crate) fn reclaim(&mut self, req: vk::MemoryRequirements, ty: u32, piece: Option<crate::arena::Class>) -> bool {
         let piece = piece.is_some();
         let tick = crate::tick::Tick::now();
         self.reclaimed.at_limit += 1;
         // Empty blocks first: free now, nothing evicted.
         let freed = self.arena.reclaim_empty(&self.d.dev, false);
         self.reclaimed.blocks += freed as u64;
-        let need = if piece { crate::arena::block() } else { bytes };
+        let need = if piece { crate::arena::block() } else { req.size };
         if freed > 0 && self.budget_fits(need, ty) {
             return true;
         }
         let kind = if self.device_local(ty) { umem::Kind::Vram } else { umem::Kind::GttWriteCombined };
-        // (For a piece: at least half a block's worth at a time, so that one wait serves the
-        // images that follow.)
-        let (n, _) = self.evict_for(if piece { bytes.max(crate::arena::block() / 2) } else { need }, kind, !piece);
+        let window = if piece { self.evict_window(req, ty, kind) } else { None };
+        let n = match window {
+            Some(n) => n,
+            None => self.evict_for(need, kind, true).0,
+        };
         if n == 0 {
+            // (A window of no eviction means the fit should have found the range: never trusted
+            // as room, so the caller cannot loop on it; the books say the overrun if it grows.)
             self.reclaimed.nothing += 1;
             return freed > 0;
         }
@@ -290,6 +297,38 @@ impl VulkanBackend {
         self.retire();
         self.reclaimed.blocks += self.arena.reclaim_empty(&self.d.dev, false) as u64;
         true
+    }
+
+    /// Evicts the idle copies of the cheapest contiguous window of memory type `ty` that makes a
+    /// range for `req` (`Arena::cheapest_room`). Some(images evicted, 0 when the room is already
+    /// there); None when no window exists.
+    fn evict_window(&mut self, req: vk::MemoryRequirements, ty: u32, kind: umem::Kind) -> Option<u64> {
+        let mut pieces: std::collections::HashMap<usize, std::collections::BTreeMap<u64, u64>> = Default::default();
+        let mut owner: std::collections::HashMap<(usize, u64), u64> = Default::default();
+        for (_, id, _, block, k) in self.evictable_now() {
+            if block.is_none() || (k == umem::Kind::Vram) != (kind == umem::Kind::Vram) {
+                continue;
+            }
+            let Some(&(b, off, len)) = self.images.get(&id).and_then(|i| self.arena_of.get(&i.image)) else { continue };
+            pieces.entry(b).or_default().insert(off, len);
+            owner.insert((b, off), id);
+        }
+        let (b, _, offs) = self.arena.cheapest_room(ty, req.size, req.alignment, &pieces)?;
+        let mut done = (0u64, 0u64);
+        for off in offs {
+            if let Some(&id) = owner.get(&(b, off)) {
+                done.0 += 1;
+                done.1 += self.evict(id);
+            }
+        }
+        if done.0 > 0 {
+            self.texw.publish();
+            if let Some(books) = self.books() {
+                books.note_reclaim(done.0, done.1);
+            }
+            self.reclaimed.evicted_bytes += done.1;
+        }
+        Some(done.0)
     }
 
     /// Before the limit, at each present: while the card's heap or the PC's has less than the

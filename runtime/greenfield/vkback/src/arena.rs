@@ -201,6 +201,14 @@ impl Arena {
 
     /// Blocks with nothing in them, and the largest free range of any block (diagnostics: what
     /// freeing empty blocks would give back, and how fragmented the free bytes are).
+    /// The cheapest room of `size` at `align` among the live blocks of memory type `ty`, made by
+    /// evicting the pieces `evictable` lists (block -> offset -> length): `(block, bytes evicted,
+    /// offsets)` (`cheapest_window`).
+    pub fn cheapest_room(&self, ty: u32, size: u64, align: u64, evictable: &std::collections::HashMap<usize, BTreeMap<u64, u64>>) -> Option<(usize, u64, Vec<u64>)> {
+        let none = BTreeMap::new();
+        self.blocks.iter().enumerate().filter(|(_, b)| b.live() && b.ty == ty).filter_map(|(i, b)| cheapest_window(&b.free, evictable.get(&i).unwrap_or(&none), block(), size, align).map(|(c, o)| (i, c, o))).min_by_key(|w| w.1)
+    }
+
     pub fn empty_and_largest(&self) -> (usize, u64) {
         let empty = self.blocks.iter().filter(|b| b.empty()).count();
         let largest = self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).flat_map(|b| b.free.values().copied()).max().unwrap_or(0);
@@ -210,6 +218,40 @@ impl Arena {
 
 /// Where an image's memory came from: (block, offset, length).
 pub type Piece = (usize, u64, u64);
+
+/// The cheapest room of `size` bytes at `align` in one block of `len` bytes made by evicting
+/// pieces: `free` the block's free ranges, `evictable` the pieces that may go (offset -> length).
+/// Anything else in the block (pieces in use, RT heap blocks, pieces retired and not freed yet)
+/// stays. Among the runs of free ranges and evictable pieces with nothing that stays between
+/// them, the window whose evicted bytes are fewest. `(bytes evicted, offsets of the pieces)`;
+/// None when no window is long enough.
+pub fn cheapest_window(free: &BTreeMap<u64, u64>, evictable: &BTreeMap<u64, u64>, len: u64, size: u64, align: u64) -> Option<(u64, Vec<u64>)> {
+    // Segments by offset: (start, end, cost) (cost 0: free).
+    let mut seg: Vec<(u64, u64, u64)> = free.iter().map(|(&o, &l)| (o, o + l, 0)).chain(evictable.iter().map(|(&o, &l)| (o, o + l, l))).filter(|s| s.1 <= len && s.0 < s.1).collect();
+    seg.sort_unstable();
+    let align = align.max(1);
+    let mut best: Option<(u64, usize, usize)> = None;
+    let (mut i, mut cost) = (0usize, 0u64);
+    for j in 0..seg.len() {
+        // A gap before `j` (something that stays): the window restarts at `j`.
+        if j > 0 && seg[j].0 != seg[j - 1].1 {
+            i = j;
+            cost = 0;
+        }
+        cost += seg[j].2;
+        // Shrink from the left while the window without its first segment still holds `size`.
+        while i < j && seg[j].1.saturating_sub(seg[i + 1].0.next_multiple_of(align)) >= size {
+            cost -= seg[i].2;
+            i += 1;
+        }
+        let start = seg[i].0.next_multiple_of(align);
+        if seg[j].1 >= start && seg[j].1 - start >= size && best.is_none_or(|b| cost < b.0) {
+            best = Some((cost, i, j));
+        }
+    }
+    let (cost, i, j) = best?;
+    Some((cost, seg[i..=j].iter().filter(|s| s.2 > 0).map(|s| s.0).collect()))
+}
 
 /// What `Arena::alloc` found.
 pub enum Got {
@@ -590,7 +632,7 @@ impl crate::VulkanBackend {
     pub(crate) fn own_memory(&mut self, req: vk::MemoryRequirements) -> Result<vk::DeviceMemory, String> {
         if let Some(ty) = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
             if !self.budget_fits(req.size, ty) {
-                self.reclaim(req.size, ty, None);
+                self.reclaim(req, ty, None);
             }
         }
         let t0 = crate::tick::Tick::now();
@@ -633,7 +675,8 @@ impl crate::VulkanBackend {
     /// image is needed, and the books say the overrun aloud (rule 32).
     ///
     /// `class` (E3 S3): the block class the piece prefers (`Arena::fit`). At the limit the
-    /// reclaimer evicts idle copies, whole blocks first.
+    /// reclaimer evicts the idle copies of the cheapest contiguous window that makes room for the
+    /// piece (`Arena::cheapest_room`), else whole blocks.
     pub(crate) fn arena_memory(&mut self, ty: u32, class: Class, req: vk::MemoryRequirements, who: &'static str) -> Option<(vk::DeviceMemory, u64, Piece)> {
         let mut grow = None;
         loop {
@@ -654,7 +697,7 @@ impl crate::VulkanBackend {
                 Got::Piece(m, off, piece) => return Some((m, off, piece)),
                 Got::Own => return None,
                 Got::Full => {
-                    if !self.reclaim(req.size, ty, Some(class)) {
+                    if !self.reclaim(req, ty, Some(class)) {
                         grow = Some(true);
                         // E3 S0 (audit U1): who asks a block past the limit, and what the type's blocks
                         // hold free then (the largest range against the sum).
@@ -675,6 +718,31 @@ impl crate::VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The room a piece needs is made by evicting the fewest bytes of one contiguous window, never
+    /// across a piece that stays, with the free ranges beside it counted and the alignment kept.
+    #[test]
+    fn the_cheapest_window_evicts_only_what_the_piece_needs() {
+        let m = |v: &[(u64, u64)]| v.iter().copied().collect::<BTreeMap<u64, u64>>();
+        // [0,100) free, [100,150) evictable, [150,200) stays, [200,260) evictable, [260,300) free,
+        // [300,400) evictable.
+        let free = m(&[(0, 100), (260, 40)]);
+        let ev = m(&[(100, 50), (200, 60), (300, 100)]);
+        // Already room: nothing evicted.
+        assert_eq!(cheapest_window(&free, &ev, 400, 90, 1), Some((0, vec![])));
+        // 140: the free 100 and the piece beside it (50), not the 160 on the other side.
+        assert_eq!(cheapest_window(&free, &ev, 400, 140, 1), Some((50, vec![100])));
+        // 190: never across [150,200); [200,400) costs 160.
+        assert_eq!(cheapest_window(&free, &ev, 400, 190, 1), Some((160, vec![200, 300])));
+        // 210: no run is long enough.
+        assert_eq!(cheapest_window(&free, &ev, 400, 210, 1), None);
+        // Alignment: 151 fits [200,400) at 1, not at 256 (the run starts at 256 then: 144 bytes).
+        assert_eq!(cheapest_window(&free, &ev, 400, 151, 1), Some((160, vec![200, 300])));
+        assert_eq!(cheapest_window(&free, &ev, 400, 151, 256), None);
+        assert_eq!(cheapest_window(&free, &ev, 400, 145, 256), Some((50, vec![100])));
+        // Nothing evictable, nothing free.
+        assert_eq!(cheapest_window(&BTreeMap::new(), &BTreeMap::new(), 400, 1, 1), None);
+    }
 
     #[test]
     fn first_fit_with_alignment_and_joining() {

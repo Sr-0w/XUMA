@@ -160,12 +160,6 @@ pub(crate) struct Stats {
     pub bound_missing: u64,
     /// Structures dropped because the title pages of their console structure changed (`forget`).
     pub forgotten: u64,
-    /// (A2) Suspended bottom levels whose pages came back at their address.
-    pub restored: u64,
-    /// (P2-H) Bottom levels whose console bytes a raw memory copy took to another address (the host
-    /// structure follows), and suspended ones restored from the structure their new pages hold.
-    pub relocated: u64,
-    pub restored_by_pages: u64,
     /// (RT audit F1) Bottom levels whose registered footprint is their console size, read from
     /// their header, below the size estimate (`told`).
     pub footprint_exact: u64,
@@ -184,6 +178,8 @@ pub(crate) struct Stats {
     pub keeps_dropped: u64,
     /// C9.7: instances that named an address with no host bottom level (rule-32 errors).
     pub unresolved_instances: u64,
+    /// Instance table rows at another address that shows a bottom level whole (RT audit 4.4).
+    pub alias_rows: u64,
 }
 
 /// The smallest lease handed out.
@@ -216,8 +212,9 @@ pub(crate) struct HwRt {
     map: HashMap<u64, Arc<HostAs>>,
     /// Bumped at every change of a bottom level in `map` (the instance table's key).
     version: u64,
-    /// The sorted instance table of `version`: (version, buffer, entries, the structures in it).
-    table: Option<(u64, Sub, u32, Vec<Arc<HostAs>>)>,
+    /// The sorted instance table of `version` and the views epoch (`umem::derived::views_epoch`):
+    /// (key, buffer, entries, the structures in it).
+    table: Option<((u64, u64), Sub, u32, Vec<Arc<HostAs>>)>,
     /// Leases in use until a serial, and free ones (device local, host visible).
     leases: Vec<(u64, Sub, bool)>,
     /// Lease heaps: device local, host visible (`bufheap.rs`: one allocation per block).
@@ -237,6 +234,8 @@ pub(crate) struct HwRt {
     tlas_entries: HashMap<u64, u32>,
     tlas_taken: Vec<bool>,
     pending_tops: Vec<(u64, u64)>,
+    /// (Diagnostic) Console addresses of top levels bound before any build of theirs.
+    missing_tops: std::collections::HashSet<u64>,
     entry0: bool,
     /// Compaction (pass D/E memory): bottom levels built with `ALLOW_COMPACTION` since the last
     /// build call (console key, structure), their compacted-size queries in flight (`Compact`),
@@ -263,12 +262,6 @@ pub(crate) struct HwRt {
     /// registered over (`told`).
     pub(crate) made_how: HashMap<u64, (u8, u64)>,
     pub(crate) forgotten_at: HashMap<u64, u32>,
-    /// C9.7 (audit A2: a structure's identity is its pages): the physical pages each bottom level's
-    /// console structure was built in, page by page (None: nothing shown there).
-    pub(crate) built_pages: HashMap<u64, (u64, Vec<Option<umem::ledger::Backing>>)>,
-    /// Bottom levels whose pages changed, out of the instance table but alive: restored when their
-    /// address shows the pages they were built in again, buried when it shows other pages.
-    pub(crate) suspended: HashMap<u64, (Arc<HostAs>, u64)>,
 }
 
 /// A top-level build in flight: once the timeline passes `serial`, its `keeps` (the instance table
@@ -308,7 +301,7 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), built_pages: HashMap::default(), suspended: HashMap::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default() })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -444,60 +437,10 @@ impl HwRt {
             self.version += 1;
         }
         self.stats.forgotten += 1;
-        if top || !self.built_pages.contains_key(&dest) {
-            self.bury(serial, a);
-        } else {
-            // (A2) Its bytes are the pages it was built in: kept until its address shows them again
-            // or shows other pages (`revalidate`).
-            if let Some((old, s)) = self.suspended.insert(dest, (a, serial)) {
-                self.bury(s, old);
-            }
-        }
+        // A structure whose pages changed has ended (RT audit 4.1 principle 2): its address names
+        // it again only after a builder call there.
+        self.bury(serial, a);
         top
-    }
-
-    /// (A2) Suspended bottom levels against what their addresses show now (`shown`: the backing of
-    /// each page of the span, as `built_pages`): those whose pages are back return to the map
-    /// (counted), those whose address shows other pages are buried. Returns the dests restored (the
-    /// renderer registers them again).
-    pub(crate) fn revalidate(&mut self, shown: impl Fn(u64, usize) -> Vec<Option<umem::ledger::Backing>>, serial: u64) -> Vec<u64> {
-        let mut back = vec![];
-        let dests: Vec<u64> = self.suspended.keys().copied().collect();
-        for dest in dests {
-            let Some(built) = self.built_pages.get(&dest).map(|b| b.1.clone()) else { continue };
-            let now = shown(dest, built.len());
-            if now == built {
-                let (a, _) = self.suspended.remove(&dest).expect("listed");
-                if let Some(old) = self.map.insert(dest, a) {
-                    self.bury(serial, old);
-                }
-                self.version += 1;
-                self.stats.restored += 1;
-                back.push(dest);
-            } else if now.iter().zip(&built).any(|(n, b)| n.is_some() && n != b) {
-                let (a, s) = self.suspended.remove(&dest).expect("listed");
-                self.bury(s.max(serial), a);
-                // (P2-H) The address shows other pages: the structure those pages hold, if a raw
-                // copy put a structure's bytes there (`relocate`: registered at its copy address
-                // with these pages), is the one at this address now. A structure follows its pages.
-                let span = built.len();
-                let held = self.built_pages.iter().filter(|&(&other, (_, pages))| other != dest && pages.len() >= span && pages[..span] == now[..] && now.iter().all(Option::is_some)).find_map(|(&other, _)| self.map.get(&other).filter(|o| !o.top).cloned());
-                if let Some(o) = held {
-                    if let Some(old) = self.map.insert(dest, o) {
-                        self.bury(serial, old);
-                    }
-                    self.version += 1;
-                    self.stats.restored_by_pages += 1;
-                    back.push(dest);
-                    if let Some(b) = self.built_pages.get_mut(&dest) {
-                        b.1 = now;
-                    }
-                } else {
-                    self.built_pages.remove(&dest);
-                }
-            }
-        }
-        back
     }
 
     /// The registration of the console structure at `dest`, and its span.
@@ -630,7 +573,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {} (restored {}, from other pages {}; relocated by copies {}; footprints from the console header {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), instance rows at other views {}, forgotten as their title pages changed {} (footprints from the console header {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -644,10 +587,8 @@ impl HwRt {
             s.postbuild,
             s.bound,
             s.bound_missing,
+            s.alias_rows,
             s.forgotten,
-            s.restored,
-            s.restored_by_pages,
-            s.relocated,
             s.footprint_exact,
             s.compacted,
             s.compacted_saved as f64 / 1048576.0,
@@ -815,7 +756,6 @@ impl VulkanBackend {
         // Each planned and placed in turn: a top level's instance table names the bottom levels
         // placed before it in the same call.
         let mut records = Vec::new();
-        self.hwrt_revalidate();
         for b in bottoms.into_iter().chain(tops) {
             self.hwrt_provision();
             let placed = self.hwrt_plan(b, bias).and_then(|p| self.hwrt_place(p));
@@ -935,10 +875,27 @@ impl VulkanBackend {
         let mut p = Planned { build: b, geoms: vec![], ranges: vec![], preps: vec![], leases: vec![], flags, refit_of: None, keeps: vec![], inputs: vec![], used: None };
         if p.build.is_top() {
             let n = p.build.num_descs;
-            // The instance table: every bottom level, sorted by console address.
-            if h.table.as_ref().is_none_or(|t| t.0 != h.version) {
+            // The instance table: every bottom level at every address that shows it whole at the
+            // build's position (RT audit 4.4: its own, and the other views of its pages, from the
+            // ledger), sorted by console address. Made again when a bottom level or the views at
+            // the position changed.
+            let key = (h.version, umem::derived::views_epoch());
+            if h.table.as_ref().is_none_or(|t| t.0 != key) {
                 let mut rows: Vec<(u64, Arc<HostAs>)> = h.map.iter().filter(|(_, a)| !a.top).map(|(&k, a)| (k, a.clone())).collect();
+                let ids: Vec<umem::derived::DerivedId> = rows.iter().filter_map(|r| h.dests.get(&r.0).map(|d| d.0)).collect();
+                let at: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| h.dests.contains_key(&r.0)).map(|(i, _)| i).collect();
+                for (i, others) in umem::derived::other_addresses_at_position(&ids) {
+                    let a = rows[at[i]].1.clone();
+                    h.stats.alias_rows += others.len() as u64;
+                    rows.extend(others.into_iter().map(|o| (o, a.clone())));
+                }
                 rows.sort_by_key(|r| r.0);
+                // One structure per address: two registrations naming one address is the ledger's
+                // contradiction, said aloud.
+                if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0 && !Arc::ptr_eq(&w[0].1, &w[1].1)) {
+                    umem::loud::fail("C9: hardware RT instance table: two bottom levels at one address at the build's position", || format!("{:#x}", w[0].0));
+                }
+                rows.dedup_by_key(|r| r.0);
                 let tb = h.lease(d, (rows.len() as u64 * 16).max(16), true)?;
                 for (i, (k, a)) in rows.iter().enumerate() {
                     // SAFETY: host visible, mapped, 16 bytes an entry inside the lease.
@@ -953,7 +910,7 @@ impl VulkanBackend {
                     h.release(old, true, self.serial + 1);
                 }
                 let entries = rows.len() as u32;
-                h.table = Some((h.version, tb, entries, rows.into_iter().map(|r| r.1).collect()));
+                h.table = Some((key, tb, entries, rows.into_iter().map(|r| r.1).collect()));
             }
             let (_, tb, entries, keeps) = h.table.as_ref().unwrap();
             let (table_addr, entries) = (tb.addr, *entries);
@@ -1174,6 +1131,10 @@ impl VulkanBackend {
             let accel = a.accel;
             if top {
                 h.pending_tops.push((dest, a.addr));
+                // (Diagnostic, see `hwrt_tlas_address`.)
+                if h.missing_tops.remove(&dest) {
+                    eprintln!("RT top level built after binds found none: console {dest:#x} at bind {} (missing {}), serial {serial}", h.stats.bound + h.stats.bound_missing, h.stats.bound_missing);
+                }
             }
             let compactable = !top && p.flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION);
             let a = Arc::new(a);
@@ -1372,7 +1333,23 @@ impl VulkanBackend {
     /// the first need), `None` without hardware RT.
     pub(crate) fn hwrt_tlas_address(&mut self, console: u64) -> Option<u64> {
         self.hwrt_mut()?;
-        self.hwrt.as_mut()?.tlas_address(console)
+        let h = self.hwrt.as_mut()?;
+        let missing = h.stats.bound_missing;
+        let a = h.tlas_address(console);
+        // (Diagnostic, RT audit: top levels bound before any build of theirs, ~40 a run in the first
+        // second of ray tracing; owner: rt-architecture-audit.md; removal: once classified.) The
+        // first 64: the console address, what its bytes hold now, the bind's number; a later
+        // build of the same address is reported at the build.
+        if h.stats.bound_missing != missing {
+            let first = h.missing_tops.insert(console);
+            if first && h.missing_tops.len() <= 64 {
+                let mut hdr = [0u8; 32];
+                let read = console != 0 && crate::selfread::read_self(console, &mut hdr);
+                let w: Vec<u32> = hdr.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                eprintln!("RT top level bound before a build: console {console:#x} bytes {} {w:08x?} bind {} (missing {}), serial {}", if read { "read" } else { "unreadable" }, h.stats.bound + h.stats.bound_missing, h.stats.bound_missing, self.serial);
+            }
+        }
+        a
     }
 
     /// The empty top level (zero instances), built once when the manager is made (a one-shot
@@ -1454,9 +1431,3 @@ pub(crate) fn rt_block() -> u64 {
     (16u64 << 20).min(crate::arena::block() / 4)
 }
 
-/// (A2) The physical page each of `n` pages from `dest` (page-aligned down) shows now.
-pub(crate) fn shown_pages(dest: u64, n: usize) -> Vec<Option<umem::ledger::Backing>> {
-    let base = dest & !(umem::ledger::PAGE - 1);
-    let l = umem::ledger::lock();
-    (0..n as u64).map(|i| l.shown_at(base + i * umem::ledger::PAGE).map(|(_, p)| p.backing)).collect()
-}

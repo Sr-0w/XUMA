@@ -195,6 +195,9 @@ pub struct Registry {
     position: u64,
     out: Vec<Invalidation>,
     stats: Stats,
+    /// Page transitions applied at the owner's position: what the views of a page were at the
+    /// position changes only with it (`other_addresses_at_position`).
+    views_epoch: u64,
 }
 
 fn pages_of(ranges: &[(u64, u64)]) -> impl Iterator<Item = u64> + '_ {
@@ -388,6 +391,7 @@ impl Registry {
             }
             match p.page {
                 Some((number, _, kind)) => {
+                    self.views_epoch += 1;
                     let now = match kind {
                         ledger::TransitionKind::Shown => (Some(number), false),
                         ledger::TransitionKind::Hidden => (None, false),
@@ -612,6 +616,37 @@ impl Registry {
         pages_of(&[(addr, len)]).any(|a| self.by_addr.get(&a).into_iter().flatten().any(|id| self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < addr + len && addr < r.0 + r.1))))
     }
 
+    /// Changes when the views at the owner's position may have changed (a page transition applied):
+    /// what `other_addresses_at_position` answered stands while it is the same.
+    pub fn views_epoch(&self) -> u64 {
+        self.views_epoch
+    }
+
+    /// The other addresses at which object `id` was seen whole at the owner's position (RT audit
+    /// 4.4: a structure is named by any address that shows its pages): for each address that
+    /// showed the page of its first byte, the same offset there, kept when every later page of
+    /// the object showed at the same distance too. Its own address is not listed (the caller
+    /// has it). Empty for an object invalidated, not registered, or over pages nobody knows.
+    pub fn other_addresses_at_position(&mut self, ledger: &mut Ledger, id: DerivedId) -> Vec<u64> {
+        self.drain(ledger);
+        let Some(o) = self.objects.get(&id.0).filter(|o| o.invalid.is_none()) else { return vec![] };
+        let (Some(&(addr, _)), Some(&(first, Seen::Page { number, .. }))) = (o.ranges.first(), o.pages.first()) else { return vec![] };
+        let mut out = vec![];
+        for view in self.views_at_position(ledger, number) {
+            if view == first {
+                continue;
+            }
+            let whole = o.pages.iter().skip(1).all(|&(page, seen)| match seen {
+                Seen::Page { number, .. } => page >= first && self.views_at_position(ledger, number).contains(&(view + (page - first))),
+                Seen::Unknown => false,
+            });
+            if whole {
+                out.push(view + (addr - first));
+            }
+        }
+        out
+    }
+
     /// How many batches of writes object `id` was told of since its registration (its content
     /// version; `None`: not registered).
     pub fn content_version(&self, id: DerivedId) -> Option<u64> {
@@ -729,6 +764,20 @@ pub fn over(addr: u64, len: u64) -> Vec<DerivedId> {
 /// See [`Registry::any_over`] (false while no registry exists).
 pub fn any_over(addr: u64, len: u64) -> bool {
     ACTIVE.load(std::sync::atomic::Ordering::Acquire) && with(|r, _| r.any_over(addr, len))
+}
+
+/// See [`Registry::views_epoch`] (0 while no registry exists).
+pub fn views_epoch() -> u64 {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    with(|r, _| r.views_epoch())
+}
+
+/// [`Registry::other_addresses_at_position`] for many objects under one lock: `(index in ids,
+/// addresses)` for those seen at other addresses too.
+pub fn other_addresses_at_position(ids: &[DerivedId]) -> Vec<(usize, Vec<u64>)> {
+    with(|r, l| ids.iter().enumerate().filter_map(|(i, &id)| Some((i, r.other_addresses_at_position(l, id))).filter(|v| !v.1.is_empty())).collect())
 }
 
 /// See [`Registry::content_version`].
@@ -1060,6 +1109,44 @@ mod tests {
         // No mapping changed: nothing more to tell.
         r.advance(&mut l, 0);
         assert!(r.take_invalidated().is_empty());
+    }
+
+    /// RT audit 4.4: a structure is named by every address that shows all its pages in order at
+    /// the owner's position; an address that shows only some of them, or in another order, does
+    /// not name it; a view the title adds ahead of the position is not one yet, a view it removes
+    /// ahead of the position still is.
+    #[test]
+    fn the_other_addresses_of_an_object_are_those_showing_it_whole_at_the_position() {
+        const C: u64 = 0x30_0000_0000;
+        const D: u64 = 0x40_0000_0000;
+        const E: u64 = 0x50_0000_0000;
+        let (mut l, mut r, n) = setup(2);
+        l.map(B, &[n[0], n[1]]).unwrap(); // whole, in order
+        l.map(C, &[n[0]]).unwrap(); // the first page only
+        l.map(D, &[n[1], n[0]]).unwrap(); // both, in the other order
+        r.advance(&mut l, 0);
+        let o = r.register(&mut l, Kind::RtStructure, &[(A + 0x100, PAGE)]);
+        let one_page = r.register(&mut l, Kind::RtStructure, &[(A + PAGE + 0x10, 0x20)]);
+        assert_eq!(r.other_addresses_at_position(&mut l, o), vec![B + 0x100]);
+        let mut got = r.other_addresses_at_position(&mut l, one_page);
+        got.sort_unstable();
+        assert_eq!(got, vec![B + PAGE + 0x10, D + 0x10]);
+        // The title, ahead of the owner (stream 9): B unmapped, E mapped whole.
+        l.unmap(B, 2 * PAGE).unwrap();
+        l.map(E, &[n[0], n[1]]).unwrap();
+        r.drain(&mut l);
+        for p in r.pending.iter_mut() {
+            p.stream = 9;
+        }
+        assert_eq!(r.other_addresses_at_position(&mut l, o), vec![B + 0x100], "at the owner's position B still shows it and E not yet");
+        let epoch = r.views_epoch();
+        r.advance(&mut l, 9);
+        assert!(r.views_epoch() > epoch, "the answer may change only with the epoch");
+        assert_eq!(r.other_addresses_at_position(&mut l, o), vec![E + 0x100]);
+        // Invalidated (its own address unmapped): nowhere.
+        l.unmap(A, 2 * PAGE).unwrap();
+        r.advance(&mut l, 9);
+        assert!(r.other_addresses_at_position(&mut l, o).is_empty());
     }
 
     /// C8 with C1: a write through one address of a page reaches the objects made from the same
