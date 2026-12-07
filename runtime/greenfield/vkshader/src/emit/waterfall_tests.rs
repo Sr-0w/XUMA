@@ -80,7 +80,8 @@ fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
     .expect("lower");
     // One access with each lane's own heap index, no wave operation (the material tracker's
     // marks, `mattrack_marks_*`, add theirs).
-    assert_eq!(lowered.nonuniform_handles, 1);
+    // (With direct descriptors a buffer is read by address from its record: no handle at all.)
+    assert_eq!(lowered.nonuniform_handles, u32::from(!(buffers && super::shader::direct_desc())));
     assert!(!lowered.wave_ops || super::shader::use_marks() != 0);
     let shader = HostShader {
         ray_queries: Default::default(),
@@ -311,7 +312,19 @@ fn direct_lanes_read_their_own_record_and_keep_a_slot_that_holds_none() {
     let first = [[1.0f32, 0.0, 0.0, 1.0]];
     let second = [[2.0f32, 0.0, 0.0, 1.0]];
     let views = [View::Texture(1, 1, &first), View::Texture(1, 1, &second), View::RawUav(32)];
-    if let Some(words) = run_vulkan(&direct, &views) {
+    // The results' buffer is written by address (item 2): its slot (the table's third entry)
+    // holds the record of a raw view of placed memory, where the test host puts the buffer.
+    let out = [u32::from_le_bytes(*b"vVIE"), 0x80_0000, 2 << 30 | 2 << 8];
+    let raw = [0u32, 0, 128, 1];
+    let memory: Vec<(u64, &[u32])> = vec![(64, &out[..]), ((1u64 << 40) + u64::from(super::shader::VIEW_SHAPES + 32), &raw[..])];
+    let ran = {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        Vulkan::new(&direct).map(|vk| {
+            let d = Dispatch { roots: vec![(0, Root::Constants(tables_at_zero(&direct)))], views: &views, samplers: &point_clamp(), groups: [1, 1, 1] };
+            vk.dispatch_at(&d, &memory, 0).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"))[0].clone()
+        })
+    };
+    if let Some(words) = ran {
         let red: Vec<f32> = words.into_iter().map(f32::from_bits).collect();
         // Even lanes hold entry 0's offset, odd lanes entry 1's.
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
@@ -573,6 +586,54 @@ fn mattrack_marks_the_slots_texel_reads_used() {
         assert_eq!(sampled, vec![0, 1], "{name}");
         assert_eq!(hits, 0, "{name}: level 1 has no watch");
     }
+}
+
+/// Pass B item 2 (direct descriptors): buffer loads each lane makes through the descriptor its
+/// own arm chose, and the store of their results, by address from the slots' records (views of
+/// placed memory): no host descriptor is read. The lanes' picture is the one of
+/// `lanes_load_from_the_buffer_their_nested_arms_chose`.
+#[test]
+fn direct_lanes_load_and_store_by_address_through_the_view_their_arm_chose() {
+    use crate::resource::tests::WATERFALL_JOINED_BUFFER_WAVE32;
+    use super::shader::VIEW_SHAPES;
+    super::shader::DIRECT_DESC_HERE.set(Some(true));
+    let shader = build(WATERFALL_JOINED_BUFFER_WAVE32, true);
+    super::shader::DIRECT_DESC_HERE.set(None);
+    let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
+    let second: Vec<u32> = (0..32).map(|i| 200 + i).collect();
+    let views = [
+        View::Buffer { data: &first, stride: Stride::Structured(4) },
+        View::Buffer { data: &second, stride: Stride::Structured(4) },
+        View::RawUav(32),
+    ];
+    // Where the test host puts the views' bytes in title memory (each on 256 bytes from 8 MiB).
+    let tag = u32::from_le_bytes(*b"vVIE");
+    let placed = |address: u32, shape: u32| [tag, address, 2 << 30 | shape << 8];
+    let (a, b, out) = (placed(0x80_0000, 1), placed(0x80_0100, 1), placed(0x80_0200, 2));
+    // Shape 1: a structured view of 32 dwords (stride 4); shape 2: a raw view of 32 dwords.
+    let (structured, raw) = ([0u32, 0, 128, 4], [0u32, 0, 128, 1]);
+    let table_at = |byte: u32| (1u64 << 40) + u64::from(byte);
+    let memory: Vec<(u64, &[u32])> = vec![(0, &a[..]), (32, &b[..]), (64, &out[..]), (table_at(VIEW_SHAPES + 16), &structured[..]), (table_at(VIEW_SHAPES + 32), &raw[..])];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(vk) = Vulkan::new(&shader) else {
+        eprintln!("no Vulkan test host: buffers by address per lane not checked");
+        return;
+    };
+    let d = Dispatch { roots: vec![(0, Root::Constants(tables_at_zero(&shader)))], views: &views, samplers: &point_clamp(), groups: [1, 1, 1] };
+    let got = vk.dispatch_at(&d, &memory, 0).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+    // Dword `lane` of the first buffer below 16, of the second from 16 to 23; lanes from 24 on
+    // load and store nothing.
+    let want: Vec<u32> = (0..32)
+        .map(|l| match l {
+            0..16 => 100 + l,
+            16..24 => 200 + l,
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(got[0], want, "vulkan, direct");
+    // With no record at the slots there is no view: nothing is loaded, nothing stored.
+    let got = vk.dispatch_at(&d, &[], 0).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
+    assert_eq!(got[0], vec![0u32; 32], "vulkan, direct, no records");
 }
 
 /// Pass B item 4, the use bit: with direct descriptors a texel read marks the host index its

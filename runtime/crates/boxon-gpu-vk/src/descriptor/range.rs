@@ -29,6 +29,21 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+/// A buffer view's `StructureByteStride` and whether it is a raw view, from its description
+/// words (pass B item 2: `views::shape_by_address`).
+pub(super) fn buffer_stride_raw(unordered: bool, words: &[u32; 10]) -> (u32, bool) {
+    // SAFETY: a buffer view's union member in both layouts.
+    unsafe {
+        if unordered {
+            let b = uav_desc(words).Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+        } else {
+            let b = srv_desc(words).Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+        }
+    }
+}
+
 /// A buffer view of title memory at `address` on its host copy: the first
 /// element moves by the copy's offset.
 /// Bytes per element of a buffer view.

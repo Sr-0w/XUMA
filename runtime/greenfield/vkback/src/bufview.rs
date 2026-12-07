@@ -124,6 +124,10 @@ impl VulkanBackend {
             if let Some(st) = st {
                 be.queue_write(st, u64::from(index) * 4, &entry.to_le_bytes());
                 be.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &va.to_le_bytes());
+                // Pass B item 2: a view-table entry's bytes, for the shaders that read it by address.
+                if let Some(at) = crate::view_size_at(index) {
+                    be.queue_write(st, at, &crate::view_size_word(len).to_le_bytes());
+                }
             }
         };
         // A view of address 0 (a null CBV, an unset buffer view) reads as null, as the D3D12 path's
@@ -155,6 +159,13 @@ impl VulkanBackend {
                 self.fail("buffer view not on 4 bytes past the twinned slots (null)", || format!("slot {index} {addr:#x}"));
                 return false;
             }
+            // Pass B item 2: with direct descriptors the shaders read and write a raw or
+            // structured view by address from its very byte (vkshader `exact_dwords`,
+            // `direct_store`): no copy of its bytes. A constant buffer view that is a view-table
+            // entry and a typed view still go through a descriptor, and keep theirs.
+            if crate::direct_desc() && !cbv && texel.is_none() {
+                return false;
+            }
             let kind = if cbv { exact::ExactKind::Constant } else if kind == 0 { exact::ExactKind::Shader } else { exact::ExactKind::Unordered };
             self.read_hooks.insert(index);
             self.exact_view(index, exact::Key { addr, len, kind });
@@ -174,6 +185,27 @@ impl VulkanBackend {
             }
         }
         made == descjob::Located::Yes
+    }
+
+    /// Pass B item 2: the row of shape `number` in the t255 buffer (`direct::shape_row`), written
+    /// when the title's first view of that shape is made (the `ViewShape` event, in stream
+    /// order: it reaches the device with the next submission's slot update, before any work
+    /// recorded after the event). A shape past the rows has no inline record on the PE side.
+    pub(crate) fn write_shape_row(&mut self, number: u32, shape: &frame::views::Shape) {
+        if number >= crate::VIEW_SHAPE_ROWS {
+            self.fail("pass B: a shape of placed views past the shape rows (its inline records read nothing)", || format!("shape {number}"));
+            return;
+        }
+        let Some(st) = self.strides.as_ref().map(|b| b.buf) else { return };
+        let mut bytes = [0u8; 16];
+        for (k, w) in crate::shape_row(shape).iter().enumerate() {
+            bytes[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.queue_write(st, crate::VIEW_SHAPES + u64::from(number) * 16, &bytes);
+        if self.shape_direct.len() <= number as usize {
+            self.shape_direct.resize(number as usize + 1, false);
+        }
+        self.shape_direct[number as usize] = crate::shape_by_address(shape);
     }
 
     /// Offset alignment of a storage or uniform buffer view (a CBV is both: binding 6 and its raw twin). RADV: 4.

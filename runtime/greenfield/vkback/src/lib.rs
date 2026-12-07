@@ -522,6 +522,9 @@ pub struct VulkanBackend {
     flat_past: Option<dev::Buf>,
     /// The use marks of descriptors, taken once per present (entryuse.rs).
     pub(crate) entry_use: entryuse::EntryUse,
+    /// Pass B item 2: per shape number of views of placed memory, whether it is a buffer view
+    /// the shaders read by address alone (bufview.rs `write_shape_row`).
+    pub(crate) shape_direct: Vec<bool>,
     /// `XUMA_MATTRACK`: the material tracker's per-draw side (mattrack.rs).
     mattrack: mattrack::DrawTrack,
     flat_past_seen: u32,
@@ -968,6 +971,7 @@ impl VulkanBackend {
                 clamp_rep: None,
                 flat_past: None,
                 entry_use: Default::default(),
+                shape_direct: Vec::new(),
                 mattrack: Default::default(),
                 flat_past_seen: 0,
                 flat_past_counts: Vec::new(),

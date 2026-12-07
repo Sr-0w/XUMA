@@ -359,6 +359,18 @@ fn half_shift(width: u32) -> u32 {
 }
 
 /// An open `if` region of vector instructions under one lane guard (`XUMA_LOWER` REGIONS).
+/// Pass B item 2: a buffer view as a direct shader finds it from its slot's record
+/// ([`Lower::direct_view`]): its title address (low 32 bits, the rest), its bytes, and its stride
+/// word as the host's stride table holds it ([`super::shader::VIEW_STRIDE_BITS`]; 0: no buffer
+/// view, or a constant buffer view).
+#[derive(Clone, Copy)]
+struct DirectView {
+    lo: V,
+    hi: V,
+    size: V,
+    entry: V,
+}
+
 struct Region {
     guard: Bool,
     /// The block before the region: its branch enters the region where the guard holds.
@@ -416,6 +428,13 @@ struct Lower<'a> {
     /// Pass B: while set, [`Lower::heap_index`] and [`Lower::fetched_index`] give the title's
     /// slot itself, not the host index its record names ([`Lower::title_slot`]).
     plain_slots: bool,
+    /// Pass B item 2, in the instruction being lowered: the title window's handle its buffer
+    /// view is read through by address ([`Lower::direct_memory`]); [`Lower::handle`] gives it for
+    /// the rest of the instruction, as `root_copy` for a root view.
+    by_address: Option<V>,
+    /// Pass B item 2: [`Lower::memory`] gives the globally coherent title root (a buffer view the
+    /// program reads back after other threads wrote it: `coherent`).
+    coherent_by_address: bool,
     /// Whether the address [`Lower::memory`] last took lies below the title
     /// window's end (else the null view).
     page_there: Option<V>,
@@ -2228,6 +2247,8 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             plain_slots: false,
+            by_address: None,
+            coherent_by_address: false,
             page_there: None,
             flat_done: HashSet::new(),
             memory_read_only: memory_flat::memory_reads_read_only(x.native, p),
@@ -2402,6 +2423,8 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         self.root_copy = None;
+        self.by_address = None;
+        self.coherent_by_address = false;
         let name = inst.name();
         if self.flat_done.remove(&(b, i)) {
             // Lowered with the first load of its run.
@@ -3786,6 +3809,12 @@ impl<'a> Lower<'a> {
         if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
             return None;
         }
+        // Pass B item 2: the address is the record's own (inline, or its entry's in the host's
+        // table), read by the shader; the host is asked nothing.
+        if super::shader::direct_desc() {
+            let view = self.direct_view(&Source::Loaded { load: site, first: 0 }).ok()??;
+            return Some((view.lo, view.hi));
+        }
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
@@ -3816,6 +3845,10 @@ impl<'a> Lower<'a> {
         };
         if !picked || a.offset % 32 != 0 {
             return Ok(None);
+        }
+        // Pass B item 2: from the slot's record (`view_address`).
+        if super::shader::direct_desc() {
+            return Ok(self.direct_view(&Source::Loaded { load: site, first: 0 })?.map(|v| (v.lo, v.hi)));
         }
         let c = self.cur;
         let slot = self.heap_index(site, 0, false)?;
@@ -3906,7 +3939,7 @@ impl<'a> Lower<'a> {
         let high = self.s.m.select(c, inside, high, zero);
         // The builder's threads read what others of the dispatch wrote (a refit climbs from
         // children to parents): globally coherent.
-        let coherent = crate::spill::is_spilled(self.x.native);
+        let coherent = crate::spill::is_spilled(self.x.native) || self.coherent_by_address;
         // A load in a program that never stores by address: the read-only root.
         let read_only = !store && self.memory_read_only;
         self.memory_lookups += 1;
@@ -7873,6 +7906,8 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         self.root_copy = None;
+        self.by_address = None;
+        self.coherent_by_address = false;
         let name = inst.name();
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
@@ -7934,22 +7969,34 @@ impl<'a> Lower<'a> {
         // The host's table of strides by heap slot tells a buffer view
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
-        let picked = match kind {
-            None => self.slot_stride(src)?,
-            Some(_) => None,
+        // Pass B item 2: with direct descriptors the stride is the record's view's, and the
+        // buffer arm reads title memory by address.
+        let direct = if kind.is_none() && self.picked_from_heap(src) { self.direct_view(src)? } else { None };
+        let picked = match (kind, direct) {
+            (None, Some(view)) => {
+                let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                Some(self.s.m.bin(self.cur, Bin::And, view.entry, bits))
+            }
+            (None, None) => self.slot_stride(src)?,
+            (Some(_), _) => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
-            let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
-            let wide = Self::wide_loads();
+            let wide = Self::wide_loads() && direct.is_none();
+            if let Some(view) = direct {
+                let dwords = self.direct_load(&view, addr, count, None);
+                raw.extend(dwords.into_iter().map(|x| (x, zero)));
+                self.by_address = None;
+            }
+            let h = if direct.is_some() { zero } else { self.handle(site, src, false, (11, 0))? };
             if wide {
                 let dwords = self.raw_dwords(h, addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
             }
-            for k in 0..if wide { 0 } else { count } {
+            for k in 0..if wide || direct.is_some() { 0 } else { count } {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -7997,6 +8044,15 @@ impl<'a> Lower<'a> {
                 && extra.is_none()
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
+            // Pass B item 2: by address from the slot's record, each dword inside the view.
+            if self.root_address(src).is_none()
+                && let Some(view) = self.direct_view(src)?
+            {
+                for (k, x) in self.direct_load(&view, addr, count, None).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             let mut root = false;
             let h = match self.root_memory(src, addr, None, false, None) {
                 Some((h, byte)) => {
@@ -8367,6 +8423,45 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
+        // Pass B item 2: a raw buffer view's bytes are its record's view's, not a host
+        // descriptor's.
+        let direct = if image.is_none() && props.0 & 0xFF == 11 { self.direct_view(&src)? } else { None };
+        if let Some(view) = direct {
+            let c = self.cur;
+            let stride = used.map_or(0, |u| u.stride);
+            let counted = inst.write(Reg::S(code + first + 2)).is_some_and(|v| self.read_as_number(v));
+            let n = if stride > 1 {
+                let k = self.s.m.i32(stride);
+                self.s.m.bin(c, Bin::UDiv, view.size, k)
+            } else if counted && used.is_none() {
+                // Picked from the heap: the view's own stride (at least 1).
+                let (i32t, one, bits) = (self.s.t.i32, self.s.m.i32(1), self.s.m.i32(super::shader::VIEW_STRIDE_BITS));
+                let stride = self.s.m.bin(c, Bin::And, view.entry, bits);
+                let k = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[stride, one]);
+                self.s.m.bin(c, Bin::UDiv, view.size, k)
+            } else {
+                view.size
+            };
+            let mut words = vec![(2, n)];
+            let computed = (0..2u8).any(|k| inst.write(Reg::S(code + first + k)).is_some_and(|v| self.computed_with(v, 6)));
+            if first == 0 && (computed || unused.is_some()) {
+                words.extend([(0, view.lo), (1, view.hi)]);
+            }
+            for k in 0..count {
+                let rel = k.wrapping_sub(u32::from(first));
+                let reg = Reg::S(code + k as u8);
+                match words.iter().find(|w| w.0 == rel) {
+                    Some(&(_, x)) => self.write(inst, reg, x, None),
+                    None => {
+                        if let Some(v) = inst.write(reg) {
+                            self.vals.insert(v, Val::Missing(OTHER));
+                            self.stale.insert(v);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -8644,9 +8739,13 @@ impl<'a> Lower<'a> {
             let byte = self.s.m.bin(c, Bin::And, off, three);
             let sh = self.s.m.bin(c, Bin::Shl, byte, three);
             vec![self.s.m.bin(c, Bin::LShr, w, sh)]
+        } else if self.by_address.is_some() {
+            // Pass B item 2: a view read by address begins at any byte.
+            self.exact_dwords(h, off, total / 32)
         } else {
             load(self, off, total / 32)
         };
+        let c = self.cur;
         let float = |l: &mut Self, f: V| l.as_int(f);
         let mut out = Vec::new();
         let mut at = 0;
@@ -9020,6 +9119,13 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // Pass B item 2: a buffer view read by address in this instruction (`direct_memory`).
+        if let Some(h) = self.by_address
+            && !sampler
+            && !matches!(src, Source::Constant(_) | Source::Built { .. })
+        {
+            return Ok(h);
+        }
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -9360,6 +9466,15 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// Whether `src` is a view the program picks from the view heap itself (`ResourceHeap`): the
+    /// sources [`Self::slot_stride`] answers for.
+    fn picked_from_heap(&self, src: &Source) -> bool {
+        let Source::Loaded { load, .. } = src else {
+            return false;
+        };
+        self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param)).is_some_and(|p| p.root == RootType::ResourceHeap)
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]). For a view picked
     /// from the heap (`ResourceHeap`), and with `tables` for one in a
@@ -9598,6 +9713,241 @@ impl<'a> Lower<'a> {
         let five = self.s.m.i32(5);
         let byte = self.s.m.bin(c, Bin::Shl, slot, five);
         Ok(Some(self.slot_record_at(byte)))
+    }
+
+    /// Pass B item 2: the buffer view the heap descriptor `src` names, as a direct shader finds
+    /// it from the slot's record alone ([`DirectView`]): its title address, its bytes and its
+    /// stride word. By the record's kind:
+    /// * a view-table entry (kind 0): the host's tables at the entry's own index (the address in
+    ///   [`super::shader::VIEW_ADDRESSES`], the bytes in [`super::shader::VIEW_SIZES`], the stride
+    ///   in [`super::shader::SLOT_STRIDES`]), written once per entry;
+    /// * a constant buffer view named whole (kind 1): address and size inline, stride 0;
+    /// * a view of placed memory (kind 2): the record's address plus its shape's first element,
+    ///   the shape's bytes and stride ([`super::shader::VIEW_SHAPES`], written once per shape);
+    /// * anything else (no record, a shape past the rows): no view, 0 bytes at address 0.
+    /// A view whose address is 0 has no bytes. None without direct descriptors and for a
+    /// descriptor in no heap slot. Stays in the current block.
+    fn direct_view(&mut self, src: &Source) -> Result<Option<DirectView>, Why> {
+        use super::shader::{SLOT_STRIDES, VIEW_ADDRESSES, VIEW_ENTRIES, VIEW_SHAPE_ROWS, VIEW_SHAPES, VIEW_SIZES, VIEW_TAG_WORD, VIEWS_AT};
+        let Some((tag, w0, w1)) = self.source_record(src)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let umin = |l: &mut Self, a: V, b: V| {
+            let v = l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, b]);
+            l.s.m.tag(v, Tag::Clamp);
+            v
+        };
+        let (zero, k30, k8) = (k(self, 0), k(self, 30), k(self, 8));
+        let tagk = k(self, VIEW_TAG_WORD);
+        let is_view = self.s.m.cmp(c, pred::EQ, tag, tagk);
+        let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
+        let of_kind = |l: &mut Self, n: u32| {
+            let n = l.s.m.i32(n);
+            let is = l.s.m.cmp(c, pred::EQ, kind, n);
+            l.s.m.bin(c, Bin::And, is_view, is)
+        };
+        let t = self.s.root_srv_handle(SLOT_STRIDES);
+        // A view-table entry: the host's tables at its own index.
+        let entries = k(self, VIEW_ENTRIES);
+        let fits = self.s.m.cmp(c, pred::IULT, w0, entries);
+        let is_entry = of_kind(self, 0);
+        let is_entry = self.s.m.bin(c, Bin::And, is_entry, fits);
+        let last = k(self, VIEW_ENTRIES - 1);
+        let e = umin(self, w0, last);
+        let base = k(self, VIEWS_AT);
+        let index = self.s.m.bin(c, Bin::Add, base, e);
+        let (k2, k3, k4) = (k(self, 2), k(self, 3), k(self, 4));
+        let at = self.s.m.bin(c, Bin::Shl, index, k2);
+        let e_stride = self.raw_dwords(t, at, 1)[0];
+        let at = self.s.m.bin(c, Bin::Shl, index, k3);
+        let addresses = k(self, VIEW_ADDRESSES);
+        let at = self.s.m.bin(c, Bin::Add, at, addresses);
+        let e_addr = self.raw_dwords(t, at, 2);
+        let at = self.s.m.bin(c, Bin::Shl, e, k2);
+        let sizes = k(self, VIEW_SIZES);
+        let at = self.s.m.bin(c, Bin::Add, at, sizes);
+        let e_size = self.raw_dwords(t, at, 1)[0];
+        // A view of placed memory: the record's address and its shape's row.
+        let is_placed = of_kind(self, 2);
+        let m22 = k(self, (1 << 22) - 1);
+        let shape = self.s.m.bin(c, Bin::LShr, w1, k8);
+        let shape = self.s.m.bin(c, Bin::And, shape, m22);
+        let rows = k(self, VIEW_SHAPE_ROWS);
+        let in_rows = self.s.m.cmp(c, pred::IULT, shape, rows);
+        let is_placed = self.s.m.bin(c, Bin::And, is_placed, in_rows);
+        let last_row = k(self, VIEW_SHAPE_ROWS - 1);
+        let row = umin(self, shape, last_row);
+        let at = self.s.m.bin(c, Bin::Shl, row, k4);
+        let shapes = k(self, VIEW_SHAPES);
+        let at = self.s.m.bin(c, Bin::Add, at, shapes);
+        let row = self.raw_dwords(t, at, 4);
+        let m8 = k(self, 0xFF);
+        let p_hi = self.s.m.bin(c, Bin::And, w1, m8);
+        let p_lo = self.s.m.bin(c, Bin::Add, w0, row[0]);
+        let carry = self.s.m.cmp(c, pred::IULT, p_lo, w0);
+        let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
+        let p_hi = self.s.m.bin(c, Bin::Add, p_hi, row[1]);
+        let p_hi = self.s.m.bin(c, Bin::Add, p_hi, carry);
+        // A constant buffer view named whole (`constant_by_address`'s decoding).
+        let is_const = of_kind(self, 1);
+        let (m15, k15, k14, m14) = (k(self, 0x7fff), k(self, 15), k(self, 1 << 14), k(self, 0x3fff));
+        let c_hi = self.s.m.bin(c, Bin::And, w1, m15);
+        let code = self.s.m.bin(c, Bin::LShr, w1, k15);
+        let code = self.s.m.bin(c, Bin::And, code, m15);
+        let small = self.s.m.cmp(c, pred::IULT, code, k14);
+        let units = self.s.m.bin(c, Bin::And, code, m14);
+        let big = self.s.m.bin(c, Bin::Shl, units, k8);
+        let c_size = self.s.m.select(c, small, code, big);
+        let pick = |l: &mut Self, entry: V, placed: V, constant: V| {
+            let x = l.s.m.select(c, is_const, constant, zero);
+            let x = l.s.m.select(c, is_placed, placed, x);
+            l.s.m.select(c, is_entry, entry, x)
+        };
+        let lo = pick(self, e_addr[0], p_lo, w0);
+        let hi = pick(self, e_addr[1], p_hi, c_hi);
+        let size = pick(self, e_size, row[2], c_size);
+        let entry = pick(self, e_stride, row[3], zero);
+        // No address, no view (the host's size entry of a slot it nulled is not zeroed).
+        let any = self.s.m.bin(c, Bin::Or, lo, hi);
+        let there = self.s.m.cmp(c, pred::NE, any, zero);
+        let size = self.s.m.select(c, there, size, zero);
+        // An address past 40 bits is no title memory: past the window (`constant_by_address`).
+        let low8 = self.s.m.bin(c, Bin::And, hi, m8);
+        let title = self.s.m.cmp(c, pred::EQ, hi, low8);
+        let hi = self.s.m.select(c, title, hi, m8);
+        Ok(Some(DirectView { lo, hi, size, entry }))
+    }
+
+    /// Pass B item 2: the title window and the byte in it of byte `off` of the buffer view
+    /// `view`, for an access of `bytes` bytes; and whether the access lies inside the view, by
+    /// the rule the host's descriptor and the console's range check share for raw bytes: a
+    /// load where its first byte is inside (the dwords past the end are zeroed by the caller,
+    /// [`Self::direct_load`]), a store or an atomic only if all its bytes are. `aligned`: the
+    /// access needs its byte on 4 (an atomic); where it is not, nothing is touched and the
+    /// address counts as one past the title window (rule 32, the host's report). Lanes outside
+    /// touch nothing: the null view. [`Self::handle`] gives the same window for the rest of the
+    /// instruction. Goes on in another block.
+    fn direct_memory(&mut self, view: &DirectView, off: V, bytes: u32, guard: Option<V>, written: bool, aligned: bool) -> (V, V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let lo = self.s.m.bin(c, Bin::Add, view.lo, off);
+        let carry = self.s.m.cmp(c, pred::IULT, lo, view.lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
+        let hi = self.s.m.bin(c, Bin::Add, view.hi, carry);
+        let first_in = self.s.m.cmp(c, pred::IULT, off, view.size);
+        let mut inside = first_in;
+        if written {
+            let k = self.s.m.i32(bytes - 1);
+            let last = self.s.m.bin(c, Bin::Add, off, k);
+            let last_in = self.s.m.cmp(c, pred::IULT, last, view.size);
+            let no_wrap = self.s.m.cmp(c, pred::IUGE, last, off);
+            let both = self.s.m.bin(c, Bin::And, last_in, no_wrap);
+            inside = self.s.m.bin(c, Bin::And, inside, both);
+        }
+        let (zero, past) = (self.s.m.i32(0), self.s.m.i32(0xFF));
+        let mut lo = self.s.m.select(c, inside, lo, zero);
+        let mut hi = self.s.m.select(c, inside, hi, past);
+        // Counted as past the window (rule 32) only where the access was inside its view and its
+        // byte off 4: an address the title gave to an operation that cannot take it.
+        let counted = Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+            None => inside,
+        });
+        if aligned {
+            let k3 = self.s.m.i32(3);
+            let within = self.s.m.bin(c, Bin::And, lo, k3);
+            let on4 = self.s.m.cmp(c, pred::EQ, within, zero);
+            lo = self.s.m.select(c, on4, lo, zero);
+            hi = self.s.m.select(c, on4, hi, past);
+            inside = self.s.m.bin(c, Bin::And, inside, on4);
+        }
+        let (h, byte) = self.memory(lo, hi, counted, written);
+        self.by_address = Some(h);
+        (h, byte, inside)
+    }
+
+    /// Pass B item 2: `count` dwords at byte `off` of the buffer view `view`, by address, read
+    /// from that very byte ([`Self::exact_dwords`]); a dword that does not lie whole inside the
+    /// view's bytes reads 0, as the console's range-checked load and the host's descriptor give
+    /// it. Goes on in another block.
+    fn direct_load(&mut self, view: &DirectView, off: V, count: u32, guard: Option<V>) -> Vec<V> {
+        let (h, byte, _) = self.direct_memory(view, off, 4, guard, false, false);
+        let words = self.exact_dwords(h, byte, count);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        words
+            .into_iter()
+            .enumerate()
+            .map(|(k, x)| {
+                let end = self.s.m.i32(4 * k as u32 + 4);
+                let need = self.s.m.bin(c, Bin::Add, off, end);
+                let fits = self.s.m.cmp(c, pred::IULE, need, view.size);
+                let no_wrap = self.s.m.cmp(c, pred::IUGE, need, off);
+                let inside = self.s.m.bin(c, Bin::And, fits, no_wrap);
+                self.s.m.select(c, inside, x, zero)
+            })
+            .collect()
+    }
+
+    /// Pass B item 2: stores the dwords `vals` at byte `off` of the buffer view `view`, by
+    /// address, from that very byte, for the lanes of `guard`; nothing is written unless every
+    /// byte lies inside the view. Where the byte is not on 4 each dword is written into the two
+    /// dwords that hold it with atomic and/or pairs that touch only its own bits (other lanes
+    /// may write the rest of those dwords at the same time), as a byte or 16-bit store is.
+    /// Goes on in another block.
+    fn direct_store(&mut self, view: &DirectView, off: V, vals: &[V], guard: Option<V>) {
+        let n = vals.len() as u32;
+        let (h, byte, inside) = self.direct_memory(view, off, 4 * n, guard, true, false);
+        let c = self.cur;
+        let go = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, inside),
+            None => inside,
+        };
+        let storing = self.begin_guarded(Some(go));
+        let c = self.cur;
+        let (k3, zero) = (self.s.m.i32(3), self.s.m.i32(0));
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let void = self.s.t.void;
+        let within = self.s.m.bin(c, Bin::And, byte, k3);
+        let on4 = self.s.m.cmp(c, pred::EQ, within, zero);
+        let fast = self.begin_guarded(Some(on4));
+        let mut args = vec![h, byte, iu];
+        args.extend(vals);
+        args.resize(3 + 4, iu);
+        let (mask, four) = (self.s.m.i8((1u8 << n) - 1), self.s.m.i32(4));
+        args.extend([mask, four]);
+        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+        self.end_guarded(fast, &[]);
+        let c = self.cur;
+        let t = self.s.m.bool(true);
+        let off4 = self.s.m.bin(c, Bin::Xor, on4, t);
+        let slow = self.begin_guarded(Some(off4));
+        let c = self.cur;
+        let aligned = self.title_and(byte, !3);
+        let (k32, all) = (self.s.m.i32(32), self.s.m.i32(u32::MAX));
+        let down = self.s.m.bin(c, Bin::Shl, within, k3);
+        let up = self.s.m.bin(c, Bin::Sub, k32, down);
+        // The low dword keeps its bytes below the value, the next one its bytes above it.
+        let high_bits = self.s.m.bin(c, Bin::Shl, all, down);
+        let keep_low = self.s.m.bin(c, Bin::Xor, high_bits, all);
+        let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
+        for (k, &v) in vals.iter().enumerate() {
+            let low_at = self.title_plus(aligned, 4 * k as i32);
+            let next_at = self.title_plus(aligned, 4 * k as i32 + 4);
+            let set_low = self.s.m.bin(c, Bin::Shl, v, down);
+            let set_next = self.s.m.bin(c, Bin::LShr, v, up);
+            for (at, keep, set) in [(low_at, keep_low, set_low), (next_at, high_bits, set_next)] {
+                for (op, x) in [(and, keep), (or, set)] {
+                    self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, op, at, iu, iu, x]);
+                }
+            }
+        }
+        self.end_guarded(slow, &[]);
+        self.end_guarded(storing, &[]);
     }
 
     /// Pass B, constant buffer views in every access path: `count` dwords at byte `addr` of the
@@ -13759,6 +14109,8 @@ impl<'a> Lower<'a> {
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
+        self.by_address = None;
+        self.coherent_by_address = false;
         let Fields::Buffer {
             data,
             addr,
@@ -13889,7 +14241,51 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
+        // Pass B item 2: with direct descriptors a raw or structured access finds its view from
+        // the slot's record and reads or writes title memory by address, with no host descriptor
+        // (typed accesses keep theirs: the driver converts the format).
+        let direct = if !typed && !used.is_some_and(|u| u.kind == ResourceType::Cbv) && self.root_address(src).is_none() { self.direct_view(src)? } else { None };
+        if let Some(view) = direct {
+            let c = self.cur;
+            if let Some(element) = index {
+                // The element's byte: by the used-resource entry's stride where it has one, else
+                // by the view's own, as the console's hardware multiplies.
+                let stride = match used {
+                    Some(u) if u.stride >= 1 => self.s.m.i32(u.stride),
+                    _ => {
+                        let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                        self.s.m.bin(c, Bin::And, view.entry, bits)
+                    }
+                };
+                let at = self.s.m.bin(c, Bin::Mul, element, stride);
+                off = self.s.m.bin(c, Bin::Add, at, off);
+                index = None;
+            }
+            let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+            self.coherent_by_address = uav && self.entry(src).is_some_and(|e| self.coherent.contains(&e));
+            if narrow.is_none() && atomic.is_none() && format.is_none() {
+                if store {
+                    let vals = self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, count as u8)?;
+                    self.direct_store(&view, off, &vals, guard);
+                    return Ok(());
+                }
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                for (k, x) in self.direct_load(&view, off, count, guard).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            // A byte or 16-bit access, an atomic, a load of an explicit format: the code below,
+            // through the title window at the view's byte (`by_address`).
+            let written = store || atomic.is_some();
+            let bytes = narrow.map_or(4, |(bits, _)| bits / 8);
+            let (_, byte, _) = self.direct_memory(&view, off, bytes, guard, written, atomic.is_some());
+            off = byte;
+        }
+        if direct.is_none()
+            && let Some(stride) = self.slot_stride(src)?
             && let Some(element) = index
             && !typed
             && used.is_none()

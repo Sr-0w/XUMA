@@ -235,6 +235,7 @@ fn direct_constants_named_whole_are_read_by_address_within_their_size() {
     // The record of slot 0 (the view heap starts at title address 0): kind 1, the view at 0x1000,
     // `size` bytes.
     let record = |size: u32| [tag, 0x1000u32, 1 << 30 | size << 15];
+    let (out_record, raw_row) = ([tag, 0x80_0000u32, 2 << 30 | 2 << 8], [0u32, 0, 128, 1]);
     for (what, memory, want) in [
         ("no record at the slot: the host's descriptor", vec![(0x1000u64, &in_title_memory[..])], [0xAAAA_0002u32, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
         ("a record naming 32 bytes: title memory", vec![(0, &record(32)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0x7171_0004, 0x7171_0005]),
@@ -243,9 +244,185 @@ fn direct_constants_named_whole_are_read_by_address_within_their_size() {
         ("a record naming 32 bytes at an address not on 4 bytes: title memory from that byte", vec![(0, &[tag, 0x1002u32, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0x0003_7171, 0x0004_7171, 0x0005_7171, 0x0006_7171]),
         ("bytes that are no record (no tag): the host's descriptor", vec![(0, &[7u32, 0x1000, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
     ] {
+        // The results' buffer is written by address (item 2): its slot holds the record of a raw
+        // view of placed memory, where the test host puts the buffer.
+        let mut memory = memory;
+        memory.push((32, &out_record[..]));
+        memory.push(((1u64 << 40) + u64::from(super::shader::VIEW_SHAPES + 32), &raw_row[..]));
         for (label, out) in backends.each_at(&dispatch, &memory, None) {
             assert_eq!(out[0][..4], want, "{label}: {what}");
         }
+    }
+}
+
+/// Pass B item 2 (direct descriptors): raw buffer views read and written by address, found from
+/// the slot's record alone. The scalar loads of `scalar_buffer_loads_read_the_same_dwords_one_
+/// call_or_four` (across the view's end: the dwords out of it are 0) and the dword stores of
+/// their results, with the two views named three ways: a view of placed memory (kind 2: the
+/// record's address and its shape's row), a view-table entry (kind 0: the host's tables at the
+/// entry's own index), and a view that begins two bytes into a dword (read and written from that
+/// very byte). No host descriptor is involved: the heap slots hold nothing the shader reads.
+/// On the Vulkan test host.
+#[test]
+fn direct_raw_buffers_are_read_and_written_by_address_from_their_records() {
+    use super::shader::{VIEW_ADDRESSES, VIEW_SHAPES, VIEW_SIZES, VIEWS_AT};
+    const LOADS: [(u32, u32); 3] = [(16, 8), (24, 4), (32, 16)];
+    let mut words: Vec<u32> = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the SRV)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+        0xF42C_0404,
+        0x0000_0000, // s_buffer_load_dwordx8 s[16:23], s[8:11], s0
+        0xF428_0604,
+        0xFA00_0008, // s_buffer_load_dwordx4 s[24:27], s[8:11], 0x8
+        0xF430_0804,
+        0x0200_0004, // s_buffer_load_dwordx16 s[32:47], s[8:11], s1, 0x4
+    ];
+    let mut out_dword = 0u32;
+    for (first, n) in LOADS {
+        for k in 0..n {
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | (first + k)); // v_mov_b32 v1, s<first + k>
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out_dword)); // buffer_store_dword v1, s[12:15], offset
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+            out_dword += 1;
+        }
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let table = |kind, at| crate::UsedResource { kind, root: crate::RootType::Table, table_offset_dwords: at, lower_bound: 0, stride: 4, dwords: 4, user_data: 4, slot: 1 };
+    let native = super::NativeProgram {
+        stage: super::HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)],
+        io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let make = || {
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
+        host_shader(l)
+    };
+    super::shader::DIRECT_DESC_HERE.set(Some(true));
+    let cs = both(make);
+    super::shader::DIRECT_DESC_HERE.set(None);
+    let backends = Backends::and_vulkan(&cs, &[], Refused::Fails);
+    if !backends.any() {
+        eprintln!("no Vulkan host; the dispatch is skipped");
+        return;
+    }
+    let data: Vec<u32> = (0..12u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
+    // Where the test host puts the two views' bytes in title memory (its `VIEWS_AT`, each view on
+    // 256 bytes): the SRV's twelve dwords, then the UAV's 32.
+    let (srv_at, uav_at) = (0x80_0000u32, 0x80_0100u32);
+    let tag = u32::from_le_bytes(*b"vVIE");
+    let table_at = |byte: u32| (1u64 << 40) + u64::from(byte);
+    // A view of placed memory: kind 2, address bits 32-39 in the low byte of w1, the shape above.
+    let placed = |address: u32, shape: u32| [tag, address, 2 << 30 | shape << 8];
+    // Shape rows: 1 = a raw view of 48 bytes, 2 = a raw view of 128 bytes, 3 = 40 bytes from
+    // byte 8 on (a first element of 2 dwords).
+    let rows: [(u32, [u32; 4]); 3] = [(1, [0, 0, 48, 1]), (2, [0, 0, 128, 1]), (3, [8, 0, 40, 1])];
+    let shape_rows: Vec<(u64, &[u32])> = rows.iter().map(|(n, r)| (table_at(VIEW_SHAPES + 16 * n), &r[..])).collect();
+    // A view-table entry (kind 0, generation 1): entry 5 is the SRV, entry 6 the UAV.
+    let entry = |i: u32| [tag, i, 1];
+    let e_stride = |i: u32| table_at(4 * (VIEWS_AT + i));
+    let e_address = |i: u32| table_at(VIEW_ADDRESSES + 8 * (VIEWS_AT + i));
+    let e_size = |i: u32| table_at(VIEW_SIZES + 4 * i);
+    let (one, srv_addr, uav_addr, srv_size, uav_size) = ([1u32], [srv_at, 0], [uav_at, 0], [48u32], [128u32]);
+    let entries: Vec<(u64, &[u32])> = vec![
+        (e_stride(5), &one[..]), (e_address(5), &srv_addr[..]), (e_size(5), &srv_size[..]),
+        (e_stride(6), &one[..]), (e_address(6), &uav_addr[..]), (e_size(6), &uav_size[..]),
+    ];
+    // What a load of the view's byte `byte` gives: the dword if it lies whole inside `bytes`.
+    let image: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let dword = |base: usize, bytes: usize, byte: u64| -> u32 {
+        let b = byte as usize;
+        if b + 4 <= bytes { u32::from_le_bytes(image[base + b..base + b + 4].try_into().unwrap()) } else { 0 }
+    };
+    for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
+        let dispatch = Dispatch {
+            roots: vec![(0, Root::Constants(vec![s0, s1, 0, 0, 0]))],
+            views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(32)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        };
+        let starts = [u64::from(s0), 8, u64::from(s1) + 4];
+        let want = |base: usize, bytes: usize| -> Vec<u32> {
+            let mut w = Vec::new();
+            for (&(_, n), start) in LOADS.iter().zip(starts) {
+                w.extend((0..u64::from(n)).map(|k| dword(base, bytes, start + 4 * k)));
+            }
+            w
+        };
+        // Placed views: the SRV whole, then from its byte 8 on (shape 3), then from its byte 2.
+        for (what, srv, base, bytes) in [
+            ("placed views", placed(srv_at, 1), 0usize, 48usize),
+            ("a placed view with a first element", placed(srv_at, 3), 8, 40),
+            ("a placed view two bytes into a dword", placed(srv_at + 2, 3), 10, 38),
+        ] {
+            // (Shape 3 has 40 bytes; from byte 2 + 8 of the data only 38 are the data's: the
+            // last two bytes it reads are the zeros after them.)
+            let uav = placed(uav_at, 2);
+            let mut memory: Vec<(u64, &[u32])> = vec![(0, &srv[..]), (32, &uav[..])];
+            memory.extend(shape_rows.iter().copied());
+            let mut padded = image.clone();
+            padded.resize(64, 0);
+            let expect: Vec<u32> = {
+                let mut w = Vec::new();
+                for (&(_, n), start) in LOADS.iter().zip(starts) {
+                    w.extend((0..u64::from(n)).map(|k| {
+                        let b = (start + 4 * k) as usize;
+                        let inside = if what.starts_with("a placed view two") { 40 } else { bytes };
+                        if b + 4 <= inside { u32::from_le_bytes(padded[base + b..base + b + 4].try_into().unwrap()) } else { 0 }
+                    }));
+                }
+                w
+            };
+            for (label, out) in backends.each_at(&dispatch, &memory, None) {
+                assert_eq!(out[0][..28], expect[..], "{label}: {what}, offsets {s0} and {s1}");
+            }
+        }
+        // View-table entries.
+        let (srv, uav) = (entry(5), entry(6));
+        let mut memory: Vec<(u64, &[u32])> = vec![(0, &srv[..]), (32, &uav[..])];
+        memory.extend(entries.iter().copied());
+        for (label, out) in backends.each_at(&dispatch, &memory, None) {
+            assert_eq!(out[0][..28], want(0, 48)[..], "{label}: view-table entries, offsets {s0} and {s1}");
+        }
+        // No record at the slots: no view, every load reads 0 and nothing is stored.
+        for (label, out) in backends.each_at(&dispatch, &[], None) {
+            assert_eq!(out[0][..28], [0u32; 28], "{label}: slots without a record, offsets {s0} and {s1}");
+        }
+    }
+    // A store into a view that begins two bytes into a dword lands from that very byte.
+    let dispatch = Dispatch {
+        roots: vec![(0, Root::Constants(vec![0, 0, 0, 0, 0]))],
+        views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(32)],
+        samplers: &[],
+        groups: [1, 1, 1],
+    };
+    let (srv, uav) = (placed(srv_at, 1), placed(uav_at + 2, 2));
+    let mut memory: Vec<(u64, &[u32])> = vec![(0, &srv[..]), (32, &uav[..])];
+    memory.extend(shape_rows.iter().copied());
+    let starts = [0u64, 8, 4];
+    let mut stored: Vec<u32> = Vec::new();
+    for (&(_, n), start) in LOADS.iter().zip(starts) {
+        stored.extend((0..u64::from(n)).map(|k| dword(0, 48, start + 4 * k)));
+    }
+    let mut bytes = vec![0u8; 2];
+    bytes.extend(stored.iter().flat_map(|w| w.to_le_bytes()));
+    bytes.resize(128, 0);
+    let expect: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    for (label, out) in backends.each_at(&dispatch, &memory, None) {
+        assert_eq!(out[0][..], expect[..], "{label}: stores into a view two bytes into a dword");
     }
 }
 

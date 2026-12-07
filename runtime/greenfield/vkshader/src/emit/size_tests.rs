@@ -397,14 +397,27 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     if let Some(got) = run_vulkan(&shader, &views) {
         assert_eq!(got[..2], [0, 2], "vulkan");
     }
-    // Pass B (direct descriptors): the shader reads the slot's record first. No record lies at
-    // the slot (title memory holds zeros there), so it reads the same view at the same twin.
+    // Pass B (direct descriptors): the shader finds the view from the slot's record and reads
+    // and writes title memory by address: no twin, no descriptor. The records name the two
+    // buffers where the test host puts them (raw views of placed memory: shapes 1 and 2).
     super::shader::DIRECT_DESC_HERE.set(Some(true));
     let direct = both(|| build(&words, (4, 0)).expect("translates in direct mode"));
     super::shader::DIRECT_DESC_HERE.set(None);
     let reads_records = |s: &HostShader| s.user_data.iter().any(|u| u.root == RootType::Other(super::shader::USER_HEAP_BASE));
     assert!(reads_records(&direct.d3d12) && !reads_records(&shader.d3d12), "only a direct translation reads the slot's record");
-    if let Some(got) = run_vulkan(&direct, &views) {
+    let tag = u32::from_le_bytes(*b"vVIE");
+    let (srv, uav) = ([tag, 0x80_0000u32, 2 << 30 | 1 << 8], [tag, 0x80_0100u32, 2 << 30 | 2 << 8]);
+    let (srv_row, uav_row) = ([0u32, 0, 16, 1], [0u32, 0, 8, 1]);
+    let row_at = |n: u32| (1u64 << 40) + u64::from(super::shader::VIEW_SHAPES + 16 * n);
+    let memory: Vec<(u64, &[u32])> = vec![(0, &srv[..]), (64, &uav[..]), (row_at(1), &srv_row[..]), (row_at(2), &uav_row[..])];
+    let ran = {
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        super::vkhost_tests::Vulkan::new(&direct).map(|vk| {
+            let d = super::host::Dispatch { roots: vec![(0, super::host::Root::Constants(vec![0; direct.d3d12.user_data_dwords().max(1) as usize]))], views: &views, samplers: &[], groups: [1, 1, 1] };
+            vk.dispatch_at(&d, &memory, 0).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"))[0].clone()
+        })
+    };
+    if let Some(got) = ran {
         assert_eq!(got[..2], [0, 2], "vulkan, direct");
     }
 }

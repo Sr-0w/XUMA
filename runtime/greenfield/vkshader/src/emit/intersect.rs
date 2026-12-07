@@ -213,12 +213,20 @@ impl<'a> Lower<'a> {
                     .get(&(site, false))
                     .copied()
                     .ok_or("an untracked ray-tracing structure")?;
-                let handle = self.handle(site, src, false, (11, 0))?;
                 // (pointer >> 3) << 6 from the buffer's start.
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                // Pass B item 2: with direct descriptors the buffer view is found from its
+                // slot's record and its nodes read by address (a node is 64 bytes on 64: the
+                // view's first byte is taken to be on 4, as every structure's is).
+                match self.direct_view(src)? {
+                    Some(view) => {
+                        let (handle, byte, _) = self.direct_memory(&view, byte, 64, guard, false, false);
+                        NodeAt::Buffer { handle, byte }
+                    }
+                    None => NodeAt::Buffer { handle: self.handle(site, src, false, (11, 0))?, byte },
+                }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {

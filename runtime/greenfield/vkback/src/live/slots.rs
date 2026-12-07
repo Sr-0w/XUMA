@@ -607,6 +607,21 @@ impl Live {
                         DIRECT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;
                     }
+                    // Pass B item 2: a constant buffer view named whole, or a raw or structured
+                    // view of placed memory: the shaders read it by address from the record, the
+                    // host writes nothing (no descriptor, no stride, no copy of an unaligned view).
+                    if crate::record_by_address(r.words, &self.be.shape_direct)
+                        && a < virt_lo
+                        && let Some(idx) = self.be.slot_index(a)
+                    {
+                        if self.be.slot_holds(idx) {
+                            self.be.slot_given_to_entry(idx);
+                            self.slot_cache.remove(a);
+                            DIRECT_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        DIRECT_BY_ADDRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
                 }
                 if r.addr & DEDUPED == 0 {
                     let cw = cache_words_for(r.words);
@@ -1121,3 +1136,5 @@ pub(crate) static DIRECT_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atom
 /// Pass B step 2: title slots whose earlier host state was let go when a view-table entry's record
 /// came to them (`VulkanBackend::slot_given_to_entry`).
 pub(crate) static DIRECT_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pass B item 2: slot reads left out because the record names a buffer view read by address.
+pub(crate) static DIRECT_BY_ADDRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

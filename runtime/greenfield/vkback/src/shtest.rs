@@ -54,6 +54,11 @@ const PAST_BYTES: u64 = {
 pub const VIEWS_AT: u64 = 8 << 20;
 /// The stride table (root SRV `t255`, vkshader `SLOT_STRIDES`) as vkback keeps it.
 const STRIDES_BYTES: u64 = boxon_vkshader::emit::SLOT_STRIDES_BYTES as u64;
+/// An address of [`Dispatch::memory`] from here on is a byte of the stride table instead of title
+/// memory (`TABLE_AT + offset`): the entries a run's host keeps for view-table entries and for
+/// shapes of placed views (vkshader `VIEW_ADDRESSES`, `VIEW_SIZES`, `VIEW_SHAPES`), which a test
+/// of direct descriptors gives itself. Zeroed again before the next dispatch.
+pub const TABLE_AT: u64 = 1 << 40;
 /// How long a dispatch may run before it counts as a GPU hang.
 const TIMEOUT_NS: u64 = 20_000_000_000;
 
@@ -155,6 +160,8 @@ pub struct Host {
     /// The heap index the level-3 watch looks at in the next dispatches (`u32::MAX`: none, as a
     /// run starts).
     watch: std::cell::Cell<u32>,
+    /// Stride table entries the last dispatch was given (`TABLE_AT`): (byte offset, dwords).
+    tables_given: std::cell::Cell<Vec<(u64, usize)>>,
 }
 
 // SAFETY: the mapped pointers in `Buf` point into memory owned by the host; the host is used from
@@ -229,7 +236,7 @@ impl Host {
             });
             let tmp = std::env::temp_dir().join(format!("xuma-shtest-{}", std::process::id()));
             std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            let h = Host { cnt: crate::desc_counts(0), d, layout, dbx, dsz, boff, null, sampler_size, res, smp, window, past, strides, probe, tmp, made: 0, watch: std::cell::Cell::new(u32::MAX) };
+            let h = Host { cnt: crate::desc_counts(0), d, layout, dbx, dsz, boff, null, sampler_size, res, smp, window, past, strides, probe, tmp, made: 0, watch: std::cell::Cell::new(u32::MAX), tables_given: Default::default() };
             // Every slot a level-1 program can reach starts null (zeros need not be a null
             // descriptor), as the run's null fill leaves the heap: the views' slots below
             // `MEM_BASE`'s, the null slot the translator clamps to, and the twins of both.
@@ -425,13 +432,29 @@ impl Host {
             std::ptr::write_bytes(self.past.ptr, 0, PAST_BYTES as usize);
             std::ptr::write_volatile(self.past.ptr.add(boxon_vkshader::emit::MATTRACK_WATCH_AT as usize).cast::<u32>(), self.watch.get());
         }
+        // The stride table entries the dispatch before this one was given.
+        for (off, dwords) in self.tables_given.take() {
+            // SAFETY: inside the mapped stride table (checked when they were written).
+            unsafe { std::ptr::write_bytes(self.strides.ptr.add(off as usize), 0, dwords * 4) };
+        }
+        let mut given = vec![];
         for (addr, data) in x.memory {
+            if let Some(off) = addr.checked_sub(TABLE_AT) {
+                if off % 4 != 0 || off + data.len() as u64 * 4 > STRIDES_BYTES {
+                    return Err(format!("stride table bytes {off:#x} + {} dwords outside the table", data.len()));
+                }
+                // SAFETY: inside the mapped stride table.
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.strides.ptr.add(off as usize).cast::<u32>(), data.len()) };
+                given.push((off, data.len()));
+                continue;
+            }
             if addr % 4 != 0 || addr + data.len() as u64 * 4 > VIEWS_AT {
                 return Err(format!("title memory {addr:#x} + {} dwords outside the window below its views ({VIEWS_AT:#x})", data.len()));
             }
             // SAFETY: inside the mapped window.
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.window.ptr.add(*addr as usize).cast::<u32>(), data.len()) };
         }
+        self.tables_given.set(given);
         // Root views: host-visible buffers of their dwords, by address in the push block.
         let mut root_addr = vec![];
         for &(cl, slot) in &c.tr.roots {

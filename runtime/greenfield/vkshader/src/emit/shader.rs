@@ -61,8 +61,36 @@ pub const TLAS_KEYS: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const TLAS_TABLE_ENTRIES: u32 = 1 << 12;
 /// Entries a lookup probes from the key's hash before it gives entry 0.
 pub const TLAS_PROBES: u32 = 8;
+/// Pass B (placed and constant buffers by address, docs/xuma/pass-b.md item 2): where the
+/// [`SLOT_STRIDES`] buffer's fourth table begins (bytes): one dword per view-table entry `i`
+/// ([`VIEW_ENTRIES`]), the bytes of the buffer view the entry is (0: none or not a buffer). With
+/// the entry's stride ([`SLOT_STRIDES`] dword [`VIEWS_AT`] `+ i`) and title address
+/// ([`VIEW_ADDRESSES`]) it is all a shader needs to read the view's bytes by address, bounded as
+/// the host's descriptor bounds them.
+pub const VIEW_SIZES: u32 = TLAS_KEYS + TLAS_TABLE_ENTRIES * 8;
+/// Pass B: where the fifth table begins (bytes): [`VIEW_SHAPE_ROWS`] rows of four dwords, row `n`
+/// what the shape numbered `n` of views of placed memory (boxon-gpu-vk `descriptor::views`
+/// `Shape`: a view's description without its address) says of a buffer view: the byte offset of
+/// the view's first element from the record's address (low, high), the view's bytes, and its
+/// stride word as [`SLOT_STRIDES`] holds it. All zero for a shape that is no buffer view. Written
+/// once per shape, when the title first makes a view of it.
+pub const VIEW_SHAPES: u32 = VIEW_SIZES + VIEW_ENTRIES_ROUNDED * 4;
+/// Rows of [`VIEW_SHAPES`]: a record names a shape above them only as a view-table entry
+/// (boxon-gpu-vk keeps the inline record for shapes below).
+pub const VIEW_SHAPE_ROWS: u32 = 1 << 16;
+/// [`VIEW_ENTRIES`] rounded up to the store's 32-byte blocks (8 dwords).
+const VIEW_ENTRIES_ROUNDED: u32 = (1 << 21) - VIEWS_AT;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = TLAS_KEYS + TLAS_TABLE_ENTRIES * 8;
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_SHAPES + VIEW_SHAPE_ROWS * 16;
+
+/// Pass B item 2, the one rule both sides share: whether a buffer view of this DXGI format,
+/// structure stride and raw flag is one whose every access a direct shader makes by address (a
+/// raw view, R32_TYPELESS read raw, or a structured view): the host keeps no descriptor for it,
+/// and the PE side does not send its slots. A typed view (a format the driver converts) keeps
+/// its descriptor.
+pub const fn buffer_view_by_address(format: u32, stride: u32, raw: bool) -> bool {
+    raw || format == 39 || (format == 0 && stride != 0)
+}
 
 /// The first entry a lookup of the top-level structure at title address `lo | hi << 32` probes
 /// (then `+1`, wrapping, skipping entry 0). The same function on both sides (the translator emits

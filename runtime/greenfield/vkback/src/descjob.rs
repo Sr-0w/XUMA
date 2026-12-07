@@ -204,6 +204,9 @@ impl Ctx {
                     let va = if b.cbv { 0 } else { b.addr };
                     out(2, u64::from(b.index) * 4, &e.to_le_bytes());
                     out(2, VIEW_ADDRESSES + u64::from(b.index) * 8, &va.to_le_bytes());
+                    if let Some(at) = crate::view_size_at(b.index) {
+                        out(2, at, &crate::view_size_word(b.len).to_le_bytes());
+                    }
                 }
                 return self.buf_view(b, mem, out, notes);
             }
@@ -551,7 +554,11 @@ fn slot_key(boff: &[u64; 7], dsz: &[u64; 7], job: &Job) -> u32 {
                 0
             }
             2 => {
-                if *off >= VIEW_ADDRESSES {
+                if *off >= crate::VIEW_SHAPES {
+                    ((*off - crate::VIEW_SHAPES) / 16) as u32
+                } else if *off >= crate::VIEW_SIZES {
+                    crate::VIEWS_AT + ((*off - crate::VIEW_SIZES) / 4) as u32
+                } else if *off >= VIEW_ADDRESSES {
                     ((*off - VIEW_ADDRESSES) / 8) as u32
                 } else {
                     (*off / 4) as u32
@@ -813,13 +820,17 @@ impl VulkanBackend {
         // One key per slot and kind of write: its descriptor (a view, a null, the bytes of an image
         // or a sampler), its stride entry, its view address (several writes make one slot).
         let slot = slot_key(&std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)), &self.dsz, job);
+        // (Classes: 0 the descriptor, 1 the stride, 2 the view address, 3 a sampler, 4 a
+        // view-table entry's size, 5 a shape's row.)
         let class = match job {
-            Job::Bytes { sel: 1, off, .. } => return self.slot_scope_key((off / 32) << 2 | 3, job_hash(job)),
+            Job::Bytes { sel: 1, off, .. } => return self.slot_scope_key((off / 32) << 3 | 3, job_hash(job)),
+            Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SHAPES => 5,
+            Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SIZES => 4,
             Job::Bytes { sel: 2, off, .. } if *off >= VIEW_ADDRESSES => 2,
             Job::Bytes { sel: 2, .. } => 1,
             _ => 0,
         };
-        self.slot_scope_key(u64::from(slot) << 2 | class, job_hash(job));
+        self.slot_scope_key(u64::from(slot) << 3 | class, job_hash(job));
     }
 
     fn slot_scope_key(&mut self, key: u64, h: u64) {

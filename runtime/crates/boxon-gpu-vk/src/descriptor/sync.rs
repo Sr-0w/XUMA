@@ -283,8 +283,11 @@ pub(crate) fn sync_heaps() {
                 census(&part.loose);
                 // Pass B step 3 (`BOXON_DIRECT_SKIP=1`): a heap slot that now names a view-table entry
                 // the shaders read directly is not sent (vkback would leave it out anyway).
+                // Pass B item 2: nor a slot whose record names a buffer view the shaders read by
+                // address alone (a constant buffer view named whole, a raw or structured view of
+                // placed memory): the host writes nothing for it.
                 if direct_skip() {
-                    part.loose.retain(|&(_, _, w)| !direct_entry(w));
+                    part.loose.retain(|&(_, _, w)| !direct_entry(w) && !by_address(w));
                 }
                 loose_chunks.push(part.loose);
             }
@@ -337,6 +340,21 @@ fn direct_skip() -> bool {
 /// (vkshader `heap_index`, vkback `direct_entry`).
 fn direct_entry(w: [u32; 3]) -> bool {
     w[0] == crate::descriptor::VIEW_TAG && w[2] >> super::views::KIND_SHIFT == 0 && w[1] < boxon_vkshader::emit::VIEW_ENTRIES
+}
+
+/// A record of a buffer view a direct shader reads by address from the record alone (vkback
+/// `direct::record_by_address`): kind 1, or kind 2 with a by-address shape.
+fn by_address(w: [u32; 3]) -> bool {
+    if w[0] != crate::descriptor::VIEW_TAG {
+        return false;
+    }
+    match w[2] >> super::views::KIND_SHIFT {
+        super::views::CONSTANT => true,
+        super::views::PLACED => super::views::SHAPE_BY_ADDRESS
+            .get(((w[2] >> 8) & 0x3f_ffff) as usize)
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)),
+        _ => false,
+    }
 }
 
 fn census_on() -> bool {
