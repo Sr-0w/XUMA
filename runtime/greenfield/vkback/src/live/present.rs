@@ -32,6 +32,11 @@ impl Live {
         if crate::direct_skip() && self.stats.presents % 300 == 0 {
             (self.log)(&format!("  pass B step 2: title view-heap slot reads left out (entry read directly): {} so far", super::slots::DIRECT_SKIPPED.load(std::sync::atomic::Ordering::Relaxed)));
         }
+        if self.stats.presents % 300 == 0
+            && let Some(line) = crate::slotstable::report()
+        {
+            (self.log)(&line);
+        }
         self.be.derived_reach();
         // `XUMA_TEXPATH=1`: the texture path's line, and its report rewritten in the run's folder.
         if self.stats.presents % 120 == 0

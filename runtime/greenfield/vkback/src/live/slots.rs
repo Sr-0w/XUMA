@@ -381,6 +381,13 @@ impl Live {
             return;
         }
         self.be.mattrack_slots(slots);
+        // C9.4: the records calls read are compared again when their submission completes
+        // (slotstable.rs). Slots an Execute brings by index are no call's reads.
+        if !self.be.index_slots && crate::slotstable::mode() != crate::slotstable::Mode::Off {
+            let virt_lo = crate::VIRT_SLOTS - u64::from(crate::VIEWS_AT) * 32;
+            let (be, table) = (&self.be, &self.table);
+            crate::slotstable::read(be.serial + 1, slots, |a| a < virt_lo && be.slot_index(a).is_some(), |e| table.entries.get(e as usize).map(|x| x.1));
+        }
         let t0 = crate::tick::Tick::now();
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
         let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));

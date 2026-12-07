@@ -69,6 +69,7 @@ mod descjob;
 mod slotwrite;
 mod slotprobe;
 mod slotstore;
+pub mod slotstable;
 mod skiplist;
 mod pixprobe;
 mod imgview;
