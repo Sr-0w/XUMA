@@ -165,6 +165,9 @@ pub(crate) struct Stats {
     /// structure follows), and suspended ones restored from the structure their new pages hold.
     pub relocated: u64,
     pub restored_by_pages: u64,
+    /// (RT audit F1) Bottom levels whose registered footprint is their console size, read from
+    /// their header, below the size estimate (`told`).
+    pub footprint_exact: u64,
     /// Bottom levels copied compacted, and the bytes that saved (`hwrt_compact_due`).
     pub compacted: u64,
     pub compacted_saved: u64,
@@ -626,7 +629,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {} (restored {}, from other pages {}; relocated by copies {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), forgotten as their title pages changed {} (restored {}, from other pages {}; relocated by copies {}; footprints from the console header {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -644,6 +647,7 @@ impl HwRt {
             s.restored,
             s.restored_by_pages,
             s.relocated,
+            s.footprint_exact,
             s.compacted,
             s.compacted_saved as f64 / 1048576.0,
             s.compact_queried,
@@ -808,7 +812,8 @@ impl VulkanBackend {
                 Ok(r) => {
                     // The console structure lives in title memory at its destination: the host
                     // structure follows those pages (derived.rs).
-                    self.hwrt_dest(r.0.build.dest, r.0.build.told.max(1));
+                    let span = self.hwrt_footprint(&r.0.build);
+                    self.hwrt_dest(r.0.build.dest, span.max(1));
                     records.push(r)
                 }
                 Err(e) => self.fail("hardware RT build not made (dropped)", || e),
@@ -1193,6 +1198,36 @@ impl VulkanBackend {
                 h.bury(s, old);
             }
         }
+    }
+
+    /// (RT audit F1, rt-architecture-audit.md 4.2) The bytes of the console structure at
+    /// `b.dest`: what its registration covers. `told` is the size estimate the title was answered
+    /// for its own builds (exact for those: the title sized them from it). A streamed structure
+    /// (rehydrated) was sized by the title without our answer: its console size is in its header
+    /// once unpacked (`0x80020006` at +0, node count `n` at +4, `(n + 1) * 64` bytes: rtcheck.rs
+    /// `classify`, struct-writer.md); `told` reaches past it into the next allocation, whose
+    /// change ended the structure (vk228: every unresolved instance a rehydrated structure whose
+    /// differing pages lie past its header size). Never above `told`.
+    fn hwrt_footprint(&mut self, b: &Build) -> u64 {
+        if !b.rehydrate {
+            return b.told;
+        }
+        let mut hdr = [0u8; 8];
+        if !crate::selfread::read_self(b.dest, &mut hdr) {
+            return b.told;
+        }
+        let (w0, n) = (u32::from_le_bytes(hdr[..4].try_into().unwrap()), u32::from_le_bytes(hdr[4..].try_into().unwrap()));
+        const UNPACKED: u32 = 0x8002_0006;
+        if w0 != UNPACKED || n == 0 {
+            return b.told;
+        }
+        let size = (u64::from(n) + 1) * 64;
+        if size < b.told {
+            if let Some(h) = self.hwrt.as_mut() {
+                h.stats.footprint_exact += 1;
+            }
+        }
+        size.min(b.told)
     }
 
     /// (A2) Suspended bottom levels whose pages are back are restored (and registered again) before
