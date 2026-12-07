@@ -13,11 +13,14 @@
   they are **one** top level (console 0xd5d3ef800), bound from bind 24 to bind 720 (40 binds),
   its console bytes all zero at the binds (never built), first built at bind 720 at the same
   address. Not missing bottom levels: a top level the title queries before its first build. Our
-  answer is the empty top level (no hit). Still to show (the remaining step, not assumed): what
-  the title's traversal program does with an all-zero structure on the console: the root
-  pointer it reads from the header (zero: kind 0, a triangle node at the structure's base, all
-  zero vertices, a degenerate triangle) evaluated with the reference walk (`vkshader/src/bvh.rs`:
-  NaN answers compare false, no hit) on the lifted query's source program; then a synthetic test.
+  answer is the empty top level (no hit). **Shown legitimate on the console's semantics** (ISA of a
+  ray-query program, saved shader 0873f80dd84a3c5c, offsets 0x684-0x8a0): the program reads the
+  root node pointer at [structure + 48] (0 in an all-zero structure); its loop treats a node <= 0
+  as "no node" (`v_cmpx_gt_i32 1, node`) and pops its LDS stack, whose first entry is the -1
+  sentinel written before the loop; an empty stack at the top level sets the state to 0 and the
+  loop ends with no committed hit. The lifter only lifts loops with this shape (rayquery.rs: the
+  pre-loop root load at +48 feeding the node PHI, its other uses compares against 0), so every
+  lifted query gives "no hit" on an unbuilt (zero) structure, as the empty top level does.
 * Residency: vk231's 2.9 GB of copies evicted at the limit for +141 MiB of RT residency had a
   structural cause: for any arena piece the reclaimer evicted at least half a block (128 MiB) of
   least recently used copies scattered over the blocks (room not contiguous: 19 reclaims in one
