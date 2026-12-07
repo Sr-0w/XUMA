@@ -163,6 +163,15 @@ pub fn mattrack_spv() -> u8 {
     })
 }
 
+/// Whether texel reads mark the host heap index their descriptor was read at
+/// ([`MATTRACK_SAMPLED_AT`]): the material tracker's level 3, and pass B's direct descriptors,
+/// where the mark is the use bit of a view-table entry (no slot write tells the host which
+/// textures a frame uses any more; the budget's "in use" is measured on the GPU: lead,
+/// 2026-12-07). The level: 0 none, 1 marks, 2 marks and the watch ([`mattrack_spv`]).
+pub fn use_marks() -> u8 {
+    mattrack_spv().max(u8::from(direct_desc()))
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`mattrack_spv`] for a test's thread alone (as [`VIEW_LIMIT_HERE`]).

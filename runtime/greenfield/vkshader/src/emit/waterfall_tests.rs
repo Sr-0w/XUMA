@@ -81,7 +81,7 @@ fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
     // One access with each lane's own heap index, no wave operation (the material tracker's
     // marks, `mattrack_marks_*`, add theirs).
     assert_eq!(lowered.nonuniform_handles, 1);
-    assert!(!lowered.wave_ops || super::shader::mattrack_spv() != 0);
+    assert!(!lowered.wave_ops || super::shader::use_marks() != 0);
     let shader = HostShader {
         ray_queries: Default::default(),
         stage: HwStage::Cs,
@@ -124,8 +124,10 @@ fn tables_at_zero(shader: &HostShader) -> Vec<u32> {
     for u in &shader.user_data {
         // (A direct translation also asks for the view heap's title address: 0 here, the heap at
         // title address 0, where no record lies.)
-        let heap_base = |k: u32| k == super::shader::USER_HEAP_BASE || k == super::shader::USER_HEAP_BASE + 1;
-        assert!(matches!(u.root, RootType::Table) || matches!(u.root, RootType::Other(k) if heap_base(k)), "{u:?}");
+        // And for the heap index of the title-memory views (its use marks' buffer lies after them):
+        // the Vulkan test host answers both itself.
+        let hosts = |k: u32| k == super::shader::USER_HEAP_BASE || k == super::shader::USER_HEAP_BASE + 1 || k == super::shader::USER_MEMORY_BASE;
+        assert!(matches!(u.root, RootType::Table) || matches!(u.root, RootType::Other(k) if hosts(k)), "{u:?}");
         ud[u.index as usize] = 0;
     }
     ud
@@ -571,6 +573,34 @@ fn mattrack_marks_the_slots_texel_reads_used() {
         assert_eq!(sampled, vec![0, 1], "{name}");
         assert_eq!(hits, 0, "{name}: level 1 has no watch");
     }
+}
+
+/// Pass B item 4, the use bit: with direct descriptors a texel read marks the host index its
+/// descriptor was read at, with the material tracker's switch off. Here no record lies at the
+/// slots, so the indices are the title's slots; a view-table entry's own index has its bit in the
+/// same bitmap (2^21 bits).
+#[test]
+fn direct_texel_reads_mark_the_host_index_they_used() {
+    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            super::shader::DIRECT_DESC_HERE.set(None);
+        }
+    }
+    super::shader::DIRECT_DESC_HERE.set(Some(true));
+    let off = Off;
+    let got = two_textures(|v| marks(WATERFALL_INDEXED_WAVE32, false, 0, u32::MAX, v));
+    drop(off);
+    let Some((sampled, hits, _)) = got else {
+        eprintln!("no Vulkan test host: the use marks of direct descriptors not checked");
+        return;
+    };
+    assert_eq!(sampled, vec![0, 1]);
+    assert_eq!(hits, 0, "no watch without the tracker's level 2");
+    // Without direct descriptors and without the tracker nothing is marked.
+    let Some((sampled, _, _)) = two_textures(|v| marks(WATERFALL_INDEXED_WAVE32, false, 0, u32::MAX, v)) else { return };
+    assert!(sampled.is_empty(), "{sampled:?}");
 }
 
 /// Buffer loads are not texel reads: nothing is marked.

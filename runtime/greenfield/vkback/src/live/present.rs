@@ -44,6 +44,12 @@ impl Live {
         {
             (self.log)(&line);
         }
+        // The use marks the shaders set (pass B, the material tracker's level 3): taken once,
+        // before their consumers.
+        self.be.entry_use_take(self.stats.presents);
+        if let Some(line) = self.be.entry_use_line(self.stats.presents) {
+            (self.log)(&line);
+        }
         // `XUMA_MATTRACK`: the frame's draws to the material tracker; its line every 120 presents.
         if let Some(line) = self.be.mattrack_present(self.stats.presents) {
             (self.log)(&line);

@@ -5727,7 +5727,8 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Material tracker level 3 (`XUMA_MATTRACK_SPV`, docs/xuma/material-tracker.md section 8):
+    /// Material tracker level 3 (`XUMA_MATTRACK_SPV`, docs/xuma/material-tracker.md section 8)
+    /// and pass B's use bit of a view-table entry (direct descriptors: `shader::use_marks`):
     /// a texel read through heap handle `h` by the lanes where `guard` holds marks the host heap
     /// index the handle was made with, one bit in the bitmap after the last-writer table of the
     /// past-the-window buffer (`shader.rs` `MATTRACK_SAMPLED_AT`), which the host takes and clears
@@ -5739,7 +5740,7 @@ impl<'a> Lower<'a> {
     /// past the raw twins (buffers). Noted here, emitted after the instruction
     /// ([`Lower::emit_marks`]).
     fn mark_sampled(&mut self, h: V, guard: Option<V>) {
-        if super::shader::mattrack_spv() == 0 {
+        if super::shader::use_marks() == 0 {
             return;
         }
         if let Some(&(index, per_lane)) = self.handle_index.get(&h) {
