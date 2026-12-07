@@ -157,12 +157,37 @@ position at which the copy became ahead (TexWatch to record it): a store earlier
 the GPU write is ordered before it (the console's bytes are the store's, then the GPU's texels),
 which a page-range refill made before that GPU write would give; a store later is a missed
 synchronisation. Pass C.
+**vk214 (discriminator): all 16 stores came after the GPU write that put the copy ahead, by 5,000
+to 17,000 events: missed synchronisations.** Cause: the SYNC mark of a copy is asked of the PE side
+by the renderer when it records the GPU write (texwatch.rs `sync_on_store`, outbox, watch/live.rs
+`live_guard`), and the renderer runs thousands of events behind the title: the title's store into
+the copy's memory comes before the PE side knows the copy is GPU-written. Fix (pass C, design of
+cpu-access-sync.md "marks on every copy the GPU may write"): the PE side marks the destination's
+blocks for synchronisation when it records the write (CopyTextureRegion/X, ResolveSubresource,
+render and depth targets bound, clears, unordered writes: the destination resource's title range,
+known to the PE side's resource table), an early mark kept until the renderer's own marks cover
+that stream position (an extra synchronisation costs one round trip and finds nothing ahead;
+never a wrong result). Needs the PE side to read destinations out of the recorded arguments
+(record.rs records generically today).
 
 C8 open item (every run, ~50 a run): "a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)": the title's CPU stores into memory whose GPU-written copy is ahead; loud; the merge of such stores (cpusync, step 3) does not cover these cases: to classify (which textures) and resolve in pass C.
 
 Pass E open item (from C9-7): bottom levels whose bytes the title relocates into other physical pages at
 the same address (vk204 diagnostic: the address shows other pages) have no host structure there
 (audit P2-H, relocation by copy): rule-32, kept loud.
+2026-12-07: P2-H implemented as the audit asked (a raw copy relocates a structure; a suspended one
+takes the structure its new pages hold): vk213 counts 0 of both, so the bytes do not move by raw
+copies and the new pages hold no structure we built. Without the hybrid builder nobody writes the
+console structure's bytes, so whatever the title copies when it relocates them (CPU, compute,
+DMA, then a remap) carries no identity. **Design for pass E (identity by content):** at each build
+the GPU writes a token (magic, host structure index, generation) into the first bytes of the
+console structure at its destination, as the console builder writes its header (a GPU write of
+title memory, reported with the structure itself as owner so it does not invalidate it); the
+top level's prep pass resolves each instance by reading the token at the instance's address
+through the title window (then the index table), not by the address. Any relocation the title
+makes (it copies the structure's bytes, whatever the engine) carries the token; an address whose
+token is absent or stale stays a loud unresolved instance. Test: a structure whose bytes are copied
+by the CPU to other pages, then shown at its address, resolves.
 
 
 DS-0 evidence, DS-1 lifetimes, DS-2 destination leases and cross-queue order (P1-6), DS-3 one
