@@ -330,6 +330,14 @@ Checklist (in order):
 7. [ ] Validation: alias stores, concurrent CPU/GPU access, partial writes, remapping, protection
    lifetime, DirectStorage, overlapping execution generations; then repeated STRICT runs.
 
+Result: vk226 C8 0 over 240 s of gameplay (from 69-77 at the vk219-vk220 baseline). Causes
+found and fixed, each a note that was not a store or a synchronisation missing on a path: put-off
+blocks told as written (fingerprints: e80d5a85, baca5cf0, decbd1ee), mapping opens told as writes
+(baca5cf0), early marks cleared too soon (65fb0ad7), own writes (kernel reads, DirectStorage) told
+late as page notes (aa1651ef). Left: steps 2 (page-list destinations, integrity tests), 3 (ledger
+key), 5 (one entry for every writer), 6 (uncovered views), 7 (repeated STRICT runs, which need
+the RT rule-32 class closed first: STRICT aborts at its first error).
+
 Evidence so far: vk214 all 16 stores after the GPU write (missed synchronisations); vk215 early
 marks, vk216 kernel-write sync: unchanged; vk218 trace: 3 of 4 reported blocks never seen by a
 fault, kernel write or reopen (notes from paths the trace does not see: mapping or synthetic).

@@ -1,6 +1,11 @@
 # Vulkan backend: state (read first after a compaction)
 
-**2026-12-07 (latest): C8 coherence redesign under way** (PLAN.md "C8 CPU-store coherence":
+**2026-12-07 late morning (latest): C8 at 0 in vk226** (PLAN.md "C8 CPU-store coherence":
+result, causes, what is left). RT audit delivered (docs/xuma/rt-architecture-audit.md: identity by
+the structure's exact footprint at the build's position; awaiting the lead's review before any RT
+change). STRICT validation needs the RT class (16 a run) closed.
+
+**2026-12-07: C8 coherence redesign under way** (PLAN.md "C8 CPU-store coherence":
 checklist, invariants, evidence; audit c8-store-audit.md). Step 1 (origin masks) and step 2's fix
 (no sync in `writing()`) are in the tree; the RT token attempt was reverted (vk217 device lost).
 
