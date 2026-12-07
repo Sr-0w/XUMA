@@ -114,12 +114,13 @@ respected in gameplay.
 | S0 census | done (443eeb43) | vk207: every block made past the limit is a 64 MiB RT heap block; the arena then holds ~2.0-2.3 GB free in holes of at most 52-58 MiB; RT heap blocks in the arena 27 (~1.7 GB); images in place 8,851 (~24 MB) |
 | S1 driver probe | done (65c03319) | `vk-linprobe`: LINEAR uncompressed images = the console's linear layout byte for byte (levels, layers, 3D; 9/9 shapes); sampled, storage, colour attachment. BC, depth: no. CONTRACTS.md C1 |
 | S3 arena classes | 586fcacd strict classes: vk208 worse (52 overruns, all RT); classes made a preference with fallback to real ranges; vk209 measures, with the VRAM share per account and ring peaks (S2 census) | Blocks by class (RT heap blocks, GPU-written images, texture copies); an empty block takes any class; at the limit only a copy is served by holes (copy blocks), any other class by whole blocks emptied; reserve and texture placement count the copy class's room. Tests: `arena::s3_classes_keep_whole_ranges_for_rt_heap_blocks_among_interleaved_copies`, `e2_rt_heaps_take_arena_room_at_the_limit_without_an_overrun` (idle copies evicted by whole blocks) |
-| S2 host memory for CPU-written, GPU-read-once data | started: the detile run ring (64 MiB) moved from the BAR to host memory; census lines (VRAM per account, ring peaks) for the rest | run ring, detile tables, zero buffer, staging to host memory; fill ring and exact-copy buffer sized by need; PCIe and GPU measured |
-| S4, S5 | after S2/S3 | S5 gate generalised to every linear uncompressed non-depth shape (S1) |
+| S2 host memory for CPU-written, GPU-read-once data | done for the run ring (64 MiB) and the detile tables (~660 MB): vk210 overruns 1, GPU time unchanged (P50 81.4 -> 82.0 ms). Kept in VRAM by need: the fill ring (255/256 MB used, full 16 times: a GPU -> GPU intermediate), exact copies (256 MB), descriptors (408 MB). The upload ring (128 MB host) was never used: to size or drop with S6 | run ring, detile tables, zero buffer, staging to host memory; fill ring and exact-copy buffer sized by need; PCIe and GPU measured |
+| S5 in-place linear with levels, layers, 3D | written and tested: `make_linear_in_place` compares every subresource with `TextureInfo::linear_subresources`; test `s5_a_linear_texture_with_levels_and_layers_is_in_place`; the tests that needed a copy use a swizzled layout (`copy_layout`). vk211 measures; render targets wait for B2 |
+| S4 | open | GPU-written images keyed by pages (B2 footprint) |
 | S6 delete homes, devheap, pins, GTT spill | after S3 validated | |
 | S7 STRICT runs | last | |
 
-Open, DS-0 (vk207 24, vk208 20 at the start of play): "a DirectStorage destination's pages changed
+Fixed (identity by page number; test extended), DS-0 (vk207 24, vk208 20 at the start of play): "a DirectStorage destination's pages changed
 between the title's Submit and the write": in every case the same page numbers with the generation
 one higher (`ledger::map` bumps the generation at each map: the title mapped the same page at the
 same address again between Submit and write). To decide (DS, not E3): identity = page number

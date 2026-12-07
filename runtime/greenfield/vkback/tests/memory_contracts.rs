@@ -103,6 +103,30 @@ unsafe fn wr(a: usize, v: u32) {
 }
 
 /// `words` words at `at`: `tag | index`.
+/// The console layout of the tests' textures: linear for one layer (an image in place where the
+/// driver takes it), else the swizzled mode SW_4KB_S, which needs a conversion: a copy. (Since E3
+/// S5 linear textures with layers are in place too.) Texel (0, 0) of layer 0 is at the texture's
+/// address in both.
+fn copy_layout(layers: u16) -> u32 {
+    if layers > 1 { 0x100 | 5 } else { 1 }
+}
+
+/// `tag | index` for each texel of `layers` layers of `SIDE` x `SIDE` RGBA8 (layer after layer),
+/// written at `at` in the swizzled layout of `copy_layout`: the texture's detiled contents are
+/// then the pattern `fill_words` writes for a linear one.
+fn fill_words_swizzled(at: usize, layers: u16, tag: u32) {
+    use frame::tiling::{Dimension, Swizzle, Texture, TextureDesc};
+    let t = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width: SIDE, height: SIDE, depth_or_array: u32::from(layers), mips: 1, format: RGBA8, samples: 1, swizzle: Swizzle(5) }).expect("the console layout of the test texture");
+    let l = &t.planes[0].layout;
+    let mut tiled = vec![0u8; l.size as usize];
+    for layer in 0..u32::from(layers) {
+        let base = layer as usize * IMG_WORDS;
+        let linear: Vec<u8> = (0..IMG_WORDS).flat_map(|i| (tag | (base + i) as u32).to_le_bytes()).collect();
+        l.tile(&mut tiled, 0, layer, &linear, SIDE as usize * 4, IMG_BYTES as usize).expect("tiling the test pattern");
+    }
+    unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at as *mut u8, tiled.len()) };
+}
+
 fn fill_words(at: usize, words: usize, tag: u32) {
     for i in 0..words {
         unsafe { wr(at + i * 4, tag | i as u32) };
@@ -485,7 +509,7 @@ impl Rig {
 
     /// The same with `layers` array layers (more than one: never an image in place, always a copy).
     fn texture_layers(&mut self, id: u64, address: usize, flags: u32, layers: u16) {
-        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: layers, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags };
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: layers, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: copy_layout(layers), flags };
         self.textures.lock().unwrap().insert(id, (desc, address as u64));
         let seq = self.event();
         let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: IMG_BYTES, size_is_estimate: false, heap: None };
@@ -493,9 +517,9 @@ impl Rig {
     }
 
     /// A texture of `side` x `side` RGBA8 texels and `layers` layers the title only reads, its
-    /// memory at `address` (more than one layer: always a copy).
+    /// memory at `address` (more than one layer: a swizzled layout, always a copy: `copy_layout`).
     fn texture_sized(&mut self, id: u64, address: usize, side: u32, layers: u16) {
-        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(side), height: side, depth_or_array: layers, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: 1, flags: 0 };
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(side), height: side, depth_or_array: layers, mips: 1, format: RGBA8, samples: 1, quality: 0, layout: copy_layout(layers), flags: 0 };
         self.textures.lock().unwrap().insert(id, (desc, address as u64));
         let seq = self.event();
         let info = ResourceInfo { desc: Some(desc), address: Some(address as u64), size: u64::from(side) * u64::from(side) * 4 * u64::from(layers), size_is_estimate: false, heap: None };
@@ -580,6 +604,58 @@ fn footprint(resource: u64, offset: u64) -> Option<TexLoc> {
 
 fn whole(resource: u64) -> Option<TexLoc> {
     Some(TexLoc { resource, what: TexLocKind::Subresource(0) })
+}
+
+/// E3 S5 (CONTRACTS.md C1 driver facts): a linear texture with levels and layers is an image
+/// bound in place over its title page, every level and layer where the console has it: the GPU
+/// reads level 1 of layer 1 through the image as the bytes the CPU wrote at the console's offset of
+/// that subresource. (Before S5 only one level of one layer went in place.)
+#[test]
+fn s5_a_linear_texture_with_levels_and_layers_is_in_place() {
+    use frame::tiling::{Dimension, Swizzle, Texture, TextureDesc};
+    let mut r = rig();
+    let w = window_low(64 * MIB);
+    let (a, out) = (w, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(a, 0);
+    title.map(out, 1);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    const LEVELS: u16 = 3;
+    const LAYERS: u16 = 2;
+    let l = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width: SIDE, height: SIDE, depth_or_array: u32::from(LAYERS), mips: u32::from(LEVELS), format: RGBA8, samples: 1, swizzle: Swizzle::LINEAR }).expect("the console's linear layout").planes[0].layout.clone();
+    assert!(l.size <= PAGE, "the test texture fits one page");
+    fill_words(a, (l.size / 4) as usize, 0x5700_0000);
+    const TEX: u64 = 0x1501;
+    const OUT: u64 = 0x2501;
+    r.buffer(OUT, out, PAGE);
+    let desc = ResourceDesc { dimension: 3, alignment: 0, width: u64::from(SIDE), height: SIDE, depth_or_array: LAYERS, mips: LEVELS, format: RGBA8, samples: 1, quality: 0, layout: 1, flags: 0 };
+    r.textures.lock().unwrap().insert(TEX, (desc, a as u64));
+    let seq = r.event();
+    let info = ResourceInfo { desc: Some(desc), address: Some(a as u64), size: l.size, size_is_estimate: false, heap: None };
+    r.be().create_object(&Object { id: TEX, kind: ObjectKind::Resource(info), entry: None, created: seq, gone: None, in_window: true, addresses: vec![] });
+    let in_place = r.be().in_place_images();
+    // Level 1 of layer 1 (subresource level + layer * levels), 32 x 32, to the buffer in 256-byte rows.
+    let (level, layer) = (1u32, 1u32);
+    let side = SIDE >> level;
+    let m = l.mips[level as usize];
+    let (offset, pitch) = (u64::from(layer) * l.slice_size + m.offset, u64::from(m.pitch) * 4);
+    let to = Some(TexLoc { resource: OUT, what: TexLocKind::Placed { offset: 0, format: RGBA8, width: side, height: side, depth: 1, row_pitch: 256 } });
+    let from = Some(TexLoc { resource: TEX, what: TexLocKind::Subresource(level + layer * u32::from(LEVELS)) });
+    let v = r.execute(|be| be.copy_texture_region(to, 0, 0, 0, from, None));
+    r.wait(v);
+    let mut wrong = 0usize;
+    for y in 0..side as usize {
+        for x in 0..side as usize {
+            let want = unsafe { rd(a + (offset + pitch * y as u64) as usize + x * 4) };
+            if unsafe { rd(out + y * 256 + x * 4) } != want {
+                wrong += 1;
+            }
+        }
+    }
+    title.end();
+    r.end();
+    assert_eq!(in_place, 1, "S5: a linear texture with {LEVELS} levels and {LAYERS} layers was not bound in place");
+    assert_eq!(wrong, 0, "S5 (C1): level {level} of layer {layer} read through the in-place image differs from the title's bytes at the console's offset ({wrong} texels)");
 }
 
 /// T5 (C0 "derived objects are invalidated at the transaction's position"; study 2.2 "an
@@ -779,10 +855,10 @@ fn a_copy_the_cpu_filled_is_filled_by_the_gpu_once_its_memory_is_the_gpus() {
     const TEX: u64 = 0x1015;
     const OUT: u64 = 0x2017;
     r.buffer(OUT, out, PAGE);
-    // A copy (two layers: never an image in place) of a page there at its creation, filled by the
+    // A copy (two layers, swizzled: `copy_layout`) of a page there at its creation, filled by the
     // CPU (the provider reads the bytes).
     title.map(a, 0);
-    fill_words(a, IMG_WORDS, 0x7400_0000);
+    fill_words_swizzled(a, 2, 0x7400_0000);
     r.cpu_reads.store(true, std::sync::atomic::Ordering::Release);
     r.texture_layers(TEX, a, 0, 2);
     assert_eq!(r.be().in_place_images(), 0);
@@ -791,7 +867,7 @@ fn a_copy_the_cpu_filled_is_filled_by_the_gpu_once_its_memory_is_the_gpus() {
     let (first, first_got) = wrong_words(out, IMG_WORDS, 0x7400_0000);
     // From now on its memory is the GPU's to fill: the provider gives no bytes.
     r.cpu_reads.store(false, std::sync::atomic::Ordering::Release);
-    fill_words(a, IMG_WORDS, 0x7500_0000);
+    fill_words_swizzled(a, 2, 0x7500_0000);
     r.title_wrote(a, IMG_BYTES);
     let v = r.execute(|be| be.copy_texture_region(footprint(OUT, 0), 0, 0, 0, whole(TEX), None));
     r.wait(v);

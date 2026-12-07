@@ -197,13 +197,17 @@ impl VulkanBackend {
     /// Live: a linear console texture as a linear-tiling image bound over its own title memory
     /// (umem): no fill, no refresh, the title's writes are the image's, and shaders' writes through
     /// unordered views are the title's (one memory, as on the console: the ocean's linear maps the
-    /// CPU reads for simulation, texback.rs). Only where the layouts agree: 2D, one mip and layer, not
-    /// block compressed, not a render target or depth, the driver's row pitch equal to the console's
-    /// (256-byte rows), the memory type and alignment fitting. `None`: made the usual way (filled).
+    /// CPU reads for simulation, texback.rs). Only where the layouts agree: not block compressed,
+    /// not a render target or depth (B2), the memory type and alignment fitting, and every level's and
+    /// layer's offset, row pitch and depth pitch the driver gives equal to the console's linear layout
+    /// (`TextureInfo::linear_subresources`). `None`: made the usual way (filled).
+    ///
+    /// E3 S5: levels, layers and 3D (S1, `vk-linprobe`: the driver's LINEAR layout is the console's
+    /// for every shape probed); before, one level and one layer of a 2D texture only.
     pub(crate) fn make_linear_in_place(&mut self, desc: &ResourceDesc, k: frame::texture::TexKey) -> Result<Option<Img>, String> {
         const TARGET: u32 = 1 | 2;
         const UNORDERED: u32 = 4;
-        if desc.dimension != 3 || desc.flags & TARGET != 0 || desc.samples > 1 || desc.depth_or_array > 1 || desc.mip_levels() > 1 {
+        if !matches!(desc.dimension, 3 | 4) || desc.flags & TARGET != 0 || desc.samples > 1 {
             return Ok(None);
         }
         let uav = desc.flags & UNORDERED != 0;
@@ -213,19 +217,22 @@ impl VulkanBackend {
         }
         let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return Ok(None) };
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Ok(None) };
-        if info.tiling != frame::texture::Tiling::Linear || info.mips != 1 || info.layers != 1 {
+        let three = desc.dimension == 4;
+        let (w, h) = (desc.width as u32, desc.height.max(1));
+        let (depth, layers) = if three { (u32::from(desc.depth_or_array).max(1), 1) } else { (1, u32::from(desc.depth_or_array).max(1)) };
+        let mips = desc.mip_levels();
+        // The whole chain from level 0 (a texture held from a higher level is filled).
+        if info.mips != mips || info.subresources.first().is_some_and(|s| s.mip != 0) || (!three && info.layers != layers) {
             return Ok(None);
         }
-        let (w, h) = (desc.width as u32, desc.height.max(1));
-        let pitch = (u64::from(w) * u64::from(bpp)).next_multiple_of(256);
-        if tiled_bytes < pitch * u64::from(h) {
+        let Some((bytes, subs)) = info.linear_subresources() else { return Ok(None) };
+        if tiled_bytes < bytes {
             return Ok(None);
         }
         // Stage M4: the address is resolved now, on the CPU, where the title's remaps took effect at
         // their calls. If the title changed these pages after the event being handled, the memory
         // there now is not this event's: a copy (filled through the title window, whose rebinds are
         // ordered with the submissions) stands in until event processing reaches the change.
-        let bytes = pitch * u64::from(h);
         umem::derived::advance(self.cur_seq);
         if umem::derived::pending_over(&[(address, bytes)]) {
             self.note("linear texture not in place yet: its title pages change after the event being handled (a copy until then)", || format!("{w}x{h} fmt {} at {address:#x}+{bytes:#x}", desc.format));
@@ -239,25 +246,45 @@ impl VulkanBackend {
             return Ok(None);
         }
         // Unordered views store to it; ClearUnorderedAccessView clears it as a transfer.
-        let usage = if uav { vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST } else { vk::ImageUsageFlags::empty() };
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | if uav { vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST } else { vk::ImageUsageFlags::empty() };
+        let ty_img = if three { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
+        // The views the usual image allows (cube views of square arrays of six, 2D views of 3D):
+        // in place only where the driver allows them with LINEAR tiling.
+        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        if !three && layers % 6 == 0 && w == h {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if three {
+            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
+        let allowed = unsafe { self.d.instance.get_physical_device_image_format_properties(self.d.phys, fmt, ty_img, vk::ImageTiling::LINEAR, usage, flags) };
+        let fits_limits = allowed.is_ok_and(|p| p.max_mip_levels >= mips && p.max_array_layers >= layers && p.max_extent.width >= w && p.max_extent.height >= h && p.max_extent.depth >= depth);
+        if !fits_limits {
+            self.note("linear texture not in place (the driver does not allow this shape with LINEAR tiling)", || format!("{w}x{h}x{depth} levels {mips} layers {layers} fmt {} flags {flags:?}", desc.format));
+            return Ok(None);
+        }
         let ci = vk::ImageCreateInfo::default()
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
-            .image_type(vk::ImageType::TYPE_2D)
+            .flags(flags)
+            .image_type(ty_img)
             .format(fmt)
-            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
-            .mip_levels(1)
-            .array_layers(1)
+            .extent(vk::Extent3D { width: w, height: h, depth })
+            .mip_levels(mips)
+            .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::LINEAR)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | usage)
+            .usage(usage)
             .initial_layout(vk::ImageLayout::PREINITIALIZED);
         unsafe {
             let Ok(image) = self.d.dev.create_image(&ci, None) else { return Ok(None) };
-            let layout = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });
             let req = self.d.dev.get_image_memory_requirements(image);
-            let fits = layout.offset == 0 && layout.row_pitch == pitch && req.memory_type_bits & (1 << ty) != 0 && off % req.alignment.max(1) == 0 && req.size <= remaining;
+            // Every level and layer where the console has it.
+            let differ = subs.iter().find(|&&(level, layer, offset, row, depth_pitch)| {
+                let l = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, array_layer: layer });
+                l.offset != offset || l.row_pitch != row || (three && l.depth_pitch != depth_pitch)
+            });
+            let fits = differ.is_none() && subs.len() == (mips * layers) as usize && req.memory_type_bits & (1 << ty) != 0 && off % req.alignment.max(1) == 0 && req.size <= remaining && req.size <= bytes;
             if !fits {
-                self.note("linear texture not in place (layout or memory does not fit)", || format!("{w}x{h} fmt {} pitch {pitch} driver {} off {off:#x} align {:#x} size {}/{remaining}", desc.format, layout.row_pitch, req.alignment, req.size));
+                self.note("linear texture not in place (layout or memory does not fit)", || format!("{w}x{h}x{depth} levels {mips} layers {layers} fmt {}: first differing subresource {differ:?}, off {off:#x} align {:#x} size {}/{remaining} console {bytes}", desc.format, req.alignment, req.size));
                 self.d.dev.destroy_image(image, None);
                 return Ok(None);
             }
@@ -273,16 +300,19 @@ impl VulkanBackend {
                     .new_layout(vk::ImageLayout::GENERAL)
                     .src_access_mask(vk::AccessFlags::HOST_WRITE)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS));
                 d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
             })?;
             self.count_tiling(&info);
+            if mips > 1 || layers > 1 || three {
+                self.in_place_shapes += 1;
+            }
             // The image is these pages (C1): it goes when the title shows other pages at the address
             // or these pages elsewhere (derived.rs).
             let registration = self.derived_register(umem::derived::Kind::InPlaceImage, &[(address, bytes)], crate::derived::Owner::InPlace(image), false);
             self.in_place.insert(image, (address, bytes, uav, registration));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
-            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
+            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base: 0 }))
         }
     }
 

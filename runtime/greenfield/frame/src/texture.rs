@@ -293,6 +293,33 @@ impl TextureInfo {
         }).collect())
     }
 
+    /// The console's linear layout of this texture, for an image bound in place over its pages (E3 S5):
+    /// the bytes it spans and, for each level and layer (3D: layer 0, every depth slice its whole chain),
+    /// `(level, layer, offset, row pitch, depth pitch)` in bytes from the texture's start. None unless the
+    /// texture is linear with one plane and no level in a mip tail (linear layouts have none).
+    pub fn linear_subresources(&self) -> Option<(u64, Vec<(u32, u32, u64, u64, u64)>)> {
+        if self.tiling != Tiling::Linear {
+            return None;
+        }
+        let t = self.console_texture().ok()?;
+        if t.planes.len() != 1 {
+            return None;
+        }
+        let l = &t.planes[0].layout;
+        let e = u64::from(l.desc.element_bytes);
+        let layers = if self.dimensions == 3 { 1 } else { self.layers.max(1) };
+        let mut out = Vec::with_capacity(l.mips.len() * layers as usize);
+        for (level, m) in l.mips.iter().enumerate() {
+            if m.tail.is_some() {
+                return None;
+            }
+            for layer in 0..layers {
+                out.push((level as u32, layer, u64::from(layer) * l.slice_size + m.offset, u64::from(m.pitch) * e, l.slice_size));
+            }
+        }
+        Some((l.size, out))
+    }
+
     fn console_texture(&self) -> Result<tiling::Texture, tiling::Error> {
         let sw = Swizzle(self.swizzle.ok_or(tiling::Error::Invalid)?);
         let dimension = match self.dimensions {

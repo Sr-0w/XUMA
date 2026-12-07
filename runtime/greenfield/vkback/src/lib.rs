@@ -651,6 +651,8 @@ pub struct VulkanBackend {
     /// Live: linear textures bound in place over title memory (`VKB_LINEAR_INPLACE=0`: filled).
     linear_inplace: bool,
     pub tex_in_place: u64,
+    /// Of those, with levels, layers or depth (E3 S5).
+    pub in_place_shapes: u64,
     /// The pipeline cache (saved under ~/.cache/boxon/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
     pcache: vk::PipelineCache,
@@ -1050,6 +1052,7 @@ impl VulkanBackend {
                 tex_tiling: [0; 5],
                 linear_inplace: crate::envc!("VKB_LINEAR_INPLACE").map_or(true, |v| v != "0"),
                 tex_in_place: 0,
+                in_place_shapes: 0,
                 pcache: vk::PipelineCache::null(),
                 pcache_path: None,
                 pcache_off: None,

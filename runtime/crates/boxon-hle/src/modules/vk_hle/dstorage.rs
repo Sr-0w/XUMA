@@ -1237,7 +1237,7 @@ struct Note {
     /// Streaming log only: what title memory showed at an address destination when it was enqueued.
     ids_enqueued: Option<(u64, [(usize, usize); 4])>,
     /// DS-0 (C0): the ledger's identity of an address destination's pages at the title's Submit (a
-    /// hash of page numbers and generations, and how many pages it knew), checked at the write.
+    /// hash of their page numbers, and how many pages it knew), checked at the write.
     ledger_at_submit: Option<(u64, u32)>,
     enqueued: Option<std::time::Instant>,
     at_enqueue: u64,
@@ -1292,9 +1292,13 @@ fn ledger_ids(addr: usize, len: usize) -> Vec<Option<(u64, u32)>> {
 }
 
 /// DS-0: an address destination against its identity at the title's Submit, right before the write:
-/// a page the ledger knew at Submit that is gone or shows another page or generation now is a
-/// rule-32 error (the bytes would go where the title no longer has its destination). Pages the
-/// ledger knows at neither moment are memory it does not track (the title's plain CPU memory).
+/// a page the ledger knew at Submit that is gone or shows another page now is a rule-32 error (the
+/// bytes would go where the title no longer has its destination). Pages the ledger knows at neither
+/// moment are memory it does not track (the title's plain CPU memory).
+///
+/// The same page shown again at the same address (unmapped and mapped again: its generation is one
+/// higher) is the same destination: the console's transfer writes through the address at the write
+/// and finds the same page there. vk207-vk209 reported 20-24 such remaps a run as violations.
 fn check_destination_identity(request: &Request, note: &Note) {
     let Some((was, known)) = note.ledger_at_submit else { return };
     if known == 0 {
@@ -1312,8 +1316,8 @@ fn check_destination_identity(request: &Request, note: &Note) {
 /// many pages it knows.
 fn ledger_print(ids: &[Option<(u64, u32)>]) -> (u64, u32) {
     let h = ids.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, id| {
-        let (n, g) = id.unwrap_or((0, 0));
-        (h ^ n ^ u64::from(g) << 48).wrapping_mul(0x0100_0000_01b3)
+        let n = id.map_or(0, |(n, _)| n);
+        (h ^ n).wrapping_mul(0x0100_0000_01b3)
     });
     (h, ids.iter().filter(|i| i.is_some()).count() as u32)
 }
@@ -2611,6 +2615,15 @@ mod tests {
         let before = crate::loud::count(KIND);
         check_destination_identity(&r, &note);
         assert_eq!(crate::loud::count(KIND), before, "an unchanged destination was reported");
+        // The same page unmapped and mapped again at the same address (a new generation): the same
+        // destination, not reported.
+        {
+            let mut l = umem::ledger::lock();
+            l.unmap(at as u64, 0x10000).unwrap();
+            l.map(at as u64, &[first]).unwrap();
+        }
+        check_destination_identity(&r, &note);
+        assert_eq!(crate::loud::count(KIND), before, "DS-0: the same page mapped again at the destination was reported");
         // The title shows another page there before the write.
         umem::ledger::lock().map(at as u64, &[second]).unwrap();
         check_destination_identity(&r, &note);
