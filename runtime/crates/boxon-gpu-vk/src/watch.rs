@@ -1843,8 +1843,23 @@ pub fn writing(at: usize, len: usize) {
 /// for it. Before the bytes, never after (`writing` is the notice that may come after them; it
 /// never synchronises: 0058feec's silent loss).
 pub fn about_to_write(at: usize, len: usize) {
+    let seen = PRE_WRITE_SEEN.load(std::sync::atomic::Ordering::Acquire);
+    if !seen.is_null() {
+        // SAFETY: a `fn(usize, usize)` stored by `see_pre_writes`.
+        let f: fn(usize, usize) = unsafe { std::mem::transmute(seen) };
+        f(at, len);
+    }
     live::sync_before_kernel_write(at, len.min(usize::MAX - at));
     writing(at, len);
+}
+
+/// An observer of [`about_to_write`] (data-integrity tests of the writers: they check the entry is
+/// called for every address of the destination before its bytes change). One atomic load when unset.
+static PRE_WRITE_SEEN: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Sets (or with `None` clears) the observer of [`about_to_write`].
+pub fn see_pre_writes(f: Option<fn(usize, usize)>) {
+    PRE_WRITE_SEEN.store(f.map_or(std::ptr::null_mut(), |f| f as *mut ()), std::sync::atomic::Ordering::Release);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns

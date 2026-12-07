@@ -2109,6 +2109,8 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // C8 step 2: synchronised before the bytes change, at every address the pages show.
+    timed(Stage::Notice, || super::xmem::pages_about_to_write(pages, offset, len));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = timed(Stage::Map, || super::xmem::page_window(pages, offset, len)) {
@@ -3274,6 +3276,57 @@ mod tests {
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE - 40), 100) };
         assert_eq!(seen, plain);
     }
+    /// C8 step 2 (data integrity): a page-list destination shown at two addresses (an alias), a
+    /// partial write across a page boundary. Every address that shows the pages is announced to the
+    /// pre-write entry (synchronisation) while it still holds the old bytes, and after the request
+    /// both show exactly the new ones, the bytes around them unchanged.
+    #[test]
+    fn page_list_writes_are_announced_at_every_view_before_their_bytes() {
+        use crate::modules::vk_hle::xmem;
+        static SEEN: std::sync::Mutex<Vec<(usize, usize, u8)>> = std::sync::Mutex::new(Vec::new());
+        fn seen(at: usize, len: usize) {
+            // SAFETY: an address the title shows, read before the write (the test's own pages).
+            let first = unsafe { std::ptr::read_volatile(at as *const u8) };
+            SEEN.lock().unwrap().push((at, len, first));
+        }
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let view = |pages: &[usize; 2]| {
+            let at = xmem::XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
+            assert!(!at.is_null());
+            assert_eq!(xmem::XMemMapPhysicalPages(at, 2, pages.as_ptr()), at);
+            at as usize
+        };
+        let (one, two) = (view(&pages), view(&pages));
+        // SAFETY: both views show the two pages, read-write.
+        unsafe { std::ptr::write_bytes(one as *mut u8, 0x11, 2 * PAGE) };
+        let plain = pattern(100);
+        let start = PAGE - 40;
+        SEEN.lock().unwrap().clear();
+        boxon_gpu_vk::see_pre_writes(Some(seen));
+        let (queue, array) = (new_queue(1), status_array(1));
+        let mut r = request(PAGE_DESTINATION | MEMORY_SOURCE, pages.as_mut_ptr().cast(), plain.len(), plain.as_ptr().cast(), 0, plain.len());
+        r.page_offset = start as u64;
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        boxon_gpu_vk::see_pre_writes(None);
+        let seen: Vec<(usize, usize, u8)> = SEEN.lock().unwrap().iter().copied().filter(|&(at, _, _)| (one..one + 2 * PAGE).contains(&at) || (two..two + 2 * PAGE).contains(&at)).collect();
+        for view in [one, two] {
+            let covered: usize = seen.iter().filter(|&&(at, _, _)| (view..view + 2 * PAGE).contains(&at)).map(|&(at, len, _)| (at + len).min(view + start + 100).saturating_sub(at.max(view + start))).sum();
+            assert_eq!(covered, 100, "the view at {view:#x} was not announced for the whole write before it: {seen:x?}");
+        }
+        assert!(seen.iter().all(|&(_, _, first)| first == 0x11), "a view was announced after its bytes changed: {seen:x?}");
+        for view in [one, two] {
+            // SAFETY: as above.
+            let bytes = unsafe { std::slice::from_raw_parts(view as *const u8, 2 * PAGE) };
+            assert_eq!(&bytes[start..start + 100], &plain[..], "the view at {view:#x} does not show the written bytes");
+            assert!(bytes[..start].iter().chain(&bytes[start + 100..]).all(|&b| b == 0x11), "bytes beside the write changed at {view:#x}");
+        }
+    }
+
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
         use crate::modules::vk_hle::xmem;

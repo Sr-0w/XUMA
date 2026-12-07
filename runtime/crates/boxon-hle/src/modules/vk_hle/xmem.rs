@@ -1574,6 +1574,19 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// is copied again. Call when the bytes are there.
 /// `BOXON_STREAM_NOTICE=0`: not told; what is then done is
 /// `BOXON_PAGE_WRITES`' to say (`boxon_gpu_vk::title_memory_written`).
+/// C8 step 2: our own write into `len` bytes of physical `pages` from `offset` is about to be
+/// made: synchronised before the bytes change, at every title address that shows those pages
+/// (`boxon_gpu_vk::about_to_write`). The notice after them is [`pages_written`], which never
+/// synchronises (a write-back then would land over the bytes: 0058feec).
+pub(crate) fn pages_about_to_write(pages: &[usize], offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for (at, bytes) in shown_at(pages, offset, len) {
+        boxon_gpu_vk::about_to_write(at, bytes);
+    }
+}
+
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
