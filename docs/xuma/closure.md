@@ -118,7 +118,7 @@ respected in gameplay.
 | S5 in-place linear with levels, layers, 3D | written and tested: `make_linear_in_place` compares every subresource with `TextureInfo::linear_subresources`; test `s5_a_linear_texture_with_levels_and_layers_is_in_place`; the tests that needed a copy use a swizzled layout (`copy_layout`). vk211: 8 textures with levels/layers/depth in place (small share), 0 overruns; render targets wait for B2 |
 | S4 | open | GPU-written images keyed by pages (B2 footprint) |
 | S6 delete homes, devheap, pins, GTT spill | done: umem homes.rs, devheap.rs, pins, parking, placement thread, PoC hot pages, the HLE home branches (files, DirectStorage, xmem), gpu-vk hooks, the copies' GTT spill (never taken), the superseded DS admission helpers; `memory_in_place` -> `memory_of`. `xmem_pool`, `xmem_pool_pressure`, umem and vkback suites pass. ARCHITECTURE.md section 3 states the policy |
-| S7 STRICT runs | last | |
+| S7 STRICT runs | done (35a60f2e) | vk235, vk236, vk237: three consecutive whole STRICT runs, 0 rule-32 |
 
 Fixed (identity by page number; test extended), DS-0 (vk207 24, vk208 20 at the start of play): "a DirectStorage destination's pages changed
 between the title's Submit and the write": in every case the same page numbers with the generation

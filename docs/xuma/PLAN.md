@@ -327,8 +327,12 @@ Checklist (in order):
    the guarantee between authorisation and completion.
 6. [~] Mapping events are not writes (mapping opens fingerprinted and rearmed, put-off blocks fingerprinted; uncovered views still notes): remap, split, cover, reopen produce no store notification;
    affected resources resolved through physical pages and their views.
-7. [ ] Validation: alias stores, concurrent CPU/GPU access, partial writes, remapping, protection
+7. [~] Validation: alias stores, concurrent CPU/GPU access, partial writes, remapping, protection
    lifetime, DirectStorage, overlapping execution generations; then repeated STRICT runs.
+   Repeated STRICT runs **done** on 35a60f2e: vk235, vk236, vk237, three consecutive whole runs
+   (~790 s of play each, 600 s after the boat marker with the boat driven): 0 rule-32, 0 invariant,
+   no crash. Scope: the opening chapter to the boat, this build. The synthetic categories are
+   steps 3, 5, 6's tests (in progress); their merge needs a new STRICT run.
 
 Result: vk226 C8 0 over 240 s of gameplay (from 69-77 at the vk219-vk220 baseline). Causes
 found and fixed, each a note that was not a store or a synchronisation missing on a path: put-off

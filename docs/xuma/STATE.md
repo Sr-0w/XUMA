@@ -1,5 +1,13 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 evening (latest): STRICT validated on 35a60f2e** (vk235, vk236, vk237: three
+consecutive whole STRICT runs, ~790 s of play each, boat driven, 0 rule-32, 0 invariant; the lead:
+fidelity particularly good, no flicker). E3 S7 done; C8 step 7's STRICT part done. In progress
+(Fable, branch xuma/closure-c8-rt, worktree wt-closure): C8 steps 3/5/6 (sync keyed by the
+ledger's page, one pre-write entry, mapping events not writes) and RT F5/F11/F12/F7; its merge
+needs a new STRICT run. Next after it: pass B (direct descriptors), per
+performance-architecture-audit.md (branch xuma/performance-audit).
+
 **2026-12-07 evening: the publication of a mapping (branch `xuma/ledger-publication`, not merged,
 not run in the game).** Audit and fix of vk233's cause:
 [ledger-publication-audit.md](ledger-publication-audit.md).
