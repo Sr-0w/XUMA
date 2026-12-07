@@ -2948,6 +2948,9 @@ pub(crate) fn gpu_only_touched(at: usize, len: usize) -> bool {
 /// window where the address shows a GPU-only pool view ([`gpu_only_space`], nothing mapped for the
 /// CPU), in place elsewhere. False if a GPU-only address shows no page (nothing written there).
 pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
+    // C8 step 5: the pre-write entry first (synchronised by page at every view, guards opened):
+    // before the bytes change, whatever the path they take below.
+    boxon_gpu_vk::about_to_write(at, data.len());
     let mut done = 0;
     let mut ok = true;
     while done < data.len() {

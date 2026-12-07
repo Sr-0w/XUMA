@@ -2008,9 +2008,6 @@ fn into_destination(
         let at = request.destination as usize;
         let mut data = vec![0u8; len];
         let n = fill(&mut data)?.min(len);
-        // C8 step 5: synchronised before the bytes change (the write through the pool window
-        // faults into nothing).
-        timed(Stage::Notice, || boxon_gpu_vk::about_to_write(at, len));
         let written = timed(Stage::Notice, || {
             let ok = super::xmem::write_title(at, &data[..n]);
             if super::xmem::stream_notice() {
