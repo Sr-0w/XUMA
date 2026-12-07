@@ -1,5 +1,14 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 night (latest): G1 done offline** (g1-legacy-multiply.md): the console's legacy
+multiply and multiply-add are the hardware's own instruction (`rdna::DX9_MUL`, the idiom AMD's
+compiler recognises; the factors' abs/neg on the sign bit so every modifier combination is one
+VOP3 instruction, bit-exact, probe `vk-idiomprobe`); -17.9 % driver instructions on the 44
+heaviest compute programs (time-weighted -16.0 %). In-game measure with pass B and G2, one bake.
+Next: G2 (the 35 software traversal loops of 10 programs: 27 a lane mask the walk made read after
+it, 8 an unrecognised live-out; then the title's builder), coordinated with Fable's pass B
+(lower.rs).
+
 **2026-12-08: pass B prerequisites, direct mode's audit, and the reserve scan (branch
 `xuma/pass-b`, worktree wt-passb, not merged, not run in the game).** From
 performance-architecture-audit.md (branch xuma/performance-audit) C1 and C3. Details, file:line
