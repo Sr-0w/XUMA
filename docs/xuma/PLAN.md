@@ -296,6 +296,44 @@ Next for performance: measure GPU time per pass and per pipeline in game (where 
 RT, heavy compute, raster, our own passes) before choosing the next lever; `XUMA_LOWER=5` (NO_DIAG +
 REGIONS) stays a candidate for an in-game A/B with the next grouped re-bake.
 
+## C8 CPU-store coherence (lead, 2026-12-07): blocks S7 and the closure
+
+Audit: docs/xuma/c8-store-audit.md (Fable, approved). Completion: zero C8 violations across
+repeated STRICT runs reaching gameplay, deterministic data-integrity tests passing, no regression
+of validated invariants. Then rendering correctness and performance.
+
+Invariants (non-negotiable): no silent data loss or corruption; no dropped or fabricated write
+notifications; no bypasses, compatibility fallbacks or title-specific workarounds; no weakening of
+STRICT or rule-32; no blanket synchronisation instead of precise dependencies; unorderable
+accesses stay explicit rule-32; the physical-page ledger is the source of truth; correctness
+before performance. Audit instrumentation (`XUMA_C8_TRACE`, origin masks) stays until validated.
+
+Checklist (in order):
+1. [ ] Baseline: origin bit mask in every WRITTEN note (top 16 bits of the address,
+   boxon-gpu-vk watch/live.rs `origin`), PE-side refusals (`SYNCS[2]`) exposed, instrumented run:
+   the real distribution of C8 origins. (STRICT aborts at the first rule-32: the distribution is
+   taken non-STRICT, then STRICT confirms the first one.)
+2. [ ] DirectStorage silent corruption of 0058feec: synchronisation before destination bytes
+   change, never after (`writing()` no longer synchronises; DS calls it after `write_title`).
+   Deterministic data-integrity tests: page-list destinations, partial writes, aliases, pages
+   holding newer GPU data; byte contents checked.
+3. [ ] Synchronisation owned by the physical-page ledger: marks keyed by page, every alias of a
+   page gets the same guarantee; `sync_cpu_access` resolves copies through page views.
+4. [ ] Protection lifetime: early mark at the Execute, kept until the renderer acknowledges that
+   execution position; marks carry a generation/position so an older acknowledgement cannot clear
+   a newer protection.
+5. [ ] One CPU write path: a single pre-write entry point with four steps kept apart (intent and
+   synchronisation; authorisation; the modification; publication), no new GPU write able to break
+   the guarantee between authorisation and completion.
+6. [ ] Mapping events are not writes: remap, split, cover, reopen produce no store notification;
+   affected resources resolved through physical pages and their views.
+7. [ ] Validation: alias stores, concurrent CPU/GPU access, partial writes, remapping, protection
+   lifetime, DirectStorage, overlapping execution generations; then repeated STRICT runs.
+
+Evidence so far: vk214 all 16 stores after the GPU write (missed synchronisations); vk215 early
+marks, vk216 kernel-write sync: unchanged; vk218 trace: 3 of 4 reported blocks never seen by a
+fault, kernel write or reopen (notes from paths the trace does not see: mapping or synthetic).
+
 ## Roadmap after the closure (lead, 2026-12-07)
 
 Order: (1) finish C0-C9 and DS-0..DS-4 (closure.md); (2) bring pass-a-reassessment.md up to date

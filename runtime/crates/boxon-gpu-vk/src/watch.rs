@@ -690,7 +690,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
         return Beside::Cannot;
     };
     put(page.wrapping_sub(block * BLOCK));
-    live_note(block * BLOCK, BLOCK);
+    with_origin(origin::BESIDE, || live_note(block * BLOCK, BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
@@ -1809,12 +1809,15 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
-    live::sync_before_kernel_write(at, len.min(usize::MAX - at));
+    // (No synchronisation here: DirectStorage also calls this after its bytes landed
+    // (dstorage.rs, `kernel_will_write` after `write_title`); a write-back then would land over
+    // them. 0058feec did, audit docs/xuma/c8-store-audit.md: reverted. `kernel_writing`, called
+    // before the kernel writes, synchronises.)
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let mut g = guards_timed();
-        let opened = open(&mut g, at, at.saturating_add(len));
+        let opened = with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len)));
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -1843,7 +1846,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
-        open(&mut g, at, at.saturating_add(len));
+        with_origin(origin::KERNEL, || open(&mut g, at, at.saturating_add(len)));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -1941,7 +1944,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
         if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+            with_origin(origin::EXACT, || open(&mut g, at, end));
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -1971,7 +1974,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    unguard(&mut g, &blocks);
+    with_origin(origin::MAPPING, || unguard(&mut g, &blocks));
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -1991,9 +1994,9 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         g.clean.remove(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
-    open(&mut g, at, at.saturating_add(len));
+    with_origin(origin::MAPPING, || open(&mut g, at, at.saturating_add(len)));
     for other in others {
-        open(&mut g, other, other + BLOCK);
+        with_origin(origin::MAPPING, || open(&mut g, other, other + BLOCK));
         if CHANGING.get().0 {
             CHANGING.set((true, true));
             g.changing.push((other / BLOCK, other / BLOCK + 1));
@@ -2189,7 +2192,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // registry learns from the ledger's transitions, at this address only. Until 2026-12-06 it
     // was also sent as an exact write, which reached every other view of the pages and filled
     // GPU-written copies there again from title memory: audit P1-3, contract C8.1.)
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    with_origin(origin::MAPPING, || open(&mut title_memory_changed(at, len), at, at.saturating_add(len)));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -2258,7 +2261,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
-    open(&mut g, at, end * BLOCK);
+    with_origin(origin::MAPPING, || open(&mut g, at, end * BLOCK));
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
@@ -2320,6 +2323,7 @@ mod live;
 mod c8trace;
 use live::{live_note, live_reopen};
 pub(crate) use live::{live_arm_now, live_guard, live_take_written, sync_early};
+use live::{origin, with_origin};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
@@ -2392,7 +2396,7 @@ pub(crate) fn install() {
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
             let mut g = guards();
-            let opened = open(&mut g, at, at + 1);
+            let opened = with_origin(origin::FAULT, || open(&mut g, at, at + 1));
             if opened != 0 {
                 g.opened(block);
                 live::fault_opened(drop(g));
@@ -2505,7 +2509,7 @@ mod tests {
         title_memory_remapped(other, BLOCK);
         title_memory_unmapping(other, BLOCK);
         let noted = live_take_written();
-        assert!(noted.iter().all(|&(s, e)| e <= other || s >= other + BLOCK), "a mapping change was noted as a write: {noted:x?}");
+        assert!(noted.iter().all(|&(s, e, _)| e <= other || s >= other + BLOCK), "a mapping change was noted as a write: {noted:x?}");
         assert_eq!(version(made), Some(0), "a mapping change was reported to the registry as a write");
         writing(other + 16, 32);
         title_memory_written(other + 16, 32, false);
@@ -2573,8 +2577,8 @@ mod tests {
         drop(remapping);
         let noted = live_take_written();
         assert!(guarded(other, other + BLOCK), "a guard that was put off is not up after the next batch");
-        assert!(noted.iter().any(|&(s, e)| s <= other && other + BLOCK <= e), "a block whose first guarding was put off was not told as written: {noted:x?}");
-        assert!(!noted.iter().any(|&(s, e)| s <= p && p + BLOCK <= e), "a block guarded at once was told as written: {noted:x?}");
+        assert!(noted.iter().any(|&(s, e, _)| s <= other && other + BLOCK <= e), "a block whose first guarding was put off was not told as written: {noted:x?}");
+        assert!(!noted.iter().any(|&(s, e, _)| s <= p && p + BLOCK <= e), "a block guarded at once was told as written: {noted:x?}");
         live_guard(&[(p as u64, 2 * BLOCK as u64 | 1 << 63)]);
         title_memory_freed(p, 2 * BLOCK);
         // SAFETY: allocated above.

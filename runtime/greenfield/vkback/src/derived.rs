@@ -262,13 +262,18 @@ impl crate::VulkanBackend {
         // (C8 trace) The page the reported block shows and every address that shows it (aliases).
         let page = umem::ledger::lock().shown_at(at.0 & !(umem::ledger::PAGE - 1)).map(|(n, p)| format!("page {n} gen {} views {:x?}", p.r#gen, p.views)).unwrap_or_else(|| "no page in the ledger".into());
         let since = self.texw.ahead_since.get(&id).copied();
+        let origin = self.write_origin.get(&(at.0 >> 16)).copied().map_or_else(|| "origin unknown".to_string(), |o| {
+            let names = ["fault", "kernel", "reopen", "mapping", "beside", "put off", "uncovered", "other view", "other", "exact"];
+            let n: Vec<&str> = names.iter().enumerate().filter(|(i, _)| o & (1 << i) != 0).map(|(_, n)| *n).collect();
+            format!("noted by: {}", n.join("+"))
+        });
         let order = match since {
             Some(a) if stream < a => format!("the store (stream {stream}) came before the GPU write that put the copy ahead (stream {a})"),
             Some(a) => format!("the store (stream {stream}) came after the GPU write that put the copy ahead (stream {a}): a missed synchronisation"),
             None => "when the copy became ahead is not known".to_string(),
         };
         self.fail("derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)", || {
-            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; reported range {:#x}+{:#x}: {})", title.0, title.1, at.0, at.1, if own { "wholly inside the texture's own bytes" } else { "reaches outside the texture: a neighbour in the block may be what was written" }) + "; " + &order + "; " + &page
+            format!("texture {id:#x} {what} at {:#x}+{:#x}, frame {frame}, event {seq} (reported at stream {stream}; {reports} reports on this texture so far; reported range {:#x}+{:#x}: {})", title.0, title.1, at.0, at.1, if own { "wholly inside the texture's own bytes" } else { "reaches outside the texture: a neighbour in the block may be what was written" }) + "; " + &order + "; " + &page + "; " + &origin
         });
     }
 

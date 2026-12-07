@@ -7,9 +7,10 @@
 #   DONE      PLAY_SECONDS of play (from the first "fps," line) passed: the process is stopped
 #   MARKED    MARKER_SECONDS after the first err.log line matching MARKER_REGEX: the process is stopped
 #             (lead 2026-12-06: one minute of the static boat scene is enough; default marker is
-#             the boat scene's first wave-simulation bind, d894b34b, and 60 s)
+#             the boat scene's first wave-simulation bind, d894b34b, and 240 s: the bind comes at the
+#             chapter card, before the fast cut scenes; 60 s stopped in them, lead 2026-12-07)
 # Before the game starts (pipeline precompile) only GONE applies.
-D=$1; PLAY=${2:-1200}; MARK=${3:-"first bind.*hash=d894b34b"}; MARK_S=${4:-60}; marked=0
+D=$1; PLAY=${2:-1200}; MARK=${3:-"first bind.*hash=d894b34b"}; MARK_S=${4:-240}; marked=0
 started=0; t0=0; last=-1; still=0
 while true; do
   sleep 10

@@ -67,8 +67,23 @@ impl VulkanBackend {
     /// this position, is told at the next `derived_reach`. Until 2026-12-06 the texture watch
     /// matched these itself against indexes of its own and dropped those over GPU-written copies.
     pub fn title_written(&mut self, ranges: &[(u64, u64)]) {
-        self.gap_reports(ranges);
-        for &(addr, len) in ranges {
+        // (The top 16 bits of each address: why the PE side noted the range, boxon-gpu-vk
+        // watch/live.rs `origin`; kept per block for the C8 error, `derived_store_conflict`.)
+        let ranges: Vec<(u64, u64)> = ranges.iter().map(|&(a, l)| {
+            let o = (a >> 48) as u16;
+            let a = a & ((1 << 48) - 1);
+            if self.write_origin.len() > 1 << 16 {
+                self.write_origin.clear();
+            }
+            let mut b = a >> 16;
+            while b < (a + l).div_ceil(1 << 16) {
+                self.write_origin.insert(b, o);
+                b += 1;
+            }
+            (a, l)
+        }).collect();
+        self.gap_reports(&ranges);
+        for &(addr, len) in &ranges {
             umem::derived::wrote_at(addr, len, self.cur_seq, None, umem::derived::Writer::TitlePage);
         }
     }

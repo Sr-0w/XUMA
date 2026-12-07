@@ -1,6 +1,10 @@
 # Vulkan backend: state (read first after a compaction)
 
-**2026-12-07 morning (latest): E3 S0-S6 done; overruns 0 since vk211** (closure.md "E3 steps").
+**2026-12-07 (latest): C8 coherence redesign under way** (PLAN.md "C8 CPU-store coherence":
+checklist, invariants, evidence; audit c8-store-audit.md). Step 1 (origin masks) and step 2's fix
+(no sync in `writing()`) are in the tree; the RT token attempt was reverted (vk217 device lost).
+
+**2026-12-07 morning: E3 S0-S6 done; overruns 0 since vk211** (closure.md "E3 steps").
 * S2 (tables and run ring in host memory, no GPU cost), S3 (arena classes as a preference), S5
   (in-place linear shapes), S6 (pass A v1 homes, devheap, pins, GTT spill deleted), DS-0 by page.
 * S7 (STRICT) blocked by two rule-32 classes, 16 a run each, both analysed in closure.md:

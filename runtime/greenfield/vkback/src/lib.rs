@@ -653,6 +653,8 @@ pub struct VulkanBackend {
     pub tex_in_place: u64,
     /// Of those, with levels, layers or depth (E3 S5).
     pub in_place_shapes: u64,
+    /// Why the PE side noted each 64 KiB block written last (C8 diagnosis; refresh.rs).
+    pub(crate) write_origin: HashMap<u64, u16>,
     /// The pipeline cache (saved under ~/.cache/boxon/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
     pcache: vk::PipelineCache,
@@ -1053,6 +1055,7 @@ impl VulkanBackend {
                 linear_inplace: crate::envc!("VKB_LINEAR_INPLACE").map_or(true, |v| v != "0"),
                 tex_in_place: 0,
                 in_place_shapes: 0,
+                write_origin: HashMap::default(),
                 pcache: vk::PipelineCache::null(),
                 pcache_path: None,
                 pcache_off: None,

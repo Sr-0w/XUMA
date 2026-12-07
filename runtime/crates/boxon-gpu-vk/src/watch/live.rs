@@ -187,9 +187,38 @@ static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
 /// as one that waited for [`LIVE`] did. (DirectStorage's workers waited 0.3-0.45 ms a request for
 /// [`LIVE`] during streaming, dstor m3; the A/B switch `BOXON_LIVE_NOTE_SPLIT` was removed in the
 /// merge, rule 28: live wait 132 -> 0 us a request, kept under rule 26, dstorage.md.)
-static LIVE_WRITTEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static LIVE_WRITTEN: Mutex<Vec<(usize, usize, u16)>> = Mutex::new(Vec::new());
 
-fn live_written() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+/// Why a block was noted written (closure C8, audit c8-store-audit.md: the decisive measurement):
+/// a bit mask carried in the top 16 bits of each `WRITTEN` address (addresses fit in 48 bits).
+pub(crate) mod origin {
+    pub(crate) const FAULT: u16 = 1;
+    pub(crate) const KERNEL: u16 = 2;
+    pub(crate) const REOPEN: u16 = 4;
+    pub(crate) const MAPPING: u16 = 8;
+    pub(crate) const BESIDE: u16 = 16;
+    pub(crate) const PUT_OFF: u16 = 32;
+    pub(crate) const UNCOVERED: u16 = 64;
+    pub(crate) const OTHER_VIEW: u16 = 128;
+    pub(crate) const OTHER: u16 = 256;
+    /// An exact write of our own (DirectStorage, HLE) reported by `title_memory_written`.
+    pub(crate) const EXACT: u16 = 512;
+}
+
+std::thread_local! {
+    /// The origin `live_note` gives the blocks opened on this thread now.
+    static ORIGIN: std::cell::Cell<u16> = const { std::cell::Cell::new(origin::OTHER) };
+}
+
+/// Runs `f` with the blocks it notes written given origin `o`.
+pub(crate) fn with_origin<R>(o: u16, f: impl FnOnce() -> R) -> R {
+    let before = ORIGIN.with(|c| c.replace(o));
+    let r = f();
+    ORIGIN.with(|c| c.set(before));
+    r
+}
+
+fn live_written() -> std::sync::MutexGuard<'static, Vec<(usize, usize, u16)>> {
     LIVE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -214,7 +243,8 @@ pub(super) fn live_note(at: usize, len: usize) {
     if len == 0 || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    live_written().push((at, at.saturating_add(len)));
+    let o = ORIGIN.with(std::cell::Cell::get);
+    live_written().push((at, at.saturating_add(len), o));
 }
 
 /// A write fault at `at` in a block vkback has guarded that the guards no longer hold as
@@ -237,7 +267,7 @@ pub(super) fn live_reopen(at: usize) -> bool {
     // SAFETY: a block of title memory we may have made read-only.
     let ok = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
     if ok {
-        live_written().push((block * BLOCK, (block + 1) * BLOCK));
+        live_written().push((block * BLOCK, (block + 1) * BLOCK, origin::REOPEN));
     }
     ok
 }
@@ -425,7 +455,7 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     }
     if reading.is_some() {
         let uncovered = live_protect(&mut g, &mut l.covers, fresh.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
     } else {
         l.fresh_put_off.extend(fresh.iter().copied());
         l.rearm.extend(fresh);
@@ -450,7 +480,7 @@ pub(crate) extern "C" fn live_arm_now(pairs: *const u64, n: usize) {
 
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
 /// again first: a write after this faults anew and goes with a later batch.
-pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
+pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return vec![];
     }
@@ -462,11 +492,14 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
         return vec![];
     }
     w.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = vec![];
-    for (s, e) in w {
+    let mut merged: Vec<(usize, usize, u16)> = vec![];
+    for (s, e, o) in w {
         match merged.last_mut() {
-            Some(m) if s <= m.1 => m.1 = m.1.max(e),
-            _ => merged.push((s, e)),
+            Some(m) if s <= m.1 => {
+                m.1 = m.1.max(e);
+                m.2 |= o;
+            }
+            _ => merged.push((s, e, o)),
         }
     }
     let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
@@ -474,10 +507,10 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
     // under way), and told as written once, since nothing saw a store into them until now.
     if reading.is_some() {
         let put_off = std::mem::take(&mut l.fresh_put_off);
-        merged.extend(put_off.into_iter().filter(|b| l.blocks.contains_key(b)).map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+        merged.extend(put_off.into_iter().filter(|b| l.blocks.contains_key(b)).map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF)));
     }
     let mut through_other_views = vec![];
-    for &(s, e) in &merged {
+    for &(s, e, o) in &merged {
         want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
         // Written through another view of a vkback block's pages (the Bink planes: the title writes
         // them at title-0x600000000, b8): that block's bytes changed, and the view that was
@@ -485,7 +518,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
         // refresh of the texture does (`protect` -> `cover`).
         for (_, &b) in l.covers.range(s / BLOCK..e.div_ceil(BLOCK)) {
             if l.blocks.contains_key(&b) && want.insert(b) {
-                through_other_views.push((b * BLOCK, (b + 1) * BLOCK));
+                through_other_views.push((b * BLOCK, (b + 1) * BLOCK, o | origin::OTHER_VIEW));
             }
         }
     }
@@ -497,7 +530,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize)> {
         #[cfg(feature = "vklive")]
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
-        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK)));
+        live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
     } else {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;

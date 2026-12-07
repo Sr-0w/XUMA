@@ -416,8 +416,9 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
     head.push(WRITTEN);
     head.extend_from_slice(&seq);
     head.extend_from_slice(&((written.len() * 16) as u32).to_le_bytes());
-    for (s, e) in written {
-        head.extend_from_slice(&(s as u64).to_le_bytes());
+    for (s, e, o) in written {
+        // (Addresses fit in 48 bits: the top 16 carry why the range was noted, `watch::live::origin`.)
+        head.extend_from_slice(&(s as u64 | u64::from(o) << 48).to_le_bytes());
         head.extend_from_slice(&((e - s) as u64).to_le_bytes());
     }
     b.splice(0..0, head);
@@ -517,8 +518,17 @@ pub(crate) fn overlay_sync() {
 pub(crate) const SYNC: u8 = 11;
 
 /// Synchronisations before a CPU store, since the start: made, the time the storing threads
-/// waited (ns), and those not made because the thread was already inside one.
-pub(crate) static SYNCS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// waited (ns), those not made on a thread the renderer waits on, and those not made because the
+/// thread was already inside one (each refusal said at each power of two: C8 audit, "none refused"
+/// must be verified, not assumed).
+pub(crate) static SYNCS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn refused(i: usize, why: &'static str, at: usize, len: usize) {
+    let n = SYNCS[i].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(n, why, at = format_args!("{at:#x}"), len, "synchronisation before a CPU store refused");
+    }
+}
 
 /// Synchronisation on CPU access (docs/xuma/cpu-access-sync.md): this thread is about to store
 /// into title memory `[at, at + len)`, which texture copies the GPU writes are made from. A `SYNC`
@@ -534,11 +544,11 @@ pub(crate) fn sync_access(at: usize, len: usize) -> bool {
     let Some(c) = client() else { return false };
     // A thread the renderer waits on never waits for the renderer.
     if umem::runtime_thread::is() {
-        SYNCS[2].fetch_add(1, Relaxed);
+        refused(2, "a thread the renderer waits on", at, len);
         return false;
     }
     if INSIDE.with(|i| i.replace(true)) {
-        SYNCS[2].fetch_add(1, Relaxed);
+        refused(3, "the thread is inside a synchronisation already", at, len);
         return false;
     }
     static TOKEN: AtomicU64 = AtomicU64::new(0);
