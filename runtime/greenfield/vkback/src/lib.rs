@@ -2534,6 +2534,7 @@ impl Backend for VulkanBackend {
     fn tick(&mut self, seq: u64) {
         // The Execute's own tick is the largest so far: the lists it runs were recorded earlier.
         self.cur_seq = self.cur_seq.max(seq);
+        self.texw.stream = self.cur_seq;
     }
 
     fn create_object(&mut self, obj: &Object) {

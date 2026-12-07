@@ -74,6 +74,11 @@ pub struct TexWatch {
     /// title memory is at least as new for every byte, so any reported write of it, exact or by
     /// guard block, is brought into the copy by a fill without undoing anything.
     pub gpu_ahead: std::collections::HashSet<u64>,
+    /// The stream position (event) at which each copy of `gpu_ahead` became ahead: a store reported
+    /// at an earlier position came before the GPU write on the console's order (C8 class, pass C).
+    pub ahead_since: std::collections::HashMap<u64, u64>,
+    /// The renderer's stream position now (set at each event).
+    pub stream: u64,
     /// Copies the lists recorded since the last submission wrote: a fill recorded now goes ahead
     /// of those lists on the queue, so it does not make the copy equal to title memory.
     pub gpu_wrote_batch: std::collections::HashSet<u64>,
@@ -238,6 +243,7 @@ impl TexWatch {
         let Some(title) = self.of.remove(&id) else { return };
         self.dirty.remove(&id);
         self.gpu_ahead.remove(&id);
+        self.ahead_since.remove(&id);
         self.gpu_wrote_batch.remove(&id);
         self.unordered_unhooked.remove(&id);
         self.unordered_named.remove(&id);
@@ -275,7 +281,9 @@ impl TexWatch {
     /// the copy is ahead of its title memory.
     pub fn gpu_writes(&mut self, id: u64) {
         if self.of.contains_key(&id) {
-            self.gpu_ahead.insert(id);
+            if self.gpu_ahead.insert(id) {
+                self.ahead_since.insert(id, self.stream);
+            }
             self.gpu_wrote_batch.insert(id);
             self.sync_on_store(id);
         }
@@ -287,6 +295,7 @@ impl TexWatch {
     pub fn synced_by_fill(&mut self, id: u64) {
         if !self.gpu_wrote_batch.contains(&id) {
             self.gpu_ahead.remove(&id);
+            self.ahead_since.remove(&id);
         }
     }
 
@@ -294,6 +303,7 @@ impl TexWatch {
     /// recorded: title memory is what the copy holds from that point of the queue on.
     pub fn synced_by_write_back(&mut self, id: u64) {
         self.gpu_ahead.remove(&id);
+        self.ahead_since.remove(&id);
         self.gpu_wrote_batch.remove(&id);
     }
 
@@ -309,7 +319,11 @@ impl TexWatch {
     pub fn submitted(&mut self) {
         self.gpu_wrote_batch.clear();
         if !self.unordered_named.is_empty() {
-            self.gpu_ahead.extend(self.unordered_named.iter().copied());
+            for &id in &self.unordered_named {
+                if self.gpu_ahead.insert(id) {
+                    self.ahead_since.insert(id, self.stream);
+                }
+            }
         }
     }
 
