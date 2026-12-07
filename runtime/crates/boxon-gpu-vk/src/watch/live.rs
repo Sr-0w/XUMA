@@ -55,13 +55,34 @@ static SYNCED: Bits = Bits::new();
 /// ahead; it never changes a result.
 static SYNC_EARLY: Bits = Bits::new();
 
-/// The PE side records a GPU write into texture memory `[at, at + len)` (see [`SYNC_EARLY`]).
-pub(crate) fn sync_early(at: usize, len: usize) {
+/// The stream position of each early mark (its Execute's): cleared only by an acknowledgement of a
+/// later position (`early_acknowledged`), never by a synchronisation alone (C8 step 4).
+static EARLY_AT: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+
+/// The title executes a list that writes texture memory `[at, at + len)` on the GPU, at stream
+/// position `position` (see [`SYNC_EARLY`]).
+pub(crate) fn sync_early(at: usize, len: usize, position: u64) {
     if len == 0 {
         return;
     }
+    let mut e = EARLY_AT.lock().unwrap_or_else(|e| e.into_inner());
     for b in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+        let p = e.entry(b).or_insert(0);
+        *p = (*p).max(position);
         SYNC_EARLY.set(b);
+    }
+}
+
+/// The renderer answered a synchronisation sent at stream position `position`: it handled every
+/// Execute before it and published its own marks for the copies they write (vkback live.rs
+/// answers after `TexWatch::publish`). Early marks of Executes before that position are covered and
+/// go; later ones stay.
+pub(crate) fn early_acknowledged(position: u64) {
+    let mut e = EARLY_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let done: Vec<usize> = e.iter().filter(|&(_, &p)| p < position).map(|(&b, _)| b).collect();
+    for b in done {
+        e.remove(&b);
+        SYNC_EARLY.clear(b);
     }
 }
 
@@ -85,17 +106,10 @@ fn same_page(block: usize) -> Vec<usize> {
     v
 }
 
-/// Whether the page `block` shows carries an early mark through any of its views; the
-/// synchronisation about to be made takes them.
+/// Whether the page `block` shows carries an early mark through any of its views (they stay
+/// until the renderer acknowledges a later position: `early_acknowledged`).
 fn take_early(block: usize) -> bool {
-    let mut early = false;
-    for b in same_page(block) {
-        if SYNC_EARLY.any(b, b + 1) {
-            SYNC_EARLY.clear(b);
-            early = true;
-        }
-    }
-    early
+    same_page(block).into_iter().any(|b| SYNC_EARLY.any(b, b + 1))
 }
 
 /// Whether the page `block` shows is memory a GPU-written copy is made from, through any view.

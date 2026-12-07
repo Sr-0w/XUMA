@@ -531,6 +531,9 @@ impl Live {
             self.be.tick(e.seq);
             if let Some((addr, len, token)) = crate::cpusync::parse(e.payload) {
                 let serial = self.be.sync_cpu_access(&[(addr, len)]);
+                // C8 step 4: the marks this position's GPU writes asked for are at the PE side before
+                // the answer, which acknowledges the position (boxon-gpu-vk `early_acknowledged`).
+                self.be.texw.publish();
                 crate::cpusync::done(token, serial);
             }
             return;

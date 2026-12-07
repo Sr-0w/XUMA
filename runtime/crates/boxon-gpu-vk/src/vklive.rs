@@ -559,12 +559,17 @@ pub(crate) fn sync_access(at: usize, len: usize) -> bool {
     payload[8..16].copy_from_slice(&(len as u64).to_le_bytes());
     payload[16..].copy_from_slice(&token.to_le_bytes());
     // In the stream's order, and with the unix side before this thread waits.
+    let position = crate::record::stream_position();
     crate::record::sync_event(&payload);
     let mut call = Call::default();
     call.a[0] = token;
     // SAFETY: as in `send`.
     let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_SYNC, (&raw mut call).cast()) };
     INSIDE.with(|i| i.set(false));
+    if st == 0 && call.ret == 0 {
+        // The renderer passed every Execute before this event and published its marks (C8 step 4).
+        crate::watch::early_acknowledged(position);
+    }
     let n = SYNCS[0].fetch_add(1, Relaxed) + 1;
     let ns = SYNCS[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed) + began.elapsed().as_nanos() as u64;
     if n.is_power_of_two() && n >= 64 {

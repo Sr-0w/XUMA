@@ -188,6 +188,11 @@ that origin.
 
 C8 open item (every run, ~50 a run): "a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)": the title's CPU stores into memory whose GPU-written copy is ahead; loud; the merge of such stores (cpusync, step 3) does not cover these cases: to classify (which textures) and resolve in pass C.
 
+Seen again (lead, 2026-12-07): the indoor RT/shadow flicker (vk191-vk193; absent from vk200 on,
+after C9-10) in vk223's prison scene (e4d67001: C8 synchronisation by page through every view,
+about_to_write before DirectStorage's writes). Not seen by the lead in vk221/vk222. Recorded, not
+chased during C8 (closure rule); if it recurs with these changes, one A/B run isolates them.
+
 Pass E open item (from C9-7): bottom levels whose bytes the title relocates into other physical pages at
 the same address (vk204 diagnostic: the address shows other pages) have no host structure there
 (audit P2-H, relocation by copy): rule-32, kept loud.

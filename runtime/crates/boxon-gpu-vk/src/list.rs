@@ -272,6 +272,7 @@ pub(crate) extern "system" fn close(this: This) -> HRESULT {
 pub(crate) extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::ListReset, this, allocator, pipeline);
+    list_writes_reset(this);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -324,7 +325,7 @@ pub(crate) extern "system" fn copy_buffer_region(
 pub(crate) extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::CopyResource, this, dst, src);
-    gpu_writes_texture(dst);
+    gpu_writes_texture(this, dst);
     let _ = (dst, src);
     changed(this);
 }
@@ -334,15 +335,44 @@ pub(crate) extern "system" fn copy_resource_x(this: This, dst: This, src: This, 
     crate::record::call!(crate::record::Entry::CopyResourceX, this, dst, src, _flags);
     copy_resource(this, dst, src);
 }
-/// Contract C8.7 (cpu-access-sync.md): the list being recorded writes texture `dst` on the GPU;
-/// a store of the title's into its memory is synchronised from now on, before the renderer, which
-/// runs behind, has recorded the write (`watch::sync_early`).
-fn gpu_writes_texture(dst: This) {
+/// C8 step 4: the textures each title list writes on the GPU (copies, resolves), as recorded;
+/// marked for synchronisation when the list is executed (`lists_executed`), the position at which
+/// the GPU write happens on the console, and cleared at the list's reset.
+#[cfg(windows)]
+static LIST_WRITES: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(usize, usize)>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The list `this` being recorded writes texture `dst` on the GPU.
+fn gpu_writes_texture(this: This, dst: This) {
     #[cfg(windows)]
-    if let Some((at, len)) = crate::resource::texture_range(dst) {
-        crate::watch::sync_early(at, len);
+    if let Some(range) = crate::resource::texture_range(dst) {
+        LIST_WRITES.lock().unwrap_or_else(|e| e.into_inner()).entry(this as usize).or_default().push(range);
     }
-    let _ = dst;
+    let _ = (this, dst);
+}
+
+/// The title's ExecuteCommandLists of `lists`: the textures they write are marked for
+/// synchronisation from this position of the stream (`watch::sync_early`) until the renderer has
+/// acknowledged a later one (a store before the renderer reaches this Execute and marks the copies
+/// itself is synchronised; vk223: early marks taken by the first synchronisation left that gap).
+pub(crate) fn lists_executed(lists: &[This]) {
+    #[cfg(windows)]
+    {
+        let w = LIST_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let at = crate::record::stream_position();
+        for l in lists {
+            for &(a, n) in w.get(&(*l as usize)).into_iter().flatten() {
+                crate::watch::sync_early(a, n, at);
+            }
+        }
+    }
+    let _ = lists;
+}
+
+/// A list's recording starts again: what it wrote before is no longer its work.
+fn list_writes_reset(this: This) {
+    #[cfg(windows)]
+    LIST_WRITES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
+    let _ = this;
 }
 
 /// A copy location as titles pass it, laid out as the host's: a resource,
@@ -370,7 +400,7 @@ pub(crate) extern "system" fn copy_texture_region(
     crate::record::call!(crate::record::Entry::CopyTextureRegion, this, crate::record::Bytes::of(dst, 1), x, y, z, crate::record::Bytes::of(src, 1), crate::record::Bytes::of(source_box, 1));
     // SAFETY: the title's copy location (null tolerated); a subresource names a texture.
     if let Some(d) = unsafe { dst.as_ref() }.filter(|d| d.kind == 0) {
-        gpu_writes_texture(d.resource);
+        gpu_writes_texture(this, d.resource);
     }
     let _ = (dst, x, y, z, src, source_box);
     changed(this);
@@ -402,7 +432,7 @@ pub(crate) extern "system" fn resolve(
 ) {
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::Resolve, this, dst, dst_sub, src, src_sub, format);
-    gpu_writes_texture(dst);
+    gpu_writes_texture(this, dst);
     let _ = (dst, dst_sub, src, src_sub, format);
     changed(this);
 }

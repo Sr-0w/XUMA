@@ -2349,7 +2349,7 @@ use umemranges::{umem_has, umem_overlaps};
 mod live;
 mod c8trace;
 use live::{live_note, live_reopen};
-pub(crate) use live::{live_arm_now, live_guard, live_take_written, sync_early};
+pub(crate) use live::{early_acknowledged, live_arm_now, live_guard, live_take_written, sync_early};
 use live::{origin, with_origin};
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -2573,16 +2573,19 @@ mod tests {
     /// renderer, behind it, asks for its own marks; the first store there is synchronised and the
     /// early mark goes with it (the next recorded write marks again).
     #[test]
-    fn a_recorded_gpu_write_marks_its_blocks_until_a_store_is_synchronised() {
+    fn an_executed_gpu_write_marks_its_blocks_until_a_later_position_is_acknowledged() {
+        let _serial = super::live_serial();
         // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
         let base = (1usize << 41) + 96 * BLOCK;
-        sync_early(base + 10, BLOCK);
+        sync_early(base + 10, BLOCK, 1000);
         assert!(live::sync_early_marked(base / BLOCK) && live::sync_early_marked(base / BLOCK + 1) && !live::sync_early_marked(base / BLOCK + 2));
-        // (The synchronisation needs the renderer; the mark's taking is what is checked.)
         assert!(live::take_early_for_test(base / BLOCK), "a store into a marked block is synchronised");
-        assert!(!live::sync_early_marked(base / BLOCK), "the synchronisation took the early mark");
-        assert!(!live::take_early_for_test(base / BLOCK), "the next store is not, until a write marks again");
-        assert!(live::sync_early_marked(base / BLOCK + 1), "a block not stored into keeps its mark");
+        assert!(live::sync_early_marked(base / BLOCK), "a synchronisation alone took the early mark (C8 step 4: only an acknowledgement does)");
+        // An acknowledgement of a position before the Execute does not clear it (generations).
+        early_acknowledged(1000);
+        assert!(live::sync_early_marked(base / BLOCK), "an older acknowledgement cleared a newer mark");
+        early_acknowledged(1001);
+        assert!(!live::sync_early_marked(base / BLOCK) && !live::sync_early_marked(base / BLOCK + 1), "an acknowledgement of a later position left the mark");
     }
 
     /// Audit P1-5a (docs/xuma/step4.md): guard requests the renderer hands over on its own thread
@@ -3404,9 +3407,10 @@ mod tests {
         assert!(live::page_synced_for_test(two / BLOCK), "the other view of a marked page is not synchronised");
         live_guard(&[(one as u64, BLOCK as u64 | SYNC | UNGUARD)]);
         assert!(!live::page_synced_for_test(two / BLOCK));
-        sync_early(one, BLOCK);
-        assert!(live::take_early_for_test(two / BLOCK), "an early mark on one view is not taken by a write through another");
-        assert!(!live::sync_early_marked(one / BLOCK), "the early mark was not taken from the marked view");
+        sync_early(one, BLOCK, 5);
+        assert!(live::take_early_for_test(two / BLOCK), "an early mark on one view does not synchronise a write through another");
+        early_acknowledged(6);
+        assert!(!live::sync_early_marked(one / BLOCK));
         drop_views(section, &[one, two], BLOCK);
     }
 
