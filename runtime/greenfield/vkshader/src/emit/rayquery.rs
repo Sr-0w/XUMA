@@ -1095,6 +1095,13 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
         };
 
         if why {
+            let cb_kind = query.callback.as_ref().map(|cb| match &cb.kind {
+                CallbackKind::Blocks { blocks, .. } => format!("blocks{}", blocks.len()),
+                CallbackKind::Inline { .. } => "inline".to_string(),
+            });
+            let live: Vec<LiveOutKind> = query.live_outs.iter().map(|l| l.1).collect();
+            let attrs: Vec<AttrKind> = fin.attr_loads.iter().map(|a| a.1.kind).collect();
+            eprintln!("HWRT-SHAPE {tag} Q{qidx}: cb={cb_kind:?} acc={} live={live:?} attrs={attrs:?}", query.accumulators.len());
             eprintln!(
                 "HWRT-LIFT {tag} Q{qidx}: header=B{} latch=B{} exit=B{} tlas={:?} flags={:#x} mask={:?} active={} cb={} live_outs={} attrs={} dead={}",
                 query.header,
