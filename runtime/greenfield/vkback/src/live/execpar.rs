@@ -251,6 +251,11 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
         // entry's (virtual index).
         if skip && off < fbytes && (off & 31) == 0 {
             if let Some(e) = crate::direct_entry(r.words) {
+                // The title slot's view address must be the entry's (live/slots.rs sets it on the
+                // serial path): a list that would change it is not all hits.
+                if snap.be.view_addr.get_shared(r.addr) != snap.be.view_addr.get_shared(crate::VIRT_SLOTS + u64::from(e) * 32) || snap.be.slot_holds((off >> 5) as u32) {
+                    return SlotPre::HasMissOrSlow;
+                }
                 match be_idx_hit_for_stage1(snap.be, crate::VIEWS_AT + e) {
                     Some(Some(_)) => has_exact = true,
                     Some(None) => {}
@@ -694,7 +699,7 @@ impl Live {
 
         let calls = cl.calls.as_slice();
         if !cl.slot_calls.is_empty() {
-            if let Some(&(s, e)) = self.be.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
+            if let Some((s, e)) = self.be.largest_title_view_heap() {
                 self.slot_cache.set_fast_range(s, e);
             }
         }

@@ -915,6 +915,10 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
         let now = std::time::Instant::now();
         let reached = unsafe { dev.get_semaphore_counter_value(timeline) }.unwrap_or(next).max(next);
         vkback::lat::ev("reached", reached, next);
+        // C9.4 (vkback slotstable.rs): the records the completed submissions' calls read are
+        // compared with title memory before the title can learn of the completion (`f.done`
+        // moves the fences behind it).
+        vkback::slotstable::completed(reached);
         let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
         while let Some(&(s, at)) = f.submits.front() {
             if s > reached {

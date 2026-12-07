@@ -397,4 +397,14 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     if let Some(got) = run_vulkan(&shader, &views) {
         assert_eq!(got[..2], [0, 2], "vulkan");
     }
+    // Pass B (direct descriptors): the shader reads the slot's record first. No record lies at
+    // the slot (title memory holds zeros there), so it reads the same view at the same twin.
+    super::shader::DIRECT_DESC_HERE.set(Some(true));
+    let direct = both(|| build(&words, (4, 0)).expect("translates in direct mode"));
+    super::shader::DIRECT_DESC_HERE.set(None);
+    let reads_records = |s: &HostShader| s.user_data.iter().any(|u| u.root == RootType::Other(super::shader::USER_HEAP_BASE));
+    assert!(reads_records(&direct.d3d12) && !reads_records(&shader.d3d12), "only a direct translation reads the slot's record");
+    if let Some(got) = run_vulkan(&direct, &views) {
+        assert_eq!(got[..2], [0, 2], "vulkan, direct");
+    }
 }

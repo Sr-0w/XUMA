@@ -62,6 +62,8 @@ struct Block {
     free: BTreeMap<u64, u64>,
     /// The same ranges' lengths, counted: the largest free range without a scan.
     sizes: BTreeMap<u64, u32>,
+    /// Pieces taken from it and not given back (`Arena::block_pieces`).
+    pieces: u32,
 }
 
 impl Block {
@@ -113,6 +115,8 @@ pub struct Arena {
     pending: Vec<u32>,
     /// Last time a block of each memory type was allocated or adopted (for burst 2-spare pre-warming).
     last_new_block: std::collections::HashMap<u32, std::time::Instant>,
+    /// Pieces given back since the start (`frees`).
+    frees: u64,
 }
 
 /// Blocks made ahead on thread `vkback-arena` (2026-11-29): a 256 MiB vkAllocateMemory took
@@ -380,7 +384,11 @@ impl Arena {
     fn fit(&mut self, ty: u32, class: Class, req: vk::MemoryRequirements) -> Option<(vk::DeviceMemory, u64, Piece)> {
         // (A block whose largest free range is shorter than the piece is passed: the first fit
         // would scan all its ranges for nothing.)
-        let take = |i: usize, b: &mut Block| take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment).map(|off| (b.memory, off, (i, off, req.size)));
+        let take = |i: usize, b: &mut Block| {
+            let off = take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment)?;
+            b.pieces += 1;
+            Some((b.memory, off, (i, off, req.size)))
+        };
         for (i, b) in self.blocks.iter_mut().enumerate() {
             if b.live() && b.ty == ty && b.class == class && !b.empty() && b.largest() >= req.size {
                 if let Some(got) = take(i, b) {
@@ -442,7 +450,7 @@ impl Arena {
         self.last_new_block.insert(ty, std::time::Instant::now());
         let mut free = BTreeMap::new();
         free.insert(0, block());
-        let b = Block { memory, ty, class: Class::Copy, free, sizes: BTreeMap::from([(block(), 1)]) };
+        let b = Block { memory, ty, class: Class::Copy, free, sizes: BTreeMap::from([(block(), 1)]), pieces: 0 };
         if let Some(slot) = self.blocks.iter_mut().find(|b| b.memory == vk::DeviceMemory::null()) {
             *slot = b;
         } else {
@@ -472,7 +480,29 @@ impl Arena {
     pub fn free(&mut self, p: Piece) {
         if let Some(b) = self.blocks.get_mut(p.0).filter(|b| b.memory != vk::DeviceMemory::null()) {
             give_counted(&mut b.free, &mut Some(&mut b.sizes), p.1, p.2);
+            match b.pieces.checked_sub(1) {
+                Some(n) => b.pieces = n,
+                None => {
+                    umem::loud::invariant("arena: a piece given back to a block that counts none taken", || format!("block {} piece at {:#x}+{:#x}", p.0, p.1, p.2));
+                }
+            }
+            self.frees += 1;
         }
+    }
+
+    /// The pieces taken from block `block` and not given back: images' memory (freed when the
+    /// timeline passed them, `retire`) and RT heap blocks. Kept as they are taken and given, so
+    /// the budget's reclaimer need not count every piece of the arena to know whether a block is
+    /// its candidates' alone (residency.rs `evict_for`; until 2026-12-07 it did, at every present
+    /// with memory short).
+    pub fn block_pieces(&self, block: usize) -> usize {
+        self.blocks.get(block).filter(|b| b.live()).map_or(0, |b| b.pieces as usize)
+    }
+
+    /// Pieces given back since the start: a block may have become its candidates' alone
+    /// (residency.rs `ReserveStamp`).
+    pub fn frees(&self) -> u64 {
+        self.frees
     }
 
     /// Frees excess empty blocks, keeping at most 1 per memory type (or 2 if a block of that type
@@ -866,6 +896,30 @@ mod tests {
         assert_eq!(a.block_class(big.2.0), Some(Class::Copy));
     }
 
+    /// Audit C3: a block's pieces are counted as they are taken and given back, RT heap blocks
+    /// and images alike, so the reclaimer knows a block is its candidates' alone without counting
+    /// every piece of the arena.
+    #[test]
+    fn c3_a_blocks_pieces_are_counted_as_they_are_taken_and_given_back() {
+        use ash::vk::Handle;
+        let mut a = Arena::default();
+        a.push_block(vk::DeviceMemory::from_raw(201), 0);
+        a.push_block(vk::DeviceMemory::from_raw(202), 0);
+        let req = |size: u64| vk::MemoryRequirements { size, alignment: 4096, memory_type_bits: 1 };
+        let p1 = a.fit(0, Class::Copy, req(8192)).expect("a piece").2;
+        let p2 = a.fit(0, Class::Copy, req(4096)).expect("a piece").2;
+        let p3 = a.fit(0, Class::Rt, req(4096)).expect("a piece of another class takes the empty block").2;
+        assert_eq!((p1.0, p2.0), (0, 0));
+        assert_ne!(p3.0, 0);
+        assert_eq!((a.block_pieces(0), a.block_pieces(p3.0), a.frees()), (2, 1, 0));
+        a.free(p1);
+        assert_eq!((a.block_pieces(0), a.frees()), (1, 1));
+        a.free(p2);
+        a.free(p3);
+        assert_eq!((a.block_pieces(0), a.block_pieces(p3.0), a.frees()), (0, 0, 3));
+        assert_eq!(a.block_pieces(7), 0, "no such block");
+    }
+
     #[test]
     fn reclaim_empty_tombstones_preserve_piece_indices_and_keep_one_spare() {
         use ash::vk::Handle;
@@ -882,6 +936,8 @@ mod tests {
         // Allocate a piece out of block 1 (index 1), leaving blocks 0 and 2 empty.
         let off = {
             let b1 = &mut a.blocks[1];
+            // (As `fit` takes one: the range and the block's count of pieces.)
+            b1.pieces += 1;
             take_counted(&mut b1.free, &mut Some(&mut b1.sizes), 4096, 1).unwrap()
         };
         let piece = (1usize, off, 4096u64);

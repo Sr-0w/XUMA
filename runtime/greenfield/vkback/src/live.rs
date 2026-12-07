@@ -432,8 +432,22 @@ impl Live {
                 if let Some(t) = self.be.tm.as_ref() {
                     (self.log)(&format!("vkback live: {}", t.m.fault_report()));
                 }
-                if let Some(r) = crate::crumbs::report() {
-                    (self.log)(&format!("vkback live: {r}"));
+                // Which submission the device stopped in: with no draw or dispatch open
+                // (breadcrumbs below), the fault is in the renderer's own work of a submission
+                // after `completed` (slot update, fills, copies, RT builds).
+                (self.log)(&format!("vkback live: at the loss: last serial submitted {}, last completed {}; direct descriptors {} (skip {}), view heaps {:x?}", self.be.serial, self.be.completed_serial(), crate::direct_desc(), crate::direct_skip(), self.be.view_heaps));
+                if let Some(line) = crate::slotstable::report() {
+                    (self.log)(&line);
+                }
+                match crate::crumbs::report() {
+                    Some(r) => {
+                        (self.log)(&format!("vkback live: {r}"));
+                        // The programs of the open ops, by container hash: what to translate and read offline.
+                        for id in crate::crumbs::open_pipelines().into_iter().take(24) {
+                            (self.log)(&format!("vkback live:   open pipeline {id:#x} = {}", self.be.pipeline_desc(id)));
+                        }
+                    }
+                    None => (self.log)("vkback live: no breadcrumbs (VKB_BREADCRUMB=1 names the draws and dispatches in flight at a loss)"),
                 }
                 self.be.release_after_loss();
             }

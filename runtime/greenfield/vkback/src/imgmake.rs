@@ -429,7 +429,7 @@ impl VulkanBackend {
         let Some(img) = self.images.remove(&id) else { return };
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
-        self.unnamed.remove(&id);
+        self.unnamed_drop(id);
         let views = self.take_views(img.image);
         self.retire_image(img, views, "image dropped as its title pages changed while descriptors show it");
         if self.texw.watched(id) {

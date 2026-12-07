@@ -363,6 +363,20 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
   of `VulkanBackend` (`memory_contracts.rs` rig); in STRICT, at each submission, for every derived
   object an op of the batch uses: no write of its source in the batch's write sets between its read
   and that op (per-batch sets, bounded, no permanent trace).
+* **Check of 4 for records the shaders read themselves (2026-12-08, pass B; vkback
+  `slotstable.rs`).** With direct descriptors (`BOXON_DIRECT_DESC=1`) no host write stands
+  between a slot's record and the GPU: the op reads the record when it executes, later than the
+  title's CPU would expect of the console's GPU. 4 then holds only if the title never rewrites a
+  record that work in flight still reads, and that is checked, not assumed: every slot a list
+  call read through a table is read again from title memory when the timeline reaches the
+  serial its op was submitted with, before the completion is published to the title. In direct
+  mode a record that changed, a slot read with two records in one submission, and a call that
+  reads a record of an older generation of a view-table entry are rule-32 errors; in the slot
+  path the same counts are evidence (`XUMA_C9_EVIDENCE=1`). Not covered: slots picked by a
+  computed index (no call names them; 5's reflection is owed for them). Open, to decide on the
+  first evidence run: 4 calls the call's words "the console's content", but the console's GPU
+  reads the heap at execution, never before the Execute, so a record rewritten between the call
+  and the Execute is read rewritten there too (pass-b.md "The stability check").
 * **Status.** Not implemented. Findings and their place in the plan: remediation.md "C9".
 
 ## Integration tests (game-independent), status
@@ -371,6 +385,7 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
 | layout contract on a translated corpus (`VKB_SPIRV_DIR`) | C7 layout | **done** (catches the vk129 crash class) |
 | driver compile of lifted ray-query programs (`vk-xlcost --only`, `BOXON_HW_RT=1`) | C7 + E | done (offline tool) |
 | CPU write -> GPU read -> CPU read, window and in-place image | C1, C2, C3 | to add |
+| a descriptor record rewritten under work in flight that reads it (direct descriptors) | C9.4 | **done** as a run-time check and unit tests of its entry points (vkback `slotstable.rs`); a rig test in direct mode: to add (the switch is read once per process) |
 | free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); descriptor slots rewritten under a batch in flight: `memory_contracts` `c4_*` (done, step 4); umem pieces: to add |
 | remap under an image/descriptor/structure | C5 | to add |
 | a consumer at the publication step of a mapping call (map, replace, copy, unmap, split; CPU and GPU-only spaces) | C0 publication | **done**: boxon-hle `ledger_publication.rs`, umem `publication.rs` (ledger-publication-audit.md) |

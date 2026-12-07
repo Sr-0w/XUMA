@@ -96,10 +96,34 @@ impl VulkanBackend {
     }
 
     /// Whether a view index has descriptors: a title heap slot, or (pass B, direct descriptors) a
-    /// view-table entry's own index (`VIEWS_AT..RAW_TWIN`, below the raw twins).
+    /// view-table entry's own index (`crate::entry_index`).
     #[inline(always)]
     pub(crate) fn slot_in_arrays(&self, index: u32) -> bool {
-        index < self.cfg.heap_slots || (crate::direct_desc() && (crate::VIEWS_AT..crate::RAW_TWIN).contains(&index))
+        index < self.cfg.heap_slots || (crate::direct_desc() && crate::entry_index(index))
+    }
+
+    /// The largest of the title's view heaps (the slot cache's flat range, live/slots.rs): never
+    /// the view-table entries' virtual range, which `rebuild_view_heaps` adds in direct mode.
+    pub(crate) fn largest_title_view_heap(&self) -> Option<(u64, u64)> {
+        let virt_lo = crate::VIRT_SLOTS - u64::from(crate::VIEWS_AT) * 32;
+        self.view_heaps.iter().copied().filter(|&(s, _)| s != virt_lo).max_by_key(|&(s, e)| e - s)
+    }
+
+    /// Whether the host still keeps something at slot `index` from an earlier write (an image,
+    /// a hook, a buffer view's stride and address, a descriptor that is not null).
+    #[inline(always)]
+    pub(crate) fn slot_holds(&self, index: u32) -> bool {
+        self.image_slots.contains(index) || self.read_hooks.contains(index) || self.buffer_slots.contains(index) || (u64::from(index) < SLOT_STRIDES_COUNT && self.non_null_slots.contains(index))
+    }
+
+    /// Pass B step 2: title slot `index` now holds the record of a view-table entry the shaders
+    /// read at the entry's own index, so the slot is not written; what an earlier record left at
+    /// it is let go (an image it showed stayed "shown" and out of the budget's reach, its twin,
+    /// write-back and exact-copy hooks stayed armed).
+    pub(crate) fn slot_given_to_entry(&mut self, index: u32) {
+        self.slot_reset(index);
+        self.write_null_slot(index);
+        self.stride_zeros_owed();
     }
 
     pub(crate) fn rebuild_view_heaps(&mut self) {
@@ -287,7 +311,7 @@ impl VulkanBackend {
         // Pass B diagnostic (`VKB_DIRECT_NULL=cbv,srvbuf,uavbuf,srvtex,uavtex,struct,other`): a view-table
         // entry's own descriptor of these classes is left null (reads 0, writes dropped), to find which
         // class of directly read view faults the device (vk117/vk120/vk121 device loss).
-        if (crate::VIEWS_AT..crate::RAW_TWIN).contains(&index) {
+        if crate::entry_index(index) {
             if let Some(list) = direct_null() {
                 let class = match view {
                     View::Constant { .. } => "cbv",
@@ -471,7 +495,8 @@ impl VulkanBackend {
                     match made {
                         Ok(i) => {
                             self.images.insert(id, i);
-                            self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
+                            self.reserve.gains += 1;
+                            self.unnamed_put(id);
                             let ta = crate::tick::Tick::now();
                             self.supersede_placed(id, address, *r, v.addr - u64::from(index) * 32);
                             self.pf("be:   placed: supersede_placed", ta);
@@ -1053,7 +1078,8 @@ impl VulkanBackend {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     self.naming.remove(&old);
-                    self.unnamed.insert(old, (std::time::Instant::now(), self.frame_no));
+                    self.reserve.naming.del(old);
+                    self.unnamed_put(old);
                 }
             }
         }
@@ -1065,6 +1091,9 @@ impl VulkanBackend {
             self.image_slots.insert(index);
             if !self.twins.is_empty() && self.has_twin(id) {
                 self.read_hooks.insert(index);
+            }
+            if !self.naming.contains_key(&id) {
+                self.reserve.naming.add(id);
             }
             let n = self.naming.entry(id).or_insert(0);
             *n += 1;
@@ -1080,7 +1109,7 @@ impl VulkanBackend {
                 slots.sort_unstable();
                 slots.dedup();
             }
-            self.unnamed.remove(&id);
+            self.unnamed_drop(id);
             if self.texw.wake_deferred(id) && !self.index_slots {
                 self.refresh_dirty();
             }

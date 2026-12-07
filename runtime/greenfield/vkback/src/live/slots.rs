@@ -349,13 +349,27 @@ impl Live {
             .take_retry_slots()
             .into_iter()
             .filter_map(|addr| {
-                let mut b = [0u8; 12];
-                if !peek_small(addr, &mut b) {
-                    // Counted (rule 5; dropped without a word until 2026-11-28).
-                    self.be.retry_dropped(addr, "slot to write again is no longer readable title memory (left as it is)");
-                    return None;
-                }
-                let words: [u32; 3] = std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()));
+                // Pass B: a view-table entry's virtual slot is no title memory; its record is the
+                // entry's, from the view table. (Until 2026-12-07 it was read as title memory, not
+                // readable, and dropped: an entry whose image went under it, or was not there yet
+                // when the entry was made, stayed null for the rest of the run.)
+                let words: [u32; 3] = if let Some(e) = crate::virtual_entry(addr) {
+                    match self.table.entries.get(e as usize) {
+                        Some(&(_, generation)) if generation >> 30 == 0 => [frame::views::VIEW_TAG, e, generation],
+                        _ => {
+                            self.be.retry_dropped(addr, "view-table entry to write again is no longer in the table (left as it is)");
+                            return None;
+                        }
+                    }
+                } else {
+                    let mut b = [0u8; 12];
+                    if !peek_small(addr, &mut b) {
+                        // Counted (rule 5; dropped without a word until 2026-11-28).
+                        self.be.retry_dropped(addr, "slot to write again is no longer readable title memory (left as it is)");
+                        return None;
+                    }
+                    std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()))
+                };
                 let gone_res = match self.table.resolve_ref(words) {
                     frame::views::ResolvedRef::Borrowed(
                         frame::views::View::Shader { resource, .. }
@@ -381,6 +395,13 @@ impl Live {
             return;
         }
         self.be.mattrack_slots(slots);
+        // C9.4: the records calls read are compared again when their submission completes
+        // (slotstable.rs). Slots an Execute brings by index are no call's reads.
+        if !self.be.index_slots && crate::slotstable::mode() != crate::slotstable::Mode::Off {
+            let virt_lo = crate::VIRT_SLOTS - u64::from(crate::VIEWS_AT) * 32;
+            let (be, table) = (&self.be, &self.table);
+            crate::slotstable::read(be.serial + 1, slots, |a| a < virt_lo && be.slot_index(a).is_some(), |e| table.entries.get(e as usize).map(|x| x.1));
+        }
         let t0 = crate::tick::Tick::now();
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
         let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
@@ -396,7 +417,9 @@ impl Live {
     fn slot_reads_inner(&mut self, slots: &[SlotRead], seq: u64) {
         self.ev_counts[4] += slots.len() as u64;
         if self.trace.is_none() && self.be.direct {
-            if let Some(&(s, e)) = self.be.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
+            // (The title's heap: the entries' virtual range is larger than it and would take the
+            // flat range, leaving every title slot on the paged path.)
+            if let Some((s, e)) = self.be.largest_title_view_heap() {
                 self.slot_cache.set_fast_range(s, e);
             }
             if slots.len() >= PARALLEL_SLOTS_MIN
@@ -557,15 +580,32 @@ impl Live {
                 // an in-list read runs the hooks on the entry's own index.
                 if skip {
                     let a = r.addr & !DEDUPED;
-                    if let Some(e) = crate::direct_entry(r.words) {
-                        if a < virt_lo && self.be.slot_index(a).is_some() {
-                            let vi = crate::VIEWS_AT + e;
-                            if !index_slots && self.be.read_hooks.contains(vi) {
-                                self.be.slot_read_at_index(crate::VIRT_SLOTS + u64::from(e) * 32, vi);
-                            }
-                            DIRECT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            continue;
+                    if let Some(e) = crate::direct_entry(r.words)
+                        && a < virt_lo
+                        && let Some(idx) = self.be.slot_index(a)
+                    {
+                        if self.be.slot_holds(idx) {
+                            self.be.slot_given_to_entry(idx);
+                            self.slot_cache.remove(a);
+                            DIRECT_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
+                        let vi = crate::VIEWS_AT + e;
+                        let virt = crate::VIRT_SLOTS + u64::from(e) * 32;
+                        if !index_slots && self.be.read_hooks.contains(vi) {
+                            self.be.slot_read_at_index(virt, vi);
+                        }
+                        // The slot is not written, yet the host still answers the view-address
+                        // words of a table (vkshader `USER_VIEW_ADDRESS`, draw.rs) by slot
+                        // address: the entry's address stands at the title slot. (Until
+                        // 2026-12-07 a skipped slot kept the address of what it showed before,
+                        // or 0: a buffer view read by address through a fixed table place read
+                        // other memory.)
+                        let at = self.be.view_addr.get(virt);
+                        if self.be.view_addr.get(a) != at {
+                            self.be.view_addr.insert(a, at);
+                        }
+                        DIRECT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
                     }
                 }
                 if r.addr & DEDUPED == 0 {
@@ -1078,3 +1118,6 @@ mod tests {
 
 /// Pass B step 2: title view-heap slot reads left out (their entry is read directly), since start.
 pub(crate) static DIRECT_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pass B step 2: title slots whose earlier host state was let go when a view-table entry's record
+/// came to them (`VulkanBackend::slot_given_to_entry`).
+pub(crate) static DIRECT_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

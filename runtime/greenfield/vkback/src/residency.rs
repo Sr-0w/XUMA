@@ -12,6 +12,11 @@
 //! * **Before the limit** (`keep_reserve`, each present): while a heap has less than the reserve
 //!   left (two image blocks: what the next allocations take at a time), copies no slot shows go,
 //!   least recently used first, whole blocks first. Nothing waits: they retire by the timeline.
+//!   The search for them runs only when a copy may have become evictable since a search that
+//!   took all there was (`Reserve`, `ReserveStamp`): with the card at its limit, the normal
+//!   state, the reserve is short at every present and nothing is left to evict, and until
+//!   2026-12-07 every present then walked every image no slot names and every piece of the arena
+//!   (audit C3: 6 to 31 ms a present on the renderer).
 //! * **At the limit** (`reclaim`, called where an allocation would pass it: an image block, an
 //!   image's own memory): the same eviction, then the GPU is waited for (the evicted images
 //!   retire once it passed the work that may read them) and the empty blocks go back to the
@@ -63,6 +68,70 @@ pub(crate) struct Reclaimed {
     pub(crate) blocks: u64,
 }
 
+/// A set of ids as its size and the xor of a hash of each member: equal sets have equal
+/// signatures whatever the order of the changes that made them, so a member that left and came
+/// back (a slot nulled and written again within a frame) leaves no trace. Two different sets
+/// with one signature would hide a change from the reserve (`ReserveStamp`): the search then
+/// waits for the next change or for the reclaimer at the limit, which always searches.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SetSig {
+    n: u64,
+    x: u64,
+}
+
+impl SetSig {
+    pub(crate) fn add(&mut self, id: u64) {
+        self.n = self.n.wrapping_add(1);
+        self.x ^= mix(id);
+    }
+
+    pub(crate) fn del(&mut self, id: u64) {
+        self.n = self.n.wrapping_sub(1);
+        self.x ^= mix(id);
+    }
+}
+
+/// splitmix64's finaliser: ids are addresses and small numbers, whose plain xor cancels easily.
+fn mix(id: u64) -> u64 {
+    let mut z = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Everything `evictable_now` and `evict_for` decide from, as it stood at one moment: the images
+/// no slot names (`unnamed`), the ones a slot names (`naming`), the ones a descriptor shows
+/// (`shown`), the copies ahead of their title memory (`texw.gpu_ahead`), and counts of the events
+/// that are no set's change: a texture's fill done or an image made (`gains`), an arena piece
+/// given back (a block may now be its candidates' alone). What is not in it never changes for an
+/// image (its flags, its block's memory type).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ReserveStamp {
+    unnamed: SetSig,
+    naming: SetSig,
+    shown: SetSig,
+    ahead: SetSig,
+    gains: u64,
+    frees: u64,
+}
+
+/// The reserve's memory of its searches (`keep_reserve`), and the signatures the owners of the
+/// sets keep as they change them.
+#[derive(Default)]
+pub(crate) struct Reserve {
+    pub(crate) unnamed: SetSig,
+    pub(crate) naming: SetSig,
+    pub(crate) shown: SetSig,
+    pub(crate) gains: u64,
+    /// Per (card or PC memory, device bytes or pieces): the stamp after a search that evicted
+    /// everything it could and still fell short. While the stamp is the same, a new search
+    /// finds nothing.
+    memo: [[Option<ReserveStamp>; 2]; 2],
+    /// Searches made at a present, and presents' searches left out for an unchanged stamp.
+    pub(crate) searches: u64,
+    pub(crate) left_out: u64,
+}
+
 /// What a heap keeps free ahead of its limit (`keep_reserve`): two image blocks (the unit the
 /// arena takes at a time and the one it asks ahead), the arena's own room inside its blocks
 /// counting for those only.
@@ -103,8 +172,9 @@ impl VulkanBackend {
         match self.make_image(&d, id, Some(k)) {
             Ok(i) => {
                 self.images.insert(id, i);
+                self.reserve.gains += 1;
                 self.lazy.remove(&id);
-                self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no));
+                self.unnamed_put(id);
                 Ensured::Made
             }
             Err(e) => {
@@ -144,6 +214,45 @@ impl VulkanBackend {
         v
     }
 
+    /// No slot names image `id` from now on (or again: its time is renewed).
+    pub(crate) fn unnamed_put(&mut self, id: u64) {
+        if self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no)).is_none() {
+            self.reserve.unnamed.add(id);
+        }
+    }
+
+    /// Image `id` leaves the images no slot names (a slot names it, or it is gone).
+    pub(crate) fn unnamed_drop(&mut self, id: u64) {
+        if self.unnamed.remove(&id).is_some() {
+            self.reserve.unnamed.del(id);
+        }
+    }
+
+    /// The reserve's inputs now (`ReserveStamp`).
+    pub(crate) fn reserve_stamp(&self) -> ReserveStamp {
+        let r = &self.reserve;
+        ReserveStamp { unnamed: r.unnamed, naming: r.naming, shown: r.shown, ahead: self.texw.ahead_sig, gains: r.gains, frees: self.arena.frees() }
+    }
+
+    /// Test and check: the signatures against the sets they stand for (true when all agree).
+    pub fn reserve_signatures_agree(&self) -> bool {
+        let of = |ids: &mut dyn Iterator<Item = u64>| {
+            let mut s = SetSig::default();
+            ids.for_each(|id| s.add(id));
+            s
+        };
+        let r = &self.reserve;
+        r.unnamed == of(&mut self.unnamed.keys().copied())
+            && r.naming == of(&mut self.naming.keys().copied())
+            && r.shown == of(&mut self.shown.1.keys().copied())
+            && self.texw.ahead_sig == of(&mut self.texw.gpu_ahead.iter().copied())
+    }
+
+    /// The reserve's searches at presents: made, left out for an unchanged stamp.
+    pub fn reserve_counts(&self) -> (u64, u64) {
+        (self.reserve.searches, self.reserve.left_out)
+    }
+
     /// Whether a descriptor slot shows `image` (`show_image`'s count: also the slots `naming` does
     /// not follow, written before the texture was filled). Such an image never goes for the budget.
     fn slot_shows(&self, image: vk::Image) -> bool {
@@ -154,7 +263,7 @@ impl VulkanBackend {
     /// the timeline passed the work that may read it. Its bytes.
     fn evict(&mut self, id: u64) -> u64 {
         let Some(img) = self.images.remove(&id) else { return 0 };
-        self.unnamed.remove(&id);
+        self.unnamed_drop(id);
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
@@ -176,8 +285,10 @@ impl VulkanBackend {
     /// Evicts copies of `kind` until `want` bytes are on their way out. `device`: the bytes must
     /// go back to the device (whole blocks and images with memory of their own only: a piece
     /// freed inside a block that stays in use gives the device nothing); else pieces count (room
-    /// inside the blocks, for the next image). (Images evicted, their bytes.)
-    fn evict_for(&mut self, want: u64, kind: umem::Kind, device: bool) -> (u64, u64) {
+    /// inside the blocks, for the next image). (Images evicted, their bytes, and whether it took
+    /// everything it could and still fell short of `want`: nothing more can go until a copy
+    /// becomes evictable.)
+    fn evict_for(&mut self, want: u64, kind: umem::Kind, device: bool) -> (u64, u64, bool) {
         let all = self.evictable_now();
         let of_kind = |k: umem::Kind| (k == umem::Kind::Vram) == (kind == umem::Kind::Vram);
         let mut go: Vec<u64> = vec![];
@@ -198,16 +309,9 @@ impl VulkanBackend {
         }
         // A block is its candidates' alone when every piece in it belongs to one of them (by the
         // count of pieces: `img_bytes` is approximate; a piece of an image retired and not freed
-        // yet counts against it, rightly).
-        let mut pieces_in: std::collections::HashMap<usize, usize> = Default::default();
-        for p in self.arena_of.values() {
-            *pieces_in.entry(p.0).or_default() += 1;
-        }
-        // (A block that holds an RT heap block is never all images: closure E2.)
-        for (&b, &n) in &self.arena_buf_pieces {
-            *pieces_in.entry(b).or_default() += n;
-        }
-        let mut whole: Vec<(u64, usize)> = by_block.iter().filter(|(b, (_, ids))| pieces_in.get(*b) == Some(&ids.len())).map(|(&b, _)| (self.arena.block_use(b).map_or(0, |u| u.1), b)).collect();
+        // yet counts against it, rightly; so does an RT heap block's: closure E2). The arena
+        // counts its pieces as they are taken and given back (`Arena::block_pieces`).
+        let mut whole: Vec<(u64, usize)> = by_block.iter().filter(|(b, (_, ids))| self.arena.block_pieces(**b) == ids.len()).map(|(&b, _)| (self.arena.block_use(b).map_or(0, |u| u.1), b)).collect();
         whole.sort_unstable();
         for (_, b) in whole {
             if on_way >= want {
@@ -241,7 +345,26 @@ impl VulkanBackend {
             }
             self.reclaimed.evicted_bytes += done.1;
         }
-        done
+        (done.0, done.1, on_way < want)
+    }
+
+    /// `evict_for` for the reserve at a present, left out while nothing it decides from changed
+    /// since a search of the same kind that took everything it could (`Reserve::memo`).
+    fn evict_for_reserve(&mut self, want: u64, kind: umem::Kind, device: bool) -> u64 {
+        let at = (usize::from(kind != umem::Kind::Vram), usize::from(device));
+        if self.reserve.memo[at.0][at.1] == Some(self.reserve_stamp()) {
+            self.reserve.left_out += 1;
+            return 0;
+        }
+        self.reserve.searches += 1;
+        let (n, _, all_taken) = self.evict_for(want, kind, device);
+        // An image no slot names since this frame is passed over by the search (`evictable_now`)
+        // and may go at the next one with nothing else changed: no memory of this search then.
+        // (At a present the frame number has just moved on, so there is none.)
+        let frame = self.frame_no;
+        let waiting = self.unnamed.values().any(|&(_, f)| f >= frame);
+        self.reserve.memo[at.0][at.1] = (all_taken && !waiting).then(|| self.reserve_stamp());
+        n
     }
 
     /// The budget's reclaimer at the limit (the module's text): an allocation `req` of memory type
@@ -338,6 +461,7 @@ impl VulkanBackend {
     pub(crate) fn keep_reserve(&mut self) {
         let Some(books) = self.books() else { return };
         let t0 = crate::tick::Tick::now();
+        let searches = self.reserve.searches;
         let mut any = false;
         for kind in [umem::Kind::Vram, umem::Kind::GttWriteCombined] {
             // The device's own room: the arena's spare block plus what the allocators without a
@@ -352,7 +476,7 @@ impl VulkanBackend {
             if short <= 0 {
                 continue;
             }
-            let (n, _) = self.evict_for(short as u64, kind, true);
+            let n = self.evict_for_reserve(short as u64, kind, true);
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }
@@ -365,12 +489,15 @@ impl VulkanBackend {
             if short <= 0 {
                 continue;
             }
-            let (n, _) = self.evict_for(short as u64, kind, false);
+            let n = self.evict_for_reserve(short as u64, kind, false);
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }
         if any {
             self.pf("tex: budget reserve kept (idle copies evicted)", t0);
+        } else if self.reserve.searches != searches {
+            // (Its own label, audit C3: a search that evicts nothing was in no label of the profile.)
+            self.pf("tex: budget reserve searched (nothing to evict)", t0);
         }
     }
 
@@ -385,7 +512,7 @@ impl VulkanBackend {
     pub fn reclaim_report(&self) -> String {
         let r = &self.reclaimed;
         format!(
-            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}",
+            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}",
             r.at_limit,
             r.nothing,
             r.waits,
@@ -394,7 +521,9 @@ impl VulkanBackend {
             r.evicted.1,
             r.evicted_bytes >> 20,
             r.blocks,
-            self.let_go.1
+            self.let_go.1,
+            self.reserve.searches,
+            self.reserve.left_out
         )
     }
 }
@@ -541,5 +670,40 @@ impl VulkanBackend {
         if let Some(c) = gtt_cap() {
             books.set_cap(umem::Kind::GttWriteCombined, Some(c));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SetSig;
+
+    /// The reserve's signatures (audit C3): the same set gives the same signature whatever the
+    /// changes that led to it, and a different set another.
+    #[test]
+    fn c3_a_signature_is_its_sets_whatever_the_order_of_the_changes() {
+        let (mut a, mut b) = (SetSig::default(), SetSig::default());
+        for id in [0x1000u64, 0x1020, 0x8000_0000_0000_0001, 7] {
+            a.add(id);
+        }
+        for id in [7u64, 0x8000_0000_0000_0001, 0x1020, 0x1000] {
+            b.add(id);
+        }
+        assert_eq!(a, b);
+        // A member that leaves and comes back (a slot nulled and written again in a frame).
+        b.del(0x1020);
+        assert_ne!(a, b);
+        b.add(0x1020);
+        assert_eq!(a, b);
+        // Neighbouring ids do not cancel (a plain xor of 1, 2, 3 is 0, as the empty set's).
+        let mut c = SetSig::default();
+        for id in [1u64, 2, 3] {
+            c.add(id);
+        }
+        let mut d = SetSig::default();
+        for id in [4u64, 5, 1] {
+            d.add(id);
+        }
+        assert_ne!(c, d);
+        assert_ne!(c, SetSig::default());
     }
 }

@@ -2165,15 +2165,107 @@ fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
     let after = books.report();
     let held = books.held_on(Kind::Vram);
     let reclaim = r.be().reclaim_report();
+    let signatures = r.be().reserve_signatures_agree();
     books.set_cap(Kind::Vram, None);
     title.end();
     r.end();
     println!("  {after}
 {reclaim}");
+    assert!(signatures, "C3: a signature of the reserve's sets is not its set (after ten rounds of evictions)");
     assert!(wrong.is_empty(), "P1-11: a slot did not show its texture under memory pressure (0: a null descriptor):\n  {}", wrong.join("\n  "));
     assert_eq!(after.overruns, before.overruns, "P1-11: allocations passed the memory limit (rule 32) although copies no slot showed could be evicted");
     assert!(held <= limit, "P1-11: VRAM held {held} past the limit {limit}");
     assert!(after.reclaimed.1 > before.reclaimed.1, "P1-11: nothing was evicted although {} MiB of copies were made within {} MiB: the limit did not bind (the test shows nothing)", textures as u64 * TEX_BYTES >> 20, 12);
+}
+
+/// Audit C3 (performance-architecture-audit.md): with the card at its limit the reserve is short
+/// at every present. The search for copies to evict (every image no slot names, every block) runs
+/// when a copy may have become evictable since a search that took all there was, not at every
+/// present; a copy that becomes idle is still evicted at the next present; and the signatures the
+/// decision rests on are the sets themselves (`reserve_signatures_agree`).
+#[test]
+fn c3_the_reserve_searches_only_when_a_copy_may_have_become_evictable() {
+    let mut r = live_rig();
+    const SIDE_B: u32 = 256;
+    const LAYERS: u16 = 2;
+    const TEX_BYTES: u64 = (SIDE_B * SIDE_B * 4) as u64 * LAYERS as u64;
+    let pages_per = TEX_BYTES / PAGE;
+    let textures = 12usize;
+    let w = window_low(256 * MIB);
+    let mut title = Title::new(&r.mem, textures as u64 * pages_per + 1);
+    let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+    let at = |n: usize| tex0 + n * TEX_BYTES as usize;
+    for n in 0..textures {
+        for p in 0..pages_per {
+            title.map(at(n) + (p * PAGE) as usize, n as u64 * pages_per + p);
+        }
+        fill_words(at(n), (TEX_BYTES / 4) as usize, 0x2200_0000u32 + ((n as u32) << 16));
+    }
+    title.map(out, textures as u64 * pages_per);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    r.view_heap(heap);
+    let slot = |i: u32| heap + i as usize * 32;
+    let id = |n: usize| 0x5000 + n as u64;
+    let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+    let outp = out as u64;
+    // Slots 0-3 show textures 0-3.
+    let show = |r: &mut Rig, first: usize| {
+        let mut slots = vec![];
+        for k in 0..4 {
+            r.texture_sized(id(first + k), at(first + k), SIDE_B, LAYERS);
+            slots.push((slot(k as u32), id(first + k)));
+        }
+        let v = r.execute_with_slots(&slots, |be| {
+            be.probe_slot(0, outp);
+        });
+        r.wait(v);
+        r.present();
+    };
+    show(&mut r, 0);
+    assert!(r.be().reserve_signatures_agree(), "C3: a signature of the reserve's sets is not its set (after the first slots)");
+    // The card is at its limit from here on: the reserve is short at every present.
+    books.set_cap(Kind::Vram, Some(books.held_on(Kind::Vram)));
+    // Presents with nothing changed: once a search has taken all there is, the next are left out.
+    let settle = |r: &mut Rig, what: &str| {
+        for _ in 0..8 {
+            let before = r.be().reserve_counts();
+            r.present();
+            let after = r.be().reserve_counts();
+            if after.0 == before.0 && after.1 > before.1 {
+                return;
+            }
+        }
+        panic!("C3: {what}: eight presents with nothing changed and the reserve still searches at each (counts {:?})", r.be().reserve_counts());
+    };
+    settle(&mut r, "at the limit");
+    let quiet = r.be().reserve_counts();
+    for _ in 0..5 {
+        r.present();
+    }
+    let still = r.be().reserve_counts();
+    assert_eq!(still.0, quiet.0, "C3: the reserve searched at a present although nothing it decides from changed");
+    assert!(still.1 >= quiet.1 + 5, "C3: the reserve was not short at these presents (the test shows nothing)");
+    // Slots 0-3 show other textures: 0-3 are idle copies now, and go at the next present.
+    let evicted = r.be().reclaim_counts()[4];
+    show(&mut r, 4);
+    let searched = r.be().reserve_counts();
+    assert!(searched.0 > still.0, "C3: copies became idle and the reserve did not search");
+    // (How many go is the reclaimer's rule, unchanged: whole blocks for the device's room, pieces
+    // while the blocks' own room is under the reserve.)
+    assert!(r.be().reclaim_counts()[4] > evicted, "C3: no idle copy was evicted ahead of the limit ({} before, {} after)", evicted, r.be().reclaim_counts()[4]);
+    assert!(r.be().reserve_signatures_agree(), "C3: a signature of the reserve's sets is not its set (after an eviction)");
+    // And it settles again (the evicted images' pieces come back with the timeline: one more change).
+    settle(&mut r, "after the eviction");
+    // An evicted copy named again is made again and shown (slots 0-3 back to textures 0-3).
+    show(&mut r, 0);
+    let got = unsafe { rd(out) };
+    assert!(r.be().reserve_signatures_agree(), "C3: a signature of the reserve's sets is not its set (after copies were made again)");
+    let reclaim = r.be().reclaim_report();
+    books.set_cap(Kind::Vram, None);
+    title.end();
+    r.end();
+    println!("{reclaim}");
+    assert_eq!(got, 0x2200_0000, "C3: an evicted copy named again does not show its texture");
 }
 
 /// P1-11 / closure E2 / E3 S3: at the VRAM limit the hardware-RT heaps (structures, scratch) get

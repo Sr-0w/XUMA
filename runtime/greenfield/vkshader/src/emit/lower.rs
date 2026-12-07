@@ -7994,6 +7994,13 @@ impl<'a> Lower<'a> {
         let (one, zero) = (k(self, 1), k(self, 0));
         let inc = self.s.m.select(c, carry, one, zero);
         let hi = self.s.m.bin(c, Bin::Add, hi, inc);
+        // The record's address has 47 bits and `memory` keeps 8 above the low 32 (the console's
+        // 40): an address with higher bits set is no title memory and reads zeros (past the
+        // window), not the title address its low 40 bits happen to be.
+        let (k8, past) = (k(self, 0xFF), k(self, 0xFF));
+        let low8 = self.s.m.bin(c, Bin::And, hi, k8);
+        let title_address = self.s.m.cmp(c, pred::EQ, hi, low8);
+        let hi = self.s.m.select(c, title_address, hi, past);
         let (h, title) = self.memory(lo, hi, None, false);
         let words = self.raw_dwords(h, title, count);
         let c = self.cur;
@@ -9386,7 +9393,15 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let slot = self.s.m.bin(c, Bin::LShr, at, shift);
+        if sampler || !super::shader::direct_desc() {
+            return Ok(slot);
+        }
+        // Pass B: each lane's own record, as `heap_index` reads a uniform one. (Until 2026-12-07
+        // a per-lane descriptor kept the title's slot index: with the host no longer writing the
+        // slots of view-table entries it read a null descriptor.)
+        let record = self.slot_record_at(at);
+        Ok(self.direct_index(slot, record))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9402,7 +9417,14 @@ impl<'a> Lower<'a> {
         // Pass B: the slot's record, read where the console reads its descriptor; a view-table entry
         // (tag, kind 0) is found at its own host index, written once per entry; anything else (a
         // constant buffer view named whole, a null slot) at the slot, as before.
-        let (tag, w0, w1) = self.slot_record3(load, first)?;
+        let record = self.slot_record3(load, first)?;
+        Ok(self.direct_index(slot, record))
+    }
+
+    /// Pass B: the host index of the descriptor whose record is `record` (tag, `w0`, `w1`) and
+    /// whose title slot is `slot`: a view-table entry's own index ([`super::shader::VIEWS_AT`]
+    /// `+ w0`) when the record names one (tag, kind 0, inside the entries), else the slot.
+    fn direct_index(&mut self, slot: V, (tag, w0, w1): (V, V, V)) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (tagk, k30, zero) = (k(self, super::shader::VIEW_TAG_WORD), k(self, 30), k(self, 0));
@@ -9415,7 +9437,7 @@ impl<'a> Lower<'a> {
         let take = self.s.m.bin(c, Bin::And, both, fits);
         let base = k(self, super::shader::VIEWS_AT);
         let virt = self.s.m.bin(c, Bin::Add, base, w0);
-        Ok(self.s.m.select(c, take, virt, slot))
+        self.s.m.select(c, take, virt, slot)
     }
 
     /// Pass B ([`super::shader::direct_desc`]): the two record words after the tag of the heap slot
@@ -9423,8 +9445,21 @@ impl<'a> Lower<'a> {
     /// kind in `w1`'s top two bits), read from title memory at the slot's address, as the console
     /// reads its descriptor with `s_load` there. One scalar load when the address is uniform.
     fn slot_record3(&mut self, load: Site, first: u8) -> Result<(V, V, V), Why> {
-        use super::shader::USER_HEAP_BASE;
         let byte = self.heap_byte(load, first)?;
+        Ok(self.slot_record_at(byte))
+    }
+
+    /// [`Self::slot_record3`] of the slot that holds heap byte offset `byte` (uniform or each
+    /// lane's own). The record is at the slot's start, wherever in the slot the console's load
+    /// reads (a load of a descriptor's second half, `first` 4): the slot index is that byte over
+    /// 32, rounded down, and the record must be the same slot's. (Until 2026-12-07 it was read at
+    /// the byte itself: bytes inside a slot are no record, so such a load kept the title slot's
+    /// own host descriptor, which the host no longer writes for a view-table entry.)
+    fn slot_record_at(&mut self, byte: V) -> (V, V, V) {
+        use super::shader::USER_HEAP_BASE;
+        let c = self.cur;
+        let slot_start = self.s.m.i32(!31);
+        let byte = self.s.m.bin(c, Bin::And, byte, slot_start);
         let lo = self.host_word(RootType::Other(USER_HEAP_BASE), 0, 0);
         let hi = self.host_word(RootType::Other(USER_HEAP_BASE + 1), 0, 0);
         let c = self.cur;
@@ -9449,12 +9484,7 @@ impl<'a> Lower<'a> {
         let h = self.s.title_handle(if self.memory_read_only { 0 } else { 1 });
         self.s.hi_of.insert(at, hi);
         let w = self.raw_dwords(h, at, 3);
-        Ok((w[0], w[1], w[2]))
-    }
-
-    fn slot_record(&mut self, load: Site, first: u8) -> Result<(V, V), Why> {
-        let (_, w0, w1) = self.slot_record3(load, first)?;
-        Ok((w0, w1))
+        (w[0], w[1], w[2])
     }
 
     /// The heap byte offset (from the host's table word) the descriptor load `load` reads at.

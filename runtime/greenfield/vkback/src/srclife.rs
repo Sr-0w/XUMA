@@ -139,7 +139,7 @@ impl VulkanBackend {
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
-        self.unnamed.remove(&id);
+        self.unnamed_drop(id);
         umem::texpath::gone_as(id, umem::texpath::Gone::SourceGone);
         self.derived_texture_gone(id);
         let views = self.take_views(img.image);
