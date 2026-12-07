@@ -107,3 +107,154 @@ before a game run.
   textures alike (no shape table needed). Entries are never forgotten: a view names an address and
   stays valid across remaps (texture refills are pass C's); a full virtual range keeps the inline
   record and the slot path. Count in the census line.
+
+## Prerequisites and audit (2026-12-08, branch `xuma/pass-b`, not run in the game)
+
+performance-architecture-audit.md C1 names two things to settle before direct mode is run
+again: a check of the one assumption direct descriptors make about the title, and the device
+loss of vk110-vk127. Paths below are relative to `runtime/`.
+
+### The stability check (CONTRACTS.md C9.4, `greenfield/vkback/src/slotstable.rs`)
+* **What is assumed.** A direct shader reads a slot's record when the GPU executes the work, as
+  the console's GPU does. Our GPU runs later relative to the title's CPU, so a record the title
+  rewrites after it recorded a call and before the submission that runs it has completed is read
+  with its new words by work recorded with the old ones. The slot path does not have this: it
+  shows each op the words of its call (C9.4, slot scopes).
+* **The check.** The slots each list call read through a table (the words at the call, as
+  boxon-gpu-vk `draw::State::bind` sends them) are kept with the serial their op is submitted
+  with at the latest (`live/slots.rs:403`). When the timeline reaches that serial, before the
+  completion is told to the title (`greenfield/wine/vkback-bridge/src/lib.rs:921`: the fences
+  behind it move afterwards, so a write of the title after it has learnt of the completion is
+  never counted), the same slots are read again from title memory, a 4 KiB page at a time, on
+  the watcher's thread (never the renderer).
+* **Direct mode** (`BOXON_DIRECT_DESC=1`): always on; three rule-32 kinds (an abort under
+  `VKB_STRICT=1`): a record rewritten before its submission completed; one slot read with two
+  records by calls of one submission; a call that reads a record naming a view-table entry at an
+  older generation (the slot path shows nothing there, a direct shader does not see generations
+  and shows the entry's current view).
+* **Slot path** (direct mode off): with `XUMA_C9_EVIDENCE=1` the same counts are evidence only.
+  One run of the current store says what direct mode would meet, before any bake.
+* **Line** (every 300 presents): "C9.4 records read by calls (...): kept, compared at their
+  submission's completion, changed since the call, read with two records in one submission,
+  page not readable, stale entries read, dropped; comparing N ms".
+* **Limits.** Slots a program picks by an index it computes are named by no call (329 twin
+  slots are reached only that way, performance-architecture-audit.md C1): not covered. A record changed and changed back
+  inside the window is not seen. The existing PE-side counter ("words changed since the call
+  was recorded", 343 of 33.6 M in vk196) compares at the Execute; this one at the completion,
+  which is the window direct mode adds.
+* **To decide with the first evidence run**: the console's GPU cannot run a list before its
+  Execute, so a record rewritten between the call and the Execute is read with the new words on
+  the console too; C9.4 today names the call's words "the console's content". If the evidence
+  run shows changes, the two windows (call to Execute: the PE counter; Execute to completion:
+  the difference) say which statement of C9.4 the title needs. No contract text is changed
+  before that run.
+* **Cost when pass B is final.** The check needs the per-call table reads the slot pipeline
+  sends today. Once those events are deleted for shader reads, keeping the check means keeping
+  that capture under STRICT (and evidence) only: a decision for after the validation runs.
+
+### Audit of direct mode for the device loss (vk110-vk127)
+Known from the runs: only in direct mode, 200-350 presents after world entry, not the entry
+descriptors' contents (vk123: every class null, still lost), not the record read's window bound
+(vk125), not pass C's drops (vk127). Since then the slot store (every descriptor write reaches
+the device's buffers with a submission's slot update, in queue order: C4), the C9 lifetime
+rules and the breadcrumbs exist. Read for this audit: the translator's added code
+(`vkshader/src/emit/lower.rs` `heap_index`, `slot_record_at`, `constant_by_address`,
+`fetched_index`, `raw_twin`, `heap_view_address`; `emit/shader.rs` `heap_handle_at`), vkback's
+slot writer for entry indices, the PE's entry events.
+
+| Candidate | Verdict | Where |
+|---|---|---|
+| An index past the host arrays | Not possible: bindings 0-3 hold 2^21 descriptors, 4-6 2^22 (`vkback/src/lib.rs` `desc_counts`); `VIEWS_AT + i` < 2^21; the raw twin is `umin(index, 2^21 - 1) \| 2^21`; the stride and address tables are clamped at 2^21 - 1 | `lower.rs` `raw_twin`, `heap_view_address` |
+| The entry on the heap's null slot | **Found**: `VIEW_ENTRIES` let entry 786,431 sit at host index 2^21 - 1, the null slot every out-of-range index is clamped to (`set_view_heap_limit`). With 780k placed entries in three minutes (vk109) the range filled. Fixed: one entry fewer, `entry_index` | `emit/shader.rs:228`, `vkback/src/direct.rs:10` |
+| A record read outside the title window | Not possible since vk125: the address is bounded to the 2^37 window, which is one sparse buffer (`umem` `TITLE_ADDRESS_BITS`); an unbound page reads zeros | `lower.rs` `slot_record_at` |
+| A constant buffer view's address past 40 bits | **Found** (wrong data, not a fault): the record carries 47 bits, `memory` keeps 40: the high bits were dropped and the low 40 read. Fixed: such an address is past the window (zeros) | `lower.rs` `constant_by_address` |
+| The record read inside a slot | **Found**: a load of a descriptor's second half read "the record" at the slot's byte 16: no tag, so the title slot's own host descriptor was used, which the skip no longer writes (null). Fixed: the record is read at the slot's start | `lower.rs:9458` |
+| A per-lane descriptor | **Found**: `fetched_index` kept the title's slot index (null with the skip). Fixed: each lane's record, as `heap_index` | `lower.rs:9360` |
+| A view-table entry forgotten while in flight | Covered since C4: a freed entry cools until the frame after its release is done on the GPU (`Views::release_cooled`), its virtual slot is nulled then, and the null reaches the device with a later submission's slot update. A stale record that still names the entry then shows nothing; after the entry's reuse it shows the new view: detected at the call (stability check, third kind), not prevented | boxon-gpu-vk `descriptor/views.rs` |
+| The virtual slot range | **Found** (three host defects, none a GPU fault): an entry written again was read as title memory at 0x7e00... and dropped (null for the run); the slot cache's flat range went to the virtual range (the larger one), every title slot on the paged path; and with the skip the view-address words of a table (`USER_VIEW_ADDRESS`, the TLAS lookup) were answered from the title slot's old address | `live/slots.rs:356`, `:422`, `live/execpar.rs:702`, `slotwrite.rs:107` |
+| A title slot given to an entry | **Found**: with the skip, an image an earlier record showed at the slot stayed "shown" (never evictable), its hooks armed. Fixed: `slot_given_to_entry` | `slotwrite.rs:123`, `live/slots.rs:589` |
+| Raw twins, t255 strides | Written for an entry index by the same writer as a title slot's; indices bounded as above | `vkback/src/bufview.rs` |
+
+**The loss is not explained by reading.** Nothing found hands the GPU an address or an index
+outside its buffers. What a run logs to settle it (all in the tree):
+* `VKB_BREADCRUMB=1`: at the loss, the draws and dispatches started and not finished, and now
+  their programs by container hash (`crumbs::open_pipelines`, `live.rs:438`): the faulting
+  program can be translated in direct mode and read offline.
+* The same report says the last serial submitted and completed. No open op with a submission
+  outstanding means the fault is in the renderer's own work (slot update, fills, copies, RT
+  builds), which has no breadcrumbs.
+* `VK_EXT_device_fault`'s report (`umem` `fault_report`), unchanged.
+* The stability check's line: a loss right after "changed since the call" grows points at a
+  record read mid-rewrite.
+* `VKB_DIRECT_NULL=<classes>` (existing) still bisects by view class.
+
+### Step 2, state after this branch
+Done, behind the existing switches:
+* Every access path of a view-table entry is direct (uniform, per lane, chosen by a condition or
+  control flow), read at the slot's start.
+* The host's view-address words and retries work for entries; a title slot given to an entry
+  holds nothing.
+
+Not done (the remaining work of the audit's C1 "Solution", in dependency order):
+1. **CONSTANT in every path.** Today only the scalar constant path reads by address
+   (`lower.rs:7895`); a constant buffer view reached through a handle (per lane, picked from the
+   heap, read as a raw twin) keeps the title slot's host descriptor. Each such path needs the
+   by-address form with the view's size bound.
+2. **PLACED buffers by address.** The record holds the address (40 bits) and a shape number.
+   Needs a GPU shape table (first element, count, stride, typed or raw: written once per
+   `ViewShape` event, in the t255 buffer after the TLAS keys) and by-address forms of every
+   buffer access that goes through a handle today (typed loads, structured loads and stores,
+   raw twins, the record count `descriptor_data` rebuilds, unordered stores and counters), each
+   with the view's bound (the console's range rule, C7). This is the largest share of the 71 k
+   records a frame (16-35 k) and the reason exact copies exist.
+3. **PLACED textures as entries with a release rule.** `BOXON_DIRECT_PLACED=1` makes every
+   placed view an entry that is never freed (vk109: the range filled in three minutes, mostly
+   frame-ring buffers). With 2 done only textures remain; they need a rule for the end of an
+   entry (the title copies records as bytes, so nothing says when the last one is gone).
+   Proposed: an entry is released when its image is let go for a source that is gone
+   (srclife.rs) or superseded at its address, with the generation in the record and the
+   stability check's third kind as the guard; to decide with the lead.
+4. **Hooks re-keyed by image** (closure C2/C4). Today `read_hooks` runs on table reads: depth
+   twins (`twin.rs`), write-backs by kind (`texback.rs`), exact homes (`exact.rs`), and the
+   residency sets (`naming`, `unnamed`, `shown`). Without per-slot events: a twin is brought up
+   to date where its depth image is written and read where the store reflection says a program
+   samples it; write-backs by the image's GPU writes, not by reads; exact homes go with 2; and
+   "in use" for the budget cannot come from slots any more: it needs either the entries'
+   lifetime (resources) plus a use mark for placed textures written by the shaders (one bit per
+   entry, as `BOXON_PAGE_USAGE` does per page), or the draws' reflection. Not designed further
+   here: it decides what the budget evicts and needs the lead's choice.
+5. **Deletions**, once 1-4 are validated by runs: `sync_heaps`' page comparison and the heap
+   page guards (boxon-gpu-vk `descriptor/sync.rs`, `watch.rs`), SLOTS events for shader reads
+   (`record.rs`), the slot cache and `slot_reads` at the Execute (`live/slots.rs`,
+   `slotcache.rs`), per-slot `descjob` work, `exact.rs`, `slotstore` shrunk to the entry tables;
+   `PARALLEL_SLOTS_MIN`, `BOXON_DIRECT_SKIP`, the dedupe. Then direct is the only path.
+
+Why 1-4 are not in this branch: each is a translator or residency design whose result only a
+picture and a STRICT run can validate, and 2 alone touches every buffer access form of a
+15,000-line lowering. The switches stay off; nothing here is a fallback to keep.
+
+### Offline check (2026-12-08)
+The store's 25,889 containers translated with this branch's translator (a private build of
+`translate-dir`, `BOXON_HW_RT=1`, four threads): 25,694 translated and 195 refused without
+direct mode; 25,694 translated and the same 195 refused with `BOXON_DIRECT_DESC=1` (identical
+failure lists). Not done: a driver compile of the direct translations (`vk-xlcost`).
+
+### Runs to make (in order; each on the reference save, `BOXON_HW_RT=1`)
+1. **Evidence, slot path, no bake** (commits without the translator change): `XUMA_C9_EVIDENCE=1`,
+   non-STRICT. Read the "C9.4 records read by calls (slot path: evidence)" line: "changed since
+   the call" and "read with two records in one submission" over "compared". 0 or a handful of
+   one kind: direct mode can be run. Thousands: say which slots (the PE counter gives the part
+   before the Execute) before any bake. Also the memory line's "reserve searches at presents N,
+   left out with nothing changed M" and the profile's `present: pipelines` against vk230
+   (audit C3 acceptance: Present under 2 ms p50 at the limit; evictions and overruns unchanged).
+2. **Direct, step 1** (bake): `BOXON_DIRECT_DESC=1 VKB_BREADCRUMB=1`, non-STRICT. Picture equal
+   (console | A | B), "descriptors written at view-table entry indices" > 0, the three C9.4
+   kinds in the rule-32 inventory, and either no loss past present ~2,000 after world entry or
+   the loss report (open programs, serials).
+3. **Direct, step 2** (same bake): add `BOXON_DIRECT_SKIP=1`. "slot reads left out" grows,
+   "slots whose earlier view was let go for an entry" is small and stops growing, picture
+   equal, "slot reads at the Execute" lower by the TABLE share (15-17 k of 71 k a frame).
+4. **STRICT** of 3 (`VKB_STRICT=1`) only when 2 and 3 show no new rule-32 class.
+The audit's acceptance for the whole pass (0 slot reads for directly read kinds, "slot reads at
+the Execute" under 5 ms p50, no new rule-32 class, picture equal) needs items 1-4 above; runs
+2-4 validate what exists and settle the device loss.

@@ -27,6 +27,14 @@ investigations unless they block the architecture or compromise its integrity.
 * Remove redundant descriptor rebuilds, translations and publications.
 * Textures: keep only the mappings needed to Vulkan images.
 * Remove as much as possible of the CPU work on the ~73k descriptor changes per frame.
+* State (2026-12-08, pass-b.md): the first CPU lever of performance-architecture-audit.md (C1).
+  Prerequisites done on branch `xuma/pass-b`: the C9.4 stability check for records the shaders
+  read (rule 32 in direct mode, evidence in the slot path), the audit of direct mode's paths
+  (eight defects fixed, the old device loss not explained by reading: the loss report now names
+  the open programs), view-table entries direct in every access path. Left, in order: constant
+  buffer views in every path, placed buffers by address with a GPU shape table, placed textures
+  as entries with a release rule, the slot-read hooks re-keyed by image and store reflection,
+  then the deletion of the slot pipeline. Runs to make: pass-b.md "Runs to make".
 
 ## C. Textures
 * Track modifications precisely by subresource, mip and slice.
@@ -35,6 +43,8 @@ investigations unless they block the architecture or compromise its integrity.
 * Guarantee coherence between the title's data and the derived Vulkan images.
 
 ## D. Global memory management
+* State (2026-12-08): the budget reserve's search for copies to evict no longer runs at every
+  present (audit C3; vkback `residency.rs` `ReserveStamp`); to measure in the next run.
 * One central account of every RAM and VRAM allocation.
 * One physical identity and one reference home per page.
 * Count derived images, RT structures, pools and temporary buffers too.

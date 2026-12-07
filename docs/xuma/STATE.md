@@ -1,5 +1,54 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08: pass B prerequisites, direct mode's audit, and the reserve scan (branch
+`xuma/pass-b`, worktree wt-passb, not merged, not run in the game).** From
+performance-architecture-audit.md (branch xuma/performance-audit) C1 and C3. Details, file:line
+and the runs to make: [pass-b.md](pass-b.md) "Prerequisites and audit (2026-12-08)".
+* **C9.4 check for records the shaders read** (vkback `slotstable.rs`, CONTRACTS.md C9): the
+  slots each list call read through a table are read again from title memory when their
+  submission completes, before the title can learn of it. Direct mode: a changed record, a slot
+  read with two records in one submission and a stale entry generation are rule-32 errors. Slot
+  path: the same counts as evidence with `XUMA_C9_EVIDENCE=1` (no bake needed: the first run to
+  make). Open for the lead: C9.4 says the call's words are the console's content; the console's
+  GPU reads the heap at execution, so the window that matters may start at the Execute.
+* **Direct mode audited for the old device loss** (vk110-vk127): no path found that hands the
+  GPU an address or index outside its buffers; the loss is **not explained**. Eight defects that
+  show a wrong or missing view are fixed: the last entry sat on the heap's null slot; a constant
+  buffer view's address bits above 40 were dropped; the record was read inside the slot for a
+  load of a descriptor's second half; per-lane descriptors kept the title slot; an entry written
+  again was read as title memory and dropped (null for the run); the slot cache's flat range
+  went to the entries' virtual range; with the skip the view-address words came from the title
+  slot's old address; with the skip a title slot given to an entry kept its old image "shown".
+  The loss report now names the open programs by container hash and the serials.
+* **C3**: the budget reserve's search (every image no slot names, every arena piece, up to four
+  times a present with the card at its limit) runs only when a copy may have become evictable
+  since a search that took all there was (`residency.rs` `ReserveStamp`; the arena counts its
+  blocks' pieces). The search and what it evicts are unchanged; the reclaimer at the limit
+  always searches. To measure: the memory line's "reserve searches at presents N, left out M"
+  and `present: pipelines` against vk230.
+* **Not done in pass B** (pass-b.md "Step 2, state after this branch"): constant buffer views
+  by address in every path, placed buffers by address (GPU shape table), placed textures as
+  entries with a release rule, the slot-read hooks re-keyed by image, then the deletions. The
+  audit's acceptance (0 slot reads for directly read kinds, under 5 ms) needs them. Direct mode
+  stays off by default.
+* **Translator changed** (direct mode only; translations without `BOXON_DIRECT_DESC=1` are the
+  same code paths): the first run after the merge re-translates. The three commits before it
+  (check, host fixes, C3) change no translation.
+* Offline (a private build of `translate-dir`, the store's 25,889 containers, `BOXON_HW_RT=1`, four
+  threads): without direct mode 25,694 translated, 195 refused (663 s); with `BOXON_DIRECT_DESC=1`
+  25,694 translated, the same 195 refused (the two failure lists are identical; 631 s). No driver
+  compile of the direct translations was made.
+* Suites on the branch's last code commit (CARGO_BUILD_JOBS=4, no game run on the machine): umem
+  160 passed, vkback 259 (policy and `memory_contracts` on the RX 7800 XT included), boxon-vkshader
+  369, frame 19, boxon-gpu-vk `--features vklive --lib` 147, boxon-hle 175; 0 failed. The four
+  code commits were not built one by one, only the last tree.
+* Tests added: vkback `slotstable` (6), `direct` (1), arena piece counts, signatures,
+  memory_contracts `c3_the_reserve_searches_only_when_a_copy_may_have_become_evictable`;
+  vkshader `direct_lanes_read_their_own_record_and_keep_a_slot_that_holds_none` and the direct
+  arm of `a_tables_raw_buffer_is_read_at_its_raw_twin` (the record read runs on the RX 7800 XT,
+  uniform and per lane). No test drives the renderer's live loop in direct mode (the switch is
+  read once per process): to add with a rig of its own.
+
 **2026-12-07 night (latest): merged C8 steps 3/5/6 + RT F5/F11/F12/F7 (Fable, branch
 xuma/closure-c8-rt; reviewed against the target architecture: the ledger's page owns the sync
 marks, one pre-write entry, mappings are not writes; gaps declared in CONTRACTS.md C8) and the
