@@ -10,6 +10,18 @@
 //!
 //! Generations: bumped whenever the set of addresses showing a page, or its owner, changes. Work and
 //! derived objects record the generation they saw (stages M2, M4).
+//!
+//! Who writes what (one publication point per fact, docs/xuma/ledger-publication-audit.md):
+//! * the pages (`allocate`, `free`): the title's calls, in xmem;
+//! * what an address shows, for every page umem maps (committed memory and the title's pool pages):
+//!   umem, in the critical section that changes its mapping book (`show_committed`,
+//!   `unmap_committed`, `show_title`, `hide_title`), so that whoever holds umem's state lock and
+//!   this one sees the two agree;
+//! * the extents (the title's views as its calls made them): xmem, under its mapping lock, over
+//!   pages umem has published (`record_extent`, `forget_extent`, `cut_extent`);
+//! * pages on a section of their own (past the pool: a rule-32 error at their allocation), which
+//!   umem does not map: xmem, pages and extent together (`show_extent`, `hide_extent`,
+//!   `split_extent`).
 use std::collections::{BTreeMap, HashMap};
 
 /// 64 KiB.
@@ -31,6 +43,17 @@ pub enum Backing {
     /// A page of a umem chunk committed for one of the title's virtual allocations (chunk id, byte
     /// offset in the chunk): memory-ledger.md 6. Its number is internal (above the title's numbers).
     Chunk(u32, u64),
+}
+
+impl Backing {
+    /// The backing of the page `k` pages after this one in the same allocation.
+    pub fn nth(self, k: u64) -> Backing {
+        match self {
+            Backing::Pool(offset) => Backing::Pool(offset + k * PAGE),
+            Backing::Section(id, index) => Backing::Section(id, index + k),
+            Backing::Chunk(id, offset) => Backing::Chunk(id, offset + k * PAGE),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +118,9 @@ pub enum Refusal {
     /// (the title's calls change its physical pages, Pool and Section; umem changes committed memory,
     /// Chunk). The page number or address named.
     NotOwner(u64),
+    /// An extent recorded over an address that does not show the page its owner names (the
+    /// publisher of the page views, umem, did not show it there).
+    NotShown(u64),
 }
 
 #[derive(Default)]
@@ -110,6 +136,10 @@ pub struct Ledger {
     /// the title's views (audit P0-1: xmem kept its own; remediation step 1). Committed memory
     /// (`Backing::Chunk`) has no extents: umem's blocks are its unit.
     extents: BTreeMap<u64, u64>,
+    /// Title pages that left the ledger in a change umem published (`show_title`, `hide_title`):
+    /// pages freed earlier whose last view went. Their owner (xmem, which counts the pages of each
+    /// allocation) takes them (`take_released`).
+    released: Vec<Backing>,
     next: u64,
     /// The next internal number (committed virtual memory's pages; never handed to the title).
     next_internal: u64,
@@ -145,7 +175,7 @@ pub fn set_stream_source(f: fn() -> u64) {
     let _ = STREAM.set(f);
 }
 
-/// The process's ledger (the memory authority; xmem writes through it).
+/// The process's ledger (the memory authority; its writers: the module note).
 pub fn global() -> &'static std::sync::Mutex<Ledger> {
     static L: std::sync::LazyLock<std::sync::Mutex<Ledger>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Ledger::new()));
     &L
@@ -391,6 +421,36 @@ impl Ledger {
         Ok(gone)
     }
 
+    /// umem's publication of a title view (module note): the title page with this backing is shown
+    /// at `at` from now on, in place of what `at` showed. The same page already shown there is left
+    /// as it is (no transition, no generation: a part of a split view made again). Pages freed
+    /// earlier whose last view this removed wait in `take_released`.
+    pub fn show_title(&mut self, at: u64, backing: Backing) -> Result<(), Refusal> {
+        if matches!(backing, Backing::Chunk(..)) {
+            return Err(Refusal::NotOwner(at));
+        }
+        if self.at.get(&at).and_then(|n| self.pages.get(n)).is_some_and(|p| matches!(p.backing, Backing::Chunk(..))) {
+            return Err(Refusal::NotOwner(at));
+        }
+        let gone = self.map_backing(at, backing)?;
+        self.released.extend(gone);
+        Ok(())
+    }
+
+    /// umem's publication of the end of title views (module note): `[at, at + len)` shows nothing
+    /// any more. The extents over it stay until their owner removes them (`forget_extent`,
+    /// `cut_extent`). Pages freed earlier whose last view went wait in `take_released`.
+    pub fn hide_title(&mut self, at: u64, len: u64) -> Result<(), Refusal> {
+        let gone = self.unmap(at, len)?;
+        self.released.extend(gone);
+        Ok(())
+    }
+
+    /// The title pages that left the ledger in changes umem published, since the last call.
+    pub fn take_released(&mut self) -> Vec<Backing> {
+        std::mem::take(&mut self.released)
+    }
+
     /// A page of committed virtual memory shown at `at` (memory-ledger.md 6): made the first time its
     /// backing is shown, with an internal number; shown at one more address when it is already known.
     pub fn show_committed(&mut self, at: u64, backing: Backing) -> Result<Vec<Backing>, Refusal> {
@@ -478,6 +538,73 @@ impl Ledger {
         }
         self.extents.insert(base, len);
         Ok((gone, refused))
+    }
+
+    /// The extent of a view whose pages umem published (module note): `backings.len()` pages at
+    /// `base`, page `k` showing `backings[k]`. Refused, nothing recorded, when it overlaps another
+    /// extent or when an address does not show its page (the publication did not happen).
+    pub fn record_extent(&mut self, base: u64, backings: &[Backing]) -> Result<(), Refusal> {
+        if base % PAGE != 0 {
+            return Err(Refusal::Unaligned(base));
+        }
+        let len = backings.len() as u64 * PAGE;
+        if let Some((b, l)) = self.extent_overlapping(base, base + len) {
+            return Err(Refusal::ExtentOverlap(b, l));
+        }
+        for (k, b) in backings.iter().enumerate() {
+            let at = base + k as u64 * PAGE;
+            if self.shown_at(at).map(|(_, p)| p.backing) != Some(*b) {
+                return Err(Refusal::NotShown(at));
+            }
+        }
+        self.extents.insert(base, len);
+        Ok(())
+    }
+
+    /// The extent at `base` goes; its pages are umem's to hide (module note). Its length; `None`
+    /// if no extent starts there.
+    pub fn forget_extent(&mut self, base: u64) -> Option<u64> {
+        self.extents.remove(&base)
+    }
+
+    /// The extent at `base` loses `[cut_from, cut_to)` and keeps the rest as extents of their own
+    /// ([`Self::split_extent`] for a view whose pages umem publishes: nothing is hidden here).
+    /// False if no extent starts at `base`.
+    pub fn cut_extent(&mut self, base: u64, cut_from: u64, cut_to: u64) -> bool {
+        let Some(len) = self.extents.remove(&base) else { return false };
+        let (from, to) = (cut_from.max(base), cut_to.min(base + len));
+        if from >= to {
+            self.extents.insert(base, len);
+            return true;
+        }
+        if from > base {
+            self.extents.insert(base, from - base);
+        }
+        if to < base + len {
+            self.extents.insert(to, base + len - to);
+        }
+        true
+    }
+
+    /// The extent at `base` after a host operation failed midway on a view whose pages umem
+    /// publishes: cut down to the runs of its pages that are still shown (umem's book, and so the
+    /// ledger's pages, hold what the operation left). Whether a page of it was gone.
+    pub fn trim_extent(&mut self, base: u64) -> bool {
+        let Some(len) = self.extents.remove(&base) else { return false };
+        let (mut gone, mut run) = (false, None);
+        for at in (base..=base + len).step_by(PAGE as usize) {
+            let shown = at < base + len && self.at.contains_key(&at);
+            gone |= at < base + len && !shown;
+            match (run, shown) {
+                (None, true) => run = Some(at),
+                (Some(start), false) => {
+                    self.extents.insert(start, at - start);
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        gone
     }
 
     /// The mapping at `base` goes (its pages show nothing): its length and the backings that became
@@ -829,6 +956,68 @@ mod tests {
         assert!(l.shown_at(a).is_some(), "the freed page still shown in the kept part stays");
         assert!(l.shown_at(a + PAGE).is_none());
         l.check().unwrap();
+    }
+
+    /// The two publications of a title view (module note): umem shows and hides the pages, xmem
+    /// records the extents over published pages only; a part kept through a split is shown again
+    /// without a transition; a freed page whose last view goes waits for its owner.
+    #[test]
+    fn title_views_are_published_by_page_and_recorded_by_extent() {
+        let mut l = Ledger::new();
+        let first = l.allocate(3, pool).unwrap();
+        l.watch_transitions();
+        let a = 0x50_0000_0000u64;
+        let backings = [pool(0), pool(1), pool(2)];
+        assert_eq!(l.record_extent(a, &backings), Err(Refusal::NotShown(a)), "an extent over pages nobody published");
+        for (k, b) in backings.iter().enumerate() {
+            l.show_title(a + k as u64 * PAGE, *b).unwrap();
+        }
+        assert_eq!(l.record_extent(a, &[pool(0), pool(2), pool(1)]), Err(Refusal::NotShown(a + PAGE)), "another page than the one shown");
+        l.record_extent(a, &backings).unwrap();
+        l.check().unwrap();
+        assert_eq!(l.take_transitions().len(), 3);
+        // The same pages shown again where they are: nothing changes.
+        let gen = l.page(first).unwrap().gen;
+        l.show_title(a, pool(0)).unwrap();
+        assert!(l.take_transitions().is_empty() && l.page(first).unwrap().gen == gen);
+        // A split: the middle page hidden by its publisher, the extent cut by its owner.
+        l.free(&[first + FRAMES]).unwrap();
+        l.take_transitions();
+        l.hide_title(a + PAGE, PAGE).unwrap();
+        assert_eq!(l.take_released(), vec![pool(1)], "the freed page went with its last view");
+        assert!(l.take_released().is_empty(), "taken once");
+        assert!(l.cut_extent(a, a + PAGE, a + 2 * PAGE));
+        assert_eq!((l.extent_at(a), l.extent_at(a + 2 * PAGE)), (Some((a, PAGE)), Some((a + 2 * PAGE, PAGE))));
+        l.check().unwrap();
+        // The end of a view.
+        l.hide_title(a, PAGE).unwrap();
+        assert_eq!(l.forget_extent(a), Some(PAGE));
+        assert_eq!(l.forget_extent(a), None);
+        l.check().unwrap();
+        // An extent whose pages a failed host operation left partly hidden is cut to what is shown.
+        let b = a + 0x100_0000;
+        l.allocate(4, |i| pool(10 + i)).unwrap();
+        let four = [pool(10), pool(11), pool(12), pool(13)];
+        for (k, p) in four.iter().enumerate() {
+            l.show_title(b + k as u64 * PAGE, *p).unwrap();
+        }
+        l.record_extent(b, &four).unwrap();
+        assert!(!l.trim_extent(b), "every page shown: nothing to cut");
+        l.hide_title(b + PAGE, PAGE).unwrap();
+        assert!(l.check().is_err());
+        assert!(l.trim_extent(b));
+        assert_eq!((l.extent_at(b), l.extent_at(b + PAGE), l.extent_at(b + 3 * PAGE)), (Some((b, PAGE)), None, Some((b + 2 * PAGE, 2 * PAGE))));
+        l.check().unwrap();
+        l.hide_title(b, 4 * PAGE).unwrap();
+        assert!(l.trim_extent(b) && l.trim_extent(b + 2 * PAGE) && l.extent_at(b + 2 * PAGE).is_none());
+        l.check().unwrap();
+        // Committed memory is not a title view.
+        assert_eq!(l.show_title(a, Backing::Chunk(1, 0)), Err(Refusal::NotOwner(a)));
+        l.show_committed(a, Backing::Chunk(1, 0)).unwrap();
+        assert_eq!(l.show_title(a, pool(0)), Err(Refusal::NotOwner(a)), "a title page shown over committed memory");
+        assert_eq!(l.hide_title(a, PAGE), Err(Refusal::NotOwner(a)));
+        assert_eq!(Backing::Section(7, 2).nth(3), Backing::Section(7, 5));
+        assert_eq!(pool(1).nth(2), pool(3));
     }
 
     /// `check` finds an extent whose page shows nothing (a page unmapped behind the extent's back).

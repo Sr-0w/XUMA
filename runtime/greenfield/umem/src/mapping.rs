@@ -572,6 +572,14 @@ impl Memory {
 
     /// Drop our mappings in `[at, at+len)`; the range stays reserved (PROT_NONE / placeholder).
     pub fn unview(&self, at: usize, len: u64) -> Result<()> {
+        let r = self.unview_locked(at, len);
+        if r.is_ok() {
+            crate::publish::published(at, len, false);
+        }
+        r
+    }
+
+    fn unview_locked(&self, at: usize, len: u64) -> Result<()> {
         let _send = self.send_after(); // binds this prepared go out after the lock (binds.rs `send`)
         Self::check_range(at, len)?;
         let end = at + len as usize;
@@ -709,7 +717,7 @@ impl Memory {
         st.next_block += 1;
         st.blocks.insert(block, BlockState { kind, extents: Vec::new(), mappings: BTreeSet::new() });
         let id = block;
-        st.pools.insert(id, PoolState { block, kind, size, chunk_size, backing: vec![None; (size / chunk_size) as usize] });
+        st.pools.insert(id, PoolState { block, kind, size, chunk_size, backing: vec![None; (size / chunk_size) as usize], title: None });
         Ok(Pool(id))
     }
 
@@ -837,6 +845,9 @@ impl Memory {
         for (_, raw, _) in made {
             unsafe { self.free_raw_chunk(raw) };
         }
+        if result.is_ok() {
+            crate::publish::published(at, len, true);
+        }
         result
     }
 
@@ -912,6 +923,14 @@ impl Memory {
     /// otherwise map `[offset, offset + len)` at `at`) under a single `Memory::state` lock hold,
     /// coalescing contiguous map pieces and updating predecessor runs in O(K).
     pub fn pool_view_gpu_only_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)]) -> Result<()> {
+        let r = self.gpu_only_batch_locked(pool, ops);
+        if r.is_ok() {
+            crate::publish::published_ops(ops);
+        }
+        r
+    }
+
+    fn gpu_only_batch_locked(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -995,6 +1014,14 @@ impl Memory {
     /// otherwise map `[offset, offset + len)` at `at`), coalescing adjacent unviews and
     /// same-chunk views into minimal `mmap` calls and updating lookup/binds once per round.
     pub fn pool_view_cpu_batch(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)], is_host_range: bool) -> Result<()> {
+        let r = self.cpu_batch_locked(pool, ops, is_host_range);
+        if r.is_ok() {
+            crate::publish::published_ops(ops);
+        }
+        r
+    }
+
+    fn cpu_batch_locked(&self, pool: Pool, ops: &[(u64, u64, usize, Option<Kind>)], is_host_range: bool) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -1476,7 +1503,7 @@ mod tests {
     fn record_dummy_map(st: &mut State, addr: usize, len: u64, block: u64, chunk: u32, chunk_off: u64) {
         st.maps.insert(
             addr,
-            crate::Mapping { len, block, recs: Vec::new(), chunk, chunk_off, run: len, cpu: true },
+            crate::Mapping { len, block, recs: Vec::new(), chunk, chunk_off, run: len, cpu: true, title: None },
         );
     }
 

@@ -2,8 +2,21 @@
 //! image bound there is that page). The pages stay where umem placed them; nothing is pinned or
 //! moved (the VRAM homes of pass A v1 are gone, E3 S6: placement by use is a pass H capability,
 //! through ledger transactions only).
-use crate::Memory;
+use crate::{derived, ledger, Memory};
 use ash::vk;
+
+/// [`Memory::in_place`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlace {
+    /// The pages of the range at the owner's position are this device memory: (memory, offset,
+    /// bytes that follow in the same mapping and chunk, memory type).
+    Memory(vk::DeviceMemory, u64, u64, u32),
+    /// The title changed pages of the range after the event the owner handles: what the address
+    /// shows now is not that event's memory.
+    Pending,
+    /// The range is not wholly inside one mapping.
+    No,
+}
 
 impl Memory {
     /// The Vulkan memory and offset that title address `cpu` is backed by now (an image bound in
@@ -13,19 +26,54 @@ impl Memory {
         Some((<vk::DeviceMemory as vk::Handle>::from_raw(d.memory), d.memory_off + (cpu as u64 - d.start)))
     }
 
-    /// The device memory behind `[cpu, cpu + len)` for an image bound in place over it, from the
-    /// mapping book (the state lock: what is mapped now, not a lookup record that may be stale;
-    /// vk229: a lock-free record named a page the ledger no longer knew): (memory, offset, bytes
-    /// that follow in the same mapping and chunk, memory type), or None when the range is not
-    /// wholly inside one current mapping.
-    pub fn memory_in_place(&self, cpu: usize, len: u64) -> Option<(vk::DeviceMemory, u64, u64, u32)> {
-        {
-            let st = self.lock_state();
-            let (&ms, m) = st.maps.range(..=cpu).next_back()?;
-            if cpu + len as usize > ms + m.len as usize {
-                return None;
-            }
-        }
-        self.memory_of(cpu)
+    /// The one question an owner asks before it makes an object of the pages at `[cpu, cpu + len)`
+    /// (an image bound in place): the device memory of those pages **at the owner's position**
+    /// (contract C0, docs/xuma/ledger-publication-audit.md). Answered under the derived registry's
+    /// lock, the state lock and the ledger's, so the mapping book, the ledger and the changes
+    /// pending for the owner are one consistent state: the book says where the memory is, the
+    /// ledger which pages they are, and the two must name the same pages. A mapping of the book
+    /// whose pages the ledger does not show at the position, with no change pending, breaks the
+    /// publication contract (umem publishes both in one critical section): a rule-32 invariant,
+    /// and no object is made.
+    ///
+    /// (Before: `pending_over`, then `unknown_over`, then the book alone, three states read apart;
+    /// vk229, a stale lookup record; vk233, a page in the book before its ledger record.)
+    pub fn in_place(&self, cpu: usize, len: u64) -> InPlace {
+        derived::with_between(
+            || self.lock_state(),
+            |registry, ledger, st| {
+                let Some((&ms, m)) = st.maps.range(..=cpu).next_back() else { return InPlace::No };
+                if cpu + len as usize > ms + m.len as usize {
+                    return InPlace::No;
+                }
+                let range = [(cpu as u64, len)];
+                if registry.pending_over(ledger, &range) {
+                    return InPlace::Pending;
+                }
+                // The backing the book's mapping stands for: a title view's pages, or committed memory.
+                // (A mapping off the ledger's 64 KiB pages has no page there: refused below.)
+                let page = cpu as u64 & !(ledger::PAGE - 1);
+                let delta = page.saturating_sub(ms as u64) / ledger::PAGE;
+                let first = match m.title {
+                    _ if ms as u64 % ledger::PAGE != 0 => None,
+                    Some(t) => Some(t.nth(delta)),
+                    None if !st.pools.values().any(|p| p.block == m.block) => Some(ledger::Backing::Chunk(m.chunk, m.chunk_off).nth(delta)),
+                    None => None,
+                };
+                let seen = registry.backings_at_position(ledger, &range);
+                let differ = seen.iter().enumerate().find(|(k, (_, b))| first.map(|f| f.nth(*k as u64)) != *b || b.is_none());
+                if let Some((k, (at, shown))) = differ {
+                    crate::loud::invariant("C0: umem's book maps title memory whose pages the ledger does not show", || {
+                        format!("in place over {cpu:#x}+{len:#x}: at {at:#x} the book maps {:?}, the ledger shows {shown:?} (mapping {ms:#x}+{:#x})", first.map(|f| f.nth(k as u64)), m.len)
+                    });
+                    return InPlace::No;
+                }
+                // The lookup's records change under the state lock only: this is the mapping looked at.
+                match self.memory_of(cpu) {
+                    Some((memory, offset, remaining, ty)) => InPlace::Memory(memory, offset, remaining, ty),
+                    None => InPlace::No,
+                }
+            },
+        )
     }
 }
