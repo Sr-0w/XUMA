@@ -30,6 +30,9 @@ pub(super) mod intersect;
 /// original by dakisback2 85b0b11b, GPL-3.0).
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
+/// XUMA_RT_PARITY (G2): the lifted loops' walks kept, compared with their queries on the GPU.
+#[path = "rt_parity.rs"]
+mod rt_parity;
 
 /// Threads past a `DispatchX` thread count (`USER_DISPATCH_THREADS_X`), a
 /// child module so it shares the emitter's state (after fork pull request
@@ -181,6 +184,9 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
             }
             Err(e) => {
                 let why = rayquery::lowering_refused(&e);
+                if rayquery::why_enabled() {
+                    eprintln!("HWRT-LOWER refused: {why} (query {:?})", rayquery::REFUSED_QUERY.with(|c| c.get()));
+                }
                 match rayquery::REFUSED_QUERY.take() {
                     Some(h) if excluded.insert(h) => {
                         let w = first_why.get_or_insert(why).clone();
@@ -209,9 +215,21 @@ fn lower_with(parts: &Parts, counted: bool, plan: rayquery::Plan) -> Result<Lowe
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
-        match Lower::new_with(parts, &bad, rq).run(counted) {
+        // XUMA_RT_PARITY: every walk lowered, the lift's plan kept for the comparison.
+        let lower = if super::shader::rt_parity() && rq.is_active() {
+            let mut l = Lower::new_with(parts, &bad, rayquery::Plan::default());
+            l.tlas_srvs = rq.tlas_bindings.clone();
+            l.parity = Some(rq);
+            l
+        } else {
+            Lower::new_with(parts, &bad, rq)
+        };
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
+                if rayquery::why_enabled() {
+                    eprintln!("HWRT-RETRY {v:?}: {why}");
+                }
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -559,6 +577,11 @@ struct Lower<'a> {
     rq: rayquery::Plan,
     /// `RayQuery` handle per lifted query.
     rq_handles: HashMap<usize, V>,
+    /// XUMA_RT_PARITY: the plan of the loops the lift would replace (`rq` is then empty: every
+    /// walk is lowered), their inputs read before each walk, their queries traced after it.
+    parity: Option<rayquery::Plan>,
+    parity_in: HashMap<usize, rt_parity::ParityIn>,
+    parity_out: HashMap<usize, rt_parity::ParityOut>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
@@ -2224,6 +2247,9 @@ impl<'a> Lower<'a> {
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
             rq_handles: HashMap::new(),
+            parity: None,
+            parity_in: HashMap::new(),
+            parity_out: HashMap::new(),
             rq_merge_phis: HashMap::new(),
             s,
             x,
@@ -3037,6 +3063,7 @@ impl<'a> Lower<'a> {
         self.hoist_lds_inits();
         self.find_sections();
         self.inputs()?;
+        self.parity_label();
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -3088,12 +3115,17 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            self.parity_check(b)?;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.region_inst(b, i)?;
+                if self.parity.as_ref().is_some_and(|pl| pl.attr_loads.contains_key(&(b, i))) {
+                    self.close_region()?;
+                    self.parity_attr(b, i).map_err(|w| unsupported(p.blocks[b].offset, w))?;
+                }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
@@ -3108,6 +3140,7 @@ impl<'a> Lower<'a> {
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
             }
+            self.parity_capture(b);
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
@@ -5270,42 +5303,15 @@ impl<'a> Lower<'a> {
     /// (its blocks are replaced by the query, whose inputs they would feed). `Ok`: no value the
     /// program can observe depends on it, on any path, so the lift may give any value there.
     fn unobservable_past_loop(&self, start: Value, loop_blocks: &HashSet<usize>) -> Result<(), String> {
-        let p = self.x.p;
-        let mut dep: HashSet<Value> = HashSet::from([start]);
-        let observable = |inst: &Inst| -> bool {
-            let n = inst.name();
-            let mem = ["buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_", "gds_", "s_load_", "s_buffer_", "s_store_", "s_atomic_", "s_scratch_", "exp", "s_sendmsg", "s_cbranch", "s_setpc", "s_swappc", "s_getpc", "s_call", "s_trap", "s_rfe", "s_dcache", "s_icache", "s_memtime", "s_memrealtime"];
-            mem.iter().any(|m| n.starts_with(m)) || inst.writes.iter().any(|(r, _)| matches!(r, Reg::S(c) if *c == EXEC || *c == EXEC + 1))
-        };
-        loop {
-            let mut grew = false;
-            for (bb, blk) in p.blocks.iter().enumerate() {
-                let replaced = loop_blocks.contains(&bb) || self.rq.skipped_blocks.contains(&bb);
-                for ph in &blk.phis {
-                    if !dep.contains(&ph.value) && ph.args.iter().any(|a| dep.contains(a)) {
-                        if replaced {
-                            return Err(format!("B{bb}: a join of a lifted loop takes it"));
-                        }
-                        dep.insert(ph.value);
-                        grew = true;
-                    }
-                }
-                for inst in &blk.insts {
-                    if !inst.reads.iter().any(|(_, v)| dep.contains(v)) {
-                        continue;
-                    }
-                    if replaced || observable(inst) {
-                        return Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), if replaced { " (a lifted loop's block)" } else { "" }));
-                    }
-                    for &(_, w) in &inst.writes {
-                        grew |= dep.insert(w);
-                    }
-                }
-            }
-            if !grew {
-                return Ok(());
-            }
-        }
+        // Every other lifted walk's blocks (its header included) and inputs; the replaced sites.
+        let rq = &self.rq;
+        let others: HashSet<usize> = rq.skipped_blocks.iter().chain(rq.by_header.keys()).copied().filter(|b| !loop_blocks.contains(b)).collect();
+        let others_inputs: HashSet<Value> = rq.query_list.iter().filter(|q| q.loop_blocks != *loop_blocks).flat_map(|q| rayquery::query_inputs(self.x.p, q)).collect();
+        let sites: HashSet<Site> = rq.attr_loads.keys().chain(rq.dead_sites.keys()).copied().collect();
+        let (kept_blocks, kept_sites) = rq.query_list.iter().find(|q| q.loop_blocks == *loop_blocks).and_then(|q| q.callback.as_ref()).map_or_else(Default::default, |cb| rayquery::kept_code(self.x.p, cb));
+        let konst = |_: Value| None;
+        let replaced = rayquery::Replaced { own: loop_blocks, others: &others, others_inputs: &others_inputs, sites: &sites, st: self.x.st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst };
+        rayquery::observable_past(self.x.p, start, false, &replaced)
     }
 
     /// Diagnostics: the atoms of `b` made in `blocks`.
@@ -15316,38 +15322,146 @@ impl<'a> Lower<'a> {
         e
     }
 
+    /// The incoming values of lane-mask join `v` (phi `i` of IR block `b`): each edge's mask as
+    /// the structure tracked it, from the edge's tail block ([`Self::fill_phis`]).
+    fn fill_mask_phi(&mut self, v: V, b: usize, i: usize) -> Result<(), Stop> {
+        let p = self.x.p;
+        let st = self.x.st;
+        let phi = &p.blocks[b].phis[i];
+        let offset = p.blocks[b].offset;
+        let args = st
+            .phi_masks
+            .get(&phi.value)
+            .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+        let mut incoming = Vec::new();
+        for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            // (a lifted query's header has no back edge left)
+            if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                continue;
+            }
+            let Some(qb) = self.tail[q] else { continue };
+            let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+            let given = self.lifted_exit_mask(b, i, q, n);
+            if given.is_ok() {
+                rayquery::REFUSED_QUERY.set(None);
+            }
+            let arg = given.map_err(|w| unsupported(offset, w))?.unwrap_or(args[n]);
+            let x = self.boolean(arg, qb).map_err(|w| unsupported(offset, w))?;
+            incoming.push((x, qb));
+        }
+        self.s.m.set_phi(v, incoming);
+        Ok(())
+    }
+
+    /// The incoming values of data join `v` (phi `i` of IR block `b`), from each edge's tail
+    /// block ([`Self::fill_phis`]).
+    fn fill_data_phi(&mut self, v: V, b: usize, i: usize) -> Result<(), Stop> {
+        let p = self.x.p;
+        let phi = &p.blocks[b].phis[i];
+        let bit = phi.reg == Reg::Scc;
+        // A join of numbers with dead registers (`dead`): the paths that bring those
+        // never read the result, so they bring zero. Not for a join that is itself a
+        // lane mask (a ballot gives that one as data).
+        let st = self.x.st;
+        let numbers = !bit
+            && !st.masks.contains_key(&phi.value)
+            && !st.highs.contains_key(&phi.value)
+            && phi
+                .args
+                .iter()
+                .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+        let mut incoming = Vec::new();
+        for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                continue;
+            }
+            let Some(qb) = self.tail[q] else { continue };
+            let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+            let arg = phi.args[n];
+            if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
+                let _ = self.lazy_barycentric(arg);
+                // A root parameter nothing read before the join (user
+                // data is loaded on first use, in the entry block).
+                if !self.vals.contains_key(&arg)
+                    && let Some(&(param, dword)) = self.params.get(&arg)
+                {
+                    let val = self.user(param, dword);
+                    self.vals.insert(arg, val);
+                }
+            }
+            let x = match (self.vals.get(&arg).copied(), bit) {
+                (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                (Some(Val::Missing(_)) | None, false)
+                    if numbers && self.dead(arg, &mut Vec::new()) =>
+                {
+                    self.s.m.i32(0)
+                }
+                // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
+                // a stack with its node numbers): the mask comes as the number it is, the
+                // ballot of its lanes where it is written.
+                (Some(Val::Missing(_)) | None, false)
+                    if self.read_phis.contains(&phi.value)
+                        && self.mask_data == MaskData::Console
+                        && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
+                {
+                    match self.mask_dword(arg) {
+                        Ok(x) => x,
+                        Err(why) => return Err(Stop::Retry(phi.value, why)),
+                    }
+                }
+                // SCC of a mask operation ("some lane is left") joined with a scalar test:
+                // the compiler branches around code that sets SCC and tests SCC after it,
+                // the skip bringing "no lane" along. As data it is "some lane of the wave
+                // has the bit" - right only if the wave took that skip together, as the
+                // console does: a lane that skipped alone would bring "some lane" where the
+                // console has the skipped code's SCC. So the branch must be one the wave
+                // takes together; else its region is named for `emit`'s retry to widen it.
+                (Some(Val::Missing(_)) | None, true)
+                    if self.read_phis.contains(&phi.value)
+                        && self.mask_data == MaskData::Console
+                        && st.scc_some.contains_key(&arg) =>
+                {
+                    let per_lane = (!st.wide.contains(&q) || st.host_wide.contains(&q))
+                        && matches!(st.exits[q], LaneExit::Branch { when, .. }
+                            if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
+                    if per_lane {
+                        for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                            need(other);
+                        }
+                        return Err(Stop::Retry(phi.value, LANE_MASK));
+                    }
+                    match self.scc_some(arg) {
+                        Ok(x) => x,
+                        Err(why) => return Err(Stop::Retry(phi.value, why)),
+                    }
+                }
+                (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
+                    return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                }
+                (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
+                    return Err(Stop::Retry(phi.value, why));
+                }
+                _ if self.read_phis.contains(&phi.value) => {
+                    return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                }
+                _ if bit => self.s.m.bool(false),
+                _ => self.s.m.i32(0),
+            };
+            incoming.push((x, qb));
+        }
+        self.s.m.set_phi(v, incoming);
+        Ok(())
+    }
+
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         // Lane-mask joins first (what an edge brings may ask for more joins,
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
-        let st = self.x.st;
         self.in_phi_mask = true;
         let phi_masks_res: Result<(), Stop> = (|| {
             while let Some((v, b, i)) = self.pending_masks.pop() {
-                let phi = &p.blocks[b].phis[i];
-                let offset = p.blocks[b].offset;
-                let args = st
-                    .phi_masks
-                    .get(&phi.value)
-                    .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
-                let mut incoming = Vec::new();
-                for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                    // (a lifted query's header has no back edge left)
-                    if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                        continue;
-                    }
-                    let Some(qb) = self.tail[q] else { continue };
-                    let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                    let given = self.lifted_exit_mask(b, i, q, n);
-                    if given.is_ok() {
-                        rayquery::REFUSED_QUERY.set(None);
-                    }
-                    let arg = given.map_err(|w| unsupported(offset, w))?.unwrap_or(args[n]);
-                    let x = self.boolean(arg, qb).map_err(|w| unsupported(offset, w))?;
-                    incoming.push((x, qb));
-                }
-                self.s.m.set_phi(v, incoming);
+                self.fill_mask_phi(v, b, i)?;
             }
             Ok(())
         })();
@@ -15379,99 +15493,7 @@ impl<'a> Lower<'a> {
             }
         }
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
-            let phi = &p.blocks[b].phis[i];
-            let bit = phi.reg == Reg::Scc;
-            // A join of numbers with dead registers (`dead`): the paths that bring those
-            // never read the result, so they bring zero. Not for a join that is itself a
-            // lane mask (a ballot gives that one as data).
-            let st = self.x.st;
-            let numbers = !bit
-                && !st.masks.contains_key(&phi.value)
-                && !st.highs.contains_key(&phi.value)
-                && phi
-                    .args
-                    .iter()
-                    .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
-                    continue;
-                }
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let arg = phi.args[n];
-                if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
-                    let _ = self.lazy_barycentric(arg);
-                    // A root parameter nothing read before the join (user
-                    // data is loaded on first use, in the entry block).
-                    if !self.vals.contains_key(&arg)
-                        && let Some(&(param, dword)) = self.params.get(&arg)
-                    {
-                        let val = self.user(param, dword);
-                        self.vals.insert(arg, val);
-                    }
-                }
-                let x = match (self.vals.get(&arg).copied(), bit) {
-                    (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
-                    (Some(Val::Missing(_)) | None, false)
-                        if numbers && self.dead(arg, &mut Vec::new()) =>
-                    {
-                        self.s.m.i32(0)
-                    }
-                    // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
-                    // a stack with its node numbers): the mask comes as the number it is, the
-                    // ballot of its lanes where it is written.
-                    (Some(Val::Missing(_)) | None, false)
-                        if self.read_phis.contains(&phi.value)
-                            && self.mask_data == MaskData::Console
-                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
-                    {
-                        match self.mask_dword(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
-                        }
-                    }
-                    // SCC of a mask operation ("some lane is left") joined with a scalar test:
-                    // the compiler branches around code that sets SCC and tests SCC after it,
-                    // the skip bringing "no lane" along. As data it is "some lane of the wave
-                    // has the bit" - right only if the wave took that skip together, as the
-                    // console does: a lane that skipped alone would bring "some lane" where the
-                    // console has the skipped code's SCC. So the branch must be one the wave
-                    // takes together; else its region is named for `emit`'s retry to widen it.
-                    (Some(Val::Missing(_)) | None, true)
-                        if self.read_phis.contains(&phi.value)
-                            && self.mask_data == MaskData::Console
-                            && st.scc_some.contains_key(&arg) =>
-                    {
-                        let per_lane = (!st.wide.contains(&q) || st.host_wide.contains(&q))
-                            && matches!(st.exits[q], LaneExit::Branch { when, .. }
-                                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
-                        if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
-                            }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
-                        }
-                    }
-                    (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
-                    }
-                    (Some(Val::Missing(why)), _) if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, why));
-                    }
-                    _ if self.read_phis.contains(&phi.value) => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
-                    }
-                    _ if bit => self.s.m.bool(false),
-                    _ => self.s.m.i32(0),
-                };
-                incoming.push((x, qb));
-            }
-            self.s.m.set_phi(v, incoming);
+            self.fill_data_phi(v, b, i)?;
         }
         // A merged query's selector: which query brought each edge (none: a miss).
         for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {

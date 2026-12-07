@@ -1,0 +1,144 @@
+# G2: hardware ray queries (state, proofs, parity, next steps)
+
+Lead's order (PLAN.md "G2: hardware ray queries, order of work"):
+1. soundness;
+2. parity;
+3. real triangle vertices;
+4. path-sensitive analysis;
+5. full conversion, then the builder.
+
+Contract: CONTRACTS.md C10. External review: [g2-external-review.md](g2-external-review.md).
+
+## Step 1: every substituted value proven (done, 2026-12-08)
+
+`observable_past` / `observed_past` (vkshader `emit/rayquery.rs`) is a forward dependence closure over the SSA form, to a fixed point, with the lifted program's shape (`Replaced`):
+
+- the walk's blocks are replaced, but its callback is kept;
+- reads of the walk's own state, made by its callback, are not observations;
+- a value made past the walk and read inside it means an enclosing loop: refused;
+- other lifted walks: only their query inputs are observable;
+- replaced sites (attribute loads, dead sites) observe nothing and depend on no register;
+- an old destination is a read unless the instruction overwrites the whole VGPR in every lane that runs it (`overwrites_whole`).
+
+**Observable:** memory accesses (loads included), exports, messages, EXEC writes, branches.
+
+**Test modes for the start value:**
+- `Tests::EqualTo(miss)`: equality with the walk's start value gives the hit status. Copies are followed through unguarded plain moves and through joins with the start value itself.
+- `Tests::Sign`: ordered tests against zero.
+
+### Coverage of the store
+
+The store has 64 programs with walks and 397 loops. Measured with the Vulkan host's settings: host wave 64, as translate-dir uses.
+
+| State | Loops lifted |
+|---|---|
+| before (unproven rules) | 362 |
+| after the proofs | 10 (4 programs fully, 6 partly) |
+
+The lead accepts the drop until step 4.
+
+### What stops the others
+
+Every refusal names its first observable read and the chain that reaches it (`BOXON_HW_RT_WHY=1`, `HWRT-DZ`, `HWRT-HIT`, `HWRT-CB`).
+
+**Dominant reasons:**
+- a walk value that reaches an EXEC write (`s_and_saveexec`, `v_cmpx`) or a load address;
+- a merge with a value of another path, then a compare.
+
+Those chains need the path-sensitive analysis: is the walk's value the one selected on the lanes that observe it?
+
+**Bugs found on the way:**
+- **Start value read after the callback rebound it.** The emission read the committed pointer's start value after the callback's lowering had rebound the walk's header join, which gave a forward reference. It is now read before the callback.
+- **Wrong test host.** The store test ran with the D3D12 host's wave (32), unlike translate-dir. It now uses the Vulkan host's settings.
+
+## Step 2: XUMA_RT_PARITY (built, offline-validated; not yet run in the game)
+
+### Switch
+
+`XUMA_RT_PARITY=1` is a translation switch and is part of the translation fingerprint. Every loop the lift would replace keeps its walk (`Lower::rq` is empty). The plan is kept in `Lower::parity` (vkshader `emit/rt_parity.rs`).
+
+### Inputs
+
+The inputs are read at the end of the loop's single entry block:
+- the walk's header joins bound to what that block brings;
+- the lift's own `rq_inputs`: structure, ray, range, mask;
+- the active mask;
+- the accumulator starts.
+
+### The query
+
+The query is traced in the exit block, which must be the walk's only exit, under the active mask. It uses the lift's own `rq_proceed`.
+
+A candidate callback is lowered a second time on fresh DXIL blocks, from the walk's starting state, so the query makes its own commit decisions:
+- the walk's values are hidden, as the lift sees them;
+- the joins and loop counters of the copy are filled at once;
+- the software walk's lowering state is then put back as it was.
+
+### Compared, per lane
+
+- hit status: the committed node pointer against its start value;
+- when both hit, bit for bit: T, barycentrics, front face;
+- accumulators;
+- each committed attribute load after the walk: the walk's loaded words against the query's;
+  - a different identity at an equal T is a tie, which is legitimate;
+  - synthetic words (`ConstU32`, `SynthTriVertex`) are counted apart;
+- console walks stopped early (watchdog flag);
+- heap structures the host had none for.
+
+### Reporting
+
+**Where the counts go:** counted on the GPU per (program, loop) in the diagnostic buffer (`RT_PARITY_AT`, 20 words per entry, `rt_parity_word`), per lane. No wave operation: one would make the program ask for a host wave size.
+
+**Host report:** every 150 presents (vkback `flatviews.rs` `rt_parity_report`).
+- A functional divergence (status, front face, attribute at a different T, accumulator) is a rule-32 error, once per loop.
+- A loop no lane reached is not listed, so it is not validated.
+
+**Not covered** (named at translation): several entries; an exit block other code reaches.
+
+**Side effects:** the counters are the host's buffer. Title memory sees nothing more. With the switch off, nothing is emitted.
+
+### Offline checks
+
+- Every translated program with a compared loop validates with dxil.dll, on the whole store.
+- The host's table layout is checked against the translator's (`rt_parity_table_matches_the_translator`).
+
+### To run
+
+A diagnostic run, never mixed with performance measurements, on the reference save. The report lines go to the run's notes. The interior lighting question needs the loops whose programs light interiors to be covered: today only 10 loops are, so step 4 widens it.
+
+## Step 3: real triangle vertices (design, next)
+
+**Today:** `AttrKind::SynthTriVertex` gives a basis facing the ray in place of the three vertices, and `ConstU32(0x00ffffff)` gives "unquantised" for the BLAS header word. This is a fidelity loss, and a candidate cause of the interior lighting differences.
+
+**Chosen form:** the vertices the host's own bottom level holds, read by the query: `VK_KHR_ray_tracing_position_fetch`.
+- `rayTracingPositionFetch = true` on the RX 7800 XT (vulkaninfo).
+- No copy of the geometry. One identity: the structure the query hit. Its generation and lifetime are the structure's.
+
+**SPIR-V side:** `OpRayQueryGetIntersectionTriangleVertexPositionsKHR` (committed or candidate). XUMA's dxil-spirv base (`b540c8a`) already emits it, from upstream `10b689fc`, from the DXIL that NVAPI's `NvRtCommittedTriangleObjectPositions` / `NvRtCandidateTriangleObjectPositions` make:
+- an opcode and the query's ray-flags call stored into a magic UAV's record;
+- nine `IncrementCounter` results.
+
+**vkshader side:** the lift emits that sequence (XUMA's own register and space for the magic UAV).
+- dxil-probe enables `DXIL_SPV_OPTION_NVAPI` on that register.
+- vkback enables the feature and builds bottom levels with `ALLOW_DATA_ACCESS`.
+
+**To verify:**
+- the positions are in the bottom level's space after the build's geometry transform (our 24-24-16 header transform);
+- the role mapping (`classify_tri_vertex_loads`) gives v0, v1, v2 in index order, as the winding flag keeps them.
+
+XUMA_RT_PARITY's `SUBSTITUTED` count must then fall to 0 on those loads.
+
+**Vertex roles, a finding (2026-12-08):** today `classify_tri_vertex_loads` guesses which load
+is v0, v1, v2 from data flow (the vertex subtracted twice; a `v_mad_f32` operand position) and
+falls back to a fixed order ("[1, 0, 2]", named after one program): a heuristic, not a proof.
+With real vertices the order decides the normal's sign. The ground to use instead: each load's
+address is `triangle node + 12 * index`, `index` decoded from the triangle-id word the lift gives
+as a constant; a constant evaluation of that index (every other input unknown) that yields one
+constant k per load proves the load reads vertex k; otherwise the loop is not lifted. Host side
+done in the working tree (not committed until the translator uses it): umem and vkback's tool
+device enable `VK_KHR_ray_tracing_position_fetch` with ray tracing, bottom levels are built with
+`ALLOW_DATA_ACCESS` (`HwRt::data_access`).
+
+Rejected alternatives:
+- a host geometry table over the title's vertex and index buffers (VIctory-AMD-4K): a second path to the same geometry, with its own decode and generation tracking;
+- a per-triangle normal table (VIctory-RTX): a copy.

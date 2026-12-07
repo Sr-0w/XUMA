@@ -42,7 +42,7 @@ const PAST_EVERY: u64 = 150;
 /// With the diagnostic page bitmap after the table (boxon-vkshader `PAGE_USAGE_AT`, `PAGE_USAGE_BYTES`).
 /// Two bitmaps: pages read by address, then pages written by address (G investigation).
 /// Then the last writer of each page (a shader's container id, one dword per 64 KiB page).
-const FLAT_PAST_BYTES: u64 = SAMPLED_AT + SAMPLED_BYTES;
+const FLAT_PAST_BYTES: u64 = RT_PARITY_AT + RT_PARITY_BYTES;
 const PAGE_WRITER_BYTES: u64 = 4 << (umem::TITLE_ADDRESS_BITS - 16);
 pub(crate) const PAGE_USAGE_AT: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3);
@@ -54,6 +54,12 @@ pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3
 pub(crate) const SAMPLED_WATCH_AT: u64 = PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
 pub(crate) const SAMPLED_AT: u64 = SAMPLED_WATCH_AT + 16;
 pub(crate) const SAMPLED_BYTES: u64 = (crate::RAW_TWIN as u64) / 8;
+/// XUMA_RT_PARITY (G2; boxon-vkshader `RT_PARITY_AT`, `rt_parity_word`): after the material
+/// tracker's bits, one entry of `RT_PARITY_WORDS` dwords per (program, lifted loop).
+pub(crate) const RT_PARITY_AT: u64 = SAMPLED_AT + SAMPLED_BYTES;
+const RT_PARITY_ENTRIES: usize = 4096;
+const RT_PARITY_WORDS: usize = 20;
+const RT_PARITY_BYTES: u64 = (RT_PARITY_ENTRIES * RT_PARITY_WORDS * 4) as u64;
 /// Heap slots from `mem_base` on: the views, the null view and the count.
 pub(crate) const SLOTS: u32 = FLAT_PAST + 1;
 
@@ -152,6 +158,59 @@ impl VulkanBackend {
         out
     }
 
+    /// XUMA_RT_PARITY, every `PAST_EVERY` presents: per (program, loop) the lanes compared since
+    /// the last report and the divergences, told apart (rt_parity.rs): functional (hit status,
+    /// front face, an attribute that differs at a different T) are rule-32 errors, once per loop;
+    /// numeric (T or barycentric bits of the same hit), ties (another hit at the same T), the
+    /// lift's synthetic words that differ, console walks stopped early and structures the host
+    /// had not are counted. A loop no lane reached is not listed (not validated).
+    pub(crate) fn rt_parity_report(&mut self, present: u64) -> Vec<String> {
+        use boxon_vkshader::emit::rt_parity_word as w;
+        static SEEN: std::sync::Mutex<Option<(Vec<[u32; RT_PARITY_WORDS]>, std::collections::HashSet<(u32, u32)>)>> = std::sync::Mutex::new(None);
+        if present % PAST_EVERY != 0 || !boxon_vkshader::emit::rt_parity() {
+            return vec![];
+        }
+        let Some(p) = self.flat_past.as_ref().map(|b| b.ptr as *const u32) else { return vec![] };
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let (prev, failed) = g.get_or_insert_with(|| (vec![[0; RT_PARITY_WORDS]; RT_PARITY_ENTRIES], Default::default()));
+        let mut out = vec![];
+        let (mut loops, mut lanes, mut functional) = (0u32, 0u64, 0u64);
+        for e in 0..RT_PARITY_ENTRIES {
+            let mut now = [0u32; RT_PARITY_WORDS];
+            for (i, x) in now.iter_mut().enumerate() {
+                // SAFETY: host-visible and coherent, FLAT_PAST_BYTES long (RT_PARITY_AT + RT_PARITY_BYTES).
+                *x = unsafe { std::ptr::read_volatile(p.add(RT_PARITY_AT as usize / 4 + e * RT_PARITY_WORDS + i)) };
+            }
+            if now[w::LANES as usize] == 0 {
+                continue;
+            }
+            loops += 1;
+            let d = |i: u32| now[i as usize].wrapping_sub(prev[e][i as usize]);
+            let (id, q) = (now[w::ID as usize], now[w::QUERY as usize]);
+            lanes += u64::from(d(w::LANES));
+            let bad = d(w::STATUS) + d(w::FRONT_FACE) + d(w::ATTR_DIFF) + d(w::ACC_DIFF);
+            functional += u64::from(bad);
+            if d(w::LANES) != 0 {
+                let line = format!(
+                    "vkback live: rt parity {} loop {q}: lanes {} (all {}), status {} front face {} attributes {} of {} (ties {}) callback accumulators {} of {}, numeric: T {} barycentrics {} of {} values, synthetic words differ {}, console walk stopped early {}, no host structure {}; last divergence walk {:#x} query {:#x}",
+                    id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    d(w::LANES), now[w::LANES as usize], d(w::STATUS), d(w::FRONT_FACE), d(w::ATTR_DIFF), d(w::ATTR_LOADS), d(w::ATTR_TIE), d(w::ACC_DIFF), d(w::ACC_VALUES),
+                    d(w::T_BITS), d(w::BARY_BITS), d(w::VALUES), d(w::SUBSTITUTED), d(w::OVERFLOW), d(w::NO_STRUCTURE),
+                    now[w::SAMPLE_SW as usize], now[w::SAMPLE_HW as usize],
+                );
+                if bad != 0 && failed.insert((id, q)) {
+                    umem::loud::fail("ray-query parity: a lifted loop's query diverges from its walk (C10)", || line.clone());
+                }
+                out.push(line);
+            }
+            prev[e] = now;
+        }
+        if loops != 0 {
+            out.push(format!("vkback live: rt parity: {loops} loops reached so far, {lanes} lanes compared and {functional} functional divergences in the last {PAST_EVERY} presents"));
+        }
+        out
+    }
+
     pub(crate) fn past_report(&mut self, present: u64) -> Option<String> {
         if present % PAST_EVERY != 0 {
             return None;
@@ -222,5 +281,15 @@ mod tests {
         assert_eq!(SAMPLED_AT, u64::from(e::MATTRACK_SAMPLED_AT));
         assert_eq!(SAMPLED_BYTES, u64::from(e::MATTRACK_SAMPLED_BYTES));
         assert!(SAMPLED_AT + SAMPLED_BYTES <= FLAT_PAST_BYTES);
+    }
+
+    /// XUMA_RT_PARITY's table is where the translations count into it, inside the buffer.
+    #[test]
+    fn rt_parity_table_matches_the_translator() {
+        use boxon_vkshader::emit as e;
+        assert_eq!(RT_PARITY_AT, u64::from(e::RT_PARITY_AT));
+        assert_eq!(RT_PARITY_ENTRIES, e::RT_PARITY_ENTRIES as usize);
+        assert_eq!(RT_PARITY_WORDS, e::RT_PARITY_WORDS as usize);
+        assert!(RT_PARITY_AT + RT_PARITY_BYTES <= FLAT_PAST_BYTES);
     }
 }

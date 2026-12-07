@@ -175,6 +175,57 @@ pub const PAGE_WRITER_BYTES: u32 = 4 << (TITLE_ADDRESS_BITS - 16);
 pub const MATTRACK_WATCH_AT: u32 = PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
 pub const MATTRACK_SAMPLED_AT: u32 = MATTRACK_WATCH_AT + 16;
 pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
+/// XUMA_RT_PARITY (G2, `rt_parity.rs`): after the material tracker's bits, a table of
+/// [`RT_PARITY_ENTRIES`] entries of [`RT_PARITY_WORDS`] dwords, one per (program, lifted loop)
+/// ([`rt_parity_entry`]; the entry's first two words name them, the host skips one that names
+/// another): the parity counts the host reports (vkback `flatviews.rs`).
+pub const RT_PARITY_AT: u32 = MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES;
+pub const RT_PARITY_ENTRIES: u32 = 4096;
+pub const RT_PARITY_WORDS: u32 = 20;
+/// The entry of loop `query` of the program with container id `id`.
+pub const fn rt_parity_entry(id: u32, query: u32) -> u32 {
+    (id.wrapping_mul(0x9E37_79B1) ^ query.wrapping_mul(0x85EB_CA6B)) % RT_PARITY_ENTRIES
+}
+/// Words of an [`RT_PARITY_AT`] entry (lowering `rt_parity.rs`; vkback `flatviews.rs` reads them).
+pub mod rt_parity_word {
+    /// The program's container id and the loop's query index (plain stores).
+    pub const ID: u32 = 0;
+    pub const QUERY: u32 = 1;
+    /// Lanes compared at the exit.
+    pub const LANES: u32 = 2;
+    /// Hit in one, miss in the other (functional).
+    pub const STATUS: u32 = 3;
+    /// Both hit: ray T differs (bits).
+    pub const T_BITS: u32 = 4;
+    /// Both hit: barycentrics differ (bits).
+    pub const BARY_BITS: u32 = 5;
+    /// Both hit: front face differs (functional).
+    pub const FRONT_FACE: u32 = 6;
+    /// Attribute loads compared, and those whose words differ with T different (functional) or
+    /// T equal (a tie between equidistant hits, legitimate).
+    pub const ATTR_LOADS: u32 = 7;
+    pub const ATTR_DIFF: u32 = 8;
+    pub const ATTR_TIE: u32 = 9;
+    /// Words the lift gives as constants or synthetic values that differ from the walk's.
+    pub const SUBSTITUTED: u32 = 10;
+    /// The walk's iteration-overflow flag set (the console's walk stopped early).
+    pub const OVERFLOW: u32 = 11;
+    /// The host had no structure for the title's (heap entry 0).
+    pub const NO_STRUCTURE: u32 = 12;
+    /// Live-outs compared, and a sample of the last functional divergence's lane values.
+    pub const VALUES: u32 = 13;
+    pub const SAMPLE_SW: u32 = 14;
+    pub const SAMPLE_HW: u32 = 15;
+    /// The callback's accumulators: compared, and those that differ (functional).
+    pub const ACC_VALUES: u32 = 16;
+    pub const ACC_DIFF: u32 = 17;
+}
+
+/// `XUMA_RT_PARITY=1`: the lifted loops keep their walks and are compared with their queries.
+pub fn rt_parity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_RT_PARITY").is_ok_and(|v| v == "1"))
+}
 
 /// `XUMA_MATTRACK_SPV`: 0 (off, unset), 1 (texel reads mark their heap slot), 2 (and the watched
 /// slot counts its hits). In the translation fingerprint (`translation_fingerprint`).

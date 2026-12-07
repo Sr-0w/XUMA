@@ -282,6 +282,10 @@ impl Live {
         if let Some(l) = self.be.past_report(self.stats.presents) {
             (self.log)(&l);
         }
+        // XUMA_RT_PARITY: the lifted loops' queries against their walks (C10).
+        for l in self.be.rt_parity_report(self.stats.presents) {
+            (self.log)(&l);
+        }
         // `<shot>.probe`: one frame's pixel history (pixprobe.rs), in per-op mode.
         if let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
             match self.be.probe_at_present(&base, &mut |l| (self.log)(l)) {

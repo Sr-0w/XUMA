@@ -422,7 +422,12 @@ fn the_store_containers_lift_their_ray_queries() {
         return;
     };
     let _g = HwRt::on(true);
+    // The Vulkan host's wave (64), not the D3D12 host's `HwRt` sets (the guard restores it).
+    lower::TEST_HOST_WAVE.set(Some(64));
     let (mut programs, mut whole, mut partly, mut none) = (0, 0, 0, 0);
+    let mut loops = (0u32, 0u32);
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    let mut invalid: Vec<String> = vec![];
     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
     for e in std::fs::read_dir(dir).expect("the containers").flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -430,13 +435,35 @@ fn the_store_containers_lift_their_ray_queries() {
             continue;
         }
         let bytes = std::fs::read(e.path()).expect("a container");
-        let hs = std::panic::catch_unwind(|| super::translate(&bytes)).unwrap_or_else(|_| panic!("{name}: the translation panicked"));
-        let Ok(hs) = hs else { continue };
+        // Only programs with a node test (decoding is cheap, translating is not).
+        let walks = crate::dxbc::Container::parse(&bytes).ok().and_then(|c| {
+            let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))?;
+            let natives = crate::native_programs(part.data).ok()?;
+            Some(natives.iter().any(|n| crate::gfx10::decode(&n.code).is_ok_and(|insts| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))))
+        });
+        if walks == Some(false) {
+            continue;
+        }
+        // The Vulkan host's settings, as translate-dir sets them.
+        let hs = std::panic::catch_unwind(|| lower::with_vkback_host(|| super::translate(&bytes))).unwrap_or_else(|_| panic!("{name}: the translation panicked"));
+        let Ok(mut hs) = hs else { continue };
         let rq = &hs.ray_queries;
         if rq.found() == 0 {
             continue;
         }
         programs += 1;
+        // A lifted program (with XUMA_RT_PARITY=1: its walks and their compared queries) must
+        // validate.
+        if rq.lifted() > 0
+            && let Some(v) = validator.as_mut()
+            && let Err(e) = v.validate(&mut hs.dxil)
+        {
+            invalid.push(format!("{name}: {e}"));
+        }
+        let rq = &hs.ray_queries;
+        loops.0 += rq.lifted();
+        loops.1 += rq.found();
+        eprintln!("{name}: lifted {} of {} {:?}", rq.lifted(), rq.found(), rq.why);
         match (rq.lifted(), rq.found()) {
             (0, _) => none += 1,
             (n, m) if n == m => whole += 1,
@@ -447,5 +474,6 @@ fn the_store_containers_lift_their_ray_queries() {
             *reasons.entry(why.chars().take(80).collect()).or_default() += 1;
         }
     }
-    eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; {reasons:#?}");
+    eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; loops lifted {} of {}; validator {}; {reasons:#?}", loops.0, loops.1, if validator.is_some() { "loaded" } else { "absent" });
+    assert!(invalid.is_empty(), "lifted programs that do not validate: {invalid:#?}");
 }

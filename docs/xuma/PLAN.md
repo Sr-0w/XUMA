@@ -424,6 +424,37 @@ corruption, no Legacy fallback, no graphical compromise. Goal unchanged: 30 fps 
 gameplay, native 2560x1440, Series X profile, hardware RT on, STRICT Native Only, no frame
 generation, RX 7800 XT.
 
+## G2: hardware ray queries, order of work (lead, 2026-12-07 night)
+
+Correct coverage before coverage: a lower hardware share that is right beats 100 % on
+approximations. No title-specific exception, no silent fallback, no driver change, no weakened
+invariant. External review: [g2-external-review.md](g2-external-review.md).
+
+1. **Soundness of the current lift.** Every value the lift substitutes has a proof; a loop
+   without one stays the software walk (a temporary drop of lifted loops is accepted).
+   `DeadZero` only where `observable_past` proves nothing observable depends on the value
+   (the "BVH-internal scratch" and "implicit old destination only" rules are removed);
+   `expand_ptr_vals` follows explicit copies only. The other substitutions (hit sentinel,
+   candidate constants, the watchdog flag, `ConstU32`, `SynthTriVertex`, dead sites) each get a
+   stated ground in CONTRACTS.md C10 or are replaced (step 3).
+2. **XUMA_RT_PARITY** (design validated): each lifted loop keeps its software walk and also
+   runs the hardware query from the same inputs; every live-out, lane mask and attribute
+   compared on the GPU; coverage counted per program and per loop (a loop never executed is not
+   validated); functional divergences told apart from legitimate numeric differences
+   (equidistant hits) without an arbitrary tolerance; no extra side effect on title memory; no
+   cost with the switch off. Also used to test whether the interior lighting differences come
+   from RT.
+3. **Real triangle vertices** through a host geometry table in place of `SynthTriVertex` (the
+   title's resident vertex and index buffers, decoded as the BLAS build decodes them;
+   generations, lifetimes and the ledger's authority kept; no unjustified copy of geometry).
+4. **Path-sensitive analysis**: dakisback2's lane-disjointness proof and MiniVI's
+   `PreLoopInit`, adapted to XUMA's structuriser with proofs and non-regression tests; then
+   the exit-mask class.
+5. **Full conversion**, then the title's BVH builder removed only once shown unneeded.
+
+H1 (PCIe RAM/VRAM latency) and H2 (Vulkan queue overlap) probes when a technical blocker stops
+the steps above.
+
 ## Long-term direction (lead, 2026-12-06): RT modes, launcher, three components
 
 Documented now so that current decisions stay compatible; **not implemented now** (apart from the
