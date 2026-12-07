@@ -222,8 +222,10 @@ pub const USER_HEAP_BASE: u32 = 0x107;
 /// `heap_slots` 1,245,184) and below the raw twins (`RAW_VIEWS`, 2^21). The host writes it once per
 /// entry, through the virtual slot at [`VIRT_SLOTS`] `+ 32 i`, not per heap slot write.
 pub const VIEWS_AT: u32 = 0x14_0000;
-/// Pass B: entries that fit between [`VIEWS_AT`] and the raw twins.
-pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT;
+/// Pass B: entries that fit between [`VIEWS_AT`] and the raw twins, less the last index below
+/// them: that one is the host heap's null slot (`set_view_heap_limit`: an index past the heap
+/// reads it), which no entry may write.
+pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT - 1;
 /// Pass B: the address range of the virtual slots (one per view-table entry, 32 bytes apart); no
 /// title memory (above the 47-bit user space).
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
@@ -234,8 +236,18 @@ pub const VIEW_TAG_WORD: u32 = u32::from_le_bytes(*b"vVIE");
 /// shader_cache.rs): shaders read the heap slot's record from title memory and decode it
 /// (docs/xuma/pass-b.md).
 pub fn direct_desc() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DIRECT_DESC_HERE.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var("BOXON_DIRECT_DESC").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`direct_desc`] for a test's thread alone (as [`RAW_VIEWS_HERE`]).
+    pub(crate) static DIRECT_DESC_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.

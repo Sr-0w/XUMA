@@ -584,30 +584,28 @@ impl Live {
                         && a < virt_lo
                         && let Some(idx) = self.be.slot_index(a)
                     {
-                        {
-                            if self.be.slot_holds(idx) {
-                                self.be.slot_given_to_entry(idx);
-                                self.slot_cache.remove(a);
-                                DIRECT_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            let vi = crate::VIEWS_AT + e;
-                            let virt = crate::VIRT_SLOTS + u64::from(e) * 32;
-                            if !index_slots && self.be.read_hooks.contains(vi) {
-                                self.be.slot_read_at_index(virt, vi);
-                            }
-                            // The slot is not written, yet the host still answers the view-address
-                            // words of a table (vkshader `USER_VIEW_ADDRESS`, draw.rs) by slot
-                            // address: the entry's address stands at the title slot. (Until
-                            // 2026-12-07 a skipped slot kept the address of what it showed before,
-                            // or 0: a buffer view read by address through a fixed table place read
-                            // other memory.)
-                            let at = self.be.view_addr.get(virt);
-                            if self.be.view_addr.get(a) != at {
-                                self.be.view_addr.insert(a, at);
-                            }
-                            DIRECT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            continue;
+                        if self.be.slot_holds(idx) {
+                            self.be.slot_given_to_entry(idx);
+                            self.slot_cache.remove(a);
+                            DIRECT_LET_GO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
+                        let vi = crate::VIEWS_AT + e;
+                        let virt = crate::VIRT_SLOTS + u64::from(e) * 32;
+                        if !index_slots && self.be.read_hooks.contains(vi) {
+                            self.be.slot_read_at_index(virt, vi);
+                        }
+                        // The slot is not written, yet the host still answers the view-address
+                        // words of a table (vkshader `USER_VIEW_ADDRESS`, draw.rs) by slot
+                        // address: the entry's address stands at the title slot. (Until
+                        // 2026-12-07 a skipped slot kept the address of what it showed before,
+                        // or 0: a buffer view read by address through a fixed table place read
+                        // other memory.)
+                        let at = self.be.view_addr.get(virt);
+                        if self.be.view_addr.get(a) != at {
+                            self.be.view_addr.insert(a, at);
+                        }
+                        DIRECT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
                     }
                 }
                 if r.addr & DEDUPED == 0 {

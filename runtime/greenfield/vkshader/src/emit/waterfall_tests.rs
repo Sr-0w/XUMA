@@ -122,7 +122,10 @@ fn point_clamp() -> [D3D12_SAMPLER_DESC; 1] {
 fn tables_at_zero(shader: &HostShader) -> Vec<u32> {
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
-        assert_eq!(u.root, RootType::Table, "{u:?}");
+        // (A direct translation also asks for the view heap's title address: 0 here, the heap at
+        // title address 0, where no record lies.)
+        let heap_base = |k: u32| k == super::shader::USER_HEAP_BASE || k == super::shader::USER_HEAP_BASE + 1;
+        assert!(matches!(u.root, RootType::Table) || matches!(u.root, RootType::Other(k) if heap_base(k)), "{u:?}");
         ud[u.index as usize] = 0;
     }
     ud
@@ -279,6 +282,38 @@ fn lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
         // Even lanes hold entry 0's offset, odd lanes entry 1's.
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
         assert_eq!(red, want, "{label}");
+    }
+}
+
+/// Whether `shader` asks the host for the view heap's title address: it reads slot records
+/// itself (pass B, direct descriptors).
+fn reads_records(shader: &HostShader) -> bool {
+    shader.user_data.iter().any(|u| u.root == RootType::Other(super::shader::USER_HEAP_BASE))
+}
+
+/// Pass B (direct descriptors): a descriptor each lane has its own of is found through each
+/// lane's own record (until 2026-12-07 a per-lane descriptor kept the title's slot index, which
+/// the host no longer writes for a view-table entry). Here title memory holds no record at the
+/// slots (zeros), so every lane keeps its slot's own descriptor: the record read runs on the GPU
+/// in each lane, bounded to the title window, and the picture is the one without direct mode.
+#[test]
+fn direct_lanes_read_their_own_record_and_keep_a_slot_that_holds_none() {
+    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
+    let classic = build(WATERFALL_INDEXED_WAVE32, false);
+    assert!(!reads_records(&classic.d3d12) && classic.vulkan.as_ref().is_ok_and(|s| !reads_records(s)), "without direct mode no shader reads a record");
+    super::shader::DIRECT_DESC_HERE.set(Some(true));
+    let direct = build(WATERFALL_INDEXED_WAVE32, false);
+    super::shader::DIRECT_DESC_HERE.set(None);
+    assert!(reads_records(&direct.d3d12), "a per-lane descriptor load does not read its record in direct mode");
+    assert!(direct.vulkan.as_ref().is_ok_and(reads_records), "vkback's lowering: {:?}", direct.vulkan.as_ref().err());
+    let first = [[1.0f32, 0.0, 0.0, 1.0]];
+    let second = [[2.0f32, 0.0, 0.0, 1.0]];
+    let views = [View::Texture(1, 1, &first), View::Texture(1, 1, &second), View::RawUav(32)];
+    if let Some(words) = run_vulkan(&direct, &views) {
+        let red: Vec<f32> = words.into_iter().map(f32::from_bits).collect();
+        // Even lanes hold entry 0's offset, odd lanes entry 1's.
+        let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
+        assert_eq!(red, want, "vulkan, direct");
     }
 }
 
