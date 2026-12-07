@@ -23,10 +23,12 @@ struct LiveGuards {
     blocks: BTreeMap<usize, u32>,
     /// Written blocks not guarded again yet (a remapping was under way).
     rearm: BTreeSet<usize>,
-    /// Of those, the blocks of new ranges whose first guarding was put off: nothing saw a store
-    /// into them since their copy's fill, so they are told as written once when they are guarded
-    /// ([`live_take_written`]).
-    fresh_put_off: BTreeSet<usize>,
+    /// Of those, the blocks of new ranges whose first guarding was put off, with a fingerprint of
+    /// their bytes when it was (`None`: not readable then). When they are guarded, a block whose
+    /// bytes are unchanged is not told as written (no store happened in the window: telling it
+    /// would be a fabricated note, vk219: all 16 C8 errors of a run); a changed or unreadable one
+    /// is told, as the store it is or may be ([`live_take_written`]).
+    fresh_put_off: BTreeMap<usize, Option<u64>>,
     /// Blocks of other views made read-only for a vkback block ([`live_cover`]), with that block.
     /// A write through one opens only it ([`open`] with `BOXON_OPEN_ONE_VIEW`, the default), and
     /// is noted at its own address, which is no block of vkback's: this says which block to guard
@@ -174,7 +176,7 @@ pub(super) fn sync_marked(block: usize) -> bool {
 static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
     blocks: BTreeMap::new(),
     rearm: BTreeSet::new(),
-    fresh_put_off: BTreeSet::new(),
+    fresh_put_off: BTreeMap::new(),
     covers: BTreeMap::new(),
     covers_kept: 0,
     sync: BTreeMap::new(),
@@ -236,6 +238,34 @@ fn live() -> std::sync::MutexGuard<'static, LiveGuards> {
 pub(super) fn fault_opened(_dropped: ()) {
     #[cfg(feature = "vklive")]
     crate::vklive::LIVE_WAITS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Put-off blocks told as written because their bytes changed in the window or could not be read.
+pub(crate) static PUT_OFF_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A fingerprint of the bytes of `block` now (`None`: part of it is not committed and readable).
+/// For the blocks whose first guarding was put off: equal before and after means no store landed
+/// in between.
+fn block_print(block: usize) -> Option<u64> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let (start, end) = (block * BLOCK, (block + 1) * BLOCK);
+    let mut at = start;
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || info.Protect == 0 {
+            return None;
+        }
+        at = (info.BaseAddress as usize + info.RegionSize).max(at + 1);
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in (start..end).step_by(8) {
+        // SAFETY: committed, readable memory (checked above); a read races no write of ours.
+        let v = unsafe { std::ptr::read_volatile(w as *const u64) };
+        h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
 }
 
 /// Notes `[at, at + len)` written, for vkback.
@@ -457,7 +487,9 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
         let uncovered = live_protect(&mut g, &mut l.covers, fresh.into_iter());
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
     } else {
-        l.fresh_put_off.extend(fresh.iter().copied());
+        for &b in &fresh {
+            l.fresh_put_off.entry(b).or_insert_with(|| block_print(b));
+        }
         l.rearm.extend(fresh);
     }
 }
@@ -504,11 +536,10 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     }
     let mut want: BTreeSet<usize> = std::mem::take(&mut l.rearm);
     // New blocks whose guarding was put off: guarded with this batch (below, when no remapping is
-    // under way), and told as written once, since nothing saw a store into them until now.
-    if reading.is_some() {
-        let put_off = std::mem::take(&mut l.fresh_put_off);
-        merged.extend(put_off.into_iter().filter(|b| l.blocks.contains_key(b)).map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF)));
-    }
+    // under way; they are in `rearm`), then looked at: told as written only if their bytes changed
+    // since (or cannot be read). The look comes after the guard is up: a store before it changed
+    // the bytes, a store after it faults.
+    let put_off = if reading.is_some() { std::mem::take(&mut l.fresh_put_off) } else { BTreeMap::new() };
     let mut through_other_views = vec![];
     for &(s, e, o) in &merged {
         want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
@@ -531,6 +562,9 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
         live_written().extend(uncovered.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNCOVERED)));
+        let changed: Vec<usize> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != block_print(*b))).map(|(b, _)| b).collect();
+        PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        merged.extend(changed.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF)));
     } else {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;

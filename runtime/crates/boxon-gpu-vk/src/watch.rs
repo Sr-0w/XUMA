@@ -2562,25 +2562,30 @@ mod tests {
     /// waited for the title's next batch and a store in between was seen by nothing.
     #[test]
     fn a_guard_asked_by_the_renderer_is_up_at_once_or_told_as_written_when_put_off() {
-        // SAFETY: a fresh allocation of two blocks, freed at the end.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // SAFETY: a fresh allocation of three blocks, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
-        let other = p + BLOCK;
+        let (other, third) = (p + BLOCK, p + 2 * BLOCK);
         let _ = live_take_written();
         live_arm_now([p as u64, BLOCK as u64].as_ptr(), 1);
         assert!(guarded(p, p + BLOCK), "the guard is not up when the renderer's request returns");
         assert!(!guarded(other, other + BLOCK));
-        // A remapping is under way: the guarding is put off, then made with the next batch and told.
+        // A remapping is under way: the guarding is put off, then made with the next batch. C8
+        // (vk219): a block nobody stored into in the window is not told as written (that note
+        // would be fabricated); a block stored into is.
         let remapping = title_memory_remapping();
-        live_arm_now([other as u64, BLOCK as u64].as_ptr(), 1);
-        assert!(!guarded(other, other + BLOCK));
+        live_arm_now([other as u64, 2 * BLOCK as u64].as_ptr(), 1);
+        assert!(!guarded(other, third + BLOCK));
+        // SAFETY: our own committed, not yet guarded memory.
+        unsafe { std::ptr::write_volatile((third + 40) as *mut u32, 0x5eed) };
         drop(remapping);
         let noted = live_take_written();
-        assert!(guarded(other, other + BLOCK), "a guard that was put off is not up after the next batch");
-        assert!(noted.iter().any(|&(s, e, _)| s <= other && other + BLOCK <= e), "a block whose first guarding was put off was not told as written: {noted:x?}");
+        assert!(guarded(other, third + BLOCK), "a guard that was put off is not up after the next batch");
+        assert!(noted.iter().any(|&(s, e, o)| s <= third && third + BLOCK <= e && o & live::origin::PUT_OFF != 0), "a block stored into while its guarding was put off was not told as written: {noted:x?}");
+        assert!(!noted.iter().any(|&(s, e, _)| s <= other && other + BLOCK <= e), "a block nobody stored into while its guarding was put off was told as written: {noted:x?}");
         assert!(!noted.iter().any(|&(s, e, _)| s <= p && p + BLOCK <= e), "a block guarded at once was told as written: {noted:x?}");
-        live_guard(&[(p as u64, 2 * BLOCK as u64 | 1 << 63)]);
-        title_memory_freed(p, 2 * BLOCK);
+        live_guard(&[(p as u64, 3 * BLOCK as u64 | 1 << 63)]);
+        title_memory_freed(p, 3 * BLOCK);
         // SAFETY: allocated above.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
