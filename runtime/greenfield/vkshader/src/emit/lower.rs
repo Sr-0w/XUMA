@@ -7043,6 +7043,10 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        // (Pass B item 2: a buffer view read by address belongs to the instruction that read it;
+        // the next one's descriptors are its own.)
+        self.by_address = None;
+        self.coherent_by_address = false;
         // A lifted query's leftovers: a constant, or one of its getters.
         if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
             let k = self.s.m.i32(val);
