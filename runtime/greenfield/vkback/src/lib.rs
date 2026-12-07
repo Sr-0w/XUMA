@@ -2975,6 +2975,12 @@ impl Backend for VulkanBackend {
             eprintln!("[submit] lists {:x?}", lists);
         }
         self.bump_serial();
+        // What the lists' work used (RT structures, leases, images let go) goes after this submission.
+        if let Some(h) = self.hwrt.as_mut() {
+            h.seal_open(self.serial);
+        }
+        let serial = self.serial;
+        self.retired.iter_mut().filter(|r| r.0 == crate::hwrt::HwRt::OPEN).for_each(|r| r.0 = serial);
         // The authority of the copies (texwatch.rs): fills recorded from now on run after these lists.
         self.texw.submitted();
         let cpu_open = !self.texw.cpu_open.is_empty();

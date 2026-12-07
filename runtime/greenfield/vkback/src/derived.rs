@@ -471,13 +471,16 @@ impl crate::VulkanBackend {
                 }
                 Owner::RtStructure(dest) => {
                     self.derived.acted[5] += 1;
-                    let serial = self.serial + 1;
+                    let serial = self.hold_serial();
                     if let Some(h) = self.hwrt.as_mut() {
                         tops |= h.forget(dest, serial);
                     }
                 }
                 Owner::RtInput(serial) => {
                     self.derived.acted[6] += 1;
+                    // The build's serial as sealed at its submission (`HwRt::OPEN` while its
+                    // command buffer is still open).
+                    let serial = self.hwrt.as_ref().and_then(|h| h.input_serial(inv.id)).unwrap_or(serial);
                     if let Some(h) = self.hwrt.as_mut() {
                         h.input_gone(inv.id);
                     }

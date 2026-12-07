@@ -9,10 +9,15 @@
   position change), instance table rows at every such address (counted: "instance rows at other
   views"; two structures at one address = rule-32). Deleted (audit 4.6, counters 0 in vk231):
   A2 suspension/revalidation, `built_pages`, `shown_pages`, P2-H `hwrt_relocate`.
-* 42 top levels bound before any build (vk226 42, vk230 46, vk231 42), all in the first ~2 s of
-  ray tracing; the ray query then reads the empty top level (every ray misses). Not yet shown
-  legitimate: diagnostic written (console address, its bytes at the bind, a later build of the
-  address) to decide against the console's semantics (what a never-built structure's bytes give).
+* Top levels bound before any build (vk226 42, vk230 46, vk231 42): vk234's diagnostic shows
+  they are **one** top level (console 0xd5d3ef800), bound from bind 24 to bind 720 (40 binds),
+  its console bytes all zero at the binds (never built), first built at bind 720 at the same
+  address. Not missing bottom levels: a top level the title queries before its first build. Our
+  answer is the empty top level (no hit). Still to show (the remaining step, not assumed): what
+  the title's traversal program does with an all-zero structure on the console: the root
+  pointer it reads from the header (zero: kind 0, a triangle node at the structure's base, all
+  zero vertices, a degenerate triangle) evaluated with the reference walk (`vkshader/src/bvh.rs`:
+  NaN answers compare false, no hit) on the lifted query's source program; then a synthetic test.
 * Residency: vk231's 2.9 GB of copies evicted at the limit for +141 MiB of RT residency had a
   structural cause: for any arena piece the reclaimer evicted at least half a block (128 MiB) of
   least recently used copies scattered over the blocks (room not contiguous: 19 reclaims in one

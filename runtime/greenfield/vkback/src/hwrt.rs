@@ -388,6 +388,30 @@ impl HwRt {
 
     /// `a` is let go: destroyed once the timeline passed `serial` and nothing else names it. A
     /// structure already buried keeps one entry, at the later serial.
+    /// The serial of the open command buffer's submission, before it is known (`hold_serial`):
+    /// leases and graves stamped with it are kept until `seal_open` gives them that serial.
+    pub(crate) const OPEN: u64 = u64::MAX;
+
+    /// The open command buffer was submitted as `serial`: what its work used is let go after it.
+    pub(crate) fn seal_open(&mut self, serial: u64) {
+        let seal = |s: &mut u64| {
+            if *s == Self::OPEN {
+                *s = serial;
+            }
+        };
+        self.leases.iter_mut().for_each(|l| seal(&mut l.0));
+        self.graves.values_mut().for_each(|g| seal(&mut g.0));
+        self.inputs.iter_mut().for_each(|i| seal(&mut i.0));
+        self.named.iter_mut().for_each(|n| seal(&mut n.serial));
+        self.compacts.iter_mut().for_each(|c| seal(&mut c.serial));
+    }
+
+    /// The serial of the build whose inputs are registration `id` (`OPEN` while its command buffer
+    /// is open), if it is still followed.
+    pub(crate) fn input_serial(&self, id: umem::derived::DerivedId) -> Option<u64> {
+        self.inputs.iter().find(|i| i.1 == id).map(|i| i.0)
+    }
+
     fn bury(&mut self, serial: u64, a: Arc<HostAs>) {
         let e = self.graves.entry(Arc::as_ptr(&a) as usize).or_insert((serial, a));
         e.0 = e.0.max(serial);
@@ -629,6 +653,16 @@ fn window(bias: u64, va: u64) -> u64 {
 impl VulkanBackend {
     /// The manager, made at the first call; `None` (said once, loudly) without the device
     /// extensions.
+    /// The serial after which what the work being recorded uses may go: the open command buffer's
+    /// submission, not known yet (`HwRt::OPEN`, sealed at that submission), while one is open; else
+    /// the next submission. "The next serial" was wrong while a command buffer is open: a setup
+    /// flush in the middle of an Execute takes that serial and finishes first (vk234: a compaction
+    /// source buried at it was destroyed before the Execute's tape replayed the copy; driver
+    /// access violation).
+    pub(crate) fn hold_serial(&self) -> u64 {
+        if self.cb.is_some() { HwRt::OPEN } else { self.serial + 1 }
+    }
+
     pub(crate) fn hwrt_mut(&mut self) -> Option<&mut HwRt> {
         if self.hwrt.is_none() && !self.hwrt_refused {
             let made = match self.vk.f.accel.clone() {
@@ -749,7 +783,7 @@ impl VulkanBackend {
             return;
         }
         let Some(cb) = self.cb else { return };
-        let serial = self.serial + 1;
+        let serial = self.hold_serial();
         // Bottom levels first (their host structures exist once planned: a top level's
         // instance table, planned after, names them), then the top levels.
         let (bottoms, tops): (Vec<Build>, Vec<Build>) = builds.into_iter().partition(|b| !b.is_top());
@@ -867,6 +901,7 @@ impl VulkanBackend {
     /// What `b` is given: geometries with their prep dispatches, or the instance table.
     fn hwrt_plan(&mut self, b: Build, bias: u64) -> Result<Planned, String> {
         let refit = refit_enabled();
+        let hold = self.hold_serial();
         let d = &self.d as *const Dev;
         let h = self.hwrt.as_mut().unwrap();
         // SAFETY: `self.d` is not touched through `h` (a separate field).
@@ -907,7 +942,7 @@ impl VulkanBackend {
                 }
                 if let Some((_, old, _, _)) = h.table.take() {
                     // The old table may still be read by work in flight.
-                    h.release(old, true, self.serial + 1);
+                    h.release(old, true, hold);
                 }
                 let entries = rows.len() as u32;
                 h.table = Some((key, tb, entries, rows.into_iter().map(|r| r.1).collect()));
@@ -1065,7 +1100,7 @@ impl VulkanBackend {
     #[allow(clippy::type_complexity)]
     fn hwrt_place(&mut self, mut p: Planned) -> Result<(Planned, vk::AccelerationStructureKHR, u64, vk::BuildAccelerationStructureModeKHR, vk::AccelerationStructureKHR), String> {
         let d = &self.d as *const Dev;
-        let serial = self.serial + 1;
+        let serial = self.hold_serial();
         let h = self.hwrt.as_mut().unwrap();
         // SAFETY: `self.d` is not touched through `h` (a separate field).
         let d = unsafe { &*d };
@@ -1158,7 +1193,7 @@ impl VulkanBackend {
 
     /// `Call::HwRtCopy`: the destination names the source's host structure (no GPU copy).
     pub fn hwrt_copy(&mut self, dest: u64, src: u64, mode: u32) {
-        let serial = self.serial + 1;
+        let serial = self.hold_serial();
         // D3D12 copy modes: 0 clone, 1 compact; 2 visualisation, 3 serialise, 4 deserialise are
         // tools' modes no title path here takes.
         if mode > 1 {
@@ -1200,7 +1235,7 @@ impl VulkanBackend {
     /// The compacted sizes of the bottom levels just built, into the query ring (after the builds'
     /// barrier, in the same command buffer).
     fn hwrt_query_compacted(&mut self, cb: vk::CommandBuffer) {
-        let serial = self.serial + 1;
+        let serial = self.hold_serial();
         let frame = self.frame_no;
         let Some(h) = self.hwrt.as_mut() else { return };
         let fresh = std::mem::take(&mut h.fresh);
@@ -1234,7 +1269,7 @@ impl VulkanBackend {
     pub(crate) fn hwrt_compact_due(&mut self, cb: vk::CommandBuffer) {
         self.hwrt_provision();
         let done = self.refresh_done_serial();
-        let (frame, serial) = (self.frame_no, self.serial + 1);
+        let (frame, serial) = (self.frame_no, self.hold_serial());
         let d = &self.d as *const Dev;
         let Some(h) = self.hwrt.as_mut() else { return };
         // SAFETY: `self.d` is not touched through `h` (a separate field).

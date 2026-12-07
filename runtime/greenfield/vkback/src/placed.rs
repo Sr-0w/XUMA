@@ -123,7 +123,7 @@ impl VulkanBackend {
                     // The last slot of an image kept for its slots (`retire_image`) shows something else.
                     if let Some((views, img)) = self.kept_shown.remove(&old) {
                         self.forget_in_place(img.image);
-                        self.retired.push((self.serial + 1, views, Some(img)));
+                        self.retired.push((self.hold_serial(), views, Some(img)));
                     }
                 }
             }
@@ -142,6 +142,14 @@ impl VulkanBackend {
     /// read freed arena memory that may hold another texture by then (t10/t11: 19-47 images, 66-126
     /// slots, outside `img_slots`). Callers null the slots they know of first, as `unmake` does.
     pub(crate) fn retire_image(&mut self, img: crate::Img, views: Vec<vk::ImageView>, why: &'static str) {
+        let serial = self.hold_serial();
+        self.retire_image_at(img, views, why, serial);
+    }
+
+    /// `retire_image` after `serial`: the open command buffer's submission (`hold_serial`) for an
+    /// image the work being recorded may use; the next serial for one it cannot (budget eviction:
+    /// copies no work of this frame names, freed by the reclaimer's wait for that serial).
+    pub(crate) fn retire_image_at(&mut self, img: crate::Img, views: Vec<vk::ImageView>, why: &'static str, serial: u64) {
         use vk::Handle;
         let raw = img.image.as_raw();
         if let Some(&n) = self.shown.1.get(&raw) {
@@ -149,9 +157,8 @@ impl VulkanBackend {
             self.kept_shown.insert(raw, (views, img));
             return;
         }
-        // Recorded and not yet submitted work goes with the next serial at the latest.
         self.forget_in_place(img.image);
-        self.retired.push((self.serial + 1, views, Some(img)));
+        self.retired.push((serial, views, Some(img)));
     }
 
     /// A view of placed texture `id` starts at level `first`: the levels it is filled and watched

@@ -161,7 +161,8 @@ impl VulkanBackend {
         umem::texpath::gone_as(id, umem::texpath::Gone::Idle);
         self.derived_texture_gone(id);
         let views = self.take_views(img.image);
-        self.retire_image(img, views, "image evicted for the budget while descriptors show it (never: `slot_shows`)");
+        let next = self.serial + 1;
+        self.retire_image_at(img, views, "image evicted for the budget while descriptors show it (never: `slot_shows`)", next);
         if self.texw.watched(id) {
             self.texw.remove(id);
         }
