@@ -1,5 +1,15 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-07 night (latest): merged C8 steps 3/5/6 + RT F5/F11/F12/F7 (Fable, branch
+xuma/closure-c8-rt; reviewed against the target architecture: the ledger's page owns the sync
+marks, one pre-write entry, mappings are not writes; gaps declared in CONTRACTS.md C8) and the
+shader store's canonical state blobs (31345de7: 1,225,501 recorded pipelines were 88,579 once the
+blobs' uninitialised padding is zeroed; `vk-store canon` to run on the store before the next
+bake).** Next: suites on the merged tree, `vk-store canon`, a non-STRICT run (F12 may fire), then
+STRICT; then pass B in direct mode (vk238 was stopped in its bake: 14x too many pipelines).
+Intermittent to look at: umem `t9_concurrent_reader_during_a_transition` failed once under load
+("reads of a stable neighbour faulted"), passed on every rerun.
+
 **2026-12-07 evening (latest): STRICT validated on 35a60f2e** (vk235, vk236, vk237: three
 consecutive whole STRICT runs, ~790 s of play each, boat driven, 0 rule-32, 0 invariant; the lead:
 fidelity particularly good, no flicker). E3 S7 done; C8 step 7's STRICT part done. In progress
@@ -7,6 +17,67 @@ fidelity particularly good, no flicker). E3 S7 done; C8 step 7's STRICT part don
 ledger's page, one pre-write entry, mapping events not writes) and RT F5/F11/F12/F7; its merge
 needs a new STRICT run. Next after it: pass B (direct descriptors), per
 performance-architecture-audit.md (branch xuma/performance-audit).
+
+**2026-12-07 night: C8 steps 3, 5, 6 and RT audit F5, F11, F12, F7 (part) (branch
+`xuma/closure-c8-rt`, not merged, not run in the game).** PLAN.md "C8 CPU-store coherence"
+(checklist), CONTRACTS.md C8.8-C8.10, rt-architecture-audit.md section 5.
+* **Step 3, the mark is the page's.** Audit: the PE side decided a synchronisation from three
+  bit sets by the virtual block of the texture's own address and looked other views up in its
+  section book; the renderer answered through the writer's address only
+  (`umem::derived::over`), so a synchronisation asked through another view wrote nothing back.
+  Now: `umem::pagesync` (marks in the ledger with the page: written by owner token, early by
+  position; gone with the page); the renderer marks the pages of its position
+  (`umem::derived::sync_written`, again at each registration of the copy: a GPU-written copy is
+  watched before its memory is mapped) and resolves a synchronisation by page
+  (`over_pages_at_position`); the `SYNC` event names page numbers and byte spans.
+* **Step 5, one pre-write entry** (boxon-gpu-vk `watch/prewrite.rs`): `title_write` (kernel or
+  copy), `title_write_pages`, `TitleWrite::published`, `store` for the fault handler. Found on the
+  way: `live_reopen` and `came_back` opened blocks with no synchronisation; `write_title` (the
+  queue's timestamps and fence values) reported no bytes; a copy synchronised for a kernel or
+  DirectStorage write stayed open to the CPU with nothing to close it (refilled at every
+  Execute until a store by page came); the notice after the bytes opened the guards again
+  (stores until the next batch were not synchronised); a view opened for our own write through
+  an alias was dropped from the guards' books and stayed writable; a new block the kernel was
+  writing when its guard was asked was never guarded afterwards. Removed: `writing`,
+  `about_to_write`, `kernel_writing`, `title_memory_written`, `BOXON_PAGE_WRITES`,
+  `BOXON_STREAM_NOTICE`, the `SYNC` guard-request flag, DirectStorage's own report in `work`.
+* **Step 6, a mapping is not a write.** A view mapped over a guarded page is covered at once
+  (`live::views_mapped`, the ledger's views); an uncovered view is watched by its bytes instead
+  of told as written at every batch; our own writes under way are left out of the fingerprints
+  by page (`OWN_WRITES`), whichever came first.
+* **RT.** F5: an exact title-side write over a structure's footprint ends it. F11: a rebuild with
+  another footprint registers again. F12: the prep counts what it alters, on the GPU; rule 32
+  "hardware RT: build inputs altered by the prep". F7: two GPU tests on `hwrt_build` with no game
+  (builds, instance resolution, ends, altered inputs); no ray is traced by a test yet.
+* **What a run must show** (non-STRICT first: the F12 error and the stricter notes may be met).
+  1. C8 errors stay 0 ("CPU stores reported by page over GPU-written copies ... not applied"),
+     and their origins line shows no `uncovered` (0x40) or `unwatched` (0x400) origin on a
+     conflict; `synchronisations before a CPU store` > 0 with "could not be" 0.
+  2. `synchronisation before a CPU store refused` (PE log) stays 0: a refusal is a write that
+     could not be ordered.
+  3. "copies open to CPU stores now" returns to 0 between streaming bursts (before, copies opened
+     for kernel/DirectStorage writes never closed); texture refills by cause: "open to CPU
+     stores" falls.
+  4. No "cpu sync: the publication of a write the renderer was never asked to synchronise" and no
+     "cpu sync: a SYNC event whose payload is not a request".
+  5. Frame time and the guards' cost: every view of a guarded page is covered now, however many
+     (the 64-view cut of the section book is gone for vkback's guards): `LIVE_ALIASES`, the lock
+     report's guards lines and CPU prep P50/P95 against vk235.
+  6. RT: `hardware RT:` line: "ended by an exact title write" (expected small: streamed structures
+     replaced), "registered again over another footprint", "inputs altered by the prep [..]";
+     unresolved instances stay 0. If "inputs altered" is not 0: which counter, and Ghidra on the
+     console builder for that input class before any change (audit F12).
+  7. The descriptor-heap trackers (`track`) still see writes of ours: no stale descriptor after
+     streaming (the after-bytes notice clears their clean bits and no longer opens the blocks).
+* Suites (CARGO_BUILD_JOBS=4, game runs going on on the machine): vkback 248 passed (policy and
+  `memory_contracts` on the RX 7800 XT included), boxon-gpu-vk `--features vklive --lib` 147,
+  boxon-hle 175, umem 159. umem's `t9_concurrent_reader_during_a_transition` (a reader beside
+  remaps: mapping code this branch does not touch) failed once in the first whole run ("reads of
+  a stable neighbour faulted") and passed in the two whole runs and three single runs after it:
+  intermittent under load, not investigated.
+* Not done: a GPU test that traces a ray (the rig makes no query program); `Unwatched` notes
+  told for want of a fingerprint (`UNKNOWN`) are still told; the two error texts of
+  c8-store-audit.md 7.6.
 
 **2026-12-07 evening: the publication of a mapping (branch `xuma/ledger-publication`, not merged,
 not run in the game).** Audit and fix of vk233's cause:

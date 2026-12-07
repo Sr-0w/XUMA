@@ -28,7 +28,9 @@ pub(crate) enum Path {
     Beside = 5,
 }
 
-/// Block state bits.
+/// Block state bits: the block is guarded; the page it shows carries the ledger's written mark
+/// (a GPU-written copy is made from it), its early mark (an Execute the renderer has not
+/// reached writes it), and is shown at more than one address (`umem::pagesync`, C8 step 3).
 pub(crate) const PROTECTED: u64 = 1;
 pub(crate) const SYNCED: u64 = 2;
 pub(crate) const EARLY: u64 = 4;

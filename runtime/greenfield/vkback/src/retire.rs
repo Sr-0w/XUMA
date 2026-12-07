@@ -49,13 +49,21 @@ impl VulkanBackend {
         self.derived_exact_gone();
         if let Some(h) = self.hwrt.as_mut() {
             let unresolved = h.stats.unresolved_instances;
+            let altered = h.stats.altered;
             let pieces = h.retire(&self.d, done);
             let now = h.stats.unresolved_instances - unresolved;
+            let altered_now: Vec<(usize, u64)> = (0..4).map(|k| (k, h.stats.altered[k] - altered[k])).filter(|a| a.1 != 0).collect();
             let gone = h.inputs_done(done);
             for id in gone {
                 self.derived_drop(id);
             }
             self.hwrt_return_pieces(pieces);
+            if !altered_now.is_empty() {
+                // RT audit F12: the host structure holds this geometry differently from what
+                // the title gave the builder (never silent: counted on the GPU by the prep).
+                let what: Vec<String> = altered_now.iter().map(|&(k, n)| format!("{n} {}", crate::hwrt::ALTERED[k])).collect();
+                self.fail("hardware RT: build inputs altered by the prep", || format!("in the builds the GPU ran up to serial {done}: {}", what.join("; ")));
+            }
             if now > 0 {
                 // C9.7 (audit P2-H): a ray misses geometry the console's structure holds.
                 let what: Vec<String> = self.hwrt.as_ref().map(|h| h.unresolved_keys.iter().take(6).map(|k| {

@@ -313,34 +313,64 @@ Checklist (in order):
    boxon-gpu-vk watch/live.rs `origin`), PE-side refusals (`SYNCS[2]`) exposed, instrumented run:
    the real distribution of C8 origins. (STRICT aborts at the first rule-32: the distribution is
    taken non-STRICT, then STRICT confirms the first one.)
-2. [~] DirectStorage silent corruption of 0058feec (fixed: `writing()` never synchronises; `about_to_write` before the bytes; page-list destinations and the integrity tests still to do): synchronisation before destination bytes
-   change, never after (`writing()` no longer synchronises; DS calls it after `write_title`).
-   Deterministic data-integrity tests: page-list destinations, partial writes, aliases, pages
-   holding newer GPU data; byte contents checked.
-3. [~] Synchronisation owned by the physical-page ledger (decided through every view of the page, `same_page`; fingerprints of the page, `page_print`; keyed by views of sections today, the ledger key still to do): marks keyed by page, every alias of a
-   page gets the same guarantee; `sync_cpu_access` resolves copies through page views.
+2. [x] DirectStorage silent corruption of 0058feec: synchronisation before destination bytes
+   change, never after. Address destinations, GPU-only destinations and page lists (whole and in
+   part) pass the pre-write entry before their bytes (step 5); the notice after the bytes neither
+   synchronises nor opens a guard. Data-integrity tests with bytes checked: page-list
+   destinations and partial writes (boxon-gpu-vk
+   `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`, boxon-hle dstorage
+   page-list test), aliases (`a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported`),
+   pages holding newer GPU data (vkback `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both`,
+   on the GPU, with the unsynchronised control).
+3. [x] Synchronisation owned by the physical-page ledger (2026-12-07, branch
+   `xuma/closure-c8-rt`): the marks are the pages', kept in the ledger (`umem::pagesync`:
+   written, by owner token; early, by position) and shared by every address that shows the page;
+   the PE side's bit sets by virtual block (`SYNCED`, `SYNC_EARLY`, `SYNC_COVER`), its `SYNC`
+   guard requests and its use of the section book for them are deleted. The renderer answers by
+   page (`umem::derived::over_pages_at_position`: the copies made from the page through any
+   address of the event's position; before, through the writer's address only: a
+   synchronisation asked through another view reached no copy). The guards' view lookups are the
+   ledger's too. Tests: aliases, partial pages, page lists, a page with newer GPU data (umem
+   `pagesync.rs`, boxon-gpu-vk, vkback `memory_contracts.rs` on the GPU).
 4. [x] Protection lifetime (65fb0ad7: marks at the Execute with its position, cleared by an acknowledgement of a later one; kernel + other view 39 -> 19): early mark at the Execute, kept until the renderer acknowledges that
    execution position; marks carry a generation/position so an older acknowledgement cannot clear
-   a newer protection.
-5. [~] One CPU write path (`about_to_write` for DirectStorage; the single entry for every writer still to do): a single pre-write entry point with four steps kept apart (intent and
-   synchronisation; authorisation; the modification; publication), no new GPU write able to break
-   the guarantee between authorisation and completion.
-6. [~] Mapping events are not writes (mapping opens fingerprinted and rearmed, put-off blocks fingerprinted; uncovered views still notes): remap, split, cover, reopen produce no store notification;
-   affected resources resolved through physical pages and their views.
+   a newer protection. (Since step 3 the early marks are the pages', in the ledger.)
+5. [x] One CPU write path (2026-12-07): the one pre-write entry, boxon-gpu-vk
+   `watch/prewrite.rs`, with its four steps kept apart (intent and synchronisation by page;
+   authorisation; the modification; publication: the bytes reported once and the renderer told
+   the write is over). Every writer passes it: stores that fault (guarded block, a block opened
+   again after a remapping, a fault that met a mapping change: the last two did not
+   synchronise), kernel reads, DirectStorage (kernel-read and copied address destinations,
+   GPU-only destinations, page lists), the runtime's own writes (`write_title`: reported
+   nothing before). `writing`, `about_to_write`, `kernel_writing`, `title_memory_written`,
+   `BOXON_PAGE_WRITES` and `BOXON_STREAM_NOTICE` are deleted. From a write's synchronisation to
+   its publication the renderer keeps title memory the authority of the copies concerned
+   (`TexWatch::cpu_writes`, closed by the `PUBLISHED` event; before, a copy synchronised for a
+   kernel or DirectStorage write stayed open, refilled at every Execute, until a store by page
+   happened to close it).
+6. [x] Mapping events are not writes (2026-12-07): no mapping change produces a note; a view
+   mapped over a guarded page is read-only at once (before: every guarded view was opened and
+   the new one stayed writable until the next batch); a block a store can reach without a fault
+   (opened by a mapping change or for our own write, left open, or with a view that cannot be
+   made read-only) is watched by its bytes and told only when they changed outside our own
+   writes under way (before: an uncovered view was told as written at every batch). Left, in
+   CONTRACTS.md C8 "Gaps": views inside a split or unmapped earlier in the same change, and the
+   3 ms rest of another view after a fault, are watched by their bytes: a store there is told,
+   not synchronised.
 7. [~] Validation: alias stores, concurrent CPU/GPU access, partial writes, remapping, protection
-   lifetime, DirectStorage, overlapping execution generations; then repeated STRICT runs.
-   Repeated STRICT runs **done** on 35a60f2e: vk235, vk236, vk237, three consecutive whole runs
-   (~790 s of play each, 600 s after the boat marker with the boat driven): 0 rule-32, 0 invariant,
-   no crash. Scope: the opening chapter to the boat, this build. The synthetic categories are
-   steps 3, 5, 6's tests (in progress); their merge needs a new STRICT run.
+   lifetime, DirectStorage, overlapping execution generations; then repeated STRICT runs. The
+   deterministic tests of steps 2, 3, 5, 6 are in. Repeated STRICT runs **done** on 35a60f2e
+   (before steps 3, 5, 6): vk235, vk236, vk237, three consecutive whole runs (~790 s of play
+   each, the boat driven): 0 rule-32, 0 invariant, no crash. Steps 3, 5, 6 need their own runs
+   (non-STRICT first, then STRICT; what they must show: STATE.md, 2026-12-07 night).
 
 Result: vk226 C8 0 over 240 s of gameplay (from 69-77 at the vk219-vk220 baseline). Causes
 found and fixed, each a note that was not a store or a synchronisation missing on a path: put-off
 blocks told as written (fingerprints: e80d5a85, baca5cf0, decbd1ee), mapping opens told as writes
 (baca5cf0), early marks cleared too soon (65fb0ad7), own writes (kernel reads, DirectStorage) told
-late as page notes (aa1651ef). Left: steps 2 (page-list destinations, integrity tests), 3 (ledger
-key), 5 (one entry for every writer), 6 (uncovered views), 7 (repeated STRICT runs, which need
-the RT rule-32 class closed first: STRICT aborts at its first error).
+late as page notes (aa1651ef). Steps 2, 3, 5 and 6 were finished on 2026-12-07 (branch
+`xuma/closure-c8-rt`, tests green, no game run). Left: step 7 (a non-STRICT inventory, then
+repeated STRICT runs).
 
 Evidence so far: vk214 all 16 stores after the GPU write (missed synchronisations); vk215 early
 marks, vk216 kernel-write sync: unchanged; vk218 trace: 3 of 4 reported blocks never seen by a

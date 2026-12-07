@@ -26,10 +26,9 @@ use std::sync::Mutex;
 pub const PAGE: u64 = 64 << 10;
 /// Set in a request's length: stop guarding the range (the texture went).
 pub const UNGUARD: u64 = 1 << 63;
-/// Set in a request's length: a store into the range is synchronised first (the PE side sends a
-/// `SYNC` event and waits before it opens a block of it: docs/xuma/cpu-access-sync.md). With
-/// [`UNGUARD`]: no longer. Such a request changes nothing else about the range's guards.
-pub const SYNC: u64 = 1 << 62;
+// (Until 2026-12-07 a second flag, `SYNC`, asked the PE side to synchronise stores into the
+// range, and the PE side kept that by the virtual block of this address. C8 step 3: it is a mark
+// of the physical pages, set in the ledger where the write is recorded, `TexWatch::sync_on_store`.)
 
 /// Ranges (title address, length | [`UNGUARD`]) the PE side is to guard, taken by `OP_LIVE_GUARDS`.
 pub static GUARD_REQUESTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -97,8 +96,19 @@ pub struct TexWatch {
     /// copy is filled from it ahead of each Execute and written back behind each submission that
     /// wrote it.
     pub cpu_open: std::collections::HashSet<u64>,
-    /// Copies the PE side was asked to synchronise before a store ([`SYNC`] requests).
-    sync_asked: std::collections::HashSet<u64>,
+    /// Copies whose title memory a writer that reports its own bytes (a kernel read,
+    /// DirectStorage, a write of the runtime's) is writing after a synchronisation, with the
+    /// number of such writes under way (C8 step 5): from the synchronisation to the writer's
+    /// publication ([`TexWatch::cpu_write_ends`]). Title memory stays their authority meanwhile,
+    /// as for `cpu_open`: written back behind each submission that wrote them. (The fill the
+    /// write owes them comes with its report, exact, at its position: no fill before each Execute.)
+    pub cpu_writes: HashMap<u64, u32>,
+    /// The copies each such write opened, by its token.
+    cpu_write_tokens: HashMap<u64, Vec<u64>>,
+    /// GPU-written copies whose pages carry the ledger's synchronisation mark, with the owner
+    /// token each marked them under (`umem::pagesync`, C8 step 3): a CPU write into one of those
+    /// pages, through any address, waits for the renderer first.
+    sync_asked: HashMap<u64, u64>,
     /// Copies ahead of title memory filled again from it for an exact title write (counter: the
     /// title writing what the GPU uses, e.g. a streamed initial state), and fills of a copy ahead
     /// of title memory left out because nothing owed them (a retry by time: the GPU copy is the
@@ -202,6 +212,15 @@ pub fn refresh_order(ids: &mut [(u64, bool)], cursor: u64, never_filled: impl Fn
     ids.sort_by_key(|&(id, _)| (!never_filled(id), id <= cursor, id));
 }
 
+impl Drop for TexWatch {
+    /// The marks its copies set on the ledger's pages go with it.
+    fn drop(&mut self) {
+        for (_, owner) in self.sync_asked.drain() {
+            umem::pagesync::written_end(owner);
+        }
+    }
+}
+
 impl TexWatch {
     /// Watches texture `id`: title memory `title` (address, length). Its guards are asked for.
     /// A copy watched already over the same memory keeps its authority (this is a new first fill
@@ -249,8 +268,9 @@ impl TexWatch {
         self.unordered_named.remove(&id);
         self.gpu_kind.remove(&id);
         self.cpu_open.remove(&id);
-        if self.sync_asked.remove(&id) {
-            self.outbox.push((title.0, title.1 | UNGUARD | SYNC));
+        self.cpu_writes.remove(&id);
+        if let Some(owner) = self.sync_asked.remove(&id) {
+            umem::pagesync::written_end(owner);
         }
         self.store_conflicts.1.remove(&id);
         self.deferred.remove(&id);
@@ -266,14 +286,59 @@ impl TexWatch {
         self.outbox.push((title.0, title.1 | UNGUARD));
     }
 
-    /// The GPU writes copy `id`, or may: from now on a store of the title's into its memory is
-    /// synchronised first (asked of the PE side once).
+    /// The GPU writes copy `id`, or may: from now on a CPU write into the pages it is made from
+    /// is synchronised first. The mark is the pages' (C8 step 3): set in the ledger, now, for the
+    /// pages the copy's address showed at the renderer's position, so that it holds through every
+    /// address that shows them and the moment the write is recorded (no request to wait for).
     pub fn sync_on_store(&mut self, id: u64) {
         if let Some(&title) = self.of.get(&id) {
-            if self.sync_asked.insert(id) {
-                self.outbox.push((title.0, title.1 | SYNC));
+            if !self.sync_asked.contains_key(&id) {
+                let owner = umem::pagesync::new_owner();
+                umem::derived::sync_written(owner, &[title]);
+                self.sync_asked.insert(id, owner);
             }
         }
+    }
+
+    /// The copy `id` was registered (again) over what its address shows at the renderer's
+    /// position (its first registration once its pages are there, or after its pages changed):
+    /// if the GPU writes it, the mark moves to the pages it is made from now. (A copy is watched,
+    /// and may be asked to synchronise, before the title maps its memory: marked then, it marked
+    /// nothing.)
+    pub fn sync_pages_again(&mut self, id: u64) {
+        if let (Some(&owner), Some(&title)) = (self.sync_asked.get(&id), self.of.get(&id)) {
+            umem::pagesync::written_end(owner);
+            umem::derived::sync_written(owner, &[title]);
+        }
+    }
+
+    /// Whether title memory is kept the authority of a copy for a CPU write under way.
+    pub fn cpu_open_any(&self) -> bool {
+        !self.cpu_open.is_empty() || !self.cpu_writes.is_empty()
+    }
+
+    /// A writer that reports its own bytes was synchronised (token `token`) and is about to write
+    /// the memory of copies `ids`.
+    pub fn cpu_write_begins(&mut self, token: u64, ids: &[u64]) {
+        for &id in ids {
+            *self.cpu_writes.entry(id).or_default() += 1;
+        }
+        self.cpu_write_tokens.insert(token, ids.to_vec());
+    }
+
+    /// The writer of `token` published its bytes. False: no such write began.
+    pub fn cpu_write_ends(&mut self, token: u64) -> bool {
+        let Some(ids) = self.cpu_write_tokens.remove(&token) else { return false };
+        for id in ids {
+            // (A copy removed meanwhile left the map already.)
+            if let Some(n) = self.cpu_writes.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    self.cpu_writes.remove(&id);
+                }
+            }
+        }
+        true
     }
 
     /// The GPU writes copy `id` in the list being recorded (a render target or depth target bound,
@@ -610,7 +675,31 @@ mod tests {
         assert!(w.watched(7));
         w.remove(7);
         assert!(w.gpu_ahead.is_empty() && w.unordered_unhooked.is_empty());
-        assert_eq!(w.outbox, vec![(0x10_0000, 0x2_0000), (0x10_0000, 0x2_0000 | SYNC), (0x10_0000, 0x2_0000 | UNGUARD | SYNC), (0x10_0000, 0x2_0000 | UNGUARD)]);
+        // The guards' requests only: the synchronisation mark is the pages', in the ledger.
+        assert_eq!(w.outbox, vec![(0x10_0000, 0x2_0000), (0x10_0000, 0x2_0000 | UNGUARD)]);
+    }
+
+    /// C8 step 5: a copy stays open for a writer that reports its own bytes from that writer's
+    /// synchronisation to its publication, per write (two writers of one copy, a copy removed
+    /// meanwhile); a publication without a synchronisation is told.
+    #[test]
+    fn a_copy_is_open_for_an_exact_write_until_that_write_is_published() {
+        let mut w = TexWatch::default();
+        w.add(7, (0x10_0000, 0x2_0000));
+        w.add(8, (0x20_0000, 0x2_0000));
+        assert!(!w.cpu_open_any());
+        w.cpu_write_begins(1, &[7, 8]);
+        w.cpu_write_begins(2, &[7]);
+        assert!(w.cpu_open_any() && w.cpu_writes[&7] == 2 && w.cpu_writes[&8] == 1);
+        assert!(w.cpu_write_ends(1));
+        assert!(w.cpu_writes.get(&7) == Some(&1) && !w.cpu_writes.contains_key(&8));
+        w.remove(7);
+        assert!(!w.cpu_open_any(), "a copy that went is open for nobody");
+        assert!(w.cpu_write_ends(2), "its write still ends");
+        assert!(!w.cpu_write_ends(2) && !w.cpu_write_ends(9), "a publication with no write under way");
+        // A write that synchronised no copy (nothing was made from its pages) still has a token.
+        w.cpu_write_begins(3, &[]);
+        assert!(!w.cpu_open_any() && w.cpu_write_ends(3));
     }
 
     /// Audit P1-5a: with the PE side's entry set (one process), the guard requests of a publish go
@@ -632,7 +721,7 @@ mod tests {
         w.remove(0x7001);
         w.publish();
         let ours: Vec<(u64, u64)> = TAKEN.lock().unwrap().iter().copied().filter(|r| r.0 == 0x7000_0000).collect();
-        assert_eq!(ours, vec![(0x7000_0000, 0x2_0000), (0x7000_0000, 0x2_0000 | SYNC), (0x7000_0000, 0x2_0000 | UNGUARD | SYNC), (0x7000_0000, 0x2_0000 | UNGUARD)]);
+        assert_eq!(ours, vec![(0x7000_0000, 0x2_0000), (0x7000_0000, 0x2_0000 | UNGUARD)]);
         assert!(w.outbox.is_empty());
         assert!(take_requests(usize::MAX).iter().all(|r| r.0 != 0x7000_0000), "a request waited in the queue although the PE side's entry is set");
     }

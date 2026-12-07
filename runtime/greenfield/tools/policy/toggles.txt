@@ -151,7 +151,6 @@ BOXON_LIGHT_REFRESH                    gpu
 BOXON_MESH_OUTPUT_STRICT               gpu
 BOXON_OPEN_ONE_VIEW                    gpu
 BOXON_PAGE_PARTS                       gpu
-BOXON_PAGE_WRITES                      gpu
 BOXON_PLACED_FILLER                    gpu
 BOXON_PORT_DESCRIPTORS                 gpu
 BOXON_PORT_DESCRIPTORS_CHECK           gpu

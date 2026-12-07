@@ -4,7 +4,35 @@
 
 use super::*;
 
+/// What the game-independent tests read of the manager (rt-architecture-audit.md section 6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwRtCounts {
+    /// Host structures named by a console address now (the empty top level is not one).
+    pub structures: usize,
+    pub blas: u64,
+    pub tlas: u64,
+    pub forgotten: u64,
+    pub ended_by_write: u64,
+    pub respanned: u64,
+    pub unresolved_instances: u64,
+    pub altered: [u64; 4],
+}
+
 impl VulkanBackend {
+    /// The manager's counters (`None`: no hardware RT on this device).
+    pub fn hwrt_counts(&self) -> Option<HwRtCounts> {
+        self.hwrt.as_ref().map(|h| {
+            let s = &h.stats;
+            HwRtCounts { structures: h.map.len(), blas: s.blas, tlas: s.tlas, forgotten: s.forgotten, ended_by_write: s.ended_by_write, respanned: s.respanned, unresolved_instances: s.unresolved_instances, altered: s.altered }
+        })
+    }
+
+    /// The bytes the console structure at `dest` is registered over (`None`: no host structure
+    /// there).
+    pub fn hwrt_registered_span(&self, dest: u64) -> Option<u64> {
+        self.hwrt.as_ref().filter(|h| h.map.contains_key(&dest)).and_then(|h| h.dest_registration(dest)).map(|r| r.1)
+    }
+
     /// (RT audit F1, rt-architecture-audit.md 4.2) The bytes of the console structure at
     /// `b.dest`: what its registration covers. `told` is the size estimate the title was answered
     /// for its own builds (exact for those: the title sized them from it). A streamed structure
@@ -54,9 +82,21 @@ impl VulkanBackend {
 
     /// The console structure at `dest` (`span` bytes of title memory) has a host structure: its
     /// registration over those pages, made if there is none (one invalidated left with `forget`).
+    /// (RT audit F11) A rebuild at a registered destination whose footprint is another (a larger
+    /// structure built where a smaller one was, or a smaller one) is registered again over the
+    /// new one: the old registration covered the first build's bytes only, so a change of the
+    /// pages past them was missed, or one of pages no longer the structure's ended it.
     pub(crate) fn hwrt_dest(&mut self, dest: u64, span: u64) {
-        if self.hwrt.as_ref().is_none_or(|h| h.dest_registration(dest).is_some()) {
-            return;
+        match self.hwrt.as_ref().map(|h| h.dest_registration(dest)) {
+            None => return,
+            Some(Some((_, registered))) if registered == span => return,
+            Some(Some((id, _))) => {
+                self.derived_drop(id);
+                if let Some(h) = self.hwrt.as_mut() {
+                    h.stats.respanned += 1;
+                }
+            }
+            Some(None) => {}
         }
         // `span` is the build's size bound, above what the title maps for the structure (vk149: 16 builds
         // over partly unmapped destinations): pages showing nothing are holes, and a page appearing there

@@ -220,6 +220,9 @@ fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, pu
                 offset += len;
                 continue;
             }
+            // A store of the title's with no fault: the pre-write entry first, as a fault would
+            // (C8 step 5; with no lock of ours held).
+            crate::watch::store_without_fault(at);
             match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
                 Beside::Done => {
                     add(1);

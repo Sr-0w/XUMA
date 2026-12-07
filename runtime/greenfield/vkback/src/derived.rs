@@ -142,6 +142,9 @@ impl crate::VulkanBackend {
         }
         let did = self.derived_register(Kind::TextureCopy, &[range], Owner::Copy(id), true);
         self.derived.copies.insert(id, did);
+        // C8 step 3: the synchronisation mark of a GPU-written copy is on the pages it is made
+        // from, which are those of this registration.
+        self.texw.sync_pages_again(id);
     }
 
     /// The write-back job of texture `id` writes `range`: registered if it is not.
@@ -417,8 +420,27 @@ impl crate::VulkanBackend {
                         self.derived.content[1] += 1;
                         self.exact.stale(key);
                     }
-                    // An image in place is the bytes; a write-back job and an RT structure hold no
-                    // copy of them; a build in flight reads them in submission order.
+                    // RT audit F5 (rt-architecture-audit.md 4.1, principle 2): an exact title-side
+                    // write (DirectStorage, a kernel read, a write of the runtime's) into the
+                    // console bytes of a structure ends it at that position, as it does on the
+                    // console: the bytes there are no longer that structure, and its address
+                    // names one again only after a builder call. Not a store the guards saw
+                    // somewhere in the block (it may be a neighbour's), and not the renderer's
+                    // own GPU work (`GpuContent`: with the title's builder forwarded, the
+                    // structure's own console bytes are written by its dispatches).
+                    Some(Owner::RtStructure(dest)) if inv.cause == Cause::Content => {
+                        self.derived.by_id.remove(&inv.id);
+                        umem::derived::unregister(inv.id);
+                        self.derived.acted[5] += 1;
+                        let serial = self.hold_serial();
+                        if let Some(h) = self.hwrt.as_mut() {
+                            h.stats.ended_by_write += 1;
+                            tops |= h.forget(dest, serial);
+                        }
+                    }
+                    // An image in place is the bytes; a write-back job holds no copy of them; an
+                    // RT structure is not ended by a write that is not exact (above); a build in
+                    // flight reads them in submission order.
                     _ => {}
                 }
                 continue;
