@@ -184,10 +184,10 @@ of an optimal-tiling image is opaque by specification.
 | Console layout | In place? | Evidence | What is left to establish |
 |---|---|---|---|
 | Linear, 2D, one level, one layer, not block compressed, sampled or unordered access | **Yes, done.** | `make_linear_in_place`: the driver's row pitch equals the console's (256-byte rows) for 9,240 textures; 12 misfits; test `t5_gate_an_image_in_place_is_the_title_page` | Nothing |
-| Linear with a mip chain or array layers | Unknown | The gate refuses them without asking the driver. Linear images with several levels or layers are optional in Vulkan; the levels' offsets must match the console's | Test T-A |
-| Linear, block compressed | Unknown | The gate refuses them without asking | Test T-A |
-| Linear 3D, 1D | Unknown | Refused by the gate | Test T-A |
-| Linear render target | Unknown | Refused by the gate; needs `COLOR_ATTACHMENT` in the linear features. The title's maps the CPU reads (texback kinds) are the candidates | Test T-A; count of such targets (census) |
+| Linear with a mip chain or array layers | **Yes (S1, 2026-12-07)** | `vk-linprobe`: the driver allows 15 levels and 8192 layers with LINEAR tiling; every level's and layer's offset and row pitch equal the console's (addrlib linear on both: smallest level first) | The gate (S5) |
+| Linear, block compressed | **No (S1)** | BC1-BC7 with LINEAR tiling are transfer-only on this driver (not sampled) | Nothing |
+| Linear 3D, 1D | **Yes for 3D (S1)** | 3D with and without levels: offsets, row and depth pitches equal the console's | 1D: not probed (none in the census expected) |
+| Linear render target | **Yes (S1)** | `COLOR_ATTACHMENT` and blending in the linear features of every uncompressed format probed | The gate (S5), with B2 (GPU writes by footprint) |
 | Linear whose pages are not contiguous in one chunk | No with a plain bind | `memory_in_place` gives one run of one chunk | Sparse binding of a linear image: test T-A; 12 cases in vk203, low value |
 | Swizzled without XOR (the streamed textures: 91,539 made) | **No** | The image's layout cannot be chosen or known. Only an undocumented coincidence of the driver's optimal layout with the console's mode would allow it | Test T-B, expected negative; not a foundation even if it passed |
 | XOR modes (render targets, depth) | **No** | Depend on the console GPU's pipe configuration (`Tiling::Xor`: "not addressable"); the image is the authority (C9.3) | Nothing |

@@ -37,6 +37,22 @@ lands.
 * **Check**: umem unit tests; run-time stray-write detector.
 * **Gaps**: identity also kept by xmem `PHYSICAL`/`PAGES`/`SHOWN`, gpu-vk range tables, a Windows
   section per allocation (D/G); texture arena copies, depth twins, re-tiling copies (C).
+* **Driver facts (E3 S1, `vk-linprobe`, RX 7800 XT, 2026-12-07; output
+  `runs/2026-12-07-vk-linprobe.txt`)**. What a page can be read through in place, besides buffers:
+  * Images with LINEAR tiling of uncompressed colour formats are sampled, stored to (unordered
+    access; not the sRGB formats, reached through a mutable-format view) and rendered to (colour
+    attachment, blending), 2D up to 16384x16384 with 15 levels and 8192 layers, 3D up to 8192
+    slices.
+  * Their layout is the console's linear layout, byte for byte, in every shape probed: one level,
+    full mip chains (smallest level first, the largest last), array layers (each layer its whole
+    chain), odd sizes (513x257), 64 KB-row targets (1920x1080 RGBA16F, 11 levels), 3D with and
+    without levels (each depth slice its whole chain): offsets, row pitches (256-byte rows), depth
+    pitches and total sizes agree (9 of 9 shapes). Both are addrlib's linear mode.
+  * Block-compressed formats (BC1-BC7) with LINEAR tiling are transfer-only (not sampled): a linear
+    block-compressed console texture needs a copy. Depth formats have no LINEAR form.
+  * Swizzled and XOR console modes cannot be read in place (the optimal layout is opaque).
+  Consequence: every linear, uncompressed, non-depth console texture or target can be an image
+  bound over its own pages (E3 S5); a copy of one is a C1 gap, not a constraint.
 
 ## C2. Addressing
 * **Contract**: GPU address of title address `a` = `bias + a` (sparse title window, 2^37 bytes),
