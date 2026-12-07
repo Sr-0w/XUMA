@@ -205,6 +205,8 @@ pub(crate) mod origin {
     pub(crate) const OTHER: u16 = 256;
     /// An exact write of our own (DirectStorage, HLE) reported by `title_memory_written`.
     pub(crate) const EXACT: u16 = 512;
+    /// Bytes that changed while a mapping change had the block open (a store nothing else saw).
+    pub(crate) const UNWATCHED: u16 = 1024;
 }
 
 std::thread_local! {
@@ -238,6 +240,44 @@ fn live() -> std::sync::MutexGuard<'static, LiveGuards> {
 pub(super) fn fault_opened(_dropped: ()) {
     #[cfg(feature = "vklive")]
     crate::vklive::LIVE_WAITS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Blocks a mapping change opened (`unguard` with origin `MAPPING`), with their fingerprint then:
+/// not a store (C8, step 6: a mapping fact is no write note), guarded again with the next batch and
+/// told as written only if their bytes changed meanwhile ([`live_take_written`]). Its own lock, as
+/// `LIVE_WRITTEN`'s: taken under the guards' lock, never with [`LIVE`].
+static LIVE_UNWATCHED: Mutex<Vec<(usize, Option<u64>)>> = Mutex::new(Vec::new());
+
+/// `unguard` is about to open `block` for a mapping change: its fingerprint, before it is writable.
+pub(super) fn opened_by_mapping(block: usize) -> bool {
+    if ORIGIN.with(std::cell::Cell::get) != origin::MAPPING || !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let print = block_print(block);
+    LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).push((block, print));
+    true
+}
+
+/// A change of what title memory shows ended: the blocks that were not readable when their
+/// guarding was put off (or when a mapping change opened them) get their fingerprint now. Nothing
+/// can have been stored into memory that was not mapped, so this is the window's true start (vk220:
+/// 13 of 16 C8 errors were put-off blocks told as written for want of a fingerprint).
+pub(super) fn remapping_done() {
+    if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut l = live();
+    for (&b, print) in l.fresh_put_off.iter_mut() {
+        if print.is_none() {
+            *print = block_print(b);
+        }
+    }
+    drop(l);
+    for (b, print) in LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        if print.is_none() {
+            *print = block_print(*b);
+        }
+    }
 }
 
 /// Put-off blocks told as written because their bytes changed in the window or could not be read.
@@ -520,7 +560,8 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     let mut g = guards();
     let mut l = live();
     let mut w = std::mem::take(&mut *live_written());
-    if w.is_empty() && (l.rearm.is_empty() || reading.is_none()) {
+    let unwatched_any = !LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if w.is_empty() && !unwatched_any && (l.rearm.is_empty() || reading.is_none()) {
         return vec![];
     }
     w.sort_unstable();
@@ -540,6 +581,14 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     // since (or cannot be read). The look comes after the guard is up: a store before it changed
     // the bytes, a store after it faults.
     let put_off = if reading.is_some() { std::mem::take(&mut l.fresh_put_off) } else { BTreeMap::new() };
+    // Blocks opened by mapping changes: guarded again (when vkback still wants them), looked at after.
+    let unwatched: Vec<(usize, Option<u64>)> = std::mem::take(&mut *LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    let unwatched: Vec<(usize, Option<u64>)> = unwatched.into_iter().filter(|(b, _)| l.blocks.contains_key(b)).collect();
+    if reading.is_none() {
+        // A remapping is under way: next batch.
+        LIVE_UNWATCHED.lock().unwrap_or_else(|e| e.into_inner()).extend(unwatched.iter().copied());
+    }
+    want.extend(unwatched.iter().map(|&(b, _)| b));
     let mut through_other_views = vec![];
     for &(s, e, o) in &merged {
         want.extend(l.blocks.range(s / BLOCK..e.div_ceil(BLOCK)).map(|(&b, _)| b));
@@ -565,6 +614,14 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         let changed: Vec<usize> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != block_print(*b))).map(|(b, _)| b).collect();
         PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
         merged.extend(changed.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::PUT_OFF)));
+        // (A block unreadable now is not mapped: no store can have landed; its next mapping is an
+        // identity change the ledger tells. Readable now but not then: unknown, told.)
+        let moved: Vec<usize> = unwatched.into_iter().filter(|&(b, before)| match (before, block_print(b)) {
+            (_, None) => false,
+            (Some(x), Some(y)) => x != y,
+            (None, Some(_)) => true,
+        }).map(|(b, _)| b).collect();
+        merged.extend(moved.into_iter().map(|b| (b * BLOCK, (b + 1) * BLOCK, origin::UNWATCHED)));
     } else {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;

@@ -1784,6 +1784,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         PUBLISHED.clear(block);
     }
     for &block in blocks {
+        // C8 step 6: a block opened by a mapping change is not a store; fingerprinted before it is
+        // writable, guarded again with the next batch (`live::opened_by_mapping`).
+        let mapping = live::opened_by_mapping(block);
         let mut old = 0;
         // SAFETY: a block we made read-only (a GPU-only one was never protected: nothing to give back).
         unsafe {
@@ -1796,7 +1799,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
-        live_note(block * BLOCK, BLOCK);
+        if !mapping {
+            live_note(block * BLOCK, BLOCK);
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -2030,6 +2035,7 @@ impl Drop for Remapping {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        live::remapping_done();
     }
 }
 
@@ -2315,6 +2321,15 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
 }
 
 // ---- vkback live: title writes pushed to the renderer (watch/live.rs) --------------------------
+/// The live guards and the runtime's mapping changes are the process's: tests that guard blocks
+/// or change mappings run one at a time (a remapping under way in one puts off another's guards).
+#[cfg(test)]
+static LIVE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+fn live_serial() -> std::sync::MutexGuard<'static, ()> {
+    LIVE_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 mod umemranges;
 pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
@@ -2482,6 +2497,7 @@ mod parts_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
@@ -2494,6 +2510,7 @@ mod tests {
     /// Before the fix the map and unmap hooks noted their whole range as written byte for byte.
     #[test]
     fn a_mapping_change_is_not_a_write_and_the_guard_hooks_report_no_bytes() {
+        let _serial = super::live_serial();
         // SAFETY: a fresh allocation of two blocks, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
@@ -2525,6 +2542,7 @@ mod tests {
     /// (a request with the SYNC bit); the mark is per block, counted, and is not a guard request.
     #[test]
     fn the_blocks_of_gpu_written_copies_are_marked_for_synchronisation() {
+        let _serial = super::live_serial();
         const SYNC: u64 = 1 << 62;
         const UNGUARD: u64 = 1 << 63;
         // (Blocks no other test uses; nothing is mapped there: only the marks are looked at.)
@@ -2562,6 +2580,7 @@ mod tests {
     /// waited for the title's next batch and a store in between was seen by nothing.
     #[test]
     fn a_guard_asked_by_the_renderer_is_up_at_once_or_told_as_written_when_put_off() {
+        let _serial = super::live_serial();
         // SAFETY: a fresh allocation of three blocks, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
@@ -2586,6 +2605,32 @@ mod tests {
         assert!(!noted.iter().any(|&(s, e, _)| s <= p && p + BLOCK <= e), "a block guarded at once was told as written: {noted:x?}");
         live_guard(&[(p as u64, 3 * BLOCK as u64 | 1 << 63)]);
         title_memory_freed(p, 3 * BLOCK);
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// C8 step 6: a guarded block opened by a mapping change is no write: it is guarded again with
+    /// the next batch and not told as written; one whose bytes changed while it was open is told
+    /// (a store nothing else saw), with its origin.
+    #[test]
+    fn a_guarded_block_opened_by_a_mapping_change_is_told_only_if_stored_into() {
+        let _serial = super::live_serial();
+        // SAFETY: a fresh allocation of two blocks, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let q = p + BLOCK;
+        live_guard(&[(p as u64, 2 * BLOCK as u64)]);
+        let _ = live_take_written();
+        assert!(guarded(p, q + BLOCK));
+        title_memory_remapped(p, 2 * BLOCK);
+        // SAFETY: our own committed memory, opened by the mapping change.
+        unsafe { std::ptr::write_volatile((q + 8) as *mut u32, 0xc8) };
+        let noted = live_take_written();
+        assert!(guarded(p, q + BLOCK), "a block a mapping change opened is not guarded again with the next batch");
+        assert!(!noted.iter().any(|&(s, e, _)| s <= p && p + BLOCK <= e), "a mapping change was told as a write: {noted:x?}");
+        assert!(noted.iter().any(|&(s, e, o)| s <= q && q + BLOCK <= e && o & live::origin::UNWATCHED != 0), "a store into a block a mapping change opened was not told: {noted:x?}");
+        live_guard(&[(p as u64, 2 * BLOCK as u64 | 1 << 63)]);
+        title_memory_freed(p, 2 * BLOCK);
         // SAFETY: allocated above.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -2798,6 +2843,7 @@ mod tests {
     /// begun to unmap: no note of it stays behind.
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
+        let _serial = super::live_serial();
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
         // SAFETY: a pagefile section of a block, mapped read-write.
         let view = unsafe {
@@ -2923,6 +2969,7 @@ mod tests {
     /// title code.
     #[test]
     fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
+        let _serial = super::live_serial();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -3026,6 +3073,7 @@ mod tests {
     /// or mapped since.
     #[test]
     fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
+        let _serial = super::live_serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -3117,6 +3165,7 @@ mod tests {
     /// again (they cannot be guarded) until the runtime maps them.
     #[test]
     fn unmapped_blocks_are_reported_once_until_mapped() {
+        let _serial = super::live_serial();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -3269,6 +3318,7 @@ mod tests {
     /// guarded view checks its pages again (and guards the new view).
     #[test]
     fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
+        let _serial = super::live_serial();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -3637,6 +3687,7 @@ mod tests {
     /// count as written wherever else they are shown.
     #[test]
     fn a_view_being_split_leaves_its_pages_unguarded_elsewhere() {
+        let _serial = super::live_serial();
         const SIZE: usize = 3 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages: Vec<usize> = (0..3).map(|k| one / PAGE + k).collect();
@@ -3664,6 +3715,7 @@ mod tests {
     /// itself: the others stay writable, and nothing looks through them all.
     #[test]
     fn a_page_of_many_views_is_guarded_one_view_at_a_time() {
+        let _serial = super::live_serial();
         let (section, one, two) = two_views(BLOCK);
         let filler = one + (1 << 45);
         for n in 0..MANY_VIEWS {
@@ -3683,6 +3735,7 @@ mod tests {
     /// to overflow. Up there no test has guarded blocks.
     #[test]
     fn ranges_past_the_address_space_end_do_not_overflow() {
+        let _serial = super::live_serial();
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
@@ -3700,6 +3753,7 @@ mod mapping_tests {
     /// a read in place waits for a change of mapping.
     #[test]
     fn reads_in_place_and_remappings_wait_for_each_other() {
+        let _serial = super::live_serial();
         // A reader holds; the change does not begin until it lets go.
         let changed = Arc::new(AtomicBool::new(false));
         let reading = title_memory_reading();
@@ -3755,6 +3809,7 @@ mod many_askers_tests {
     /// or forgets it.
     #[test]
     fn bits_go_with_the_guard() {
+        let _serial = super::live_serial();
         // SAFETY: a view of a section of our own, which stays.
         let at = unsafe {
             let section =
