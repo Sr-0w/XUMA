@@ -141,8 +141,6 @@ pub(crate) fn present() -> Option<String> {
     (n % 60 == 0).then(|| {
         let steady_pages: Vec<u64> = h.iter().filter(|(_, v)| v.count_ones() >= 6).map(|(p, _)| *p).collect();
         let steady = steady_pages.len() as u64;
-        // Pass A v2 PoC: the steady set to umem (moves it under `UMEM_HOMES_POC=hot`).
-        umem::set_hot_pages(&steady_pages.iter().map(|p| p * PAGE).collect::<Vec<_>>());
         let mb = |pages: u64| pages * PAGE >> 20;
         // The steady pages by the resource they lie in (generic, by API declaration): a buffer the GPU
         // may write (unordered access), a buffer it only reads, or no buffer resource (raw memory the

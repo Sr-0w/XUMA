@@ -32,24 +32,27 @@ same Vulkan memory at each address: never a copy.
 Today (Boxon on Windows) every home is RAM: the GPU reads all title memory over PCIe (26 GB/s vs
 387 GB/s, PoC). **Moving GPU-only pages to VRAM is the first performance change.**
 
-## 3. Placement by use, migration at a stable address
+## 3. Placement by real use (E3 S6, lead 2026-12-07; pass-a-reassessment.md section 9)
 
-* Initial home from the console attributes: `0x801` (GPU, no CPU) and pages shown only in the
-  GPU-only space -> VRAM; CPU-cached views -> RAM; write-combined `0x2404` -> VRAM-BAR when the
-  title writes them sequentially (uploads), else RAM.
-* CPU touch of a VRAM page: the CPU view is a placeholder, the title faults (VEH): the page (and its
-  contiguous run, up to 2 MiB) migrates home to RAM: GPU copy VRAM -> RAM pages, rebind the window
-  range, map the CPU view, continue. One fence per batch, not per page.
-* GPU-only steady use of a RAM page (counted per run by access sampling: the GPU never faults, so
-  the evidence is "no CPU touch for N frames while the GPU's command lists name it"): batched
-  migration to VRAM, CPU view removed.
-* Hysteresis: a page that migrated stays at least `K` frames; a page that bounced twice is pinned in
-  RAM (counted, reported).
-* Contiguity: migrations and VRAM allocations by runs of 2 MiB where possible (64 KiB scatter costs
-  -43 % stream bandwidth, PoC).
-* Synchronisation: binds go on the sparse queue after a timeline value that covers every queue's
-  work submitted before the decision; title work after the bind waits on the bind's signal. The
-  GPU never sees a half-moved page: copy, then rebind, then release the old home after the fence.
+1. **Title pages: home RAM, from the first map to the last.** No migration, no parked view, no
+   fault path, no watch window: no ping-pong and no global wait by construction. Aliases bind the
+   same memory. (Pass A v1's VRAM homes, devheap, parking, pins and placement thread were deleted
+   in S6: they were not C0-C9 conformant.)
+2. **Derived images** (conversions: swizzled and XOR textures, BC): VRAM, in the arena's copy
+   class. Residence under the budget: only copies no slot shows go, ahead of the limit.
+3. **GPU-written images**: VRAM, never evicted, made at first use (arena class `Written`).
+4. **In-place images**: linear uncompressed textures of every shape the driver lays out as the
+   console (CONTRACTS.md C1 driver facts), on their title pages.
+5. **CPU-written, GPU-read-once data** (detile tables and runs, staging, uploads): host memory
+   (S2: no measurable GPU cost, vk209 -> vk210). **RT structures**: VRAM, arena class `Rt`.
+   GPU -> GPU intermediates (the fill ring): VRAM, sized by measured need.
+6. **Arena**: blocks by class (RT heap blocks, GPU-written images, copies) as a preference; an
+   empty block serves any class; a piece goes elsewhere only into a real free range long enough
+   (S3, vk208/vk209).
+7. **Dynamic RAM/VRAM placement of title pages stays a target capability**, re-evaluated in pass
+   H on objective measures (GPU time bound by reads of title memory over PCIe), and then only
+   through the ledger: transactions, generations, leases (DS-2), dependencies, one-way moves for
+   ranges with proven GPU-only use. Never a silent fallback.
 
 ## 4. Budget, residency, reuse
 

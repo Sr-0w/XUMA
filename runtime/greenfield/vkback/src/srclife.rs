@@ -33,27 +33,15 @@ pub(crate) const GAP_PAGES_MAX: usize = 1 << 20;
 const PART: usize = 512;
 
 // Both were A/B switches, removed in the merge (rule 28): `VKB_TEXTURE_SPILL` (off: refused past the VRAM line;
-// the user's rule that the console never refuses a texture, 2026-11-29, decides it: refusal left slots black)
+// the user's rule that the console never refuses a texture, 2026-11-29, decides it: refusal left slots black;
+// the spill to GTT it kept was never taken and went with E3 S6: past the limit a copy is the books' overrun)
 // and `VKB_GONE_FREE` (off: census only; vram-3 a1 against b1/b2: 4.0-5.0 GB of gone-source copies freed per
 // stream run, copies with a gone source alive at the end 1,392 -> 108-619 MB, gates PASS; learnings vram-3.md).
 
-/// Where a texture filled from title memory is made.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(crate) enum Place {
-    Vram,
-    Gtt,
-}
-
 #[derive(Default)]
 pub(crate) struct Life {
-    /// The next `make_image` takes GTT memory (`Place::Gtt`), taken by it.
-    pub(crate) next_in_gtt: bool,
     /// The start of the view heap a placed view was last written into (`write_slot`): slot addresses of nulled slots.
     pub(crate) heap: u64,
-    /// Images in GTT memory now, with their approximate bytes.
-    gtt: HashMap<vk::Image, u64>,
-    /// Textures made in GTT (counter).
-    pub(crate) spilled: u64,
     /// Copies whose first page was found unmapped, since when.
     gone: HashMap<u64, Instant>,
     /// Where the walk over the copies goes on (an id: the walk is in id order).
@@ -78,47 +66,7 @@ pub(crate) struct Life {
     pub(crate) gap_mapped_later: u64,
 }
 
-impl Life {
-    /// `image` was freed (its memory goes back).
-    pub(crate) fn image_freed(&mut self, image: vk::Image) {
-        self.gtt.remove(&image);
-    }
-
-    pub(crate) fn in_gtt(&mut self, image: vk::Image, bytes: u64) {
-        self.gtt.insert(image, bytes);
-        self.spilled += 1;
-    }
-}
-
 impl VulkanBackend {
-    /// Where a texture filled from title memory is made now, by the books' room (`umem::budget`):
-    /// the card while its heap has room for a block, its blocks have free bytes, or a copy there
-    /// can be evicted for it (`reclaim`); else the PC's memory while that has room; else the
-    /// card (the allocation then passes the limit and the books say so). Sets `Life::next_in_gtt`
-    /// for the `make_image` that follows when it is GTT.
-    pub(crate) fn texture_place(&mut self) -> Place {
-        let Some(books) = self.books() else { return Place::Vram };
-        let block = crate::arena::block() as i64;
-        let inside = |be: &VulkanBackend, vram: bool| be.arena.free_where(None, |ty| be.device_local(ty) == vram) as i64;
-        if books.room(umem::Kind::Vram) >= block || inside(self, true) >= block / 4 || self.evictable_any(umem::Kind::Vram) {
-            return Place::Vram;
-        }
-        if books.room(umem::Kind::GttWriteCombined) >= block || inside(self, false) >= block / 4 {
-            self.life.next_in_gtt = true;
-            return Place::Gtt;
-        }
-        Place::Vram
-    }
-
-    /// The memory type for a texture image in GTT: host-visible, not device-local, write-combined (not cached)
-    /// where the card has one; None: no such type for this image.
-    pub(crate) fn gtt_memory_type(&self, bits: u32) -> Option<u32> {
-        let props = |i: u32| self.d.mem.memory_types[i as usize].property_flags;
-        let ok = |i: u32| bits & (1 << i) != 0 && props(i).contains(vk::MemoryPropertyFlags::HOST_VISIBLE) && !props(i).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-        let n = self.d.mem.memory_type_count;
-        (0..n).find(|&i| ok(i) && !props(i).contains(vk::MemoryPropertyFlags::HOST_CACHED)).or_else(|| (0..n).find(|&i| ok(i)))
-    }
-
     /// Whether memory type `ty` is the card's (device-local).
     pub(crate) fn device_local(&self, ty: u32) -> bool {
         self.d.mem.memory_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
@@ -255,7 +203,6 @@ impl VulkanBackend {
                 named_b += img_bytes(img);
             }
         }
-        let gtt_b: u64 = self.life.gtt.values().sum();
         let (secs, now) = self.texw.stale_report();
         let l = &self.life;
         let w = &self.texw;
@@ -266,8 +213,8 @@ impl VulkanBackend {
             w.partial_never[0], w.partial_never[1], w.partial_named_now(|id| self.naming.contains_key(&id)), l.partial_copied, l.gap_unmap_ahead, l.gap_mapped_later, l.gap_seen.len()
         );
         format!(
-            "  texture life: in GTT {} (~{} MB; spilled {}); copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
-            l.gtt.len(), gtt_b >> 20, l.spilled, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
+            "  texture life: copies whose first page is unmapped {n} (~{} MB), named {named} (~{} MB); let go for a source gone {} unnamed {} named ({} MB, {} slots nulled, {} slot writes kept null while gone); stale texture-seconds: no contents {:.0} ({} now), an older fill {:.0} ({} now), partial {:.0} ({} now); partial fills {} (reads skipped, nothing new mapped: {})",
+            b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
             secs[0], now[0], secs[1], now[1], secs[2], now[2], self.texw.partial_fills, self.texw.partial_skipped
         ) + &parity
     }

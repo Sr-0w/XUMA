@@ -1570,7 +1570,6 @@ impl VulkanBackend {
                             self.arena.free(p);
                             freed_arena = true;
                         }
-                        self.life.image_freed(i.image);
                     }
                 }
             }

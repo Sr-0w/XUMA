@@ -117,7 +117,7 @@ respected in gameplay.
 | S2 host memory for CPU-written, GPU-read-once data | done for the run ring (64 MiB) and the detile tables (~660 MB): vk210 overruns 1, GPU time unchanged (P50 81.4 -> 82.0 ms). Kept in VRAM by need: the fill ring (255/256 MB used, full 16 times: a GPU -> GPU intermediate), exact copies (256 MB), descriptors (408 MB). The upload ring (128 MB host) was never used: to size or drop with S6 | run ring, detile tables, zero buffer, staging to host memory; fill ring and exact-copy buffer sized by need; PCIe and GPU measured |
 | S5 in-place linear with levels, layers, 3D | written and tested: `make_linear_in_place` compares every subresource with `TextureInfo::linear_subresources`; test `s5_a_linear_texture_with_levels_and_layers_is_in_place`; the tests that needed a copy use a swizzled layout (`copy_layout`). vk211: 8 textures with levels/layers/depth in place (small share), 0 overruns; render targets wait for B2 |
 | S4 | open | GPU-written images keyed by pages (B2 footprint) |
-| S6 delete homes, devheap, pins, GTT spill | after S3 validated | |
+| S6 delete homes, devheap, pins, GTT spill | done: umem homes.rs, devheap.rs, pins, parking, placement thread, PoC hot pages, the HLE home branches (files, DirectStorage, xmem), gpu-vk hooks, the copies' GTT spill (never taken), the superseded DS admission helpers; `memory_in_place` -> `memory_of`. `xmem_pool`, `xmem_pool_pressure`, umem and vkback suites pass. ARCHITECTURE.md section 3 states the policy |
 | S7 STRICT runs | last | |
 
 Fixed (identity by page number; test extended), DS-0 (vk207 24, vk208 20 at the start of play): "a DirectStorage destination's pages changed

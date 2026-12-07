@@ -26,7 +26,7 @@
 //!   code that cannot name the budget). A test (`tests::every_allocation_goes_through_the_budget`)
 //!   reads the sources and fails on any other call.
 //! * [`Accounts::report`]: per account, held / peak / retiring and fragmentation (free bytes inside
-//!   partly used chunks and blocks: umem's chunks and VRAM homes, vkback's arena and buffer heaps,
+//!   partly used chunks and blocks: umem's chunks, vkback's arena and buffer heaps,
 //!   pushed with [`Accounts::note_fragments`]). vkback logs it with its stats lines.
 //!
 //! One [`Accounts`] per Vulkan device (a process normally has one: umem's, shared by vkback; tests
@@ -46,8 +46,6 @@ pub enum Account {
     /// Other title memory umem holds in chunks (commits suballocated from shared chunks, dedicated
     /// extents, private placeholders and external imports), by the chunk's kind.
     Chunk(Kind),
-    /// Pass A: device-local homes of pool pages (`devheap`).
-    Home,
     /// Images the renderer makes from title data or for the title (arena blocks, images with memory
     /// of their own, depth twins).
     TextureCopy,
@@ -77,7 +75,6 @@ impl fmt::Display for Account {
         match self {
             Account::PoolPages => f.write_str("pool pages"),
             Account::Chunk(k) => write!(f, "chunks {}", kind_name(*k)),
-            Account::Home => f.write_str("VRAM homes"),
             Account::TextureCopy => f.write_str("texture copies"),
             Account::RtStructure => f.write_str("RT structures"),
             Account::RtScratch => f.write_str("RT scratch"),
@@ -916,25 +913,19 @@ impl crate::Memory {
         }
     }
 
-    /// Pushes the fragmentation of umem's chunks (by account) and VRAM homes to the books.
+    /// Pushes the fragmentation of umem's chunks (by account) to the books.
     pub fn note_budget_fragments(&self) {
         let Some(books) = for_device(self.device.handle()) else { return };
         let mut by: HashMap<Account, Fragments> = HashMap::new();
-        let home = {
+        {
             let st = crate::lockwait::lock(&self.state).unwrap();
             for c in st.chunks.values() {
                 by.entry(c.account).or_default().add_unit(c.size, c.free.free_bytes());
             }
-            let mut h = Fragments::default();
-            for c in &st.dev.chunks {
-                h.add_unit(crate::devheap::DEV_CHUNK, c.free_bytes());
-            }
-            h
-        };
+        }
         for (a, f) in by {
             books.note_fragments("umem chunks", a, f);
         }
-        books.note_fragments("umem homes", Account::Home, home);
     }
 }
 

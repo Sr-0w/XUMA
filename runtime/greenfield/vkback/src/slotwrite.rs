@@ -460,11 +460,6 @@ impl VulkanBackend {
                     // until 2026-12-06 it read null past both lines until a later poll found room;
                     // vk165: 182,005 slots paced at 256 images or 4 ms per present were drawn null
                     // for 2.5 s median, up to 14 s, though their textures were whole).
-                    if rd.flags & 7 == 0 && address != 0 {
-                        let tp = crate::tick::Tick::now();
-                        self.texture_place();
-                        self.pf("be:   placed: texture_place (the budget's room)", tp);
-                    }
                     self.lazy.remove(&id);
                     let t1 = crate::tick::Tick::now();
                     let made = self.make_image(&rd, id, Some(frame::texture::TexKey::Placed { address, desc: *r }));

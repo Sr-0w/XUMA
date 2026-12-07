@@ -1354,26 +1354,6 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
-    // Pass A (umem homes): a page whose home is VRAM is written there (BAR), not through a view.
-    if boxon_gpu_vk::homes_any_moved() {
-        let (mut within, mut done) = (offset % PAGE, 0);
-        for (slice, n) in &runs {
-            for i in 0..*n {
-                if done >= data.len() {
-                    break;
-                }
-                let k = (PAGE - within).min(data.len() - done);
-                let home = slice.section.pool.is_some_and(|pool| boxon_gpu_vk::home_write_pool(pool + ((slice.index + i) * PAGE + within) as u64, &data[done..done + k]));
-                if !home {
-                    if !write_one_page(slice, i, within, &data[done..done + k]) {
-                        return false;
-                    }
-                }
-                (within, done) = (0, done + k);
-            }
-        }
-        return true;
-    }
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         if *history::ON {
@@ -1435,11 +1415,6 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
-    // Pass A: no in-place window over a page whose home is VRAM (decoders read back what they wrote;
-    // the BAR reads slowly): the caller decodes aside and writes by home (`write_physical`).
-    if boxon_gpu_vk::homes_any_moved() && slice.section.pool.is_some() {
-        return None;
-    }
     let view = match slice.section.window(slice.index, *n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),

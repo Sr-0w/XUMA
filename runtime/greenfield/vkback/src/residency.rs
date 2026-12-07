@@ -100,7 +100,6 @@ impl VulkanBackend {
             return Ensured::Made;
         }
         let Some(&(d, k)) = self.lazy.get(&id) else { return Ensured::Failed };
-        self.texture_place();
         match self.make_image(&d, id, Some(k)) {
             Ok(i) => {
                 self.images.insert(id, i);
@@ -149,23 +148,6 @@ impl VulkanBackend {
     /// not follow, written before the texture was filled). Such an image never goes for the budget.
     fn slot_shows(&self, image: vk::Image) -> bool {
         self.shown.1.contains_key(&vk::Handle::as_raw(image))
-    }
-
-    /// Whether a copy of `kind` may go now (`evictable_now`'s rule, without the list).
-    pub(crate) fn evictable_any(&self, kind: umem::Kind) -> bool {
-        let frame = self.frame_no;
-        self.unnamed.iter().any(|(id, &(_, f))| {
-            f < frame
-                && !self.naming.contains_key(id)
-                && self.evictable(*id)
-                && self.images.get(id).is_some_and(|img| {
-                    if self.slot_shows(img.image) {
-                        return false;
-                    }
-                    let vram = self.arena_of.get(&img.image).is_none_or(|p| self.arena.block_use(p.0).is_some_and(|u| self.device_local(u.0)));
-                    vram == (kind == umem::Kind::Vram)
-                })
-        })
     }
 
     /// Lets copy `id` go (made again from title memory when next named): its image retires once

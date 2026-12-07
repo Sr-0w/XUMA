@@ -195,7 +195,7 @@ impl<'a> Renderer<'a> {
         }
         let h = self.h;
         let d = &h.dev.dev;
-        let (mem, off, remaining, ty) = h.mem.memory_in_place(address as usize, IMG_BYTES)?;
+        let (mem, off, remaining, ty) = h.mem.memory_of(address as usize)?;
         let ci = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)

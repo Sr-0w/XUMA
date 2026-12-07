@@ -6,26 +6,6 @@
 /// reads all wait for bytes is rare, and the ones behind them start when these do).
 pub(super) const SCAN: usize = 64;
 
-fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
-    a.0 < b.1 && b.0 < a.1
-}
-
-/// The first waiting read, in queue order, that may start: one whose address destination
-/// (`None`: a page list, not by address) overlaps neither a running read's destination nor an
-/// earlier waiting read's. Where destinations overlap the earlier request lands first (the
-/// console's order as M3 states it, T8.2); a read over other bytes does not wait behind them.
-pub(super) fn next_startable(waiting: impl Iterator<Item = Option<(usize, usize)>>, running: &[(usize, usize)]) -> Option<usize> {
-    let mut earlier: Vec<(usize, usize)> = Vec::new();
-    for (i, destination) in waiting.take(SCAN).enumerate() {
-        let Some(range) = destination else { return Some(i) };
-        if !running.iter().any(|&r| overlap(range, r)) && !earlier.iter().any(|&e| overlap(range, e)) {
-            return Some(i);
-        }
-        earlier.push(range);
-    }
-    None
-}
-
 /// DS-2: the physical footprint of a destination: for each page it writes, the page's identity (the
 /// ledger's page number; an address the ledger does not know: `UNTRACKED | page address`) and the
 /// bytes written in it. Two destinations overlap when they write a byte of one page, whatever
@@ -63,28 +43,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_head_starts_when_nothing_running_overlaps_it() {
-        assert_eq!(next_startable([Some((0, 10)), Some((10, 20))].into_iter(), &[]), Some(0));
-        assert_eq!(next_startable([Some((0, 10))].into_iter(), &[(10, 20)]), Some(0), "adjacent is not overlapping");
-        assert_eq!(next_startable(std::iter::empty(), &[(0, 1)]), None);
-    }
-
-    #[test]
-    fn a_read_over_other_bytes_does_not_wait_behind_a_blocked_head() {
-        // The head waits for a running read over its bytes; the next one writes elsewhere.
-        assert_eq!(next_startable([Some((0, 10)), Some((100, 110))].into_iter(), &[(5, 8)]), Some(1));
-        // A page-list request is not by address.
-        assert_eq!(next_startable([Some((0, 10)), None].into_iter(), &[(5, 8)]), Some(1));
-    }
-
-    #[test]
     fn overlapping_requests_keep_their_queue_order() {
+        // Bytes of one page (page 1): the head waits for a running read over (5, 8).
+        let p = |a: u32, b: u32| -> Print { vec![(1, a, b)] };
+        let (running, head) = (p(5, 8), p(0, 10));
         // The second overlaps the blocked head: it must land after it, so it waits too; the third is free.
-        assert_eq!(next_startable([Some((0, 10)), Some((8, 20)), Some((30, 40))].into_iter(), &[(5, 8)]), Some(2));
+        let (second, third) = (p(8, 20), p(30, 40));
+        let waiting = vec![(1, vec![(1, &head), (2, &second), (3, &third)])];
+        assert_eq!(startable_across(&waiting, &[&running]), vec![(1, 2)]);
         // Nothing startable: every waiting read overlaps a running or an earlier one.
-        assert_eq!(next_startable([Some((0, 10)), Some((8, 20))].into_iter(), &[(5, 8)]), None);
+        let waiting = vec![(1, vec![(1, &head), (2, &second)])];
+        assert_eq!(startable_across(&waiting, &[&running]), vec![]);
         // Transitively: the third overlaps the second, which waits behind the head.
-        assert_eq!(next_startable([Some((0, 10)), Some((8, 20)), Some((18, 25))].into_iter(), &[(0, 4)]), None);
+        let (running, third) = (p(0, 4), p(18, 25));
+        let waiting = vec![(1, vec![(1, &head), (2, &second), (3, &third)])];
+        assert_eq!(startable_across(&waiting, &[&running]), vec![]);
     }
 
     #[test]

@@ -14,9 +14,6 @@ impl VulkanBackend {
     }
 
     fn make_image_inner(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
-        // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
-        // so no other image takes it.
-        let gtt_wanted = std::mem::take(&mut self.life.next_in_gtt);
         if let Some(k) = key.filter(|_| self.live && self.linear_inplace) {
             let t0 = crate::tick::Tick::now();
             let made = self.make_linear_in_place(desc, k)?;
@@ -103,8 +100,7 @@ impl VulkanBackend {
             let tq = crate::tick::Tick::now();
             // Live: from a block (one allocation per 256 MiB, not per image); its memory is null in
             // the Img and goes back to the arena with the image.
-            let gtt = gtt_wanted.then(|| self.gtt_memory_type(req.memory_type_bits)).flatten();
-            let ty = gtt.or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
+            let ty = self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
             // (E3 S0: the requester, for the census of blocks made past the limit.)
             let (class, who) = if desc.flags & 7 != 0 { (crate::arena::Class::Written, "a GPU-written image") } else { (crate::arena::Class::Copy, "a texture copy") };
             let sub = if self.live { ty.and_then(|ty| self.arena_memory(ty, class, req, who)) } else { None };
@@ -114,9 +110,6 @@ impl VulkanBackend {
                     self.d.dev.bind_image_memory(image, m, off).map_err(|e| e.to_string())?;
                     self.pf("img:    of which vkBindImageMemory", tb);
                     self.arena_of.insert(image, piece);
-                    if gtt.is_some() {
-                        self.life.in_gtt(image, req.size);
-                    }
                     vk::DeviceMemory::null()
                 }
                 None => {
@@ -239,8 +232,8 @@ impl VulkanBackend {
             self.derived.declined = true;
             return Ok(None);
         }
-        // Pass A: bound in place, its pages stay in RAM (umem pins them); None if part of it is in VRAM.
-        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_in_place(address as usize, bytes)) else { return Ok(None) };
+        // The memory behind the address now (umem: one identity per page, C1).
+        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return Ok(None);
