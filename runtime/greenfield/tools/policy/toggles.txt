@@ -223,3 +223,4 @@ XUMA_SHTEST_KEEP       test   keeps the shader test files (shtest.rs)
 XUMA_SHTEST_NAN_PRESERVE test 1 = the shader tests preserve NaNs (shtest.rs)
 XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)
+XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk descriptor/placedcallers.rs): pass B item 3

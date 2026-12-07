@@ -461,7 +461,17 @@ pub mod rdna {
     pub const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
-    pub const ALL: u32 = 15;
+    /// `v_mul_legacy_f32` and `v_fma_legacy_f32` as the idiom AMD's pipeline compiler makes the
+    /// hardware's own legacy instructions of (`v_mul_dx9_zero_f32`, `v_fmac_dx9_zero_f32` on
+    /// gfx11): `(b == 0 ? 0 : a) * (a == 0 ? 0 : b)` and `fma((b == 0 ? 0 : a), (a == 0 ? 0 : b),
+    /// c)` (amdvlk issue 346, for DXVK's D3D9 floats). One instruction, the console's own, for the
+    /// four of [`LEGACY`]'s comparison form (performance audit G1: 19-27 % of the heaviest
+    /// programs' instructions). Shown on the RX 7800 XT's Windows driver by `vk-idiomprobe`
+    /// (2026-12-07): both forms become the hardware instructions. Where a driver does not make
+    /// them so, the selects and the product run as written (a zero factor's sign may then
+    /// differ, as with [`LEGACY`]).
+    pub const DX9_MUL: u32 = 16;
+    pub const ALL: u32 = 31;
 }
 
 /// The redesigned lowering of the shader lowering study (docs/xuma/shader-chain-study.md

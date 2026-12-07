@@ -17,6 +17,7 @@ pub(crate) mod range;
 #[cfg(all(windows, feature = "vklive"))]
 pub(crate) mod sent;
 mod views;
+mod placedcallers;
 pub(crate) use views::*;
 #[cfg(windows)]
 mod sync;
@@ -420,6 +421,7 @@ pub(crate) extern "system" fn create_placed_srv(
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::CreatePlacedSrv, _this, crate::record::Bytes::of(resource, 1), crate::record::Bytes::of(desc, 1), handle);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        placedcallers::note(false, u64::from(desc[10]) | u64::from(desc[11]) << 32);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -433,6 +435,7 @@ pub(crate) extern "system" fn create_placed_uav(
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::call!(crate::record::Entry::CreatePlacedUav, _this, crate::record::Bytes::of(resource, 1), crate::record::Bytes::of(desc, 1), handle);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        placedcallers::note(true, u64::from(desc[10]) | u64::from(desc[11]) << 32);
         record(handle, View::Placed(true, resource, desc));
     }
 }

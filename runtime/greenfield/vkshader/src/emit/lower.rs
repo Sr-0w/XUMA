@@ -4575,6 +4575,15 @@ impl<'a> Lower<'a> {
 
     /// A float source with its abs/neg modifiers.
     fn fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        self.fsrc_with(inst, k, false)
+    }
+
+    /// [`Self::fsrc`]; `abs_bits`: the abs modifier as an integer operation on the sign bit (as
+    /// `neg` always is, [`Self::fneg`]) rather than the host's absolute value. The legacy multiply's
+    /// factors take it: a host absolute value there is folded with the comparisons of
+    /// [`Self::dx9_operands`] and the hardware's legacy instruction is not reached; on the sign
+    /// bit, the driver makes it the instruction's own abs modifier (`vk-idiomprobe`).
+    fn fsrc_with(&mut self, inst: &Inst, k: usize, abs_bits: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -4614,12 +4623,20 @@ impl<'a> Lower<'a> {
             }
         };
         if v.abs >> k & 1 != 0 {
-            f = self.unary(6, f);
+            f = if abs_bits { self.fabs_bits(f) } else { self.unary(6, f) };
         }
         if v.neg >> k & 1 != 0 {
             f = self.fneg(f);
         }
         Ok(f)
+    }
+
+    /// `|x|` as the `abs` input modifier computes it: bit 31 cleared, a NaN's sign too.
+    fn fabs_bits(&mut self, f: V) -> V {
+        let x = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let x = self.s.m.bin(self.cur, Bin::And, x, mask);
+        self.as_float(x)
     }
 
     /// `-x` as the `neg` input modifier computes it: bit 31 flipped, a NaN's
@@ -4924,7 +4941,9 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9. The factors come with their modifiers on the sign bit
+    /// ([`Self::fsrc_with`]), so that every form reaches the hardware's legacy multiply
+    /// ([`Self::dx9_operands`]).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
@@ -4937,6 +4956,9 @@ impl<'a> Lower<'a> {
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return m;
+            }
+            if host_rdna() & super::rdna::DX9_MUL != 0 {
+                return self.dx9_operands(a, b, |l, x, y| l.s.m.bin(c, Bin::Mul, x, y));
             }
             let asked = match (fa, fb) {
                 (true, _) => a,
@@ -4959,6 +4981,25 @@ impl<'a> Lower<'a> {
         let r = self.s.m.select(c, z, zero, m);
         self.note_legacy(r, z, a, b);
         r
+    }
+
+    /// [`super::rdna::DX9_MUL`]: `op((b == 0 ? 0 : a), (a == 0 ? 0 : b))`, the idiom the driver
+    /// makes the hardware's legacy multiply (or multiply-add) of. The selects in this order and
+    /// shape: another form is not recognised (`vk-idiomprobe`: `a * (a == 0 ? 0 : b)` stays three
+    /// instructions). A factor's abs or neg modifier must be an integer operation on its sign bit
+    /// ([`Self::fsrc_with`]): a host absolute value or negation is folded into the selects and
+    /// the product is then IEEE's (a -0 factor gives -0 where the console gives +0). On the sign
+    /// bit, the driver makes it the instruction's VOP3 modifier: one instruction, bit-exact, for
+    /// every abs/neg combination of mul and fma, with and without the sources' flush to zero
+    /// (`vk-idiomprobe`, RX 7800 XT, 2026-12-07).
+    fn dx9_operands(&mut self, a: V, b: V, op: impl FnOnce(&mut Self, V, V) -> V) -> V {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let sa = self.s.m.select(c, bz, zero, a);
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let sb = self.s.m.select(c, az, zero, b);
+        op(self, sa, sb)
     }
 
     /// With `XUMA_LOWER` FINITE: a legacy product's zero test, for the finiteness pass over
@@ -4991,6 +5032,9 @@ impl<'a> Lower<'a> {
     /// than turning an infinite or NaN factor into a NaN.
     fn legacy_fmad(&mut self, a: V, b: V, c: V) -> V {
         let cur = self.cur;
+        if host_rdna() & super::rdna::DX9_MUL != 0 {
+            return self.dx9_operands(a, b, |l, x, y| l.fmad(x, y, c));
+        }
         let fused = self.fmad(a, b, c);
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(cur, pred::OEQ, a, zero);
@@ -10038,7 +10082,9 @@ impl<'a> Lower<'a> {
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                // (The legacy multiply's factors take their abs on the sign bit: `fsrc_with`.)
+                let legacy = name == "v_mul_legacy_f32";
+                let (a, bb) = (self.fsrc_with(inst, 0, legacy)?, self.fsrc_with(inst, 1, legacy)?);
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -10202,7 +10248,8 @@ impl<'a> Lower<'a> {
                 float(self, rf)
             }
             "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
-                let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let legacy = name == "v_mac_legacy_f32";
+                let (a, bb) = (self.fsrc_with(inst, 0, legacy)?, self.fsrc_with(inst, 1, legacy)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
                 };
@@ -10237,7 +10284,7 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_mad_legacy_f32" => {
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let (a, bb, cc) = (self.fsrc_with(inst, 0, true)?, self.fsrc_with(inst, 1, true)?, f(self, 2)?);
                 let (a, bb, cc) = (self.ftz(a), self.ftz(bb), self.ftz(cc));
                 let r = self.legacy_fmad(a, bb, cc);
                 float(self, r)
