@@ -177,6 +177,14 @@ a runtime thread (a DirectStorage worker or a kernel read, `live_note`), which n
 (`vklive::sync_access` returns at once on runtime threads). Next step: name the noting path in
 the report (fault, DirectStorage, kernel), then order such a write against the copy's write-back
 at the request's Submit (DS-2 leases give the position) instead of at the store.
+**vk216 (0058feec, kernel writes synchronised before they open blocks): unchanged (16 errors; 71
+reports on 5-6 textures; 410 synchronisations, none refused).** Three attempts without progress:
+this line stops here (rule of the night). What is known: the stores come after the GPU write, are
+reported by page, and are neither faults nor kernel reads through `writing`/`kernel_writing`. Left
+unverified: DirectStorage workers (runtime threads, never synchronised) and writes through
+another view whose cover is stale. Next approach (not a fourth tweak): name the writer in the
+report itself (the guard report carries its origin: fault, kernel, DS, cover), one run, then fix at
+that origin.
 
 C8 open item (every run, ~50 a run): "a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)": the title's CPU stores into memory whose GPU-written copy is ahead; loud; the merge of such stores (cpusync, step 3) does not cover these cases: to classify (which textures) and resolve in pass C.
 
