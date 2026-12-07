@@ -1,6 +1,15 @@
 # Vulkan backend: state (read first after a compaction)
 
-**2026-12-07 night (latest): E3 under way** (closure.md "E3 steps, state").
+**2026-12-07 morning (latest): E3 S0-S6 done; overruns 0 since vk211** (closure.md "E3 steps").
+* S2 (tables and run ring in host memory, no GPU cost), S3 (arena classes as a preference), S5
+  (in-place linear shapes), S6 (pass A v1 homes, devheap, pins, GTT spill deleted), DS-0 by page.
+* S7 (STRICT) blocked by two rule-32 classes, 16 a run each, both analysed in closure.md:
+  C8 stores not synchronised (not faults: next, the noting path) and RT bottom levels whose
+  pages the title replaces without a raw copy (pass E design: identity by a token in the
+  structure's bytes).
+* Perf (vk215): GPU ms/frame P50 ~81, CPU prep P50 ~85; texture refreshes 267k / 15 GB a run.
+
+**2026-12-07 night: E3 under way** (closure.md "E3 steps, state").
 * S0 census (vk207): the overruns are 64 MiB RT heap blocks against an arena cut into holes of at
   most 52-58 MiB while ~2 GB is free: fragmentation, not capacity.
 * S1 (`vk-linprobe`): LINEAR images match the console's linear layout byte for byte with levels,

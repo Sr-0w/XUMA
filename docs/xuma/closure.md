@@ -169,6 +169,14 @@ known to the PE side's resource table), an early mark kept until the renderer's 
 that stream position (an extra synchronisation costs one round trip and finds nothing ahead;
 never a wrong result). Needs the PE side to read destinations out of the recorded arguments
 (record.rs records generically today).
+**vk215 (eeb23090, early marks on copy and resolve destinations): unchanged, 16 errors (59 reports
+on 3 BC textures, all after the GPU write), while 352 synchronisations ran (3,147 copies written
+back, none failed).** The early marks are kept (they close the race the design names) but these
+stores do not reach the fault handler's synchronisation: next hypothesis, the writes are noted by
+a runtime thread (a DirectStorage worker or a kernel read, `live_note`), which never synchronises
+(`vklive::sync_access` returns at once on runtime threads). Next step: name the noting path in
+the report (fault, DirectStorage, kernel), then order such a write against the copy's write-back
+at the request's Submit (DS-2 leases give the position) instead of at the store.
 
 C8 open item (every run, ~50 a run): "a CPU store reported by page over a texture copy that holds GPU writes not in title memory (the store is not applied)": the title's CPU stores into memory whose GPU-written copy is ahead; loud; the merge of such stores (cpusync, step 3) does not cover these cases: to classify (which textures) and resolve in pass C.
 
