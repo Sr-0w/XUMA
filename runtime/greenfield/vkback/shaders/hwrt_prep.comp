@@ -13,6 +13,11 @@
 //   5     a 3x4 transform (12 floats) copied to a 16-byte aligned place
 //   6     top-level instances: the console bottom-level address of each 64-byte instance
 //         replaced by the host structure's device address, from a sorted table (0: inactive)
+// What modes 0 to 4 alter is counted (RT audit F12, hwrt.rs `ALTERED`): four counters at `used`
+// (triangles naming a vertex at or past the count; meshlet triangles the stream does not hold or
+// that name a meshlet past the count; vertices with a component not finite or too far, except
+// those whose x is NaN, the API's own inactive triangle; quantised vertices under a header that
+// is not finite). The renderer reads them once the build completed and says them aloud.
 // Integer work on the bits only, so no compiler folds a NaN test away. Ported from the Victory
 // D3D12 tree (victory-gpu hwrt.rs SANITIZE_HLSL, DECODE_HLSL, REMAP_HLSL; after SandBar and
 // Leslie-d-a/VIctory-NVIDIA-HWRT, GPL-3.0).
@@ -26,7 +31,8 @@ layout(push_constant) uniform P {
     uint limit;     // vertex count (indices), source stride (positions), table entries (6)
     uint mode;
     uint fmt;       // mode 3: vertex format code (hwrt.rs `VertexKind`); mode 2: 1 flips the winding
-    uint64_t used;  // mode 6: bitmap, one bit per table entry, set for each entry an instance names
+    uint64_t used;  // mode 6: bitmap, one bit per table entry, set for each entry an instance names;
+                    // modes 0 to 4: the four counters of altered inputs
 } p;
 layout(local_size_x = 64) in;
 
@@ -50,15 +56,25 @@ void store3(uint i, uvec3 v) {
     d.w[i * 3u + 1u] = v.y;
     d.w[i * 3u + 2u] = v.z;
 }
+void altered(uint k) {
+    if (p.used != 0ul) {
+        atomicAdd(Words(p.used).w[k], 1u);
+    }
+}
 uvec3 sane_position(uvec3 bits) {
     uvec3 m = bits & 0x7FFFFFFFu;
     if (m.x > FAR || m.y > FAR || m.z > FAR) {
+        // A vertex whose x is NaN is given as the title means it (an inactive triangle).
+        if (m.x <= 0x7F800000u) {
+            altered(2u);
+        }
         return uvec3(NAN_BITS);
     }
     return bits;
 }
 uvec3 sane_triangle(uvec3 t) {
     if (t.x >= p.limit || t.y >= p.limit || t.z >= p.limit) {
+        altered(0u);
         return uvec3(0u);
     }
     return t;
@@ -106,7 +122,11 @@ void meshlet(uint t) {
                 tri = tri.zyx;
             }
             tri = sane_triangle(tri);
+        } else {
+            altered(1u);
         }
+    } else {
+        altered(1u);
     }
     store3(t, tri);
 }
@@ -163,6 +183,7 @@ void quant24(uint v) {
     uvec3 hb = bias_bits & 0x7FFFFFFFu;
     uvec3 hs = scale_bits & 0x7FFFFFFFu;
     if (hb.x >= 0x7F800000u || hb.y >= 0x7F800000u || hb.z >= 0x7F800000u || hs.x >= 0x7F800000u || hs.y >= 0x7F800000u || hs.z >= 0x7F800000u) {
+        altered(3u);
         bits = uvec3(NAN_BITS);
     }
     store3(v, bits);

@@ -125,8 +125,15 @@ pub(crate) struct Prep {
     pub mode: u32,
     pub fmt: u32,
     /// Mode 6: a bitmap (one bit per table entry) where each instance marks the entry it resolved to.
+    /// Modes 0 to 4: the counters of altered inputs ([`ALTERED`]).
     pub used: u64,
 }
+
+/// (RT audit F12) What the prep alters in a build's inputs, counted on the GPU (`hwrt_prep.comp`
+/// `altered`): the names of the four counters. An altered input is geometry the host structure
+/// holds differently from what the title gave (a triangle dropped, a vertex made inactive): said
+/// aloud when the build completed, as an instance that resolves to nothing is.
+pub(crate) const ALTERED: [&str; 4] = ["triangles naming a vertex at or past the vertex count (given as 0,0,0)", "meshlet triangles the index stream does not hold or that name a meshlet past its count (given as 0,0,0)", "vertices with a component not finite or farther than 1e10 (made inactive)", "quantised vertices under a header that is not finite (made inactive)"];
 
 impl Prep {
     pub(crate) fn bytes(&self) -> [u8; PREP_BYTES as usize] {
@@ -180,6 +187,13 @@ pub(crate) struct Stats {
     pub unresolved_instances: u64,
     /// Instance table rows at another address that shows a bottom level whole (RT audit 4.4).
     pub alias_rows: u64,
+    /// (RT audit F5) Structures ended by an exact title-side write over their console bytes.
+    pub ended_by_write: u64,
+    /// (RT audit F11) Rebuilds at a registered destination whose footprint differed: registered
+    /// again over the new one.
+    pub respanned: u64,
+    /// (RT audit F12) Inputs the prep altered, by [`ALTERED`] (read from the GPU's counters).
+    pub altered: [u64; 4],
 }
 
 /// The smallest lease handed out.
@@ -262,6 +276,10 @@ pub(crate) struct HwRt {
     /// registered over (`told`).
     pub(crate) made_how: HashMap<u64, (u8, u64)>,
     pub(crate) forgotten_at: HashMap<u64, u32>,
+    /// (RT audit F12) The counters the prep adds to for each input it alters ([`ALTERED`]): four
+    /// words, host visible, kept for the manager's life; read when the timeline passes
+    /// (`retire`).
+    altered: Option<Sub>,
 }
 
 /// A top-level build in flight: once the timeline passes `serial`, its `keeps` (the instance table
@@ -301,13 +319,26 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default() })
+        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
     /// with [`Self::release`]: a range of the lease heaps (`bufheap.rs`), not an allocation.
     fn lease(&mut self, d: &Dev, size: u64, host: bool) -> Result<Sub, String> {
         self.heaps[usize::from(host)].alloc(d, size.max(256), 256)
+    }
+
+    /// The address of the altered-input counters ([`ALTERED`]), made at the first build.
+    fn altered_counters(&mut self, d: &Dev) -> Result<u64, String> {
+        if let Some(a) = self.altered.as_ref() {
+            return Ok(a.addr);
+        }
+        let a = self.lease(d, 16, true)?;
+        // SAFETY: host visible, mapped, 16 bytes inside the lease; no GPU work uses it yet.
+        unsafe { std::ptr::write_bytes(a.ptr, 0, 16) };
+        let addr = a.addr;
+        self.altered = Some(a);
+        Ok(addr)
     }
 
     /// `b` is in use until the timeline passes `serial`.
@@ -319,6 +350,14 @@ impl HwRt {
     /// Returns the arena pieces of the blocks emptied (closure E2: the renderer gives them back).
     pub(crate) fn retire(&mut self, d: &Dev, done: u64) -> Vec<(vk::Buffer, crate::arena::Piece)> {
         self.narrow_keeps(done);
+        if let Some(a) = self.altered.as_ref() {
+            // SAFETY: host visible and mapped, four words; the GPU only adds to them.
+            let words = unsafe { std::slice::from_raw_parts(a.ptr as *const u32, 4) };
+            for (k, w) in words.iter().enumerate() {
+                // SAFETY: as above (a volatile read: the GPU may be adding).
+                self.stats.altered[k] = u64::from(unsafe { std::ptr::read_volatile(w) });
+            }
+        }
         let mut keep = vec![];
         for (s, b, h) in std::mem::take(&mut self.leases) {
             if s <= done {
@@ -597,7 +636,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), instance rows at other views {}, forgotten as their title pages changed {} (footprints from the console header {}), compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), instance rows at other views {}, forgotten as their title pages changed {} (footprints from the console header {}; ended by an exact title write {}; registered again over another footprint {}), inputs altered by the prep {:?}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -614,6 +653,9 @@ impl HwRt {
             s.alias_rows,
             s.forgotten,
             s.footprint_exact,
+            s.ended_by_write,
+            s.respanned,
+            s.altered,
             s.compacted,
             s.compacted_saved as f64 / 1048576.0,
             s.compact_queried,
@@ -767,7 +809,7 @@ impl VulkanBackend {
         }
     }
 
-    pub(crate) fn hwrt_build(&mut self, record: &[u8]) {
+    pub fn hwrt_build(&mut self, record: &[u8]) {
         let builds = match frame::hwrt::parse_builds(record) {
             Ok(b) => b,
             Err(e) => {
@@ -973,6 +1015,7 @@ impl VulkanBackend {
         }
         // A bottom level: an AABB one if any geometry is (Vulkan: one type per structure).
         let aabbs = p.build.geometries.iter().any(|g| g.kind == 1);
+        let altered = h.altered_counters(d)?;
         let dummy = h.lease(d, LEASE_MIN, false)?;
         let empty_geom = |aabbs: bool| {
             if aabbs {
@@ -1014,9 +1057,9 @@ impl VulkanBackend {
                     let stride = (g.vertex_stride() & 0x7FFF) as u32;
                     p.inputs.push((g.vertex_buffer(), u64::from(vcount) * u64::from(stride.max(8))));
                     if kind == u32::MAX {
-                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride.max(8), mode: mode::QUANT24, fmt: 0, used: 0 });
+                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride.max(8), mode: mode::QUANT24, fmt: 0, used: altered });
                     } else {
-                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride, mode: mode::POSITIONS, fmt: kind, used: 0 });
+                        p.preps.push(Prep { src: window(bias, g.vertex_buffer()), dst: vb.addr, aux: 0, count: vcount, limit: stride, mode: mode::POSITIONS, fmt: kind, used: altered });
                     }
                     let mut indices = 0;
                     if let Some(m) = imode {
@@ -1028,7 +1071,7 @@ impl VulkanBackend {
                         };
                         p.inputs.push((g.index_buffer(), index_bytes));
                         let ib = h.lease(d, u64::from(tris) * 12, false)?;
-                        p.preps.push(Prep { src: window(bias, g.index_buffer()), dst: ib.addr, aux: 0, count: tris, limit: vcount, mode: m, fmt: 0, used: 0 });
+                        p.preps.push(Prep { src: window(bias, g.index_buffer()), dst: ib.addr, aux: 0, count: tris, limit: vcount, mode: m, fmt: 0, used: altered });
                         indices = ib.addr;
                         p.leases.push((ib, false));
                     }

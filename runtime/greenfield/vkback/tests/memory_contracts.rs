@@ -2460,3 +2460,174 @@ fn a2_an_rt_copy_of_a_missing_structure_is_loud() {
     r.end();
     assert_eq!(after, before + 1, "A2: a copy of a missing RT structure was not said aloud");
 }
+
+// ---- Hardware RT (docs/xuma/rt-architecture-audit.md section 6): the manager driven by builder
+// records as the live loop does (`Call::HwRtBuild` -> `hwrt_build`), geometry and instances in
+// title memory read by the GPU through the title window. No game.
+
+const UNRESOLVED: &str = "C9: hardware RT top level: an instance names an address with no host bottom level (inactive)";
+const ALTERED: &str = "hardware RT: build inputs altered by the prep";
+
+/// A bottom level of one geometry: `verts` float3 vertices at `vb`, `indices` 16-bit indices at
+/// `ib`, built at console address `dest`, the title told `told` bytes for it.
+fn rt_bottom(dest: usize, told: u64, vb: usize, verts: u32, ib: usize, indices: u32) -> frame::hwrt::Build {
+    // DXGI: R32G32B32_FLOAT 6, R16_UINT 57.
+    let g = frame::hwrt::Geometry { kind: 0, flags: 1, data: [0, 57 | 6 << 32, u64::from(indices) | u64::from(verts) << 32, ib as u64, vb as u64, 12] };
+    frame::hwrt::Build { dest: dest as u64, kind: 1, num_descs: 1, told, geometries: vec![g], ..Default::default() }
+}
+
+/// A top level of `n` instances (64 bytes each at `instances`) at console address `dest`.
+fn rt_top(dest: usize, told: u64, instances: usize, n: u32) -> frame::hwrt::Build {
+    frame::hwrt::Build { dest: dest as u64, kind: 0, num_descs: n, instances: instances as u64, told, ..Default::default() }
+}
+
+/// An instance description (`D3D12_RAYTRACING_INSTANCE_DESC`) at `at` naming the bottom level at
+/// console address `bottom`: identity transform, mask 0xff.
+fn rt_instance(at: usize, bottom: usize) {
+    let mut words = [0u32; 16];
+    for (i, w) in words.iter_mut().enumerate().take(12) {
+        *w = if i % 5 == 0 { 1.0f32.to_bits() } else { 0 };
+    }
+    words[12] = 0xff << 24;
+    words[14] = bottom as u64 as u32;
+    words[15] = (bottom as u64 >> 32) as u32;
+    for (i, w) in words.iter().enumerate() {
+        unsafe { wr(at + i * 4, *w) };
+    }
+}
+
+/// One triangle list at `at`: `verts` float3 vertices, then at `at + 0x1000` the 16-bit indices.
+fn rt_geometry(at: usize, verts: &[[f32; 3]], indices: &[u16]) -> (usize, usize) {
+    for (i, v) in verts.iter().enumerate() {
+        for (k, c) in v.iter().enumerate() {
+            unsafe { wr(at + i * 12 + k * 4, c.to_bits()) };
+        }
+    }
+    let ib = at + 0x1000;
+    for (i, x) in indices.iter().enumerate() {
+        unsafe { std::ptr::write_volatile((ib + i * 2) as *mut u16, *x) };
+    }
+    (at, ib)
+}
+
+impl Rig {
+    /// One call of the title's builder (`Call::HwRtBuild`) in an Execute of its own, run by the
+    /// GPU, and what it used let go (the retire that reads the GPU's counters).
+    fn rt_build(&mut self, builds: &[frame::hwrt::Build]) {
+        let record = frame::hwrt::encode_builds(builds);
+        let v = self.execute(|be| be.hwrt_build(&record));
+        self.wait(v);
+        self.present();
+        let v = self.execute(|_| {});
+        self.wait(v);
+    }
+}
+
+/// RT audit F5, F11 (T-E2, T-E5): a structure is its console bytes at its position.
+/// * An instance naming a built bottom level resolves on the GPU; one naming an address with no
+///   structure is counted there and said aloud.
+/// * An exact title-side write into the structure's footprint ends it, with no mapping change
+///   (before: the host structure outlived its console bytes); a store the guards saw somewhere
+///   in the block does not (it may be a neighbour's). A builder record there makes a new one.
+/// * A rebuild at a registered destination with a larger footprint is registered again over it:
+///   a page of the larger footprint that goes then ends the structure (before: the first
+///   build's span stayed, and the change was missed).
+#[test]
+fn rt_a_structure_ends_with_its_console_bytes_and_follows_its_footprint() {
+    let mut r = rig();
+    if r.be().hwrt_heap_room().is_none() {
+        r.end();
+        println!("no hardware RT on this device: nothing to show");
+        return;
+    }
+    let w = window_low(64 * MIB);
+    let (geo, dest, inst, top) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize, w + 24 * MIB as usize);
+    let mut title = Title::new(&r.mem, 5);
+    title.map(geo, 0);
+    title.map(dest, 1);
+    title.map(dest + PG, 2);
+    title.map(inst, 3);
+    title.map(top, 4);
+    let (vb, ib) = rt_geometry(geo, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[0, 1, 2]);
+    rt_instance(inst, dest);
+    let unresolved = umem::loud::count(UNRESOLVED);
+    let start = r.be().hwrt_counts().unwrap_or_default();
+    // A bottom level whose console bytes are the first 0x8000 of the page at `dest`, and a top
+    // level naming it.
+    r.rt_build(&[rt_bottom(dest, 0x8000, vb, 3, ib, 3)]);
+    let built = (r.be().hwrt_registered_span(dest as u64), r.be().hwrt_counts().unwrap());
+    r.rt_build(&[rt_top(top, 0x1000, inst, 1)]);
+    let resolved = r.be().hwrt_counts().unwrap();
+    // A store the guards saw somewhere in the block: not the structure's end.
+    r.guard_reported(dest);
+    r.rt_build(&[]);
+    let after_page_note = r.be().hwrt_registered_span(dest as u64);
+    // An exact write of the title's side into the footprint (DirectStorage, a kernel read).
+    r.title_wrote(dest + 0x40, 0x100);
+    r.rt_build(&[]);
+    let ended = (r.be().hwrt_registered_span(dest as u64), r.be().hwrt_counts().unwrap());
+    // The top level built again: its instance names an address with no structure.
+    r.rt_build(&[rt_top(top, 0x1000, inst, 1)]);
+    let (missing, said) = (r.be().hwrt_counts().unwrap(), umem::loud::count(UNRESOLVED));
+    // A builder record at the address: a new structure; the instance resolves again.
+    r.rt_build(&[rt_bottom(dest, 0x8000, vb, 3, ib, 3)]);
+    r.rt_build(&[rt_top(top, 0x1000, inst, 1)]);
+    let again = (r.be().hwrt_registered_span(dest as u64), r.be().hwrt_counts().unwrap());
+    // An exact write beside the footprint (the same page, past the structure's bytes): not its end.
+    r.title_wrote(dest + 0x9000, 0x100);
+    r.rt_build(&[]);
+    let beside = r.be().hwrt_registered_span(dest as u64);
+    // F11: built again there with a footprint that reaches the next page.
+    r.rt_build(&[rt_bottom(dest, 0x1_8000, vb, 3, ib, 3)]);
+    let larger = (r.be().hwrt_registered_span(dest as u64), r.be().hwrt_counts().unwrap());
+    // The title unmaps the second page of the larger footprint: the structure's own pages.
+    title.unmap(dest + PG);
+    r.rt_build(&[]);
+    let unmapped = (r.be().hwrt_registered_span(dest as u64), r.be().hwrt_counts().unwrap());
+    title.end();
+    r.end();
+    assert_eq!((built.0, built.1.blas - start.blas), (Some(0x8000), 1), "the bottom level is not registered over its console bytes");
+    assert_eq!((resolved.tlas - start.tlas, resolved.unresolved_instances - start.unresolved_instances), (1, 0), "an instance naming a built bottom level did not resolve on the GPU");
+    assert_eq!(after_page_note, Some(0x8000), "a store somewhere in the block ended the structure (it may be a neighbour's)");
+    assert_eq!((ended.0, ended.1.ended_by_write - start.ended_by_write), (None, 1), "F5: an exact title-side write into the structure's console bytes did not end it");
+    assert_eq!((missing.unresolved_instances - start.unresolved_instances, said - unresolved), (1, 1), "an instance naming an ended structure is not counted on the GPU and said aloud");
+    assert_eq!((again.0, again.1.unresolved_instances - start.unresolved_instances), (Some(0x8000), 1), "a builder record at the address did not make a new structure that resolves");
+    assert_eq!(beside, Some(0x8000), "an exact write past the structure's bytes ended it");
+    assert_eq!((larger.0, larger.1.respanned - start.respanned), (Some(0x1_8000), 1), "F11: a rebuild with a larger footprint kept the first build's span");
+    assert_eq!((unmapped.0, unmapped.1.forgotten - larger.1.forgotten), (None, 1), "a page of the larger footprint went and the structure stayed");
+}
+
+/// RT audit F12: what the prep alters in a build's inputs is counted on the GPU and said aloud
+/// when the build completed (before: triangles and vertices were dropped silently). A triangle
+/// naming a vertex past the vertex count and a vertex farther than 1e10 are counted; a vertex
+/// whose x is NaN is the title's own inactive triangle and is not; a clean build counts nothing.
+#[test]
+fn rt_inputs_the_prep_alters_are_counted_on_the_gpu_and_said_aloud() {
+    let mut r = rig();
+    if r.be().hwrt_heap_room().is_none() {
+        r.end();
+        println!("no hardware RT on this device: nothing to show");
+        return;
+    }
+    let w = window_low(64 * MIB);
+    let (geo, dest) = (w, w + 8 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(geo, 0);
+    title.map(dest, 1);
+    let said = umem::loud::count(ALTERED);
+    let start = r.be().hwrt_counts().unwrap_or_default();
+    // Clean: one triangle.
+    let (vb, ib) = rt_geometry(geo, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[0, 1, 2]);
+    r.rt_build(&[rt_bottom(dest, 0x8000, vb, 3, ib, 3)]);
+    let clean = (r.be().hwrt_counts().unwrap(), umem::loud::count(ALTERED));
+    // Six vertices (one too far, one whose x is NaN), three triangles (one naming vertex 9).
+    let (vb, ib) = rt_geometry(geo, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0e20, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]], &[0, 1, 2, 0, 1, 9, 3, 4, 5]);
+    r.rt_build(&[rt_bottom(dest, 0x8000, vb, 6, ib, 9)]);
+    let dirty = (r.be().hwrt_counts().unwrap(), umem::loud::count(ALTERED));
+    title.end();
+    r.end();
+    assert_eq!((clean.0.altered, clean.1), (start.altered, said), "a clean build counted altered inputs");
+    let now: Vec<u64> = (0..4).map(|k| dirty.0.altered[k] - start.altered[k]).collect();
+    assert_eq!(now, vec![1, 0, 1, 0], "F12: altered inputs counted on the GPU (triangles past the vertex count, meshlet triangles, vertices made inactive, quantised vertices)");
+    assert_eq!(dirty.1, said + 1, "F12: altered inputs were not said aloud");
+}

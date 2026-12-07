@@ -141,42 +141,48 @@ pub fn parse_builds(b: &[u8]) -> Result<Vec<Build>, String> {
     Ok(out)
 }
 
+/// The record of `builds`, in the layout boxon-gpu-vk `hwrt::encode_builds` writes (the one
+/// definition of the layout; its test pins the same sizes): for the tests and tools on this side
+/// that drive the manager with builder records.
+pub fn encode_builds(builds: &[Build]) -> Vec<u8> {
+    let mut o = Vec::new();
+    o.extend_from_slice(&VERSION.to_le_bytes());
+    o.extend_from_slice(&(builds.len() as u32).to_le_bytes());
+    for b in builds {
+        for v in [b.dest, b.source] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [b.kind, b.flags, b.num_descs] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [b.instances, b.told] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [u32::from(b.rehydrate), b.geometries.len() as u32, b.postbuild.len() as u32, 0] {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+        for g in &b.geometries {
+            o.extend_from_slice(&g.kind.to_le_bytes());
+            o.extend_from_slice(&g.flags.to_le_bytes());
+            for d in g.data {
+                o.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+        for &(a, t) in &b.postbuild {
+            o.extend_from_slice(&a.to_le_bytes());
+            o.extend_from_slice(&t.to_le_bytes());
+            o.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The layout boxon-gpu-vk `hwrt::encode_builds` writes (its test pins the same sizes).
     fn record(builds: &[Build]) -> Vec<u8> {
-        let mut o = Vec::new();
-        o.extend_from_slice(&VERSION.to_le_bytes());
-        o.extend_from_slice(&(builds.len() as u32).to_le_bytes());
-        for b in builds {
-            for v in [b.dest, b.source] {
-                o.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [b.kind, b.flags, b.num_descs] {
-                o.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [b.instances, b.told] {
-                o.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [u32::from(b.rehydrate), b.geometries.len() as u32, b.postbuild.len() as u32, 0] {
-                o.extend_from_slice(&v.to_le_bytes());
-            }
-            for g in &b.geometries {
-                o.extend_from_slice(&g.kind.to_le_bytes());
-                o.extend_from_slice(&g.flags.to_le_bytes());
-                for d in g.data {
-                    o.extend_from_slice(&d.to_le_bytes());
-                }
-            }
-            for &(a, t) in &b.postbuild {
-                o.extend_from_slice(&a.to_le_bytes());
-                o.extend_from_slice(&t.to_le_bytes());
-                o.extend_from_slice(&0u32.to_le_bytes());
-            }
-        }
-        o
+        encode_builds(builds)
     }
 
     #[test]

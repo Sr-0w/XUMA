@@ -374,7 +374,7 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
 | free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); descriptor slots rewritten under a batch in flight: `memory_contracts` `c4_*` (done, step 4); umem pieces: to add |
 | remap under an image/descriptor/structure | C5 | to add |
 | a consumer at the publication step of a mapping call (map, replace, copy, unmap, split; CPU and GPU-only spaces) | C0 publication | **done**: boxon-hle `ledger_publication.rs`, umem `publication.rs` (ledger-publication-audit.md) |
-| BLAS/TLAS build, publish, query hit/miss | E | to add (structures now suballocated: bufheap.rs) |
+| BLAS/TLAS build, publish, query hit/miss | E | build, instance resolution on the GPU, the ends of a structure (exact write, own pages, footprint) and altered inputs: **done** (`memory_contracts.rs` `rt_*`, on the production entry `hwrt_build`); a ray traced through the lifted query (hit/miss, T-E7 parity, T-E9 to T-E11): to add |
 | streaming: status => bytes present; pending remap over a destination | C3, G | to add |
 
 Memory redesign tests T1-T13 (study 6.1; GPU needed, run only when no game run is in progress):
