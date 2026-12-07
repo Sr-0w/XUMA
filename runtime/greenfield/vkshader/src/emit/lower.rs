@@ -413,6 +413,9 @@ struct Lower<'a> {
     /// In the instruction being lowered: the view over title memory its root
     /// view's bytes are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
+    /// Pass B: while set, [`Lower::heap_index`] and [`Lower::fetched_index`] give the title's
+    /// slot itself, not the host index its record names ([`Lower::title_slot`]).
+    plain_slots: bool,
     /// Whether the address [`Lower::memory`] last took lies below the title
     /// window's end (else the null view).
     page_there: Option<V>,
@@ -2224,6 +2227,7 @@ impl<'a> Lower<'a> {
             stale: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
+            plain_slots: false,
             page_there: None,
             flat_done: HashSet::new(),
             memory_read_only: memory_flat::memory_reads_read_only(x.native, p),
@@ -7827,15 +7831,19 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            // (Pass B: by address where the slot's record names a constant buffer view whole.)
+            let constants = self.constant_dwords(src, addr, count, |l| {
+                let h = l.handle(site, src, false, (13, 0x1_0000))?;
+                Ok((0..count)
+                    .map(|k| {
+                        let b = l.cur;
+                        let off = l.s.m.i32(4 * k);
+                        let a = l.s.m.bin(b, Bin::Add, addr, off);
+                        l.cbuffer_dword(h, a)
+                    })
+                    .collect())
+            })?;
+            let both: Vec<(V, V)> = constants.into_iter().zip(raw.iter().copied()).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -7891,35 +7899,6 @@ impl<'a> Lower<'a> {
         }
         // Pass B: a constant buffer view named whole in its record (kind 1: address and size
         // inline) is read by address, with no host descriptor; other records keep the heap handle.
-        let direct = match src {
-            Source::Loaded { load, first } if super::shader::direct_desc() => Some((*load, *first)),
-            _ => None,
-        };
-        let mut by_address: Vec<V> = Vec::new();
-        let mut handled = None;
-        if let Some((load, first)) = direct {
-            let (tag, w0, w1) = self.slot_record3(load, first)?;
-            let c = self.cur;
-            let (k30, one) = (self.s.m.i32(30), self.s.m.i32(1));
-            let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
-            // A record (tag) of kind 1 only: other bytes (no record, a read inside a slot) whose top
-            // bits happen to be 01 are not a constant buffer view (vk109/vk110: black picture).
-            let tagk = self.s.m.i32(super::shader::VIEW_TAG_WORD);
-            let is_view = self.s.m.cmp(c, pred::EQ, tag, tagk);
-            let kind_one = self.s.m.cmp(c, pred::EQ, kind, one);
-            let is_constant = self.s.m.bin(c, Bin::And, is_view, kind_one);
-            let at = self.begin_guarded(Some(is_constant));
-            let values = self.constant_by_address(w0, w1, addr, count);
-            let zero = self.s.m.i32(0);
-            let pairs: Vec<(V, V)> = values.iter().map(|&x| (x, zero)).collect();
-            by_address = self.end_guarded(at, &pairs);
-            let c = self.cur;
-            let t = self.s.m.bool(true);
-            let other = self.s.m.bin(c, Bin::Xor, is_constant, t);
-            handled = self.begin_guarded(Some(other));
-        }
-        let c = self.cur;
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -7928,44 +7907,43 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        let mut rows: HashMap<u32, V> = HashMap::new();
-        let mut through_heap: Vec<V> = Vec::new();
-        for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
-                None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
-                }
-            };
-            through_heap.push(x);
-        }
-        let values = if direct.is_some() {
-            let pairs: Vec<(V, V)> = through_heap.iter().zip(&by_address).map(|(&a, &b)| (a, b)).collect();
-            self.end_guarded(handled, &pairs)
-        } else {
-            through_heap
-        };
+        let values = self.constant_dwords(src, addr, count, |l| {
+            let c = l.cur;
+            let h = l.handle(site, src, false, (13, 0x1_0000))?;
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            let mut through_heap: Vec<V> = Vec::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = l.s.m.i32(byte >> 4);
+                                let r = l.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    l.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        l.s.m.extract(c, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = l.s.m.i32(4 * k);
+                        let a = l.s.m.bin(c, Bin::Add, addr, off);
+                        l.cbuffer_dword(h, a)
+                    }
+                };
+                through_heap.push(x);
+            }
+            Ok(through_heap)
+        })?;
         for (k, x) in values.into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
@@ -9394,7 +9372,7 @@ impl<'a> Lower<'a> {
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, at, shift);
-        if sampler || !super::shader::direct_desc() {
+        if sampler || self.plain_slots || !super::shader::direct_desc() {
             return Ok(slot);
         }
         // Pass B: each lane's own record, as `heap_index` reads a uniform one. (Until 2026-12-07
@@ -9411,7 +9389,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
-        if sampler || !super::shader::direct_desc() {
+        if sampler || self.plain_slots || !super::shader::direct_desc() {
             return Ok(slot);
         }
         // Pass B: the slot's record, read where the console reads its descriptor; a view-table entry
@@ -9438,6 +9416,85 @@ impl<'a> Lower<'a> {
         let base = k(self, super::shader::VIEWS_AT);
         let virt = self.s.m.bin(c, Bin::Add, base, w0);
         self.s.m.select(c, take, virt, slot)
+    }
+
+    /// Pass B: the title's own slot of the view descriptor `src` (a table's or the heap's, the
+    /// same in every lane or each lane's own, chosen by a condition or by control flow), before
+    /// any record is read. None for a descriptor that is in no heap slot (a root view, one
+    /// built in the code, a constant).
+    fn title_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let was = std::mem::replace(&mut self.plain_slots, true);
+        let slot = match src {
+            Source::Loaded { load, first } => self.heap_index(*load, *first, false).map(Some),
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8).map(Some),
+            Source::Select { scc, args } => match (args[..].first(), args[..].get(1), self.get(*scc)) {
+                (Some(Source::Loaded { load: a, first: fa }), Some(Source::Loaded { load: b, first: fb }), Ok(Val::Bit(cond))) if args.len() == 2 => {
+                    let set = self.heap_index(*a, *fa, false);
+                    let clear = self.heap_index(*b, *fb, false);
+                    match (set, clear) {
+                        (Ok(set), Ok(clear)) => Ok(Some(self.s.m.select(self.cur, cond, set, clear))),
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
+                }
+                _ => Err("a descriptor chosen by a condition"),
+            },
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => self.lane_heap_index(src, false).map(Some),
+            Source::Constant(_) | Source::Built { .. } => Ok(None),
+        };
+        self.plain_slots = was;
+        slot
+    }
+
+    /// Pass B: the record (tag, `w0`, `w1`) of the heap slot the view descriptor `src` is in,
+    /// read from title memory in the current block. None without direct descriptors and for a
+    /// descriptor in no heap slot ([`Self::title_slot`]).
+    fn source_record(&mut self, src: &Source) -> Result<Option<(V, V, V)>, Why> {
+        if !super::shader::direct_desc() {
+            return Ok(None);
+        }
+        let Some(slot) = self.title_slot(src)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let five = self.s.m.i32(5);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, five);
+        Ok(Some(self.slot_record_at(byte)))
+    }
+
+    /// Pass B, constant buffer views in every access path: `count` dwords at byte `addr` of the
+    /// constant buffer view `src` names. Where the slot's record names the view whole (tag, kind
+    /// 1: address and size inline) they are read from title memory by address, bounded by the
+    /// view's size ([`Self::constant_by_address`]); for any other record `through` reads them
+    /// through the host's descriptor, as without direct descriptors. Only one of the two runs.
+    /// Goes on in another block.
+    fn constant_dwords(&mut self, src: &Source, addr: V, count: u32, through: impl FnOnce(&mut Self) -> Result<Vec<V>, Why>) -> Result<Vec<V>, Why> {
+        let Some((tag, w0, w1)) = self.source_record(src)? else {
+            return through(self);
+        };
+        let c = self.cur;
+        let (k30, one) = (self.s.m.i32(30), self.s.m.i32(1));
+        let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
+        // A record (tag) of kind 1 only: other bytes (no record) whose top bits happen to be 01
+        // are not a constant buffer view (vk109/vk110: black picture).
+        let tagk = self.s.m.i32(super::shader::VIEW_TAG_WORD);
+        let is_view = self.s.m.cmp(c, pred::EQ, tag, tagk);
+        let kind_one = self.s.m.cmp(c, pred::EQ, kind, one);
+        let is_constant = self.s.m.bin(c, Bin::And, is_view, kind_one);
+        let at = self.begin_guarded(Some(is_constant));
+        let values = self.constant_by_address(w0, w1, addr, count);
+        let zero = self.s.m.i32(0);
+        let pairs: Vec<(V, V)> = values.iter().map(|&x| (x, zero)).collect();
+        let by_address = self.end_guarded(at, &pairs);
+        let c = self.cur;
+        let t = self.s.m.bool(true);
+        let other = self.s.m.bin(c, Bin::Xor, is_constant, t);
+        let handled = self.begin_guarded(Some(other));
+        let through_heap = through(self)?;
+        if through_heap.len() != by_address.len() {
+            return Err("a constant buffer read of two lengths");
+        }
+        let pairs: Vec<(V, V)> = through_heap.iter().zip(&by_address).map(|(&a, &b)| (a, b)).collect();
+        Ok(self.end_guarded(handled, &pairs))
     }
 
     /// Pass B ([`super::shader::direct_desc`]): the two record words after the tag of the heap slot
@@ -13718,7 +13775,6 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -13730,10 +13786,19 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+            // (Pass B: by address where the slot's record names a constant buffer view whole.)
+            let values = self.constant_dwords(src, byte, count, |l| {
+                let h = l.handle(site, src, false, (13, 0x1_0000))?;
+                Ok((0..count)
+                    .map(|k| {
+                        let b = l.cur;
+                        let four = l.s.m.i32(4 * k);
+                        let a = l.s.m.bin(b, Bin::Add, byte, four);
+                        l.cbuffer_dword(h, a)
+                    })
+                    .collect())
+            })?;
+            for (k, x) in values.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

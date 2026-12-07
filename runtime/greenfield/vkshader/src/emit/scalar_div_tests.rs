@@ -155,6 +155,98 @@ fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
     }
 }
 
+/// Pass B item 1 (direct descriptors): a constant buffer view read through a table. Where the
+/// slot's record names the view whole (tag, kind 1: address and size inline), its dwords come
+/// from title memory at the record's address, bounded by the record's size, and the host's
+/// descriptor at the slot is not read; with no record at the slot the host's descriptor is read,
+/// as without direct descriptors. On the Vulkan test host (the D3D12 hosts have no title window).
+#[test]
+fn direct_constants_named_whole_are_read_by_address_within_their_size() {
+    let words: Vec<u32> = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer view)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+        0xF428_0604,
+        0xFA00_0008, // s_buffer_load_dwordx4 s[24:27], s[8:11], 0x8
+        0x7E02_0218, // v_mov_b32 v1, s24
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | (12 >> 2) << 16 | 1 << 8, // buffer_store_dword v1, s[12:15], offset 0
+        0x7E02_0219, // v_mov_b32 v1, s25
+        0x38 << 26 | 0x1C << 18 | 4,
+        0x80 << 24 | (12 >> 2) << 16 | 1 << 8,
+        0x7E02_021A, // v_mov_b32 v1, s26
+        0x38 << 26 | 0x1C << 18 | 8,
+        0x80 << 24 | (12 >> 2) << 16 | 1 << 8,
+        0x7E02_021B, // v_mov_b32 v1, s27
+        0x38 << 26 | 0x1C << 18 | 12,
+        0x80 << 24 | (12 >> 2) << 16 | 1 << 8,
+        0xBF81_0000, // s_endpgm
+    ];
+    let table = |kind, at| crate::UsedResource {
+        kind,
+        root: crate::RootType::Table,
+        table_offset_dwords: at,
+        lower_bound: 0,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = super::NativeProgram {
+        stage: super::HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+        io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let make = || {
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
+        host_shader(l)
+    };
+    super::shader::DIRECT_DESC_HERE.set(Some(true));
+    let cs = both(make);
+    super::shader::DIRECT_DESC_HERE.set(None);
+    let backends = Backends::and_vulkan(&cs, &[], Refused::Fails);
+    if !backends.any() {
+        eprintln!("no Vulkan host; the dispatch is skipped");
+        return;
+    }
+    // What the host's descriptor at the slot shows, and what title memory holds at 0x1000.
+    let through_the_heap: Vec<u32> = (0..8u32).map(|i| 0xAAAA_0000 | i).collect();
+    let in_title_memory: Vec<u32> = (0..8u32).map(|i| 0x7171_0000 | i).collect();
+    let dispatch = Dispatch {
+        roots: vec![(0, Root::Constants(vec![0, 0, 0, 0, 0]))],
+        views: &[View::Cbv(&through_the_heap), View::RawUav(32)],
+        samplers: &[],
+        groups: [1, 1, 1],
+    };
+    let tag = u32::from_le_bytes(*b"vVIE");
+    // The record of slot 0 (the view heap starts at title address 0): kind 1, the view at 0x1000,
+    // `size` bytes.
+    let record = |size: u32| [tag, 0x1000u32, 1 << 30 | size << 15];
+    for (what, memory, want) in [
+        ("no record at the slot: the host's descriptor", vec![(0x1000u64, &in_title_memory[..])], [0xAAAA_0002u32, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
+        ("a record naming 32 bytes: title memory", vec![(0, &record(32)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0x7171_0004, 0x7171_0005]),
+        ("a record naming 16 bytes: the dwords past them read 0", vec![(0, &record(16)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0, 0]),
+        ("bytes that are no record (no tag): the host's descriptor", vec![(0, &[7u32, 0x1000, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
+    ] {
+        for (label, out) in backends.each_at(&dispatch, &memory, None) {
+            assert_eq!(out[0][..4], want, "{label}: {what}");
+        }
+    }
+}
+
 // Exercise the fixup with independent q/den/num, not only a complete
 // division sequence: the important q=NaN corner cannot be assumed away.
 fn div_fixup_corner_fixture() -> super::lower::Lowered {
