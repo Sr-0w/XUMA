@@ -264,6 +264,14 @@ pub(super) fn precheck_one_list_slots(snap: &SlotScanSnap<'_>, cl: &ClosedList) 
                 continue;
             }
         }
+        // Pass B item 2: a buffer view read by address is not written; a slot that still holds an
+        // earlier view is let go on the serial path.
+        if skip && off < fbytes && (off & 31) == 0 && crate::record_by_address(r.words, &snap.be.shape_direct) {
+            if snap.be.slot_holds((off >> 5) as u32) {
+                return SlotPre::HasMissOrSlow;
+            }
+            continue;
+        }
         if off < fbytes && (off & 31) == 0 {
             let sidx = (off >> 5) as u32;
             let e = unsafe { *fslice.get_unchecked(sidx as usize) };

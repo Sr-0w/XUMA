@@ -232,8 +232,8 @@ pub(crate) fn frame_presented() {
     );
     let w = |i: usize| crate::fence::WAITS[i].load(Relaxed);
     tracing::info!(
-        "vkback standalone fences: queue signals {} reached {} (pending {}), submits pending {}, done serial {}; blocking waits {} ({} ms total), event waits {}; timestamps written at completion {}; repeated slot reads left out {}; C9 table-slot reads compared at their Execute {}, words changed since the call was recorded {}, unreadable {}",
-        call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed),
+        "vkback standalone fences: queue signals {} reached {} (pending {}), submits pending {}, done serial {}; blocking waits {} ({} ms total), event waits {}; timestamps written at completion {}; repeated slot reads left out {}, reads of directly read views not sent {}; C9 table-slot reads compared at their Execute {}, words changed since the call was recorded {}, unreadable {}",
+        call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed), crate::draw::READS_NOT_SENT.load(Relaxed),
         crate::record::C9_SLOTS[0].load(Relaxed), crate::record::C9_SLOTS[1].load(Relaxed), crate::record::C9_SLOTS[2].load(Relaxed)
     );
     *line = Line { since: std::time::Instant::now(), frames: 0, last: now };

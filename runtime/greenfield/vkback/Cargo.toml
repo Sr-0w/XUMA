@@ -38,3 +38,9 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+
+# Contracts of direct descriptors (pass B) on memory_contracts.rs's rig: a process of its own,
+# because the switches are read once per process (`BOXON_DIRECT_DESC`), with its own `main`.
+[[test]]
+name = "direct_contracts"
+harness = false

@@ -242,11 +242,140 @@ picture and a STRICT run can validate, and 2 alone touches every buffer access f
   shaders** (as `BOXON_PAGE_USAGE` does per page), with the entries' lifetime for resources: the
   use measured on the GPU, not the draws' reflection.
 
-### Offline check (2026-12-08)
-The store's 25,889 containers translated with this branch's translator (a private build of
-`translate-dir`, `BOXON_HW_RT=1`, four threads): 25,694 translated and 195 refused without
-direct mode; 25,694 translated and the same 195 refused with `BOXON_DIRECT_DESC=1` (identical
-failure lists). Not done: a driver compile of the direct translations (`vk-xlcost`).
+### Second branch (2026-12-08, `xuma/pass-b2`, not run in the game)
+Paths relative to `runtime/`. Everything below is behind `BOXON_DIRECT_DESC=1` (the translation)
+and `BOXON_DIRECT_SKIP=1` (the host and PE leaving the slot work out), both off by default.
+
+**What a direct shader reads, by record kind.**
+
+| Record at the slot | Shader | Host | PE |
+|---|---|---|---|
+| view-table entry (kind 0): texture, typed buffer, unordered view | the entry's own descriptor (`VIEWS_AT + i`), written once per entry | one write per entry; nothing at the title slot | slot not sent; a call's read sent only where the renderer acts (unordered, typed buffer, structure) |
+| view-table entry: raw or structured buffer | by address: the entry's address, bytes and stride from the host's tables (`VIEW_ADDRESSES`, `VIEW_SIZES`, `SLOT_STRIDES`) | the three table entries, once per entry; no exact copy | slot and reads not sent |
+| constant buffer view named whole (kind 1) | by address, inline address and size | nothing | slot and reads not sent |
+| view of placed memory (kind 2), raw or structured buffer | by address: the record's address plus the shape's row (`VIEW_SHAPES`) | one row per shape, once | slot and reads not sent |
+| view of placed memory, typed buffer or **texture** | the title slot's host descriptor (slot path) | per slot write, as before | sent, as before (**item 3**) |
+| no record | no view (reads 0, stores dropped) | a null only where it held something | sent once if a view was sent before |
+
+**Item 1, constant buffer views** (`greenfield/vkshader/src/emit/lower.rs` `constant_dwords`,
+`constant_by_address`): by address in the three places a constant buffer view is read through a
+heap descriptor, for any descriptor source (`source_record`, `title_slot`), each dword bounded
+by the record's size, read from the view's very byte.
+
+**Item 2, buffers by address** (`lower.rs` `direct_view`, `direct_memory`, `direct_load`,
+`direct_store`, `exact_dwords`; `intersect.rs`). One form for every raw or structured access:
+vector loads, stores, atomics, byte and 16-bit accesses, explicit-format loads (`buffer`),
+scalar loads (`smem`), the record count and the address words (`descriptor_data`,
+`view_address`, `heap_view_address`), the stride of a picked view, a structure held in a buffer
+view. The rules:
+* a load reads from the view's very byte; each dword whole inside the view's bytes, else 0;
+* a store goes only if all its bytes are inside; at a byte off 4 it writes the two dwords that
+  hold each value with and/or pairs on its own bits;
+* an atomic at a byte off 4 touches nothing and is counted past the title window (rule 32);
+* an address past 40 bits is no title memory (zeros, counted past the window);
+* a program that stores to buffers loads by address through the writable root.
+Found on the way (GPU test): the Vulkan host's raw load at an address not on 4 bytes gives the
+dword that holds the byte. Item 1's first form read unaligned constant buffer views two bytes
+off; `exact_dwords` is the fix and the reason exact copies are not needed for these views.
+Host: `greenfield/vkback/src/direct.rs` (`shape_row`, `shape_by_address`, `record_by_address`),
+`bufview.rs` (`write_shape_row`, the size entry, no exact copy), `descjob.rs` (the store's keys),
+`live/slots.rs` and `live/execpar.rs` (the skip). PE: `crates/boxon-gpu-vk/src/descriptor/
+views.rs` (`shape_limit`, `SHAPE_BY_ADDRESS`), `sync.rs` (`read_directly`), `sent.rs`
+(`host_view`). One rule for "read by address alone" on both sides: vkshader
+`buffer_view_by_address`.
+
+**Item 4, use and hooks.**
+* *The use bit* (`emit/shader.rs` `use_marks`, `lower.rs` `emit_mark`; vkback `entryuse.rs`):
+  texel reads mark the host index their descriptor was read at; taken once per present.
+* *The budget's rule* (`entryuse.rs`, `residency.rs`): a copy shown only by view-table entries
+  none of which was marked or written for 120 presents is a candidate of the same reclaimer.
+  The slot path's rule is one frame; 120 is a first value with no run behind it. **A texel read
+  that reaches an evicted entry is a rule-32 error**, and the entry is written again (the copy
+  made again) at the next Execute. Decision taken here: said aloud rather than prevented,
+  because nothing can prevent it structurally: the use is known after the fact. If runs show
+  the error, the copy was not idle and the value is wrong (or entries of that kind must not be
+  evicted by use): the line gives the counts.
+* *Depth twins* (`twin.rs` `twins_before_op`): a shader view's read no longer brings the depth
+  texture up to date from its twin (no such event); the depth texture is given the twin's
+  contents before the first draw or dispatch that does not itself use the twin.
+* *Write-backs* (`texback.rs`): unchanged, they act on unordered slots.
+* *What the PE still sends per call* (`descriptor.rs` `read_is_sent`): reads of unordered views
+  (the store reflection: what a program can store through), typed buffer views and constant
+  buffer views that are entries (exact copies of unaligned ones), ray-tracing structures (the
+  top-level lookup), views of placed textures (item 3). Under `VKB_STRICT` or
+  `XUMA_C9_EVIDENCE=1` every read, for the C9.4 check.
+
+**Item 3, not done: placed textures.** The one record kind still on the slot path with volume
+(typed placed buffers are the other). What the Ghidra audit has to tell before a rule is chosen:
+1. Where the title writes a placed texture's record (its `CreatePlaced*View` callers: per frame
+   into the frame ring, or once into a table it keeps), and whether it writes the same view
+   (address and shape) again every frame or copies an earlier record's bytes.
+2. Whether a record can outlive its texture: is a slot of the frame ring ever read by a draw
+   recorded in a later frame than the one that wrote it.
+3. How many distinct (address, shape) placed textures are live at once, and how fast addresses
+   are reused for another texture (the streaming pool's reuse): this bounds the entries and says
+   whether "an entry lives as long as its copy" loses anything.
+4. Whether the title ever reads back a descriptor's bytes (compares, hashes) rather than only
+   copying them: an entry record has other bytes than the inline record.
+With 1-3 the candidate rule can be judged: a placed texture is a view-table entry keyed by
+(address, shape); the entry is released when its copy is let go for a source that is gone or
+superseded at its address; the generation in the record and C9.4's third kind guard a stale
+record. The code path exists (`BOXON_DIRECT_PLACED=1`, `descriptor/views.rs`), without a release.
+
+**Deletions, not done, and why.** With items 1, 2 and 4 the slot pipeline has no work left for
+the kinds above, but it still carries placed textures and typed placed buffers, and it is the
+only validated path: nothing here has run in the game. Deleting `sync_heaps`' comparison, the
+heap guards, the slot cache, `slot_reads`, per-slot `descjob` work, the raw twins and `exact.rs`
+now would remove the path every STRICT run was validated on, for one no run has shown a
+picture of. The order that closes B without a period with no validated path:
+1. the runs below (evidence, direct, direct with skip, STRICT);
+2. item 3 after the Ghidra audit, and typed placed buffers as entries with it (same release
+   rule), so that no record kind needs a slot write;
+3. one run of that, then direct becomes the only translation and the slot pipeline is deleted
+   in one change: `descriptor/sync.rs` page comparison and `watch.rs` heap guards, `sent.rs`,
+   `copied.rs`, SLOTS events (`record.rs`) but the store-reflection reads, `live/slots.rs`,
+   `slotcache.rs`, `slotwrite.rs` but the entry writer, per-slot `descjob`, the raw twins
+   (`RAW_TWIN`, `raw_views`), `exact.rs`, `slotstore` shrunk to the entry tables,
+   `PARALLEL_SLOTS_MIN`, the dedupe, `BOXON_DIRECT_*` and `BOXON_VIEW_INLINE`.
+
+### Acceptance (performance-architecture-audit.md), state after the second branch
+| Criterion | State | Evidence |
+|---|---|---|
+| C1: 0 slot reads for directly read kinds | **met by construction for entries, constants, raw and structured buffers; not met for placed textures and typed placed buffers (item 3); not measured** | host: `live/slots.rs` skip (`DIRECT_SKIPPED`, `DIRECT_BY_ADDRESS`); PE: `sent::host_view`, `read_is_sent` (`READS_NOT_SENT`); the run's lines give the counts |
+| C1: "slot reads at the Execute" under 5 ms p50, under 15 ms at scene changes | **not measured; cannot be met before item 3** if placed textures are a large share of the 16-35 k placed records a frame (the census does not split them: `BOXON_DESC_CENSUS=1` in run 3 does, with this branch's "placed" count against "left out as buffer views read by address") | none yet |
+| C1: no new rule-32 class | **not measured**; new classes exist by design and must stay at 0: the three C9.4 kinds, "a shape of placed views past the shape rows", "a texture copy the budget evicted as idle was sampled", an atomic at a byte off 4 (counted past the window) | unit and GPU tests only |
+| C1: picture equal | **not measured** | GPU tests of each access form on the Vulkan test host; no game frame |
+| C3: Present under 2 ms p50 with VRAM at the limit; evictions and overruns unchanged | **built (first branch), not measured** | `c3_the_reserve_searches_only_when_a_copy_may_have_become_evictable`; the direct contract test: 5 searches, 277 presents left out |
+| GPU time not higher than the slot path's (the audit's GPU side is the tied limit) | **not measured; at risk**: the driver's code of 150 compute programs has 13 to 50 times the by-address loads and stores of the slot path's (static: the past-the-window count's branch at every access, record and table reads not shared between a descriptor's accesses), buffer descriptor loads down 85 %, VGPRs +34 % | `vk-xlcost` on the same programs, direct against slot path (STATE.md 2026-12-08); the run's host line (GPU ms) and gpuprof, same scene, both arms |
+| C9.4 for direct records | **check built; evidence run not made** | `slotstable.rs` tests |
+| C4 (lifetimes): an entry's descriptor under work in flight | **held by the slot store and `release_cooled`** (first branch's audit); the budget's eviction of an entry's copy nulls the entry with the next submission's slot update and retires the image behind it | `direct_contracts.rs` |
+
+### Runs to make after the second branch (2026-12-08)
+The four runs below stand (one bake: pass B, G1, G2). With `xuma/pass-b2` merged they carry
+items 1, 2 and 4, and must show in addition:
+* Run 1 (evidence, slot path): unchanged.
+* Run 2 first of all: **GPU ms of the host line against run 1's, same scene** (the direct
+  shaders carry more by-address code: see Acceptance). If the GPU side is slower by more than
+  the run-to-run noise, stop there: the record and table reads must be shared between a
+  descriptor's accesses (and `XUMA_LOWER`'s NO_DIAG taken) before the pass is judged.
+* Run 2 (`BOXON_DIRECT_DESC=1 VKB_BREADCRUMB=1 XUMA_C9_EVIDENCE=1 BOXON_DESC_CENSUS=1`): the
+  picture equal with buffers and constants read by address (geometry, skinning, lights and
+  culling read buffers: a wrong bound or address shows at once); "addresses past the title
+  window" not higher than without direct mode, and its per-shader table empty of new programs
+  (an atomic at a byte off 4 and an address past 40 bits are counted there); the "pass B use
+  marks" line: "marked" and "of them view-table entries" above 0; no "a shape of placed views
+  past the shape rows".
+* Run 3 (`+ BOXON_DIRECT_SKIP=1`, still with `XUMA_C9_EVIDENCE=1` so that every read is sent
+  and checked): "slot reads left out" and "left out as buffer views read by address" grow;
+  "slots whose earlier view was let go" small; the PE's sync line "whose record was new and was
+  mirrored" lower by the entries, constants and placed buffers; "slot reads at the Execute"
+  lower by the same share; the census's "placed" against "left out as buffer views read by
+  address" gives the placed textures' share (item 3's size); "copies evicted as idle by their
+  entries' marks" and **"sampled after such an eviction" = 0**; picture equal, depth-twin users
+  included (tiled lighting, anything that reads depth after it).
+* Run 3b (the same without `XUMA_C9_EVIDENCE`): the PE line's "reads of directly read views not
+  sent" grows; `run_list`'s "slot reads in lists" falls; picture and rule-32 inventory as run 3.
+* Run 4 (`VKB_STRICT=1` on run 3's switches): only when 2 and 3 show no new rule-32 class.
 
 ### Runs to make (in order; each on the reference save, `BOXON_HW_RT=1`)
 1. **Evidence, slot path, no bake** (commits without the translator change): `XUMA_C9_EVIDENCE=1`,

@@ -470,25 +470,11 @@ impl VulkanBackend {
         let Some(p) = self.flat_past.as_ref().map(|b| b.ptr) else { return };
         let mut texs = vec![];
         let mut unnamed = 0u64;
-        // SAFETY: host-visible and coherent, `FLAT_PAST_BYTES` long (the region is inside it); the
-        // GPU only ors bits in and counts with atomics.
-        unsafe {
-            let words = p.add(crate::flatviews::SAMPLED_AT as usize) as *mut u32;
-            for w in 0..(crate::flatviews::SAMPLED_BYTES / 4) as usize {
-                let v = std::ptr::read_volatile(words.add(w));
-                if v == 0 {
-                    continue;
-                }
-                std::ptr::write_volatile(words.add(w), 0);
-                let mut bits = v;
-                while bits != 0 {
-                    let index = w * 32 + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    match self.slot_img.get(index).copied().unwrap_or(0) {
-                        0 => unnamed += 1,
-                        id => texs.push(id),
-                    }
-                }
+        // (The marks are taken once per present for every consumer: entryuse.rs.)
+        for &index in &self.entry_use.taken {
+            match self.slot_img.get(index as usize).copied().unwrap_or(0) {
+                0 => unnamed += 1,
+                id => texs.push(id),
             }
         }
         texs.sort_unstable();

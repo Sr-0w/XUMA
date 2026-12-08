@@ -80,6 +80,36 @@ pub(super) const CONSTANT_ADDRESS_BITS: u32 = 47;
 pub(super) const PLACED_ADDRESS_BITS: u32 = 40;
 pub(super) const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
+/// How many shapes a record can name. With direct descriptors (pass B item 2) a shader finds a
+/// placed buffer view's first element, bytes and stride in the host's shape rows
+/// (boxon-vkshader `VIEW_SHAPE_ROWS`): a shape past them is a view-table entry instead.
+fn shape_limit() -> usize {
+    #[cfg(all(windows, feature = "vklive"))]
+    if super::direct_desc() {
+        return SHAPES.min(boxon_vkshader::emit::VIEW_SHAPE_ROWS as usize);
+    }
+    SHAPES
+}
+
+/// Pass B item 2: per shape number, whether it is a buffer view every access of which a direct
+/// shader makes by address (`shape_by_address`): the heap sync does not send the slots of such
+/// records (no lock on that path: one flag per shape row).
+pub(super) static SHAPE_BY_ADDRESS: [std::sync::atomic::AtomicBool; 1 << 16] = [const { std::sync::atomic::AtomicBool::new(false) }; 1 << 16];
+const _: () = assert!(SHAPE_BY_ADDRESS.len() == boxon_vkshader::emit::VIEW_SHAPE_ROWS as usize);
+
+/// Whether `shape` is a raw or structured buffer view (boxon-vkshader
+/// `buffer_view_by_address`, the rule vkback's `direct::shape_by_address` applies to the same
+/// words): a buffer resource (dimension 1), not a ray-tracing structure's view (11), and the
+/// view's format, stride and raw flag as its description words hold them.
+pub(super) fn shape_by_address((unordered, resource, rest): &Shape) -> bool {
+    if resource[0] != 1 || rest[1] == 11 {
+        return false;
+    }
+    let words: &[u32; 10] = rest[..10].try_into().expect("a shape has 14 view words");
+    let (stride, raw) = super::range::buffer_stride_raw(*unordered, words);
+    boxon_vkshader::emit::buffer_view_by_address(rest[0], stride, raw)
+}
+
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
 /// hold the address (10 and 11).
@@ -179,12 +209,15 @@ impl Views {
         if let Some(&at) = self.shape_index.get(&shape) {
             return Some(at);
         }
-        if self.shapes.len() >= SHAPES {
+        if self.shapes.len() >= shape_limit() {
             return None;
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        if (at as usize) < SHAPE_BY_ADDRESS.len() && shape_by_address(&shape) {
+            SHAPE_BY_ADDRESS[at as usize].store(true, std::sync::atomic::Ordering::Release);
+        }
         #[cfg(all(windows, feature = "vklive"))]
         live_shape(at, &shape);
         Some(at)
@@ -324,6 +357,35 @@ pub(super) fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+
+    /// Pass B item 2: which shapes of placed views are buffer views read by address alone, by
+    /// this side's decoding (the windows crate's layouts) of the same vectors as vkback's
+    /// `direct::tests::a_shapes_row_and_its_kind_follow_the_views_description`.
+    #[test]
+    fn raw_and_structured_buffer_shapes_are_read_by_address() {
+        let shape = |unordered: bool, format: u32, stride: u32, raw: bool| -> Shape {
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            let mut rest = [0u32; 14];
+            (rest[0], rest[1]) = (format, 1);
+            if unordered {
+                (rest[5], rest[8]) = (stride, u32::from(raw));
+            } else {
+                (rest[7], rest[8]) = (stride, u32::from(raw));
+            }
+            (unordered, resource, rest)
+        };
+        assert!(shape_by_address(&shape(false, 39, 0, true)), "a raw shader view");
+        assert!(shape_by_address(&shape(true, 0, 24, false)), "a structured unordered view");
+        assert!(shape_by_address(&shape(true, 39, 0, false)), "R32_TYPELESS reads raw, flag or not");
+        assert!(!shape_by_address(&shape(false, 2, 0, false)), "a typed view keeps its descriptor");
+        let mut texture = shape(false, 39, 0, true);
+        texture.1[0] = 3;
+        assert!(!shape_by_address(&texture));
+        let mut structure = shape(false, 39, 0, true);
+        structure.2[1] = 11;
+        assert!(!shape_by_address(&structure));
+    }
 
     /// CONTRACTS.md C4: an entry freed during title frame `at` stays out of reuse until the
     /// renderer reports frame `at + 1` done on the GPU, whatever the number of presents.

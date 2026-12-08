@@ -180,6 +180,26 @@ impl VulkanBackend {
         }
     }
 
+    /// Pass B item 4 (direct descriptors with the skip: the hooks re-keyed by image). The reads of
+    /// shader views no longer come as slot events, only the slots a program can store through
+    /// (unordered views: the store reflection at the call). So a shader view of a depth texture
+    /// cannot ask for the texture to be brought up to date from its twin any more
+    /// (`twin_read`'s second arm). Instead, before a draw or dispatch that does not itself use a
+    /// twin shaders wrote (its unordered slot was not read for this op), the depth texture is
+    /// given the twin's contents: whatever the op reads of the depth texture, by a table, an
+    /// index it computes or a view-table entry, is current. One copy per run of ops that write
+    /// the twin, as before where the next reader was the next op.
+    pub(crate) fn twins_before_op(&mut self) {
+        if self.twins.is_empty() || !crate::direct_skip() {
+            return;
+        }
+        let op = self.sync_stats.ops + self.draws + self.dispatches;
+        let behind: Vec<(u64, u8)> = self.twins.iter().filter(|(_, t)| t.twin_newer && t.used != Some(op)).map(|(&k, _)| k).collect();
+        for key in behind {
+            self.twin_bring(key, false);
+        }
+    }
+
     /// Brings one side of depth texture `id` and its twin up to date (`twin`: the twin, from the
     /// depth texture; else the depth texture, from the twin) if the other side is newer, with a copy
     /// recorded now, before the op that uses it (boxon-gpu-vk `twin_copy` at `twin_use`).

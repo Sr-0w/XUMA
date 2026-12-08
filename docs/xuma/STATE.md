@@ -1,5 +1,96 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08 (pass B, latest): items 1, 2 and 4 built on `xuma/pass-b2` (worktree wt-passb2, not
+merged, not run in the game); item 3 waits for the Ghidra audit; the slot pipeline is not
+deleted.** Details, acceptance table and runs: [pass-b.md](pass-b.md) "Second branch",
+"Acceptance", "Runs to make after the second branch". This entry replaces the one below it.
+* **Item 2 built**: raw and structured buffer views are read and written by address from their
+  slot's record, whatever the record's kind (view-table entry through the host's tables, constant
+  buffer view inline, placed view through its shape's row), byte exact, bounded as the host's
+  descriptor bounds them. Host: a size per entry, a row per shape, no exact copy for these views,
+  no slot write under the skip. PE: those slots are not sent, nor their end as nulls.
+* **Found on the way**: the Vulkan host's raw load at an address not on 4 bytes reads the dword
+  that holds the byte. Item 1's first form read unaligned constant buffer views two bytes off;
+  fixed (`exact_dwords`), with a GPU test.
+* **Item 4 built**: the budget evicts a copy shown only by view-table entries unmarked for 120
+  presents (a first value, no run behind it); **a texel read of an evicted entry is a rule-32
+  error** and the entry is written again. Depth twins: the depth texture is brought up to date
+  before the first op that does not use the twin (no shader-view read event any more).
+  Write-backs act on unordered slots as before. The PE sends a call's reads only where the
+  renderer acts (unordered views, typed buffers, structures, placed textures), every read under
+  `VKB_STRICT` or `XUMA_C9_EVIDENCE=1` (the C9.4 check).
+* **Not done**: item 3 (placed textures and typed placed buffers stay on the slot path: what the
+  audit must tell is listed in pass-b.md), the deletions (the slot pipeline is the only path a
+  run has validated: its removal is one change after the runs and item 3), GPU tests of atomics
+  and byte accesses by address, of the twins' new rule and of the PE's filters.
+* **Acceptance**: none of the audit's C1 criteria is measured; "0 slot reads" holds by
+  construction for entries, constants and raw or structured buffers only.
+* Suites on the branch's last code commit, with vulkan/xmem-windows 7b2e565b merged
+  (CARGO_BUILD_JOBS=4, no game run): boxon-vkshader 373 passed, vkback 264 with policy,
+  `memory_contracts` and the new `direct_contracts` on the RX 7800 XT, umem 160, frame 19,
+  boxon-gpu-vk `--features vklive --lib` 148, boxon-hle 175; 0 failed.
+* Offline (private `translate-dir`, the store's 25,889 containers, `BOXON_HW_RT=1`): 25,694
+  translated and 195 refused without direct mode; the same with `BOXON_DIRECT_DESC=1`, identical
+  failure lists. Item 2 changes no translation without direct mode (all 25,694 byte-identical
+  before and after it). **The first whole-store direct translation of item 2 refused 490
+  programs more** (the title window's handle of a buffer access leaked into the next image
+  instruction): found by this check, fixed (061e71af), no test of that order of instructions
+  besides it. Driver compiles (private `vk-xlcost`, RX 7800 XT): 150 of 150
+  direct compute translations compile.
+* **GPU cost of the direct form, static, not time** (the same 150 programs, driver code, direct
+  against slot path): buffer descriptor loads 12,873 -> 1,897; by-address loads and stores 2,932
+  -> 149,270 with the first form, about a fifth fewer with the branchless byte-exact load (42
+  programs measured again: 47,471 -> 37,242 against 746); VGPRs +34 %; SGPRs +4 %, the programs
+  at the 100-SGPR mark unchanged (46). Much of it is code that does not run (the past-the-window
+  count's branch at every access, gone with `XUMA_LOWER`'s NO_DIAG; a store's second form), and
+  the record and table reads are made again at every access of a descriptor. **The audit's GPU
+  budget has no room for it if it runs**: the first direct run must compare GPU time (title
+  compute and draws) with the slot path before anything else is concluded, and sharing a
+  descriptor's record and table reads between its accesses is the first thing to do if it costs.
+
+**2026-12-08 (later): pass B, second branch (`xuma/pass-b2`, worktree wt-passb2, not merged, not
+run in the game).** Details: [pass-b.md](pass-b.md) "Second branch" and "Runs to make after the
+second branch".
+* **Item 1 done**: constant buffer views named whole in their record are read by address, bounded
+  by the record's size, in every access path (scalar from a table, scalar from a picked view,
+  per-lane arrays; any descriptor source). vkshader `lower.rs` `constant_dwords`,
+  `source_record`, `title_slot`. Test on the Vulkan test host with records in title memory.
+* **Item 4, part**: the use bit per entry is the material tracker's mark, now emitted with direct
+  descriptors (`shader::use_marks`) and taken once per present (vkback `entryuse.rs`; line "pass
+  B use marks" every 300 presents). **The budget does not act on it**: a mark is after the fact,
+  so an image evicted as idle and used again is read null for at least a frame, which the slot
+  path never shows. To decide on the run's counts ("read with a null descriptor", "unmarked for
+  120 presents"). Depth twins and write-backs are not re-keyed (they need the store reflection
+  at the call; with the skip they still run on the in-list reads).
+* **Item 2 not built** (placed buffers by address): designed against the code in pass-b.md (one
+  by-address form through `root_memory` for every raw or structured buffer access, sizes by
+  host index and a shape table in t255, typed views kept on descriptors). It changes every
+  buffer access form at once and needs the test host to carry sizes and shapes first.
+* **So the audit's acceptance is still out of reach**: the host still writes constant and placed
+  slots (the PE-side filter comes with item 2); what the next direct runs can show is the
+  picture, the rule-32 inventory, the device loss or its report, and the use counts.
+* vk244's crash in `vkQueueSubmit` (the pass-b merge was in that build): nothing in those commits
+  hands a submission a command buffer, a semaphore or an object; with direct mode and
+  `XUMA_C9_EVIDENCE` off the completion hook returns at once, the entry retries and slot changes
+  are direct mode's. C3 changes when the reserve's search runs, not what it evicts; if a change
+  of the sets were missed the eviction would move to the reclaimer at the limit (the memory
+  line's "at the limit N times", "reserve searches at presents N, left out M"), and an arena
+  piece count out of step says "arena: a piece given back to a block that counts none taken"
+  (rule 32c). Both are in the run's log if they happened.
+* Offline, before the merge of G1 (private `translate-dir`, the store's 25,889 containers,
+  `BOXON_HW_RT=1`): without direct mode 25,694 translated, 195 refused, and **every one of the
+  25,694 translations is byte-identical to the merged first branch's** (the two commits change
+  nothing without `BOXON_DIRECT_DESC=1`); with it 25,694 translated, the same 195 refused. Driver
+  compiles (private `vk-xlcost`, a copy of the probe): 60 direct compute translations compile on
+  the RX 7800 XT; the tool then dies (segmentation fault) at the same program on the direct and
+  on the classic translations alike: not followed up, not direct mode's.
+* After the merges of vulkan/xmem-windows (G1 942f9ab9, G2 9de58f8b), same tool and store: 25,694
+  translated and 195 refused without direct mode, the same with it, identical failure lists (the
+  translations themselves are G1's and G2's from here: not compared byte for byte any more).
+* Suites before the merge: boxon-vkshader 371 passed, vkback 261 (policy and `memory_contracts`
+  on the RX 7800 XT included), umem 160, frame 19, boxon-gpu-vk `--features vklive --lib` 147,
+  boxon-hle 175; 0 failed. After the merges of vulkan/xmem-windows
+  (G1 942f9ab9, G2 9de58f8b): the same counts, 0 failed.
 **2026-12-08 (latest): G2 step 1, every substituted value of the ray-query lift proven
 (CONTRACTS.md C10), and XUMA_RT_PARITY built (step 2), not yet run in the game.** Lead's order
 (PLAN.md "G2: hardware ray queries, order of work"): soundness, parity, real triangle vertices,

@@ -1089,6 +1089,13 @@ impl VulkanBackend {
             }
             self.slot_img[index as usize] = id;
             self.image_slots.insert(index);
+            // Pass B item 4: a view-table entry just given a copy is in use (the frames that
+            // sample it are still to come), and no longer the null one of an eviction.
+            if crate::entry_index(index) {
+                self.entry_use.touch(index, self.entry_use_present);
+                self.entry_use.evicted.remove(&index);
+                self.entry_use.idle_copies.remove(&id);
+            }
             if !self.twins.is_empty() && self.has_twin(id) {
                 self.read_hooks.insert(index);
             }

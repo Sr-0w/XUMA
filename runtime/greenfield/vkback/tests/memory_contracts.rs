@@ -2723,3 +2723,116 @@ fn rt_inputs_the_prep_alters_are_counted_on_the_gpu_and_said_aloud() {
     assert_eq!(now, vec![1, 0, 1, 0], "F12: altered inputs counted on the GPU (triangles past the vertex count, meshlet triangles, vertices made inactive, quantised vertices)");
     assert_eq!(dirty.1, said + 1, "F12: altered inputs were not said aloud");
 }
+
+/// Contracts of direct descriptors (pass B) on this rig. They need `BOXON_DIRECT_DESC=1` in the
+/// process before the renderer is first used, which reads its switches once: run by
+/// tests/direct_contracts.rs, a process of its own, never by this file's tests.
+#[allow(dead_code)]
+pub mod direct_mode {
+    use super::*;
+
+    pub fn all() -> Vec<(&'static str, fn())> {
+        vec![("the_budget_evicts_a_copy_idle_by_its_entries_marks_and_a_later_read_is_said", budget_by_use_marks)]
+    }
+
+    /// Pass B item 4. A texture copy shown only by a view-table entry is "in use" by the
+    /// shaders' own account: the use bit its entry's index gets from texel reads. With the card
+    /// at its limit:
+    /// * while the entry is marked now and then, the copy stays, however long;
+    /// * unmarked for `IDLE_PRESENTS`, it is the budget's to evict: its entry shows nothing;
+    /// * a texel read that reaches the entry afterwards is a rule-32 error (the read met a null
+    ///   descriptor), and the entry is owed a write, which makes the copy again.
+    fn budget_by_use_marks() {
+        use vkback::entryuse::IDLE_PRESENTS;
+        assert!(vkback::direct_desc() && vkback::direct_skip(), "this process runs with direct descriptors");
+        let mut r = live_rig();
+        const SIDE_B: u32 = 256;
+        const LAYERS: u16 = 2;
+        const TEX_BYTES: u64 = (SIDE_B * SIDE_B * 4) as u64 * LAYERS as u64;
+        let pages_per = TEX_BYTES / PAGE;
+        let w = window_low(256 * MIB);
+        let mut title = Title::new(&r.mem, 2 * pages_per + 1);
+        let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+        let at = |n: usize| tex0 + n * TEX_BYTES as usize;
+        for n in 0..2 {
+            for p in 0..pages_per {
+                title.map(at(n) + (p * PAGE) as usize, n as u64 * pages_per + p);
+            }
+            fill_words(at(n), (TEX_BYTES / 4) as usize, 0x3300_0000u32 + ((n as u32) << 16));
+        }
+        title.map(out, 2 * pages_per);
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        r.view_heap(heap);
+        let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+        let outp = out as u64;
+        // Two view-table entries, 3 and 4, each showing a texture: their virtual slots and their
+        // own host indices.
+        let virt = |e: u32| (vkback::VIRT_SLOTS + u64::from(e) * 32) as usize;
+        let index = |e: u32| vkback::VIEWS_AT + e;
+        let (kept, idle) = (0x6000u64, 0x6001u64);
+        r.texture_sized(kept, at(0), SIDE_B, LAYERS);
+        r.texture_sized(idle, at(1), SIDE_B, LAYERS);
+        let mut present = 1u64;
+        let mut step = |r: &mut Rig, present: &mut u64| {
+            r.be().entry_use_take(*present);
+            r.present();
+            *present += 1;
+        };
+        let v = r.execute_with_slots(&[(virt(3), kept), (virt(4), idle)], |be| {
+            assert!(be.probe_slot(index(3), outp) && be.probe_slot(index(4), outp + 8), "the entry probes were not recorded");
+        });
+        r.wait(v);
+        let shown = unsafe { (rd(out), rd(out + 8)) };
+        step(&mut r, &mut present);
+        assert_eq!(shown, (0x3300_0000, 0x3301_0000), "an entry's own index does not show its texture");
+        assert!(r.be().use_mark_as_a_shader(index(3)), "no use-mark buffer on this rig");
+        // The card at its limit: the reserve is short at every present.
+        books.set_cap(Kind::Vram, Some(books.held_on(Kind::Vram)));
+        // Entry 3 is sampled every 50 presents, entry 4 never.
+        for _ in 0..IDLE_PRESENTS + 20 {
+            if present % 50 == 0 {
+                r.be().use_mark_as_a_shader(index(3));
+            }
+            step(&mut r, &mut present);
+            if present <= IDLE_PRESENTS {
+                assert!(r.be().image_info(idle).is_some(), "a copy was evicted {present} presents after it was shown, before its entry could count as idle");
+            }
+        }
+        let counts = r.be().entry_use_counts();
+        let (kept_there, idle_there) = (r.be().image_info(kept).is_some(), r.be().image_info(idle).is_some());
+        let v = r.execute_with_slots(&[], |be| {
+            be.probe_slot(index(3), outp);
+            be.probe_slot(index(4), outp + 8);
+        });
+        r.wait(v);
+        let after = unsafe { (rd(out), rd(out + 8)) };
+        // A texel read reaches the evicted entry: said, and the entry is owed a write.
+        let said = |n: &str| umem::loud::count(n);
+        const NULL_READ: &str = "pass B: a texture copy the budget evicted as idle was sampled through its view-table entry (read null until made again)";
+        let before = said(NULL_READ);
+        r.be().use_mark_as_a_shader(index(4));
+        step(&mut r, &mut present);
+        let (told, counts_after) = (said(NULL_READ) - before, r.be().entry_use_counts());
+        // The renderer's live loop writes the owed entries again at the next Execute (from the
+        // view table); the rig does that write itself.
+        let v = r.execute_with_slots(&[(virt(4), idle)], |be| {
+            be.probe_slot(index(4), outp + 8);
+        });
+        r.wait(v);
+        let again = unsafe { rd(out + 8) };
+        let line = r.be().reclaim_report();
+        let agree = r.be().reserve_signatures_agree();
+        books.set_cap(Kind::Vram, None);
+        title.end();
+        r.end();
+        println!("{line}");
+        assert!(kept_there, "item 4: a copy whose entry was marked every 50 presents was evicted");
+        assert!(!idle_there, "item 4: a copy whose entry went unmarked for {} presents was not evicted with the card at its limit", IDLE_PRESENTS + 20);
+        assert_eq!(counts[0], 1, "item 4: copies evicted as idle by their entries' marks");
+        assert_eq!(after.0, 0x3300_0000, "item 4: the entry in use no longer shows its texture");
+        assert_eq!(after.1, 0, "item 4: the evicted copy's entry still shows something");
+        assert_eq!((told, counts_after[1], counts_after[2]), (1, 1, 0), "item 4: a texel read of an evicted entry was not said aloud (rule 32) once");
+        assert_eq!(again, 0x3301_0000, "item 4: the entry written again does not show its texture");
+        assert!(agree, "C3: a signature of the reserve's sets is not its set");
+    }
+}

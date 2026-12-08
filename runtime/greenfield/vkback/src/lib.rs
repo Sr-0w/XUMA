@@ -71,6 +71,7 @@ mod slotprobe;
 mod slotstore;
 pub mod slotstable;
 mod direct;
+pub mod entryuse;
 pub use direct::*;
 mod skiplist;
 mod pixprobe;
@@ -519,6 +520,13 @@ pub struct VulkanBackend {
     clamp_rep: Option<dev::Buf>,
     /// The past-the-window count shaders write and its value at the last report (`flatviews.rs`).
     flat_past: Option<dev::Buf>,
+    /// The use marks of descriptors, taken once per present (entryuse.rs).
+    pub(crate) entry_use: entryuse::EntryUse,
+    /// The present of the last take of the use marks (`entry_use_take`).
+    pub(crate) entry_use_present: u64,
+    /// Pass B item 2: per shape number of views of placed memory, whether it is a buffer view
+    /// the shaders read by address alone (bufview.rs `write_shape_row`).
+    pub(crate) shape_direct: Vec<bool>,
     /// `XUMA_MATTRACK`: the material tracker's per-draw side (mattrack.rs).
     mattrack: mattrack::DrawTrack,
     flat_past_seen: u32,
@@ -964,6 +972,9 @@ impl VulkanBackend {
                 clamp: (vk::Pipeline::null(), vk::PipelineLayout::null()),
                 clamp_rep: None,
                 flat_past: None,
+                entry_use: Default::default(),
+                entry_use_present: 0,
+                shape_direct: Vec::new(),
                 mattrack: Default::default(),
                 flat_past_seen: 0,
                 flat_past_counts: Vec::new(),

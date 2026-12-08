@@ -22,7 +22,11 @@
 //! generations and shows whatever view the entry holds now.
 //!
 //! What it cannot see: slots a program picks by an index it computes (no call names them), and a
-//! record changed and changed back inside the window.
+//! record changed and changed back inside the window. And, with direct descriptors and the skip
+//! (`BOXON_DIRECT_SKIP=1`), the reads the PE side no longer sends: those of views the shaders
+//! read from the record alone and at whose read the renderer does nothing (boxon-gpu-vk
+//! `descriptor::read_is_sent`). Under `VKB_STRICT` and with `XUMA_C9_EVIDENCE=1` every read is
+//! sent, so that the check covers every record a call reads: the validation runs' form.
 //!
 //! Threads: [`read`] on the renderer, [`completed`] on the thread that waits for the timeline
 //! (the comparison never runs on the renderer). One mutex, taken once per list call's slots and

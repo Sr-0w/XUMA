@@ -28,10 +28,14 @@ use crate::resource::MEMORY;
 /// `<scratch>/gpu3/sh/native`). A census of every by-address program's UAV ranges against what it
 /// walks would prove it.
 pub(super) fn memory_reads_read_only(native: &NativeProgram, p: &Program) -> bool {
+    // Pass B item 2: with direct descriptors a buffer store or atomic is a store by address too
+    // (the same title bytes a load by address of this program may read), so the shortcut below
+    // is gone there: such a program loads through the writable root.
+    let direct = super::super::shader::direct_desc();
     !crate::spill::is_spilled(native)
         && !p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             let n = i.name();
-            n.starts_with("global_store_") || n.starts_with("global_atomic_")
+            n.starts_with("global_store_") || n.starts_with("global_atomic_") || direct && (n.starts_with("buffer_store_") || n.starts_with("buffer_atomic_"))
         })
 }
 

@@ -654,6 +654,15 @@ impl Live {
         }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {
             let ok = self.table.apply(&rec.call);
+            // Pass B item 2: a shape's row, once, for the shaders that read placed buffer views
+            // by address.
+            if ok
+                && crate::direct_desc()
+                && let Call::ViewShape { number, .. } = rec.call
+                && let Some(shape) = self.table.shapes.get(number as usize)
+            {
+                self.be.write_shape_row(number, shape);
+            }
             self.table_events[usize::from(!ok)] += 1;
             self.ev_counts[2] += 1;
             self.be.pf("live: ev view table (decode+apply)", t0);

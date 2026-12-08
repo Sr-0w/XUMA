@@ -30,7 +30,7 @@ impl Live {
             (self.log)(&format!("  pass B: descriptors written at view-table entry indices: {} so far", crate::VIRTUAL_DESC_WRITES.load(std::sync::atomic::Ordering::Relaxed)));
         }
         if crate::direct_skip() && self.stats.presents % 300 == 0 {
-            (self.log)(&format!("  pass B step 2: title view-heap slot reads left out (entry read directly): {} so far; slots whose earlier view was let go for an entry {}", super::slots::DIRECT_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), super::slots::DIRECT_LET_GO.load(std::sync::atomic::Ordering::Relaxed)));
+            (self.log)(&format!("  pass B step 2: title view-heap slot reads left out (entry read directly): {} so far; left out as buffer views read by address {}; slots whose earlier view was let go {}", super::slots::DIRECT_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), super::slots::DIRECT_BY_ADDRESS.load(std::sync::atomic::Ordering::Relaxed), super::slots::DIRECT_LET_GO.load(std::sync::atomic::Ordering::Relaxed)));
         }
         if self.stats.presents % 300 == 0
             && let Some(line) = crate::slotstable::report()
@@ -42,6 +42,12 @@ impl Live {
         if self.stats.presents % 120 == 0
             && let Some(line) = umem::texpath::summary()
         {
+            (self.log)(&line);
+        }
+        // The use marks the shaders set (pass B, the material tracker's level 3): taken once,
+        // before their consumers.
+        self.be.entry_use_take(self.stats.presents);
+        if let Some(line) = self.be.entry_use_line(self.stats.presents) {
             (self.log)(&line);
         }
         // `XUMA_MATTRACK`: the frame's draws to the material tracker; its line every 120 presents.
