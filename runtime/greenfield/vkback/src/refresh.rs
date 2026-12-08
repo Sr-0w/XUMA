@@ -94,6 +94,7 @@ impl VulkanBackend {
         self.life.partial_copied += u64::from(self.texw.is_partial(id));
         if let Some(u) = self.unnamed.get_mut(&id) {
             *u = (std::time::Instant::now(), self.frame_no);
+            self.reserve.touched_frame = self.frame_no;
         }
         // An owed fill (C8.4) is made before this use, wherever the texture waits: deferred, dirty,
         // or in the retry queue of an earlier refusal (a texture made before its pages arrived: its

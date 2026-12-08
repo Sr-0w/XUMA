@@ -130,6 +130,18 @@ pub(crate) struct Reserve {
     /// Searches made at a present, and presents' searches left out for an unchanged stamp.
     pub(crate) searches: u64,
     pub(crate) left_out: u64,
+    /// Where each copy no slot names had its memory when it became so (Some(block) in the arena,
+    /// None its own; absent: no image then), and the counts by place: a search for device
+    /// memory gives back only whole blocks or memory of its own, so it can evict something only
+    /// where a block's every piece, or some own memory, is such a copy (`device_room_possible`).
+    placed: crate::fx::HashMap<u64, Option<usize>>,
+    in_block: Vec<u32>,
+    own: u64,
+    /// The last frame a copy became unnamed or was used while unnamed (`evictable_now` passes
+    /// over such copies within their frame).
+    pub(crate) touched_frame: u64,
+    /// Device searches left out for no possible room, and (STRICT) such skips checked.
+    pub(crate) device_skipped: u64,
 }
 
 /// What a heap keeps free ahead of its limit (`keep_reserve`): two image blocks (the unit the
@@ -256,15 +268,42 @@ impl VulkanBackend {
 
     /// No slot names image `id` from now on (or again: its time is renewed).
     pub(crate) fn unnamed_put(&mut self, id: u64) {
+        self.reserve.touched_frame = self.frame_no;
         if self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no)).is_none() {
             self.reserve.unnamed.add(id);
+            if let Some(img) = self.images.get(&id) {
+                let at = self.arena_of.get(&img.image).map(|p| p.0);
+                self.reserve.placed.insert(id, at);
+                match at {
+                    Some(b) => {
+                        if self.reserve.in_block.len() <= b {
+                            self.reserve.in_block.resize(b + 1, 0);
+                        }
+                        self.reserve.in_block[b] += 1;
+                    }
+                    None => self.reserve.own += 1,
+                }
+            }
         }
+    }
+
+    /// Whether a search for device memory can evict anything: some block whose every piece is a
+    /// copy no slot names, or such a copy with memory of its own (`Reserve::placed`). A
+    /// necessary condition, from counts kept as the set changes, not a scan of it.
+    fn device_room_possible(&self) -> bool {
+        let r = &self.reserve;
+        r.own > 0 || r.in_block.iter().enumerate().any(|(b, &n)| n > 0 && n as usize >= self.arena.block_pieces(b))
     }
 
     /// Image `id` leaves the images no slot names (a slot names it, or it is gone).
     pub(crate) fn unnamed_drop(&mut self, id: u64) {
         if self.unnamed.remove(&id).is_some() {
             self.reserve.unnamed.del(id);
+            match self.reserve.placed.remove(&id) {
+                Some(Some(b)) => self.reserve.in_block[b] -= 1,
+                Some(None) => self.reserve.own -= 1,
+                None => {}
+            }
         }
     }
 
@@ -406,6 +445,25 @@ impl VulkanBackend {
             self.reserve.left_out += 1;
             return 0;
         }
+        if device && !self.device_room_possible() {
+            self.reserve.device_skipped += 1;
+            // STRICT: the skip checked against the full search (rule 32 if it would evict).
+            if umem::loud::strict() {
+                let all = self.evictable_now();
+                let of_kind = |k: umem::Kind| (k == umem::Kind::Vram) == (kind == umem::Kind::Vram);
+                let own = all.iter().filter(|c| of_kind(c.4) && c.3.is_none()).count();
+                let mut per: std::collections::HashMap<usize, usize> = Default::default();
+                for c in all.iter().filter(|c| of_kind(c.4)) {
+                    if let Some(b) = c.3 {
+                        *per.entry(b).or_default() += 1;
+                    }
+                }
+                if own > 0 || per.iter().any(|(&b, &n)| self.arena.block_pieces(b) == n) {
+                    self.fail("budget reserve: a device search left out that would evict (the counts by place drifted)", || format!("own {own}, blocks {per:?}"));
+                }
+            }
+            return 0;
+        }
         self.reserve.searches += 1;
         let mut all = cands.take().unwrap_or_else(|| {
             let t = crate::tick::Tick::now();
@@ -421,8 +479,7 @@ impl VulkanBackend {
         // An image no slot names since this frame is passed over by the search (`evictable_now`)
         // and may go at the next one with nothing else changed: no memory of this search then.
         // (At a present the frame number has just moved on, so there is none.)
-        let frame = self.frame_no;
-        let waiting = self.unnamed.values().any(|&(_, f)| f >= frame);
+        let waiting = self.reserve.touched_frame >= self.frame_no;
         self.reserve.memo[at.0][at.1] = (all_taken && !waiting).then(|| self.reserve_stamp());
         n
     }
@@ -574,7 +631,7 @@ impl VulkanBackend {
     pub fn reclaim_report(&self) -> String {
         let r = &self.reclaimed;
         format!(
-            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}",
+            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}, device searches left out with no block or own memory to give {}",
             r.at_limit,
             r.nothing,
             r.waits,
@@ -585,7 +642,8 @@ impl VulkanBackend {
             r.blocks,
             self.let_go.1,
             self.reserve.searches,
-            self.reserve.left_out
+            self.reserve.left_out,
+            self.reserve.device_skipped
         )
     }
 }
