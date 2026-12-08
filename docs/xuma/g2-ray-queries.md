@@ -232,3 +232,28 @@ exit is fixed), but only by modelling the template's state registers: the next s
 bvh32 state roles (stack pointer, stack base, lane slots), from gpurt's RayQuery1_1 structure,
 with a proof per role that its exit value is a constant, then those constants as live-out values
 (a new `LiveOutKind`, its value checked by XUMA_RT_PARITY).
+
+**Measured (census in WHY mode, 2026-12-08; 26 of 407 lifted).** Of the walk values left
+unproven, 184 of 273 (67%) are registers that the walk writes with `v_writelane_b32`: the
+console compiler's scalar spill. `v_writelane` writes its lane whatever EXEC is, so the walk
+changes them even in the lanes it does not run in. 71 are not spilled; 18 are dead join
+arguments.
+
+**One case read in full (1250dc06, the walk at 0x10de8).**
+* The walk runs only in the lanes the previous walk missed (`v_cmpx_eq exec, 0, v46`).
+* After it, every lane reads its hit instance's InstanceID at `v[50:51] << 8` plus the node
+  (`global_load_dword` at 0x11d58, under `v46 != 0`).
+* `v[50:51]` is the TLAS base. Each walk sets it at its exit, for the lanes it ran.
+* In between, this walk keeps its stack in `v50`'s lanes: lanes 12-14 and the stack slots,
+  written by `v_writelane`.
+* So on the console, the lanes that hit in the previous walk and sit on those lane slots read
+  their InstanceID through a base the spill overwrote.
+
+That is the console's behaviour, not an imprecision of the analysis: no proof can call it
+unobservable. To lift such a walk exactly, the query would have to give those lanes the
+stack the walk left, which depends on the traversal. **Decision needed (lead):** keep these
+walks on the software path, or define these spill lanes' contents as not reproduced and count
+them with XUMA_RT_PARITY.
+
+Also tried and removed: a live-out kind for values the walk carries through unchanged. It
+classified 2 values and lifted no loop.

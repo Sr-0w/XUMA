@@ -4752,7 +4752,10 @@ fn classify_live_outs(
                 let ph = &p.blocks[b].phis[pi];
                 ph.args.iter().enumerate().filter(|(n, _)| !loop_blocks.contains(&p.blocks[b].preds[*n])).map(|(_, &a)| (a, ir.const_val(a))).collect::<Vec<_>>()
             });
-            eprintln!("HWRT-LIVEOUT {v:?} at {reg:?}: header phi {header_phi:?} (tmax {tmax_phi:?}, tri {:?}, inst {:?}), entry {entry:?}", tri.hit_tri_phi, tri.hit_inst_phi);
+            // Whether the walk writes the register lane by lane regardless of EXEC (the console
+            // compiler's scalar spill: `v_writelane_b32`).
+            let spilled = reg.is_some_and(|(_, r)| loop_blocks.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.name().starts_with("v_writelane") && i.writes.iter().any(|w| w.0 == r))));
+            eprintln!("HWRT-LIVEOUT {v:?} at {reg:?} spilled {spilled}: header phi {header_phi:?} (tmax {tmax_phi:?}, tri {:?}, inst {:?}), entry {entry:?}", tri.hit_tri_phi, tri.hit_inst_phi);
         }
         live_outs.push((v, LiveOutKind::DeadZero, None));
         unproven.push(v);
@@ -5182,8 +5185,8 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                     continue;
                 }
                 if other {
-                    if reads.iter().any(|(_, a)| r.others_inputs.contains(a)) || r.others_inputs.contains(&ph.value) {
-                        return Err(format!("B{bb}: an input of another lifted walk"));
+                    if let Some(&(_, a)) = reads.iter().find(|(_, a)| r.others_inputs.contains(a)).or(r.others_inputs.contains(&ph.value).then_some(&reads[0])) {
+                        return Err(format!("B{bb}: an input of another lifted walk ({:?}){}", ph.reg, chain(&via, a)));
                     }
                     continue;
                 }
@@ -5265,8 +5268,8 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                     continue;
                 }
                 if other {
-                    if reads.iter().any(|(a, _)| r.others_inputs.contains(a)) {
-                        return Err(format!("B{bb} {:#x} {}: an input of another lifted walk", inst.machine.offset, inst.name()));
+                    if let Some((a, _)) = reads.iter().find(|(a, _)| r.others_inputs.contains(a)) {
+                        return Err(format!("B{bb} {:#x} {}: an input of another lifted walk{}", inst.machine.offset, inst.name(), chain(&via, *a)));
                     }
                     continue;
                 }
