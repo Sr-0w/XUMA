@@ -462,10 +462,12 @@ struct BakeArgs {
     db: Option<PathBuf>,
     merge: Option<PathBuf>,
     limit: Option<usize>,
+    /// `--from N`: the recorded pipelines from the N-th (a slow stretch looked at alone).
+    from: usize,
 }
 
 fn parse_bake_args(args: &[String], allow_merge: bool) -> Result<BakeArgs, String> {
-    let mut out = BakeArgs { jobs: pipejob::busy_threads().max(1), db: None, merge: None, limit: None };
+    let mut out = BakeArgs { jobs: pipejob::busy_threads().max(1), db: None, merge: None, limit: None, from: 0 };
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -474,6 +476,7 @@ fn parse_bake_args(args: &[String], allow_merge: bool) -> Result<BakeArgs, Strin
             "--jobs" => out.jobs = val.parse::<usize>().map_err(|_| format!("bad --jobs: {val}"))?.max(1),
             "--db" => out.db = Some(PathBuf::from(val)),
             "--limit" => out.limit = Some(val.parse::<usize>().map_err(|_| format!("bad --limit: {val}"))?),
+            "--from" => out.from = val.parse::<usize>().map_err(|_| format!("bad --from: {val}"))?,
             "--merge" if allow_merge => out.merge = Some(PathBuf::from(val)),
             other => return Err(format!("unknown option: {other}")),
         }
@@ -756,6 +759,7 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
         .with_legacy(legacy_source.clone(), legacy_db);
     tools.preload()?;
     let mut entries = shaderstore::entries(&source)?;
+    entries.drain(..args.from.min(entries.len()));
     if let Some(limit) = args.limit {
         entries.truncate(limit);
     }
@@ -847,6 +851,7 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                     Ok((pipe_layout, set2, samplers)) => {
                         let has_rect = job.stages.iter().any(|(f, _, _)| *f == vk::ShaderStageFlags::GEOMETRY);
                         job.layout = pipe_layout;
+                        let t_make = std::time::Instant::now();
                         let made = pipejob::make(&bd.dev.dev, bd.pcache, &job).or_else(|e| {
                             if is_gfx && has_rect {
                                 job.stages.retain(|(f, _, _)| *f != vk::ShaderStageFlags::GEOMETRY);
@@ -855,6 +860,11 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                                 Err(e)
                             }
                         });
+                        // A compile past 20 s, named (the direct mode's slow stretch).
+                        if t_make.elapsed().as_secs() >= 20 {
+                            let names: Vec<String> = entry.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect();
+                            eprintln!("vk-store bake-pipelines: entry {} took {:.1} s: {}", args.from + i, t_make.elapsed().as_secs_f64(), names.join(" "));
+                        }
                         match made {
                             Ok(p) => {
                                 unsafe { bd.dev.dev.destroy_pipeline(p, None) };
