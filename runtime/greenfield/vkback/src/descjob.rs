@@ -369,15 +369,68 @@ pub(crate) struct SlotCut {
 }
 
 /// C9-10: what a job writes, as one number (a slot whose job changes gets other bytes).
-fn job_hash(job: &Job) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    match job {
-        Job::Bytes { sel, len, off, data } => (0u8, sel, len, off, &data[..*len as usize]).hash(&mut h),
-        Job::Null { index, zero_stride } => (1u8, index, zero_stride).hash(&mut h),
-        Job::Buf(b) => (2u8, b.index, b.kind, b.cbv, b.twin, b.addr, b.len, b.texel, b.entry).hash(&mut h),
+/// A fingerprint of `job`'s content (C9.4's scope check: whether a slot's write changes it). A
+/// multiply-xorshift mix with a final avalanche: no adversary, and far cheaper than SipHash,
+/// which with the map it fed cost 17 ms a frame at the boat (vk269, about three writes a slot).
+fn job_print(job: &Job) -> u64 {
+    #[inline(always)]
+    fn add(h: u64, w: u64) -> u64 {
+        let x = (h ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^ (x >> 33)
     }
-    h.finish()
+    let h = match job {
+        Job::Bytes { sel, len, off, data } => {
+            let mut h = add(add(0x5157_0001, u64::from(*sel) << 8 | u64::from(*len)), *off);
+            for c in data[..*len as usize].chunks(8) {
+                let mut a = [0u8; 8];
+                a[..c.len()].copy_from_slice(c);
+                h = add(h, u64::from_le_bytes(a));
+            }
+            h
+        }
+        Job::Null { index, zero_stride } => add(0x5157_0002, u64::from(*index) << 1 | u64::from(*zero_stride)),
+        Job::Buf(b) => {
+            let flags = u64::from(b.kind) | u64::from(b.cbv) << 8 | u64::from(b.twin) << 9;
+            let texel = b.texel.map_or(0, |(signed, f)| 1 << 40 | u64::from(signed) << 32 | u64::from(f));
+            let entry = b.entry.map_or(0, |e| 1 << 32 | u64::from(e));
+            let h = add(add(add(0x5157_0003, u64::from(b.index) << 16 | flags), b.addr), b.len);
+            add(add(h, texel), entry)
+        }
+    };
+    let mut x = h ^ (h >> 33);
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^= x >> 33;
+    // (`SlotLast::UNSET` is no content.)
+    x.min(SlotLast::UNSET - 1)
+}
+
+/// The content last written at each slot and kind of write (C9.4's scope check): flat arrays by
+/// slot for the three kinds every slot write makes (its descriptor, by fingerprint; its stride
+/// and view address, by value), a map for the rare rest (samplers, entry sizes, shape rows).
+#[derive(Default)]
+pub(crate) struct SlotLast {
+    flat: [Vec<u64>; 3],
+    other: crate::fx::HashMap<u64, u64>,
+}
+
+impl SlotLast {
+    const UNSET: u64 = u64::MAX;
+
+    /// (slot, class) now holds `v`; true when that differs from what it held (or nothing was
+    /// written there yet).
+    #[inline]
+    fn set(&mut self, slot: u32, class: u64, v: u64) -> bool {
+        if class < 3 {
+            let a = &mut self.flat[class as usize];
+            let i = slot as usize;
+            if a.len() <= i {
+                a.resize((i + 1).next_power_of_two().max(1 << 16), Self::UNSET);
+            }
+            std::mem::replace(&mut a[i], v) != v
+        } else {
+            self.other.insert(u64::from(slot) << 3 | class, v) != Some(v)
+        }
+    }
 }
 
 impl Ticket {
@@ -821,21 +874,22 @@ impl VulkanBackend {
         // or a sampler), its stride entry, its view address (several writes make one slot).
         let slot = slot_key(&std::array::from_fn(|i| self.boff.get(i).copied().unwrap_or(0)), &self.dsz, job);
         // (Classes: 0 the descriptor, 1 the stride, 2 the view address, 3 a sampler, 4 a
-        // view-table entry's size, 5 a shape's row.)
-        let class = match job {
-            Job::Bytes { sel: 1, off, .. } => return self.slot_scope_key((off / 32) << 3 | 3, job_hash(job)),
-            Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SHAPES => 5,
-            Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SIZES => 4,
-            Job::Bytes { sel: 2, off, .. } if *off >= VIEW_ADDRESSES => 2,
-            Job::Bytes { sel: 2, .. } => 1,
-            _ => 0,
+        // view-table entry's size, 5 a shape's row. A stride or a view address is its own value.)
+        let value = |data: &[u8; crate::DESC_MAX], len: u8| {
+            let mut a = [0u8; 8];
+            let n = usize::from(len).min(8);
+            a[..n].copy_from_slice(&data[..n]);
+            u64::from_le_bytes(a).min(SlotLast::UNSET - 1)
         };
-        self.slot_scope_key(u64::from(slot) << 3 | class, job_hash(job));
-    }
-
-    fn slot_scope_key(&mut self, key: u64, h: u64) {
-        let changed = self.slot_last.insert(key, h) != Some(h);
-        if changed && self.scope_ops > 0 {
+        let (slot, class, v) = match job {
+            Job::Bytes { sel: 1, off, .. } => ((off / 32) as u32, 3, job_print(job)),
+            Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SHAPES => (slot, 5, job_print(job)),
+            Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SIZES => (slot, 4, job_print(job)),
+            Job::Bytes { sel: 2, off, data, len } if *off >= VIEW_ADDRESSES => (slot, 2, value(data, *len)),
+            Job::Bytes { sel: 2, data, len, .. } => (slot, 1, value(data, *len)),
+            _ => (slot, 0, job_print(job)),
+        };
+        if self.slot_last.set(slot, class, v) && self.scope_ops > 0 {
             self.open_slot_scope();
         }
     }
@@ -1210,6 +1264,21 @@ mod tests {
         assert!(!a.collect(bytes(0)));
         assert!(a.take_batch(Vec::new).is_none());
         assert!(!a.sent && a.jobs.is_empty());
+    }
+
+    #[test]
+    fn slot_last_says_a_change_once_and_tells_contents_apart() {
+        let mut l = SlotLast::default();
+        let a = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(4) });
+        let b = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 68, texel: None, entry: Some(4) });
+        assert!(l.set(7, 0, job_print(&a)), "a first write is a change");
+        assert!(!l.set(7, 0, job_print(&a)), "the same content again is none");
+        assert!(l.set(7, 0, job_print(&b)), "another length is a change");
+        assert_ne!(job_print(&Job::Null { index: 7, zero_stride: false }), job_print(&Job::Null { index: 7, zero_stride: true }));
+        // The stride and the view address by value, per slot; the rare classes in the map.
+        assert!(l.set(7, 1, 16) && !l.set(7, 1, 16) && l.set(7, 1, 0));
+        assert!(l.set(9_000_000, 2, 0x1234) && !l.set(9_000_000, 2, 0x1234));
+        assert!(l.set(3, 3, 1) && !l.set(3, 3, 1) && l.set(3, 4, 1));
     }
 
     #[test]

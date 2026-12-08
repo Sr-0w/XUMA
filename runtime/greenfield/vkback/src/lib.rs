@@ -700,7 +700,7 @@ pub struct VulkanBackend {
     /// C9-10: ops recorded in the current slot scope (a slot change after one opens a new scope).
     pub(crate) scope_ops: u64,
     /// C9-10: the last job of each slot (its hash), across submissions.
-    pub(crate) slot_last: crate::fx::HashMap<u64, u64>,
+    pub(crate) slot_last: descjob::SlotLast,
     /// C9-10: scope cuts of the command buffers in `ended` (positions in `ended`).
     pub(crate) slot_cuts: Vec<crate::descjob::SlotCut>,
     held_failed: std::cell::Cell<bool>,
