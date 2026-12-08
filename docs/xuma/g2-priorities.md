@@ -11,9 +11,9 @@ they are not totals. The translator has changed since, so the absolute numbers a
 
 | Program | GPU per frame | Dispatches per frame | Loops lifted now (default, C10) |
 |---|---|---|---|
-| 3592426e | 3.39 ms | 1 | 0 of 8 (1 of 8 with the z3 PoC) |
+| 3592426e | 3.39 ms | 1 | 0 of 8 (2 of 8 with the z3 PoC) |
 | f22a76fc | 1.67 ms | 1 | 3 of 5 |
-| 6d7fe774 | 0.36 ms | 2 | 0 of 7 |
+| 6d7fe774 | 0.36 ms | 2 | 0 of 7 (1 of 7 with the z3 PoC) |
 | 0873f80d | 0.13 ms | 1 | 3 of 3 |
 
 These four make 5.6 ms of the 16 ms of dispatches the profile lists, and the frame's GPU time

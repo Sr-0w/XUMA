@@ -3803,7 +3803,27 @@ fn find_triangle_hit_info(
                         && loop_blocks.contains(&site.0)
                         && !cb_site_set.contains(&site)
                     {
-                        let val = match st.bools.forced(&cb_when, atom) {
+                        // With XUMA_G2_SMT, what the BDD cannot force z3 may: the callback's lanes
+                        // with the bit clear (or set) proven empty.
+                        let smt_forced = || -> Option<bool> {
+                            if !super::g2smt::enabled() {
+                                return None;
+                            }
+                            let ab = st.bools.atom_bool(atom)?;
+                            let with = |h: bool| {
+                                let mut w = cb_when.clone();
+                                w.push((ab, h));
+                                w
+                            };
+                            if super::g2smt::refutes(p, st, &with(false)) {
+                                Some(true)
+                            } else if super::g2smt::refutes(p, st, &with(true)) {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        };
+                        let val = match st.bools.forced(&cb_when, atom).or_else(smt_forced) {
                             Some(b) => Some(PreboundLane::Const(b)),
                             // The front-face test of the candidate (`0 < 1 / denom`): what the
                             // query's candidate front face says (C10; XUMA_RT_PARITY compares).
@@ -3826,7 +3846,15 @@ fn find_triangle_hit_info(
                             || matches!(cb_kind, CallbackKind::Inline { .. }))
                     {
                         // Given as "every lane" only where running the callback implies it (C10).
-                        if st.bools.forced(&cb_when, atom) == Some(true) {
+                        let smt_true = || {
+                            super::g2smt::enabled()
+                                && st.bools.atom_bool(atom).is_some_and(|ab| {
+                                    let mut w = cb_when.clone();
+                                    w.push((ab, false));
+                                    super::g2smt::refutes(p, st, &w)
+                                })
+                        };
+                        if st.bools.forced(&cb_when, atom) == Some(true) || smt_true() {
                             prebound_mask_phis.push(id);
                         } else {
                             unproven_lane.get_or_insert_with(|| format!("a walk lane-mask join the callback reads, not implied where it runs: B{pb}"));

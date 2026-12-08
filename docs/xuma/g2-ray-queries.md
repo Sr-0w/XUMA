@@ -419,3 +419,14 @@ validated.**
   collision-free key: the formula itself, or a 256-bit hash.
 * z3 is an external process. An integration needs it shipped, or the proofs moved to the
   offline bake.
+
+**Second use: callback lane bits (64 of 407 with z3).**
+* A walk lane bit the callback reads is bound to a constant only where running the callback
+  forces it.
+* With `XUMA_G2_SMT=1`, what the BDD cannot force, z3 may: the callback's lanes with the bit
+  clear (or set) proven empty.
+* Gains: 3592426e 1 to 2 of 8, 6d7fe774 0 to 1 of 7 (the first and third costliest RT programs
+  of the boat scene).
+* 7,816 formulas, 7,280 unsat.
+
+**Tried and removed: z3 on the closure's own meets.** 26,260 formulas on 3592426e, no loop more.
