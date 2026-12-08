@@ -579,3 +579,25 @@ set aside for the measure, then restored. The sample is 191 compute programs of 
      * The budget's naming moves from slots to entries: an image no entry shows may go.
 * The split of the CPU time in the next run's profile (decode, commit, serial path) picks
   between them. Candidate 2 removes the work, where candidate 1 only shrinks it.
+
+## Chosen: descriptor expansion on the GPU (2026-12-08, after vk262)
+
+* **The measure.** vk262: CPU limits (81 ms a frame against 64 ms on the GPU). The draws'
+  table reads cost about 36 ms a frame, all on the serial path (345,223 small calls in 5 s). The
+  per-slot code is already tuned (one bit per slot, maps touched only on change). A content
+  cache would shrink it, not remove it.
+* **The design.** The work larp avoids, moved where it costs nothing:
+  1. **An entry descriptor table on the card.** For each view-table entry whose image is made
+     and needs nothing of the CPU at a read (no read hook, no depth twin, not placed), the host
+     descriptor bytes (sampled and storage forms). The CPU writes an entry's bytes when the
+     entry, its image or its generation changes: about 8,400 entries, rarely.
+  2. **Expansion in `slotupdate.comp`.** A slot-update record may say "slot S takes entry E of
+     generation G". The card copies the entry's bytes, or a null if E's generation is no longer
+     G. The CPU's per-slot work for such a record is one 8-byte record, not a translation.
+  3. **Residency by entry.** The expansion marks the entries it copies (a bitmap), as the
+     shaders' entry marks of pass B item 4 do. An image whose entries were unmarked for N
+     presents may go; evicting it writes its entry's bytes null first, in queue order.
+  4. **Later, if the CPU still shows it:** the card reads the title's records of the dirty heap
+     pages itself, and the CPU no longer enumerates slots.
+* Steps 1-2 are measured alone, by the same profile labels. Records that need the CPU (an image
+  to make or fill, placed and constant views, hooks, twins) keep today's path.
