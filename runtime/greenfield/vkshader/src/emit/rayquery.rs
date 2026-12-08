@@ -1790,17 +1790,32 @@ fn finalize_candidate(
     // 12. A committed node pointer the query gives as `hit ? other : miss` (`miss` the walk's own
     //     starting value): its uses must be the replaced attribute loads and equality tests
     //     against `miss`, nothing else.
+    // The query gives every exit's copy of one committed pointer (same header join) the same
+    // value: they are followed together.
+    let mut done_hit: HashSet<Value> = HashSet::new();
     for &(v, kind, init) in &live_outs {
-        if !matches!(kind, LiveOutKind::CommittedHitSentinel) {
+        if !matches!(kind, LiveOutKind::CommittedHitSentinel) || !done_hit.insert(v) {
             continue;
         }
+        let group: Vec<Value> = live_outs.iter().filter(|lo| matches!(lo.1, LiveOutKind::CommittedHitSentinel) && lo.2 == init && init.is_some()).map(|lo| lo.0).chain(std::iter::once(v)).collect::<HashSet<_>>().into_iter().collect();
+        done_hit.extend(group.iter().copied());
         let miss = init.and_then(|hp| ir.header_phi_entry_val(hp, &cand.loop_blocks));
         let Some(miss) = miss.filter(|&m| Some(m) != init) else {
             return Err(format!("committed node pointer {v:?} without one starting value"));
         };
-        let proof = status_only_past(p, v, &replaced, (miss, ir.const_val(miss)));
+        let proof = status_only_past(p, &group, &replaced, (miss, ir.const_val(miss)));
         if why_enabled() {
-            eprintln!("HWRT-HIT {v:?}: {proof:?}");
+            eprintln!("HWRT-HIT {v:?} miss {miss:?} = {:?}: {proof:?}; live-outs {:?}", ir.const_val(miss), live_outs.iter().map(|lo| (lo.0, lo.1, lo.2)).collect::<Vec<_>>());
+            if proof.is_err() {
+                for (b, blk) in p.blocks.iter().enumerate() {
+                    for ph in &blk.phis {
+                        if ph.args.contains(&v) {
+                            let args: Vec<String> = ph.args.iter().map(|&a| format!("{a:?}={:?}", ir.const_val(a))).collect();
+                            eprintln!("  HWRT-HIT-PHI B{b} {:?} {:?}: {}", ph.reg, ph.value, args.join(" "));
+                        }
+                    }
+                }
+            }
         }
         if let Err(e) = proof {
             return Err(format!("committed node pointer {v:?} used past the walk beyond its hit status: {e}"));
@@ -4955,8 +4970,8 @@ pub(super) fn observable_past(p: &Program, start: Value, start_in_walk: bool, r:
 /// `other` any value but that one: an equality test of it against `miss` gives exactly the hit
 /// status, so its result depends on nothing else; every other observable use is refused as by
 /// [`observable_past`].
-pub(super) fn status_only_past(p: &Program, start: Value, r: &Replaced<'_>, miss: (Value, Option<u32>)) -> Result<(), String> {
-    observed_past(p, start, true, r, Tests::EqualTo(miss.0, miss.1))
+pub(super) fn status_only_past(p: &Program, starts: &[Value], r: &Replaced<'_>, miss: (Value, Option<u32>)) -> Result<(), String> {
+    observed_past_from(p, starts, true, r, Tests::EqualTo(miss.0, miss.1))
 }
 
 /// Whether `inst` tests a value's sign against zero (a float compare with +0 or -0).
@@ -5124,6 +5139,13 @@ fn lanes_union(into: &mut Lanes, add: Lanes) -> bool {
 }
 
 fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_>, tests: Tests) -> Result<(), String> {
+    observed_past_from(p, &[start], start_in_walk, r, tests)
+}
+
+/// [`observed_past`] from several values at once, each holding the walk's value: the values the
+/// query gives one result to (a committed node pointer at each of the walk's exits), so a join of
+/// them is a copy too.
+fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Replaced<'_>, tests: Tests) -> Result<(), String> {
     const MEMORY: [&str; 26] = ["buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_", "gds_", "s_load_", "s_buffer_", "s_store_", "s_atomic_", "s_scratch_", "exp", "s_sendmsg", "s_cbranch", "s_setpc", "s_swappc", "s_getpc", "s_call", "s_trap", "s_rfe", "s_dcache", "s_icache", "s_memtime", "s_memrealtime"];
     let observable = |inst: &Inst| -> bool {
         let n = inst.name();
@@ -5160,7 +5182,7 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
     // dependent value with the lanes where it holds the walk's value. A read is observable only
     // where its lanes can meet those. A join at a loop header (an edge from a later block) loses
     // the conditions on atoms the loop defines: those may be another iteration's.
-    let mut dep: HashMap<Value, Lanes> = HashMap::from([(start, vec![vec![]])]);
+    let mut dep: HashMap<Value, Lanes> = starts.iter().map(|&x| (x, vec![vec![]])).collect();
     // How each dependent value became one (diagnostics): the value it came from and where.
     let mut via: HashMap<Value, (Value, String)> = HashMap::new();
     let chain = |via: &HashMap<Value, (Value, String)>, mut v: Value| -> String {
@@ -5176,13 +5198,13 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
         if steps.is_empty() { String::new() } else { format!(" (via {})", steps.join(", ")) }
     };
     // The dependent values that are the start value itself (plain copies and joins of copies).
-    let mut copy: HashSet<Value> = HashSet::from([start]);
+    let mut copy: HashSet<Value> = starts.iter().copied().collect();
     // Node types taken from copies (`Tests::EqualTo`: the hit value's type is a triangle's).
     let mut types: HashMap<Value, u32> = HashMap::new();
     // The dependent values made past the walk (outside its blocks): one of them read inside the
     // walk came around an enclosing loop into it. (Values its kept callback makes and the walk
     // reads are the walk's own state, which the query replaces.)
-    let mut past: HashSet<Value> = if start_in_walk { HashSet::new() } else { HashSet::from([start]) };
+    let mut past: HashSet<Value> = if start_in_walk { HashSet::new() } else { starts.iter().copied().collect() };
     let meets = |l: &Lanes, w: &[(Bool, bool)]| l.iter().any(|c| {
         let mut all = c.clone();
         all.extend_from_slice(w);
@@ -5301,7 +5323,7 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                     Tests::None => false,
                     Tests::EqualTo(m, k) => tests_against(inst, &copy, (m, k), r.konst) || tests_triangle_type(inst, &types),
                     Tests::Sign => tests_sign(inst, &copy),
-                    Tests::Candidate => tests_triangle_type(inst, &types) || [INVALID_NODE, 0].iter().any(|&k| tests_against(inst, &copy, (start, Some(k)), r.konst)),
+                    Tests::Candidate => tests_triangle_type(inst, &types) || [INVALID_NODE, 0].iter().any(|&k| tests_against(inst, &copy, (starts[0], Some(k)), r.konst)),
                 };
                 if cut {
                     continue;
