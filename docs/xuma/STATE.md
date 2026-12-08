@@ -1,5 +1,29 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08 (morning, latest): pipeline compilation and G2.** This entry comes before the
+pass B one below, which stays as it was.
+* **Pipeline compilation** ([pipeline-compile.md](pipeline-compile.md)). 85,845 graphics
+  pipelines were 12,336 shader tuples: the rasterizer, depth-stencil and blend descriptions
+  multiplied the driver compiles.
+  * Now set per draw (EDS3, `pipestate::FixedDyn`, 0d23c0cd), and the bake makes each form once
+    (`pipejob::form_key`, a0a659c7).
+  * vk254 (discovery) was clean to the boat with the same picture. Driver compiles took 658 s
+    instead of 20-27 min, and a full translation 584 s.
+  * vk255: STRICT, on an empty vkback pipeline cache and an empty AMD VkCache (both kept aside as
+    `*-aside-2026-12-08`), to measure a first launch's compiles.
+  * Next: graphics pipeline libraries (step 2).
+* **G2.** Still 23 of 407 loops.
+  * Skipped-lane facts were built and removed (no gain).
+  * The remaining bvh32 refusals are the walk's spilled scalar state (writelane lanes) read
+    again after the walk. Next: bvh32 state roles with their exit constants
+    ([g2-ray-queries.md](g2-ray-queries.md)).
+* **Pass B direct mode.** vk252 and vk253 were stopped in their bakes. To run again on the new
+  pipelines, with the descriptor-decode cache (2163ec0c).
+* **Known.** `memory_contracts::e2_rt_heaps...` fails while a game holds 22 GB: rerun it on an
+  idle machine.
+  Pre-existing: `Kind::Pipeline` replacing an object removes its built pipeline without
+  destroying it.
+
 **2026-12-08 (pass B, latest): items 1, 2 and 4 built on `xuma/pass-b2` (worktree wt-passb2, not
 merged, not run in the game); item 3 waits for the Ghidra audit; the slot pipeline is not
 deleted.** Details, acceptance table and runs: [pass-b.md](pass-b.md) "Second branch",
