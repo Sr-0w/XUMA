@@ -27,6 +27,18 @@ comes before the earlier ones, which stay as they were.
   * Then card-side copies of hot GPU-read buffers as a bounded cache (larp: 50 -> 4.5 ms and
     71 -> 12 ms).
 * **Rules:** CLAUDE.md and AGENTS.md consolidated (b00abd13, 882430d9).
+* **vk264-vk267** (`runs/2026-12-08-common.md`). The boat runs at 13.5 fps: CPU 72 ms, GPU 62 ms.
+  * The serial slot path's fast branch is taken per slot: -8 ms a frame (vk266).
+  * vk267 measured nothing new: the parallel slot path has been disabled since the import
+    (`PARALLEL_SLOTS_MIN = usize::MAX`). It is not revived, because the work goes instead.
+* **Pass B v2** (`pass-b.md`): the card expands the title's records, with no per-slot CPU work.
+  * Step 2 is done (a80f82a7): buffer descriptors built on the card from the driver's template
+    are byte-exact against the driver (GPU test).
+  * Next: the entry table and the expansion reading the records (steps 1 and 3).
+* **The reserve search at presents** still cost 6.4 ms a frame with nothing to evict. VRAM is
+  full, so the reserve is short at every present. The memo was left out once in 2,471 searches,
+  because naming changes every frame. The candidates are now listed once per present instead of
+  at each of the four searches (to be measured in the next run).
 
 **2026-12-08 (evening, latest): full hardware RT, then the official baseline, then pass A.**
 This entry comes before the earlier ones, which stay as they were.

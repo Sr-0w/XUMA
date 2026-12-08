@@ -147,6 +147,10 @@ pub(crate) fn device_reserve() -> u64 {
     (256 << 20) + (64 << 20) + (64 << 20)
 }
 
+/// A copy that may go for the budget: since when no slot names it, its id, its bytes, its arena
+/// block (None: memory of its own) and its memory's kind.
+type Candidate = (std::time::Instant, u64, u64, Option<usize>, umem::Kind);
+
 impl VulkanBackend {
     /// The books of the renderer's device (`umem::budget`), the one source of limits.
     pub(crate) fn books(&self) -> Option<std::sync::Arc<umem::budget::Accounts>> {
@@ -192,7 +196,7 @@ impl VulkanBackend {
 
     /// The copies that may go (the module's text), least recently used first: (since when no slot
     /// names it, id, bytes, its arena block or None for memory of its own, its memory's kind).
-    fn evictable_now(&self) -> Vec<(std::time::Instant, u64, u64, Option<usize>, umem::Kind)> {
+    fn evictable_now(&self) -> Vec<Candidate> {
         let frame = self.frame_no;
         let mut v: Vec<_> = self
             .unnamed
@@ -313,6 +317,12 @@ impl VulkanBackend {
     /// becomes evictable.)
     fn evict_for(&mut self, want: u64, kind: umem::Kind, device: bool) -> (u64, u64, bool) {
         let all = self.evictable_now();
+        self.evict_from(&all, want, kind, device)
+    }
+
+    /// `evict_for` over candidates already listed (`evictable_now`, those evicted since left out
+    /// by the caller): a present's reserve lists them once for its four searches.
+    fn evict_from(&mut self, all: &[Candidate], want: u64, kind: umem::Kind, device: bool) -> (u64, u64, bool) {
         let of_kind = |k: umem::Kind| (k == umem::Kind::Vram) == (kind == umem::Kind::Vram);
         let mut go: Vec<u64> = vec![];
         let mut on_way = 0u64;
@@ -346,7 +356,7 @@ impl VulkanBackend {
         }
         if !device && on_way < want {
             // Pieces: room inside the blocks, least recently used first.
-            for &(_, id, bytes, block, k) in &all {
+            for &(_, id, bytes, block, k) in all {
                 if on_way >= want {
                     break;
                 }
@@ -373,14 +383,24 @@ impl VulkanBackend {
 
     /// `evict_for` for the reserve at a present, left out while nothing it decides from changed
     /// since a search of the same kind that took everything it could (`Reserve::memo`).
-    fn evict_for_reserve(&mut self, want: u64, kind: umem::Kind, device: bool) -> u64 {
+    fn evict_for_reserve(&mut self, want: u64, kind: umem::Kind, device: bool, cands: &mut Option<Vec<Candidate>>) -> u64 {
         let at = (usize::from(kind != umem::Kind::Vram), usize::from(device));
         if self.reserve.memo[at.0][at.1] == Some(self.reserve_stamp()) {
             self.reserve.left_out += 1;
             return 0;
         }
         self.reserve.searches += 1;
-        let (n, _, all_taken) = self.evict_for(want, kind, device);
+        let mut all = cands.take().unwrap_or_else(|| {
+            let t = crate::tick::Tick::now();
+            let v = self.evictable_now();
+            self.pf("tex:  reserve: candidates listed", t);
+            v
+        });
+        let (n, _, all_taken) = self.evict_from(&all, want, kind, device);
+        if n > 0 {
+            all.retain(|c| self.images.contains_key(&c.1));
+        }
+        *cands = Some(all);
         // An image no slot names since this frame is passed over by the search (`evictable_now`)
         // and may go at the next one with nothing else changed: no memory of this search then.
         // (At a present the frame number has just moved on, so there is none.)
@@ -486,6 +506,8 @@ impl VulkanBackend {
         let t0 = crate::tick::Tick::now();
         let searches = self.reserve.searches;
         let mut any = false;
+        // The candidates, listed at the first search that needs them and kept for the others.
+        let mut cands = None;
         for kind in [umem::Kind::Vram, umem::Kind::GttWriteCombined] {
             // The device's own room: the arena's spare block plus what the allocators without a
             // reclaimer take (`device_reserve`); room inside the arena's blocks does not serve them.
@@ -499,7 +521,7 @@ impl VulkanBackend {
             if short <= 0 {
                 continue;
             }
-            let n = self.evict_for_reserve(short as u64, kind, true);
+            let n = self.evict_for_reserve(short as u64, kind, true, &mut cands);
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }
@@ -512,7 +534,7 @@ impl VulkanBackend {
             if short <= 0 {
                 continue;
             }
-            let n = self.evict_for_reserve(short as u64, kind, false);
+            let n = self.evict_for_reserve(short as u64, kind, false, &mut cands);
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }

@@ -33,6 +33,8 @@
 //! by the thread that submits (the submission thread, or the renderer without one), from a command
 //! pool of the store's own.
 
+// Wired into the slot update by pass B v2 step 3 (docs/xuma/pass-b.md); tested on the card now.
+#[cfg_attr(not(test), allow(dead_code))]
 pub mod bufdesc;
 
 use ash::vk;

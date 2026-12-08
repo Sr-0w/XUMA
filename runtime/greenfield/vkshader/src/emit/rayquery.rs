@@ -301,8 +301,6 @@ pub(super) struct Query {
     /// The substitutions lifted without a proof (pragmatic mode), with their reasons: empty for
     /// a proven query.
     pub heuristic: Vec<String>,
-    /// The values those substitutions give (followed by XUMA_RT_PARITY's taint).
-    pub unproven: Vec<Value>,
     /// Loop header IR block `H`.
     pub header: usize,
     /// Loop latch IR block `T` (unique predecessor of `exit` inside the loop
@@ -1227,7 +1225,6 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
             accumulators: fin.accumulators,
             live_outs: fin.live_outs,
             heuristic: fin.heuristic,
-            unproven: fin.unproven,
         };
 
         if why {
@@ -1342,8 +1339,6 @@ struct FinalizedCandidate {
     committed_tri_vals: HashSet<Value>,
     /// The proofs that did not succeed, lifted anyway in the pragmatic mode (their reasons).
     heuristic: Vec<String>,
-    /// The values given without a proof (for XUMA_RT_PARITY's taint).
-    unproven: Vec<Value>,
 }
 
 /// Steps 1..7: Structurally analyzes a single Template A (`image_bvh64_intersect_ray`)
@@ -1936,7 +1931,6 @@ fn finalize_candidate(
     // A proof that does not succeed: a refusal in the proven mode, a heuristic substitution
     // otherwise (lead 2026-12-08, C10).
     let mut heuristic: Vec<String> = Vec::new();
-    let mut unproven_vals: Vec<Value> = Vec::new();
     let pragmatic = !super::super::shader::rt_lift_proven();
     if let Some(cb) = &cand.tri_info.callback {
         heuristic.extend(cb.heuristic.iter().cloned());
@@ -2044,7 +2038,6 @@ fn finalize_candidate(
                 return Err(why);
             }
             heuristic.push(why);
-            unproven_vals.push(v);
         }
     }
 
@@ -2093,7 +2086,6 @@ fn finalize_candidate(
                 return Err(why);
             }
             heuristic.push(why);
-            unproven_vals.extend(group.iter().copied());
         }
     }
 
@@ -2204,7 +2196,6 @@ fn finalize_candidate(
         committed_inst_vals,
         committed_tri_vals,
         heuristic,
-        unproven: unproven_vals,
     })
 }
 
