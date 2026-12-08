@@ -601,3 +601,24 @@ set aside for the measure, then restored. The sample is 191 compute programs of 
      pages itself, and the CPU no longer enumerates slots.
 * Steps 1-2 are measured alone, by the same profile labels. Records that need the CPU (an image
   to make or fill, placed and constant views, hooks, twins) keep today's path.
+
+## After vk266: the per-slot machinery is the cost (2026-12-08)
+
+* **The volume.** About 206,000 slot reads a frame; a hit costs 48 ns, and a miss 131 ns to
+  1.28 us depending on its kind (`runs/2026-12-08-common.md` vk266). No single step dominates:
+  the store write, the naming, the caches and the hooks each take their share, for every
+  slot.
+* **Consequence.** Tuning each kind's path cannot reach the goal (30 ms a frame of slot reads
+  today against a 33 ms frame). The work has to stop being per slot on the CPU:
+  * **Texture entries:** expansion on the GPU from the entry table ("Chosen" above).
+  * **Buffers (resource, placed, constant views, about 2.9 M misses in 5 s):** the descriptor
+    is a function of (address, size, kind). The candidate is to have the slot update build it
+    on the card from a per-driver template:
+    * the host's buffer descriptor format is read once at start from `vkGetDescriptorEXT` on
+      sample addresses (the fixed bits, the address and size fields);
+    * a mismatch on any sample keeps the CPU path for buffers, said in the log at start
+      (a capability, never a silent fallback);
+    * every descriptor the card builds is compared with the driver's in a GPU test.
+  * **Nulls and hits:** cheap only if they never reach vkback. The title side can leave out
+    the reads of slots whose heap page did not change since they were last sent (write-watch
+    generations): today's de-duplication works within one list only.
