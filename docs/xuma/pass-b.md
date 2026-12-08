@@ -396,3 +396,43 @@ items 1, 2 and 4, and must show in addition:
 The audit's acceptance for the whole pass (0 slot reads for directly read kinds, "slot reads at
 the Execute" under 5 ms p50, no new rule-32 class, picture equal) needs items 1-4 above; runs
 2-4 validate what exists and settle the device loss.
+
+## Item 3: Ghidra audit of the placed views (2026-12-08, vk249 `XUMA_PLACED_CALLERS=1`)
+
+The diagnostic counted 18,998,818 placed views over 424 s of play, at 8 title call sites. Return
+addresses, RVAs in the title:
+
+| Site | Kind | Calls | Distinct records | Seen again | Range |
+|---|---|---|---|---|---|
+| +0x4d9de06 | srv | 11,149,947 | 200,000+ | 5,398,826 | 0xaf80020..0x15973518 |
+| +0x4d9f369 | srv | 6,312,563 | 200,000+ | 904,508 | 0xaf80000..0xca7ffa0 |
+| +0x4ecc821 | srv | 723,598 | 200,000+ | 353,997 | 0x0..0x107e1a0000 |
+| +0x4e32624 | srv | 507,133 | 191,943 | 315,190 | 0xaf8daa0..0x15973518 |
+| +0x4eecc79 | srv | 123,096 | 63,082 | 60,014 | 0xaf80150..0xca7fe50 |
+| +0x4e31ccb | srv | 100,468 | 19,910 | 80,558 | 0x109e4e80..0x11d72000 |
+| +0x511f267 | uav | 76,812 | 21,918 | 54,894 | 0xca80000..0x11d7f100 |
+| +0xa71edb | uav | 5,201 | 1,505 | 3,696 | 0xca80000..0x10daf860 |
+
+Decompiled (Ghidra project title-1021; code not in the repository):
+
+* **FUN_144d9dce0** (+0x4d9de06, the largest): a typed buffer SRV over a GPU address.
+  - The view: format `param_6`, buffer dimension, default component mapping.
+  - The device call: vtable +0x230.
+  - The destination: the descriptor handle of entry `(param_2 & 0xffff) >> 2` of a table of 32-byte entries kept in the owning object (`+0x1fa20`).
+  - Afterwards, bit `param_2 & 3` is set in a dirty mask (`-0x12760`): four versions of the entry, a rotation by frame or by use.
+  - An address inside the CPU upload range (`_DAT_149e1dac0`, size `..ac8`) is moved to its GPU alias (`..ad0`) first.
+* **FUN_144d9f200** (+0x4d9f369):
+  - allocates `param_4` bytes (often 0x80) from a linear allocator by frame (`-0x12780`), and copies the data in;
+  - creates a raw SRV (format 0x27, flag RAW) over that transient address, into entry `param_2` of the same kept table.
+* **FUN_144ecc800** (+0x4ecc821): a thin wrapper.
+  - Calls the same creation (+0x230), then `FUN_144ecc830(handle, 0)`.
+  - Its callers (the textures, range up to 0x107e1a0000) are not yet read.
+
+Answers to the four questions (Fable's report), for the two largest sites (91 % of the calls):
+
+1. **Where the record is written.** Into a kept table, one descriptor handle per logical binding, rewritten in place by the device call at each update. It is not a ring of records, nor a byte copy, and the record is made by our HLE.
+2. **Can a record outlive its data.** The data are transient (an allocator by frame). The same entry gets a new address every update, with four versions behind the dirty mask. So a record is valid only for the frames that rotation covers. Work submitted earlier reads the version it was recorded with: that is C9's "read at the Execute" question, and the rotation is what makes it safe on the console.
+3. **How many records live at once.** More than 200,000 distinct addresses over the run, with "seen again" 5.4 M of 11.1 M at the largest site: the same transient addresses come back as the allocator wraps.
+4. **Read back.** In these functions the title never reads descriptor bytes back.
+
+For the design: these two sites are buffer views (typed, and raw). The raw ones are already read by address under item 2. The typed ones need the format: one shape row per (format, stride), as item 2 does for structured views. The placed **textures** are the third site's callers, to read next.
