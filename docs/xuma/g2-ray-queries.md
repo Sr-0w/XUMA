@@ -257,3 +257,31 @@ them with XUMA_RT_PARITY.
 
 Also tried and removed: a live-out kind for values the walk carries through unchanged. It
 classified 2 values and lifted no loop.
+
+**Spill registers under exception B (lead 2026-12-08): five exact formulations tried, none
+lifted a loop; stopped.** Exception B: the stack slots that `v_writelane` writes are not
+reproduced; every other lane must be. 1250dc06 (36 walks) was the test case, then the store.
+1. *Entry value in the walk's inactive lanes, proof in its active lanes* (`SpillKeep`).
+   Refused: the template's plain moves (`v_mov v28, s11`, the LDS overflow address, then
+   `v_mov v28, 0`) also reach lanes outside the scalar activity mask, so those lanes do not
+   keep their entry value.
+2. *One constant in every lane but the slots* (`SpillConst`). Refused: under a guard, the
+   moves leave the lanes outside it their old value, and that old value goes back to the
+   walk's entry, which is not a constant.
+3. *`select(g, c, e)` over the lanes `g` of the constant moves.* Refused: the analysis
+   describes `g` with atoms the walk defines (its EXEC join), so `g` cannot be computed before
+   the query.
+4. *`g` = EXEC at the walk's entry, the walk writing no EXEC.* Refused: every walk writes
+   EXEC.
+5. *`g` from EXEC SSA values: every EXEC the walk sets within the entry mask, restores
+   recognised through `*_saveexec`.* Refused: the restores go back to a mask the walk
+   narrowed itself, at its start and inside each iteration (`v_cmpx`, `s_and_saveexec`,
+   `s_andn2`). The spill register's plain moves run under that narrowed mask `N`, recomputed
+   in the loop.
+
+**What an exact value needs.** At the exit, the register is `c` in `N` and the entry value
+elsewhere (slots aside), with `N` the walk's own per-iteration activity. The query does not
+give `N`; it would have to be recomputed or proven invariant.
+
+**Decision.** Stopped; the remaining non-spill refusals come next (bvh64 candidate flags,
+committed node pointers used past the walk, lane masks the callback reads, chained walks).
