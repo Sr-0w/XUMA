@@ -341,6 +341,8 @@ pub(super) struct Plan {
     pub merged_queries: Vec<MergedQuery>,
     /// Lookup by IR merge block -> indices into `merged_queries`.
     pub merged_by_block: HashMap<usize, Vec<usize>>,
+    /// The sites the cross-query merges replace (their attribute loads and dead sites).
+    pub merged_sites: HashSet<Site>,
     /// Unique `(tlas_slot, table_root_slot, table_dword)` bindings to declare.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
     /// Traversal loops found (`bvh64` sites, `bvh32` outer loops and lone
@@ -741,6 +743,47 @@ thread_local! {
 /// [`analyze`] with the loops whose headers are in `excluded` left on the software walk (their
 /// lowering was refused), `why` the reason told for the first of them.
 pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: Option<&str>) -> Plan {
+    let plan = analyze_assuming(parts, excluded, why_excluded, &Assume::Sites(HashSet::new()));
+    let total = |p: &Plan| u32::from(p.lifted[0]) + u32::from(p.lifted[1]);
+    let found = u32::from(plan.found[0]) + u32::from(plan.found[1]);
+    if total(&plan) == found || total(&plan) == 0 && found < 2 {
+        return plan;
+    }
+    // Loads shared by two walks' committed pointers (a merge block after both) are replaced by
+    // the cross-query merges (Phase 4), which see only walks that survived, while each walk is
+    // refused for those very loads. A fixed point: assume every post-walk load replaced, take the
+    // merges' sites, and redo with only those assumed until the merges replace exactly what was
+    // assumed. The assumed set only shrinks (fewer assumed, fewer walks, fewer merges), and at
+    // the end every assumption is a replacement.
+    let lenient = analyze_assuming(parts, excluded, why_excluded, &Assume::AllLoads);
+    let mut assumed = lenient.merged_sites.clone();
+    let mut best = plan;
+    for _ in 0..8 {
+        if assumed.is_empty() {
+            break;
+        }
+        let next = analyze_assuming(parts, excluded, why_excluded, &Assume::Sites(assumed.clone()));
+        if next.merged_sites == assumed {
+            if total(&next) > total(&best) {
+                best = next;
+            }
+            break;
+        }
+        assumed = next.merged_sites.intersection(&assumed).copied().collect();
+    }
+    best
+}
+
+/// What a lift pass takes as replaced before the cross-query merges are known
+/// ([`analyze_excluding`]'s fixed point).
+enum Assume {
+    /// These sites (the merges' sites of the pass before).
+    Sites(HashSet<Site>),
+    /// Every `global_load` outside the walks (to find what the merges can replace).
+    AllLoads,
+}
+
+fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: Option<&str>, assume: &Assume) -> Plan {
     let mut plan = Plan::default();
     if let Some(w) = why_excluded {
         plan.first_skip = Some(w.chars().take(96).collect());
@@ -858,6 +901,18 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
         plan.first_skip = Some("BOXON_HW_RT_LIFT=0: no loop lifted".to_owned());
         return plan;
     }
+
+    let assumed_sites: HashSet<Site> = match assume {
+        Assume::Sites(s) => s.clone(),
+        Assume::AllLoads => {
+            let walks: HashSet<usize> = candidates.iter().flat_map(|c| c.loop_blocks.iter().copied()).collect();
+            (0..parts.p.blocks.len())
+                .filter(|b| !walks.contains(b))
+                .flat_map(|b| (0..parts.p.blocks[b].insts.len()).map(move |i| (b, i)))
+                .filter(|&(b, i)| parts.p.blocks[b].insts[i].name().starts_with("global_load"))
+                .collect()
+        }
+    };
 
     // Phase 2: Fixed-point live-out & attribute verification (Steps 8..9) across
     // all active candidates simultaneously!
@@ -1016,6 +1071,7 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
                 &other_seeds,
                 &hit_seeds,
                 &hit_lives,
+                &assumed_sites,
             ) {
                 Ok(fin) => {
                     final_results[idx] = Some(fin);
@@ -1818,6 +1874,7 @@ fn finalize_candidate(
     other_seeds: &[(Value, usize)],
     hit_seeds: &HashMap<Value, Vec<Value>>,
     hit_lives: &HashMap<Value, Value>,
+    assumed: &HashSet<Site>,
 ) -> Result<FinalizedCandidate, String> {
     let p = parts.p;
     let st = parts.st;
@@ -1889,7 +1946,8 @@ fn finalize_candidate(
     // 11. Every `DeadZero` value proven unobservable once the walks are queries: the replaced
     //     sites are this walk's attribute loads and dead sites and the other walks' dead sites;
     //     the other walks' inputs are what their queries read.
-    let sites: HashSet<Site> = attr_loads.iter().map(|&(s, _)| s).chain(dead_sites_raw.iter().copied()).collect();
+    // With the sites the cross-query merges replace (`assumed`, [`analyze_excluding`]).
+    let sites: HashSet<Site> = attr_loads.iter().map(|&(s, _)| s).chain(dead_sites_raw.iter().copied()).chain(assumed.iter().copied()).collect();
     let others_inputs: HashSet<Value> = other_seeds.iter().map(|&(v, _)| v).collect();
     let (kept_blocks, kept_sites) = cand.tri_info.callback.as_ref().map_or_else(Default::default, |cb| kept_code(p, cb));
     let konst = |v: Value| ir.const_val(v);
@@ -1897,6 +1955,7 @@ fn finalize_candidate(
     for &v in &unproven {
         let mut proof = observable_past(p, v, true, &replaced);
         if proof.is_err()
+            && super::super::shader::rt_spill_exception()
             && let Some(e) = spill_entry(ir, cand, v)
         {
             if why_enabled() {
@@ -6360,10 +6419,12 @@ fn find_merged_attr_loads(
                     plan.merged_by_block.entry(b).or_default().push(midx);
                     for ds in merged_dead {
                         plan.dead_sites.insert(ds, 0);
+                        plan.merged_sites.insert(ds);
                     }
                     for (site, mut al) in merged_attrs {
                         al.source = AttrSource::Merged(midx);
                         plan.attr_loads.insert(site, al);
+                        plan.merged_sites.insert(site);
                     }
                 }
                 Ok(()) => {}

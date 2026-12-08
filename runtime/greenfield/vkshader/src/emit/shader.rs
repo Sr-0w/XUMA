@@ -240,6 +240,16 @@ pub mod rt_parity_word {
     pub const SPILL_DIFF: u32 = 20;
 }
 
+/// `XUMA_RT_SPILL_EXCEPTION=1` (G2, experimental, lead 2026-12-08, off by default): a walk's
+/// spill register (a VGPR it writes with `v_writelane`) is given its value from before the walk
+/// in every lane instead of being proven unobserved (`rayquery::spill_entry`). Not C10-conformant
+/// until measured: XUMA_RT_PARITY counts the lanes where the walk left something else and where
+/// those lanes reach an observable use; a functional or graphical divergence refuses it.
+pub fn rt_spill_exception() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_RT_SPILL_EXCEPTION").is_ok_and(|v| v == "1"))
+}
+
 /// `XUMA_RT_PARITY=1`: the lifted loops keep their walks and are compared with their queries.
 pub fn rt_parity() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

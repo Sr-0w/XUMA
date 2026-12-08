@@ -337,3 +337,27 @@ program:
 * Prove the restored ray registers equal their entry values. The walk ends at the top level
   only, so this needs the walk's level as a path condition.
 * Attribute loads through a chain's merged pointer, chosen per lane by which walk hit.
+
+**The spill exception is experimental (lead 2026-12-08).** `XUMA_RT_SPILL_EXCEPTION=1`, off by
+default, part of the translator's fingerprint. It is not C10-conformant until measured.
+* A divergence internal to the walk with no observable consequence is acceptable; a functional
+  or graphical one is not.
+* Census: **56 of 407 without it** (the default, C10), 58 with it.
+
+Measurement still to build:
+* register lanes: done, `SPILL_VALUES` and `SPILL_DIFF` with XUMA_RT_PARITY;
+* observable consequences: a taint bit carried with each value the spill register reaches, in
+  parity mode only, counted at each observable use (memory access, branch or EXEC, another
+  walk's input);
+* RT results: the existing functional counters (status, attributes, accumulators);
+* the picture: frames with the switch on and off on the same route (vmatch), when runs resume.
+
+**Cross-query merges, fixed point (58 with the exception, part of 56 without).** Two walks whose
+committed pointers meet at a merge block share their attribute loads. Phase 4 replaced these
+for surviving walks only, and each walk was refused for those very loads. `analyze_excluding`
+now proceeds as follows:
+* a lenient pass assumes every post-walk load replaced;
+* the merges' sites from that pass become the assumed sites of the next strict pass;
+* this repeats until the merges replace exactly what was assumed. The set only shrinks, and
+  at the end every assumption is a replacement;
+* be59cd59 is lifted whole (3 of 3).

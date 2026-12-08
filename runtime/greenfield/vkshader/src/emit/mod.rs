@@ -587,6 +587,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     if shader::rt_parity() {
         out.extend_from_slice(b"XUMA_RT_PARITY=1");
     }
+    // (XUMA_RT_SPILL_EXCEPTION: likewise only when set)
+    if shader::rt_spill_exception() {
+        out.extend_from_slice(b"XUMA_RT_SPILL_EXCEPTION=1");
+    }
     // (only when set: an unset switch keeps today's key)
     if lowering() != 0 {
         out.extend_from_slice(b"XUMA_LOWER=");
