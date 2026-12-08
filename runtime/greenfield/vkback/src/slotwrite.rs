@@ -709,6 +709,7 @@ impl VulkanBackend {
         }
         // A buffer view's write (the fast paths write nothing else): null after it, the view has no memory.
         self.mt_why(index, crate::mattrack::WRITTEN);
+        lap(2);
         Some(index)
     }
 
@@ -721,6 +722,7 @@ impl VulkanBackend {
             }
         }
         self.hot_counts.inc_write_view();
+        lap(7);
     }
 
     /// Fast path for `ResolvedRef::NotAView` / `Stale` (`live/slots.rs`): avoids building `SlotView`,
@@ -765,6 +767,7 @@ impl VulkanBackend {
                 self.write_null_slot(index);
                 self.stride_zeros_owed();
             }
+            lap(4);
             self.mt_why(index, umem::mattrack::Slot::NotAView as u8);
         }
         self.end_fast_slot(addr);
@@ -814,6 +817,7 @@ impl VulkanBackend {
             return false;
         }
         self.view_addr.insert_at(slot_addr, Some(index), addr);
+        lap(6);
         let entry_opt = if cbv {
             self.buffer_slots.remove(index).then_some(0)
         } else {
@@ -831,6 +835,7 @@ impl VulkanBackend {
             texel: None,
             entry: entry_opt,
         });
+        lap(4);
         self.slot_writes.0 += 1;
         self.end_fast_slot(slot_addr);
         true
@@ -908,6 +913,7 @@ impl VulkanBackend {
             && hit.epoch == img.epoch
         {
             let hit = *hit;
+            lap(3);
             return self.write_texture_slot_bytes(addr, index, srv, resource, hit.image, hit.binding, &hit.blob, hit.min_lod, known_placed);
         }
         if img.depth && !srv {
@@ -946,6 +952,7 @@ impl VulkanBackend {
             }
             cache[e as usize] = Some(crate::imgview::TexEntryHit { generation, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
         }
+        lap(3);
         self.write_texture_slot_bytes(addr, index, srv, resource, img.image, binding, &blob, min_lod, known_placed)
     }
 
@@ -963,10 +970,12 @@ impl VulkanBackend {
         }
         self.texback_slot(index, (!srv).then_some(resource));
         self.queue_desc(binding, index, blob);
+        lap(4);
         self.show_image(index, Some(image));
         if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
             self.slot_set(index, Some(resource));
         }
+        lap(5);
         self.slot_read_hooks(addr, index);
         self.end_fast_slot(addr);
         Some(true)
@@ -1239,5 +1248,53 @@ mod tests {
 fn direct_null() -> Option<&'static Vec<String>> {
     static L: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
     L.get_or_init(|| std::env::var("VKB_DIRECT_NULL").ok().map(|v| v.split(',').map(|s| s.trim().to_owned()).collect())).as_ref()
+}
+
+/// The sampled split of a slot's write into its steps (profile labels `LAP_STAGES`): for the slots
+/// live/slots.rs `SlotTimer` times (one in 64), each `lap` gives the time since the last one to its
+/// step, counted 64 times. Unsampled slots pay one thread-local read a lap.
+pub(crate) const LAP_STAGES: [&str; 9] = [
+    "live:    slot step: lookup (slot cache, index) (sampled x64)",
+    "live:    slot step: resolve (view table) (sampled x64)",
+    "live:    slot step: begin (slot index, the old image and hooks let go) (sampled x64)",
+    "live:    slot step: texture translation (image, view, bytes) (sampled x64)",
+    "live:    slot step: descriptor write (scope check, store, jobs) (sampled x64)",
+    "live:    slot step: naming (show_image, slot_set) (sampled x64)",
+    "live:    slot step: view address and stride state (sampled x64)",
+    "live:    slot step: hooks and end (sampled x64)",
+    "live:    slot step: the rest (cache insert, fallbacks) (sampled x64)",
+];
+
+thread_local! {
+    static LAP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static LAPS: std::cell::Cell<[(u64, u64); 9]> = const { std::cell::Cell::new([(0, 0); 9]) };
+}
+
+/// Starts (`on`) or ends the laps of a slot.
+#[inline]
+pub(crate) fn lap_start(on: bool) {
+    LAP.with(|l| l.set(on.then(std::time::Instant::now)));
+}
+
+/// The time since the last lap of a sampled slot goes to step `k`.
+#[inline]
+pub(crate) fn lap(k: usize) {
+    LAP.with(|l| {
+        if let Some(t) = l.get() {
+            let now = std::time::Instant::now();
+            LAPS.with(|c| {
+                let mut a = c.get();
+                a[k].0 += (now - t).as_nanos() as u64 * 64;
+                a[k].1 += 64;
+                c.set(a);
+            });
+            l.set(Some(now));
+        }
+    });
+}
+
+/// The steps' sums since the last take.
+pub(crate) fn lap_take() -> [(u64, u64); 9] {
+    LAPS.with(|c| c.replace([(0, 0); 9]))
 }
 

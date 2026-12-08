@@ -342,6 +342,13 @@ struct SlotTimer {
 
 impl Drop for SlotTimer {
     fn drop(&mut self) {
+        if self.t0.is_some() {
+            // (A cache hit is its own kind's time: no steps.)
+            if self.kind != 1 {
+                crate::slotwrite::lap(8);
+            }
+            crate::slotwrite::lap_start(false);
+        }
         let ns = self.t0.map_or(0, |t| t.elapsed().as_nanos() as u64 * 64);
         SLOT_SAMPLES.with(|c| {
             let mut a = c.get();
@@ -460,6 +467,11 @@ impl Live {
         for (k, &(ns, n)) in samples.iter().enumerate() {
             if n > 0 {
                 self.be.pf_add_n(SLOT_KINDS[k], std::time::Duration::from_nanos(ns), n);
+            }
+        }
+        for (k, (ns, n)) in crate::slotwrite::lap_take().into_iter().enumerate() {
+            if n > 0 {
+                self.be.pf_add_n(crate::slotwrite::LAP_STAGES[k], std::time::Duration::from_nanos(ns), n);
             }
         }
         if let Some((snap, use0)) = before {
@@ -673,6 +685,7 @@ impl Live {
                 }
                 let r = unsafe { slots.get_unchecked(i) };
                 let mut tm = SlotTimer { t0: (r.addr >> 5 & 63 == 0).then(std::time::Instant::now), kind: 0 };
+                crate::slotwrite::lap_start(tm.t0.is_some());
                 // Pass B step 2: a title view-heap slot naming a view-table entry is not written;
                 // an in-list read runs the hooks on the entry's own index.
                 if skip {
@@ -736,6 +749,7 @@ impl Live {
                         }
                         continue;
                     }
+                    crate::slotwrite::lap(0);
                     // Only a slot nulled by a supersede (`stale_words`) needs the slow path's check
                     // of its words; every other slot takes the fast path, whatever that map holds.
                     if stale_empty || !self.stale_words.contains_key(&r.addr) {
@@ -806,6 +820,7 @@ impl Live {
                                 MissAct::Stale => 8,
                                 MissAct::Slow => 9,
                             };
+                            crate::slotwrite::lap(1);
                             match act {
                                 MissAct::PlacedBuf(unordered, address, rsize, desc) => {
                                     if fast_aside && address != 0 && address % view_align == 0 {

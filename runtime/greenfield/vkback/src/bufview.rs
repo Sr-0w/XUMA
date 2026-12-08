@@ -120,6 +120,7 @@ impl VulkanBackend {
                 had_buf |= self.buffer_slots.remove(index);
             }
         }
+        crate::slotwrite::lap(6);
         let stride_now = |be: &mut Self| {
             if let Some(st) = st {
                 be.queue_write(st, u64::from(index) * 4, &entry.to_le_bytes());
@@ -175,6 +176,7 @@ impl VulkanBackend {
         let entry_opt = st.and_then(|_| (va != 0 || entry != 0 || had_buf).then_some(entry));
         let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: entry_opt };
         let made = self.run_job(descjob::Job::Buf(job), now);
+        crate::slotwrite::lap(4);
         if made == descjob::Located::Uncommitted {
             let c = self.tm.as_ref().is_some_and(|t| t.is_committed(addr, 1));
             let (what, pipe) = (if cbv { "CBV" } else if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);

@@ -198,12 +198,24 @@ impl VulkanBackend {
     /// names it, id, bytes, its arena block or None for memory of its own, its memory's kind).
     fn evictable_now(&self) -> Vec<Candidate> {
         let frame = self.frame_no;
+        // (Counted: how many copies each test leaves, for the listing's cost.)
+        let n = std::cell::Cell::new([0u64; 4]);
+        let bump = |k: usize| {
+            let mut a = n.get();
+            a[k] += 1;
+            n.set(a);
+        };
         let mut v: Vec<_> = self
             .unnamed
             .iter()
-            .filter(|&(id, &(_, f))| f < frame && !self.naming.contains_key(id) && self.evictable(*id))
+            .inspect(|_| bump(0))
+            .filter(|&(id, &(_, f))| f < frame && !self.naming.contains_key(id))
+            .inspect(|_| bump(1))
+            .filter(|&(id, _)| self.evictable(*id))
+            .inspect(|_| bump(2))
             .filter_map(|(&id, &(at, _))| {
                 let img = self.images.get(&id).filter(|i| !self.slot_shows(i.image))?;
+                bump(3);
                 let block = self.arena_of.get(&img.image).map(|p| p.0);
                 // (Memory of its own is the card's: `own_memory`.)
                 let vram = match block {
@@ -234,6 +246,11 @@ impl VulkanBackend {
             v.push((at, id, img_bytes(img), block, kind));
         }
         v.sort_unstable_by_key(|c| (c.0, c.1));
+        let n = n.get();
+        self.pf_count_n("tex:  reserve: copies no slot names (count only)", n[0]);
+        self.pf_count_n("tex:  reserve: of them, unnamed before this frame (count only)", n[1]);
+        self.pf_count_n("tex:  reserve: of them, evictable (filled, not GPU-written ahead) (count only)", n[2]);
+        self.pf_count_n("tex:  reserve: of them, no descriptor shows them (count only)", n[3]);
         v
     }
 
