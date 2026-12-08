@@ -408,10 +408,10 @@ unguarded, outside wave-wide regions; `overwrites_whole`, as `Lower::write_place
 | callback: old destinations of guarded writes | 0 | nothing observable depends on them | **proven** (step 13) |
 | ray T, barycentrics, front face (`0xfe`/`0xff`), instance, geometry, primitive, object-to-world | the query's committed or candidate getters | same meaning; numeric equality to check | XUMA_RT_PARITY |
 | iteration-overflow flag (`IterOverflowZero`) | 0 | the hardware walk always completes; the console's flag is set only when its walk stops early (a truncated result) | stated; XUMA_RT_PARITY counts console overflows |
-| pre-callback lane bits (`PreboundLane`), callback mask joins | constants, the candidate's front face | `eval_pre_callback_lane_bit` | **to prove** |
-| triangle-id word (`ConstU32(0x04040404)`) | identity rotation | the query's barycentrics are in the geometry's vertex order | **to prove** (its uses permute barycentrics only) |
-| BLAS quantisation header (`ConstU32(0x00ffffff)`), triangle vertices (`SynthTriVertex`) | "unquantised", a basis facing the ray | none: a fidelity loss | **to replace**: real vertices through a host geometry table (G2 step 3) |
-| dead sites (root word +48 → 1, LDS stack set-up, BLAS base loads) | constants, removed | their results feed only the replaced walk | **to prove** with the closure |
+| pre-callback lane bits (`PreboundLane`), callback mask joins | constants; the candidate's front face for the test `0 < 1/denom` | the lanes that run the callback imply the value (`Bools::forced` on the callback's reach and guard); the front-face test is the query's candidate front face | **proven** (2026-12-08; the opcode-name rule `eval_pre_callback_lane_bit`, default true, is removed); the front face is compared by XUMA_RT_PARITY |
+| triangle-id word, BLAS quantisation header, triangle vertices | (the constants `0x04040404`, `0x00ffffff` and a basis facing the ray were given) | none | **removed** (2026-12-08): a loop that reads them is not lifted until G2 step 3 gives the real vertices (position fetch, g2-ray-queries.md) |
+| the walks' set-up before them (root word +48, LDS stack, the structure view's load) | (was: constants, removed) | none needed: runs as the title wrote it, the title's builder made what it reads | **removed** (2026-12-08) |
+| loads the lift drops (a bottom level's base through a node pointer it gives as another value) | removed | nothing observable depends on them (closure, step 14) | **proven** |
 
 ## Integration tests (game-independent), status
 | Test | Covers | Status |

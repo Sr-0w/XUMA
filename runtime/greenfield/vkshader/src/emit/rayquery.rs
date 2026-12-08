@@ -247,14 +247,6 @@ pub(super) enum AttrKind {
     GeometryIndexShl8,
     PrimitiveIndex,
     ObjToWorldRow(u8),
-    /// Constant 32-bit replacement (e.g. RDNA2 `triangle_id` = `0x04040404`,
-    /// unquantized BLAS header word = `0x00ffffff`).
-    ConstU32(u32),
-    /// Synthetic triangle vertex (`0` = origin, `1`/`2` = Duff orthonormal
-    /// basis vectors `(t1, t2)` whose cross product faces `-ObjectRayDir * ff`)
-    /// for shaders that fetch BLAS triangle vertices solely to compute a
-    /// geometric normal (e.g. `CS_RaytraceVBuffer_*` screen-space normal test).
-    SynthTriVertex(u8),
 }
 
 /// What a lifted query reads ([`Lower::rq_inputs`]).
@@ -1017,13 +1009,11 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
     // Phase 3: Assign TLAS root SRV slots & populate `Plan` for all surviving candidates.
     let mut tlas_slot_map: BTreeMap<(u8, u32), u8> = BTreeMap::new();
     let mut next_tlas_slot = SLOT_TLAS_BASE;
-    let mut all_lifted_blocks: HashSet<usize> = HashSet::new();
-    let mut surviving_bvh32: Vec<(usize, Option<Site>, Vec<Value>)> = Vec::new();
     let mut surviving_meta: Vec<SurvivingMeta> = Vec::new();
 
     for (idx, cand) in candidates.into_iter().enumerate() {
         let tag = if cand.is_bvh32 { "bvh32" } else { "bvh64" };
-        let Some(mut fin) = final_results[idx].take() else {
+        let Some(fin) = final_results[idx].take() else {
             plan.skipped(tag, skip_reasons[idx].as_deref().unwrap_or("skipped"));
             if why {
                 let off = parts.p.blocks[cand.bvh_site.0].insts[cand.bvh_site.1].machine.offset;
@@ -1078,19 +1068,12 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
                 }
                 continue;
             }
-            TlasKind::Heap { const_off, dynamic } => {
-                fin.dead_sites.push((cand.tlas_info.load_site, 0));
-                TlasSource::Heap { const_off, dynamic }
-            }
+            TlasKind::Heap { const_off, dynamic } => TlasSource::Heap { const_off, dynamic },
         };
 
         let qidx = plan.query_list.len();
         let kind = usize::from(cand.is_bvh32);
         plan.lifted[kind] = plan.lifted[kind].saturating_add(1);
-        all_lifted_blocks.extend(cand.loop_blocks.iter().copied());
-        if cand.is_bvh32 {
-            surviving_bvh32.push((cand.header, cand.tlas_root_load, cand.bvh32_preloop_regs));
-        }
 
         let entry_of = |hp: Option<Value>| hp.and_then(|h| ir.header_phi_entry_val(h, &cand.loop_blocks).filter(|&m| m != h));
         let (tri_miss, inst_miss) = (entry_of(cand.tri_info.hit_tri_phi), entry_of(cand.tri_info.hit_inst_phi));
@@ -1178,14 +1161,8 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
         find_merged_attr_loads(parts, &ir, &surviving_meta, &mut plan, why);
     }
 
-    // Final cross-query pre-loop cleanup for Template B (`s_load_dword [TLAS+48]` -> 1,
-    // plus pre-loop `v_writelane_b32` and `v_mbcnt` shared across multiple lifted queries!).
-    for (_hdr, root_load, preloop_regs) in surviving_bvh32 {
-        if let Some(rl) = root_load {
-            plan.dead_sites.insert(rl, 1);
-        }
-        collect_dead_preloop_bvh32_sites(&ir, &preloop_regs, &all_lifted_blocks, &mut plan.dead_sites);
-    }
+    // (The walks' set-up before them, the structure's root word and the stack's first entries,
+    // runs as the title wrote it: the title's builder made what it reads (C10).)
 
     plan.tlas_bindings = tlas_slot_map
         .into_iter()
@@ -1219,8 +1196,6 @@ struct LoopCandidate {
     inst_block_info: InstanceBlockInfo,
     tri_info: TriHitInfo,
     const_ray_flags: u32,
-    tlas_root_load: Option<Site>,
-    bvh32_preloop_regs: Vec<Value>,
     bvh32_preloop_dead: Vec<Site>,
 }
 
@@ -1410,8 +1385,6 @@ fn analyze_bvh64_structure(
         inst_block_info,
         tri_info,
         const_ray_flags,
-        tlas_root_load: None,
-        bvh32_preloop_regs: Vec::new(),
         bvh32_preloop_dead: Vec::new(),
     })
 }
@@ -1605,12 +1578,10 @@ fn analyze_bvh32_structure(
         .ok_or("cannot trace outer bvh32 s_node to outer_header PHI")?;
 
     // Find per-lane active mask (`v_and_b32 v_tmp, s_active, v_lshlrev_b32(v_mbcnt, 1)`) in `outer_header`!
-    let (active_mask, mut bvh32_preloop_regs) =
-        find_bvh32_active_mask_and_preloop(ir, st, outer_header, &outer_blocks);
+    let (active_mask, _) = find_bvh32_active_mask_and_preloop(ir, st, outer_header, &outer_blocks);
 
     // 4. Trace TLAS source & pre-loop `s_load_dword s_root, [TLAS + 48]`!
-    let (tlas_info, tlas_root_load) =
-        trace_tlas_source_bvh32(parts, ir, outer_rsrc_lo, s_node_phi, outer_header, &outer_blocks)?;
+    let tlas_info = trace_tlas_source_bvh32(parts, ir, outer_rsrc_lo, outer_header, &outer_blocks)?;
 
     // Also record pre-loop `v_writelane_b32 v_stack, 0, 12/13/14` stack VGPR (and its chain
     // of `v_writelane_b32` sites feeding only `outer_blocks`) for dead pre-loop cleanup AND
@@ -1621,7 +1592,6 @@ fn analyze_bvh32_structure(
         if matches!(phi.reg, Reg::V(_))
             && let Some(ev) = ir.header_phi_entry_val(phi.value, &outer_blocks)
         {
-            bvh32_preloop_regs.push(ev);
             let mut wl_work = vec![ev];
             while let Some(v) = wl_work.pop() {
                 if let Some(&s) = ir.def_inst.get(&v)
@@ -1711,8 +1681,6 @@ fn analyze_bvh32_structure(
         inst_block_info,
         tri_info,
         const_ray_flags,
-        tlas_root_load,
-        bvh32_preloop_regs,
         bvh32_preloop_dead,
     })
 }
@@ -1790,15 +1758,11 @@ fn finalize_candidate(
         &mut dead_sites_raw,
     )?;
 
-    // 10. Find dead pre-loop setup instructions (TLAS+48 root load, LDS stack init `ds_write_b32` + `v_mbcnt`).
-    if !cand.is_bvh32 {
-        collect_dead_preloop_sites(ir, &cand.tlas_info, cand.header, &cand.loop_blocks, &mut dead_sites_raw);
-    }
 
     // 11. Every `DeadZero` value proven unobservable once the walks are queries: the replaced
     //     sites are this walk's attribute loads and dead sites and the other walks' dead sites;
     //     the other walks' inputs are what their queries read.
-    let sites: HashSet<Site> = attr_loads.iter().map(|&(s, _)| s).chain(dead_sites_raw.iter().copied()).chain(other_dead_sites.iter().copied()).collect();
+    let sites: HashSet<Site> = attr_loads.iter().map(|&(s, _)| s).chain(dead_sites_raw.iter().copied()).collect();
     let others_inputs: HashSet<Value> = other_seeds.iter().map(|&(v, _)| v).collect();
     let (kept_blocks, kept_sites) = cand.tri_info.callback.as_ref().map_or_else(Default::default, |cb| kept_code(p, cb));
     let konst = |v: Value| ir.const_val(v);
@@ -1873,6 +1837,19 @@ fn finalize_candidate(
         }
     }
 
+    // 14. The loads the lift drops (a bottom level's base through a node pointer it gives as
+    //     another value): nothing observable depends on what they would have read.
+    for &site in &dead_sites_raw {
+        for &(r, w) in &p.blocks[site.0].insts[site.1].writes {
+            if matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || r == Reg::Scc {
+                continue;
+            }
+            if let Err(e) = observed_past(p, w, cand.loop_blocks.contains(&site.0), &replaced, Tests::None) {
+                return Err(format!("a load the lift drops at B{}:{} is read: {e}", site.0, site.1));
+            }
+        }
+    }
+
     let dead_sites = dead_sites_raw.into_iter().map(|s| (s, 0u32)).collect();
     Ok(FinalizedCandidate {
         live_outs,
@@ -1895,7 +1872,6 @@ enum TlasKind {
 
 struct TlasInfo {
     kind: TlasKind,
-    load_site: Site,
     /// Masked TLAS VA low (`s_and_b32 ..., d0, 0xffffff00`).
     tlas_lo_vals: HashSet<Value>,
     /// Shifted TLAS base low (`s_lshr_b64 ..., [d0:d1], 8`) and its direct
@@ -1953,16 +1929,14 @@ fn trace_tlas_source(
 
 /// Traces a Template B outer `image_bvh_intersect_ray`'s `rsrc[0]` (`tlas_base_lo`)
 /// back through copies, `v_readlane_b32`/`v_readfirstlane_b32`, and `outer_header`
-/// PHIs to `s_lshr_b64`, and also locates the pre-loop `s_load_dword [TLAS+48]`
-/// feeding `s_node_phi`.
+/// PHIs to `s_lshr_b64`.
 fn trace_tlas_source_bvh32(
     parts: &Parts<'_>,
     ir: &IrIndex<'_>,
     rsrc_lo: Value,
-    s_node_phi: Value,
     outer_header: usize,
     outer_blocks: &HashSet<usize>,
-) -> Result<(TlasInfo, Option<Site>), String> {
+) -> Result<TlasInfo, String> {
     let mut cur = rsrc_lo;
     let mut visited = HashSet::new();
     let mut shr_site = None;
@@ -2021,32 +1995,7 @@ fn trace_tlas_source_bvh32(
     let shr_site = shr_site.ok_or("cannot trace bvh32 rsrc[0] back to s_lshr_b64")?;
     let tlas_info = trace_tlas_from_shr(parts, ir, shr_site)?;
 
-    // Locate the pre-loop `s_load_dword s_root, [TLAS + 48]` feeding `s_node_phi`!
-    let mut tlas_root_load = None;
-    if let Some(entry_node) = ir.header_phi_entry_val(s_node_phi, outer_blocks) {
-        let entry_node = ir.strip_mov(entry_node);
-        if let Some(&ls) = ir.def_inst.get(&entry_node)
-            && !outer_blocks.contains(&ls.0)
-            && ir.inst(ls).name() == "s_load_dword"
-        {
-            // Verify every use of `entry_node` outside `outer_blocks` is ONLY `s_cmp_*` against 0!
-            let safe = ir.inst_uses.get(&entry_node).is_none_or(|us| {
-                us.iter().all(|&u| {
-                    if outer_blocks.contains(&u.0) {
-                        return true;
-                    }
-                    let ui = ir.inst(u);
-                    matches!(ui.name(), "s_cmp_gt_i32" | "s_cmp_lt_i32" | "s_cmp_le_i32" | "s_cmp_ge_i32")
-                        && matches!(&ui.fields, Fields::Sop { src, .. } if src.iter().any(|o| const_u32(o) == Some(0)))
-                })
-            });
-            if safe {
-                tlas_root_load = Some(ls);
-            }
-        }
-    }
-
-    Ok((tlas_info, tlas_root_load))
+    Ok(tlas_info)
 }
 
 fn trace_tlas_from_shr(
@@ -2221,7 +2170,6 @@ fn trace_tlas_from_shr(
 
     Ok(TlasInfo {
         kind,
-        load_site,
         tlas_lo_vals,
         tlas_shr8_lo_vals,
     })
@@ -3569,6 +3517,21 @@ fn find_triangle_hit_info(
         CallbackKind::Inline { block, .. } => HashSet::from([*block]),
     };
     let cb_site_set: HashSet<Site> = cb_inst_sites.iter().copied().collect();
+    // Where the callback starts: the lanes that run it (its first block's reach, or the inline
+    // slice's block reach and first instruction's guard). A walk's lane bit the callback reads
+    // is given only where that implies its value (C10): the HW gives the candidate the walk
+    // would have reached the callback with.
+    let cb_when: Vec<(Bool, bool)> = match &cb_kind {
+        CallbackKind::Blocks { blocks, .. } => vec![(st.reach[blocks[0]], true)],
+        CallbackKind::Inline { block, start, .. } => {
+            let mut w = vec![(st.reach[*block], true)];
+            if let Some(g) = st.guards[*block][*start] {
+                w.push((g, true));
+            }
+            w
+        }
+    };
+    let mut unproven_lane: Option<String> = None;
     let mut prebound_lanes = Vec::new();
     let mut prebound_mask_phis = Vec::new();
     let mut seen_lanes = HashSet::new();
@@ -3582,16 +3545,19 @@ fn find_triangle_hit_info(
                         && loop_blocks.contains(&site.0)
                         && !cb_site_set.contains(&site)
                     {
-                        let val = eval_pre_callback_lane_bit(
-                            ir,
-                            site,
-                            inv_d,
-                            v_t,
-                            tmax_phi,
-                            header,
-                            loop_blocks,
-                        );
-                        prebound_lanes.push((lv, val));
+                        let val = match st.bools.forced(&cb_when, atom) {
+                            Some(b) => Some(PreboundLane::Const(b)),
+                            // The front-face test of the candidate (`0 < 1 / denom`): what the
+                            // query's candidate front face says (C10; XUMA_RT_PARITY compares).
+                            None if candidate_front_face_test(ir, site, inv_d) => Some(PreboundLane::CandFrontFace),
+                            None => None,
+                        };
+                        match val {
+                            Some(v) => prebound_lanes.push((lv, v)),
+                            None => {
+                                unproven_lane.get_or_insert_with(|| format!("a walk lane bit the callback reads, not implied where it runs: B{}:{} {}", site.0, site.1, ir.inst(site).name()));
+                            }
+                        }
                     }
                 }
                 Atom::Phi(id) => {
@@ -3601,7 +3567,12 @@ fn find_triangle_hit_info(
                         && (!cb_block_set.contains(&pb)
                             || matches!(cb_kind, CallbackKind::Inline { .. }))
                     {
-                        prebound_mask_phis.push(id);
+                        // Given as "every lane" only where running the callback implies it (C10).
+                        if st.bools.forced(&cb_when, atom) == Some(true) {
+                            prebound_mask_phis.push(id);
+                        } else {
+                            unproven_lane.get_or_insert_with(|| format!("a walk lane-mask join the callback reads, not implied where it runs: B{pb}"));
+                        }
                     }
                 }
                 _ => {}
@@ -3766,6 +3737,9 @@ fn find_triangle_hit_info(
     }
 
     let cand_flags: Vec<Value> = cand_flags_set.into_iter().collect();
+    if let Some(why) = unproven_lane {
+        return Err(why);
+    }
     let callback = Callback {
         kind: cb_kind,
         cand_t: v_t,
@@ -3808,80 +3782,18 @@ fn find_triangle_hit_info(
     })
 }
 
-/// Evaluates the known truth value of a pre-callback comparison in the
-/// triangle-hit setup block when execution enters a non-opaque candidate callback.
-fn eval_pre_callback_lane_bit(
-    ir: &IrIndex<'_>,
-    site: Site,
-    inv_d: Value,
-    v_t: Value,
-    tmax_phi: Option<Value>,
-    header: usize,
-    loop_blocks: &HashSet<usize>,
-) -> PreboundLane {
+/// Whether `site` is the candidate's front-face test `0 < inv_d` (`v_cmp_lt_f32 0, inv_d`, no
+/// modifiers), `inv_d` the reciprocal of the triangle test's denominator.
+fn candidate_front_face_test(ir: &IrIndex<'_>, site: Site, inv_d: Value) -> bool {
     let inst = ir.inst(site);
-    let name = inst.name();
-    let Fields::Valu(v) = &inst.fields else {
-        return PreboundLane::Const(true);
-    };
-    let s0 = v.src.first().and_then(|o| read_op(inst, o));
-    let s1 = v.src.get(1).and_then(|o| read_op(inst, o));
-    let c0 = v.src.first().and_then(const_u32);
-    let c1 = v.src.get(1).and_then(const_u32);
-    let is_tmax_val = |x: Value| {
-        tmax_phi.is_some() && ir.trace_to_header_phi(x, header, loop_blocks) == tmax_phi
-    };
-    match name {
-        // Front-face comparison `0 < inv_d` computed before non-opaque branch!
-        "v_cmp_lt_f32" if c0 == Some(0) && s1 == Some(inv_d) => PreboundLane::CandFrontFace,
-        // `v_cmpx_eq_u32 exec, 3, v_state`, `v_cmpx_gt_u32 exec, 4, v_kind`,
-        // `v_cmpx_ne_u32 exec, 1, v_opaque`, `v_cmp_ne_u32 0, cur_tri/cur_inst` -> TRUE!
-        "v_cmpx_eq_u32" | "v_cmpx_gt_u32" | "v_cmpx_ne_u32" | "v_cmp_ne_u32" => {
-            PreboundLane::Const(true)
-        }
-        // `-1 < cull_prod` (not culled) -> TRUE!
-        "v_cmp_lt_i32" if c0 == Some(u32::MAX) => PreboundLane::Const(true),
-        // `cull_prod >= 0` (not culled) -> TRUE!
-        "v_cmp_ge_i32" if c1 == Some(0) => PreboundLane::Const(true),
-        // `0 > cull_prod` (culled) -> FALSE!
-        "v_cmp_gt_i32" => PreboundLane::Const(false),
-        // `0 > t` -> FALSE; `tmax > t` -> TRUE!
-        "v_cmp_gt_f32" => {
-            if c0 == Some(0) && s1 == Some(v_t) {
-                PreboundLane::Const(false)
-            } else {
-                PreboundLane::Const(true)
-            }
-        }
-        // `0 <= t` -> TRUE; `tmax <= t` -> FALSE!
-        "v_cmp_le_f32" => {
-            if c0 == Some(0) && s1 == Some(v_t) {
-                PreboundLane::Const(true)
-            } else {
-                PreboundLane::Const(false)
-            }
-        }
-        // `t < tmin` -> FALSE; `t < tmax` -> TRUE!
-        "v_cmp_lt_f32" => {
-            if s0 == Some(v_t) && s1.is_some_and(is_tmax_val) {
-                PreboundLane::Const(true)
-            } else {
-                PreboundLane::Const(false)
-            }
-        }
-        // `t >= tmax` -> FALSE; `t >= tmin` -> TRUE!
-        "v_cmp_ge_f32" => {
-            if s0 == Some(v_t) && s1.is_some_and(is_tmax_val) {
-                PreboundLane::Const(false)
-            } else if c1 == Some(0) || s0 == Some(v_t) {
-                PreboundLane::Const(true)
-            } else {
-                PreboundLane::Const(false)
-            }
-        }
-        // Default: active lane guard -> true.
-        _ => PreboundLane::Const(true),
-    }
+    let Fields::Valu(v) = &inst.fields else { return false };
+    inst.name() == "v_cmp_lt_f32"
+        && v.src.len() == 2
+        && v.neg == 0
+        && v.abs == 0
+        && v.sdwa.is_none()
+        && const_u32(&v.src[0]) == Some(0)
+        && read_op(inst, &v.src[1]) == Some(inv_d)
 }
 
 /// Checks whether `v_state_val` flows into the loop latch's `v_cmp[x]_ne_u32 ..., 3, v_state`.
@@ -5353,7 +5265,6 @@ fn find_attr_loads(
 
     // Pass 2: Find all BLAS triangle-node loads (`(blas_base << 8) + ((tri_ptr >> 3) << 6) + offset`).
     //         Verify that EVERY use of every `blas_base` value is accounted for!
-    let mut vertex_loads_by_block: BTreeMap<usize, Vec<Site>> = BTreeMap::new();
     for &site in sites {
         if handled_loads.contains(&site) {
             continue;
@@ -5389,47 +5300,23 @@ fn find_attr_loads(
                     attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::PrimitiveIndex }));
                     handled_loads.insert(site);
                 }
+                // The triangle-id word, the bottom level's quantisation header and the triangle's
+                // vertices: the query gives none of them yet (CONTRACTS.md C10: the constants and the
+                // synthetic vertices the lift gave are not proven; G2 step 3 reads the real vertices
+                // from the structure). No lift until then.
                 ("global_load_dword", TriNodeOff::Fixed(60)) => {
-                    // RDNA2 triangle_id word: identity rotation (I0=0, I1=1, I2=2) for all 4 sub-tris.
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x0404_0404) }));
-                    handled_loads.insert(site);
+                    return Err("the triangle-id word: not given by the query yet (G2 step 3)".to_owned());
                 }
                 ("global_load_dword", TriNodeOff::BlasHeader(60)) => {
-                    // RDNA2 BLAS vertex-quantization / OBB-rotation header word:
-                    // `0x00ff_ffff` = unquantized (skip quant scale) & rotation 0 (identity).
-                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ConstU32(0x00ff_ffff) }));
-                    handled_loads.insert(site);
+                    return Err("the bottom level's quantisation header: not given by the query yet (G2 step 3)".to_owned());
                 }
                 ("global_load_dwordx3", TriNodeOff::VertexDynamic) => {
-                    vertex_loads_by_block.entry(site.0).or_default().push(site);
-                    handled_loads.insert(site);
+                    return Err("the triangle's vertices: not given by the query yet (G2 step 3)".to_owned());
                 }
                 (op, off) => {
                     return Err(format!("unsupported BLAS triangle node load {op} at {off:?}"));
                 }
             }
-        }
-    }
-
-    // Assign synthetic triangle vertices `(v0, v1, v2)` to any matched 3-vertex fetch block.
-    for (_, v_sites) in vertex_loads_by_block {
-        if v_sites.len() != 3 {
-            return Err(format!(
-                "expected 3 BLAS vertex loads in block B{}, found {}",
-                v_sites[0].0,
-                v_sites.len()
-            ));
-        }
-        let roles = classify_tri_vertex_loads(ir, [v_sites[0], v_sites[1], v_sites[2]], &site_blocks);
-        for (site, role) in v_sites.into_iter().zip(roles) {
-            attr_loads.push((
-                site,
-                AttrLoad {
-                    source: AttrSource::Single(0),
-                    candidate,
-                    kind: AttrKind::SynthTriVertex(role),
-                },
-            ));
         }
     }
 
@@ -5898,7 +5785,6 @@ fn find_merged_attr_loads(
             let inst_roots: HashSet<Value> = inst_vals.into_iter().collect();
             let merged_tlas = TlasInfo {
                 kind: TlasKind::Table((0, 0)),
-                load_site: (b, 0),
                 tlas_lo_vals: merged_tlas_lo_vals,
                 tlas_shr8_lo_vals: HashSet::new(),
             };
@@ -6048,120 +5934,6 @@ fn in_set_guarded(
         }
     }
     false
-}
-
-/// Classifies 3 `global_load_dwordx3` BLAS triangle-vertex loads into `(v0, v1, v2)`
-/// roles (`0` = shared origin subtracted by `v_sub_f32`, `1` = first cross-product edge
-/// `v1 - v0`, `2` = second cross-product edge `v2 - v0`).
-fn classify_tri_vertex_loads(
-    ir: &IrIndex<'_>,
-    loads: [Site; 3],
-    allowed_blocks: &HashSet<usize>,
-) -> [u8; 3] {
-    // Follow each load's `.x` (dword 0) through PHIs and scaling `v_mul_f32` to `v_sub_f32`.
-    let mut sub_src1_count = [0usize; 3];
-    let mut sub_dsts: [Vec<Value>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-
-    for (idx, &site) in loads.iter().enumerate() {
-        let Some(w0) = primary_write(ir.inst(site)) else { continue };
-        let mut seen = HashSet::new();
-        let mut work = vec![w0];
-        while let Some(v) = work.pop() {
-            if !seen.insert(v) || seen.len() > 32 {
-                continue;
-            }
-            if let Some(us) = ir.inst_uses.get(&v) {
-                for &u in us {
-                    if !allowed_blocks.contains(&u.0) {
-                        continue;
-                    }
-                    let ui = ir.inst(u);
-                    match (ui.name(), &ui.fields) {
-                        ("v_sub_f32", Fields::Valu(val)) if val.src.len() >= 2 => {
-                            if read_op(ui, &val.src[1]) == Some(v) {
-                                sub_src1_count[idx] += 1;
-                            } else if read_op(ui, &val.src[0]) == Some(v)
-                                && let Some(dw) = primary_write(ui)
-                            {
-                                sub_dsts[idx].push(dw);
-                            }
-                        }
-                        ("v_mul_f32" | "v_mov_b32", _) => {
-                            if ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r))
-                                && let Some(dw) = primary_write(ui)
-                            {
-                                work.push(dw);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(ps) = ir.phi_uses.get(&v) {
-                for &(pb, pi) in ps {
-                    if allowed_blocks.contains(&pb) {
-                        work.push(ir.p.blocks[pb].phis[pi].value);
-                    }
-                }
-            }
-        }
-    }
-
-    // `v0` is the vertex subtracted from both `v1` and `v2` (`sub_src1_count >= 2`).
-    let Some(v0_idx) = (0..3).max_by_key(|&i| sub_src1_count[i]).filter(|&i| sub_src1_count[i] >= 2) else {
-        // Fallback matching `CS_RaytraceVBuffer` standard emit order `(v1, v0, v2)`.
-        return [1, 0, 2];
-    };
-    let others: Vec<usize> = (0..3).filter(|&i| i != v0_idx).collect();
-    // Distinguish `v1` from `v2`: normalized `e1.x = (v1 - v0).x` feeds `src[0]` of
-    // `v_mad_f32(..., neg: 4)` (`e1.x * e2.y - e1.y * e2.x`), whereas `e2.x` feeds `src[1]`.
-    let feeds_mad_src0 = |idx: usize| -> bool {
-        let mut seen = HashSet::new();
-        let mut work = sub_dsts[idx].clone();
-        while let Some(v) = work.pop() {
-            if !seen.insert(v) || seen.len() > 24 {
-                continue;
-            }
-            if let Some(us) = ir.inst_uses.get(&v) {
-                for &u in us {
-                    if !allowed_blocks.contains(&u.0) {
-                        continue;
-                    }
-                    let ui = ir.inst(u);
-                    match (ui.name(), &ui.fields) {
-                        ("v_mad_f32", Fields::Valu(val))
-                            if val.neg == 4
-                                && val.src.len() >= 2
-                                && read_op(ui, &val.src[0]) == Some(v) =>
-                        {
-                            return true;
-                        }
-                        ("v_mul_f32" | "v_mov_b32", _) => {
-                            if ui.reads.iter().any(|&(r, rv)| rv == v && is_explicit_read(ui, r))
-                                && let Some(dw) = primary_write(ui)
-                            {
-                                work.push(dw);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        false
-    };
-    let (v1_idx, v2_idx) = if feeds_mad_src0(others[0]) {
-        (others[0], others[1])
-    } else if feeds_mad_src0(others[1]) {
-        (others[1], others[0])
-    } else {
-        (others[0], others[1])
-    };
-    let mut roles = [0u8; 3];
-    roles[v0_idx] = 0;
-    roles[v1_idx] = 1;
-    roles[v2_idx] = 2;
-    roles
 }
 
 fn expand_ptr_vals(ir: &IrIndex<'_>, roots: &HashSet<Value>, allowed_blocks: &HashSet<usize>) -> HashSet<Value> {
@@ -6784,260 +6556,6 @@ fn blas_base_has_unhandled_load(
         }
     }
     false
-}
-
-// ---------------------------------------------------------------------------
-// Step 10: Dead Pre-Loop Setup Elimination
-// ---------------------------------------------------------------------------
-
-/// Marks pre-loop TLAS+48 root load and LDS stack-init `ds_write_b32` /
-/// `v_mbcnt_lo_u32_b32` as dead when all their uses lie inside `loop_blocks`
-/// (eliminating `SLOT_MEMORY`, LDS, and wave64 `v_mbcnt` from lifted shaders!).
-fn collect_dead_preloop_sites(
-    ir: &IrIndex<'_>,
-    tlas: &TlasInfo,
-    header: usize,
-    loop_blocks: &HashSet<usize>,
-    dead_sites: &mut Vec<Site>,
-) {
-    // 1. Pre-loop `global_load_dword [TLAS + 48]` feeding `cur_node` PHI in `header`.
-    for &lo_v in &tlas.tlas_lo_vals {
-        let Some(uses) = ir.inst_uses.get(&lo_v) else { continue };
-        for &u in uses {
-            if loop_blocks.contains(&u.0) {
-                continue;
-            }
-            let ui = ir.inst(u);
-            if ui.name() == "s_or_b32"
-                && let Fields::Sop { src, .. } = &ui.fields
-                && src.iter().any(|o| const_u32(o) == Some(48))
-                && let Some(or_w) = primary_write(ui)
-            {
-                // Follow `or_w` -> `v_mov_b32` -> `global_load_dword`!
-                let mut cand = vec![or_w];
-                let mut ci = 0;
-                while ci < cand.len() {
-                    let cv = cand[ci];
-                    ci += 1;
-                    if let Some(u2s) = ir.inst_uses.get(&cv) {
-                        for &u2 in u2s {
-                            if loop_blocks.contains(&u2.0) {
-                                continue;
-                            }
-                            let u2i = ir.inst(u2);
-                            if u2i.name() == "v_mov_b32"
-                                && let Some(w2) = primary_write(u2i)
-                                && !cand.contains(&w2)
-                            {
-                                cand.push(w2);
-                            } else if u2i.name() == "global_load_dword"
-                                && let Some(root_val) = primary_write(u2i)
-                                && only_feeds_loop(ir, root_val, loop_blocks)
-                            {
-                                dead_sites.push(u2);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Pre-loop `ds_write_b32 v_sp, -1` and `v_mbcnt_lo_u32_b32` feeding `header` stack-ptr PHI!
-    //    Look at all `header` PHIs whose entry value comes from `v_lshlrev_b32(..., 2, v_mbcnt)`!
-    for phi in &ir.p.blocks[header].phis {
-        let Some(entry_v) = ir.header_phi_entry_val(phi.value, loop_blocks) else {
-            continue;
-        };
-        let sp = ir.strip_mov(entry_v);
-        let Some(&shl_site) = ir.def_inst.get(&sp) else { continue };
-        let shl_inst = ir.inst(shl_site);
-        if shl_inst.name() != "v_lshlrev_b32" {
-            continue;
-        }
-        let Fields::Valu(sv) = &shl_inst.fields else { continue };
-        if sv.src.len() < 2 || const_u32(&sv.src[0]) != Some(2) {
-            continue;
-        }
-        let Some(mb_v) = read_op(shl_inst, &sv.src[1]) else { continue };
-        let Some(&mb_site) = ir.def_inst.get(&mb_v) else { continue };
-        let mb_name = ir.inst(mb_site).name();
-        // Wave32: `v_mbcnt_lo_u32_b32`; Wave64: `v_mbcnt_lo_u32_b32` -> `v_mbcnt_hi_u32_b32`.
-        let mb_lo_pair = if mb_name == "v_mbcnt_lo_u32_b32" {
-            None
-        } else if mb_name == "v_mbcnt_hi_u32_b32" {
-            if let Fields::Valu(mv) = &ir.inst(mb_site).fields
-                && let Some(lo_op) = mv.src.get(1)
-                && let Some(lo_v) = read_op(ir.inst(mb_site), lo_op)
-                && let Some(&lo_site) = ir.def_inst.get(&lo_v)
-                && ir.inst(lo_site).name() == "v_mbcnt_lo_u32_b32"
-            {
-                Some((lo_v, lo_site))
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-        // Helper: returns true if `v` has NO explicit instruction use outside `allowed_site` / `loop_blocks`
-        // (ignoring implicit old-dst VGPR reads from guarded register reuse!).
-        let only_explicitly_used_by = |v: Value, allowed_site: Site| -> bool {
-            let inst_ok = ir.inst_uses.get(&v).is_none_or(|us| {
-                us.iter().all(|&s| {
-                    if s == allowed_site || loop_blocks.contains(&s.0) {
-                        return true;
-                    }
-                    let ui = ir.inst(s);
-                    !ui.reads
-                        .iter()
-                        .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
-                })
-            });
-            if !inst_ok {
-                return false;
-            }
-            // Only allow PHI uses inside `loop_blocks` (or no PHI uses at all).
-            ir.phi_uses
-                .get(&v)
-                .is_none_or(|ps| ps.iter().all(|&(pb, _)| loop_blocks.contains(&pb)))
-        };
-
-        // Check all uses of `sp` outside `loop_blocks`: if they are ONLY `ds_write_b32 sp, -1`
-        // (and copies into `header`), mark the `ds_write_b32` dead!
-        let mut ds_writes = Vec::new();
-        let mut all_dead = true;
-        if let Some(uses) = ir.inst_uses.get(&sp) {
-            for &u in uses {
-                if loop_blocks.contains(&u.0) {
-                    continue;
-                }
-                let ui = ir.inst(u);
-                if !ui
-                    .reads
-                    .iter()
-                    .any(|&(reg, rv)| rv == sp && is_explicit_read(ui, reg))
-                {
-                    continue;
-                }
-                if ui.name() == "ds_write_b32"
-                    && let Fields::Ds { data, .. } = &ui.fields
-                    && data.first().and_then(|d| read_op(ui, d)).and_then(|dv| ir.const_val(dv)) == Some(u32::MAX)
-                {
-                    ds_writes.push(u);
-                } else if ui.name() == "v_mov_b32"
-                    && let Some(w) = primary_write(ui)
-                    && only_feeds_loop(ir, w, loop_blocks)
-                {
-                    // Plain copy into the loop header.
-                } else {
-                    all_dead = false;
-                }
-            }
-        }
-        if all_dead && !ds_writes.is_empty() {
-            dead_sites.extend(ds_writes);
-            // Also check if `mb_v` has no other explicit uses outside `shl_site`!
-            if only_explicitly_used_by(mb_v, shl_site) {
-                dead_sites.push(mb_site);
-                dead_sites.push(shl_site);
-                if let Some((lo_v, lo_site)) = mb_lo_pair
-                    && only_explicitly_used_by(lo_v, mb_site)
-                {
-                    dead_sites.push(lo_site);
-                }
-            }
-        }
-    }
-}
-
-/// Eliminates dead Template B pre-loop `v_writelane_b32` (wave-stack init) and
-/// `v_mbcnt_lo/hi_u32_b32` instructions whose results are only used inside lifted loops.
-fn collect_dead_preloop_bvh32_sites(
-    ir: &IrIndex<'_>,
-    preloop_regs: &[Value],
-    all_lifted_blocks: &HashSet<usize>,
-    dead_sites: &mut HashMap<Site, u32>,
-) {
-    let mut visited = HashSet::new();
-    let mut work: Vec<Value> = preloop_regs.to_vec();
-    while let Some(v) = work.pop() {
-        if !visited.insert(v) {
-            continue;
-        }
-        let Some(&site) = ir.def_inst.get(&v) else {
-            continue;
-        };
-        if all_lifted_blocks.contains(&site.0) {
-            continue;
-        }
-        let inst = ir.inst(site);
-        let name = inst.name();
-        if !matches!(name, "v_writelane_b32" | "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32") {
-            continue;
-        }
-        // Only eliminate if every explicit use of `v` is inside `all_lifted_blocks` or an already-dead site!
-        let only_dead = ir.inst_uses.get(&v).is_none_or(|us| {
-            us.iter().all(|&u| {
-                if all_lifted_blocks.contains(&u.0) || dead_sites.contains_key(&u) {
-                    return true;
-                }
-                let ui = ir.inst(u);
-                !ui.reads
-                    .iter()
-                    .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
-            })
-        }) && ir.phi_uses.get(&v).is_none_or(|ps| {
-            ps.iter().all(|&(pb, _)| all_lifted_blocks.contains(&pb))
-        });
-        if only_dead {
-            dead_sites.insert(site, 0);
-            // For `v_writelane_b32` chain (`14 -> 13 -> 12`) or `v_mbcnt_hi -> v_mbcnt_lo`, follow inputs!
-            for &(_, rv) in &inst.reads {
-                work.push(rv);
-            }
-        }
-    }
-}
-
-/// Returns true if every explicit transitive use of `start` is inside `loop_blocks`.
-fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>) -> bool {
-    let mut seen = HashSet::new();
-    let mut work = vec![start];
-    while let Some(v) = work.pop() {
-        if !seen.insert(v) {
-            continue;
-        }
-        if let Some(uses) = ir.inst_uses.get(&v) {
-            for &u in uses {
-                if loop_blocks.contains(&u.0) {
-                    continue;
-                }
-                let ui = ir.inst(u);
-                if !ui
-                    .reads
-                    .iter()
-                    .any(|&(reg, rv)| rv == v && is_explicit_read(ui, reg))
-                {
-                    continue;
-                }
-                if ui.name() == "v_mov_b32"
-                    && let Some(w) = primary_write(ui)
-                {
-                    work.push(w);
-                } else {
-                    return false;
-                }
-            }
-        }
-        if let Some(puses) = ir.phi_uses.get(&v) {
-            for &(pb, _) in puses {
-                if !loop_blocks.contains(&pb) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -7792,68 +7310,6 @@ impl<'a> Lower<'a> {
                     })
                     .collect()
             }
-            AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
-                let z = self.s.m.i32(0);
-                vec![z, z, z]
-            }
-            AttrKind::SynthTriVertex(idx) => {
-                // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
-                // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
-                // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
-                let (dir_op, ff_op) = if candidate {
-                    (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
-                } else {
-                    (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
-                };
-                let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
-                let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
-                let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
-                let ff = self.s.ray_query_state_i1(c, rq, ff_op);
-
-                let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
-                let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
-                let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
-                let xy = self.s.m.bin(c, Bin::Add, xx, yy);
-                let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
-                let eps = self.s.m.f32(1e-12f32.to_bits());
-                let k_one = self.s.m.f32(1.0f32.to_bits());
-                let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
-                let k_zero = self.s.m.f32(0.0f32.to_bits());
-                let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
-                let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
-                let inv_len = self.unary(25, safe_len_sq);
-                let flip = self.s.m.select(c, ff, k_neg1, k_one);
-                let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
-                let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
-                let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
-                let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
-
-                let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
-                let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
-                let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
-                let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
-                let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
-                let b = self.s.m.bin(c, Bin::Mul, nxy, a);
-
-                let (vx, vy, vz) = if idx == 1 {
-                    let nx2 = self.s.m.bin(c, Bin::Mul, nx, nx);
-                    let snx2 = self.s.m.bin(c, Bin::Mul, s, nx2);
-                    let snx2a = self.s.m.bin(c, Bin::Mul, snx2, a);
-                    let x = self.s.m.bin(c, Bin::Add, k_one, snx2a);
-                    let y = self.s.m.bin(c, Bin::Mul, s, b);
-                    let snx = self.s.m.bin(c, Bin::Mul, s, nx);
-                    let z = self.s.m.bin(c, Bin::Sub, k_zero, snx);
-                    (x, y, z)
-                } else {
-                    let ny2 = self.s.m.bin(c, Bin::Mul, ny, ny);
-                    let ny2a = self.s.m.bin(c, Bin::Mul, ny2, a);
-                    let y = self.s.m.bin(c, Bin::Add, s, ny2a);
-                    let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
-                    (b, y, z)
-                };
-                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
-            }
         }
     }
 
@@ -7867,22 +7323,6 @@ impl<'a> Lower<'a> {
         };
         let guard = self.guard(b, i)?;
 
-        // Handle query-independent constant attributes directly without branching.
-        match al.kind {
-            AttrKind::ConstU32(k) => {
-                let v = self.s.m.i32(k);
-                self.write(inst, Reg::V(reg), v, guard);
-                return Ok(());
-            }
-            AttrKind::SynthTriVertex(0) => {
-                let z = self.s.m.i32(0);
-                for comp in 0..3u8 {
-                    self.write(inst, Reg::V(reg + u8::from(comp)), z, guard);
-                }
-                return Ok(());
-            }
-            _ => {}
-        }
 
         match al.source {
             AttrSource::Single(qidx) => {
@@ -7907,7 +7347,6 @@ impl<'a> Lower<'a> {
                     .any(|x| x.is_none());
                 let word_count = match al.kind {
                     AttrKind::ObjToWorldRow(_) => 4,
-                    AttrKind::SynthTriVertex(_) => 3,
                     _ => 1,
                 };
                 let zero = self.s.m.i32(0);

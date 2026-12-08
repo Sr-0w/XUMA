@@ -135,6 +135,29 @@ impl Bools {
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
+    /// The function that is `atom` alone, if the structure made it.
+    pub fn atom_bool(&self, atom: Atom) -> Option<Bool> {
+        let v = *self.ids.get(&atom)?;
+        self.unique.get(&(v, Bool::FALSE, Bool::TRUE)).copied()
+    }
+
+    /// The value `atom` has in every lane where all of `when` hold (each `(b, holds)` as in
+    /// [`Self::meet`]), if one: `when` implies it. `None` when both values are possible, when the
+    /// structure never made `atom` alone, or when the search grows too large to decide.
+    pub fn forced(&self, when: &[(Bool, bool)], atom: Atom) -> Option<bool> {
+        let a = self.atom_bool(atom)?;
+        let with = |holds: bool| {
+            let mut all = when.to_vec();
+            all.push((a, holds));
+            self.meet(&all)
+        };
+        match (with(true), with(false)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);
