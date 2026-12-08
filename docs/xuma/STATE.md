@@ -1,5 +1,33 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08 (night, latest): the baseline's first runs, larp audit, CPU-bound now.** This entry
+comes before the earlier ones, which stay as they were.
+
+* **Reference.** larp-amd 4.6.1 (D3D12, unmodified) runs the boat at 31.1 fps, native 1440p
+  with RT; its CPU prepares a frame in 3.3 ms (`larp-audit.md`).
+* **Baseline defaults** (6e9321a3): RT on, refits on, the title's builder off, lowering
+  NO_DIAG + REGIONS (diagnostics kept under STRICT). Pass B direct mode is not adopted: driver
+  compiles x6.6 (`pass-b.md`).
+* **Fixes, measured:**
+  * pass D's reserve search: 35 -> 5.8 ms a frame (9d558c43);
+  * RT refits only from a source of the same build shape (9416e020). vk261 crashed in the
+    driver's submit with the old check; vk263 ran 14,988 refits clean.
+* **vk262/vk263 at the boat:** about 12.3 fps, 81 ms a frame, CPU 81 ms, GPU 63-65 ms
+  (vk260: 87-90). Whole run: GPU median 79-82 ms.
+* **CPU first.** Slot reads of the draws' tables cost about 36 ms a frame, all on the serial
+  path. Done: translations kept by view-table entry (0684256b), measured by vk264.
+  * Chosen next: descriptor expansion on the GPU from an entry table (`pass-b.md` "Chosen").
+* **GPU.** `gpuprof` at the boat in vk264 (`VKB_LIVE_SHOT` + `shot.gpuprof`).
+* **Pass A** (`pass-a.md`):
+  * PCIe measured: x18 stream, x45 dependent reads (`vk-pcie`).
+  * The title's memory is all CPU read-write, all in GTT. Part 1 (no-CPU memory in VRAM)
+    is dropped.
+  * Aliasing GPU-written images saves about 1.4 GB (census: 2,833 MB of ranges over 1,449 MB of
+    pages).
+  * Then card-side copies of hot GPU-read buffers as a bounded cache (larp: 50 -> 4.5 ms and
+    71 -> 12 ms).
+* **Rules:** CLAUDE.md and AGENTS.md consolidated (b00abd13, 882430d9).
+
 **2026-12-08 (evening, latest): full hardware RT, then the official baseline, then pass A.**
 This entry comes before the earlier ones, which stay as they were.
 * **Order** (lead, PLAN.md "Order now"): finish full hardware RT and turn the title's BVH
