@@ -453,6 +453,11 @@ struct Lower<'a> {
     /// view is read through by address ([`Lower::direct_memory`]); [`Lower::handle`] gives it for
     /// the rest of the instruction, as `root_copy` for a root view.
     by_address: Option<V>,
+    /// Pass B: the buffer view each descriptor source decodes to ([`Self::direct_view`]), with
+    /// the block it was decoded in: reused for later accesses through the same source in that
+    /// block, as the console's program loads a descriptor once into scalar registers and uses
+    /// it for every instruction after.
+    direct_views: HashMap<String, (usize, DirectView)>,
     /// Pass B item 2: [`Lower::memory`] gives the globally coherent title root (a buffer view the
     /// program reads back after other threads wrote it: `coherent`).
     coherent_by_address: bool,
@@ -2250,6 +2255,7 @@ impl<'a> Lower<'a> {
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
             rq_handles: HashMap::new(),
+            direct_views: HashMap::new(),
             parity: None,
             parity_in: HashMap::new(),
             parity_out: HashMap::new(),
@@ -9738,6 +9744,24 @@ impl<'a> Lower<'a> {
     /// A view whose address is 0 has no bytes. None without direct descriptors and for a
     /// descriptor in no heap slot. Stays in the current block.
     fn direct_view(&mut self, src: &Source) -> Result<Option<DirectView>, Why> {
+        if !super::shader::direct_desc() {
+            return Ok(None);
+        }
+        let key = format!("{src:?}");
+        if let Some(&(block, view)) = self.direct_views.get(&key)
+            && block == self.cur
+        {
+            return Ok(Some(view));
+        }
+        let view = self.decode_direct_view(src)?;
+        if let Some(v) = view {
+            self.direct_views.insert(key, (self.cur, v));
+        }
+        Ok(view)
+    }
+
+    /// [`Self::direct_view`]'s decoding, in the current block.
+    fn decode_direct_view(&mut self, src: &Source) -> Result<Option<DirectView>, Why> {
         use super::shader::{SLOT_STRIDES, VIEW_ADDRESSES, VIEW_ENTRIES, VIEW_SHAPE_ROWS, VIEW_SHAPES, VIEW_SIZES, VIEW_TAG_WORD, VIEWS_AT};
         let Some((tag, w0, w1)) = self.source_record(src)? else {
             return Ok(None);
