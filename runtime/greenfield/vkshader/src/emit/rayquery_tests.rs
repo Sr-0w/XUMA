@@ -285,6 +285,7 @@ fn ray_query_program_with(positions: bool) -> HostShader {
             tlas_srvs: vec![(SLOT_TLAS_BASE, 1, 0)],
             found: [1, 0],
             lifted: [1, 0],
+            heuristic: 0,
             why: None,
         },
     }
@@ -473,6 +474,7 @@ fn the_store_containers_lift_their_ray_queries() {
     lower::TEST_HOST_WAVE.set(Some(64));
     let (mut programs, mut whole, mut partly, mut none) = (0, 0, 0, 0);
     let mut loops = (0u32, 0u32);
+    let mut heuristic_loops = 0u32;
     let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
     let mut invalid: Vec<String> = vec![];
     let mut reasons: std::collections::BTreeMap<String, u32> = Default::default();
@@ -514,6 +516,7 @@ fn the_store_containers_lift_their_ray_queries() {
         let rq = &hs.ray_queries;
         loops.0 += rq.lifted();
         loops.1 += rq.found();
+        heuristic_loops += u32::from(rq.heuristic);
         eprintln!("{name}: lifted {} of {} {:?}", rq.lifted(), rq.found(), rq.why);
         match (rq.lifted(), rq.found()) {
             (0, _) => none += 1,
@@ -526,6 +529,6 @@ fn the_store_containers_lift_their_ray_queries() {
         }
     }
     eprintln!("g2smt queries, cache hits, unsat, sat, other: {:?}", super::lower::g2smt_stats());
-    eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; loops lifted {} of {}; validator {}; {reasons:#?}", loops.0, loops.1, if validator.is_some() { "loaded" } else { "absent" });
+    eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; loops lifted {} of {} ({} proven, {heuristic_loops} heuristic); validator {}; {reasons:#?}", loops.0, loops.1, loops.0 - heuristic_loops, if validator.is_some() { "loaded" } else { "absent" });
     assert!(invalid.is_empty(), "lifted programs that do not validate: {invalid:#?}");
 }

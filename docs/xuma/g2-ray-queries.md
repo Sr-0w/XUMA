@@ -430,3 +430,33 @@ validated.**
 * 7,816 formulas, 7,280 unsat.
 
 **Tried and removed: z3 on the closure's own meets.** 26,260 formulas on 3592426e, no loop more.
+
+## Pragmatic mode (lead 2026-12-08): 376 of 407
+
+The lead's change of strategy: full hardware RT first, then fidelity, then performance, with
+formal proof no longer a blocker.
+* `XUMA_RT_LIFT` sets the mode: `pragmatic` by default, `proven` for validation.
+* In the pragmatic mode, a proof that fails turns its substitution into a heuristic one, with
+  its reason. This covers the five proof steps: unclassified live-outs given 0, a committed
+  pointer used past its status, the callback's bindings, dropped loads, the quantisation header.
+* Everything built since C10 stays and decides what is proven: the proofs, z3 (`XUMA_G2_SMT`),
+  chains, merges, the spill rule.
+
+**Census (default, pragmatic): 376 of 407 loops lifted.**
+* 64 proven, 312 heuristic;
+* 56 programs whole, 8 partly, none left on the software path;
+* every lifted program validated; vkshader passes.
+
+**Left (31 loops), structural:**
+* a lane mask a lifted query's loop made, read after it (lowering; 3 programs);
+* walk lane-mask joins and lane bits the callback reads, which the analysis cannot bind
+  (5 programs);
+* the single-BVH templates (`orphan inner/unpaired`).
+
+### Validation debt
+
+What the pragmatic mode lifts without a proof, to come back to:
+* each heuristic query's reasons (`HWRT-SKIP`-style lines in WHY mode, `Query::heuristic`);
+* the in-game measure of their consequences: XUMA_RT_PARITY with the taint generalised to every
+  unproven value (next step), on the boat route and on more scenes when saves are available;
+* the z3 PoC and the proven mode, to turn heuristic queries into proven ones over time.

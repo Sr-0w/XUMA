@@ -256,6 +256,16 @@ pub fn rt_spill_exception() -> bool {
     *ON.get_or_init(|| std::env::var("XUMA_RT_SPILL_EXCEPTION").is_ok_and(|v| v == "1"))
 }
 
+/// G2's lift mode (lead 2026-12-08, CONTRACTS.md C10): `XUMA_RT_LIFT=proven` lifts a walk only
+/// when every value it substitutes is proven unobservable (the formal validation mode); by
+/// default (`pragmatic`) a proof that does not succeed no longer refuses the walk: the
+/// substitution is lifted as heuristic, recorded with its reason (`Query::heuristic`), and
+/// XUMA_RT_PARITY measures its observable consequences in the game.
+pub fn rt_lift_proven() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_RT_LIFT").is_ok_and(|v| v == "proven"))
+}
+
 /// `XUMA_RT_PARITY=1`: the lifted loops keep their walks and are compared with their queries.
 pub fn rt_parity() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

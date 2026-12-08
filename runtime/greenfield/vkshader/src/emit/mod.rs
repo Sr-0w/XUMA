@@ -371,6 +371,9 @@ pub struct RayQueries {
     pub found: [u16; 2],
     /// Of those, lifted to `RayQuery` (the others keep the software walk).
     pub lifted: [u16; 2],
+    /// Of those, lifted with a heuristic substitution (a proof that did not succeed, the
+    /// pragmatic mode, C10); the rest are proven.
+    pub heuristic: u16,
     /// Why the first loop not lifted was not (short).
     pub why: Option<String>,
 }
@@ -588,6 +591,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
         out.extend_from_slice(b"XUMA_RT_PARITY=1");
     }
     // (XUMA_RT_SPILL_EXCEPTION: likewise only when set)
+    // (the lift mode: always, so a pragmatic and a proven translation never share an entry)
+    out.extend_from_slice(if shader::rt_lift_proven() { b"XUMA_RT_LIFT=proven" } else { b"XUMA_RT_LIFT=pragmatic" });
     if shader::rt_spill_exception() {
         out.extend_from_slice(b"XUMA_RT_SPILL_EXCEPTION=1");
     }

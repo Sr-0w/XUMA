@@ -275,6 +275,11 @@ pub(super) struct RqInputs {
 /// One lifted BVH traversal loop.
 #[derive(Debug, Clone)]
 pub(super) struct Query {
+    /// The substitutions lifted without a proof (pragmatic mode), with their reasons: empty for
+    /// a proven query.
+    pub heuristic: Vec<String>,
+    /// The values those substitutions give (followed by XUMA_RT_PARITY's taint).
+    pub unproven: Vec<Value>,
     /// Loop header IR block `H`.
     pub header: usize,
     /// Loop latch IR block `T` (unique predecessor of `exit` inside the loop
@@ -372,6 +377,7 @@ impl Plan {
             tlas_srvs: Vec::new(),
             found: self.found,
             lifted: self.lifted,
+            heuristic: u16::try_from(self.query_list.iter().filter(|q| !q.heuristic.is_empty()).count()).unwrap_or(u16::MAX),
             why: self.first_skip.clone(),
         }
     }
@@ -1182,6 +1188,8 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
             }),
             accumulators: fin.accumulators,
             live_outs: fin.live_outs,
+            heuristic: fin.heuristic,
+            unproven: fin.unproven,
         };
 
         if why {
@@ -1289,6 +1297,10 @@ struct FinalizedCandidate {
     dead_sites: Vec<(Site, u32)>,
     committed_inst_vals: HashSet<Value>,
     committed_tri_vals: HashSet<Value>,
+    /// The proofs that did not succeed, lifted anyway in the pragmatic mode (their reasons).
+    heuristic: Vec<String>,
+    /// The values given without a proof (for XUMA_RT_PARITY's taint).
+    unproven: Vec<Value>,
 }
 
 /// Steps 1..7: Structurally analyzes a single Template A (`image_bvh64_intersect_ray`)
@@ -1878,6 +1890,11 @@ fn finalize_candidate(
 ) -> Result<FinalizedCandidate, String> {
     let p = parts.p;
     let st = parts.st;
+    // A proof that does not succeed: a refusal in the proven mode, a heuristic substitution
+    // otherwise (lead 2026-12-08, C10).
+    let mut heuristic: Vec<String> = Vec::new();
+    let mut unproven_vals: Vec<Value> = Vec::new();
+    let pragmatic = !super::super::shader::rt_lift_proven();
 
     // 8. Identify EVERY genuinely live-out SSA value defined in `loop_blocks` and
     //    used outside `loop_blocks`, and verify every single one is accounted for!
@@ -1976,7 +1993,12 @@ fn finalize_candidate(
                 (_, Some(&(b, pi))) => format!("phi B{b}:{pi} {:?}", p.blocks[b].phis[pi].reg),
                 _ => "?".to_owned(),
             };
-            return Err(format!("unrecognized live-out value {v:?} ({def}) that the program observes: {e}"));
+            let why = format!("unrecognized live-out value {v:?} ({def}) that the program observes: {e}");
+            if !pragmatic {
+                return Err(why);
+            }
+            heuristic.push(why);
+            unproven_vals.push(v);
         }
     }
 
@@ -2020,7 +2042,12 @@ fn finalize_candidate(
             }
         }
         if let Err(e) = proof {
-            return Err(format!("committed node pointer {v:?} used past the walk beyond its hit status: {e}"));
+            let why = format!("committed node pointer {v:?} used past the walk beyond its hit status: {e}");
+            if !pragmatic {
+                return Err(why);
+            }
+            heuristic.push(why);
+            unproven_vals.extend(group.iter().copied());
         }
     }
 
@@ -2077,7 +2104,11 @@ fn finalize_candidate(
                     (_, Some(&(b, pi))) => format!("phi B{b} {:?}", p.blocks[b].phis[pi].reg),
                     _ => "?".to_owned(),
                 };
-                return Err(format!("{what} {v:?} ({def}) given a value the callback observes: {e}"));
+                let why = format!("{what} {v:?} ({def}) given a value the callback observes: {e}");
+                if !pragmatic {
+                    return Err(why);
+                }
+                heuristic.push(why);
             }
         }
     }
@@ -2092,7 +2123,13 @@ fn finalize_candidate(
         .collect();
     if !headers.is_empty() {
         let skip: HashSet<usize> = cand.loop_blocks.iter().chain(other_skipped).copied().collect();
-        super::rq_vertices::header_unread(p, ir, st, &headers, &skip).map_err(|e| format!("the structure's quantisation header: {e}"))?;
+        if let Err(e) = super::rq_vertices::header_unread(p, ir, st, &headers, &skip) {
+            let why = format!("the structure's quantisation header: {e}");
+            if !pragmatic {
+                return Err(why);
+            }
+            heuristic.push(why);
+        }
     }
 
     // 14. The loads the lift drops (a bottom level's base through a node pointer it gives as
@@ -2103,7 +2140,11 @@ fn finalize_candidate(
                 continue;
             }
             if let Err(e) = observed_past(p, w, cand.loop_blocks.contains(&site.0), &replaced, Tests::None) {
-                return Err(format!("a load the lift drops at B{}:{} is read: {e}", site.0, site.1));
+                let why = format!("a load the lift drops at B{}:{} is read: {e}", site.0, site.1);
+                if !pragmatic {
+                    return Err(why);
+                }
+                heuristic.push(why);
             }
         }
     }
@@ -2116,6 +2157,8 @@ fn finalize_candidate(
         dead_sites,
         committed_inst_vals,
         committed_tri_vals,
+        heuristic,
+        unproven: unproven_vals,
     })
 }
 

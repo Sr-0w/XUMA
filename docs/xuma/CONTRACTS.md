@@ -394,6 +394,21 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
 
 ## C10. Hardware ray-query lift: every substituted value proven (lead, 2026-12-07 night)
 
+**Revised 2026-12-08 (lead): two modes.**
+* `pragmatic`, the default and the game's: a proof that does not succeed no longer refuses the
+  walk. The substitution is lifted as heuristic, its reason recorded (`Query::heuristic`), and
+  its consequences measured in the game by XUMA_RT_PARITY (the taint of its values at observable
+  uses).
+* `proven` (`XUMA_RT_LIFT=proven`): the rule below, unchanged, kept to validate and correct.
+* Both modes:
+  * a structural refusal (a template the lift does not recognise, a lowering it cannot write)
+    is still a refusal, never a silent fallback;
+  * an incompatibility found in the game is fixed at its source;
+  * no exception for a shader or a title, no synthetic vertices where the real ones exist;
+  * the memory, synchronisation and stability contracts are untouched.
+* The translator's fingerprint carries the mode.
+* Validation debt: g2-ray-queries.md "Validation debt".
+
 Owner: vkshader `emit/rayquery.rs` (analysis, `finalize_candidate`) and its emission
 (`emit_ray_query`, `emit_rq_attr_load`). A traversal loop is replaced by a ray query only if every
 value the replaced code would have produced, and that the rest of the program can observe, is
