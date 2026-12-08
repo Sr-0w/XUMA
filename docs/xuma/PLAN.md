@@ -1,12 +1,14 @@
-# XUMA plan: passes A to H (lead, 2026-12-04, permanent)
+# XUMA plan: passes A to H and the order of work
 
-Final goal: 30 fps stable in real gameplay, native 2560x1440, Xbox Series X profile, ray tracing
-on, STRICT Native Only, no frame generation, no architectural or graphical compromise, on the
-RX 7800 XT. Not done until reached and validated by reproducible measurements.
-
-Passes A to G build a complete, coherent, faithful and stable architecture. Pass H optimises it.
-Do not optimise components that a later pass will still change. Do not chase side
-investigations unless they block the architecture or compromise its integrity.
+* **Goal.** At least 30 fps stable in real gameplay (P95/P99 too), native 2560x1440, Xbox
+  Series X profile, hardware RT, no upscaling, no frame generation, STRICT Native Only, on this
+  machine. It is a floor, not a ceiling. Not done until reproducible measurements show it.
+  Principles and method: the repository's `CLAUDE.md`.
+* **The passes A-H are a map of the work, not a fixed sequence.**
+  * "Order now" (below) is the working roadmap. It is re-evaluated from measurements, and
+    re-ordered whenever a result shows where the real bottleneck is.
+  * A structural gain is taken when it is found, whichever pass it belongs to.
+  * Work that a planned redesign will replace soon is not polished first.
 
 ## Order now (lead, 2026-12-08)
 
