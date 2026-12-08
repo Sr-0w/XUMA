@@ -279,3 +279,42 @@ Four parts, in order of gain against risk, each measured on its own:
 
 Acceptance for each part: the same pictures; 0 rule-32 errors; GPU time per frame measured
 at the boat against the baseline; VRAM within the budget.
+
+## Revised design after the larp audit (2026-12-08): card-side copies, not migrations
+
+* **What larp measured** (`crates/larp-gpu/src/shadow.rs`, read for ideas). With title buffers
+  read by the card in the PC's memory:
+  * the BVH skinning list took **50.5 ms** a frame, and **4.5 ms** with them in the card's;
+  * the walks' page directory cost **71 ms**, against **12 ms**;
+  * one skinning dispatch of a single group took 1.8 ms: 170 dependent loads over the bus.
+
+  So larp keeps, for every title buffer of 1 MiB or more (up to 1 GB) and for the title
+  allocator's windows (up to 4 GB), a copy in the card's memory. The CPU side stays the title's
+  memory, and the changed ranges go up before each submission.
+* **Why our earlier homes failed.** They migrated pages: the CPU view was parked and a CPU fault
+  brought the page back. Parking, faults and kernel pins cost more than the PCIe time saved. The
+  PCIe cost was underestimated then (bandwidth, not dependent-read latency: x45, measured
+  today).
+* **The design: a card-side copy as a ledger-derived resource.** The title's page in RAM stays
+  the one authority (CPU views at the title's addresses, untouched). For a page in the class
+  below, the ledger owns a derived copy in VRAM with its generation, like a texture copy:
+  * **the card reads the copy.** The page's GPU binding at the title's address is pointed at the
+    copy (umem's sparse binds), so every shader and every alias reads VRAM, with no translator
+    change;
+  * **CPU writes are tracked** (umem's write watch and guards), and the changed pages are copied
+    up on the queue, in order, before the next submission that may read them (a stream-ordered
+    transaction);
+  * **the class:** pages the card reads and does not write. A page any GPU write can reach
+    (a storage view, a copy destination, an RT build destination) keeps today's binding (GTT)
+    until a write-back path exists, which needs no new mechanism: the same ordered copy, the
+    other way;
+  * **the budget:** copies are a class of the VRAM budget (priority below targets), largest and
+    most-read first. Under pressure a copy goes and the binding points back at the RAM page,
+    never a silent stale read.
+* **Measure first** (the next runs):
+  * the census of title memory by attributes and CPU access (added today);
+  * the card's reads per page (`BOXON_PAGE_USAGE`);
+  * the bytes the CPU writes per frame into GPU-read pages (write-watch counts).
+
+  Then the first slice: the big read-only title buffers (vertex, index, constant pools),
+  measured with `gpuprof` at the boat.
