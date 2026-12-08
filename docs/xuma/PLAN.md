@@ -20,7 +20,13 @@ investigations unless they block the architecture or compromise its integrity.
    * made the default; the obsolete paths and transition switches deleted (only diagnostic,
      A/B and user-profile options kept);
    * confirmed by a STRICT Native Only run with the default configuration.
-3. **Pass A reopened, before pass H** (below). Shaders and the backend are not optimised
+3. **Pass A reopened, before pass H** (below). **No rebase on larp (lead, 2026-12-08)**: XUMA
+   stays Vulkan and STRICT. The best of larp-amd and larp City is ported where it is generic:
+   * candidates: memory placement, descriptor path, copy batching, heap-table caches, list
+     reuse, buffer placement;
+   * never their hash-chosen replacement shaders, title-address hooks, skipped draws or
+     title-specific exceptions;
+   * their per-component costs at the boat are compared with ours to locate the gap. Shaders and the backend are not optimised
    massively before a possible memory-locality bottleneck is resolved.
 4. Then passes C, D, F, G and H as below.
 
