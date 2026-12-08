@@ -379,3 +379,43 @@ another value. Mechanism:
 The taint over-approximates: zero means no observable consequence. Validated on the store
 (58 lifted programs with the instrumentation, every one DXIL-valid). The in-game measurement
 waits for runs.
+
+## SMT PoC (lead 2026-12-08): z3 refutes lane meets the BDD keeps
+
+**Why.** The structure's BDD treats every compare result as an independent variable. The
+program's compares are correlated: the same values compared again, in another way, after
+another walk. Many refusals come from meets that cannot happen.
+
+**What (`emit/g2smt.rs`, `XUMA_G2_SMT=1`, offline, off by default).** Where `observed_past` finds
+a walk value at an observable read, the meet the BDD keeps is written in SMT-LIB and given to
+z3. Only `unsat` drops it; `sat`, `unknown`, a timeout or a failure keep it, so a refusal stays a
+refusal. The encoding:
+* Each atom is the compare that defines it:
+  * `v_cmp`, `v_cmpx`, `s_cmp` on 32-bit integers, signed and unsigned;
+  * `v_cmp_*_f32` in IEEE single precision, ordered and unordered forms. A subnormal operand
+    gives a free boolean, since the denormal mode is not modelled.
+* Integer arithmetic is exact: moves, add, sub, and, or, xor, shifts, `bfe`, multiplications,
+  and `v_cndmask_b32` by the lane's bit of its mask.
+* Everything else is a free variable named by its SSA value: joins (so no loop is unrolled and
+  no proof is bounded by an iteration count), float arithmetic, cross-lane operations, operands
+  with modifiers, values past a depth limit. One name per SSA value keeps two reads of one value
+  equal, the BDD's own assumption.
+* BDD nodes, terms and compares are shared definitions (`define-fun`), so formulas stay at a few
+  hundred definitions.
+* Results are cached on disk by the formula's hash.
+* The timeout is 5 s per formula.
+
+**Census: 62 of 407 with it (56 without), 17 programs whole (15), every lifted program
+validated.**
+* 9,864 formulas: 9,374 unsat, 490 sat, 0 unknown or timed out.
+* Gains: aeb93e08 0 to 3 of 3; 881646f6 3 to 4 of 4; b1e1f8b5 2 to 3 of 4; 3592426e 0 to 1
+  of 8 (the costliest RT program of the boat scene, g2-priorities.md).
+* First full run 456 s on a cold cache.
+
+**Not yet before an integration.**
+* Only observable reads ask z3. The meets inside the closure (each value's lanes) still use the
+  BDD alone, which keeps more lanes than z3 would.
+* The cache key is a 64-bit hash with the formula's length. An integration needs a
+  collision-free key: the formula itself, or a 256-bit hash.
+* z3 is an external process. An integration needs it shipped, or the proofs moved to the
+  offline bake.

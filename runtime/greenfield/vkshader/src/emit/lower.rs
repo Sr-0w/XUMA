@@ -36,6 +36,15 @@ mod rt_parity;
 /// G2 step 3: the proofs behind the triangle vertices a lifted query gives (position fetch).
 #[path = "rq_vertices.rs"]
 mod rq_vertices;
+/// G2 PoC: z3 refutes lane meets the BDD keeps (`XUMA_G2_SMT=1`, offline).
+#[path = "g2smt.rs"]
+mod g2smt;
+
+/// The z3 PoC's counters: queries, cache hits, unsat, sat, unknown or failed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn g2smt_stats() -> [u64; 5] {
+    g2smt::STATS.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// Threads past a `DispatchX` thread count (`USER_DISPATCH_THREADS_X`), a
 /// child module so it shares the emitter's state (after fork pull request

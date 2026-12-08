@@ -525,6 +525,7 @@ fn the_store_containers_lift_their_ray_queries() {
             *reasons.entry(why.chars().take(80).collect()).or_default() += 1;
         }
     }
+    eprintln!("g2smt queries, cache hits, unsat, sat, other: {:?}", super::lower::g2smt_stats());
     eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; loops lifted {} of {}; validator {}; {reasons:#?}", loops.0, loops.1, if validator.is_some() { "loaded" } else { "absent" });
     assert!(invalid.is_empty(), "lifted programs that do not validate: {invalid:#?}");
 }

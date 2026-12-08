@@ -5623,8 +5623,16 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                     }
                 }
                 if observable(inst) {
-                    // Observable only where the lanes that run it can hold the walk's value.
-                    if reads.iter().any(|(_, l)| meets(l, &lanes_here)) {
+                    // Observable only where the lanes that run it can hold the walk's value (with
+                    // XUMA_G2_SMT, a meet the BDD keeps is asked of z3 too: unsat drops it).
+                    let observed = |l: &Lanes| {
+                        l.iter().any(|c| {
+                            let mut all = c.clone();
+                            all.extend_from_slice(&lanes_here);
+                            st.bools.meet(&all) && !(super::g2smt::enabled() && super::g2smt::refutes(p, st, &all))
+                        })
+                    };
+                    if reads.iter().any(|(_, l)| observed(l)) {
                         if why_enabled() {
                             let show = |c: &[(Bool, bool)]| c.iter().map(|&(b, h)| format!("{}{:?}", if h { "" } else { "!" }, st.bools.support(b))).collect::<Vec<_>>().join(" & ");
                             for (v, l) in &reads {
