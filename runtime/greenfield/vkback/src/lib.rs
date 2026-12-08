@@ -202,6 +202,8 @@ pub(crate) struct Img {
     /// get images of those levels only (`TextureInfo::base_level`, `held_from`), as boxon-gpu-vk's host
     /// copies (resource.rs `base_level`, `Made::base`). 0 for every other image.
     pub(crate) base: u32,
+    /// Its own number among images made (`imgview::next_epoch`): a handle may come back, an epoch never.
+    pub(crate) epoch: u64,
 }
 
 impl Img {
@@ -370,6 +372,8 @@ pub struct VulkanBackend {
     sampler_cache: HashMap<[u32; 13], vk::Sampler>,
     sampler_epoch: u64,
     img_blobs: HashMap<(u32, u64), Blob>,
+    /// Texture views' translations by view-table entry (`TexEntryHit`), SRV and UAV apart.
+    pub(crate) tex_entry_cache: [Vec<Option<crate::imgview::TexEntryHit>>; 2],
     views: HashMap<ViewKey, vk::ImageView>,
     /// The keys of `views` by image: an image's views go with it without a scan of every view
     /// (the scan per destroyed or let-go image was 2.5 % of the renderer in the world, p28).
@@ -900,6 +904,7 @@ impl VulkanBackend {
                 sampler_cache: HashMap::new(),
                 sampler_epoch: 0,
                 img_blobs: HashMap::new(),
+                tex_entry_cache: [Vec::new(), Vec::new()],
                 views: HashMap::new(),
                 views_of: HashMap::new(),
                 nulls: HashMap::new(),
@@ -1321,9 +1326,7 @@ impl VulkanBackend {
 
     /// `pf_count` of `n` events at once.
     pub(crate) fn pf_count_n(&self, k: &'static str, n: u64) {
-        if n > 0 {
-            self.pf_span_n(k, std::time::Duration::ZERO, None, n);
-        }
+        if n > 0 { self.pf_span_n(k, std::time::Duration::ZERO, None, n) }
     }
 
     /// Time from elsewhere (other threads, the GPU, a sum of pieces) under a label: counted in its total,
@@ -2376,7 +2379,7 @@ impl Backend for VulkanBackend {
             if let Some(t) = self.twins.remove(&(id, p)) {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
-                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0 }, views, "depth twin destroyed while descriptors show it");
+                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0, epoch: 0 }, views, "depth twin destroyed while descriptors show it");
                 self.inflight_temps.push((self.serial + 1, vec![t.buf]));
             }
         }

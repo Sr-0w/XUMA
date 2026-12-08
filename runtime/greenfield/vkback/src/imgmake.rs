@@ -141,7 +141,7 @@ impl VulkanBackend {
                 })?;
             }
             let _ = aspect;
-            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base };
+            let img = Img { image, mem, desc: *desc, fmt, bpp, layers, mips, depth: is_depth, base, epoch: crate::imgview::next_epoch() };
             let t0 = crate::tick::Tick::now();
             self.upload(id, &img, key)?;
             self.pf("img:  upload (provider, fill prepare, record)", t0);
@@ -311,7 +311,7 @@ impl VulkanBackend {
             let registration = self.derived_register(umem::derived::Kind::InPlaceImage, &[(address, bytes)], crate::derived::Owner::InPlace(image), false);
             self.in_place.insert(image, (address, bytes, uav, registration));
             // The memory is umem's: never freed with the image (a null memory frees nothing).
-            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base: 0 }))
+            Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base: 0, epoch: crate::imgview::next_epoch() }))
         }
     }
 

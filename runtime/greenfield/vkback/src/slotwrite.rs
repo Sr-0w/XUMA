@@ -888,6 +888,7 @@ impl VulkanBackend {
         resource: u64,
         desc: &[u32; 10],
         known_placed: bool,
+        entry: Option<(u32, u32)>,
     ) -> Option<bool> {
         static WATCH_SH_TEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if resource == 0 || self.watch.is_some() || *WATCH_SH_TEX.get_or_init(|| crate::envc!("VKB_WATCH_SHADER").is_ok()) {
@@ -898,6 +899,17 @@ impl VulkanBackend {
             return None;
         }
         let &img = self.images.get(&resource)?;
+        // The entry's translation, when this record was translated before (into another slot):
+        // only the slot's own writes remain.
+        if let Some((e, generation)) = entry
+            && let Some(Some(hit)) = self.tex_entry_cache[usize::from(!srv)].get(e as usize)
+            && hit.generation == generation
+            && hit.resource == resource
+            && hit.epoch == img.epoch
+        {
+            let hit = *hit;
+            return self.write_texture_slot_bytes(addr, index, srv, resource, hit.image, hit.binding, &hit.blob, hit.min_lod, known_placed);
+        }
         if img.depth && !srv {
             return None;
         }
@@ -924,20 +936,34 @@ impl VulkanBackend {
         let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(srv, desc, img.depth) };
         let key = if srv { Some(key) } else { self.uav_key(key, img.fmt, &img.desc) }?;
         let view = self.view_for(key, img.depth, srv).ok()?;
+        let binding = if srv { 0 } else { 1 };
+        let blob = self.img_blob(binding, view);
+        let min_lod = clamp > orig_mip as f32;
+        if let Some((e, generation)) = entry {
+            let cache = &mut self.tex_entry_cache[usize::from(!srv)];
+            if cache.len() <= e as usize {
+                cache.resize(e as usize + 1, None);
+            }
+            cache[e as usize] = Some(crate::imgview::TexEntryHit { generation, srv, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
+        }
+        self.write_texture_slot_bytes(addr, index, srv, resource, img.image, binding, &blob, min_lod, known_placed)
+    }
 
+    /// A texture view's slot writes, its translation done: the descriptor bytes, the slot's state
+    /// (strides, unordered views, the image it shows, the budget's naming) and its hooks.
+    #[allow(clippy::too_many_arguments)]
+    fn write_texture_slot_bytes(&mut self, addr: u64, index: u32, srv: bool, resource: u64, image: vk::Image, binding: u32, blob: &crate::Blob, min_lod: bool, known_placed: bool) -> Option<bool> {
         let index = self.begin_fast_slot(addr, Some(index))?;
         if self.buffer_slots.remove(index) {
             self.stride_owed = Some(index);
             self.stride_zeros_owed();
         }
-        if clamp > orig_mip as f32 {
+        if min_lod {
             self.min_lod_views += 1;
         }
-        let binding = if srv { 0 } else { 1 };
         self.texback_slot(index, (!srv).then_some(resource));
-        let blob = self.img_blob(binding, view);
-        self.queue_desc(binding, index, &blob);
-        self.show_image(index, Some(img.image));
+        self.queue_desc(binding, index, blob);
+        self.show_image(index, Some(image));
         if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
             self.slot_set(index, Some(resource));
         }
@@ -983,7 +1009,7 @@ impl VulkanBackend {
             }
         };
         let desc: &[u32; 10] = rest[..10].try_into().unwrap();
-        self.write_existing_texture_slot(addr, fast_idx, !unordered, id, desc, alias.is_none())
+        self.write_existing_texture_slot(addr, fast_idx, !unordered, id, desc, alias.is_none(), None)
     }
 
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the

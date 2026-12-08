@@ -84,3 +84,26 @@ impl VulkanBackend {
         Ok(v)
     }
 }
+
+/// The next image epoch (`Img::epoch`).
+pub(crate) fn next_epoch() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A texture view's translation, kept by view-table entry (`VulkanBackend::tex_entry_cache`): the
+/// title makes a view once and copies its record into each draw's table range, so the same entry
+/// and generation are written to many slots a frame. Valid while the entry's generation and the
+/// image (its epoch) are the same.
+#[derive(Clone, Copy)]
+pub(crate) struct TexEntryHit {
+    pub(crate) generation: u32,
+    pub(crate) srv: bool,
+    pub(crate) resource: u64,
+    pub(crate) epoch: u64,
+    pub(crate) image: vk::Image,
+    pub(crate) binding: u32,
+    pub(crate) blob: crate::Blob,
+    pub(crate) min_lod: bool,
+}
+

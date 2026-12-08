@@ -308,6 +308,12 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
     })
 }
 
+/// The view-table entry and generation a slot's words name (kind 0), for the entry cache.
+#[inline]
+fn table_entry(words: [u32; 3]) -> Option<(u32, u32)> {
+    (words[0] == frame::views::VIEW_TAG && words[2] >> 30 == 0).then_some((words[1], words[2]))
+}
+
 fn has_duplicates_or_deduped(slots: &[SlotRead]) -> bool {
     let mut seen = crate::fx::HashSet::with_capacity_and_hasher(slots.len(), Default::default());
     for r in slots {
@@ -773,7 +779,7 @@ impl Live {
                                     }
                                 }
                                 MissAct::ResTex(srv, resource, desc) => {
-                                    if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fidx, srv, resource, &desc, false) {
+                                    if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fidx, srv, resource, &desc, false, table_entry(r.words)) {
                                         if cache {
                                             self.slot_cache.insert_at(r.addr, fidx, r.words);
                                         } else {
@@ -942,7 +948,7 @@ impl Live {
                         if resource != 0 {
                             self.obj(resource, seq);
                         }
-                        if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fast_idx, srv, resource, &desc, false) {
+                        if let Some(cache) = self.be.write_existing_texture_slot(r.addr, fast_idx, srv, resource, &desc, false, table_entry(r.words)) {
                             if cache {
                                 self.slot_cache.insert_at(r.addr, fast_idx, r.words);
                             } else {
