@@ -105,6 +105,16 @@ fn tlas_of(meta: &serde_json::Value) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
+/// Pass E: the traversal loops a translation keeps on the software walk (`ray_queries.found`
+/// beyond `ray_queries.lifted`, both kinds). With `BOXON_HW_RT=1` every loop is lifted to a ray
+/// query: one left on the software walk would read console structures nobody writes (the title's
+/// builder is not called), so it is a rule-32 error, never a silent fallback.
+fn software_loops(meta: &serde_json::Value) -> u64 {
+    let q = &meta["ray_queries"];
+    let sum = |k: &str| q[k].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).sum::<u64>();
+    sum("found").saturating_sub(sum("lifted"))
+}
+
 /// Push block base (words) of a console stage.
 pub fn push_base_of(stage: &str) -> u32 {
     if stage == "pixel" || stage == "PS" { 32 } else { 0 }
@@ -244,6 +254,10 @@ pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, Strin
 pub(crate) fn parse(stage: &str, meta: &[u8]) -> Result<Translated, String> {
     let meta: serde_json::Value = serde_json::from_slice(meta).map_err(|e| format!("meta: {e}"))?;
     let (user_dwords, roots) = interface(&meta)?;
+    let software = software_loops(&meta);
+    if software > 0 && umem::hw_rt_requested() {
+        umem::loud::fail("hardware RT: a translation keeps traversal loops on the software walk (no software fallback: its rays would read console structures nobody writes)", || format!("vkback: {stage} translation, {software} software loops, ray_queries {}", meta["ray_queries"]));
+    }
     let word = |u: &serde_json::Value, i: usize| u[i].as_u64().map(|v| v as u32).ok_or_else(|| format!("meta: user_data entry {u} is not four numbers"));
     let user_words = meta["user_data"]
         .as_array()

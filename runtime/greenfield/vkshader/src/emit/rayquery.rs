@@ -1193,6 +1193,11 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
             heuristic: fin.heuristic,
             unproven: fin.unproven,
         };
+        if why {
+            for h in &query.heuristic {
+                eprintln!("HWRT-HEURISTIC Q{qidx} B{}: {h}", query.header);
+            }
+        }
 
         if why {
             let cb_kind = query.callback.as_ref().map(|cb| match &cb.kind {
