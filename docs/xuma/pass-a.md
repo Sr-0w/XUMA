@@ -332,3 +332,23 @@ taken back:
    * priority below targets;
    * evicted at any time by pointing the binding back at the RAM page (slower, never wrong);
    * never past the budget.
+
+### Aliasing GPU-written images: design (2026-12-08)
+
+* **The census** (vk262): 762 GPU-written images with title ranges, 2,833 MB of ranges over
+  1,449 MB of distinct physical pages.
+* **Placement.** Two images may overlap in the arena only if their title ranges share a
+  physical page (umem's ledger, `shown_at`); images that share none never overlap. A new
+  image takes the arena range of an image it shares pages with when the size fits, and is
+  checked against every live image it does not share pages with.
+* **Legality in Vulkan.** An image that takes memory another one wrote must start from
+  `UNDEFINED`, which also resets the driver's compression metadata. The title states this
+  itself, and frame decodes it already (`frame::d3d`):
+  * `ResBarrier::Aliasing { before, after }`;
+  * enhanced texture barriers whose layout before is `UNDEFINED` (a discard).
+
+  At those, the image of `after` (or of the discarded texture) gets an `UNDEFINED -> GENERAL`
+  barrier in the list, in order. An aliased image used without such a statement is a rule-32
+  error (the title reading undefined contents, said aloud).
+* **Fidelity.** The same as the console's: there too the title's aliased targets hold what the
+  last writer left, and the title discards before use.
