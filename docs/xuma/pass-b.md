@@ -451,3 +451,32 @@ For the design: these two sites are buffer views (typed, and raw). The raw ones 
 - a shape changes only by streaming;
 - an entry is released when no record names it any more: the C4 release rule, with the generations of the kept view table;
 - the buffer views (sites 1 and 2) need no image: typed views get a shape row per (format, stride), as item 2 gives raw and structured ones.
+
+## Direct mode: code size and driver compiles (2026-12-08)
+
+**Size.** Measured on compute 3e0536ff and 40a32233, the stretch where vk253 and vk257's bakes
+slowed down. Their DXIL is 990 KB in direct mode against 289 KB on the slot path (3.4x); their
+SPIR-V 3.7 MB against 0.99 MB.
+
+**Where it comes from.** Each access to a heap view carries the whole decoder:
+* the slot record read from title memory;
+* the three kinds (view-table entry, constant buffer view, placed view) computed together and
+  chosen by selects, with four table reads;
+* the bounds and window checks.
+
+3e0536ff decodes 523 times, for 295 distinct descriptor sources. Reusing a decode wherever its
+block dominates the access would save at most 44%. The per-block cache (2163ec0c) saves nothing:
+each direct access splits the output block, so no two decodes share a block.
+
+**Driver cost.** Baking 400 such compute pipelines alone (`vk-store bake-pipelines --from 51600
+--limit 400`) took 1,666 s of compiles, 4.2 s each on average; 25 of them took 20 s or more,
+49 s on average. The 2,734 compute pipelines are about 15-30 min of the bake on 14 threads: slow
+but feasible. vk253's crawl was the machine's other work; vk257 was stopped too early.
+
+**What would remove it.** One record kind on the host, so that the shader does one table read
+and no selection, and the decode is done once per descriptor source:
+* every slot a view-table entry; or
+* the constant buffer views and placed views given entries as well.
+
+This is a design question for item 3 (placed views), which comes next. vk258 measures the
+GPU and CPU cost of the current form first.
