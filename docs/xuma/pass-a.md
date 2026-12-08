@@ -228,3 +228,54 @@ PCIe 4.0; best of 5; GPU timestamps; 256 MiB buffers.
   binds, as page remaps are today). A CPU access is an explicit migration (the page guarded,
   brought back on a fault), never a second live copy. Placement is decided by use class at
   allocation or first use, with hysteresis, so no page ping-pongs between the two memories.
+
+## Proposal: native placement on the ledger (2026-12-08, the lead's green light for a deep redesign)
+
+The measured facts it rests on:
+* **PCIe:** GTT reads cost x18 (streaming) to x45 (dependent reads) against VRAM.
+* **Title memory:** 9.6 GB of it lives in GTT at the boat. All of umem's chunks are host
+  memory imported with `VK_EXT_external_memory_host`, so even "VRAM" chunks are GTT: the
+  report says `chunks VRAM 2294 MB (VRAM 0 ...)`.
+* **Derived copies:** VRAM is at its limit, 13.8 of 14.0 GB, with 11.6 GB of texture copies
+  and GPU-written images. 2.6 GB of it is free but fragmented, its largest range 52 MB.
+* **larp keeps its alias pool small** by packing render targets where the title shares
+  physical pages: 1,645 MiB of addresses became 476 MiB.
+
+Four parts, in order of gain against risk, each measured on its own:
+
+1. **Title memory with no CPU access lives in the card's memory, decided at the commit.**
+   * What: the title commits it with protection `PAGE_NOACCESS`, or with the attributes of
+     memory the CPU never reaches (`GPU_NO_CPU`).
+   * How: umem allocates device-local memory and binds it at the title's GPU addresses with
+     the same sparse binds it uses today. The CPU range stays reserved with no access, as on
+     the console.
+   * Safety: a CPU access is a fault, and a rule-32 error, never a silent copy.
+   * Cost: no copy, no migration, no second identity.
+   * The census added today (`umem title memory by attributes and CPU access`) gives its
+     size.
+2. **GPU-written images alias where the title's pages alias** (the title's render-target
+   pool). The ledger knows each page's physical identity:
+   * two images whose title ranges share physical pages share one piece of the arena;
+   * images whose ranges share none never overlap;
+   * the title's own discard barriers make the sharing legal, as larp found.
+
+   It removes most of the 4.0 GB of GPU-written images.
+3. **The arena by size class** (fragmentation):
+   * small textures (128 KiB or less) in blocks of their own at 4 KiB alignment;
+   * large ones in theirs;
+   * RT heap blocks in theirs, as today.
+
+   With residency priority by class (`VK_EXT_memory_priority`): targets and GPU-written
+   images high, texture copies normal, staging low.
+4. **Hot GPU-read title memory in VRAM by use, not by reaction.**
+   * Scope: pages the CPU writes once and the card then reads every frame (streamed
+     geometry, vertex and index data, constant pools).
+   * Mechanism: an explicit migration at a quiet point, when the page has been CPU-silent
+     for a window. The page is guarded, and a CPU write brings it back (counted).
+   * Hysteresis: a page that came back is not moved again for a long window, so nothing
+     ping-pongs.
+   * This is the part the earlier homes PoC tried. It comes last, and only if parts 1-3
+     leave the GPU bound by GTT reads.
+
+Acceptance for each part: the same pictures; 0 rule-32 errors; GPU time per frame measured
+at the boat against the baseline; VRAM within the budget.
