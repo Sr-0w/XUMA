@@ -63,7 +63,7 @@ a disjunction of conjunctions of the structuriser's conditions.
 
 With it:
 - **Whole-dword loads** (global, buffer, LDS, image loads and samples; not d16, not into LDS, not atomics) overwrite their register like plain VALU writes. Their old destination is no read.
-- **The committed node pointer** is given as `(start & !7) ^ 8` on a hit, which is a triangle node's type, never the start value. Tests of its type bits (a mask within 7) against a constant are cut when their outcome is the same for every triangle type, 0 to 3: the query commits triangles only.
+- **The committed node pointer** is given as `((start & !7) ^ 8) | 16` on a hit (2026-12-08; was `(start & !7) ^ 8`), which is a triangle node's type, never the start value, never 0 nor `INVALID_NODE`: so a chain of walks, one starting from another's committed pointer, still tells a hit from the miss constant it began with. Tests of its type bits (a mask within 7) against a constant are cut when their outcome is the same for every triangle type, 0 to 3: the query commits triangles only.
 
 | Stage | Loops lifted (of 407) |
 |---|---|
@@ -285,3 +285,26 @@ give `N`; it would have to be recomputed or proven invariant.
 
 **Decision.** Stopped; the remaining non-spill refusals come next (bvh64 candidate flags,
 committed node pointers used past the walk, lane masks the callback reads, chained walks).
+
+**Census after the day's fixes (2026-12-08): 54 of 407** (was 23 this morning). Each step is sound
+and checked against the validator and the vkshader suite:
+* loop headers drop only the conditions the loop defines (26);
+* old destinations the callback binds to their real value are no longer proven as 0 (38);
+* a committed pointer's copies at each exit are followed together (46);
+* a join is a copy where it holds the walk's value, refuted and redone if an input turns
+  dependent (54).
+
+**Chains of walks** (built, no loop yet). One walk starting from another's committed pointer is
+handled as follows:
+* the hit encoding above;
+* the starting values of other walks' committed pointers are inputs whatever their active mask.
+  Before this, without an active mask, a dependency into such a walk was dropped silently,
+  which was a latent unsoundness;
+* a value reaching only such a start, and tested against a constant, is followed through that
+  walk's exits;
+* a chained walk's miss is resolved to the chain's first constant (`chain_miss`). Its tests then
+  count against that constant only, never against the other walk's pointer: two rays can hit
+  the same node.
+
+**Next in this family.** The chained pointer is then read as an address: attribute loads through
+the merged pointer. The query of whichever walk hit gives the attribute, chosen per lane.

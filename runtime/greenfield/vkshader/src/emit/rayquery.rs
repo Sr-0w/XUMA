@@ -152,7 +152,7 @@ pub(super) struct Callback {
     pub committed_tri_old: Option<Value>,
     pub committed_inst_old: Option<Value>,
     /// The walk's starting values of those (what they hold before any commit): the query gives
-    /// them as `hit ? (miss & !7) ^ 8 : miss` (C10; set when the query is made).
+    /// them as `hit ? ((miss & !7) ^ 8) | 16 : miss` (C10; set when the query is made).
     pub committed_tri_miss: Option<Value>,
     pub committed_inst_miss: Option<Value>,
     pub committed_u_old: Option<Value>,
@@ -877,6 +877,8 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
             let mut other_skipped: HashSet<usize> = HashSet::new();
             let mut other_dead_sites: HashSet<Site> = HashSet::new();
             let mut other_seeds: Vec<(Value, usize)> = Vec::new();
+            let mut hit_seeds: HashMap<Value, Vec<Value>> = HashMap::new();
+            let mut hit_lives: HashMap<Value, Value> = HashMap::new();
             let mut all_active_blocks: HashSet<usize> = HashSet::new();
             for (j, other) in candidates.iter().enumerate() {
                 if active[j] {
@@ -969,6 +971,20 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
                         seed_input(&mut other_seeds, src_v);
                     }
                 }
+                // Its committed node pointers' starting values: read by its query whatever its
+                // active mask (`hit ? H(start) : start`), followed through it for a chain.
+                for hp in [other.tri_info.hit_tri_phi, other.tri_info.hit_inst_phi].into_iter().flatten() {
+                    let Some(seed) = ir.header_phi_entry_val(hp, &other.loop_blocks) else {
+                        seed_input(&mut other_seeds, hp);
+                        continue;
+                    };
+                    other_seeds.push((seed, other.header));
+                    let outs: Vec<Value> = committed_outs(&ir, other, hp);
+                    for &o in &outs {
+                        hit_lives.insert(o, seed);
+                    }
+                    hit_seeds.entry(seed).or_default().extend(outs);
+                }
                 // Also seed pre-loop initial values for active_mask inactive-lane preservation!
                 if other.active_mask.is_some() {
                     for hp in [
@@ -994,6 +1010,8 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
                 &other_skipped,
                 &other_dead_sites,
                 &other_seeds,
+                &hit_seeds,
+                &hit_lives,
             ) {
                 Ok(fin) => {
                     final_results[idx] = Some(fin);
@@ -1690,6 +1708,74 @@ fn analyze_bvh32_structure(
     })
 }
 
+/// The values walk `cand`'s exits leave of its committed node pointer `hp` (its header join):
+/// those defined in the walk, used past it, that come back to `hp`.
+fn committed_outs(ir: &IrIndex<'_>, cand: &LoopCandidate, hp: Value) -> Vec<Value> {
+    let p = ir.p;
+    let mut out = Vec::new();
+    for &b in &cand.loop_blocks {
+        let blk = &p.blocks[b];
+        let vals = blk.phis.iter().map(|ph| ph.value).chain(blk.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)));
+        for v in vals {
+            if (v == hp || find_updated_header_phi(ir, v, cand.header, &cand.loop_blocks) == Some(hp)) && is_used_outside(ir, v, &cand.loop_blocks) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// No value: an equality test against it is never taken as a status test (a chained walk's
+/// tests count against the chain's miss constant only, [`chain_miss`]).
+const NO_VALUE: Value = Value(u32::MAX);
+
+/// The miss constant a committed pointer's starting value `m` comes from through a chain of
+/// walks (G2): `m` through copies and joins is a constant `k`, or another lifted walk's committed
+/// pointer (`hit_lives`, whose own start is followed the same way). Every walk of the chain gives
+/// a hit as a value that is never `k` (`Lower::hit_pointer`), and the console's node pointers
+/// are never a miss constant either, so equality with `k` tells whether any walk of the chain hit.
+fn chain_miss(ir: &IrIndex<'_>, m: Value, hit_lives: &HashMap<Value, Value>) -> Option<u32> {
+    let mut k = None;
+    let mut seen = HashSet::new();
+    let mut stack = vec![m];
+    while let Some(u) = stack.pop() {
+        if !seen.insert(u) {
+            continue;
+        }
+        if seen.len() > 256 {
+            return None;
+        }
+        if let Some(c) = ir.const_val(u) {
+            if k.is_some_and(|w| w != c) {
+                return None;
+            }
+            k = Some(c);
+        } else if let Some(&start) = hit_lives.get(&u) {
+            stack.push(start);
+        } else if let Some(&(b, pi)) = ir.def_phi.get(&u) {
+            stack.extend(ir.p.blocks[b].phis[pi].args.iter().copied());
+        } else {
+            let &(b, i) = ir.def_inst.get(&u)?;
+            let inst = ir.inst((b, i));
+            let plain = match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(f)) => f.sdwa.is_none() && f.dpp.is_none() && f.neg == 0 && f.abs == 0 && !f.clamp && f.omod == 0 && f.src.len() == 1 && inst.reads.iter().all(|&(r, _)| is_explicit_read(inst, r) || matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) || matches!(r, Reg::V(_))),
+                ("s_mov_b32", Fields::Sop { src, .. }) => src.len() == 1,
+                _ => false,
+            };
+            if !plain {
+                return None;
+            }
+            // A guarded copy keeps its old value in the other lanes: followed too.
+            for &(r, x) in &inst.reads {
+                if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    stack.push(x);
+                }
+            }
+        }
+    }
+    k
+}
+
 /// Steps 8..10: Verifies live-outs, attribute loads, and dead pre-loop setup
 /// for `cand`, ignoring `other_skipped` (non-callback blocks of other active
 /// candidates) and `other_dead_sites` (their dead pre-loop stack-init chains)
@@ -1701,6 +1787,8 @@ fn finalize_candidate(
     other_skipped: &HashSet<usize>,
     other_dead_sites: &HashSet<Site>,
     other_seeds: &[(Value, usize)],
+    hit_seeds: &HashMap<Value, Vec<Value>>,
+    hit_lives: &HashMap<Value, Value>,
 ) -> Result<FinalizedCandidate, String> {
     let p = parts.p;
     let st = parts.st;
@@ -1771,7 +1859,7 @@ fn finalize_candidate(
     let others_inputs: HashSet<Value> = other_seeds.iter().map(|&(v, _)| v).collect();
     let (kept_blocks, kept_sites) = cand.tri_info.callback.as_ref().map_or_else(Default::default, |cb| kept_code(p, cb));
     let konst = |v: Value| ir.const_val(v);
-    let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst };
+    let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds };
     for &v in &unproven {
         let proof = observable_past(p, v, true, &replaced);
         if why_enabled() {
@@ -1803,7 +1891,16 @@ fn finalize_candidate(
         let Some(miss) = miss.filter(|&m| Some(m) != init) else {
             return Err(format!("committed node pointer {v:?} without one starting value"));
         };
-        let proof = status_only_past(p, &group, &replaced, (miss, ir.const_val(miss)));
+        // A start that is another walk's committed pointer (a chain): tests against the chain's
+        // miss constant only.
+        let test = match ir.const_val(miss) {
+            Some(k) => (miss, Some(k)),
+            None => match chain_miss(ir, miss, hit_lives) {
+                Some(k) => (NO_VALUE, Some(k)),
+                None => (miss, None),
+            },
+        };
+        let proof = status_only_past(p, &group, &replaced, test);
         if why_enabled() {
             eprintln!("HWRT-HIT {v:?} miss {miss:?} = {:?}: {proof:?}; live-outs {:?}", ir.const_val(miss), live_outs.iter().map(|lo| (lo.0, lo.1, lo.2)).collect::<Vec<_>>());
             if proof.is_err() {
@@ -4910,6 +5007,11 @@ pub(super) struct Replaced<'r> {
     pub kept_sites: &'r HashSet<Site>,
     /// The constant a value is, where it is one (`IrIndex::const_val`).
     pub konst: &'r dyn Fn(Value) -> Option<u32>,
+    /// The other lifted walks' committed node pointers' starting values (inputs of their queries,
+    /// in `others_inputs`), each with that walk's committed pointer values its exits leave: the
+    /// query gives them `hit ? ((start & !7) ^ 8) | 16 : start`, so a test of equality with a
+    /// constant is decided by the two walks' hit status (a chain).
+    pub hit_seeds: &'r HashMap<Value, Vec<Value>>,
 }
 
 /// Whether `inst` at `site` overwrites VGPR `reg` whole in every lane that runs it, so the
@@ -5248,7 +5350,24 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                     continue;
                 }
                 if other {
-                    if let Some(&(_, a)) = reads.iter().find(|(_, a)| r.others_inputs.contains(a)).or(r.others_inputs.contains(&ph.value).then_some(&reads[0])) {
+                    let inputs: Vec<Value> = reads.iter().map(|&(_, a)| a).filter(|a| r.others_inputs.contains(a)).chain(r.others_inputs.contains(&ph.value).then_some(ph.value)).collect();
+                    if let Some(&a) = inputs.first() {
+                        // A chain: another walk's committed pointer starting from this one, tested
+                        // only against a constant here. Its exits' values are followed as copies.
+                        if matches!(tests, Tests::EqualTo(_, Some(_))) && inputs.iter().all(|x| r.hit_seeds.contains_key(x)) {
+                            for x in &inputs {
+                                for &o in &r.hit_seeds[x] {
+                                    if !dep.contains_key(&o) {
+                                        dep.insert(o, vec![vec![]]);
+                                        past.insert(o);
+                                        via.entry(o).or_insert((a, format!("chained walk B{bb}")));
+                                        grew = true;
+                                    }
+                                    grew |= copy.insert(o);
+                                }
+                            }
+                            continue;
+                        }
                         return Ok(Err(format!("B{bb}: an input of another lifted walk ({:?}){}", ph.reg, chain(&via, a))));
                     }
                     continue;
@@ -5342,8 +5461,24 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                     continue;
                 }
                 if other {
-                    if let Some((a, _)) = reads.iter().find(|(a, _)| r.others_inputs.contains(a)) {
-                        return Ok(Err(format!("B{bb} {:#x} {}: an input of another lifted walk{}", inst.machine.offset, inst.name(), chain(&via, *a))));
+                    let inputs: Vec<Value> = reads.iter().map(|(a, _)| *a).filter(|a| r.others_inputs.contains(a)).collect();
+                    if let Some(&a) = inputs.first() {
+                        // A chain (as for a join above).
+                        if matches!(tests, Tests::EqualTo(_, Some(_))) && inputs.iter().all(|x| r.hit_seeds.contains_key(x)) {
+                            for x in &inputs {
+                                for &o in &r.hit_seeds[x] {
+                                    if !dep.contains_key(&o) {
+                                        dep.insert(o, vec![vec![]]);
+                                        past.insert(o);
+                                        via.entry(o).or_insert((a, format!("chained walk B{bb}")));
+                                        grew = true;
+                                    }
+                                    grew |= copy.insert(o);
+                                }
+                            }
+                            continue;
+                        }
+                        return Ok(Err(format!("B{bb} {:#x} {}: an input of another lifted walk{}", inst.machine.offset, inst.name(), chain(&via, a))));
                     }
                     continue;
                 }
@@ -6936,14 +7071,19 @@ fn blas_base_has_unhandled_load(
 // ---------------------------------------------------------------------------
 
 impl<'a> Lower<'a> {
-    /// The node pointer the lift gives for a committed hit: `(start & !7) ^ 8`, never the walk's
-    /// start value (bit 3 differs) and a triangle node's type (0) in its low bits (C10: its uses
-    /// are equality tests against `start` and triangle-type tests, `observed_past`).
+    /// The node pointer the lift gives for a committed hit: `((start & !7) ^ 8) | 16`. A triangle
+    /// node's type (low bits 0), never the walk's starting value (bit 3 differs, or bit 4 where
+    /// the start has it clear), never 0 nor gpurt's `INVALID_NODE` (bit 4 set, low bits 0): so a
+    /// walk started from another walk's committed pointer (a chain) still tells a hit from every
+    /// miss constant the chain began with. Its uses are equality tests against the start (or the
+    /// chain's miss constant) and triangle-type tests (C10, `observed_past`).
     fn hit_pointer(&mut self, block: usize, start: V) -> V {
         let not7 = self.s.m.i32(!7);
         let k8 = self.s.m.i32(8);
+        let k16 = self.s.m.i32(16);
         let base = self.s.m.bin(block, Bin::And, start, not7);
-        self.s.m.bin(block, Bin::Xor, base, k8)
+        let flipped = self.s.m.bin(block, Bin::Xor, base, k8);
+        self.s.m.bin(block, Bin::Or, flipped, k16)
     }
 
     /// What a lifted query reads, computed at `self.cur` from the current values of its inputs:
@@ -7126,7 +7266,7 @@ impl<'a> Lower<'a> {
         }
 
         // The committed node pointers' start values, read here before the callback's lowering
-        // binds the walk's in-loop values (step 6 gives `hit ? (start & !7) ^ 8 : start`, C10).
+        // binds the walk's in-loop values (step 6 gives `hit ? ((start & !7) ^ 8) | 16 : start`, C10).
         let mut starts: HashMap<Value, V> = HashMap::new();
         for &(_, kind, init) in &q.live_outs {
             if let (LiveOutKind::CommittedHitSentinel, Some(hp)) = (kind, init)
@@ -7210,7 +7350,7 @@ impl<'a> Lower<'a> {
                     let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
                     self.as_int(f)
                 }),
-                // `hit ? (miss & !7) ^ 8 : miss`, `miss` the walk's starting value: what the analysis
+                // `hit ? ((miss & !7) ^ 8) | 16 : miss`, `miss` the walk's starting value: what the analysis
                 // proved its uses read (the hit status, by equality with `miss`; step 12).
                 LiveOutKind::CommittedHitSentinel => {
                     let hit = *cached_sent.get_or_insert_with(|| {
@@ -7397,7 +7537,7 @@ impl<'a> Lower<'a> {
                     .ray_query_state_i32(cb_body, rq, rq_op::COMMITTED_STATUS);
                 let k1 = self.s.m.i32(1);
                 let is_hit = self.s.m.cmp(cb_body, pred::EQ, st_i, k1);
-                // `hit ? (miss & !7) ^ 8 : miss`: what the analysis proved the callback reads of it.
+                // `hit ? ((miss & !7) ^ 8) | 16 : miss`: what the analysis proved the callback reads of it.
                 for (old, miss) in [(cb.committed_tri_old, cb.committed_tri_miss), (cb.committed_inst_old, cb.committed_inst_miss)] {
                     if let Some(v) = old {
                         let miss = miss.ok_or_else(|| fail("committed node pointer so far without its starting value"))?;

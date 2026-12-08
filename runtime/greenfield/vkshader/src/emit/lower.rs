@@ -5316,7 +5316,7 @@ impl<'a> Lower<'a> {
         let sites: HashSet<Site> = rq.attr_loads.keys().chain(rq.dead_sites.keys()).copied().collect();
         let (kept_blocks, kept_sites) = rq.query_list.iter().find(|q| q.loop_blocks == *loop_blocks).and_then(|q| q.callback.as_ref()).map_or_else(Default::default, |cb| rayquery::kept_code(self.x.p, cb));
         let konst = |_: Value| None;
-        let replaced = rayquery::Replaced { own: loop_blocks, others: &others, others_inputs: &others_inputs, sites: &sites, st: self.x.st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst };
+        let replaced = rayquery::Replaced { own: loop_blocks, others: &others, others_inputs: &others_inputs, sites: &sites, st: self.x.st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds: &HashMap::new() };
         rayquery::observable_past(self.x.p, start, false, &replaced)
     }
 
