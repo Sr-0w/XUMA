@@ -14,8 +14,8 @@
 //! - the hit status (the committed node pointer against its start value);
 //! - ray T, barycentrics and front face where both hit (bit for bit);
 //! - at each attribute load after the walk: instance, geometry, primitive, transform, the
-//!   loaded words against the query's (and the synthetic words the lift gives, counted apart);
-//!   an identity that differs with a T that does not is a tie between equidistant hits.
+//!   loaded words against the query's; an identity that differs with a T that does not is a tie
+//!   between equidistant hits.
 //!
 //! A loop whose inputs or outputs cannot be read so (several entries, an exit shared with other
 //! code, a candidate callback: not yet) is named "not covered" at translation
@@ -23,7 +23,7 @@
 
 use super::super::shader::{self, rq_op};
 use super::{Attr, Bin, Cast, Lower, Reg, Stop, V, Val, Why, pred};
-use super::rayquery::{AttrKind, AttrSource, IrIndex, LiveOutKind, Query, RqInputs};
+use super::rayquery::{AttrSource, IrIndex, LiveOutKind, Query, RqInputs};
 use crate::ir::{EXEC, Value};
 use crate::native::RootType;
 
@@ -421,31 +421,26 @@ impl<'a> Lower<'a> {
         }
         let all = self.s.m.bool(true);
         self.parity_count(qidx, word::ATTR_LOADS, all);
-        let synthetic = matches!(al.kind, AttrKind::ConstU32(_) | AttrKind::SynthTriVertex(_));
-        if synthetic {
-            self.parity_count(qidx, word::SUBSTITUTED, differ);
-        } else {
-            // A different identity at the same T: equidistant hits (a tie, legitimate).
-            let same_t = match sw_t {
-                Some(t) => {
-                    let d = self.cur;
-                    let f = self.s.ray_query_state_f32(d, rq, rq_op::COMMITTED_RAY_T);
-                    let h = self.as_int(f);
-                    self.s.m.cmp(d, pred::EQ, t, h)
-                }
-                None => self.s.m.bool(false),
-            };
-            let d = self.cur;
-            let tru = self.s.m.bool(true);
-            let not_same = self.s.m.bin(d, Bin::Xor, same_t, tru);
-            let tie = self.s.m.bin(d, Bin::And, differ, same_t);
-            let bad = self.s.m.bin(d, Bin::And, differ, not_same);
-            self.parity_count(qidx, word::ATTR_TIE, tie);
-            self.parity_count(qidx, word::ATTR_DIFF, bad);
-            if let (Some(Some(x)), Some(&h)) = (words.first(), hw.first()) {
-                self.parity_store(qidx, word::SAMPLE_SW, *x, bad);
-                self.parity_store(qidx, word::SAMPLE_HW, h, bad);
+        // A different identity at the same T: equidistant hits (a tie, legitimate).
+        let same_t = match sw_t {
+            Some(t) => {
+                let d = self.cur;
+                let f = self.s.ray_query_state_f32(d, rq, rq_op::COMMITTED_RAY_T);
+                let h = self.as_int(f);
+                self.s.m.cmp(d, pred::EQ, t, h)
             }
+            None => self.s.m.bool(false),
+        };
+        let d = self.cur;
+        let tru = self.s.m.bool(true);
+        let not_same = self.s.m.bin(d, Bin::Xor, same_t, tru);
+        let tie = self.s.m.bin(d, Bin::And, differ, same_t);
+        let bad = self.s.m.bin(d, Bin::And, differ, not_same);
+        self.parity_count(qidx, word::ATTR_TIE, tie);
+        self.parity_count(qidx, word::ATTR_DIFF, bad);
+        if let (Some(Some(x)), Some(&h)) = (words.first(), hw.first()) {
+            self.parity_store(qidx, word::SAMPLE_SW, *x, bad);
+            self.parity_store(qidx, word::SAMPLE_HW, h, bad);
         }
         self.end_guarded(at, &[]);
         Ok(())

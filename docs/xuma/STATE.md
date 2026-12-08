@@ -13,7 +13,13 @@ g2-external-review.md.
   replaced attribute loads; the callback's candidate pointers, flags, `1 / denom` (sign only),
   committed pointers so far and old destinations proven likewise; `expand_ptr_vals` follows
   explicit copies only (dakisback2 5485daf).
-* Coverage after the proofs (store, 64 programs with walks, Vulkan host settings): 10 of 397
+* Later the same day: the remaining unproven substitutions are gone. The triangle-id word,
+  the quantisation header and the synthetic triangle vertices are removed: a loop that reads
+  them is not lifted until step 3's real vertices. The walks' set-up before them runs as the
+  title wrote it. Loads the lift drops are proven unread. The pre-callback lane bits are given
+  only where the callback's reach implies them (`Bools::forced`). The opcode-name rule is
+  removed. CONTRACTS.md C10 has no "to prove" row left.
+* Coverage after the proofs (store, 64 programs with walks, Vulkan host settings): 10 of 407
   loops lifted (4 programs fully, 6 partly); it was 362 before (unproven); the drop is accepted
   by the lead until the path-sensitive analysis (step 4). Details: g2-ray-queries.md.
 * XUMA_RT_PARITY=1 (translation switch, in the fingerprint): every loop the lift would replace

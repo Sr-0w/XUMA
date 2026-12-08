@@ -153,7 +153,7 @@ pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
 /// another): the parity counts the host reports (vkback `flatviews.rs`).
 pub const RT_PARITY_AT: u32 = MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES;
 pub const RT_PARITY_ENTRIES: u32 = 4096;
-pub const RT_PARITY_WORDS: u32 = 20;
+pub const RT_PARITY_WORDS: u32 = 17;
 /// The entry of loop `query` of the program with container id `id`.
 pub const fn rt_parity_entry(id: u32, query: u32) -> u32 {
     (id.wrapping_mul(0x9E37_79B1) ^ query.wrapping_mul(0x85EB_CA6B)) % RT_PARITY_ENTRIES
@@ -178,19 +178,17 @@ pub mod rt_parity_word {
     pub const ATTR_LOADS: u32 = 7;
     pub const ATTR_DIFF: u32 = 8;
     pub const ATTR_TIE: u32 = 9;
-    /// Words the lift gives as constants or synthetic values that differ from the walk's.
-    pub const SUBSTITUTED: u32 = 10;
     /// The walk's iteration-overflow flag set (the console's walk stopped early).
-    pub const OVERFLOW: u32 = 11;
+    pub const OVERFLOW: u32 = 10;
     /// The host had no structure for the title's (heap entry 0).
-    pub const NO_STRUCTURE: u32 = 12;
+    pub const NO_STRUCTURE: u32 = 11;
     /// Live-outs compared, and a sample of the last functional divergence's lane values.
-    pub const VALUES: u32 = 13;
-    pub const SAMPLE_SW: u32 = 14;
-    pub const SAMPLE_HW: u32 = 15;
+    pub const VALUES: u32 = 12;
+    pub const SAMPLE_SW: u32 = 13;
+    pub const SAMPLE_HW: u32 = 14;
     /// The callback's accumulators: compared, and those that differ (functional).
-    pub const ACC_VALUES: u32 = 16;
-    pub const ACC_DIFF: u32 = 17;
+    pub const ACC_VALUES: u32 = 15;
+    pub const ACC_DIFF: u32 = 16;
 }
 
 /// `XUMA_RT_PARITY=1`: the lifted loops keep their walks and are compared with their queries.
