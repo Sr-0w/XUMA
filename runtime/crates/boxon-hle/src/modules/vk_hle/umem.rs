@@ -74,6 +74,30 @@ struct Mine {
     block: u64,
     len: usize,
     kind: usize,
+    /// The title's attributes and CPU protection at the commit (the census: `CLASSES`).
+    class: (u32, u32),
+}
+
+/// Pass A census: the live bytes and blocks of title memory umem holds, by the title's
+/// allocation attributes and the CPU protection it asked for (`commit_range`). Memory the title
+/// gave no CPU access (protection 0) is never read or written by the CPU: the card's own memory
+/// could hold it whole, with no copy (pass-a.md, 2026-12-08).
+fn classes() -> MutexGuard<'static, BTreeMap<(u32, u32), (u64, u64)>> {
+    static C: Mutex<BTreeMap<(u32, u32), (u64, u64)>> = Mutex::new(BTreeMap::new());
+    C.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The census as a log line part: the classes by bytes, largest first.
+fn classes_line() -> String {
+    let c = classes();
+    let mut v: Vec<_> = c.iter().filter(|(_, v)| v.0 > 0).collect();
+    v.sort_by_key(|(_, v)| std::cmp::Reverse(v.1));
+    let prot = |p: u32| match p {
+        0 => "no CPU",
+        1 => "CPU read",
+        _ => "CPU read-write",
+    };
+    v.iter().map(|((a, p), (n, b))| format!("{a:#x} {}: {n} blocks {} MB", prot(*p), b / MIB)).collect::<Vec<_>>().join(", ")
 }
 
 fn mine() -> MutexGuard<'static, BTreeMap<usize, Mine>> {
@@ -275,6 +299,7 @@ fn summary() {
         if let Some(l) = super::memoutside::line() {
             tracing::info!("{l}");
         }
+        tracing::info!("umem title memory by attributes and CPU access (pass A census): {}", classes_line());
         // C0 check of the books still kept beside the ledger (xmem's views), every report window.
         super::xmem::c0_check();
         if let Some(p) = POOL.get().and_then(Option::as_ref) {
@@ -341,7 +366,11 @@ pub(crate) fn commit_range(attributes: u32, host: u32, readwrite: bool, at: usiz
             let kind = (r.o[1] as usize).min(2);
             BLOCKS[kind].fetch_add(1, Ordering::Relaxed);
             BYTES[kind].fetch_add(len64, Ordering::Relaxed);
-            mine().insert(at, Mine { block: r.o[0], len, kind });
+            mine().insert(at, Mine { block: r.o[0], len, kind, class: (attributes, prot as u32) });
+            let mut c = classes();
+            let e = c.entry((attributes, prot as u32)).or_default();
+            e.0 += 1;
+            e.1 += len64;
             boxon_gpu_vk::title_umem_mapped(at, len, true);
             // What the guards knew of the range is stale.
             boxon_gpu_vk::title_memory_remapped(at, len);
@@ -412,6 +441,10 @@ pub(crate) fn free_range(at: usize, len: usize, release: bool) {
             }
             BLOCKS[b.kind].fetch_sub(1, Ordering::Relaxed);
             BYTES[b.kind].fetch_sub(b.len as u64, Ordering::Relaxed);
+            if let Some(e) = classes().get_mut(&b.class) {
+                e.0 = e.0.saturating_sub(1);
+                e.1 = e.1.saturating_sub(b.len as u64);
+            }
         }
         return;
     }

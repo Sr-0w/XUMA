@@ -44,6 +44,9 @@ pub(crate) enum Owner {
 pub(crate) struct Owners {
     by_id: HashMap<DerivedId, Owner>,
     copies: HashMap<u64, DerivedId>,
+    /// Each copy's title range (address, bytes): the census of physical pages under GPU-written
+    /// images (`alias_census`).
+    pub(crate) copy_ranges: HashMap<u64, (u64, u64)>,
     write_backs: HashMap<u64, DerivedId>,
     exact: HashMap<exact::Key, DerivedId>,
     /// Set by `make_linear_in_place` when it declined because the texture's pages change after the
@@ -142,6 +145,7 @@ impl crate::VulkanBackend {
         }
         let did = self.derived_register(Kind::TextureCopy, &[range], Owner::Copy(id), true);
         self.derived.copies.insert(id, did);
+        self.derived.copy_ranges.insert(id, range);
         // C8 step 3: the synchronisation mark of a GPU-written copy is on the pages it is made
         // from, which are those of this registration.
         self.texw.sync_pages_again(id);
@@ -191,6 +195,7 @@ impl crate::VulkanBackend {
         if let Some(did) = self.derived.copies.remove(&id) {
             self.derived_drop(did);
         }
+        self.derived.copy_ranges.remove(&id);
         if let Some(did) = self.derived.write_backs.remove(&id) {
             self.derived_drop(did);
         }
@@ -598,6 +603,36 @@ impl crate::VulkanBackend {
 
     /// The stats lines: the registry's (objects by kind, changes pending, the adapter's share) and
     /// what the owners did.
+    /// Pass A census (aliasing): the GPU-written images with a title range, their bytes, and the
+    /// bytes of the distinct physical pages (umem's ledger) under them. The difference is what
+    /// images placed where the title shares physical pages would not take (pass-a.md, part 2).
+    /// Pages not shown at the moment are counted apart.
+    pub(crate) fn alias_census(&self) -> (usize, u64, u64, u64) {
+        let page = umem::ledger::PAGE;
+        let ledger = umem::ledger::lock();
+        let mut pages = std::collections::HashSet::new();
+        let (mut n, mut bytes, mut unshown) = (0usize, 0u64, 0u64);
+        for (id, img) in &self.images {
+            if img.desc.flags & 7 == 0 {
+                continue;
+            }
+            let Some(&(addr, len)) = self.derived.copy_ranges.get(id) else { continue };
+            n += 1;
+            bytes += len;
+            let mut at = addr & !(page - 1);
+            while at < addr + len {
+                match ledger.shown_at(at) {
+                    Some((number, _)) => {
+                        pages.insert(number);
+                    }
+                    None => unshown += page,
+                }
+                at += page;
+            }
+        }
+        (n, bytes, pages.len() as u64 * page, unshown)
+    }
+
     pub(crate) fn derived_lines(&self) -> Vec<String> {
         let Some(line) = umem::derived::report() else { return vec![] };
         let a = self.derived.acted;

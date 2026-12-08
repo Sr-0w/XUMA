@@ -1319,6 +1319,13 @@ impl VulkanBackend {
         self.pf_span_n(k, std::time::Duration::ZERO, None, 1);
     }
 
+    /// `pf_count` of `n` events at once.
+    pub(crate) fn pf_count_n(&self, k: &'static str, n: u64) {
+        if n > 0 {
+            self.pf_span_n(k, std::time::Duration::ZERO, None, n);
+        }
+    }
+
     /// Time from elsewhere (other threads, the GPU, a sum of pieces) under a label: counted in its total,
     /// no own time (it is not one span of this thread, so it cannot hold or be held by other labels).
     fn pf_add(&self, k: &'static str, d: std::time::Duration) {

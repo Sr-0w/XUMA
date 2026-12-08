@@ -449,6 +449,24 @@ impl Live {
                     prepare_slots_parallel(&snap, slots, threads)
                 };
                 self.be.pf("live:  slot reads: prepare (parallel decode)", tp);
+                // How the slots read went (count only): cache hits, buffer views on the fast path,
+                // non-views, and records left to the serial path (textures, placed views...).
+                let mut n = [0u64; 4];
+                for c in &chunks {
+                    n[0] += c.hits;
+                    for it in &c.items {
+                        match it {
+                            ChunkItem::Buf { .. } => n[1] += 1,
+                            ChunkItem::Null { .. } => n[2] += 1,
+                            ChunkItem::Fallback { .. } => n[3] += 1,
+                            ChunkItem::HitHook { .. } => {}
+                        }
+                    }
+                }
+                self.be.pf_count_n("live:  slot reads: cache hits (count only)", n[0]);
+                self.be.pf_count_n("live:  slot reads: buffer views, fast path (count only)", n[1]);
+                self.be.pf_count_n("live:  slot reads: not views (count only)", n[2]);
+                self.be.pf_count_n("live:  slot reads: to the serial path, textures and others (count only)", n[3]);
                 let mut all_sorted_unique = chunks.iter().all(|c| c.sorted_unique);
                 if all_sorted_unique {
                     for w in chunks.windows(2) {
