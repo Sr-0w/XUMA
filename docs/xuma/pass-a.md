@@ -218,3 +218,13 @@ PCIe 4.0; best of 5; GPU timestamps; 256 MiB buffers.
 * **Next measure.** The bytes and the kind of reads the card makes in GTT per frame, by owner
   (vertex and index data, constants, structured buffers, the descriptor heap, textures sampled
   in place). Then an in-game A/B with the card's hot title pages in VRAM.
+* **The driver's limits on the design** (vulkaninfo, AMD 26.11.2):
+  * no `VK_EXT_map_memory_placed`: the card's memory cannot be mapped at the title's
+    addresses for the CPU;
+  * `VK_EXT_memory_priority` and `VK_EXT_pageable_device_local_memory` are there;
+  * the card's heap is 15.98 GiB (budget 15.05 GiB).
+
+  So a title page homed in VRAM is reached by the card through umem's GPU binding (sparse
+  binds, as page remaps are today). A CPU access is an explicit migration (the page guarded,
+  brought back on a fault), never a second live copy. Placement is decided by use class at
+  allocation or first use, with hysteresis, so no page ping-pongs between the two memories.
