@@ -1067,6 +1067,9 @@ impl Live {
     fn run_list(&mut self, list: u64, calls: &[Rec], picks: impl Iterator<Item = (usize, bool)>) {
         let t0 = crate::tick::Tick::now();
         self.run_list_inner(list, calls, picks);
+        for (k, ns, n) in fastlist::CallTimer::take() {
+            self.be.pf_add_n(k, std::time::Duration::from_nanos(ns), n);
+        }
         self.be.pf("live: run_list (total)", t0);
     }
 
@@ -1075,12 +1078,15 @@ impl Live {
         for (i, with_slots) in picks {
             let c = &calls[i];
             let seq = c.seq;
+            // (Dropped at the end of the iteration: the call's time, slot reads excluded.)
+            let mut _timer = fastlist::CallTimer::off();
             self.be.mattrack_call();
             if self.trace.is_none() {
                 self.be.tick(seq);
                 if with_slots {
                     self.slot_reads(&c.slots, seq);
                 }
+                _timer = fastlist::CallTimer::new(c);
                 if self.run_fast_call(list, c) {
                     self.ev_counts[5] += 1;
                     continue;

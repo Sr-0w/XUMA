@@ -258,3 +258,63 @@ impl Live {
         true
     }
 }
+
+/// The sampled cost of a list's calls by entry, slot reads excluded (profile labels "list call:
+/// <entry>"): one call in 64 (by its sequence number) is timed and counted 64 times.
+pub(super) struct CallTimer {
+    t0: Option<std::time::Instant>,
+    entry: &'static str,
+}
+
+thread_local! {
+    static CALL_SAMPLES: std::cell::RefCell<Vec<(&'static str, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl CallTimer {
+    pub(super) const fn off() -> CallTimer {
+        CallTimer { t0: None, entry: "" }
+    }
+
+    #[inline]
+    pub(super) fn new(c: &Rec) -> CallTimer {
+        if c.seq & 63 != 0 {
+            return CallTimer { t0: None, entry: "" };
+        }
+        CallTimer { t0: Some(std::time::Instant::now()), entry: entry_label(c) }
+    }
+
+    /// The samples since the last take: (label, nanoseconds, calls), both x64.
+    pub(super) fn take() -> Vec<(&'static str, u64, u64)> {
+        CALL_SAMPLES.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+}
+
+impl Drop for CallTimer {
+    fn drop(&mut self) {
+        let Some(t0) = self.t0 else { return };
+        let ns = t0.elapsed().as_nanos() as u64 * 64;
+        CALL_SAMPLES.with(|s| {
+            let mut s = s.borrow_mut();
+            match s.iter_mut().find(|e| std::ptr::eq(e.0, self.entry)) {
+                Some(e) => {
+                    e.1 += ns;
+                    e.2 += 64;
+                }
+                None => s.push((self.entry, ns, 64)),
+            }
+        });
+    }
+}
+
+/// "live:   list call: <entry> (sampled x64)", made once per entry.
+fn entry_label(c: &Rec) -> &'static str {
+    static LABELS: std::sync::Mutex<Vec<(String, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let name = format!("{:?}", c.entry);
+    let mut l = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, s)) = l.iter().find(|(n, _)| *n == name) {
+        return s;
+    }
+    let s: &'static str = Box::leak(format!("live:   list call: {name} (sampled x64)").into_boxed_str());
+    l.push((name, s));
+    s
+}

@@ -633,7 +633,7 @@ impl VulkanBackend {
     pub fn reclaim_report(&self) -> String {
         let r = &self.reclaimed;
         format!(
-            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}, device searches left out with no block or own memory to give {}",
+            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}, device searches left out with no block or own memory to give {} (counts now: own {}, blocks whose every piece is unnamed {:?})",
             r.at_limit,
             r.nothing,
             r.waits,
@@ -645,7 +645,9 @@ impl VulkanBackend {
             self.let_go.1,
             self.reserve.searches,
             self.reserve.left_out,
-            self.reserve.device_skipped
+            self.reserve.device_skipped,
+            self.reserve.own,
+            self.reserve.in_block.iter().enumerate().filter(|&(b, &n)| n > 0 && n as usize >= self.arena.block_pieces(b)).map(|(b, &n)| (b, n, self.arena.block_pieces(b))).collect::<Vec<_>>()
         )
     }
 }
