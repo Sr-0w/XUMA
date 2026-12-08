@@ -70,6 +70,7 @@ With it:
 | step 1 proofs only | 10 |
 | + lane conditions | 16 |
 | + whole-dword loads, triangle-type tests | 22 (5 programs fully, 10 partly) |
+| + candidate pointers: triangle-type tests, equality with INVALID_NODE or 0 (gpurt: no node pointer is either) | 23 (6 fully, 10 partly) |
 
 Every parity translation validates; vkshader 372 tests pass.
 

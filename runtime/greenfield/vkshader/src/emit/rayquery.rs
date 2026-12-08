@@ -1815,7 +1815,7 @@ fn finalize_candidate(
         let miss = |hp: Option<Value>| hp.and_then(|h| ir.header_phi_entry_val(h, &cand.loop_blocks).filter(|&m| m != h));
         let mut checks: Vec<(Value, Tests, &str)> = Vec::new();
         for &v in cb.cand_tris.iter().chain(&cb.cand_insts) {
-            checks.push((v, Tests::None, "candidate node pointer"));
+            checks.push((v, Tests::Candidate, "candidate node pointer"));
         }
         for &v in cb.cand_flags.iter().chain(&cb.dead_old_dsts) {
             checks.push((v, Tests::None, "candidate flags or old destination"));
@@ -5000,6 +5000,9 @@ fn tests_triangle_type(inst: &Inst, types: &HashMap<Value, u32>) -> bool {
     first.is_some() && (1..4).all(|t| outcome(t) == first)
 }
 
+/// gpurt's invalid node pointer (no node is at it).
+const INVALID_NODE: u32 = u32::MAX;
+
 /// Whether `inst` tests a value for equality with `miss` (either operand order), so its result is
 /// the hit status when the value is a committed node pointer given as `hit ? other : miss`.
 fn tests_against(inst: &Inst, dep: &HashSet<Value>, miss: (Value, Option<u32>), konst: &dyn Fn(Value) -> Option<u32>) -> bool {
@@ -5031,6 +5034,11 @@ enum Tests {
     EqualTo(Value, Option<u32>),
     /// Ordered comparison with zero: a value given by its sign.
     Sign,
+    /// A candidate's node pointer, given as a triangle node's (`8`): its triangle-type tests, and
+    /// equality with gpurt's `INVALID_NODE` (`0xFFFFFFFF`) or with 0 (offset 0 holds the
+    /// structure's header, `AccelStructHeader`), which no node pointer is, have the outcome every
+    /// triangle candidate gives (the query calls the callback for triangles only).
+    Candidate,
 }
 
 /// Lanes as a disjunction of conjunctions of the structure's conditions (`(b, holds)` as in
@@ -5235,11 +5243,12 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                     Tests::None => false,
                     Tests::EqualTo(m, k) => tests_against(inst, &copy, (m, k), r.konst) || tests_triangle_type(inst, &types),
                     Tests::Sign => tests_sign(inst, &copy),
+                    Tests::Candidate => tests_triangle_type(inst, &types) || [INVALID_NODE, 0].iter().any(|&k| tests_against(inst, &copy, (start, Some(k)), r.konst)),
                 };
                 if cut {
                     continue;
                 }
-                if matches!(tests, Tests::EqualTo(..))
+                if matches!(tests, Tests::EqualTo(..) | Tests::Candidate)
                     && let Some(m) = takes_node_type(inst, &copy)
                 {
                     for &(_, w) in &inst.writes {
