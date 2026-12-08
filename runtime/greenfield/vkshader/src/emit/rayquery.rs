@@ -1817,8 +1817,24 @@ fn finalize_candidate(
         for &v in cb.cand_tris.iter().chain(&cb.cand_insts) {
             checks.push((v, Tests::Candidate, "candidate node pointer"));
         }
-        for &v in cb.cand_flags.iter().chain(&cb.dead_old_dsts) {
-            checks.push((v, Tests::None, "candidate flags or old destination"));
+        // An old destination the callback's lowering binds to its real value first (the query's
+        // committed and candidate state, forwarded values, accumulators: `Lower::emit_ray_query`
+        // binds them before giving the rest 0) is not given 0: nothing to prove for it.
+        let mut bound: HashSet<Value> = [Some(cb.cand_t), cb.cand_ff, cb.cand_inv_d, cb.cand_u, cb.cand_v, Some(cb.committed_t_old), cb.committed_u_old, cb.committed_v_old, cb.committed_ff_old, cb.committed_tri_old, cb.committed_inst_old]
+            .into_iter()
+            .flatten()
+            .collect();
+        bound.extend(cb.cand_tris.iter().chain(&cb.cand_insts).copied());
+        bound.extend(cb.forwarded_in_loop_vals.iter().map(|&(rv, _)| rv));
+        for acc in &accumulators {
+            bound.insert(acc.header_phi);
+            bound.extend(acc.in_loop_vals.iter().copied());
+        }
+        for &v in &cb.cand_flags {
+            checks.push((v, Tests::None, "candidate flags"));
+        }
+        for &v in cb.dead_old_dsts.iter().filter(|v| !bound.contains(v) && !cb.cand_flags.contains(v)) {
+            checks.push((v, Tests::None, "old destination given 0"));
         }
         if let Some(v) = cb.cand_inv_d {
             checks.push((v, Tests::Sign, "candidate 1 / denominator"));
@@ -1837,7 +1853,12 @@ fn finalize_candidate(
                 eprintln!("HWRT-CB {what} {v:?}: {proof:?}");
             }
             if let Err(e) = proof {
-                return Err(format!("{what} {v:?} given a value the callback observes: {e}"));
+                let def = match (ir.def_inst.get(&v), ir.def_phi.get(&v)) {
+                    (Some(&s), _) => format!("{:#x} {}", ir.inst(s).machine.offset, ir.inst(s).name()),
+                    (_, Some(&(b, pi))) => format!("phi B{b} {:?}", p.blocks[b].phis[pi].reg),
+                    _ => "?".to_owned(),
+                };
+                return Err(format!("{what} {v:?} ({def}) given a value the callback observes: {e}"));
             }
         }
     }
