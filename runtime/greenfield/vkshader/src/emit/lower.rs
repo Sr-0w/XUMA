@@ -5314,6 +5314,36 @@ impl<'a> Lower<'a> {
                     eprintln!("   dependence past the loop: {:?}", self.unobservable_past_loop(phi.value, loop_blocks));
                     self.debug_dump();
                 }
+                // Pragmatic mode (C10): the register's value from before the walk, as the walk's
+                // spill registers get (heuristic): the header join's single entry, made before
+                // the loop.
+                if !super::shader::rt_lift_proven() {
+                    let header = query.header;
+                    if let Some(hphi) = p.blocks[header].phis.iter().find(|h| h.reg == phi.reg)
+                        && let Some(hargs) = st.phi_masks.get(&hphi.value)
+                    {
+                        let mut entry = None;
+                        let mut one = true;
+                        for (k, &pred) in p.blocks[header].preds.iter().enumerate() {
+                            if loop_blocks.contains(&pred) {
+                                continue;
+                            }
+                            match entry {
+                                None => entry = Some(hargs[k]),
+                                Some(e) if e == hargs[k] => {}
+                                Some(_) => one = false,
+                            }
+                        }
+                        if let Some(e) = entry.filter(|_| one)
+                            && !self.bool_reads_blocks(e, loop_blocks)
+                        {
+                            if rayquery::why_enabled() {
+                                eprintln!("HWRT-HEURISTIC exit B{b} phi {:?}: the register's value from before the walk", phi.reg);
+                            }
+                            return Ok(Some(e));
+                        }
+                    }
+                }
                 return Err("a lane mask a lifted query's loop made, read after it");
             }
         }

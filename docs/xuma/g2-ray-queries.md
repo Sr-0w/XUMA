@@ -460,3 +460,22 @@ What the pragmatic mode lifts without a proof, to come back to:
 * the in-game measure of their consequences: XUMA_RT_PARITY with the taint generalised to every
   unproven value (next step), on the boat route and on more scenes when saves are available;
 * the z3 PoC and the proven mode, to turn heuristic queries into proven ones over time.
+
+**397 of 397 (2026-12-08, pragmatic mode).** Every traversal loop of the store is lifted to a
+hardware ray query: 64 proven, 333 heuristic; all 64 programs whole; every lifted program
+validated; vkshader passes. The last two families, heuristic:
+* **The callback's gating lane bits and mask joins** the analysis cannot prove forced: bound as
+  set where the callback runs, since the query calls it for the candidates the walk let through.
+* **A 64-bit scalar the walk leaves, read after it as a lane mask** (a structure base: the
+  lowering's `lifted_exit_mask`): given the register's value from before the walk, the header
+  join's single entry made before the loop, as the spill registers. 7ec122fc, 9ad35778,
+  d50c03da.
+
+The census count is now 397 loops (407 before): the inner loops reported as orphans were
+claimed by their lifted outer walks.
+
+**Next (phase 1):**
+* no software walk left: a loop the lift cannot take is an error, not a silent fallback;
+* the Xbox BVH builder disabled once no shader reads its structures;
+* what it allocated, copied and synchronised removed;
+* the first run with every walk lifted.
