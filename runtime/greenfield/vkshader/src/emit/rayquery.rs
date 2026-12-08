@@ -182,6 +182,8 @@ pub(super) struct Callback {
     /// explicitly read inside the callback, mapped to the `outer_header` PHI or
     /// pre-loop value they carry into the callback.
     pub forwarded_in_loop_vals: Vec<(Value, Value)>,
+    /// The lane bits and mask joins bound without a proof (pragmatic mode), with their reasons.
+    pub heuristic: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1895,6 +1897,9 @@ fn finalize_candidate(
     let mut heuristic: Vec<String> = Vec::new();
     let mut unproven_vals: Vec<Value> = Vec::new();
     let pragmatic = !super::super::shader::rt_lift_proven();
+    if let Some(cb) = &cand.tri_info.callback {
+        heuristic.extend(cb.heuristic.iter().cloned());
+    }
 
     // 8. Identify EVERY genuinely live-out SSA value defined in `loop_blocks` and
     //    used outside `loop_blocks`, and verify every single one is accounted for!
@@ -3833,6 +3838,7 @@ fn find_triangle_hit_info(
         }
     };
     let mut unproven_lane: Option<String> = None;
+    let mut heuristic_lanes: Vec<String> = Vec::new();
     let mut prebound_lanes = Vec::new();
     let mut prebound_mask_phis = Vec::new();
     let mut seen_lanes = HashSet::new();
@@ -3875,6 +3881,12 @@ fn find_triangle_hit_info(
                         };
                         match val {
                             Some(v) => prebound_lanes.push((lv, v)),
+                            // Pragmatic mode (C10): the callback runs for the candidates the walk let
+                            // through, so its gating bit is taken as set there (heuristic).
+                            None if !super::super::shader::rt_lift_proven() => {
+                                prebound_lanes.push((lv, PreboundLane::Const(true)));
+                                heuristic_lanes.push(format!("a walk lane bit the callback reads, taken as set where it runs: B{}:{} {}", site.0, site.1, ir.inst(site).name()));
+                            }
                             None => {
                                 unproven_lane.get_or_insert_with(|| format!("a walk lane bit the callback reads, not implied where it runs: B{}:{} {}", site.0, site.1, ir.inst(site).name()));
                             }
@@ -3899,6 +3911,11 @@ fn find_triangle_hit_info(
                         };
                         if st.bools.forced(&cb_when, atom) == Some(true) || smt_true() {
                             prebound_mask_phis.push(id);
+                        } else if !super::super::shader::rt_lift_proven() {
+                            // Pragmatic mode: as for a lane bit above, every lane running the
+                            // callback taken as in the walk's mask (heuristic).
+                            prebound_mask_phis.push(id);
+                            heuristic_lanes.push(format!("a walk lane-mask join the callback reads, taken as every lane where it runs: B{pb}"));
                         } else {
                             unproven_lane.get_or_insert_with(|| format!("a walk lane-mask join the callback reads, not implied where it runs: B{pb}"));
                         }
@@ -4093,6 +4110,7 @@ fn find_triangle_hit_info(
         prebound_mask_phis,
         dead_old_dsts,
         forwarded_in_loop_vals,
+        heuristic: heuristic_lanes,
     };
 
 
