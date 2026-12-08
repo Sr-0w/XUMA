@@ -83,6 +83,16 @@ interpolation decorations, `VK_KHR_pipeline_library`, `VK_EXT_shader_object`.
   (`fixed_changes`, `tape::Op::Fixed`). The bake uses umem's device, so it makes the pipelines
   in the same form as the run. Synthetic tests: `fixed_state_maps_the_d3d12_description`,
   `fixed_state_leaves_other_targets_unwritten_with_dual_source`,
-  `fixed_changes_sets_only_what_changed`. `XUMA_DYN_FIXED=0` keeps the old form for the A/B
-  only. Not validated in game yet: next, a bake on an empty pipeline cache (time, driver
-  compiles), then a STRICT run to the boat with vmatch sheets and frame times against vk250.
+  `fixed_changes_sets_only_what_changed`.
+* **Validated** (runs/2026-12-08-common.md):
+  * vk254 (discovery): the same picture to the boat.
+  * vk255 (STRICT): clean to the boat, from empty vkback and AMD caches. It compiled 19,832
+    graphics pipelines (predicted 19,819) in 866 s of driver compiles, 1,091 s for the whole
+    precompile; the cache file is 574 MB, not 9.8 GB.
+  * vk256 (STRICT, `XUMA_DYN_FIXED=0`): its frame and GPU times differ from vk255's no more
+    than two static runs differ.
+  * `XUMA_DYN_FIXED` goes once another measured run confirms the p99.
+* **First launch now** (translations not in the store): about 10 min of translation and 15 min
+  of driver compiles on all cores, before play.
+  * During play a new pipeline still waits for its compile (no drops).
+  * Step 2 (libraries) takes that to a link.
