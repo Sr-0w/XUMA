@@ -1,5 +1,53 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08 (pass B, latest): items 1, 2 and 4 built on `xuma/pass-b2` (worktree wt-passb2, not
+merged, not run in the game); item 3 waits for the Ghidra audit; the slot pipeline is not
+deleted.** Details, acceptance table and runs: [pass-b.md](pass-b.md) "Second branch",
+"Acceptance", "Runs to make after the second branch". This entry replaces the one below it.
+* **Item 2 built**: raw and structured buffer views are read and written by address from their
+  slot's record, whatever the record's kind (view-table entry through the host's tables, constant
+  buffer view inline, placed view through its shape's row), byte exact, bounded as the host's
+  descriptor bounds them. Host: a size per entry, a row per shape, no exact copy for these views,
+  no slot write under the skip. PE: those slots are not sent, nor their end as nulls.
+* **Found on the way**: the Vulkan host's raw load at an address not on 4 bytes reads the dword
+  that holds the byte. Item 1's first form read unaligned constant buffer views two bytes off;
+  fixed (`exact_dwords`), with a GPU test.
+* **Item 4 built**: the budget evicts a copy shown only by view-table entries unmarked for 120
+  presents (a first value, no run behind it); **a texel read of an evicted entry is a rule-32
+  error** and the entry is written again. Depth twins: the depth texture is brought up to date
+  before the first op that does not use the twin (no shader-view read event any more).
+  Write-backs act on unordered slots as before. The PE sends a call's reads only where the
+  renderer acts (unordered views, typed buffers, structures, placed textures), every read under
+  `VKB_STRICT` or `XUMA_C9_EVIDENCE=1` (the C9.4 check).
+* **Not done**: item 3 (placed textures and typed placed buffers stay on the slot path: what the
+  audit must tell is listed in pass-b.md), the deletions (the slot pipeline is the only path a
+  run has validated: its removal is one change after the runs and item 3), GPU tests of atomics
+  and byte accesses by address, of the twins' new rule and of the PE's filters.
+* **Acceptance**: none of the audit's C1 criteria is measured; "0 slot reads" holds by
+  construction for entries, constants and raw or structured buffers only.
+* Suites on the branch's last code commit, with vulkan/xmem-windows 7b2e565b merged
+  (CARGO_BUILD_JOBS=4, no game run): boxon-vkshader 373 passed, vkback 264 with policy,
+  `memory_contracts` and the new `direct_contracts` on the RX 7800 XT, umem 160, frame 19,
+  boxon-gpu-vk `--features vklive --lib` 148, boxon-hle 175; 0 failed.
+* Offline (private `translate-dir`, the store's 25,889 containers, `BOXON_HW_RT=1`): 25,694
+  translated and 195 refused without direct mode; the same with `BOXON_DIRECT_DESC=1`, identical
+  failure lists. Item 2 changes no translation without direct mode (all 25,694 byte-identical
+  before and after it). **The first whole-store direct translation of item 2 refused 490
+  programs more** (the title window's handle of a buffer access leaked into the next image
+  instruction): found by this check, fixed (061e71af), no test of that order of instructions
+  besides it. Driver compiles (private `vk-xlcost`, RX 7800 XT): 150 of 150
+  direct compute translations compile.
+* **GPU cost of the direct form, static, not time** (the same 150 programs, driver code, direct
+  against slot path): buffer descriptor loads 12,873 -> 1,897; by-address loads and stores 2,932
+  -> 149,270 with the first form, about a fifth fewer with the branchless byte-exact load (42
+  programs measured again: 47,471 -> 37,242 against 746); VGPRs +34 %; SGPRs +4 %, the programs
+  at the 100-SGPR mark unchanged (46). Much of it is code that does not run (the past-the-window
+  count's branch at every access, gone with `XUMA_LOWER`'s NO_DIAG; a store's second form), and
+  the record and table reads are made again at every access of a descriptor. **The audit's GPU
+  budget has no room for it if it runs**: the first direct run must compare GPU time (title
+  compute and draws) with the slot path before anything else is concluded, and sharing a
+  descriptor's record and table reads between its accesses is the first thing to do if it costs.
+
 **2026-12-08 (later): pass B, second branch (`xuma/pass-b2`, worktree wt-passb2, not merged, not
 run in the game).** Details: [pass-b.md](pass-b.md) "Second branch" and "Runs to make after the
 second branch".

@@ -147,6 +147,7 @@ lands.
 | Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `TLAS_KEYS`, `PAGE_USAGE_AT`) | vkshader `emit/shader.rs`; vkback imports the t255 ones (boxon-vkshader is a normal dependency since 2026-12-05) | tests in vkback `lib.rs`/`flatviews.rs` (except PAGE_USAGE) | other mirrors still duplicated; `heap_slots` literal x3, no `<= VIEWS_AT` assert (B) |
 | Use marks of descriptors (one bit per host index below the raw twins, set by texel reads under the reading lanes' guard; `MATTRACK_SAMPLED_AT`) | vkshader `emit/shader.rs` (`use_marks`: the tracker's level 3 or direct descriptors); one taker, vkback `entryuse.rs` | `flatviews.rs` tests (layout), vkshader `mattrack_marks_*` and `direct_texel_reads_mark_the_host_index_they_used` on the Vulkan test host | a mark is after the fact (a frame late, one present lost in a race with the clear): no consumer may take "unmarked this present" for disuse; the budget does not act on it yet (pass-b.md) |
 | A constant buffer view named whole in its record (kind 1) read by address, bounded by the record's size | vkshader `lower.rs` `constant_dwords`, `constant_by_address`; record format: boxon-gpu-vk `descriptor/views.rs` `constant_words` | vkshader `direct_constants_named_whole_are_read_by_address_within_their_size` | the size code and the 47-bit address are decoded in three places (PE, `frame::views`, the lowering): the record-format row above |
+| A buffer view read by address from its record (pass B item 2): the view's address, bytes and stride from the record's kind; loads from the very byte, a dword inside the view or 0; stores only whole inside; `VIEW_SIZES` per view-table entry, `VIEW_SHAPES` a row per shape | vkshader `lower.rs` `direct_view`, `direct_memory`; the tables' layout `emit/shader.rs`; the rule "read by address alone" `buffer_view_by_address`; rows and sizes written by vkback `direct.rs` `shape_row`, `bufview.rs` | vkshader `direct_raw_buffers_are_read_and_written_by_address_from_their_records`, `direct_lanes_load_and_store_by_address_through_the_view_their_arm_chose` (Vulkan test host); vkback `direct::tests`, boxon-gpu-vk `raw_and_structured_buffer_shapes_are_read_by_address`; `t255_tests` | the description words are decoded on three sides (vkback `viewdesc`, the PE's windows layouts, the shape rows the shader reads): the two tests share their vectors, no single decoder; atomics and byte accesses by address have no GPU test |
 | Switches that change translation (`DIRECT_DESC`, `HW_RT`, ...) | one reader (`xuma-core::env`) | to add: both sides read the same function | read differently on each side (translator accepts `VICTORY_`, renderer not): can disagree (B/E) |
 | Shader cache keys | one key (translation fingerprint) | — | PE-side `shader_cache.rs` keeps a hand-written switch list (B) |
 | VICREC event format | `vicrec` | to add: boxon-gpu-vk uses `vicrec` | 3 copies (record.rs, vicrec, vklive WRITTEN=9 and the WRITTEN_EXACT bit) |
@@ -304,6 +305,14 @@ Changes proposed to the other contracts:
   resource or placed view): it is made again when next named; the descriptors that showed it are
   read again from title memory at the next Execute, not left null until the title rewrites them".
 
+* **C4, view-table entries and the budget (pass B item 4, 2026-12-08)**: a derived copy shown
+  only by view-table entries is in use while a texel read marks one of them (the shaders' use
+  bits, taken once per present); unmarked for `entryuse::IDLE_PRESENTS` it may be evicted: its
+  entries show nothing from the next submission's slot update on, the image retires behind it.
+  It keeps its logical identity (C4: made again when next named): a texel read that reaches an
+  evicted entry is a rule-32 error and the entry is written again from the view table. Check:
+  vkback `tests/direct_contracts.rs`.
+
 ## C9. GPU -> GPU order and visibility (adopted 2026-12-06, audit docs/xuma/gpu-coherence-audit.md)
 
 C0-C8 own identity (C0/C1), addressing (C2), lifetimes (C4), mapping order (C5), primitives (C6),
@@ -375,7 +384,9 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
   mode a record that changed, a slot read with two records in one submission, and a call that
   reads a record of an older generation of a view-table entry are rule-32 errors; in the slot
   path the same counts are evidence (`XUMA_C9_EVIDENCE=1`). Not covered: slots picked by a
-  computed index (no call names them; 5's reflection is owed for them). Open, to decide on the
+  computed index (no call names them; 5's reflection is owed for them). With the skip the PE
+  sends a call's reads only where the renderer acts; every read under `VKB_STRICT` or
+  `XUMA_C9_EVIDENCE=1`, which is the form the check is complete in. Open, to decide on the
   first evidence run: 4 calls the call's words "the console's content", but the console's GPU
   reads the heap at execution, never before the Execute, so a record rewritten between the call
   and the Execute is read rewritten there too (pass-b.md "The stability check").
