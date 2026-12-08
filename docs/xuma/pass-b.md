@@ -666,3 +666,66 @@ copies are memcpy. The generic equivalent: the card expands the title's records 
   * `shaders/bufdesc.glsl` (`bufdesc_word`) builds a descriptor on the card.
   * The test `the_card_builds_the_drivers_buffer_descriptors` compares about 16,400 descriptors (4 types; random, smallest and largest addresses and sizes) with `vkGetDescriptorEXT`: **byte for byte equal**.
   * Not wired into the slot update yet. Alone it saves only the driver call per buffer slot; the gain comes with step 3, where the card reads the records.
+
+## Pass B v2: implementation plan (2026-12-08, after vk267)
+
+The flow was mapped end to end, from the title's heap write to the slot store. One change to the design above: **the card expands the records the CPU already sends (the `SLOTS` payload: 3 untranslated words a slot), not the title's memory.** Reading title memory would have three costs:
+* a window between the Execute and the head of its submission, where C9.4 shows the words as they were at the call;
+* the CPU could no longer route the records that need it;
+* the in-list scope check needs each slot's last words on the CPU anyway.
+
+Reading title memory stays an option once `XUMA_C9_EVIDENCE` shows that window is stable.
+
+* **Routing, never a silent fallback.** A scan of about 5 ns per record classes each one:
+  * kind 0, by a byte per entry: Ready, NeedsCpu, NotBuilt or Evicted;
+  * kind 2, by a byte per shape, set at the `ViewShape` event;
+  * kinds 1 and 2, by the address's alignment.
+
+  The CPU classes keep today's path in stream order, each class counted:
+  * image creation or re-making;
+  * placed textures and their supersede;
+  * depth twins and the C9.3 target check;
+  * typed texel buffers;
+  * views not on 4 bytes;
+  * structured views, `first != 0` and min-LOD clamps;
+  * samplers.
+
+  A NotBuilt entry is built at once (image made, row written). On the card, a record whose row is not ready is written null and counted (rule 32, read back).
+* **Rows.**
+  * Each view-table entry's host descriptors and t255 words (stride, view address) are a row at host index `VIEWS_AT + e`.
+  * They are written by today's `write_slot` on the entry's virtual address, so all of today's translation is reused.
+  * There is a row-generation table.
+  * An expansion copies the row, builds a buffer descriptor (`bufdesc`) or writes a null.
+* **The store.**
+  * Pending records: one a slot, the latest wins, gathered per slot scope (`descjob.rs`), so C4/C9 are kept.
+  * Dirty bits per 4-byte word, with masked copies, because a block copy must not overwrite a neighbour the card expanded.
+  * `slotupdate.comp` becomes three passes: copies, then a sweep (slots whose row changed are re-expanded, or nulled on a generation mismatch), then expansions.
+* **Naming by row (step 4).**
+  * A GPU `src[slot] = (row, gen)` array and per-row slot counts (atomic ±1 in the expansion), read at completion: the same "named while a slot shows it" rule, per row.
+  * Eviction nulls the row in queue order, then the sweep runs.
+* **Order, each step checked on the card against the CPU path (byte-equal slot ranges):**
+
+  | Step | What it does |
+  |---|---|
+  | A | Infrastructure (rows, pending records, word dirty bits, the three passes), with the GPU test `the_card_expands_records_as_the_cpu_writes_them` |
+  | B | Ready entry records (textures, resource buffers) expanded. `VKB_SLOT_EXPAND` A/B; under STRICT, `VKB_EXPAND_CHECK=N` runs the CPU path for 1 record in N and compares it with a readback (rule 32) |
+  | C | Inline buffers (kinds 1 and 2: aligned, raw or structured, `first == 0`) by `bufdesc` |
+  | D | Non-views and stale records as nulls |
+  | E | The slot ranges belong to the card (a CPU `Store::write` there is a rule-32 error); `opwatch` reads the device buffer |
+  | F | An Execute's index payload copied to staging after the route scan: no `SlotRead` and no translation per record |
+  | G | Naming and eviction by row |
+
+* **Open: the view cut.** The CPU cuts a view at the end of its run (`locate_span`, `descjob.rs`); the card cannot. Uncut, a view reads the bytes that follow, as on the console, and unbound pages read 0. To check first: under STRICT, `locate_span(a).device_address` equals the title window's address plus `a`.
+* **Deleted at the end:**
+  * the parallel prepare (`PARALLEL_SLOTS_MIN`, `prepare_slots_*`, `commit_prepared_chunks`);
+  * the per-slot write paths (`begin_fast_slot`, `write_*_slot`, `write_aligned_buf_aside`, per-slot `slot_set`/`show_image`);
+  * `BufJob` and the per-slot null jobs;
+  * the paged slot cache, which becomes a flat `last_words`;
+  * `view_addr`, `buffer_slots`, `non_null_slots`, `slot_img`/`img_slots`;
+  * direct mode's virtual addressing;
+  * `epoch_reads`/`cur_reads` (dead in live mode).
+* **Labels:**
+  * `live: slot records: route scan (index slots)`;
+  * `live: slot records: in-list compare`;
+  * counts of expanded records by kind, of records sent to the CPU by class, of rows written, of slots re-expanded by the sweep, and of rows not ready (rule 32);
+  * `gpuprof` for the three passes.
