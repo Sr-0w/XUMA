@@ -532,3 +532,24 @@ set aside for the measure, then restored. The sample is 191 compute programs of 
   * Or the slot path stays the architecture, and its per-record CPU cost is the target
     (decode, resolve, write, caches; vkd3d-proton writes a descriptor in tens of ns with
     descriptor buffers).
+
+### Result and decision (2026-12-08)
+
+* **All 191 programs** (slot path against direct mode):
+  * compile 225 s against 1,487 s (x6.6); median 348 ms against 1,731 ms;
+  * p95 3.8 s against 26.5 s; max 9.2 s against 42.7 s;
+  * programs over 5 s: 3 against 67;
+  * VGPR median 69 against 115; by-address loads and stores 4,894 against 210,761.
+* **`XUMA_LOWER=5`** (NO_DIAG + REGIONS, the first 28 programs): direct mode 131 s -> 109 s,
+  still 4.9 times the slot path (22 s); by-address ops 21,642 -> 17,049, against 524.
+* **Decision.**
+  * **The slot path stays the descriptor architecture.** The CPU writes host descriptors,
+    the native model, and shaders stay simple.
+  * **Direct mode is not made the default.** Decoding records in every access costs every
+    shader 5-6x the driver compile and about 1.6x the VGPRs, and it crashed vk258 through
+    the title's stall watchdog.
+  * **Pass B's work becomes the slot path's CPU cost:** about 0.5 us a record, about 72,000
+    records a frame, 36 ms a frame at the boat. The profile now splits it into decode,
+    commit and serial path.
+  * **Direct mode's code is deleted** once the optimised slot path is validated in the
+    baseline.
