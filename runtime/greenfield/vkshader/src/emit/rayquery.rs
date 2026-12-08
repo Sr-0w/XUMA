@@ -1951,7 +1951,8 @@ fn finalize_candidate(
     let others_inputs: HashSet<Value> = other_seeds.iter().map(|&(v, _)| v).collect();
     let (kept_blocks, kept_sites) = cand.tri_info.callback.as_ref().map_or_else(Default::default, |cb| kept_code(p, cb));
     let konst = |v: Value| ir.const_val(v);
-    let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds };
+    let no_accs: HashSet<Value> = HashSet::new();
+    let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds, callback_only: false, acc_vals: &no_accs };
     for &v in &unproven {
         let mut proof = observable_past(p, v, true, &replaced);
         if proof.is_err()
@@ -2063,8 +2064,10 @@ fn finalize_candidate(
                 checks.push((v, Tests::EqualTo(m, ir.const_val(m)), "committed node pointer so far"));
             }
         }
+        let acc_vals: HashSet<Value> = accumulators.iter().flat_map(|a| std::iter::once(a.header_phi).chain(std::iter::once(a.next_val)).chain(a.in_loop_vals.iter().copied()).chain(a.out_vals.iter().copied())).collect();
+        let cb_replaced = Replaced { callback_only: true, acc_vals: &acc_vals, ..replaced };
         for (v, tests, what) in checks {
-            let proof = observed_past(p, v, true, &replaced, tests);
+            let proof = observed_past(p, v, true, &cb_replaced, tests);
             if why_enabled() {
                 eprintln!("HWRT-CB {what} {v:?}: {proof:?}");
             }
@@ -5116,6 +5119,14 @@ pub(super) struct Replaced<'r> {
     /// query gives them `hit ? ((start & !7) ^ 8) | 16 : start`, so a test of equality with a
     /// constant is decided by the two walks' hit status (a chain).
     pub hit_seeds: &'r HashMap<Value, Vec<Value>>,
+    /// Only the walk's own blocks (its kept callback): for what the callback's lowering binds
+    /// (candidate state, old destinations). Past the walk a value of it is a live-out, which the
+    /// query's result materializes and its own proof covers, not the callback's binding.
+    pub callback_only: bool,
+    /// With `callback_only`: the callback's accumulators (header joins, in-walk copies and the
+    /// values they carry out), which do take the callback's values past the walk; reaching one is
+    /// refused.
+    pub acc_vals: &'r HashSet<Value>,
 }
 
 /// Whether `inst` at `site` overwrites VGPR `reg` whole in every lane that runs it, so the
@@ -5439,11 +5450,14 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
     loop {
         let mut grew = false;
         for (bb, blk) in p.blocks.iter().enumerate() {
+            // Past the walk, a value of the walk is a live-out the query materializes, unless it
+            // is a callback accumulator's (`callback_only`).
+            let walk_value = |a: &Value| r.callback_only && !r.own.contains(&bb) && def_block.get(a).is_some_and(|d| r.own.contains(d)) && !r.acc_vals.contains(a);
             let inside = r.own.contains(&bb) && !r.kept_blocks.contains(&bb);
             let other = !inside && r.others.contains(&bb);
             let header = blk.preds.iter().any(|&q| q >= bb);
             for ph in &blk.phis {
-                let reads: Vec<(usize, Value)> = ph.args.iter().copied().enumerate().filter(|(_, a)| dep.contains_key(a)).collect();
+                let reads: Vec<(usize, Value)> = ph.args.iter().copied().enumerate().filter(|(_, a)| dep.contains_key(a) && !walk_value(a)).collect();
                 if reads.is_empty() {
                     continue;
                 }
@@ -5535,6 +5549,9 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                 // Each dependent read with the lanes where the value it takes is the walk's.
                 let mut reads: Vec<(Value, Lanes)> = Vec::new();
                 for &(reg, v) in &inst.reads {
+                    if walk_value(&v) {
+                        continue;
+                    }
                     let Some(l) = dep.get(&v) else { continue };
                     if overwrites_whole(inst, (bb, i), reg, st) {
                         continue;
