@@ -271,7 +271,8 @@ impl VulkanBackend {
         self.reserve.touched_frame = self.frame_no;
         if self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no)).is_none() {
             self.reserve.unnamed.add(id);
-            if let Some(img) = self.images.get(&id) {
+            // (An image bound in place holds title memory, no device memory: never counted.)
+            if let Some(img) = self.images.get(&id).filter(|i| !self.in_place.contains_key(&i.image)) {
                 let at = self.arena_of.get(&img.image).map(|p| p.0);
                 self.reserve.placed.insert(id, at);
                 match at {
@@ -451,7 +452,8 @@ impl VulkanBackend {
             if umem::loud::strict() {
                 let all = self.evictable_now();
                 let of_kind = |k: umem::Kind| (k == umem::Kind::Vram) == (kind == umem::Kind::Vram);
-                let own = all.iter().filter(|c| of_kind(c.4) && c.3.is_none()).count();
+                let in_place = |id: u64| self.images.get(&id).is_some_and(|i| self.in_place.contains_key(&i.image));
+                let own = all.iter().filter(|c| of_kind(c.4) && c.3.is_none() && !in_place(c.1)).count();
                 let mut per: std::collections::HashMap<usize, usize> = Default::default();
                 for c in all.iter().filter(|c| of_kind(c.4)) {
                     if let Some(b) = c.3 {
