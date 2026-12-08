@@ -418,6 +418,56 @@ pub(crate) fn depth_format(g: &frame::gfx::GraphicsState) -> vk::Format {
     )
 }
 
+/// What a pipeline is made from, as [`make`] sees it: two jobs with the same key make the same
+/// pipeline (the same create info, so one driver compile and one cache entry). The stages by
+/// identity; for a graphics job with [`DYN_FIXED`], only what [`make_gfx`] writes besides its
+/// placeholders (vertex input, attachment formats, sample count and mask, polygon mode, alpha to
+/// coverage, dual-source blending, which rewrites the pixel shader, and the attachment count),
+/// without it the whole state. The layout is the stages' (`layout::pipeline_layout_for`).
+pub fn form_key(job: &Job) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    for (st, code, waves) in &job.stages {
+        h.update(&st.as_raw().to_le_bytes());
+        match code {
+            Code::Db(_, stage, hash) => {
+                h.update(b"db:");
+                h.update(stage.as_bytes());
+                h.update(hash.as_bytes());
+            }
+            Code::Words(w) => {
+                h.update(b"words:");
+                h.update(bytemuck_words(w));
+            }
+            Code::Shared(w) => {
+                h.update(b"words:");
+                h.update(bytemuck_words(w));
+            }
+        }
+        h.update(format!("{waves:?}").as_bytes());
+    }
+    if let Some(gx) = &job.gfx {
+        let g = &gx.g;
+        for b in &gx.vbinds {
+            h.update(format!("b{} {:?};", b.binding, b.input_rate).as_bytes());
+        }
+        for a in &gx.vattrs {
+            h.update(format!("a{} {} {:?} {};", a.location, a.binding, a.format, a.offset).as_bytes());
+        }
+        if DYN_FIXED.load(std::sync::atomic::Ordering::Relaxed) {
+            let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
+            h.update(format!("dyn {:?} {} {} {} {} {} {} {dual}", &g.rt_formats[..g.rt_count.min(8) as usize], g.rt_count, g.depth_format, g.samples, g.sample_mask, g.fill_mode, g.alpha_to_coverage).as_bytes());
+        } else {
+            h.update(format!("{g:?}").as_bytes());
+        }
+    }
+    h.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+fn bytemuck_words(w: &[u32]) -> &[u8] {
+    // SAFETY: u32 has no padding; the bytes of the slice, in place.
+    unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), std::mem::size_of_val(w)) }
+}
+
 fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;

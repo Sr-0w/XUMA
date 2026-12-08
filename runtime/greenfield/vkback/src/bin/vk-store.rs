@@ -766,6 +766,10 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let total = entries.len();
     let (next, gfx_ok, cs_ok, untranslated, failed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
+    // Each pipeline form once (`pipejob::form_key`): the recorded pipelines that differ only in
+    // state set per draw are one pipeline (docs/xuma/pipeline-compile.md).
+    let forms: Mutex<std::collections::HashSet<[u8; 16]>> = Mutex::new(Default::default());
+    let same_form = AtomicUsize::new(0);
     eprintln!("vk-store bake-pipelines: {} ({total} recorded pipelines, {} jobs, cache {:.1} MB)", bd.dev.name, args.jobs, before_mb);
     vkback::shader::progress_step(3, total);
 
@@ -834,10 +838,15 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
                     }
                 };
                 let is_gfx = gfx.is_some();
+                let mut job = Job { id: 0, n: 0, stages, layout: vk::PipelineLayout::null(), gfx };
+                if !forms.lock().unwrap().insert(pipejob::form_key(&job)) {
+                    same_form.fetch_add(1, Relaxed);
+                    continue;
+                }
                 match layout::pipeline_layout_for(&bd.dev, bd.base_layout.sets, &trs) {
                     Ok((pipe_layout, set2, samplers)) => {
-                        let has_rect = stages.iter().any(|(f, _, _)| *f == vk::ShaderStageFlags::GEOMETRY);
-                        let mut job = Job { id: 0, n: 0, stages, layout: pipe_layout, gfx };
+                        let has_rect = job.stages.iter().any(|(f, _, _)| *f == vk::ShaderStageFlags::GEOMETRY);
+                        job.layout = pipe_layout;
                         let made = pipejob::make(&bd.dev.dev, bd.pcache, &job).or_else(|e| {
                             if is_gfx && has_rect {
                                 job.stages.retain(|(f, _, _)| *f != vk::ShaderStageFlags::GEOMETRY);
@@ -875,9 +884,10 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
         eprintln!("vk-store bake-pipelines: first failure: {err}");
     }
     println!(
-        "vk-store bake-pipelines: {total} recorded pipelines -> {} graphics + {} compute compiled, {} untranslated, {} failed; cache {}: {:.1} -> {:.1} MB in {:.1} s",
+        "vk-store bake-pipelines: {total} recorded pipelines -> {} graphics + {} compute compiled, {} the same form as another, {} untranslated, {} failed; cache {}: {:.1} -> {:.1} MB in {:.1} s",
         gfx_ok.load(Relaxed),
         cs_ok.load(Relaxed),
+        same_form.load(Relaxed),
         untranslated.load(Relaxed),
         failed.load(Relaxed),
         pcache_path.display(),
