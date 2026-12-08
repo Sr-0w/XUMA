@@ -152,7 +152,7 @@ pub(super) struct Callback {
     pub committed_tri_old: Option<Value>,
     pub committed_inst_old: Option<Value>,
     /// The walk's starting values of those (what they hold before any commit): the query gives
-    /// them as `hit ? miss ^ 1 : miss` (C10; set when the query is made).
+    /// them as `hit ? (miss & !7) ^ 8 : miss` (C10; set when the query is made).
     pub committed_tri_miss: Option<Value>,
     pub committed_inst_miss: Option<Value>,
     pub committed_u_old: Option<Value>,
@@ -4867,21 +4867,34 @@ pub(super) struct Replaced<'r> {
 
 /// Whether `inst` at `site` overwrites VGPR `reg` whole in every lane that runs it, so the
 /// register's old value (an implicit read in the IR: lanes outside EXEC keep it) reaches nothing:
-/// a plain vector ALU write (no SDWA or DPP, no 16-bit half, no lane-indexed or relative form),
-/// unguarded, outside a wave-wide region; as the lowering writes it (`Lower::write_placed` takes
+/// a plain vector ALU write (no SDWA or DPP, no 16-bit half, no lane-indexed or relative form)
+/// or a whole-dword load, unguarded, outside a wave-wide region; as the lowering writes it (`Lower::write_placed` takes
 /// the old value only under a guard; SDWA, DPP, 16-bit halves, `v_writelane`, permutes and
 /// relative moves keep old bits).
 fn overwrites_whole(inst: &Inst, site: Site, reg: Reg, st: &crate::structure::Structured) -> bool {
-    let Fields::Valu(v) = &inst.fields else { return false };
     let n = inst.name();
-    matches!(reg, Reg::V(_))
+    let whole = match &inst.fields {
+        Fields::Valu(v) => {
+            v.sdwa.is_none()
+                && v.dpp.is_none()
+                && v.opsel == 0
+                && !n.contains("16")
+                && !["writelane", "permlane", "movrel", "swaprel", "mac", "dot"].iter().any(|k| n.contains(k))
+        }
+        // A load writes whole dwords in the lanes that run it (not a 16-bit half, not into LDS,
+        // not an atomic's returned value): the lowering's `write` too.
+        Fields::Flat { .. } | Fields::Buffer { .. } | Fields::Ds { .. } | Fields::Image { .. } => {
+            ["global_load_", "flat_load_", "scratch_load_", "buffer_load_", "tbuffer_load_", "ds_read", "image_load", "image_sample", "image_gather4"].iter().any(|k| n.starts_with(k))
+                && !n.contains("d16")
+                && !n.contains("lds")
+                && !n.contains("atomic")
+        }
+        _ => false,
+    };
+    whole
+        && matches!(reg, Reg::V(_))
         && !is_explicit_read(inst, reg)
         && inst.writes.iter().any(|&(w, _)| w == reg)
-        && v.sdwa.is_none()
-        && v.dpp.is_none()
-        && v.opsel == 0
-        && !n.contains("16")
-        && !["writelane", "permlane", "movrel", "swaprel", "mac", "dot"].iter().any(|k| n.contains(k))
         && st.guards[site.0][site.1].is_none()
         && !st.wide.contains(&site.0)
 }
@@ -4930,6 +4943,63 @@ fn tests_sign(inst: &Inst, copy: &HashSet<Value>) -> bool {
     (ours(&v.src[0]) && zero(&v.src[1])) || (ours(&v.src[1]) && zero(&v.src[0]))
 }
 
+/// The bits of a copy's node type `inst` takes (`v_and_b32 x, m` with `m` within 7, or
+/// `v_bfe_u32 x, 0, 3`): the mask.
+fn takes_node_type(inst: &Inst, copy: &HashSet<Value>) -> Option<u32> {
+    let Fields::Valu(v) = &inst.fields else { return None };
+    if v.sdwa.is_some() || v.dpp.is_some() || v.neg != 0 || v.abs != 0 {
+        return None;
+    }
+    let ours = |o: &Operand| read_op(inst, o).is_some_and(|x| copy.contains(&x));
+    let within = |m: Option<u32>| m.filter(|&m| m & !7 == 0);
+    match inst.name() {
+        "v_and_b32" if v.src.len() == 2 => {
+            if ours(&v.src[0]) { within(const_u32(&v.src[1])) } else if ours(&v.src[1]) { within(const_u32(&v.src[0])) } else { None }
+        }
+        "v_bfe_u32" if v.src.len() == 3 && ours(&v.src[0]) && const_u32(&v.src[1]) == Some(0) && const_u32(&v.src[2]) == Some(3) => Some(7),
+        _ => None,
+    }
+}
+
+/// Whether `inst` compares a node type in `types` (with the bits it kept) with a constant and
+/// gives the same outcome for every triangle node type (0 to 3): the query commits triangles only, so on a hit the outcome
+/// is the console's whatever triangle it was.
+fn tests_triangle_type(inst: &Inst, types: &HashMap<Value, u32>) -> bool {
+    let n = inst.name();
+    let Some(rest) = n.strip_prefix("v_cmp_").or_else(|| n.strip_prefix("v_cmpx_")) else { return false };
+    let Some((kind, ty)) = rest.split_once('_') else { return false };
+    let Fields::Valu(v) = &inst.fields else { return false };
+    if v.sdwa.is_some() || v.dpp.is_some() || v.neg != 0 || v.abs != 0 || v.src.len() != 2 || !matches!(ty, "u32" | "i32") {
+        return false;
+    }
+    let mask = |o: &Operand| read_op(inst, o).and_then(|x| types.get(&x).copied());
+    let (k, type_first, m) = match (mask(&v.src[0]), mask(&v.src[1]), const_u32(&v.src[0]), const_u32(&v.src[1])) {
+        (Some(m), _, _, Some(k)) => (k, true, m),
+        (_, Some(m), Some(k), _) => (k, false, m),
+        _ => return false,
+    };
+    let outcome = |t: u32| {
+        let t = t & m;
+        let (a, b) = if type_first { (t, k) } else { (k, t) };
+        let (sa, sb) = (a as i32, b as i32);
+        match (kind, ty) {
+            ("eq", _) => Some(a == b),
+            ("ne" | "lg", _) => Some(a != b),
+            ("lt", "u32") => Some(a < b),
+            ("le", "u32") => Some(a <= b),
+            ("gt", "u32") => Some(a > b),
+            ("ge", "u32") => Some(a >= b),
+            ("lt", _) => Some(sa < sb),
+            ("le", _) => Some(sa <= sb),
+            ("gt", _) => Some(sa > sb),
+            ("ge", _) => Some(sa >= sb),
+            _ => None,
+        }
+    };
+    let first = outcome(0);
+    first.is_some() && (1..4).all(|t| outcome(t) == first)
+}
+
 /// Whether `inst` tests a value for equality with `miss` (either operand order), so its result is
 /// the hit status when the value is a committed node pointer given as `hit ? other : miss`.
 fn tests_against(inst: &Inst, dep: &HashSet<Value>, miss: (Value, Option<u32>), konst: &dyn Fn(Value) -> Option<u32>) -> bool {
@@ -4963,19 +5033,87 @@ enum Tests {
     Sign,
 }
 
+/// Lanes as a disjunction of conjunctions of the structure's conditions (`(b, holds)` as in
+/// [`crate::structure::Bools::meet`]); `[[]]` is every lane, `[]` none.
+type Lanes = Vec<Vec<(Bool, bool)>>;
+
+/// At most this many conjunctions per value, and conditions per conjunction: past it, the
+/// value's lanes are taken as every lane (an over-approximation, never fewer lanes).
+const MAX_CLAUSES: usize = 48;
+const MAX_CONDS: usize = 24;
+
+/// `a` with every conjunction also requiring `with`.
+fn lanes_and(a: &Lanes, with: &[(Bool, bool)]) -> Lanes {
+    a.iter()
+        .map(|c| {
+            let mut c = c.clone();
+            for &w in with {
+                if !c.contains(&w) {
+                    c.push(w);
+                }
+            }
+            c
+        })
+        .collect()
+}
+
+/// `into` with `add`'s conjunctions; whether it grew. Too many, or too long: every lane.
+fn lanes_union(into: &mut Lanes, add: Lanes) -> bool {
+    if into.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let mut grew = false;
+    for mut c in add {
+        c.sort_unstable();
+        if c.len() > MAX_CONDS {
+            c.clear();
+        }
+        if c.is_empty() {
+            *into = vec![vec![]];
+            return true;
+        }
+        if !into.contains(&c) {
+            into.push(c);
+            grew = true;
+        }
+    }
+    if into.len() > MAX_CLAUSES {
+        *into = vec![vec![]];
+    }
+    grew
+}
+
 fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_>, tests: Tests) -> Result<(), String> {
     const MEMORY: [&str; 26] = ["buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_", "gds_", "s_load_", "s_buffer_", "s_store_", "s_atomic_", "s_scratch_", "exp", "s_sendmsg", "s_cbranch", "s_setpc", "s_swappc", "s_getpc", "s_call", "s_trap", "s_rfe", "s_dcache", "s_icache", "s_memtime", "s_memrealtime"];
     let observable = |inst: &Inst| -> bool {
         let n = inst.name();
         MEMORY.iter().any(|m| n.starts_with(m)) || inst.writes.iter().any(|(w, _)| matches!(w, Reg::S(c) if *c == EXEC || *c == EXEC + 1))
     };
-    let mut dep: HashSet<Value> = HashSet::from([start]);
-    // The dependent values that are the start value itself (plain copies and joins of copies).
-    let mut copy: HashSet<Value> = HashSet::from([start]);
-    // The dependent values made past the walk (outside its blocks): one of them read inside the
-    // walk came around an enclosing loop into it. (Values its kept callback makes and the walk
-    // reads are the walk's own state, which the query replaces.)
-    let mut past: HashSet<Value> = if start_in_walk { HashSet::new() } else { HashSet::from([start]) };
+    let st = r.st;
+    // The lanes that run instruction `i` of block `bb`.
+    let at = |bb: usize, i: usize| -> Vec<(Bool, bool)> {
+        let mut w = vec![(st.reach[bb], true)];
+        if let Some(g) = st.guards[bb][i] {
+            w.push((g, true));
+        }
+        w
+    };
+    // The lanes that go from block `q` to block `b` (a wave-wide block: every lane that reaches it).
+    let edge = |q: usize, b: usize| -> Vec<(Bool, bool)> {
+        let mut w = vec![(st.reach[q], true)];
+        if let crate::structure::LaneExit::Branch { when, taken, not_taken } = st.exits[q]
+            && taken != not_taken
+            && !st.wide.contains(&q)
+        {
+            w.push((when, taken == b));
+        }
+        w
+    };
+    // Path sensitivity (G2 step 4; after dakisback2 5485daf's lane disjointness, GPL-3.0): each
+    // dependent value with the lanes where it holds the walk's value. A read is observable only
+    // where its lanes can meet those. A join at a loop header (an edge from a later block) loses
+    // the conditions: an atom there may be another iteration's.
+    let mut dep: HashMap<Value, Lanes> = HashMap::from([(start, vec![vec![]])]);
     // How each dependent value became one (diagnostics): the value it came from and where.
     let mut via: HashMap<Value, (Value, String)> = HashMap::new();
     let chain = |via: &HashMap<Value, (Value, String)>, mut v: Value| -> String {
@@ -4988,57 +5126,104 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
             }
         }
         steps.reverse();
-        if steps.is_empty() { String::new() } else { format!(" (via {})", steps.join(" <- ").replace(" <- ", ", ")) }
+        if steps.is_empty() { String::new() } else { format!(" (via {})", steps.join(", ")) }
     };
+    // The dependent values that are the start value itself (plain copies and joins of copies).
+    let mut copy: HashSet<Value> = HashSet::from([start]);
+    // Node types taken from copies (`Tests::EqualTo`: the hit value's type is a triangle's).
+    let mut types: HashMap<Value, u32> = HashMap::new();
+    // The dependent values made past the walk (outside its blocks): one of them read inside the
+    // walk came around an enclosing loop into it. (Values its kept callback makes and the walk
+    // reads are the walk's own state, which the query replaces.)
+    let mut past: HashSet<Value> = if start_in_walk { HashSet::new() } else { HashSet::from([start]) };
+    let meets = |l: &Lanes, w: &[(Bool, bool)]| l.iter().any(|c| {
+        let mut all = c.clone();
+        all.extend_from_slice(w);
+        st.bools.meet(&all)
+    });
     loop {
         let mut grew = false;
         for (bb, blk) in p.blocks.iter().enumerate() {
             let inside = r.own.contains(&bb) && !r.kept_blocks.contains(&bb);
             let other = !inside && r.others.contains(&bb);
+            let header = blk.preds.iter().any(|&q| q >= bb);
             for ph in &blk.phis {
-                let reads: Vec<Value> = ph.args.iter().copied().filter(|a| dep.contains(a)).collect();
-                if reads.is_empty() || dep.contains(&ph.value) {
+                let reads: Vec<(usize, Value)> = ph.args.iter().copied().enumerate().filter(|(_, a)| dep.contains_key(a)).collect();
+                if reads.is_empty() {
                     continue;
                 }
                 if inside {
-                    if reads.iter().any(|a| past.contains(a)) {
+                    if reads.iter().any(|(_, a)| past.contains(a)) {
                         return Err(format!("B{bb}: a join of the walk takes it (an enclosing loop)"));
                     }
                     continue;
                 }
                 if other {
-                    if reads.iter().any(|a| r.others_inputs.contains(a)) || r.others_inputs.contains(&ph.value) {
+                    if reads.iter().any(|(_, a)| r.others_inputs.contains(a)) || r.others_inputs.contains(&ph.value) {
                         return Err(format!("B{bb}: an input of another lifted walk"));
                     }
                     continue;
                 }
-                dep.insert(ph.value);
-                // (A join of copies, or of copies and the miss value itself, is still `hit ? other : miss`.)
-                if ph.args.iter().all(|a| copy.contains(a) || matches!(tests, Tests::EqualTo(m, k) if m == *a || (k.is_some() && (r.konst)(*a) == k))) {
-                    copy.insert(ph.value);
+                let mut lanes: Lanes = Vec::new();
+                for &(n, a) in &reads {
+                    let q = blk.preds[n];
+                    let l = if header { vec![vec![]] } else { lanes_and(&dep[&a], &edge(q, bb)) };
+                    lanes_union(&mut lanes, l);
                 }
-                via.insert(ph.value, (reads[0], format!("phi B{bb}")));
-                grew = true;
+                lanes.retain(|c| st.bools.meet(c));
+                if lanes.is_empty() {
+                    continue;
+                }
+                let was_new = !dep.contains_key(&ph.value);
+                let entry = dep.entry(ph.value).or_default();
+                if lanes_union(entry, lanes) || was_new {
+                    grew = true;
+                    if !r.own.contains(&bb) {
+                        past.insert(ph.value);
+                    }
+                    via.entry(ph.value).or_insert((reads[0].1, format!("phi B{bb}")));
+                }
+                if ph.args.iter().all(|a| copy.contains(a) || matches!(tests, Tests::EqualTo(m, k) if m == *a || (k.is_some() && (r.konst)(*a) == k))) {
+                    grew |= copy.insert(ph.value);
+                }
             }
             for (i, inst) in blk.insts.iter().enumerate() {
                 let inside = inside && !r.kept_sites.contains(&(bb, i));
-                let reads: Vec<Value> = inst
-                    .reads
-                    .iter()
-                    .filter(|&&(reg, v)| dep.contains(&v) && !overwrites_whole(inst, (bb, i), reg, r.st))
-                    .map(|&(_, v)| v)
-                    .collect();
+                let lanes_here = at(bb, i);
+                // Each dependent read with the lanes where the value it takes is the walk's.
+                let mut reads: Vec<(Value, Lanes)> = Vec::new();
+                for &(reg, v) in &inst.reads {
+                    let Some(l) = dep.get(&v) else { continue };
+                    if overwrites_whole(inst, (bb, i), reg, st) {
+                        continue;
+                    }
+                    let implicit = matches!(reg, Reg::V(_)) && !is_explicit_read(inst, reg) && inst.writes.iter().any(|&(w, _)| w == reg);
+                    let mut lanes = if implicit {
+                        // An old destination stays only in lanes the write leaves out: those
+                        // outside the instruction's guard.
+                        match st.guards[bb][i] {
+                            Some(g) => lanes_and(l, &[(st.reach[bb], true), (g, false)]),
+                            None => lanes_and(l, &[(st.reach[bb], true)]),
+                        }
+                    } else {
+                        lanes_and(l, &lanes_here)
+                    };
+                    lanes.retain(|c| st.bools.meet(c));
+                    if !lanes.is_empty() {
+                        reads.push((v, lanes));
+                    }
+                }
                 if reads.is_empty() {
                     continue;
                 }
                 if inside {
-                    if reads.iter().any(|a| past.contains(a)) {
+                    if reads.iter().any(|(a, _)| past.contains(a)) {
                         return Err(format!("B{bb} {:#x} {} in the walk reads it (an enclosing loop)", inst.machine.offset, inst.name()));
                     }
                     continue;
                 }
                 if other {
-                    if reads.iter().any(|a| r.others_inputs.contains(a)) {
+                    if reads.iter().any(|(a, _)| r.others_inputs.contains(a)) {
                         return Err(format!("B{bb} {:#x} {}: an input of another lifted walk", inst.machine.offset, inst.name()));
                     }
                     continue;
@@ -5048,14 +5233,25 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                 }
                 let cut = match tests {
                     Tests::None => false,
-                    Tests::EqualTo(m, k) => tests_against(inst, &copy, (m, k), r.konst),
+                    Tests::EqualTo(m, k) => tests_against(inst, &copy, (m, k), r.konst) || tests_triangle_type(inst, &types),
                     Tests::Sign => tests_sign(inst, &copy),
                 };
                 if cut {
                     continue;
                 }
+                if matches!(tests, Tests::EqualTo(..))
+                    && let Some(m) = takes_node_type(inst, &copy)
+                {
+                    for &(_, w) in &inst.writes {
+                        types.insert(w, m);
+                    }
+                }
                 if observable(inst) {
-                    return Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), chain(&via, reads[0])));
+                    // Observable only where the lanes that run it can hold the walk's value.
+                    if reads.iter().any(|(_, l)| meets(l, &lanes_here)) {
+                        return Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), chain(&via, reads[0].0)));
+                    }
+                    continue;
                 }
                 let copies = matches!(inst.name(), "v_mov_b32" | "s_mov_b32")
                     && match &inst.fields {
@@ -5063,17 +5259,23 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                         _ => true,
                     }
                     && inst.reads.iter().any(|&(reg, v)| copy.contains(&v) && is_explicit_read(inst, reg))
-                    && r.st.guards[bb][i].is_none();
+                    && st.guards[bb][i].is_none();
+                let mut lanes: Lanes = Vec::new();
+                for (_, l) in &reads {
+                    lanes_union(&mut lanes, l.clone());
+                }
                 for &(_, w) in &inst.writes {
                     if copies {
-                        copy.insert(w);
+                        grew |= copy.insert(w);
                     }
-                    if !r.own.contains(&bb) {
-                        past.insert(w);
-                    }
-                    if dep.insert(w) {
-                        via.insert(w, (reads[0], format!("{:#x} {}", inst.machine.offset, inst.name())));
+                    let was_new = !dep.contains_key(&w);
+                    let entry = dep.entry(w).or_default();
+                    if lanes_union(entry, lanes.clone()) || was_new {
                         grew = true;
+                        if !r.own.contains(&bb) {
+                            past.insert(w);
+                        }
+                        via.entry(w).or_insert((reads[0].0, format!("{:#x} {}", inst.machine.offset, inst.name())));
                     }
                 }
             }
@@ -6608,6 +6810,16 @@ fn blas_base_has_unhandled_load(
 // ---------------------------------------------------------------------------
 
 impl<'a> Lower<'a> {
+    /// The node pointer the lift gives for a committed hit: `(start & !7) ^ 8`, never the walk's
+    /// start value (bit 3 differs) and a triangle node's type (0) in its low bits (C10: its uses
+    /// are equality tests against `start` and triangle-type tests, `observed_past`).
+    fn hit_pointer(&mut self, block: usize, start: V) -> V {
+        let not7 = self.s.m.i32(!7);
+        let k8 = self.s.m.i32(8);
+        let base = self.s.m.bin(block, Bin::And, start, not7);
+        self.s.m.bin(block, Bin::Xor, base, k8)
+    }
+
     /// What a lifted query reads, computed at `self.cur` from the current values of its inputs:
     /// the top-level structure's handle (and, for a heap structure, whether the host has none
     /// for its address: entry 0), the ray, its t range, the instance mask. One definition for the
@@ -6788,7 +7000,7 @@ impl<'a> Lower<'a> {
         }
 
         // The committed node pointers' start values, read here before the callback's lowering
-        // binds the walk's in-loop values (step 6 gives `hit ? start ^ 1 : start`, C10).
+        // binds the walk's in-loop values (step 6 gives `hit ? (start & !7) ^ 8 : start`, C10).
         let mut starts: HashMap<Value, V> = HashMap::new();
         for &(_, kind, init) in &q.live_outs {
             if let (LiveOutKind::CommittedHitSentinel, Some(hp)) = (kind, init)
@@ -6872,7 +7084,7 @@ impl<'a> Lower<'a> {
                     let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
                     self.as_int(f)
                 }),
-                // `hit ? miss ^ 1 : miss`, `miss` the walk's starting value: what the analysis
+                // `hit ? (miss & !7) ^ 8 : miss`, `miss` the walk's starting value: what the analysis
                 // proved its uses read (the hit status, by equality with `miss`; step 12).
                 LiveOutKind::CommittedHitSentinel => {
                     let hit = *cached_sent.get_or_insert_with(|| {
@@ -6882,8 +7094,7 @@ impl<'a> Lower<'a> {
                     });
                     let miss = init_phi.and_then(|hp| starts.get(&hp).copied()).ok_or_else(|| fail("committed node pointer without its starting value"))?;
 
-                    let k1 = self.s.m.i32(1);
-                    let other = self.s.m.bin(done_blk, Bin::Xor, miss, k1);
+                    let other = self.hit_pointer(done_blk, miss);
                     self.s.m.select(done_blk, hit, other, miss)
                 }
                 LiveOutKind::CommittedBaryU => *cached_u.get_or_insert_with(|| {
@@ -7060,12 +7271,12 @@ impl<'a> Lower<'a> {
                     .ray_query_state_i32(cb_body, rq, rq_op::COMMITTED_STATUS);
                 let k1 = self.s.m.i32(1);
                 let is_hit = self.s.m.cmp(cb_body, pred::EQ, st_i, k1);
-                // `hit ? miss ^ 1 : miss`: what the analysis proved the callback reads of it.
+                // `hit ? (miss & !7) ^ 8 : miss`: what the analysis proved the callback reads of it.
                 for (old, miss) in [(cb.committed_tri_old, cb.committed_tri_miss), (cb.committed_inst_old, cb.committed_inst_miss)] {
                     if let Some(v) = old {
                         let miss = miss.ok_or_else(|| fail("committed node pointer so far without its starting value"))?;
                         let m = self.i32_of(miss).map_err(fail)?;
-                        let other = self.s.m.bin(cb_body, Bin::Xor, m, k1);
+                        let other = self.hit_pointer(cb_body, m);
                         let sent = self.s.m.select(cb_body, is_hit, other, m);
                         self.vals.insert(v, Val::I32(sent));
                     }

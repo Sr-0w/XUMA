@@ -25,6 +25,16 @@ g2-external-review.md.
   run re-bakes everything. umem and vkback enable VK_KHR_ray_tracing_position_fetch, with
   ALLOW_DATA_ACCESS on bottom levels. The test checks DXIL validity, the SPIR-V position fetch and
   the pipeline on the RX 7800 XT. No lifted loop uses it yet: those programs wait on step 4.
+* G2 step 4, first wave: the dependence closure is path-sensitive (lane conditions per value).
+  Whole-dword loads overwrite their register. Hit pointers have a triangle type and their type
+  tests are cut. Result: 22 of 407 loops lifted. Next: committed-attribute rules, then walks fed
+  by walks. Details: g2-ray-queries.md.
+* Fable's pass B (xuma/pass-b2, 42da2396): items 1, 2 and 4 are built behind
+  BOXON_DIRECT_DESC/SKIP (off by default), with classic translations byte-identical. Item 3
+  waits on my Ghidra audit: Fable's 4 questions are in its report, in pass-b.md. The slot
+  pipeline is not deleted. No acceptance criterion is measured. Risk: about 50x more by-address
+  operations in direct mode, so sharing descriptor reads may come first. B is NOT closed. The
+  merge is only for the common runs' measurements.
 * Coverage after the proofs (store, 64 programs with walks, Vulkan host settings): 10 of 407
   loops lifted (4 programs fully, 6 partly); it was 362 before (unproven); the drop is accepted
   by the lead until the path-sensitive analysis (step 4). Details: g2-ray-queries.md.

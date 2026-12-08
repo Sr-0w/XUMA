@@ -51,6 +51,32 @@ Those chains need the path-sensitive analysis: is the walk's value the one selec
 - **Start value read after the callback rebound it.** The emission read the committed pointer's start value after the callback's lowering had rebound the walk's header join, which gave a forward reference. It is now read before the callback.
 - **Wrong test host.** The store test ran with the D3D12 host's wave (32), unlike translate-dir. It now uses the Vulkan host's settings.
 
+## Step 4: path-sensitive analysis (first wave, 2026-12-08)
+
+`observed_past` now keeps, for each dependent value, the lanes where it holds the walk's value:
+a disjunction of conjunctions of the structuriser's conditions.
+- **Joins:** the edge's lanes, from the predecessor's reach and branch condition. A wave-wide block takes every lane that reaches it.
+- **Instructions:** the lanes that run them. An old destination keeps only the lanes outside the instruction's guard.
+- **Loop headers:** a join at a loop header loses the conditions (an atom there may belong to another iteration; dakisback2 5485daf's rule).
+- **Size cap:** past 48 conjunctions or 24 conditions, every lane is assumed.
+- **Observable reads:** a read is refused only where its lanes can meet those (`Bools::meet`, which says "can" when its budget runs out).
+
+With it:
+- **Whole-dword loads** (global, buffer, LDS, image loads and samples; not d16, not into LDS, not atomics) overwrite their register like plain VALU writes. Their old destination is no read.
+- **The committed node pointer** is given as `(start & !7) ^ 8` on a hit, which is a triangle node's type, never the start value. Tests of its type bits (a mask within 7) against a constant are cut when their outcome is the same for every triangle type, 0 to 3: the query commits triangles only.
+
+| Stage | Loops lifted (of 407) |
+|---|---|
+| step 1 proofs only | 10 |
+| + lane conditions | 16 |
+| + whole-dword loads, triangle-type tests | 22 (5 programs fully, 10 partly) |
+
+Every parity translation validates; vkshader 372 tests pass.
+
+**Next refusals, by count:**
+- a walk value reaching a load address or an EXEC write through merges. The value is often the walk's own state in another register, so these need the committed-attribute rules (gpurt `RayQuery1_1` state model);
+- inputs of another lifted walk (`image_bvh_intersect_ray`), i.e. walks fed by walks.
+
 ## Step 2: XUMA_RT_PARITY (built, offline-validated; not yet run in the game)
 
 ### Switch
