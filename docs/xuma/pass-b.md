@@ -509,3 +509,26 @@ GPU and CPU cost of the current form first.
   Measure `vk-xlcost` and the bake's per-pipeline compile time against the slot path; the
   acceptance is no pipeline above the slot path's worst. The run must also log any pipeline
   creation above 1 s while playing.
+
+## Direct mode's shader cost, measured without the driver's cache (2026-12-08)
+
+`vk-xlcost` now reports each pipeline's driver compile time. The AMD driver's disk cache was
+set aside for the measure, then restored. The sample is 191 compute programs of the store
+(every 14th).
+
+* **Same 114 programs:**
+  * compile 121 s on the slot path against 785 s in direct mode (x6.5);
+  * by-address loads and stores 2,612 against 115,514 (x44);
+  * buffer descriptor loads 11,974 against 1,855;
+  * the largest programs reach 256 VGPRs, against 167-199 on the slot path.
+* **Worst programs:** 3.9 s to 29.8 s each, against 3-4 s on the slot path.
+* **Reading.** Direct mode moves the descriptor decode into every access of every shader. A
+  native PC title does the opposite: descriptors are written on the CPU at a few tens of ns
+  each, and shaders stay simple. The slot path is the native model. Its problem is its CPU
+  cost: about 0.5 us a record, about 72,000 records a frame, 36 ms a frame at the boat
+  (vk260).
+* **Decision pending the `XUMA_LOWER=5` arm** (NO_DIAG + REGIONS, same sample):
+  * Either direct mode becomes cheap enough to compile and run.
+  * Or the slot path stays the architecture, and its per-record CPU cost is the target
+    (decode, resolve, write, caches; vkd3d-proton writes a descriptor in tens of ns with
+    descriptor buffers).
