@@ -5106,6 +5106,13 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
         MEMORY.iter().any(|m| n.starts_with(m)) || inst.writes.iter().any(|(w, _)| matches!(w, Reg::S(c) if *c == EXEC || *c == EXEC + 1))
     };
     let st = r.st;
+    // The block each value is made in (for the loop headers' conditions below).
+    let def_block: HashMap<Value, usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, blk)| blk.phis.iter().map(|ph| ph.value).chain(blk.insts.iter().flat_map(|i| i.writes.iter().map(|&(_, w)| w))).map(move |v| (v, b)))
+        .collect();
     // The lanes that run instruction `i` of block `bb`.
     let at = |bb: usize, i: usize| -> Vec<(Bool, bool)> {
         let mut w = vec![(st.reach[bb], true)];
@@ -5128,7 +5135,7 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
     // Path sensitivity (G2 step 4; after dakisback2 5485daf's lane disjointness, GPL-3.0): each
     // dependent value with the lanes where it holds the walk's value. A read is observable only
     // where its lanes can meet those. A join at a loop header (an edge from a later block) loses
-    // the conditions: an atom there may be another iteration's.
+    // the conditions on atoms the loop defines: those may be another iteration's.
     let mut dep: HashMap<Value, Lanes> = HashMap::from([(start, vec![vec![]])]);
     // How each dependent value became one (diagnostics): the value it came from and where.
     let mut via: HashMap<Value, (Value, String)> = HashMap::new();
@@ -5180,10 +5187,29 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
                     }
                     continue;
                 }
+                // At a loop header a condition whose atoms the loop defines may be another
+                // iteration's: those are dropped (fewer conditions, more lanes). Conditions on
+                // atoms defined outside the loop (before its header or after its last block)
+                // hold the same in every iteration and are kept.
+                let latch = blk.preds.iter().copied().filter(|&q| q >= bb).max().unwrap_or(bb);
+                let stable = |c: &[(Bool, bool)]| -> Vec<(Bool, bool)> {
+                    c.iter()
+                        .copied()
+                        .filter(|&(b, _)| {
+                            st.bools.support(b).iter().all(|a| match a {
+                                Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => def_block.get(v).is_some_and(|&d| d < bb || d > latch),
+                                Atom::Constant(_) => true,
+                            })
+                        })
+                        .collect()
+                };
                 let mut lanes: Lanes = Vec::new();
                 for &(n, a) in &reads {
                     let q = blk.preds[n];
-                    let l = if header { vec![vec![]] } else { lanes_and(&dep[&a], &edge(q, bb)) };
+                    let mut l = lanes_and(&dep[&a], &edge(q, bb));
+                    if header {
+                        l = l.iter().map(|c| stable(c)).collect();
+                    }
                     lanes_union(&mut lanes, l);
                 }
                 lanes.retain(|c| st.bools.meet(c));
