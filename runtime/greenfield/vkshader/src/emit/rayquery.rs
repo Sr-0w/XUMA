@@ -5146,6 +5146,24 @@ fn observed_past(p: &Program, start: Value, start_in_walk: bool, r: &Replaced<'_
 /// query gives one result to (a committed node pointer at each of the walk's exits), so a join of
 /// them is a copy too.
 fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Replaced<'_>, tests: Tests) -> Result<(), String> {
+    // A join taken as a copy because its other inputs did not depend on the walk is refuted
+    // when one of them turns out to (the closure only grows): then everything is redone without
+    // it.
+    let mut refuted: HashSet<Value> = HashSet::new();
+    loop {
+        match observed_past_once(p, starts, start_in_walk, r, tests, &refuted) {
+            Ok(r) => return r,
+            Err(v) => {
+                if !refuted.insert(v) {
+                    return Err(format!("{v:?}: refuted twice"));
+                }
+            }
+        }
+    }
+}
+
+/// One pass of [`observed_past_from`]: `Err(join)` when a join taken as a copy is refuted.
+fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Replaced<'_>, tests: Tests, refuted: &HashSet<Value>) -> Result<Result<(), String>, Value> {
     const MEMORY: [&str; 26] = ["buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_", "gds_", "s_load_", "s_buffer_", "s_store_", "s_atomic_", "s_scratch_", "exp", "s_sendmsg", "s_cbranch", "s_setpc", "s_swappc", "s_getpc", "s_call", "s_trap", "s_rfe", "s_dcache", "s_icache", "s_memtime", "s_memrealtime"];
     let observable = |inst: &Inst| -> bool {
         let n = inst.name();
@@ -5199,6 +5217,8 @@ fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
     };
     // The dependent values that are the start value itself (plain copies and joins of copies).
     let mut copy: HashSet<Value> = starts.iter().copied().collect();
+    // Joins taken as copies because their other inputs did not depend on the walk, with them.
+    let mut partial: Vec<(Value, Vec<Value>)> = Vec::new();
     // Node types taken from copies (`Tests::EqualTo`: the hit value's type is a triangle's).
     let mut types: HashMap<Value, u32> = HashMap::new();
     // The dependent values made past the walk (outside its blocks): one of them read inside the
@@ -5223,13 +5243,13 @@ fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                 }
                 if inside {
                     if reads.iter().any(|(_, a)| past.contains(a)) {
-                        return Err(format!("B{bb}: a join of the walk takes it (an enclosing loop)"));
+                        return Ok(Err(format!("B{bb}: a join of the walk takes it (an enclosing loop)")));
                     }
                     continue;
                 }
                 if other {
                     if let Some(&(_, a)) = reads.iter().find(|(_, a)| r.others_inputs.contains(a)).or(r.others_inputs.contains(&ph.value).then_some(&reads[0])) {
-                        return Err(format!("B{bb}: an input of another lifted walk ({:?}){}", ph.reg, chain(&via, a)));
+                        return Ok(Err(format!("B{bb}: an input of another lifted walk ({:?}){}", ph.reg, chain(&via, a))));
                     }
                     continue;
                 }
@@ -5271,8 +5291,19 @@ fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                     }
                     via.entry(ph.value).or_insert((reads[0].1, format!("phi B{bb}")));
                 }
-                if ph.args.iter().all(|a| copy.contains(a) || matches!(tests, Tests::EqualTo(m, k) if m == *a || (k.is_some() && (r.konst)(*a) == k))) {
+                let is_copy = |a: &Value| copy.contains(a) || matches!(tests, Tests::EqualTo(m, k) if m == *a || (k.is_some() && (r.konst)(*a) == k));
+                if ph.args.iter().all(is_copy) {
                     grew |= copy.insert(ph.value);
+                } else if !refuted.contains(&ph.value) && ph.args.iter().all(|a| is_copy(a) || !dep.contains_key(a)) {
+                    // A copy in every lane where it holds the walk's value: the others came from
+                    // inputs that do not depend on it (checked again at the end).
+                    if copy.insert(ph.value) {
+                        grew = true;
+                        partial.push((ph.value, ph.args.clone()));
+                    }
+                } else if why_enabled() && matches!(tests, Tests::EqualTo(..)) && !copy.contains(&ph.value) {
+                    let args: Vec<String> = ph.args.iter().map(|a| format!("{a:?}{}{:?}", if copy.contains(a) { "c" } else { "" }, (r.konst)(*a))).collect();
+                    eprintln!("  HWRT-NOCOPY B{bb} {:?} {:?}: {}", ph.reg, ph.value, args.join(" "));
                 }
             }
             for (i, inst) in blk.insts.iter().enumerate() {
@@ -5306,13 +5337,13 @@ fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                 }
                 if inside {
                     if reads.iter().any(|(a, _)| past.contains(a)) {
-                        return Err(format!("B{bb} {:#x} {} in the walk reads it (an enclosing loop)", inst.machine.offset, inst.name()));
+                        return Ok(Err(format!("B{bb} {:#x} {} in the walk reads it (an enclosing loop)", inst.machine.offset, inst.name())));
                     }
                     continue;
                 }
                 if other {
                     if let Some((a, _)) = reads.iter().find(|(a, _)| r.others_inputs.contains(a)) {
-                        return Err(format!("B{bb} {:#x} {}: an input of another lifted walk{}", inst.machine.offset, inst.name(), chain(&via, *a)));
+                        return Ok(Err(format!("B{bb} {:#x} {}: an input of another lifted walk{}", inst.machine.offset, inst.name(), chain(&via, *a))));
                     }
                     continue;
                 }
@@ -5338,7 +5369,7 @@ fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                 if observable(inst) {
                     // Observable only where the lanes that run it can hold the walk's value.
                     if reads.iter().any(|(_, l)| meets(l, &lanes_here)) {
-                        return Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), chain(&via, reads[0].0)));
+                        return Ok(Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), chain(&via, reads[0].0))));
                     }
                     continue;
                 }
@@ -5370,7 +5401,13 @@ fn observed_past_from(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
             }
         }
         if !grew {
-            return Ok(());
+            // Each join taken as a copy by its other inputs' independence: still independent.
+            for &(jv, ref args) in &partial {
+                if args.iter().any(|a| dep.contains_key(a) && !copy.contains(a) && !matches!(tests, Tests::EqualTo(m, k) if m == *a || (k.is_some() && (r.konst)(*a) == k))) {
+                    return Err(jv);
+                }
+            }
+            return Ok(Ok(()));
         }
     }
 }
