@@ -11,7 +11,11 @@ The lead's direction:
 Sources, read only (their module documentation; no title code is copied here):
 * larp-amd, github.com/iceboerg00/larp-amd, main at 6b5c936 (release 4.6.1, run unmodified at
   the boat: `runs/2026-12-08-common.md`);
-* larp City / CNF, github.com/larpcity/larp: to read next.
+* larp City / CNF, github.com/larpcity/larp at 447b9cb.
+  * It shares larp-amd's memory modules: poolheap, texheap, heapfeed and cardmem are nearly
+    the same files.
+  * It adds `residency.rs` (residency priorities) and `ownedslab.rs` (GPU-owned copies placed
+    in shared heaps).
 
 ## The measured gap (the boat, 2560x1440, RT, no frame generation)
 
@@ -41,6 +45,8 @@ XUMA's renderer CPU in vk260 (a 5 s window, 45 frames):
 | Card budget | one budget with classes in order: caches dropped, then what may live in PC memory placed there, then the title's demand, then the required | reserve and reclaimer per heap; VRAM at its limit, all title pages in GTT | one budget with the same order of classes over the ledger's homes | pass A |
 | Streamed geometry and buffers | streamed buffers on the card, through title hooks | title pages read in place from GTT | placement by use at allocation (umem homes): what only the GPU reads lives in VRAM, without hooks | pass A |
 | RT structure memory | reserved buffers, chunks mapped by use, idle chunks unmapped | RT heap blocks in the arena (the census's "~6,464 MB" is an estimate that counts each piece as a quarter block; the store holds about 1.7 GB) | fix the census figure; consider reserved buffers for the RT store | pass E/D (minor) |
+| Residency priorities (larp City) | WDDM priorities in four tiers: render targets, depth and card-local heaps high; shader-writable textures and buffers elevated; streamed textures normal; upload and staging low. Under memory pressure the OS then pages cold streamed textures out before hot targets | none: VRAM at its limit with no priority given | `VK_EXT_memory_priority` / `VK_EXT_pageable_device_local_memory` on our allocations by class (targets and GPU-written images high, texture copies normal, staging low) | pass A (with the budget's classes) |
+| GPU-owned copies (larp City) | placed in shared heaps instead of committed one by one: 1-3 ms each in the kernel, 2,320 at world entry | arena pieces (already placed) | keep ours | none |
 | Copies of title memory | write-watched host copies of buffers, per 64 KiB, refreshed before submissions (1.1 GB) | none: umem's one physical identity (better by design) | keep ours | none |
 | GPU time | per-phase GPU timestamps (`LARP_CARD_TIMES`) | gpuprof (top pipelines) | per-phase card times in the run's line, to locate GPU cost | pass H tools (early, for measurement) |
 
@@ -53,6 +59,5 @@ XUMA's renderer CPU in vk260 (a 5 s window, 45 frames):
 
 ## Next
 
-* Read larp City (CNF) the same way.
 * Measure larp-amd's per-phase GPU time (`LARP_CARD_TIMES`) at the boat, to compare GPU
   cost against vk260.
