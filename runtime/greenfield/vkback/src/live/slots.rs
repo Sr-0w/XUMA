@@ -45,6 +45,9 @@ pub(super) struct SlotPrepSnap<'a> {
     pub(super) view_align: u64,
     pub(super) fast_aside: bool,
     pub(super) index_slots: bool,
+    /// Slots nulled by a supersede (`Live::stale_words`): left to the serial path, whose check
+    /// of their words they need.
+    pub(super) stale: &'a HashMap<u64, [u32; 3]>,
 }
 
 #[inline(always)]
@@ -97,6 +100,10 @@ fn prepare_slots_chunk(snap: &SlotPrepSnap<'_>, slots: &[SlotRead], base_idx: us
         }
         prev_addr = r.addr;
 
+        if !snap.stale.is_empty() && snap.stale.contains_key(&r.addr) {
+            items.push(ChunkItem::Fallback { slot_idx: (base_idx + i) as u32, hits_before: hits });
+            continue;
+        }
         let (hit, fidx) = snap.slot_cache.fast_holds(r.addr, cache_words_for(r.words));
         if hit {
             hits += 1;
@@ -471,8 +478,20 @@ impl Live {
             if let Some((s, e)) = self.be.largest_title_view_heap() {
                 self.slot_cache.set_fast_range(s, e);
             }
+            // An Execute's slots picked by index are one reading of title memory: a slot read twice
+            // there holds the same words, and no hook runs on them (`slot_read_hooks`). Only the
+            // last read of each address is kept, so the batch takes the parallel path.
+            let deduped: Vec<SlotRead>;
+            let slots = if self.be.index_slots && slots.len() >= PARALLEL_SLOTS_MIN && !slots.iter().any(|r| r.addr & DEDUPED != 0) && has_duplicates_or_deduped(slots) {
+                let mut seen = crate::fx::HashSet::with_capacity_and_hasher(slots.len(), Default::default());
+                let mut v: Vec<SlotRead> = slots.iter().rev().filter(|r| seen.insert(r.addr)).cloned().collect();
+                v.reverse();
+                deduped = v;
+                &deduped[..]
+            } else {
+                slots
+            };
             if slots.len() >= PARALLEL_SLOTS_MIN
-                && self.stale_words.is_empty()
                 && self.be.live
                 && self.be.watch.is_none()
                 && self.be.slot_dbg.is_empty()
@@ -494,6 +513,7 @@ impl Live {
                         view_align: self.be.view_align(),
                         fast_aside,
                         index_slots: self.be.index_slots,
+                        stale: &self.stale_words,
                     };
                     prepare_slots_parallel(&snap, slots, threads)
                 };
@@ -610,8 +630,11 @@ impl Live {
                         }
                     }
                     ChunkItem::Fallback { slot_idx, hits_before } => {
+                        // Only a supersede this read made (new superseded slots) or a replaced base
+                        // makes the rest of the prepared items stale.
+                        let stale0 = self.stale_words.len();
                         self.slot_read_one(&slots[slot_idx as usize], seq);
-                        if !self.stale_words.is_empty() || self.be.base_replaced != base_rep0 {
+                        if self.stale_words.len() > stale0 || self.be.base_replaced != base_rep0 {
                             hits += hits_before;
                             bailed_at = Some(slot_idx as usize + 1);
                             break 'outer;
@@ -1159,6 +1182,7 @@ mod tests {
         }
 
         let view_heaps = vec![(heap_start, heap_end)];
+        let no_stale: HashMap<u64, [u32; 3]> = HashMap::new();
         let snap = SlotPrepSnap {
             slot_cache: cache.snap(),
             table: &table,
@@ -1171,10 +1195,15 @@ mod tests {
             view_align: 4,
             fast_aside: true,
             index_slots: false,
+            stale: &no_stale,
         };
 
         let serial = prepare_slots_chunk(&snap, &slots, 0);
         let parallel = prepare_slots_parallel(&snap, &slots, 4);
+        // A slot nulled by a supersede goes to the serial path whatever its words (its check).
+        let stale_one: HashMap<u64, [u32; 3]> = [(slots[3].addr, slots[3].words)].into_iter().collect();
+        let with_stale = prepare_slots_chunk(&SlotPrepSnap { stale: &stale_one, ..snap }, &slots, 0);
+        assert!(with_stale.items.iter().any(|it| matches!(it, ChunkItem::Fallback { slot_idx: 3, .. })), "a superseded slot did not go to the serial path");
 
         assert_eq!(parallel.len(), 4);
         assert_eq!(parallel.iter().map(|c| c.hits).sum::<u64>(), serial.hits);

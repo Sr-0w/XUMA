@@ -944,7 +944,7 @@ impl VulkanBackend {
             if cache.len() <= e as usize {
                 cache.resize(e as usize + 1, None);
             }
-            cache[e as usize] = Some(crate::imgview::TexEntryHit { generation, srv, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
+            cache[e as usize] = Some(crate::imgview::TexEntryHit { generation, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
         }
         self.write_texture_slot_bytes(addr, index, srv, resource, img.image, binding, &blob, min_lod, known_placed)
     }

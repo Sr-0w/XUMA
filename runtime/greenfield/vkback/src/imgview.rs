@@ -98,7 +98,6 @@ pub(crate) fn next_epoch() -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct TexEntryHit {
     pub(crate) generation: u32,
-    pub(crate) srv: bool,
     pub(crate) resource: u64,
     pub(crate) epoch: u64,
     pub(crate) image: vk::Image,
