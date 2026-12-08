@@ -31,6 +31,7 @@
 
 mod ident;
 mod compact;
+mod table;
 use crate::VulkanBackend;
 use crate::bufheap::{BufHeap, Sub};
 use crate::dev::Dev;
@@ -213,6 +214,11 @@ pub(crate) struct Stats {
     pub unresolved_instances: u64,
     /// Instance table rows at another address that shows a bottom level whole (RT audit 4.4).
     pub alias_rows: u64,
+    /// Instance tables made, their time, and the structures whose aliases the ledger was asked
+    /// for (the rest came from the cache).
+    pub tables: u64,
+    pub table_ns: u64,
+    pub alias_asked: u64,
     /// (RT audit F5) Structures ended by an exact title-side write over their console bytes.
     pub ended_by_write: u64,
     /// (RT audit F11) Rebuilds at a registered destination whose footprint differed: registered
@@ -259,6 +265,10 @@ pub(crate) struct HwRt {
     /// The sorted instance table of `version` and the views epoch (`umem::derived::views_epoch`):
     /// (key, buffer, entries, the structures in it).
     table: Option<((u64, u64), Sub, u32, Vec<Arc<HostAs>>)>,
+    /// The other addresses each registered bottom level shows at (`other_addresses_at_position`),
+    /// valid for the views epoch they were read at: a table made again asks the ledger only for
+    /// the structures it has not answered for since the views last changed.
+    aliases: (u64, HashMap<umem::derived::DerivedId, Vec<u64>>),
     /// Leases in use until a serial, and free ones (device local, host visible).
     leases: Vec<(u64, Sub, bool)>,
     /// Lease heaps: device local, host visible (`bufheap.rs`: one allocation per block).
@@ -350,7 +360,7 @@ impl HwRt {
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
         let data_access = d.keep.as_ref().is_some_and(|m| m.has_position_fetch());
-        Ok(HwRt { data_access, accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
+        Ok(HwRt { data_access, accel, prep, map: HashMap::default(), version: 0, table: None, aliases: (u64::MAX, HashMap::default()), leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -667,7 +677,7 @@ impl HwRt {
         let s = &self.stats;
         let split = self.held_split();
         format!(
-            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), instance rows at other views {}, forgotten as their title pages changed {} (footprints from the console header {}; ended by an exact title write {}; registered again over another footprint {}), inputs altered by the prep {:?}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
+            "hardware RT: {n} structures {:.1} MiB (derived; {split}), leases {:.1} MiB in use {:.1} MiB spare; builds {} bottom {} top, {} refits, {} rehydrated, {} copies ({} without a source), {} empty geometries, {} postbuild answers, top levels bound {} (missing {}), instance rows at other views {}, instance tables made {} ({} ms; ledger asked for {} structures' aliases), forgotten as their title pages changed {} (footprints from the console header {}; ended by an exact title write {}; registered again over another footprint {}), inputs altered by the prep {:?}, compacted {} ({:.1} MiB saved; queried {}, changed or gone {}, query failed {}, small saving {}), top levels' kept bottom levels cut to those named {} ({} entries let go)",
             held as f64 / 1048576.0,
             used as f64 / 1048576.0,
             spare as f64 / 1048576.0,
@@ -682,6 +692,9 @@ impl HwRt {
             s.bound,
             s.bound_missing,
             s.alias_rows,
+            s.tables,
+            s.table_ns / 1_000_000,
+            s.alias_asked,
             s.forgotten,
             s.footprint_exact,
             s.ended_by_write,
@@ -1014,36 +1027,7 @@ impl VulkanBackend {
             // the position changed.
             let key = (h.version, umem::derived::views_epoch());
             if h.table.as_ref().is_none_or(|t| t.0 != key) {
-                let mut rows: Vec<(u64, Arc<HostAs>)> = h.map.iter().filter(|(_, a)| !a.top).map(|(&k, a)| (k, a.clone())).collect();
-                let ids: Vec<umem::derived::DerivedId> = rows.iter().filter_map(|r| h.dests.get(&r.0).map(|d| d.0)).collect();
-                let at: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| h.dests.contains_key(&r.0)).map(|(i, _)| i).collect();
-                for (i, others) in umem::derived::other_addresses_at_position(&ids) {
-                    let a = rows[at[i]].1.clone();
-                    h.stats.alias_rows += others.len() as u64;
-                    rows.extend(others.into_iter().map(|o| (o, a.clone())));
-                }
-                rows.sort_by_key(|r| r.0);
-                // One structure per address: two registrations naming one address is the ledger's
-                // contradiction, said aloud.
-                if let Some(w) = rows.windows(2).find(|w| w[0].0 == w[1].0 && !Arc::ptr_eq(&w[0].1, &w[1].1)) {
-                    umem::loud::fail("C9: hardware RT instance table: two bottom levels at one address at the build's position", || format!("{:#x}", w[0].0));
-                }
-                rows.dedup_by_key(|r| r.0);
-                let tb = h.lease(d, (rows.len() as u64 * 16).max(16), true)?;
-                for (i, (k, a)) in rows.iter().enumerate() {
-                    // SAFETY: host visible, mapped, 16 bytes an entry inside the lease.
-                    unsafe {
-                        let at = tb.ptr.add(i * 16) as *mut u64;
-                        at.write_unaligned(*k);
-                        at.add(1).write_unaligned(a.addr);
-                    }
-                }
-                if let Some((_, old, _, _)) = h.table.take() {
-                    // The old table may still be read by work in flight.
-                    h.release(old, true, hold);
-                }
-                let entries = rows.len() as u32;
-                h.table = Some((key, tb, entries, rows.into_iter().map(|r| r.1).collect()));
+                h.make_table(d, key, hold)?;
             }
             let (_, tb, entries, keeps) = h.table.as_ref().unwrap();
             let (table_addr, entries) = (tb.addr, *entries);
