@@ -16,6 +16,7 @@ pub struct HwRtCounts {
     pub respanned: u64,
     pub unresolved_instances: u64,
     pub altered: [u64; 4],
+    pub refits: u64,
 }
 
 impl VulkanBackend {
@@ -23,8 +24,14 @@ impl VulkanBackend {
     pub fn hwrt_counts(&self) -> Option<HwRtCounts> {
         self.hwrt.as_ref().map(|h| {
             let s = &h.stats;
-            HwRtCounts { structures: h.map.len(), blas: s.blas, tlas: s.tlas, forgotten: s.forgotten, ended_by_write: s.ended_by_write, respanned: s.respanned, unresolved_instances: s.unresolved_instances, altered: s.altered }
+            HwRtCounts { structures: h.map.len(), blas: s.blas, tlas: s.tlas, forgotten: s.forgotten, ended_by_write: s.ended_by_write, respanned: s.respanned, unresolved_instances: s.unresolved_instances, altered: s.altered, refits: s.refits }
         })
+    }
+
+    /// The host structure's device address the console address `dest` names (`None`: none):
+    /// which structure an address shows, for the tests of copies and refits.
+    pub fn hwrt_host_address(&self, dest: u64) -> Option<u64> {
+        self.hwrt.as_ref().and_then(|h| h.map.get(&dest)).map(|a| a.addr)
     }
 
     /// The bytes the console structure at `dest` is registered over (`None`: no host structure

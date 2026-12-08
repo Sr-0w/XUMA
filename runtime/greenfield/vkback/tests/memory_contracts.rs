@@ -2836,3 +2836,46 @@ pub mod direct_mode {
         assert!(agree, "C3: a signature of the reserve's sets is not its set");
     }
 }
+
+/// RT audit F9: a copy (clone) is the source's snapshot. A refit of the source made after the
+/// copy changes the source's structure, never the clone's (before: the refit was in place in
+/// the host structure both addresses shared).
+#[test]
+fn rt_a_refit_of_a_copied_structure_leaves_the_copy_alone() {
+    // SAFETY: read once by vkback (`refit_enabled`); no other test of this binary updates a
+    // structure.
+    unsafe { std::env::set_var("BOXON_HW_RT_REFIT", "1") };
+    let mut r = rig();
+    if r.be().hwrt_heap_room().is_none() {
+        r.end();
+        println!("no hardware RT on this device: nothing to show");
+        return;
+    }
+    let w = window_low(64 * MIB);
+    let (geo, src, copy) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(geo, 0);
+    title.map(src, 1);
+    title.map(copy, 2);
+    let (vb, ib) = rt_geometry(geo, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[0, 1, 2]);
+    let start = r.be().hwrt_counts().unwrap_or_default();
+    // An updatable bottom level, then its copy.
+    let mut b = rt_bottom(src, 0x8000, vb, 3, ib, 3);
+    b.flags = 1;
+    r.rt_build(&[b.clone()]);
+    let v = r.execute(|be| be.hwrt_copy(copy as u64, src as u64, 0));
+    r.wait(v);
+    let before = (r.be().hwrt_host_address(src as u64), r.be().hwrt_host_address(copy as u64));
+    // The source refitted (an update from itself).
+    b.flags = 1 | 0x20;
+    b.source = src as u64;
+    r.rt_build(&[b]);
+    let after = (r.be().hwrt_host_address(src as u64), r.be().hwrt_host_address(copy as u64), r.be().hwrt_counts().unwrap());
+    title.end();
+    r.end();
+    unsafe { std::env::remove_var("BOXON_HW_RT_REFIT") };
+    assert!(before.0.is_some() && before.0 == before.1, "the copy does not show the source's structure: {before:x?}");
+    assert_eq!(after.2.refits - start.refits, 1, "the update was not a refit");
+    assert_eq!(after.1, before.1, "F9: the copy's structure changed with the source's refit");
+    assert!(after.0.is_some() && after.0 != after.1, "the refit wrote into the structure the copy shows: {after:x?}");
+}

@@ -7,7 +7,8 @@
 //! VK_KHR_pipeline_executable_properties' capture flags, and writes one TSV row per shader: RADV's
 //! statistics (instructions, SGPRs, VGPRs, spills, scratch, ...) and counts read from the
 //! compiled assembly: waterfall loops (`s_and_not1_wrexec` back edges, one per non-uniform
-//! descriptor access), buffer loads, `s_wait_loadcnt` waits, `v_readfirstlane`.
+//! descriptor access), buffer loads, `s_wait_loadcnt` waits, `v_readfirstlane`; the driver's compile time
+//! of the pipeline without a cache (`compile_ms=`, first in the statistics column).
 //! `greenfield/tools/xlcost/rank.py` joins the rows with the console's own instruction counts and
 //! measured GPU time into the ranking (docs/tools.md, "Translation cost ranking").
 //!
@@ -131,7 +132,11 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
     };
     let job = Job { id: 0, n: 0, stages: vec![(vk::ShaderStageFlags::COMPUTE, Code::Words(words), waves)], layout, gfx: None };
     let flags = vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR;
-    let pipe = match pipejob::make_with(&d.dev, vk::PipelineCache::null(), &job, flags) {
+    // The driver's compile time of this pipeline (no cache): what a run's first use waits for.
+    let t0 = std::time::Instant::now();
+    let made = pipejob::make_with(&d.dev, vk::PipelineCache::null(), &job, flags);
+    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let pipe = match made {
         Ok(p) => p,
         Err(e) => {
             free();
@@ -146,7 +151,7 @@ fn one(d: &Dev, sets: [vk::DescriptorSetLayout; 2], a: &Args, hash: &str, tmp: &
         let props = px.get_pipeline_executable_properties(&info).map_err(|e| e.to_string())?;
         let exec = vk::PipelineExecutableInfoKHR::default().pipeline(pipe).executable_index(0);
         let stats = px.get_pipeline_executable_statistics(&exec).map_err(|e| e.to_string())?;
-        let mut cols = vec![];
+        let mut cols = vec![format!("compile_ms={compile_ms:.0}")];
         for s in &stats {
             let name = s.name_as_c_str().map(|c| c.to_string_lossy().replace(' ', "_")).unwrap_or_default();
             let v = match s.format {

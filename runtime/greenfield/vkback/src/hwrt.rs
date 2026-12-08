@@ -1189,9 +1189,12 @@ impl VulkanBackend {
         let dest = p.build.dest;
         // In place: a refit into its own source, or a rebuild of a structure only the map holds
         // that is big enough (no work in flight reads it out of order: one queue, barriers).
+        // A refit is in place only where no other address shows the structure: a copy (clone)
+        // shares it (`hwrt_copy`), and on the console a clone is a snapshot the source's later
+        // refit leaves alone (RT audit F9); the update then writes a new structure from it.
         let reuse = match h.map.get(&dest) {
             Some(a) if Arc::strong_count(a) == 1 && a.top == top && a.buf.size >= sizes.acceleration_structure_size => true,
-            Some(a) if p.refit_of.as_ref().is_some_and(|s| Arc::ptr_eq(s, a)) => true,
+            Some(a) if p.refit_of.as_ref().is_some_and(|s| Arc::ptr_eq(s, a)) && !h.map.iter().any(|(&k, o)| k != dest && Arc::ptr_eq(o, a)) => true,
             _ => false,
         };
         let updatable = p.flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE);
