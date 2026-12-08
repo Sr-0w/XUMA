@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = boxon_core::env::var("BOXON_HW_RT").is_some_and(|v| v == "1");
+        let on = !boxon_core::env::var("BOXON_HW_RT").is_some_and(|v| v == "0");
         if on {
             tracing::info!(
                 lift = boxon_vkshader::emit::hw_rt_lift(),

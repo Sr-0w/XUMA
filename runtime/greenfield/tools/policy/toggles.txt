@@ -188,10 +188,10 @@ XUMA_VRAM_CAP_MB       debug  cuts the VRAM limit of the budget below the device
 XUMA_C8_TRACE          debug  every write the guards see, to a file, for the C8 store class (watch/c8trace.rs)
 
 # --- registered 2026-12-07 (policy debt cleared; each read where noted)
-BOXON_HW_RT            mode   1 = hardware ray tracing (boxon-gpu-vk hwrt.rs, shader_cache.rs; umem lib.rs): the dev-run profile, until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
-BOXON_HW_RT_BUILDER    ab     1 = the title's builder DLL kept behind ours (hybrid builder: console structures written too) for loops left on the software walk (rt-architecture-audit.md F3, F4)
+BOXON_HW_RT            ab     0 = hardware ray tracing off (on by default since the baseline, 2026-12-08; boxon-gpu-vk hwrt.rs, umem lib.rs, vkshader emit): A/B until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
+BOXON_HW_RT_BUILDER    debug  1 = the title's builder DLL runs beside ours (console structures written too): A/B diagnostic only; off by default since vk260
 BOXON_HW_RT_LIFT       ab     lifting of traversal loops to RayQuery (shader_cache.rs): pass E
-BOXON_HW_RT_REFIT      ab     1 = refits (PERFORM_UPDATE) instead of rebuilding updates whole (vkback hwrt.rs)
+BOXON_HW_RT_REFIT      ab     0 = updates built whole instead of refitted (refits on by default since the baseline, 2026-12-08; vkback hwrt.rs)
 BOXON_BVH_MISS         debug  legacy forced miss of traversal loops (shader_cache.rs): not an RT OFF mode; never used for runs (lead 2026-12-06)
 BOXON_DESC_CENSUS      debug  descriptor census (boxon-gpu-vk descriptor/sync.rs)
 BOXON_DIRECT_DESC      gpu    direct descriptor path (boxon-gpu-vk descriptor.rs, sync.rs, shader_cache.rs; vkback direct.rs): pass B
@@ -212,6 +212,7 @@ VKB_STORE_WARM         tune   warming of the pipeline store at start (live/store
 VKB_USAGE              debug  per-frame page usage of the GPU (usage.rs)
 VKB_WATCH_WRITER       debug  names the writer of a watched address (usage.rs)
 VKS_PROGRESS           debug  progress lines of the vk-store tool (bin/vk-store.rs)
+XUMA_DYN_FIXED         ab     0 = fixed-function state in the pipelines instead of per draw (EDS3; vkback dev.rs): removed once the baseline confirms the p99
 XUMA_C9_EVIDENCE       debug  C9 evidence counters (boxon-gpu-vk record.rs, vkback c9ev.rs): CPU-costly, never for measurement runs
 XUMA_DXIL_PROBE        test   dxil-probe for the shader tests (shtest.rs)
 XUMA_MATTRACK          debug  material tracking (umem mattrack.rs)

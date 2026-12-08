@@ -541,6 +541,16 @@ const VULKAN_BASE: u64 = 0x10_0000;
 /// host, where title memory is the title window: the buffer is also written there at
 /// [`VULKAN_BASE`] and the program reads it by address as a run's do (no stand-in).
 fn run(wide: bool, place: Place, base: u64, sort: bool) {
+    // The software walk's node test itself: hardware ray tracing (on by default) would give the
+    // walk's miss form, the title's builder being off.
+    let rt = super::TEST_HW_RT.replace(Some(false));
+    struct Back(Option<bool>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            super::TEST_HW_RT.set(self.0);
+        }
+    }
+    let _back = Back(rt);
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
     // proves little.

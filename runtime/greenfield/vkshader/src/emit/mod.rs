@@ -329,7 +329,7 @@ pub fn hw_rt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_HW_RT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !crate::env_var_os("BOXON_HW_RT").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -481,7 +481,8 @@ pub mod rdna {
 /// The redesigned lowering of the shader lowering study (docs/xuma/shader-chain-study.md
 /// section 8, "architecture C", PoC step 2): each improvement behind its own bit, so that each
 /// is measured on its own. `XUMA_LOWER`: a set of [`lowering`]'s bits (decimal or `0x` hex);
-/// none when it is unset (today's lowering, byte for byte). A test or tool picks a value for
+/// unset, [`lowering::DEFAULT`] (without NO_DIAG under `VKB_STRICT=1`); `0` the lowering before
+/// the study, byte for byte. A test or tool picks a value for
 /// its own thread with [`with_lowering`].
 ///
 /// Part of the translation: the shader cache keys on it ([`translation_fingerprint`]).
@@ -490,7 +491,11 @@ pub fn lowering() -> u32 {
     if let Some(bits) = LOWERING_HERE.get() {
         return bits;
     }
-    *BITS.get_or_init(|| parse_set(std::env::var("XUMA_LOWER").ok().as_deref(), 0, lowering::ALL))
+    *BITS.get_or_init(|| {
+        let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v == "1");
+        let unset = if strict { lowering::DEFAULT & !lowering::NO_DIAG } else { lowering::DEFAULT };
+        parse_set(std::env::var("XUMA_LOWER").ok().as_deref(), unset, lowering::ALL)
+    })
 }
 
 thread_local! {
@@ -538,6 +543,11 @@ pub mod lowering {
     /// kept scalar (study S5).
     pub const WAVE: u32 = 8;
     pub const ALL: u32 = 15;
+    /// The baseline's lowering (2026-12-08, `lowering-poc.md`): REGIONS and NO_DIAG. Not FINITE
+    /// (waits for the console's answer to finding 4), not WAVE (a regression). `XUMA_LOWER=0`
+    /// gives the lowering before them. Under `VKB_STRICT=1` the past-the-window diagnostic stays
+    /// in the shaders (no NO_DIAG): a STRICT run keeps counting those accesses (rule 32).
+    pub const DEFAULT: u32 = REGIONS | NO_DIAG;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

@@ -44,10 +44,11 @@ pub fn requested() -> bool {
     umem::hw_rt_requested()
 }
 
-/// `BOXON_HW_RT_REFIT=1`: dynamic bottom levels refitted when the title asks (off: built whole).
+/// Dynamic bottom levels refitted when the title asks, on by default (the baseline, 2026-12-08;
+/// RT audit F9 fixed: a refit never changes a copy). `BOXON_HW_RT_REFIT=0`: built whole (A/B).
 fn refit_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOXON_HW_RT_REFIT").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("BOXON_HW_RT_REFIT").is_ok_and(|v| v == "0"))
 }
 
 /// Console index formats (DXGI numbers).

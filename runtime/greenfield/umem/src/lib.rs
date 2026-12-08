@@ -1540,8 +1540,9 @@ pub fn buffer_marker_enabled() -> bool {
     BUFFER_MARKER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Pass E: `BOXON_HW_RT=1` (hardware ray tracing; off by default). Read once.
+/// Pass E: hardware ray tracing, on by default (the baseline, 2026-12-08); `BOXON_HW_RT=0` turns
+/// it off (A/B only). Read once.
 pub fn hw_rt_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "0"))
 }
