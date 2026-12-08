@@ -23,7 +23,7 @@
 
 use super::super::shader::{self, rq_op};
 use super::{Attr, Bin, Cast, Lower, Reg, Stop, V, Val, Why, pred};
-use super::rayquery::{AttrSource, IrIndex, LiveOutKind, Query, RqInputs};
+use super::rayquery::{AttrKind, AttrSource, IrIndex, LiveOutKind, Query, RqInputs};
 use crate::ir::{EXEC, Value};
 use crate::native::RootType;
 
@@ -420,6 +420,12 @@ impl<'a> Lower<'a> {
             differ = self.s.m.bin(d, Bin::Or, differ, ne);
         }
         let all = self.s.m.bool(true);
+        if matches!(al.kind, AttrKind::TriVertex(_) | AttrKind::UnquantisedHeader) {
+            self.parity_count(qidx, word::VERTEX_WORDS, all);
+            self.parity_count(qidx, word::VERTEX_DIFF, differ);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         self.parity_count(qidx, word::ATTR_LOADS, all);
         // A different identity at the same T: equidistant hits (a tie, legitimate).
         let same_t = match sw_t {

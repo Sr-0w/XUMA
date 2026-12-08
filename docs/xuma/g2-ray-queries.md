@@ -32,8 +32,8 @@ The store has 64 programs with walks and 397 loops. Measured with the Vulkan hos
 
 | State | Loops lifted |
 |---|---|
-| before (unproven rules) | 362 |
-| after the proofs | 10 (4 programs fully, 6 partly) |
+| before (unproven rules) | 362 of 397 |
+| after the proofs | 10 of 407 (4 programs fully, 6 partly) |
 
 The lead accepts the drop until step 4.
 
@@ -106,7 +106,7 @@ A candidate callback is lowered a second time on fresh DXIL blocks, from the wal
 
 A diagnostic run, never mixed with performance measurements, on the reference save. The report lines go to the run's notes. The interior lighting question needs the loops whose programs light interiors to be covered: today only 10 loops are, so step 4 widens it.
 
-## Step 3: real triangle vertices (design, next)
+## Step 3: real triangle vertices (built 2026-12-08; no lifted loop uses it yet)
 
 **Today:** `AttrKind::SynthTriVertex` gives a basis facing the ray in place of the three vertices, and `ConstU32(0x00ffffff)` gives "unquantised" for the BLAS header word. This is a fidelity loss, and a candidate cause of the interior lighting differences.
 
@@ -138,6 +138,43 @@ constant k per load proves the load reads vertex k; otherwise the loop is not li
 done in the working tree (not committed until the translator uses it): umem and vkback's tool
 device enable `VK_KHR_ray_tracing_position_fetch` with ray tracing, bottom levels are built with
 `ALLOW_DATA_ACCESS` (`HwRt::data_access`).
+
+**Vertex roles, the ground (2026-12-08):** the title's code decodes the compressed triangle
+node as AMD's runtime specifies it (gpurt, MIT: `CalcTriangleCompressionVertexIndices(nodeType,
+triangleId)`, src/shadersClean/common/Common.hlsl): the swizzle `(x, y, z)` from the triangle-id
+byte of the node type (I at bits 0-1, J at bits 2-3, x = 3 - I - J) picks the node's vertex slots
+from the type's mapping `{0x210, 0x231, 0x432, 0x042}`, which gives the triangle's vertices in
+its original order (the order the hardware's barycentrics, swizzled back, refer to). The proof:
+evaluate each load's slot index (`triangle node + 12 * index`) concretely over every node type
+(the committed pointer's low bits) and every triangle-id byte (1,024 cases, every other input
+held at two different values to show it does not matter); a load whose index equals component
+c of the specification in every case reads vertex c (x, y, z: the query's positions 0, 1, 2 in
+index order). Anything else: not lifted.
+
+**Built (2026-12-08):**
+- vkshader `rq_vertices.rs`: `vertex_roles` (the exhaustive proof above; on the title's decode in
+  compute-41d9... it gives first load = vertex 1, second = vertex 0, third = vertex 2, every case),
+  `header_unread` (the header word "not quantised" decides only code that does not run then);
+  `AttrKind::TriVertex(k)` / `UnquantisedHeader`; the triangle-id load is a dropped load (proven
+  unread, step 14).
+- `Shader::ray_query_triangle_positions`: NVAPI's position sequence on a never-bound structured
+  buffer `u0, space 7` (`RT_POSITIONS_SPACE`); dxil-probe gives that slot to dxil-spirv
+  (`DXIL_SPV_OPTION_NVAPI`), which emits `OpRayQueryGetIntersectionTriangleVertexPositionsKHR`.
+  dxil-probe rebuilt and installed (previous one kept as `.bak-2026-12-08`): every translation is
+  baked again at the next run. Only the executable: the `dxil-spirv-c-shared.dll` in the
+  vk-audit checkout's build folder is stale (4 valu tests fail with it); the installed DLL is kept.
+  A rebuild must run `build-dxil-probe.bat` whole (cmake build first), not copy that DLL. Test `a_ray_query_reads_the_hit_triangles_vertices_by_position_fetch`:
+  the program validates (dxil.dll), the SPIR-V holds the position fetch, the pipeline is made on the
+  RX 7800 XT. Found on the way: PSV0 listed structured UAVs among the SRVs (fixed: every UAV kind
+  with the UAVs, in the module's order).
+- Host: umem and vkback's tool device enable `VK_KHR_ray_tracing_position_fetch`; bottom levels are
+  built with `ALLOW_DATA_ACCESS` (`HwRt::data_access`).
+- XUMA_RT_PARITY counts vertex words that differ apart (the console's words are quantised where
+  its header says so: evidence to read with the header, not a divergence by itself).
+
+**Not yet:** a GPU test that traces a ray through a built structure and checks the positions
+(the test host has no structure binding); the programs that read vertices are still refused
+earlier, by their live-outs (step 4).
 
 Rejected alternatives:
 - a host geometry table over the title's vertex and index buffers (VIctory-AMD-4K): a second path to the same geometry, with its own decode and generation tracking;

@@ -29,6 +29,11 @@ static const unsigned USER_SPACE = 0, ROOT_SPACE = 1;
 // GPU address (a constant of the shader, DXIL_SPV_OPTION_WIDE_ROOT_SPACE), coordinates = 64-bit
 // title address. Not a root parameter: nothing in the push block.
 static const unsigned TITLE_SPACE = 2;
+// vkshader's RT_POSITIONS_SPACE (G2 step 3): the never-bound structured buffer `u0` there is
+// NVAPI's extension slot for dxil-spirv, which turns a lifted query's triangle-position read into
+// SPIR-V's position fetch from the structure the query hit (vkback test
+// `probe_spaces_match_the_translator` checks the number).
+static const unsigned RT_POSITIONS_SPACE = 7;
 static unsigned long long title_base = 0x200000000000ull;
 
 struct Ctx {
@@ -189,6 +194,7 @@ int main(int argc, char **argv) {
 		OPT(dxil_spv_option_wide_root_space, {DXIL_SPV_OPTION_WIDE_ROOT_SPACE}, DXIL_SPV_TRUE, TITLE_SPACE,
 		    (unsigned)(title_base & 0xffffffffu), (unsigned)(title_base >> 32));
 		OPT(dxil_spv_option_ssbo_alignment, {DXIL_SPV_OPTION_SSBO_ALIGNMENT}, 1);
+		OPT(dxil_spv_option_nvapi, {DXIL_SPV_OPTION_NVAPI}, DXIL_SPV_TRUE, 0, RT_POSITIONS_SPACE);
 		OPT(dxil_spv_option_shader_demote_to_helper, {DXIL_SPV_OPTION_SHADER_DEMOTE_TO_HELPER}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_typed_uav_read_without_format, {DXIL_SPV_OPTION_TYPED_UAV_READ_WITHOUT_FORMAT}, DXIL_SPV_TRUE);
 		OPT(dxil_spv_option_scalar_block_layout, {DXIL_SPV_OPTION_SCALAR_BLOCK_LAYOUT}, DXIL_SPV_TRUE, DXIL_SPV_TRUE);

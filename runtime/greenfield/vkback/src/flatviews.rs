@@ -58,7 +58,7 @@ pub(crate) const SAMPLED_BYTES: u64 = (crate::RAW_TWIN as u64) / 8;
 /// tracker's bits, one entry of `RT_PARITY_WORDS` dwords per (program, lifted loop).
 pub(crate) const RT_PARITY_AT: u64 = SAMPLED_AT + SAMPLED_BYTES;
 const RT_PARITY_ENTRIES: usize = 4096;
-const RT_PARITY_WORDS: usize = 17;
+const RT_PARITY_WORDS: usize = 19;
 const RT_PARITY_BYTES: u64 = (RT_PARITY_ENTRIES * RT_PARITY_WORDS * 4) as u64;
 /// Heap slots from `mem_base` on: the views, the null view and the count.
 pub(crate) const SLOTS: u32 = FLAT_PAST + 1;
@@ -191,10 +191,10 @@ impl VulkanBackend {
             functional += u64::from(bad);
             if d(w::LANES) != 0 {
                 let line = format!(
-                    "vkback live: rt parity {} loop {q}: lanes {} (all {}), status {} front face {} attributes {} of {} (ties {}) callback accumulators {} of {}, numeric: T {} barycentrics {} of {} values, console walk stopped early {}, no host structure {}; last divergence walk {:#x} query {:#x}",
+                    "vkback live: rt parity {} loop {q}: lanes {} (all {}), status {} front face {} attributes {} of {} (ties {}) callback accumulators {} of {}, numeric: T {} barycentrics {} of {} values, triangle vertex words differing {} of {} (quantised console words differ by design), console walk stopped early {}, no host structure {}; last divergence walk {:#x} query {:#x}",
                     id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>(),
                     d(w::LANES), now[w::LANES as usize], d(w::STATUS), d(w::FRONT_FACE), d(w::ATTR_DIFF), d(w::ATTR_LOADS), d(w::ATTR_TIE), d(w::ACC_DIFF), d(w::ACC_VALUES),
-                    d(w::T_BITS), d(w::BARY_BITS), d(w::VALUES), d(w::OVERFLOW), d(w::NO_STRUCTURE),
+                    d(w::T_BITS), d(w::BARY_BITS), d(w::VALUES), d(w::VERTEX_DIFF), d(w::VERTEX_WORDS), d(w::OVERFLOW), d(w::NO_STRUCTURE),
                     now[w::SAMPLE_SW as usize], now[w::SAMPLE_HW as usize],
                 );
                 if bad != 0 && failed.insert((id, q)) {
@@ -280,6 +280,19 @@ mod tests {
         assert_eq!(SAMPLED_AT, u64::from(e::MATTRACK_SAMPLED_AT));
         assert_eq!(SAMPLED_BYTES, u64::from(e::MATTRACK_SAMPLED_BYTES));
         assert!(SAMPLED_AT + SAMPLED_BYTES <= FLAT_PAST_BYTES);
+    }
+
+    /// The spaces dxil-probe gives special meanings name the translator's (tools/probe.cpp).
+    #[test]
+    fn probe_spaces_match_the_translator() {
+        let probe = include_str!("../tools/probe.cpp");
+        let space = |name: &str| -> u32 {
+            let at = probe.find(&format!("static const unsigned {name} = ")).unwrap_or_else(|| panic!("{name} in probe.cpp"));
+            let rest = &probe[at..];
+            rest[rest.find('=').expect("=") + 1..rest.find(';').expect(";")].trim().parse().expect("a number")
+        };
+        assert_eq!(space("TITLE_SPACE"), boxon_vkshader::emit::TITLE_SPACE);
+        assert_eq!(space("RT_POSITIONS_SPACE"), boxon_vkshader::emit::RT_POSITIONS_SPACE);
     }
 
     /// XUMA_RT_PARITY's table is where the translations count into it, inside the buffer.

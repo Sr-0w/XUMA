@@ -19,6 +19,12 @@ g2-external-review.md.
   title wrote it. Loads the lift drops are proven unread. The pre-callback lane bits are given
   only where the callback's reach implies them (`Bools::forced`). The opcode-name rule is
   removed. CONTRACTS.md C10 has no "to prove" row left.
+* Then G2 step 3: real triangle vertices by position fetch. The vertex roles are proven
+  exhaustively against gpurt's node format spec. The quantisation header is proven to decide
+  only code that does not run. dxil-probe was rebuilt with dxil-spirv's NVAPI option, so the next
+  run re-bakes everything. umem and vkback enable VK_KHR_ray_tracing_position_fetch, with
+  ALLOW_DATA_ACCESS on bottom levels. The test checks DXIL validity, the SPIR-V position fetch and
+  the pipeline on the RX 7800 XT. No lifted loop uses it yet: those programs wait on step 4.
 * Coverage after the proofs (store, 64 programs with walks, Vulkan host settings): 10 of 407
   loops lifted (4 programs fully, 6 partly); it was 362 before (unproven); the drop is accepted
   by the lead until the path-sensitive analysis (step 4). Details: g2-ray-queries.md.

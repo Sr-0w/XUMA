@@ -213,6 +213,12 @@ fn a_node_test_of_the_32_bit_form_alone_is_not_lifted_either() {
 /// a `Proceed` loop committing non-opaque triangles, the committed getters,
 /// stored to the root UAV `u0`.
 fn ray_query_program() -> HostShader {
+    ray_query_program_with(false)
+}
+
+/// [`ray_query_program`]; `positions`: the committed triangle's vertices read too (G2 step 3,
+/// `Shader::ray_query_triangle_positions`) and stored after the other words.
+fn ray_query_program_with(positions: bool) -> HostShader {
     let mut s = Shader::new(false);
     s.threads = Some([32, 1, 1]);
     let entry = s.entry;
@@ -254,6 +260,14 @@ fn ray_query_program() -> HostShader {
     let (at0, at16) = (s.m.i32(0), s.m.i32(16));
     s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at0, undef, status, t, u, front, mask4, align]);
     s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at16, undef, instance, row, zero, zero, mask4, align]);
+    if positions {
+        let p = s.ray_query_triangle_positions(done, rq, false);
+        for (n, w) in p.chunks(3).enumerate() {
+            let at = s.m.i32(32 + 16 * n as u32);
+            let mask3 = s.m.i8(7);
+            s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at, undef, w[0], w[1], w[2], undef, mask3, align]);
+        }
+    }
     s.m.terminate(done, Term::Ret);
     HostShader {
         stage: HwStage::Cs,
@@ -328,6 +342,39 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
         return;
     }
     host.compute_pipeline(&cs).expect("a compute pipeline with the structure as root SRV t230");
+}
+
+/// G2 step 3: the committed triangle's vertices read by a query (NVAPI's position sequence on
+/// `RT_POSITIONS_SPACE`) validate, and dxil-probe turns them into SPIR-V's position fetch
+/// (`OpRayQueryGetIntersectionTriangleVertexPositionsKHR`, 5340) on a pipeline the device makes
+/// (with `BOXON_HW_RT=1`, as a run's device; `XUMA_DXIL_PROBE` to try a probe not installed).
+#[test]
+fn a_ray_query_reads_the_hit_triangles_vertices_by_position_fetch() {
+    let mut cs = ray_query_program_with(true);
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the position reads"),
+        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
+    }
+    if !std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "1") {
+        eprintln!("vulkan: BOXON_HW_RT=1 not set; the pipeline and its SPIR-V not checked");
+        return;
+    }
+    let both = super::vkhost_tests::Both { d3d12: cs.clone(), vulkan: Ok(cs.clone()) };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(vk) = super::vkhost_tests::Vulkan::new(&both) else {
+        eprintln!("no Vulkan test host; not checked");
+        return;
+    };
+    const OP_RAY_QUERY_TRIANGLE_POSITIONS: u32 = 5340;
+    let words = vk.spirv();
+    let mut at = 5;
+    let mut found = false;
+    while at < words.len() {
+        let (len, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+        found |= op == OP_RAY_QUERY_TRIANGLE_POSITIONS;
+        at += len.max(1);
+    }
+    assert!(found, "the SPIR-V reads the triangle's positions from the structure");
 }
 
 /// `cargo test -p victory-shader --features host rayquery_tests -- --ignored --nocapture`

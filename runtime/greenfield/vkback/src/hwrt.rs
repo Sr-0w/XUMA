@@ -221,6 +221,10 @@ struct Compact {
 
 /// The manager (one per renderer, made at the first call: `VulkanBackend::hwrt_mut`).
 pub(crate) struct HwRt {
+    /// G2 step 3: bottom levels built with `ALLOW_DATA_ACCESS`, so a ray query reads the hit
+    /// triangle's vertices from the structure it hit (VK_KHR_ray_tracing_position_fetch, enabled
+    /// by umem with ray tracing where the device offers it).
+    data_access: bool,
     accel: ash::khr::acceleration_structure::Device,
     prep: (vk::Pipeline, vk::PipelineLayout),
     /// Console destination address -> host structure.
@@ -320,7 +324,8 @@ impl HwRt {
         let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
-        Ok(HwRt { accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
+        let data_access = d.keep.as_ref().is_some_and(|m| m.has_position_fetch());
+        Ok(HwRt { data_access, accel, prep, map: HashMap::default(), version: 0, table: None, leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back
@@ -1141,6 +1146,11 @@ impl VulkanBackend {
         // the flag only lets the driver keep what a compacted copy needs.
         if !p.build.is_top() && !flags.contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE) {
             flags |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION;
+        }
+        // Every bottom level the same way (an update keeps its build's flags): the lifted queries
+        // read the hit triangle's vertices from it (G2 step 3, CONTRACTS.md C10).
+        if !p.build.is_top() && h.data_access {
+            flags |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS;
         }
         p.flags = flags;
         Ok(p)

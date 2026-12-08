@@ -709,6 +709,20 @@ impl Memory {
         }
     }
 
+    /// G2 step 3: VK_KHR_ray_tracing_position_fetch enabled with ray tracing (the hit
+    /// triangle's vertices read from the bottom level).
+    pub fn has_position_fetch(&self) -> bool {
+        self.has_ray_tracing()
+            && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+                .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::ray_tracing_position_fetch::NAME)))
+            && {
+                let mut f = vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+                unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+                f.ray_tracing_position_fetch == vk::TRUE
+            }
+    }
+
     /// VK_KHR_maintenance5 enabled on the device (full_features and offered by it).
     pub fn has_maintenance5(&self) -> bool {
         self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }

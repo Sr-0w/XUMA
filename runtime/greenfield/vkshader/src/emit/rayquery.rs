@@ -247,6 +247,11 @@ pub(super) enum AttrKind {
     GeometryIndexShl8,
     PrimitiveIndex,
     ObjToWorldRow(u8),
+    /// The committed (or candidate) triangle's vertex 0, 1 or 2 in the structure's index order,
+    /// object space (position fetch; the role proven by `rq_vertices::vertex_roles`).
+    TriVertex(u8),
+    /// The structure's quantisation header, given as "not quantised" (`rq_vertices::header_unread`).
+    UnquantisedHeader,
 }
 
 /// What a lifted query reads ([`Lower::rq_inputs`]).
@@ -467,7 +472,7 @@ impl<'a> IrIndex<'a> {
         true
     }
 
-    fn inst(&self, site: Site) -> &'a Inst {
+    pub(super) fn inst(&self, site: Site) -> &'a Inst {
         &self.p.blocks[site.0].insts[site.1]
     }
 
@@ -658,7 +663,7 @@ impl<'a> IrIndex<'a> {
 }
 
 /// Decodes an integer constant from an instruction operand.
-fn const_u32(op: &Operand) -> Option<u32> {
+pub(super) fn const_u32(op: &Operand) -> Option<u32> {
     match *op {
         Operand::Literal(k) => Some(k),
         Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
@@ -687,7 +692,7 @@ fn read_op_word(inst: &Inst, op: &Operand, word: u8) -> Option<Value> {
     }
 }
 
-fn read_op(inst: &Inst, op: &Operand) -> Option<Value> {
+pub(super) fn read_op(inst: &Inst, op: &Operand) -> Option<Value> {
     read_op_word(inst, op, 0)
 }
 
@@ -1835,6 +1840,19 @@ fn finalize_candidate(
                 return Err(format!("{what} {v:?} given a value the callback observes: {e}"));
             }
         }
+    }
+
+    // 15. The structure's quantisation header, given as "not quantised": it decides only the
+    //     dequantisation the title's code would apply to the vertices the query gives already in
+    //     object space (rq_vertices.rs).
+    let headers: Vec<Value> = attr_loads
+        .iter()
+        .filter(|(_, al)| matches!(al.kind, AttrKind::UnquantisedHeader))
+        .filter_map(|&(site, _)| primary_write(ir.inst(site)))
+        .collect();
+    if !headers.is_empty() {
+        let skip: HashSet<usize> = cand.loop_blocks.iter().chain(other_skipped).copied().collect();
+        super::rq_vertices::header_unread(p, ir, st, &headers, &skip).map_err(|e| format!("the structure's quantisation header: {e}"))?;
     }
 
     // 14. The loads the lift drops (a bottom level's base through a node pointer it gives as
@@ -5265,6 +5283,8 @@ fn find_attr_loads(
 
     // Pass 2: Find all BLAS triangle-node loads (`(blas_base << 8) + ((tri_ptr >> 3) << 6) + offset`).
     //         Verify that EVERY use of every `blas_base` value is accounted for!
+    let mut tid_vals: Vec<Value> = Vec::new();
+    let mut vertex_loads: Vec<(Site, Value)> = Vec::new();
     for &site in sites {
         if handled_loads.contains(&site) {
             continue;
@@ -5300,23 +5320,37 @@ fn find_attr_loads(
                     attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::PrimitiveIndex }));
                     handled_loads.insert(site);
                 }
-                // The triangle-id word, the bottom level's quantisation header and the triangle's
-                // vertices: the query gives none of them yet (CONTRACTS.md C10: the constants and the
-                // synthetic vertices the lift gave are not proven; G2 step 3 reads the real vertices
-                // from the structure). No lift until then.
+                // G2 step 3 (rq_vertices.rs): the triangle's vertices, read from the structure the
+                // query hit; the triangle-id word only says which (a dropped load, proven unread
+                // once the vertex loads are replaced); the quantisation header given as "not
+                // quantised" (proven in `finalize_candidate`).
                 ("global_load_dword", TriNodeOff::Fixed(60)) => {
-                    return Err("the triangle-id word: not given by the query yet (G2 step 3)".to_owned());
+                    if let Some(w) = primary_write(inst) {
+                        tid_vals.push(w);
+                    }
+                    dead_sites.push(site);
+                    handled_loads.insert(site);
                 }
-                ("global_load_dword", TriNodeOff::BlasHeader(60)) => {
-                    return Err("the bottom level's quantisation header: not given by the query yet (G2 step 3)".to_owned());
+                ("global_load_dword", TriNodeOff::BlasHeader(60)) if !candidate => {
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::UnquantisedHeader }));
+                    handled_loads.insert(site);
                 }
-                ("global_load_dwordx3", TriNodeOff::VertexDynamic) => {
-                    return Err("the triangle's vertices: not given by the query yet (G2 step 3)".to_owned());
+                ("global_load_dwordx3", TriNodeOff::VertexDynamic(idx)) if !candidate => {
+                    vertex_loads.push((site, idx));
+                    handled_loads.insert(site);
                 }
                 (op, off) => {
                     return Err(format!("unsupported BLAS triangle node load {op} at {off:?}"));
                 }
             }
+        }
+    }
+
+    // The vertex loads' vertices, proven against the console's node format (rq_vertices.rs).
+    if !vertex_loads.is_empty() {
+        let roles = super::rq_vertices::vertex_roles(ir, &vertex_loads, &tid_vals, &tri_ptrs)?;
+        for (&(site, _), role) in vertex_loads.iter().zip(roles) {
+            attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::TriVertex(role) }));
         }
     }
 
@@ -6271,8 +6305,9 @@ enum TriNodeOff {
     PrimIdDynamic,
     /// `(blas_base << 8) + off` (BLAS header word, e.g. `+60` quantization/rotation header).
     BlasHeader(u32),
-    /// `(blas_base << 8) + ((tri_ptr >> 3) << 6) + (12 * vtx_idx)` (triangle vertex position).
-    VertexDynamic,
+    /// `(blas_base << 8) + ((tri_ptr >> 3) << 6) + (12 * vtx_idx)` (triangle vertex position),
+    /// with `vtx_idx`.
+    VertexDynamic(Value),
 }
 
 /// Matches `addr = (blas_base << 8) + ((tri_ptr >> 3) << 6) + off` (or `(blas_base << 8) + off`).
@@ -6346,12 +6381,20 @@ fn match_blas_tri_addr(
             || (is_blas_shl8(sb, meets) && match_node_byte_offset(ir, st, sa, tri_ptrs, load_cond, meets))
     };
 
-    let is_mul12 = |v: Value| -> bool {
+    // `12 * vtx_idx`: `vtx_idx`.
+    let mul12 = |v: Value| -> Option<Value> {
         let v = ir.strip_mov(v);
-        let Some(&s) = ir.def_inst.get(&v) else { return false };
+        let &s = ir.def_inst.get(&v)?;
         let si = ir.inst(s);
-        matches!(si.name(), "v_mul_u32_u24" | "v_mul_lo_u32")
-            && matches!(&si.fields, Fields::Valu(sv) if sv.src.len() >= 2 && (const_u32(&sv.src[0]) == Some(12) || const_u32(&sv.src[1]) == Some(12)))
+        let Fields::Valu(sv) = &si.fields else { return None };
+        if !matches!(si.name(), "v_mul_u32_u24" | "v_mul_lo_u32") || sv.src.len() < 2 {
+            return None;
+        }
+        match (const_u32(&sv.src[0]), const_u32(&sv.src[1])) {
+            (Some(12), _) => read_op(si, &sv.src[1]),
+            (_, Some(12)) => read_op(si, &sv.src[0]),
+            _ => None,
+        }
     };
 
     let mut seen = HashSet::new();
@@ -6397,11 +6440,13 @@ fn match_blas_tri_addr(
         };
 
         // Case C: `v_add_co_u32(v_mul_u32_u24(12, vtx_idx), tri_node_base)` (triangle vertex fetch).
-        if off == 0
-            && ((is_mul12(a) && is_tri_node_base(b, meets))
-                || (is_mul12(b) && is_tri_node_base(a, meets)))
-        {
-            return Some(TriNodeOff::VertexDynamic);
+        if off == 0 {
+            if let Some(idx) = mul12(a).filter(|_| is_tri_node_base(b, meets)) {
+                return Some(TriNodeOff::VertexDynamic(idx));
+            }
+            if let Some(idx) = mul12(b).filter(|_| is_tri_node_base(a, meets)) {
+                return Some(TriNodeOff::VertexDynamic(idx));
+            }
         }
 
         for (x, y) in [(a, b), (b, a)] {
@@ -7297,6 +7342,14 @@ impl<'a> Lower<'a> {
                 };
                 vec![self.s.ray_query_state_i32(c, rq, op)]
             }
+            // The structure's own vertex (position fetch); the header says "not quantised": the
+            // positions are the structure's, in object space (C10, rq_vertices.rs).
+            AttrKind::TriVertex(k) => {
+                let w = self.s.ray_query_triangle_positions(c, rq, candidate);
+                let k = usize::from(k) * 3;
+                vec![w[k], w[k + 1], w[k + 2]]
+            }
+            AttrKind::UnquantisedHeader => vec![self.s.m.i32(super::rq_vertices::UNQUANTISED_HEADER)],
             AttrKind::ObjToWorldRow(row) => {
                 let op = if candidate {
                     rq_op::CANDIDATE_OBJ_TO_WORLD_3X4
@@ -7347,6 +7400,7 @@ impl<'a> Lower<'a> {
                     .any(|x| x.is_none());
                 let word_count = match al.kind {
                     AttrKind::ObjToWorldRow(_) => 4,
+                    AttrKind::TriVertex(_) => 3,
                     _ => 1,
                 };
                 let zero = self.s.m.i32(0);

@@ -33,6 +33,9 @@ pub(super) mod rayquery;
 /// XUMA_RT_PARITY (G2): the lifted loops' walks kept, compared with their queries on the GPU.
 #[path = "rt_parity.rs"]
 mod rt_parity;
+/// G2 step 3: the proofs behind the triangle vertices a lifted query gives (position fetch).
+#[path = "rq_vertices.rs"]
+mod rq_vertices;
 
 /// Threads past a `DispatchX` thread count (`USER_DISPATCH_THREADS_X`), a
 /// child module so it shares the emitter's state (after fork pull request

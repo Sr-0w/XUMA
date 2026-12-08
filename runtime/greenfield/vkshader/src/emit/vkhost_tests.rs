@@ -127,6 +127,11 @@ impl<'a> Vulkan<'a> {
         Some(Vulkan { host, compute: Some(compute), shader })
     }
 
+    /// The SPIR-V dxil-probe made of the program.
+    pub(super) fn spirv(&self) -> &[u32] {
+        &self.compute.as_ref().expect("pipeline").spirv
+    }
+
     fn host(&self) -> &shtest::Host {
         self.host.as_ref().and_then(Option::as_ref).expect("Vulkan host")
     }

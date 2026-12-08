@@ -129,11 +129,19 @@ impl Memory {
                 // off, the device is created as before.
                 let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
                 let mut rq_f = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                // The hit triangle's vertices read from the bottom level the query hit (G2 step 3:
+                // the lift gives the title's code the real vertices; the structures are built with
+                // ALLOW_DATA_ACCESS, vkback hwrt.rs).
+                let mut pos_f = vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default();
                 if hw_rt_requested() && has(ash::khr::acceleration_structure::NAME) && has(ash::khr::ray_query::NAME) && has(ash::khr::deferred_host_operations::NAME) {
                     exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
                     exts.push(ash::khr::ray_query::NAME.as_ptr());
                     exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
                     g2 = g2.push_next(&mut accel_f).push_next(&mut rq_f);
+                    if has(ash::khr::ray_tracing_position_fetch::NAME) {
+                        exts.push(ash::khr::ray_tracing_position_fetch::NAME.as_ptr());
+                        g2 = g2.push_next(&mut pos_f);
+                    }
                 }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton

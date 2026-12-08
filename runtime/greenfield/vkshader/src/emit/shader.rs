@@ -20,6 +20,17 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// low 32 bits, element offset = high bits; a structured buffer so DXIL validates both), one 64-bit add and a `global_load` on the GPU. No
 /// view per slice, no waterfall, no directory (lead 2026-12-04, ARCHITECTURE.md section 1).
 pub const TITLE_SPACE: u32 = 2;
+/// G2 step 3: the space of the structured buffer a lifted query's triangle-position reads go
+/// through (`u0` here, never bound: dxil-probe gives it to dxil-spirv as NVAPI's extension
+/// slot, which turns the read into SPIR-V's position fetch from the structure the query hit,
+/// `OpRayQueryGetIntersectionTriangleVertexPositionsKHR`; vkback `tools/probe.cpp`).
+pub const RT_POSITIONS_SPACE: u32 = 7;
+/// NVAPI's opcodes for the committed and candidate triangle's object-space positions
+/// (nvHLSLExtnsInternal.h, `NV_EXTN_OP_RT_*_TRIANGLE_OBJECT_POSITIONS`).
+const NV_COMMITTED_TRIANGLE_POSITIONS: u32 = 98;
+const NV_CANDIDATE_TRIANGLE_POSITIONS: u32 = 97;
+/// Byte offset of `src0u` in NVAPI's 256-byte record.
+const NV_SRC0U: u32 = 76;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -153,7 +164,7 @@ pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
 /// another): the parity counts the host reports (vkback `flatviews.rs`).
 pub const RT_PARITY_AT: u32 = MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES;
 pub const RT_PARITY_ENTRIES: u32 = 4096;
-pub const RT_PARITY_WORDS: u32 = 17;
+pub const RT_PARITY_WORDS: u32 = 19;
 /// The entry of loop `query` of the program with container id `id`.
 pub const fn rt_parity_entry(id: u32, query: u32) -> u32 {
     (id.wrapping_mul(0x9E37_79B1) ^ query.wrapping_mul(0x85EB_CA6B)) % RT_PARITY_ENTRIES
@@ -189,6 +200,11 @@ pub mod rt_parity_word {
     /// The callback's accumulators: compared, and those that differ (functional).
     pub const ACC_VALUES: u32 = 15;
     pub const ACC_DIFF: u32 = 16;
+    /// Triangle vertex words compared (G2 step 3), and those that differ: the walk's words are
+    /// the console node's, quantised where its header says so, so a difference is evidence to
+    /// read with the header, not a divergence by itself.
+    pub const VERTEX_WORDS: u32 = 17;
+    pub const VERTEX_DIFF: u32 = 18;
 }
 
 /// `XUMA_RT_PARITY=1`: the lifted loops keep their walks and are compared with their queries.
@@ -486,6 +502,8 @@ pub(crate) struct Shader {
     pub title_unknown_hi: u32,
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
+    /// The triangle-position reads' structured buffer ([`RT_POSITIONS_SPACE`]), once made.
+    pub positions: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -547,6 +565,7 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             title: [None; 3],
+            positions: None,
             hi_of: std::collections::HashMap::new(),
             title_unknown_hi: 0,
             root_tlas: Vec::new(),
@@ -708,6 +727,45 @@ impl Shader {
         let h = self.annotate(block, h, 16, 0);
         self.root_tlas.push((slot, h));
         h
+    }
+
+    /// The triangle-position reads' handle ([`RT_POSITIONS_SPACE`]), made in the entry block: a
+    /// structured buffer of 256-byte records with a counter (NVAPI's extension slot).
+    fn positions_handle(&mut self) -> V {
+        if let Some(h) = self.positions {
+            return h;
+        }
+        let r = self.m.i32(0);
+        let bind = [r, r, self.m.i32(RT_POSITIONS_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // Structured buffer (12), UAV, with a counter; 256-byte records.
+        let h = self.annotate(block, h, 12 | 0x1000 | 0x8000, 256);
+        self.positions = Some(h);
+        h
+    }
+
+    /// The committed (or candidate) triangle's three object-space vertices of query `rq`, as nine
+    /// `i32` words (vertex 0 x, y, z, then vertices 1 and 2), in the structure's index order:
+    /// NVAPI's `NvRt{Committed,Candidate}TriangleObjectPositions` sequence (a counter for the
+    /// record, the opcode and the query's ray-flags read stored into it, nine counters for the
+    /// results), which dxil-spirv turns into the position fetch ([`RT_POSITIONS_SPACE`]).
+    pub fn ray_query_triangle_positions(&mut self, block: usize, rq: V, candidate: bool) -> [V; 9] {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let h = self.positions_handle();
+        let (i32t, void) = (self.t.i32, self.t.void);
+        let one = self.m.i8(1);
+        let index = self.op(block, "bufferUpdateCounter", Attr::NoUnwind, i32t, 70, &[h, one]);
+        let (iu, mask, align) = (self.m.undef(i32t), self.m.i8(1), self.m.i32(4));
+        let opcode = self.m.i32(if candidate { NV_CANDIDATE_TRIANGLE_POSITIONS } else { NV_COMMITTED_TRIANGLE_POSITIONS });
+        let at0 = self.m.i32(0);
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, index, at0, opcode, iu, iu, iu, mask, align]);
+        let flags_read = self.ray_query_state_i32(block, rq, rq_op::RAY_FLAGS);
+        let at_src0 = self.m.i32(NV_SRC0U);
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, index, at_src0, flags_read, iu, iu, iu, mask, align]);
+        std::array::from_fn(|_| self.op(block, "bufferUpdateCounter", Attr::NoUnwind, i32t, 70, &[h, one]))
     }
 
     /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`).
@@ -1197,7 +1255,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || self.title[1].is_some() || self.title[2].is_some() {
+            if !self.root_uavs.is_empty() || self.title[1].is_some() || self.title[2].is_some() || self.positions.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1258,6 +1316,33 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding { kind: 8, space: TITLE_SPACE, register: reg, dxil_kind: 12 });
                 }
+                // The triangle-position reads' records (G2 step 3): structured, 256 bytes, with a
+                // counter (PSV kind 9).
+                if self.positions.is_some() {
+                    let fields = vec![self.t.i32; 64];
+                    let pty = self.m.named_struct("struct.RWStructuredBuffer<NvShaderExtnStruct>", fields);
+                    let pp = self.m.ptr(pty);
+                    let pu = self.m.undef(pp);
+                    let tags = vec![Some(i32c(&mut self, 1)), Some(i32c(&mut self, 256))];
+                    let tags = self.m.md_node(tags);
+                    let yes = self.m.bool(true);
+                    let yes = self.m.md_value(yes);
+                    let ops = vec![
+                        Some(i32c(&mut self, list.len() as u32)),
+                        Some(self.m.md_value(pu)),
+                        Some(empty),
+                        Some(i32c(&mut self, RT_POSITIONS_SPACE)),
+                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 12)),
+                        Some(no),
+                        Some(yes),
+                        Some(no),
+                        Some(tags),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 9, space: RT_POSITIONS_SPACE, register: 0, dxil_kind: 12 });
+                }
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
@@ -1291,10 +1376,12 @@ impl Shader {
             }
             resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
             // PSV0 lists them as the module does: CBVs, samplers, SRVs, UAVs.
+            // (Every UAV kind with the UAVs, in the module's order: typed 6, raw 7, structured 8,
+            // structured with a counter 9.)
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6..=9 => 3,
                 _ => 2,
             });
         }
