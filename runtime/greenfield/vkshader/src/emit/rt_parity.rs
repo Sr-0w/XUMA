@@ -463,6 +463,7 @@ impl<'a> Lower<'a> {
     /// Writes the program's id and each parity loop's index into its entries (at the program's
     /// start; every lane writes the same words).
     pub(in crate::emit) fn parity_label(&mut self) {
+        self.taint_init();
         let Some(n) = self.parity.as_ref().map(|p| p.query_list.len()) else { return };
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         for qidx in 0..n {
@@ -473,4 +474,137 @@ impl<'a> Lower<'a> {
             self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[buf, byte, iu, id, q, iu, iu, mask, four]);
         }
     }
+
+    /// XUMA_RT_SPILL_EXCEPTION under XUMA_RT_PARITY: the values the exception would change. Its
+    /// sources are the spill registers' live-outs (the walk runs here, so the program has the
+    /// console's values); the set is every value depending on them by data (reads to writes,
+    /// arguments to joins).
+    fn taint_init(&mut self) {
+        if !shader::rt_spill_exception() {
+            return;
+        }
+        let Some(plan) = self.parity.as_ref() else { return };
+        for (qidx, q) in plan.query_list.iter().enumerate() {
+            for &(v, kind, _) in &q.live_outs {
+                if let LiveOutKind::SpillEntry(e) = kind {
+                    self.taint_src.insert(v, (e, qidx));
+                }
+            }
+        }
+        if self.taint_src.is_empty() {
+            return;
+        }
+        let p = self.x.p;
+        let mut users: std::collections::HashMap<Value, Vec<Value>> = std::collections::HashMap::new();
+        for blk in &p.blocks {
+            for ph in &blk.phis {
+                for &a in &ph.args {
+                    users.entry(a).or_default().push(ph.value);
+                }
+            }
+            for inst in &blk.insts {
+                for &(_, r) in &inst.reads {
+                    users.entry(r).or_default().extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        let mut work: Vec<Value> = self.taint_src.keys().copied().collect();
+        while let Some(v) = work.pop() {
+            if !self.taint_set.insert(v) {
+                continue;
+            }
+            if let Some(us) = users.get(&v) {
+                work.extend(us.iter().copied());
+            }
+        }
+    }
+
+    /// The taint of a source defined here (where `v` is): the lanes where the walk left
+    /// something else than the value from before it.
+    fn taint_source(&mut self, v: Value) {
+        let Some(&(e, _)) = self.taint_src.get(&v) else { return };
+        let (Ok(x), Ok(e)) = (self.i32_of(v), self.i32_of(e)) else { return };
+        let c = self.cur;
+        let differs = self.s.m.cmp(c, pred::NE, x, e);
+        self.taint.insert(v, differs);
+    }
+
+    /// A join of the taint set: its taint is a join too (filled with the data joins).
+    pub(in crate::emit) fn taint_phi(&mut self, b: usize, i: usize) {
+        let v = self.x.p.blocks[b].phis[i].value;
+        if !self.taint_set.contains(&v) || self.taint_src.contains_key(&v) {
+            return;
+        }
+        let t = self.s.m.phi(self.cur, self.s.t.i1);
+        self.taint.insert(v, t);
+        self.taint_phis.push((t, b, i));
+    }
+
+    /// The sources among block `b`'s joins, once they all exist.
+    pub(in crate::emit) fn taint_phi_sources(&mut self, b: usize) {
+        if self.taint_src.is_empty() {
+            return;
+        }
+        let vals: Vec<Value> = self.x.p.blocks[b].phis.iter().map(|ph| ph.value).filter(|v| self.taint_src.contains_key(v)).collect();
+        for v in vals {
+            self.taint_source(v);
+        }
+    }
+
+    /// After instruction `i` of block `b`: the taint of what it writes (its sources, or the
+    /// union of its tainted reads'), and, at an observable instruction, the tainted lanes that
+    /// run it counted.
+    pub(in crate::emit) fn taint_inst(&mut self, b: usize, i: usize) {
+        if self.taint_set.is_empty() {
+            return;
+        }
+        let inst = &self.x.p.blocks[b].insts[i];
+        let writes: Vec<Value> = inst.writes.iter().map(|w| w.1).collect();
+        for &w in &writes {
+            if self.taint_src.contains_key(&w) {
+                self.taint_source(w);
+            }
+        }
+        let tainted: Vec<V> = inst.reads.iter().filter_map(|&(_, r)| self.taint.get(&r).copied()).collect();
+        let Some(&first) = tainted.first() else { return };
+        let c = self.cur;
+        let mut or = first;
+        for &t in &tainted[1..] {
+            or = self.s.m.bin(c, Bin::Or, or, t);
+        }
+        for &w in &writes {
+            if self.taint_set.contains(&w) && !self.taint_src.contains_key(&w) {
+                self.taint.insert(w, or);
+            }
+        }
+        const OBSERVABLE: [&str; 15] = ["buffer_", "tbuffer_", "global_", "flat_", "scratch_", "image_", "ds_", "gds_", "s_load_", "s_buffer_", "s_store_", "s_atomic_", "exp", "s_sendmsg", "s_cbranch"];
+        let n = inst.name();
+        let observable = OBSERVABLE.iter().any(|m| n.starts_with(m)) || inst.writes.iter().any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1));
+        if observable {
+            let qidx = self.taint_src.values().map(|&(_, q)| q).min().unwrap_or(0);
+            let site = self.s.m.i32(inst.machine.offset as u32);
+            self.parity_count(qidx, word::SPILL_OBS, or);
+            self.parity_store(qidx, word::SPILL_SITE, site, or);
+        }
+    }
+
+    /// The taint joins' inputs: each edge's taint, untainted where it has none.
+    pub(in crate::emit) fn fill_taint_phis(&mut self) {
+        let p = self.x.p;
+        for (t, b, i) in std::mem::take(&mut self.taint_phis) {
+            let phi = &p.blocks[b].phis[i];
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let x = match self.taint.get(&phi.args[n]) {
+                    Some(&x) => x,
+                    None => self.s.m.bool(false),
+                };
+                incoming.push((x, qb));
+            }
+            self.s.m.set_phi(t, incoming);
+        }
+    }
+
 }

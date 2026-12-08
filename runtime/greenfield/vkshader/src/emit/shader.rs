@@ -192,7 +192,7 @@ pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
 /// another): the parity counts the host reports (vkback `flatviews.rs`).
 pub const RT_PARITY_AT: u32 = MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES;
 pub const RT_PARITY_ENTRIES: u32 = 4096;
-pub const RT_PARITY_WORDS: u32 = 21;
+pub const RT_PARITY_WORDS: u32 = 23;
 /// The entry of loop `query` of the program with container id `id`.
 pub const fn rt_parity_entry(id: u32, query: u32) -> u32 {
     (id.wrapping_mul(0x9E37_79B1) ^ query.wrapping_mul(0x85EB_CA6B)) % RT_PARITY_ENTRIES
@@ -238,6 +238,12 @@ pub mod rt_parity_word {
     /// those where the walk left something else (by design, not a functional divergence).
     pub const SPILL_VALUES: u32 = 19;
     pub const SPILL_DIFF: u32 = 20;
+    /// The consequences: lanes that run an observable instruction (a memory access, a branch,
+    /// an EXEC write, a traversal) reading a value the spill exception would change (a taint
+    /// carried from those lanes through every data dependency, `Lower::taint_inst`), and the
+    /// last such instruction's offset.
+    pub const SPILL_OBS: u32 = 21;
+    pub const SPILL_SITE: u32 = 22;
 }
 
 /// `XUMA_RT_SPILL_EXCEPTION=1` (G2, experimental, lead 2026-12-08, off by default): a walk's

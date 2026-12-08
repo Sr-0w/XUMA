@@ -588,6 +588,12 @@ struct Lower<'a> {
     /// XUMA_RT_PARITY: the plan of the loops the lift would replace (`rq` is then empty: every
     /// walk is lowered), their inputs read before each walk, their queries traced after it.
     parity: Option<rayquery::Plan>,
+    /// XUMA_RT_PARITY with XUMA_RT_SPILL_EXCEPTION: the values the exception would change and
+    /// their taint (`rt_parity.rs`, `taint_*`).
+    taint_set: HashSet<Value>,
+    taint_src: HashMap<Value, (Value, usize)>,
+    taint: HashMap<Value, V>,
+    taint_phis: Vec<(V, usize, usize)>,
     parity_in: HashMap<usize, rt_parity::ParityIn>,
     parity_out: HashMap<usize, rt_parity::ParityOut>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
@@ -2257,6 +2263,10 @@ impl<'a> Lower<'a> {
             rq_handles: HashMap::new(),
             direct_views: HashMap::new(),
             parity: None,
+            taint_set: HashSet::new(),
+            taint_src: HashMap::new(),
+            taint: HashMap::new(),
+            taint_phis: Vec::new(),
             parity_in: HashMap::new(),
             parity_out: HashMap::new(),
             rq_merge_phis: HashMap::new(),
@@ -3123,7 +3133,9 @@ impl<'a> Lower<'a> {
                     }
                 };
                 self.vals.insert(phi.value, val);
+                self.taint_phi(b, i);
             }
+            self.taint_phi_sources(b);
             self.parity_check(b)?;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
@@ -3131,6 +3143,7 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.region_inst(b, i)?;
+                self.taint_inst(b, i);
                 if self.parity.as_ref().is_some_and(|pl| pl.attr_loads.contains_key(&(b, i))) {
                     self.close_region()?;
                     self.parity_attr(b, i).map_err(|w| unsupported(p.blocks[b].offset, w))?;
@@ -6903,7 +6916,9 @@ impl<'a> Lower<'a> {
     /// they are lowered before it, in its head, which every lane that reaches the region runs.
     /// `s_waitcnt` and the like lower to nothing and leave it open. Anything else closes it.
     fn region_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
-        if super::lowering() & super::lowering::REGIONS == 0 {
+        // (Without regions under the spill exception's measurement: a taint is made after each
+        // instruction, where a region would merge its values only at its close.)
+        if super::lowering() & super::lowering::REGIONS == 0 || !self.taint_set.is_empty() {
             return self.inst(b, i);
         }
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
@@ -15523,6 +15538,7 @@ impl<'a> Lower<'a> {
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             self.fill_data_phi(v, b, i)?;
         }
+        self.fill_taint_phis();
         // A merged query's selector: which query brought each edge (none: a miss).
         for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
             let mq = &self.rq.merged_queries[midx];

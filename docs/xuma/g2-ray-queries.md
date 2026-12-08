@@ -361,3 +361,21 @@ now proceeds as follows:
 * this repeats until the merges replace exactly what was assumed. The set only shrinks, and
   at the end every assumption is a replacement;
 * be59cd59 is lifted whole (3 of 3).
+
+**Measuring the spill exception's consequences (built 2026-12-08).** It runs under
+`XUMA_RT_PARITY=1` and `XUMA_RT_SPILL_EXCEPTION=1`; the walk runs, so the program keeps the
+console's values. A taint marks the lanes where the exception would give the spill register
+another value. Mechanism:
+* the taint starts at each `SpillEntry` live-out, as "the walk left something else than the
+  value from before it";
+* it follows every data dependency: reads to writes, arguments to joins (taint joins filled
+  with the data joins);
+* regions are off in this mode, so a taint is made after each instruction;
+* at every observable instruction (memory access, branch, EXEC write, traversal), the tainted
+  lanes that run it are counted (`SPILL_OBS`, word 21), with the last such offset
+  (`SPILL_SITE`, word 22);
+* the host prints them on the parity line.
+
+The taint over-approximates: zero means no observable consequence. Validated on the store
+(58 lifted programs with the instrumentation, every one DXIL-valid). The in-game measurement
+waits for runs.
