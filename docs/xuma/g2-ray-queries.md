@@ -479,3 +479,30 @@ claimed by their lifted outer walks.
 * the Xbox BVH builder disabled once no shader reads its structures;
 * what it allocated, copied and synchronised removed;
 * the first run with every walk lifted.
+
+## Merged committed pointers chosen by value (2026-12-08): 101 of 397 proven
+
+Phase 1 of full hardware RT: the shaders' last reads of the console structures. The pragmatic
+census counted 371 attribute loads through committed node pointers merged past the walks,
+read from memory nobody writes once the title's builder is off.
+* **The merges' fixed point ran only for refused walks.** In the pragmatic mode every walk is
+  lifted, so it never ran, and loads the cross-query merges replace stayed heuristic. It now
+  runs while a plan has unproven substitutions, and keeps the plan with fewest (66 proven,
+  347 loads).
+* **Hit markers per query.** The lift's committed pointer for query `q` is
+  `(((start & !7) ^ 8) | 16) ^ ((q + 1) << 16)` (`rayquery::hit_marker`, one definition).
+  * Its properties are unchanged: a triangle type, never the start, never 0 or
+    `INVALID_NODE`.
+  * Two queries from one start differ (test `hit_markers_tell_a_hit_and_which_query`).
+* **Merges by value.** Where pointers from several walks meet through joins of joins (no edge
+  brings one query alone), the merge chooses its query by comparing the merged pointer with
+  each query's marker. This is `MergedQuery::by_value`, needing walks that start from a
+  constant.
+  * A structure base shared by all the merged queries, and constant-0 arguments of any form,
+    are recognized.
+  * In the pragmatic mode, a value made before every walk is taken as "no query" (attributes
+    0), told by `HWRT-MERGE-HEURISTIC`.
+* **Census.** 397 of 397 lifted, **101 proven** (64 before), 240 merges.
+  * Heuristic substitutions 2,336 -> 2,046.
+  * Attribute loads through committed pointers 371 -> 35. About 19 of them reach the load
+    through a chained walk, whose own lift replaces it.

@@ -242,7 +242,28 @@ pub(super) struct MergedQuery {
     pub queries: Vec<usize>,
     /// For each predecessor slot `n` of `p.blocks[merge_block].preds`:
     /// `Some(qidx)` if that edge carries hits from `qidx`, or `None` for a miss/unreachable edge.
+    /// Empty when the query is chosen by value ([`Self::by_value`]).
     pub pred_query: Vec<Option<usize>>,
+    /// The query chosen by the merged committed instance pointer's value: the pointer (a phi of
+    /// the merge block) and each query's hit marker ([`hit_marker`]); none of them: no query.
+    /// For joins of joins, where no edge brings one query alone.
+    pub by_value: Option<(Value, Vec<(usize, u32)>)>,
+}
+
+/// The committed node pointer the lift gives query `qidx` for a hit, from the walk's starting
+/// value `start`: `(((start & !7) ^ 8) | 16) ^ ((qidx + 1) << 16)`. A triangle node's type (low
+/// bits 0), never the walk's starting value (bit 3 differs, or bit 4 where the start has it
+/// clear), never 0 nor gpurt's `INVALID_NODE`; the query's tag in bits 16 and up makes two
+/// queries' markers differ from the same start, so a pointer merged from several walks tells
+/// by its value which walk hit (`MergedQuery::by_value`). One definition, folded here for a
+/// constant start, emitted by `Lower::hit_pointer`.
+pub(in crate::emit) fn hit_marker(start: u32, qidx: usize) -> u32 {
+    (((start & !7) ^ 8) | 16) ^ marker_tag(qidx)
+}
+
+/// Query `qidx`'s tag in its hit markers.
+fn marker_tag(qidx: usize) -> u32 {
+    (qidx as u32 + 1) << 16
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -753,9 +774,12 @@ thread_local! {
 pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: Option<&str>) -> Plan {
     let plan = analyze_assuming(parts, excluded, why_excluded, &Assume::Sites(HashSet::new()));
     let total = |p: &Plan| u32::from(p.lifted[0]) + u32::from(p.lifted[1]);
+    // Substitutions made without a proof (pragmatic mode): a load a merge replaces is one of
+    // them until the merges are known, so the fixed point runs for them too.
+    let unproven = |p: &Plan| p.query_list.iter().map(|q| q.heuristic.len()).sum::<usize>();
     let found = u32::from(plan.found[0]) + u32::from(plan.found[1]);
-    if total(&plan) == found || total(&plan) == 0 && found < 2 {
-        return plan;
+    if (total(&plan) == found && unproven(&plan) == 0) || total(&plan) == 0 && found < 2 {
+        return why_heuristics(plan);
     }
     // Loads shared by two walks' committed pointers (a merge block after both) are replaced by
     // the cross-query merges (Phase 4), which see only walks that survived, while each walk is
@@ -772,14 +796,26 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
         }
         let next = analyze_assuming(parts, excluded, why_excluded, &Assume::Sites(assumed.clone()));
         if next.merged_sites == assumed {
-            if total(&next) > total(&best) {
+            if (total(&next), std::cmp::Reverse(unproven(&next))) > (total(&best), std::cmp::Reverse(unproven(&best))) {
                 best = next;
             }
             break;
         }
         assumed = next.merged_sites.intersection(&assumed).copied().collect();
     }
-    best
+    why_heuristics(best)
+}
+
+/// `BOXON_HW_RT_WHY`: the unproven substitutions of the plan kept (one line each).
+fn why_heuristics(plan: Plan) -> Plan {
+    if why_enabled() {
+        for (qidx, q) in plan.query_list.iter().enumerate() {
+            for h in &q.heuristic {
+                eprintln!("HWRT-HEURISTIC Q{qidx} B{}: {h}", q.header);
+            }
+        }
+    }
+    plan
 }
 
 /// What a lift pass takes as replaced before the cross-query merges are known
@@ -1193,11 +1229,6 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
             heuristic: fin.heuristic,
             unproven: fin.unproven,
         };
-        if why {
-            for h in &query.heuristic {
-                eprintln!("HWRT-HEURISTIC Q{qidx} B{}: {h}", query.header);
-            }
-        }
 
         if why {
             let cb_kind = query.callback.as_ref().map(|cb| match &cb.kind {
@@ -1249,6 +1280,8 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
             tlas_lo_vals: cand.tlas_info.tlas_lo_vals,
             committed_inst_vals: fin.committed_inst_vals,
             committed_tri_vals: fin.committed_tri_vals,
+            inst_start: inst_miss.and_then(|m| ir.const_val(m)),
+            tri_start: tri_miss.and_then(|m| ir.const_val(m)),
         });
         plan.query_list.push(query);
     }
@@ -1275,6 +1308,9 @@ struct SurvivingMeta {
     tlas_lo_vals: HashSet<Value>,
     committed_inst_vals: HashSet<Value>,
     committed_tri_vals: HashSet<Value>,
+    /// The committed instance and triangle pointers' starting values, when constant.
+    inst_start: Option<u32>,
+    tri_start: Option<u32>,
 }
 
 struct LoopCandidate {
@@ -6127,6 +6163,15 @@ fn find_merged_attr_loads(
         Unknown,
     }
 
+    // Pragmatic mode: a value made before every lifted walk (the register's value where no walk
+    // ran) cannot hold a committed pointer; the merge takes its path as "no query" (attributes 0)
+    // without proving that path's loads unreached (a heuristic, told with BOXON_HW_RT_WHY).
+    let pragmatic = !super::super::shader::rt_lift_proven();
+    let first_walk = plan.query_list.iter().map(|q| ir.rpo[q.header]).min().unwrap_or(usize::MAX);
+    let before_walks = |v: Value| {
+        let db = ir.def_inst.get(&v).map(|s| s.0).or_else(|| ir.def_phi.get(&v).map(|d| d.0));
+        pragmatic && db.is_some_and(|db| ir.rpo[db] < first_walk)
+    };
     let resolve_unique_query = |start: Value,
                                 owner: &HashMap<Value, usize>,
                                 merge_block: usize,
@@ -6152,6 +6197,18 @@ fn find_merged_attr_loads(
                     Some(prev) if prev == qidx => {}
                     Some(_) => return Resolved::Unknown,
                 }
+                continue;
+            }
+            // A value the program makes 0 by any instruction: the path where no query hit.
+            if ir.const_val(v) == Some(0) {
+                saw_zero = true;
+                continue;
+            }
+            if before_walks(v) {
+                if why {
+                    eprintln!("HWRT-MERGE-HEURISTIC B{merge_block}: {v:?}, made before every walk, taken as no query");
+                }
+                saw_zero = true;
                 continue;
             }
             if let Some(&site) = ir.def_inst.get(&v) {
@@ -6290,6 +6347,60 @@ fn find_merged_attr_loads(
         out
     };
 
+    // The queries whose committed pointer a value of the merge block `merge_block` can hold,
+    // following phis and moves back: `None` when some source is neither one of them, nor 0, nor
+    // (pragmatic mode) a value made before every walk.
+    let sources = |start: Value, owner: &HashMap<Value, usize>, merge_block: usize, max_rpo: usize| -> Option<BTreeSet<usize>> {
+        let mut out = BTreeSet::new();
+        let mut seen = HashSet::new();
+        let mut work: Vec<Value> = match ir.def_phi.get(&start) {
+            Some(&(pb, pi)) if pb == merge_block => p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args).filter(|(pr, _)| ir.rpo[**pr] != usize::MAX).map(|(_, &a)| a).collect(),
+            _ => vec![start],
+        };
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 64 {
+                return None;
+            }
+            if let Some(&q) = owner.get(&v) {
+                if ir.rpo[plan.query_list[q].header] >= max_rpo {
+                    return None;
+                }
+                out.insert(q);
+                continue;
+            }
+            if ir.const_val(v) == Some(0) || before_walks(v) {
+                continue;
+            }
+            if let Some(&(pb, pi)) = ir.def_phi.get(&v) {
+                if pb == merge_block || ir.rpo[pb] >= max_rpo {
+                    return None;
+                }
+                for (&pr, &arg) in p.blocks[pb].preds.iter().zip(&p.blocks[pb].phis[pi].args) {
+                    if ir.rpo[pr] != usize::MAX {
+                        work.push(arg);
+                    }
+                }
+                continue;
+            }
+            let &site = ir.def_inst.get(&v)?;
+            let inst = ir.inst(site);
+            match (inst.name(), &inst.fields) {
+                ("v_mov_b32", Fields::Valu(val)) if val.src.len() == 1 => work.push(read_op(inst, &val.src[0])?),
+                ("s_mov_b32", Fields::Sop { src, .. }) if src.len() == 1 => work.push(read_op(inst, &src[0])?),
+                _ => return None,
+            }
+            if st.guards[site.0][site.1].is_some()
+                && let Some(old_v) = inst.writes.iter().find_map(|&(wr, wv)| if wv == v && matches!(wr, Reg::V(_)) { inst.read(wr) } else { None })
+            {
+                work.push(old_v);
+            }
+        }
+        Some(out)
+    };
+
     for b in 0..p.blocks.len() {
         let max_rpo = ir.rpo[b];
         if max_rpo == usize::MAX
@@ -6322,27 +6433,55 @@ fn find_merged_attr_loads(
                     }
                     Resolved::Zero => pred_q.push(None),
                     Resolved::Unknown => {
+                        if why && blk.preds.iter().zip(&phi.args).any(|(&pr, &a)| ir.rpo[pr] != usize::MAX && matches!(resolve_unique_query(a, &inst_owner, b, max_rpo), Resolved::Query(_))) {
+                            let def = |v: Value| match (ir.def_inst.get(&v), ir.def_phi.get(&v)) {
+                                (Some(&s), _) => format!("{:#x} {} reads {:?}", ir.inst(s).machine.offset, ir.inst(s).name(), ir.inst(s).reads.iter().map(|r| (r.1, ir.const_val(r.1), inst_owner.get(&r.1))).collect::<Vec<_>>()),
+                                (_, Some(&(pb, pi))) => format!("phi B{pb} {:?}", p.blocks[pb].phis[pi].args.iter().map(|&a| (a, ir.const_val(a), inst_owner.get(&a))).collect::<Vec<_>>()),
+                                _ => "?".to_owned(),
+                            };
+                            eprintln!("HWRT-MERGE-NOINST B{b} {:?}: arg {arg:?} from B{pr} resolves to no single query: {}", phi.reg, def(arg));
+                        }
                         ok = false;
                         break;
                     }
                 }
             }
+            if why && ok && distinct.len() == 1 {
+                eprintln!("HWRT-MERGE-ONE B{b} {:?}: one query {distinct:?}", phi.reg);
+            }
             if ok && distinct.len() >= 2 {
                 inst_groups.entry(pred_q).or_default().push(phi.value);
             }
         }
-        if inst_groups.is_empty() {
+        // Joins of joins (no edge brings one query alone): the query is chosen by the merged
+        // pointer's value, each query's hit marker a constant (its walk starts from one).
+        let mut groups: Vec<(Option<Vec<Option<usize>>>, Vec<usize>, Vec<Value>)> = inst_groups
+            .into_iter()
+            .map(|(pq, vals)| {
+                let qs: Vec<usize> = pq.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+                (Some(pq), qs, vals)
+            })
+            .collect();
+        if groups.is_empty() {
+            let mut by_set: BTreeMap<Vec<usize>, Vec<Value>> = BTreeMap::new();
+            for phi in &blk.phis {
+                if !matches!(phi.reg, Reg::V(_)) {
+                    continue;
+                }
+                if let Some(qs) = sources(phi.value, &inst_owner, b, max_rpo)
+                    && qs.len() >= 2
+                    && qs.iter().all(|&q| surviving[q].inst_start.is_some() && surviving[q].tri_start.is_some())
+                {
+                    by_set.entry(qs.into_iter().collect()).or_default().push(phi.value);
+                }
+            }
+            groups.extend(by_set.into_iter().map(|(qs, vals)| (None, qs, vals)));
+        }
+        if groups.is_empty() {
             continue;
         }
 
-        for (pred_query, inst_vals) in inst_groups {
-            let queries: Vec<usize> = pred_query
-                .iter()
-                .flatten()
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+        for (pred_query, queries, inst_vals) in groups {
             let query_set: HashSet<usize> = queries.iter().copied().collect();
 
             // 2. Find matching `hit_tri` PHIs in `b` agreeing with `pred_query`.
@@ -6351,10 +6490,16 @@ fn find_merged_attr_loads(
                 if !matches!(phi.reg, Reg::V(_)) {
                     continue;
                 }
+                let Some(pred_query) = &pred_query else {
+                    if sources(phi.value, &tri_owner, b, max_rpo).is_some_and(|qs| !qs.is_empty() && qs.iter().all(|q| query_set.contains(q))) {
+                        tri_roots.insert(phi.value);
+                    }
+                    continue;
+                };
                 let mut distinct = BTreeSet::new();
                 let mut ok = true;
                 for ((&pr, &arg), &expected) in
-                    blk.preds.iter().zip(&phi.args).zip(&pred_query)
+                    blk.preds.iter().zip(&phi.args).zip(pred_query)
                 {
                     if ir.rpo[pr] == usize::MAX {
                         continue;
@@ -6384,8 +6529,20 @@ fn find_merged_attr_loads(
                 }
                 let mut shr_matched = HashSet::new();
                 let mut lo_matched = HashSet::new();
+                let Some(pred_query) = &pred_query else {
+                    // By value: a join of the merged queries' structure bases only.
+                    let live: Vec<Value> = blk.preds.iter().zip(&phi.args).filter(|(pr, _)| ir.rpo[**pr] != usize::MAX).map(|(_, &a)| a).collect();
+                    for (owner, out) in [(&tlas_shr8_owner, &mut tlas_shr8_phis), (&tlas_lo_owner, &mut tlas_lo_phis)] {
+                        let sets: Vec<HashSet<usize>> = live.iter().map(|&a| val_tlas_queries(a, owner, b, max_rpo)).collect();
+                        let all: HashSet<usize> = sets.iter().flatten().copied().collect();
+                        if all.len() >= 2 && all.is_subset(&query_set) && live.iter().zip(&sets).all(|(&a, s)| !s.is_empty() || ir.const_val(a) == Some(0) || before_walks(a)) {
+                            out.push(phi.value);
+                        }
+                    }
+                    continue;
+                };
                 for ((&pr, &arg), &expected) in
-                    blk.preds.iter().zip(&phi.args).zip(&pred_query)
+                    blk.preds.iter().zip(&phi.args).zip(pred_query)
                 {
                     if ir.rpo[pr] == usize::MAX {
                         continue;
@@ -6403,6 +6560,17 @@ fn find_merged_attr_loads(
                 }
                 if lo_matched.len() >= 2 && lo_matched.is_subset(&query_set) {
                     tlas_lo_phis.push(phi.value);
+                }
+            }
+
+            // A structure base all the merged queries share (the same top level for each, so no
+            // join of bases): the one value, made before the merge.
+            let made_before = |v: Value| ir.def_inst.get(&v).map(|s| s.0).or_else(|| ir.def_phi.get(&v).map(|d| d.0)).is_some_and(|db| db != b && ir.dominates(db, b));
+            for (owner, out) in [(&tlas_shr8_owner, &mut tlas_shr8_phis), (&tlas_lo_owner, &mut tlas_lo_phis)] {
+                for (&v, qs) in owner {
+                    if queries.iter().all(|q| qs.contains(q)) && made_before(v) && !out.contains(&v) {
+                        out.push(v);
+                    }
                 }
             }
 
@@ -6496,6 +6664,9 @@ fn find_merged_attr_loads(
                 }
             }
             if merged_tlas_lo_vals.is_empty() {
+                if why {
+                    eprintln!("HWRT-MERGE-NOTLAS B{b} queries={queries:?}: no merged structure base");
+                }
                 continue;
             }
 
@@ -6533,15 +6704,21 @@ fn find_merged_attr_loads(
                     let midx = plan.merged_queries.len();
                     if why {
                         eprintln!(
-                            "HWRT-MERGE M{midx}: block=B{b} queries={queries:?} attrs={} dead={}",
+                            "HWRT-MERGE M{midx}: block=B{b} queries={queries:?} attrs={} dead={}: {}",
                             merged_attrs.len(),
                             merged_dead.len(),
+                            merged_attrs.iter().map(|(s, al)| format!("{:#x} {:?}", ir.inst(*s).machine.offset, al.kind)).chain(merged_dead.iter().map(|s| format!("{:#x} dropped", ir.inst(*s).machine.offset))).collect::<Vec<_>>().join(", "),
                         );
                     }
+                    let by_value = pred_query.is_none().then(|| {
+                        let markers = queries.iter().map(|&q| (q, hit_marker(surviving[q].inst_start.unwrap_or(0), q))).collect();
+                        (inst_roots.iter().copied().min().unwrap(), markers)
+                    });
                     plan.merged_queries.push(MergedQuery {
                         merge_block: b,
                         queries,
-                        pred_query,
+                        pred_query: pred_query.unwrap_or_default(),
+                        by_value,
                     });
                     plan.merged_by_block.entry(b).or_default().push(midx);
                     for ds in merged_dead {
@@ -7304,19 +7481,20 @@ fn blas_base_has_unhandled_load(
 // ---------------------------------------------------------------------------
 
 impl<'a> Lower<'a> {
-    /// The node pointer the lift gives for a committed hit: `((start & !7) ^ 8) | 16`. A triangle
-    /// node's type (low bits 0), never the walk's starting value (bit 3 differs, or bit 4 where
-    /// the start has it clear), never 0 nor gpurt's `INVALID_NODE` (bit 4 set, low bits 0): so a
-    /// walk started from another walk's committed pointer (a chain) still tells a hit from every
-    /// miss constant the chain began with. Its uses are equality tests against the start (or the
-    /// chain's miss constant) and triangle-type tests (C10, `observed_past`).
-    fn hit_pointer(&mut self, block: usize, start: V) -> V {
+    /// The node pointer the lift gives query `qidx` for a committed hit ([`hit_marker`], its one
+    /// definition): a walk started from another walk's committed pointer (a chain) still tells a
+    /// hit from every miss constant the chain began with, and a pointer merged from several walks
+    /// tells which one hit. Its uses are equality tests against the start (or the chain's miss
+    /// constant), triangle-type tests (C10, `observed_past`) and the merges' choice by value.
+    fn hit_pointer(&mut self, block: usize, start: V, qidx: usize) -> V {
         let not7 = self.s.m.i32(!7);
         let k8 = self.s.m.i32(8);
         let k16 = self.s.m.i32(16);
+        let tag = self.s.m.i32(marker_tag(qidx));
         let base = self.s.m.bin(block, Bin::And, start, not7);
         let flipped = self.s.m.bin(block, Bin::Xor, base, k8);
-        self.s.m.bin(block, Bin::Or, flipped, k16)
+        let marked = self.s.m.bin(block, Bin::Or, flipped, k16);
+        self.s.m.bin(block, Bin::Xor, marked, tag)
     }
 
     /// What a lifted query reads, computed at `self.cur` from the current values of its inputs:
@@ -7602,7 +7780,7 @@ impl<'a> Lower<'a> {
                     });
                     let miss = init_phi.and_then(|hp| starts.get(&hp).copied()).ok_or_else(|| fail("committed node pointer without its starting value"))?;
 
-                    let other = self.hit_pointer(done_blk, miss);
+                    let other = self.hit_pointer(done_blk, miss, qidx);
                     self.s.m.select(done_blk, hit, other, miss)
                 }
                 LiveOutKind::CommittedBaryU => *cached_u.get_or_insert_with(|| {
@@ -7785,7 +7963,7 @@ impl<'a> Lower<'a> {
                     if let Some(v) = old {
                         let miss = miss.ok_or_else(|| fail("committed node pointer so far without its starting value"))?;
                         let m = self.i32_of(miss).map_err(fail)?;
-                        let other = self.hit_pointer(cb_body, m);
+                        let other = self.hit_pointer(cb_body, m, qidx);
                         let sent = self.s.m.select(cb_body, is_hit, other, m);
                         self.vals.insert(v, Val::I32(sent));
                     }
@@ -8109,15 +8287,26 @@ impl<'a> Lower<'a> {
                 }
             }
             AttrSource::Merged(midx) => {
-                let sel_phi = *self
-                    .rq_merge_phis
-                    .get(&midx)
-                    .ok_or("RayQuery merge selector PHI not yet created")?;
                 let queries = self.rq.merged_queries[midx].queries.clone();
-                let has_none = self.rq.merged_queries[midx]
-                    .pred_query
-                    .iter()
-                    .any(|x| x.is_none());
+                let (sel_phi, has_none) = match self.rq.merged_queries[midx].by_value.clone() {
+                    // The query whose hit marker the merged pointer holds (none: no query).
+                    Some((pointer, markers)) => {
+                        let ptr = self.i32_of(pointer)?;
+                        let c = self.cur;
+                        let mut sel = self.s.m.i32(u32::MAX);
+                        for (q, k) in markers {
+                            let kv = self.s.m.i32(k);
+                            let eq = self.s.m.cmp(c, pred::EQ, ptr, kv);
+                            let qv = self.s.m.i32(q as u32);
+                            sel = self.s.m.select(c, eq, qv, sel);
+                        }
+                        (sel, true)
+                    }
+                    None => (
+                        *self.rq_merge_phis.get(&midx).ok_or("RayQuery merge selector PHI not yet created")?,
+                        self.rq.merged_queries[midx].pred_query.iter().any(|x| x.is_none()),
+                    ),
+                };
                 let word_count = match al.kind {
                     AttrKind::ObjToWorldRow(_) => 4,
                     AttrKind::TriVertex(_) => 3,

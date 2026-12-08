@@ -3121,7 +3121,7 @@ impl<'a> Lower<'a> {
                 continue;
             }
             if let Some(mids) = self.rq.merged_by_block.get(&b).cloned() {
-                for midx in mids {
+                for midx in mids.into_iter().filter(|&m| self.rq.merged_queries[m].by_value.is_none()) {
                     let v = self.s.m.phi(self.cur, self.s.t.i32);
                     self.rq_merge_phis.insert(midx, v);
                 }

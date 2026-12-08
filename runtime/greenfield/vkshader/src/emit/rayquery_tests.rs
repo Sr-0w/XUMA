@@ -532,3 +532,29 @@ fn the_store_containers_lift_their_ray_queries() {
     eprintln!("programs with traversal loops {programs}: lifted fully {whole}, partly {partly}, fell back {none}; loops lifted {} of {} ({} proven, {heuristic_loops} heuristic); validator {}; {reasons:#?}", loops.0, loops.1, loops.0 - heuristic_loops, if validator.is_some() { "loaded" } else { "absent" });
     assert!(invalid.is_empty(), "lifted programs that do not validate: {invalid:#?}");
 }
+
+/// The lift's committed hit pointer (`rayquery::hit_marker`): a triangle node's type, never the
+/// walk's start, 0 or gpurt's `INVALID_NODE`, and distinct between queries from one start (the
+/// merges choose their query by it), also along a chain started from another walk's marker.
+#[test]
+fn hit_markers_tell_a_hit_and_which_query() {
+    use super::lower::rayquery::hit_marker;
+    let starts = [0u32, 1, 5, 8, 16, 24, 0x18, 0xffff_ffff, 0x1234_5678, 0x0001_0018, 0xffff_fff8];
+    for &start in &starts {
+        let mut seen = std::collections::HashSet::new();
+        for q in 0..256 {
+            let m = hit_marker(start, q);
+            assert_eq!(m & 7, 0, "type bits of {m:#x}");
+            assert_ne!(m, start, "start {start:#x} query {q}");
+            assert_ne!(m, 0);
+            assert_ne!(m, u32::MAX);
+            assert!(seen.insert(m), "two queries share {m:#x} from {start:#x}");
+            // A chain: another walk started from this marker never gives back the chain's start.
+            for q2 in (0..64).filter(|&q2| q2 != q) {
+                let c = hit_marker(m, q2);
+                assert_ne!(c, m);
+                assert_ne!(c, start, "chain {start:#x} -> {q} -> {q2}");
+            }
+        }
+    }
+}
