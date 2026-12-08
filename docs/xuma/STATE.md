@@ -91,7 +91,32 @@ second branch".
   on the RX 7800 XT included), umem 160, frame 19, boxon-gpu-vk `--features vklive --lib` 147,
   boxon-hle 175; 0 failed. After the merges of vulkan/xmem-windows
   (G1 942f9ab9, G2 9de58f8b): the same counts, 0 failed.
-**2026-12-08 (latest): G2 step 1, every substituted value of the ray-query lift proven
+**2026-12-08 04:20 (latest): where things stand.**
+* **Validated in STRICT (vk250).** The merged tree (6c67e166 + later G2 commits; pass B
+  items 1, 2 and 4 on the default slot path; G1; G2 steps 1-4) runs clean to the boat in STRICT:
+  0 rule-32, about 9.5 fps median, 105 ms a frame, 84 ms on the GPU (vk242 had 8.6 fps, 116/92 ms).
+  It is still CPU-bound: about 105 ms preparing, mostly the slot path.
+* **G2.**
+  - 23 of 407 loops are lifted with proofs (CONTRACTS C10 has no unproven row).
+  - Step 3 (position fetch) is built; no lifted loop uses it yet.
+  - Step 4: path sensitivity, whole-dword loads, triangle-type tests, candidate pointers.
+  - Next refusals: "candidate flags or old destination" really read (8 programs), walk lane bits
+    not implied (2), committed pointer uses beyond the status (4), unrecognised live-outs.
+  - Details: g2-ray-queries.md.
+* **XUMA_RT_PARITY.** vk251 (diagnostic, its own bake) is running: the first in-game parity.
+* **Pass B (not closed).**
+  - Fable's items 1, 2 and 4 are merged behind BOXON_DIRECT_DESC/SKIP.
+  - Item 3: the Ghidra audit is done (pass-b.md, "Item 3"): buffer views live in kept tables
+    rewritten per update with four versions, textures are kept per texture object and rewritten
+    at streaming changes. The design key is written; nothing is built yet.
+  - Next for B: a direct-mode discovery run (own bake), then item 3 and the deletions.
+  - Risk: about 50x more by-address operations in direct mode.
+* **Open, deferred.** XUMA_C9_EVIDENCE=1 makes runs crash: device lost at 0x1ffffffff000, or
+  amdvlk64+0x1a7308 in vkQueueSubmit, at about 92-100 s (vk244-247, also vk194-198). It is not
+  needed by the default path. Clue: a null base address less 4 KiB (runs/2026-12-08-common.md).
+* **Fable finished.** The lead's instruction: continue alone from here.
+
+**2026-12-08: G2 step 1, every substituted value of the ray-query lift proven
 (CONTRACTS.md C10), and XUMA_RT_PARITY built (step 2), not yet run in the game.** Lead's order
 (PLAN.md "G2: hardware ray queries, order of work"): soundness, parity, real triangle vertices,
 path-sensitive analysis, full conversion, builder removal. External review:
