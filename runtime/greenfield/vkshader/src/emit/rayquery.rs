@@ -1852,6 +1852,11 @@ fn finalize_candidate(
     )?;
 
 
+    if why_enabled() {
+        let list: Vec<String> = attr_loads.iter().map(|&(s, al)| format!("{:#x}:{:?}", ir.inst(s).machine.offset, al.kind)).collect();
+        eprintln!("HWRT-ATTR B{}: {}", cand.header, list.join(" "));
+    }
+
     // 11. Every `DeadZero` value proven unobservable once the walks are queries: the replaced
     //     sites are this walk's attribute loads and dead sites and the other walks' dead sites;
     //     the other walks' inputs are what their queries read.
