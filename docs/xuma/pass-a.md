@@ -190,3 +190,31 @@ mechanism (`umem/src/devheap.rs`, `homes.rs`, `UMEM_HOMES`), the GPU-only PoC (`
 shared CPU/GPU access (~35 % of the pool part has CPU-only-space aliases), synchronisation costs
 (parking, faults, kernel pins, bind ordering) above the PCIe time saved. Reopened in pass H only if
 the H profile shows PCIe latency / RAM reads as a significant bottleneck.
+
+## PCIe cost, measured (2026-12-08, pass A reopened: "measure first")
+
+`vk-pcie`: the same shader reads the same bytes by address from the card's memory and from
+the PC's memory (GTT), as the title's shaders read its memory. RX 7800 XT, Ryzen 7 3700X,
+PCIe 4.0; best of 5; GPU timestamps; 256 MiB buffers.
+
+| Read | VRAM | GTT | Ratio |
+|---|---|---|---|
+| Streaming, coalesced | 515.8 GB/s | 28.3 GB/s | x18 |
+| One dependent chain, one wave (latency) | 317 ns a read | 939 ns a read | x3 |
+| Dependent chains, 1,024 groups (latency-bound throughput) | 9.50 G reads/s | 0.21 G reads/s | **x45** |
+
+* **Where the title's memory is.** At the boat (vk260), 9.6 GB of the title's memory the card
+  reads in place lives in GTT:
+  * umem pool pages, 7.2 GB;
+  * GTT chunks, 2.4 GB.
+
+  Only 2.3 GB of umem chunks are in VRAM. The title's memory is Windows memory (file-mapping
+  views) imported with `VK_EXT_external_memory_host`, so every page the card reads crosses
+  PCIe.
+* **The earlier estimate understated it.** It put PCIe at "a few ms out of ~78 ms GPU". It
+  rested on bandwidth. Scattered and dependent reads (indices, pointers, descriptor records,
+  vertex fetch through indices) pay up to 45 times the card's own memory, which bandwidth
+  alone does not show.
+* **Next measure.** The bytes and the kind of reads the card makes in GTT per frame, by owner
+  (vertex and index data, constants, structured buffers, the descriptor heap, textures sampled
+  in place). Then an in-game A/B with the card's hot title pages in VRAM.

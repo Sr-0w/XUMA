@@ -1,0 +1,35 @@
+#version 460
+// vk-pcie (pass A, "measure first"): the card reading one buffer by address, in the card's
+// memory or in the PC's (GTT), as the title's shaders read its memory.
+// mode 0: every lane reads dwords [gid, gid + total, ...) below n, coalesced (bandwidth);
+// mode 1: every lane follows its own chain of `steps` dependent reads (idx = w[idx]): latency.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P {
+    uint64_t src;
+    uint64_t dst;
+    uint mode;
+    uint n;
+    uint steps;
+} p;
+
+void main() {
+    Words s = Words(p.src);
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = gl_NumWorkGroups.x * 64u;
+    uint acc = 0u;
+    if (p.mode == 0u) {
+        for (uint i = gid; i < p.n; i += total) {
+            acc += s.w[i];
+        }
+    } else {
+        uint idx = (gid * 2654435761u) & (p.n - 1u);
+        for (uint k = 0u; k < p.steps; k++) {
+            idx = s.w[idx];
+        }
+        acc = idx;
+    }
+    Words(p.dst).w[gid] = acc;
+}
