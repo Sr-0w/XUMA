@@ -4079,37 +4079,34 @@ impl<'a> Lower<'a> {
     /// the byte lies. The console's buffer descriptor holds a byte address and its loads read
     /// from that very byte; a raw load here reads the dword that holds the byte (on the Vulkan
     /// host a load at an address not on 4 bytes gives the dword below it: the GPU test of
-    /// `direct_constants_named_whole_are_read_by_address_within_their_size`). So where the byte
-    /// is not on 4 the dwords around it are read and shifted; where it is, as usual. Only one of
-    /// the two runs. (The slot path gives such a view a copy of its bytes, `exact.rs`.) Goes on
-    /// in another block.
+    /// `direct_constants_named_whole_are_read_by_address_within_their_size`). So the dwords
+    /// around the byte are read and shifted by its place in its dword. (The slot path gives
+    /// such a view a copy of its bytes, `exact.rs`.)
     fn exact_dwords(&mut self, h: V, byte: V, count: u32) -> Vec<V> {
+        // One form, no branch: the dwords around the byte (one more than asked for) and a shift
+        // by the byte's place in its dword, which is no shift where the byte is on 4. (A first
+        // form took a branch for each case and loaded the dwords in both arms: the driver's
+        // code of 150 compute programs had 51 times the by-address loads of the slot path's.)
         let c = self.cur;
-        let (k3, zero) = (self.s.m.i32(3), self.s.m.i32(0));
+        let (k3, zero, k31) = (self.s.m.i32(3), self.s.m.i32(0), self.s.m.i32(31));
         let within = self.s.m.bin(c, Bin::And, byte, k3);
         let on4 = self.s.m.cmp(c, pred::EQ, within, zero);
-        let fast = self.begin_guarded(Some(on4));
-        let plain = self.raw_dwords(h, byte, count);
-        let pairs: Vec<(V, V)> = plain.iter().map(|&x| (x, zero)).collect();
-        let plain = self.end_guarded(fast, &pairs);
-        let c = self.cur;
-        let t = self.s.m.bool(true);
-        let off4 = self.s.m.bin(c, Bin::Xor, on4, t);
-        let slow = self.begin_guarded(Some(off4));
         let aligned = self.title_and(byte, !3);
         let around = self.raw_dwords(h, aligned, count + 1);
         let c = self.cur;
         let k32 = self.s.m.i32(32);
         let down = self.s.m.bin(c, Bin::Shl, within, k3);
+        // (32 - down, kept below 32: where the byte is on 4 the high part is not used.)
         let up = self.s.m.bin(c, Bin::Sub, k32, down);
-        let pairs: Vec<(V, V)> = (0..count as usize)
+        let up = self.s.m.bin(c, Bin::And, up, k31);
+        (0..count as usize)
             .map(|k| {
                 let low = self.s.m.bin(c, Bin::LShr, around[k], down);
                 let high = self.s.m.bin(c, Bin::Shl, around[k + 1], up);
-                (self.s.m.bin(c, Bin::Or, low, high), plain[k])
+                let joined = self.s.m.bin(c, Bin::Or, low, high);
+                self.s.m.select(c, on4, around[k], joined)
             })
-            .collect();
-        self.end_guarded(slow, &pairs)
+            .collect()
     }
 
     /// The title address in the root view `src` is built around, in a program
