@@ -480,3 +480,32 @@ and no selection, and the decode is done once per descriptor source:
 
 This is a design question for item 3 (placed views), which comes next. vk258 measures the
 GPU and CPU cost of the current form first.
+
+## vk258's crash explained (2026-12-08)
+
+* **What killed it.** The title's own 30 s stall watchdog: `+0x23cf683` writes `0x4d8bd421` to
+  address 0. It is called from the watchdog thread (`+0x2215a60`, a once-a-second check of the
+  main loop's heartbeat; the handler's string decodes to "GPU Loc Sig"). STATE.md already lists
+  this crash class as a 30 s stall. It is not a wrong value read by the title.
+* **What stalled.**
+  * The last frames are at 09:42:33; the crash comes 43 s later, with no present between.
+  * The sampled stacks show vkback-live in `build_pipeline` -> `wait_made` (a draw waiting for
+    its pipeline: pipewait has no drops). All ten `vkback-pipe` workers are inside the AMD
+    driver's compiler.
+  * It was the first binds of the play scene (frame 2166): a burst of compute and mesh
+    pipelines.
+* **Cause.** The direct mode's driver compile cost: 4.2 s per pipeline on average, up to 49 s,
+  in its bake (6,621 s against about 15 min on the slot path). The slot path takes the same
+  burst with stalls under 0.2 s.
+  * Whether these were cache misses at load or slow loads from the cache, the run cannot tell:
+    its last report came before the stall.
+* **Fix, at the source (before direct mode runs again).** Make direct-mode programs cheap to
+  compile:
+  * share a descriptor's record and table reads between its accesses, instead of making them
+    again at every access;
+  * remove the past-the-window branch at each access (`NO_DIAG`);
+  * use one store form.
+
+  Measure `vk-xlcost` and the bake's per-pipeline compile time against the slot path; the
+  acceptance is no pipeline above the slot path's worst. The run must also log any pipeline
+  creation above 1 s while playing.
