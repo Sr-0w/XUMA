@@ -59,7 +59,6 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    crate::hwrt::use_dir(&dir);
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);

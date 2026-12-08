@@ -81,3 +81,6 @@ tools/vk-layer-placed/libVkLayer_boxon_placed.so
 Thumbs.db
 .DS_Store
 /target-gf/
+
+# Extra build folders (target-gf, target-gf2, target-tr-*, ...)
+/target-*/

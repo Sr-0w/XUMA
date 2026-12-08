@@ -190,10 +190,6 @@ fn steps(title_dir: &Path) -> Result<()> {
         s.note = format!("{} translated now, {} not translatable", made.load(Relaxed), failed.load(Relaxed));
         s.finished = true;
     });
-    // Pass E: every container of the store went through this translator build: the hardware RT
-    // notes now say whether any program keeps a loop on the software walk (the hybrid builder's
-    // decision, boxon-gpu-vk `hwrt::builder_forwarding`).
-    boxon_gpu_vk::hwrt::note_scan_complete();
 
     // 3 and 4: vk-store, its progress read from its output.
     let store_step = |args: &[&str], steps: &[(usize, usize, &'static str)]| -> Result<String> {

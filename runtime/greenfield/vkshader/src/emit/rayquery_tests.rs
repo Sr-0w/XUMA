@@ -84,15 +84,15 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
         lowered(&words).0
     };
     assert_ne!(missed, off, "the miss form is not the walk");
-    // With the title's builder kept (the hybrid builder, the default): the walk itself.
-    assert_eq!(on, off, "the program keeps the software walk");
-    // Without it (`BOXON_HW_RT_BUILDER=0`): the walk's miss form.
-    let on_alone = {
+    // Without the title's builder (the default): the walk's miss form.
+    assert_eq!(on, missed, "the program falls back to the software walk's miss form");
+    // With it (`BOXON_HW_RT_BUILDER=1`, a diagnostic): the walk itself.
+    let with_builder = {
         let _g = HwRt::on(true);
-        let _b = NoBuilder::on();
+        let _b = Builder::on();
         lowered(&words).0
     };
-    assert_eq!(on_alone, missed, "the program falls back to the software walk's miss form");
+    assert_eq!(with_builder, off, "the program keeps the software walk");
 }
 
 /// `BOXON_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
@@ -100,7 +100,6 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
 /// form, both node-test forms.
 #[test]
 fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
-    let _b = NoBuilder::on();
     for wide in [true, false] {
         let words = program(wide, WHOLE);
         let missed = {
@@ -121,25 +120,26 @@ fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
     }
 }
 
-/// `TEST_NO_BUILDER` set for the scope (as `BOXON_HW_RT_BUILDER=0`).
-struct NoBuilder(bool);
+/// `TEST_BUILDER` set for the scope (as `BOXON_HW_RT_BUILDER=1`).
+struct Builder(bool);
 
-impl NoBuilder {
+impl Builder {
     fn on() -> Self {
-        Self(super::lower::intersect::TEST_NO_BUILDER.replace(true))
+        Self(super::lower::intersect::TEST_BUILDER.replace(true))
     }
 }
 
-impl Drop for NoBuilder {
+impl Drop for Builder {
     fn drop(&mut self) {
-        super::lower::intersect::TEST_NO_BUILDER.set(self.0);
+        super::lower::intersect::TEST_BUILDER.set(self.0);
     }
 }
 
-/// With hardware ray tracing and the title's builder kept for the loops left unlifted (the
-/// hybrid builder, the default), such a loop is the software walk itself, as without the switch.
+/// With hardware ray tracing and the title's builder run on request (`BOXON_HW_RT_BUILDER=1`,
+/// a diagnostic), a loop left unlifted is the software walk itself, as without the switch.
 #[test]
 fn with_hardware_ray_tracing_and_the_title_builder_the_fallback_is_the_walk() {
+    let _b = Builder::on();
     for wide in [true, false] {
         let words = program(wide, WHOLE);
         let walk = {
@@ -169,14 +169,13 @@ impl Drop for Miss {
     }
 }
 
-/// With `BOXON_HW_RT=1` the title's builder never runs, so the console
+/// With `BOXON_HW_RT=1` (the title's builder off, the default) the title's builder never runs, so the console
 /// structures are never written: a loop left on the software walk misses
 /// every node even with `BOXON_BVH_MISS=0` (here: `TEST_MISS` off, the
 /// switch unset), or it would walk memory nobody filled (#3706: a device
 /// removal after about 100 s). Both node-test forms.
 #[test]
 fn with_hardware_ray_tracing_and_no_title_builder_the_fallback_misses_even_with_bvh_miss_0() {
-    let _b = NoBuilder::on();
     for wide in [true, false] {
         let words = program(wide, WHOLE);
         assert!(!super::lower::intersect::TEST_MISS.get());
