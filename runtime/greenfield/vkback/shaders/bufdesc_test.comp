@@ -1,0 +1,23 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+// The card's buffer descriptors against the driver's (src/bufdesc.rs, test
+// `the_card_builds_the_drivers_buffer_descriptors`): one invocation per (type, address, size)
+// triple of `pairs` (4 words: type, address low, address high, size), its descriptor's `dw` words
+// stored at `out[i * dw]`.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+#include "bufdesc.glsl"
+layout(push_constant) uniform P { Words tab; Words pairs; Words dst; uint count; uint dw; } p;
+layout(local_size_x = 64) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    uint ty = p.pairs.w[i * 4u];
+    uvec2 addr = uvec2(p.pairs.w[i * 4u + 1u], p.pairs.w[i * 4u + 2u]);
+    uint range = p.pairs.w[i * 4u + 3u];
+    for (uint k = 0u; k < p.dw; k++) {
+        p.dst.w[i * p.dw + k] = bufdesc_word(p.tab, ty, p.dw, addr, range, k);
+    }
+}

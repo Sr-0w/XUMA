@@ -35,9 +35,7 @@ fn main() -> Result<(), String> {
             *x = ((i as u64 + a) & u64::from(n - 1)) as u32;
         }
     }
-    let spv = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/pcieprobe.spv");
-    let code_bytes = std::fs::read(spv).map_err(|x| format!("{spv}: {x} (glslc --target-env=vulkan1.3 shaders/pcieprobe.comp -o shaders/pcieprobe.spv)"))?;
-    let code: Vec<u32> = code_bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/pcieprobe.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     unsafe {
         let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(28)];
         let layout = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pcr), None).map_err(e)?;

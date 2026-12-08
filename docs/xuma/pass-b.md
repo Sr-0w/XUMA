@@ -661,3 +661,8 @@ copies are memcpy. The generic equivalent: the card expands the title's records 
   `vkGetDescriptorEXT` on 2,000 random (address, size) pairs per type. The card can build them
   from 72 masks per type (a texel buffer's template per format). The same probe runs at start
   in the renderer to decide; a refusal keeps the CPU path, said in the log.
+* **Step 2 built and checked on the card (2026-12-08).**
+  * `vkback/src/slotstore/bufdesc.rs` reads the driver's template and masks at start and checks the model on samples.
+  * `shaders/bufdesc.glsl` (`bufdesc_word`) builds a descriptor on the card.
+  * The test `the_card_builds_the_drivers_buffer_descriptors` compares about 16,400 descriptors (4 types; random, smallest and largest addresses and sizes) with `vkGetDescriptorEXT`: **byte for byte equal**.
+  * Not wired into the slot update yet. Alone it saves only the driver call per buffer slot; the gain comes with step 3, where the card reads the records.

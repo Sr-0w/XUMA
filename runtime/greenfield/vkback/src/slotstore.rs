@@ -33,6 +33,8 @@
 //! by the thread that submits (the submission thread, or the renderer without one), from a command
 //! pool of the store's own.
 
+pub mod bufdesc;
+
 use ash::vk;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
