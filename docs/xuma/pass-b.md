@@ -553,3 +553,29 @@ set aside for the measure, then restored. The sample is 191 compute programs of 
     commit and serial path.
   * **Direct mode's code is deleted** once the optimised slot path is validated in the
     baseline.
+
+## The slot path's CPU cost: what to remove (2026-12-08, design candidates)
+
+* **Where it is.** A texture view's record (a view-table entry) takes the serial path:
+  `write_existing_texture_slot` makes about ten map lookups and calls per slot (image, view
+  range, view key, the image view, descriptor bytes, the descriptor queue, the naming for the
+  budget, hooks).
+* **Why it repeats.** The title makes a view once, then copies its record into each draw's table
+  range. Our slot cache is keyed by slot address, so each copy is a miss and a full
+  translation: about 72,000 a frame.
+* **What larp does.** It makes a record's host view once, in a "staged" region, and the draw's
+  list names that slot (`larp-audit.md`).
+* **Candidates, in order:**
+  1. **A content cache.** Record words (entry, generation) map to the translated result: image,
+     view, descriptor bytes, flags. Valid while the entry's generation and the image are the
+     same. A copy then costs a byte copy into the store, plus the naming the budget needs.
+  2. **The copies on the GPU.**
+     * The CPU keeps one table of host descriptor bytes per view-table entry; it changes only
+       when an entry does.
+     * `slotupdate.comp`, which runs at every submission already, expands the title's records
+       of the dirty heap pages into host descriptors on the card.
+     * The CPU then does no per-slot work for entry records. Only records that need the CPU
+       (an image to make, constant and placed views) stay on it.
+     * The budget's naming moves from slots to entries: an image no entry shows may go.
+* The split of the CPU time in the next run's profile (decode, commit, serial path) picks
+  between them. Candidate 2 removes the work, where candidate 1 only shrinks it.
