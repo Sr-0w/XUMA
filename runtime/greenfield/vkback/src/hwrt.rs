@@ -872,20 +872,29 @@ impl VulkanBackend {
         // Each planned and placed in turn: a top level's instance table names the bottom levels
         // placed before it in the same call.
         let mut records = Vec::new();
+        let n_builds = bottoms.len() + tops.len();
         for b in bottoms.into_iter().chain(tops) {
+            let t0 = crate::tick::Tick::now();
             self.hwrt_provision();
-            let placed = self.hwrt_plan(b, bias).and_then(|p| self.hwrt_place(p));
+            let planned = self.hwrt_plan(b, bias);
+            self.pf("rt:  build: plan (geometry, instances)", t0);
+            let t0 = crate::tick::Tick::now();
+            let placed = planned.and_then(|p| self.hwrt_place(p));
+            self.pf("rt:  build: place (structure, scratch)", t0);
             match placed {
                 Ok(r) => {
                     // The console structure lives in title memory at its destination: the host
                     // structure follows those pages (derived.rs).
+                    let t0 = crate::tick::Tick::now();
                     let span = self.hwrt_footprint(&r.0.build);
                     self.hwrt_dest(r.0.build.dest, span.max(1));
+                    self.pf("rt:  build: destination registered (ledger)", t0);
                     records.push(r)
                 }
                 Err(e) => self.fail("hardware RT build not made (dropped)", || e),
             }
         }
+        self.pf_count_n("rt:  build: structures (count only)", n_builds as u64);
         if records.is_empty() {
             return;
         }
@@ -893,13 +902,17 @@ impl VulkanBackend {
         // submission completed (`HwRt::inputs_done`): a change of those pages before the builds
         // were submitted is a rule-32 error (`derived_reach`). Over holes: an extent computed from
         // counts and strides may run past the title's buffer by less than one element.
+        let t0 = crate::tick::Tick::now();
         let inputs: Vec<(u64, u64)> = records.iter().flat_map(|r| r.0.inputs.iter().copied()).filter(|i| i.0 != 0 && i.1 != 0).collect();
+        self.pf_count_n("rt:  build: input ranges (count only)", inputs.len() as u64);
         if !inputs.is_empty() {
             let id = self.derived_register(umem::derived::Kind::RtInput, &inputs, crate::derived::Owner::RtInput(serial), true);
             if let Some(h) = self.hwrt.as_mut() {
                 h.input_registered(serial, id);
             }
         }
+        self.pf("rt:  build: inputs registered (ledger)", t0);
+        let t_rec = crate::tick::Tick::now();
         // Record: the preps, a barrier, bottom-level builds, a barrier, top-level builds, a barrier.
         self.end_pass(cb);
         self.barrier_all(cb);
@@ -941,6 +954,8 @@ impl VulkanBackend {
         }
         self.barrier_all(cb);
         self.dirty = true;
+        self.pf("rt:  build: recorded (preps, builds)", t_rec);
+        let t_rec = crate::tick::Tick::now();
         self.hwrt_publish_tops(cb);
         self.hwrt_query_compacted(cb);
         self.hwrt_compact_due(cb);
@@ -978,6 +993,7 @@ impl VulkanBackend {
             self.write_label(address, value, 64);
         }
         self.sync_op(|| "hardware RT builds".to_owned());
+        self.pf("rt:  build: tops published, compaction, answers", t_rec);
     }
 
     /// What `b` is given: geometries with their prep dispatches, or the instance table.

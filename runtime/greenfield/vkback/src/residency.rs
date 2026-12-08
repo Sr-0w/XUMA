@@ -271,8 +271,9 @@ impl VulkanBackend {
         self.reserve.touched_frame = self.frame_no;
         if self.unnamed.insert(id, (std::time::Instant::now(), self.frame_no)).is_none() {
             self.reserve.unnamed.add(id);
-            // (An image bound in place holds title memory, no device memory: never counted.)
-            if let Some(img) = self.images.get(&id).filter(|i| !self.in_place.contains_key(&i.image)) {
+            // (Only copies of an evictable kind, `evictable`'s fixed part: an image bound in place
+            // holds title memory, and GPU-written images never go for the budget.)
+            if let Some(img) = self.images.get(&id).filter(|i| i.desc.flags & 7 == 0 && !self.in_place.contains_key(&i.image)) {
                 let at = self.arena_of.get(&img.image).map(|p| p.0);
                 self.reserve.placed.insert(id, at);
                 match at {
