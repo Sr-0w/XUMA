@@ -308,6 +308,43 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
     })
 }
 
+/// Sampled cost of the serial slot path by what a slot turned out to be (profile labels
+/// `SLOT_KINDS`): one slot in 64 is timed, its time counted 64 times, every slot counted.
+const SLOT_KINDS: [&str; 10] = [
+    "live:   slot kind: unclassified (sampled x64)",
+    "live:   slot kind: cache hit (sampled x64)",
+    "live:   slot kind: not a view (sampled x64)",
+    "live:   slot kind: constant view in the record (sampled x64)",
+    "live:   slot kind: placed buffer view (sampled x64)",
+    "live:   slot kind: placed texture view (sampled x64)",
+    "live:   slot kind: buffer view of a resource (sampled x64)",
+    "live:   slot kind: texture view of a resource (sampled x64)",
+    "live:   slot kind: stale record (sampled x64)",
+    "live:   slot kind: slow path (sampled x64)",
+];
+
+thread_local! {
+    static SLOT_SAMPLES: std::cell::Cell<[(u64, u64); 10]> = const { std::cell::Cell::new([(0, 0); 10]) };
+}
+
+/// One slot's kind and, for one in 64, its time (`SLOT_KINDS`), added when the slot is done.
+struct SlotTimer {
+    t0: Option<std::time::Instant>,
+    kind: usize,
+}
+
+impl Drop for SlotTimer {
+    fn drop(&mut self) {
+        let ns = self.t0.map_or(0, |t| t.elapsed().as_nanos() as u64 * 64);
+        SLOT_SAMPLES.with(|c| {
+            let mut a = c.get();
+            a[self.kind].0 += ns;
+            a[self.kind].1 += 1;
+            c.set(a);
+        });
+    }
+}
+
 /// The view-table entry and generation a slot's words name (kind 0), for the entry cache.
 #[inline]
 fn table_entry(words: [u32; 3]) -> Option<(u32, u32)> {
@@ -412,6 +449,12 @@ impl Live {
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
         let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
         self.slot_reads_inner(slots, seq);
+        let samples = SLOT_SAMPLES.with(|c| c.replace([(0, 0); 10]));
+        for (k, &(ns, n)) in samples.iter().enumerate() {
+            if n > 0 {
+                self.be.pf_add_n(SLOT_KINDS[k], std::time::Duration::from_nanos(ns), n);
+            }
+        }
         if let Some((snap, use0)) = before {
             let wall = t0.elapsed();
             crate::lat::split_line("imgbatch", "be:  of which placed image creation (write_view)", 20, slots.len(), &snap, &self.be.prof_snap(), wall, use0);
@@ -606,6 +649,7 @@ impl Live {
                     }
                 }
                 let r = unsafe { slots.get_unchecked(i) };
+                let mut tm = SlotTimer { t0: (r.addr >> 5 & 63 == 0).then(std::time::Instant::now), kind: 0 };
                 // Pass B step 2: a title view-heap slot naming a view-table entry is not written;
                 // an in-list read runs the hooks on the entry's own index.
                 if skip {
@@ -657,6 +701,7 @@ impl Live {
                     let cw = cache_words_for(r.words);
                     let (hit, fidx) = self.slot_cache.fast_holds(r.addr, cw);
                     if hit {
+                        tm.kind = 1;
                         hits += 1;
                         match fidx {
                             Some(idx) => {
@@ -670,11 +715,13 @@ impl Live {
                     }
                     if stale_empty {
                         if r.words[0] != frame::views::VIEW_TAG {
+                            tm.kind = 2;
                             if self.be.write_not_a_view_slot(r.addr, fidx, r.words) {
                                 self.slot_cache.insert_at(r.addr, fidx, NON_VIEW_WORDS);
                                 continue;
                             }
                         } else if let Some((address, size)) = frame::views::decode_constant_words(r.words) {
+                            tm.kind = 3;
                             if fast_aside && address != 0 && address % view_align == 0 {
                                 if let Some(idx) = fidx {
                                     if self.be.write_aligned_buf_aside(r.addr, idx, 0, true, false, address, u64::from(size), 0) {
@@ -724,6 +771,15 @@ impl Live {
                                 }
                                 frame::views::ResolvedRef::Stale => MissAct::Stale,
                                 _ => MissAct::Slow,
+                            };
+                            tm.kind = match act {
+                                MissAct::Const(..) => 3,
+                                MissAct::PlacedBuf(..) => 4,
+                                MissAct::PlacedTex(..) => 5,
+                                MissAct::ResBuf(..) => 6,
+                                MissAct::ResTex(..) => 7,
+                                MissAct::Stale => 8,
+                                MissAct::Slow => 9,
                             };
                             match act {
                                 MissAct::PlacedBuf(unordered, address, rsize, desc) => {
