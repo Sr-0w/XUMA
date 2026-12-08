@@ -622,3 +622,36 @@ set aside for the measure, then restored. The sample is 191 compute programs of 
   * **Nulls and hits:** cheap only if they never reach vkback. The title side can leave out
     the reads of slots whose heap page did not change since they were last sent (write-watch
     generations): today's de-duplication works within one list only.
+
+## Pass B v2: no per-slot work on the CPU (design, 2026-12-08)
+
+The CPU translates each record the title copies into its heap: about 72,000 new ones a frame,
+each with its bookkeeping. A native PC title writes a descriptor once, at view creation, and
+copies are memcpy. The generic equivalent: the card expands the title's records itself.
+* **Per entry, on the CPU, rarely.** For each view-table entry: its host descriptor bytes
+  (sampled, storage), its kind flags (depth with twin, needs a hook) and its image's naming.
+  Written into an **entry table** on the card when the entry, its image or its generation
+  changes.
+* **Buffer records** (constant and placed views carry address and size inline): the card builds
+  the host buffer descriptor from a per-driver template. The template's fields are read from
+  `vkGetDescriptorEXT` at start and checked on samples; a driver whose format the check refuses
+  keeps the CPU path for buffers, said at start.
+* **Expansion at each submission's head** (`slotupdate.comp`): over the heap ranges the title
+  wrote since the last expansion (write-watch, as the descriptor sync finds them today), the
+  card reads each slot's record from title memory and writes the host descriptor and the
+  stride-table entry, or a null for a record that is not a view or names a stale generation.
+* **The per-slot CPU state goes or moves:**
+
+  | State | Becomes |
+  |---|---|
+  | `slot_cache` (per address) | not needed: no per-slot CPU work |
+  | `show_image` naming | per entry: the expansion marks the entries it writes (a bitmap), and the budget evicts an image whose entries went unmarked for N presents, nulling the entry first in queue order |
+  | `view_addr` (the view-address words shaders ask for) | written by the expansion beside the descriptor |
+  | `buffer_slots`, `non_null_slots`, strides | written by the expansion (the stride table) |
+  | read hooks (depth twins, C9) | per entry: an entry whose image has a twin is marked; the twin's copy is made at the entry's first mark of a submission |
+* **Order of work, each step tested on the card before a run:**
+  1. the entry table and the texture expansion (a GPU test: the same bytes as the CPU path);
+  2. the buffer template;
+  3. the expansion reading title records itself;
+  4. naming by entry;
+  5. deletion of the per-slot CPU path.
