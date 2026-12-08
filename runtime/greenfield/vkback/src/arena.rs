@@ -62,6 +62,10 @@ struct Block {
     free: BTreeMap<u64, u64>,
     /// The same ranges' lengths, counted: the largest free range without a scan.
     sizes: BTreeMap<u64, u32>,
+    /// The free ranges' bytes, kept as pieces are taken and given back: a block's use without a
+    /// scan of its ranges (the budget's reserve asked it for every candidate image at every
+    /// present, summing thousands of ranges each time: 35 ms a frame at the boat, vk260).
+    free_bytes: u64,
     /// Pieces taken from it and not given back (`Arena::block_pieces`).
     pieces: u32,
 }
@@ -165,14 +169,14 @@ impl Maker {
 impl Arena {
     /// Blocks held and bytes free in them (diagnostics).
     pub fn usage(&self) -> (usize, u64) {
-        (self.blocks(), self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.free.values().sum::<u64>()).sum())
+        (self.blocks(), self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()).map(|b| b.free_bytes).sum())
     }
 
     /// Free bytes in partly used blocks (the budget's fragmentation report).
     pub fn fragments(&self) -> umem::budget::Fragments {
         let mut f = umem::budget::Fragments::default();
         for b in self.blocks.iter().filter(|b| b.memory != vk::DeviceMemory::null()) {
-            f.add_unit(block(), b.free.values().sum());
+            f.add_unit(block(), b.free_bytes);
         }
         f
     }
@@ -185,7 +189,7 @@ impl Arena {
     /// The free bytes a piece of `class` can take among the blocks whose memory type `keep` takes:
     /// its class's blocks and the empty ones (`None`: every block's).
     pub fn free_where(&self, class: Option<Class>, keep: impl Fn(u32) -> bool) -> u64 {
-        self.blocks.iter().filter(|b| b.live() && keep(b.ty) && class.is_none_or(|c| b.class == c || b.empty())).map(|b| b.free.values().sum::<u64>()).sum()
+        self.blocks.iter().filter(|b| b.live() && keep(b.ty) && class.is_none_or(|c| b.class == c || b.empty())).map(|b| b.free_bytes).sum()
     }
 
     /// Per class, the blocks that hold its pieces, their free bytes and their longest free range
@@ -197,7 +201,7 @@ impl Arena {
             let i = if b.empty() { Class::ALL.len() } else { Class::ALL.iter().position(|&c| c == b.class).unwrap_or(0) };
             let e = &mut out[i];
             e.1 += 1;
-            e.2 += b.free.values().sum::<u64>();
+            e.2 += b.free_bytes;
             e.3 = e.3.max(b.largest());
         }
         out
@@ -387,6 +391,7 @@ impl Arena {
         let take = |i: usize, b: &mut Block| {
             let off = take_counted(&mut b.free, &mut Some(&mut b.sizes), req.size, req.alignment)?;
             b.pieces += 1;
+            b.free_bytes -= req.size;
             Some((b.memory, off, (i, off, req.size)))
         };
         for (i, b) in self.blocks.iter_mut().enumerate() {
@@ -450,7 +455,7 @@ impl Arena {
         self.last_new_block.insert(ty, std::time::Instant::now());
         let mut free = BTreeMap::new();
         free.insert(0, block());
-        let b = Block { memory, ty, class: Class::Copy, free, sizes: BTreeMap::from([(block(), 1)]), pieces: 0 };
+        let b = Block { memory, ty, class: Class::Copy, free, sizes: BTreeMap::from([(block(), 1)]), pieces: 0, free_bytes: block() };
         if let Some(slot) = self.blocks.iter_mut().find(|b| b.memory == vk::DeviceMemory::null()) {
             *slot = b;
         } else {
@@ -480,6 +485,7 @@ impl Arena {
     pub fn free(&mut self, p: Piece) {
         if let Some(b) = self.blocks.get_mut(p.0).filter(|b| b.memory != vk::DeviceMemory::null()) {
             give_counted(&mut b.free, &mut Some(&mut b.sizes), p.1, p.2);
+            b.free_bytes += p.2;
             match b.pieces.checked_sub(1) {
                 Some(n) => b.pieces = n,
                 None => {
@@ -517,7 +523,7 @@ impl Arena {
     /// The memory type of block `block` and the bytes in use in it (None: no such block).
     pub fn block_use(&self, block: usize) -> Option<(u32, u64)> {
         let b = self.blocks.get(block).filter(|b| b.memory != vk::DeviceMemory::null())?;
-        Some((b.ty, self::block() - b.free.values().sum::<u64>()))
+        Some((b.ty, self::block() - b.free_bytes))
     }
 
     /// The class of block `block`'s pieces (None: no such block, or it is empty).
@@ -547,6 +553,7 @@ impl Arena {
             let mem = std::mem::replace(&mut b.memory, vk::DeviceMemory::null());
             b.free.clear();
             b.sizes.clear();
+            b.free_bytes = 0;
             free_mem(mem);
             freed += 1;
         }
@@ -881,6 +888,10 @@ mod tests {
                 let k = (next() as usize) % live.len();
                 a.free(live.swap_remove(k));
             }
+            // Each block's count of free bytes is its free ranges' sum (`Block::free_bytes`).
+            for b in a.blocks.iter().filter(|b| b.live()) {
+                assert_eq!(b.free_bytes, b.free.values().sum::<u64>(), "a block's free bytes drifted from its ranges");
+            }
         }
         // The copies cut their own blocks, never the RT class's: two more RT heap blocks fit
         // without a new block.
@@ -938,6 +949,7 @@ mod tests {
             let b1 = &mut a.blocks[1];
             // (As `fit` takes one: the range and the block's count of pieces.)
             b1.pieces += 1;
+            b1.free_bytes -= 4096;
             take_counted(&mut b1.free, &mut Some(&mut b1.sizes), 4096, 1).unwrap()
         };
         let piece = (1usize, off, 4096u64);
