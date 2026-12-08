@@ -107,10 +107,34 @@ pub(crate) struct HostAs {
     built: u64,
     /// Primitives per geometry (what a refit must keep).
     prims: Vec<u32>,
+    /// The build's shape (its flags, and per geometry what Vulkan requires an update to repeat):
+    /// a refit is made only from a source of the same shape (`shape_of`).
+    shape: Vec<u64>,
     /// A top level: the bottom levels it names. At the build, every bottom level of the instance
     /// table (what the GPU resolves is not known yet); once the build completed, only those its
     /// instances resolved to (`HwRt::narrow_keeps`). Kept until it is built again or destroyed.
     keeps: std::sync::Mutex<Vec<Arc<HostAs>>>,
+}
+
+/// A build's shape (`HostAs::shape`): its flags, then per geometry its type, flags, highest
+/// vertex, vertex stride, and whether it has indices and a transform. Not the data addresses: an
+/// update reads new ones.
+fn shape_of(flags: vk::BuildAccelerationStructureFlagsKHR, geoms: &[crate::tape::AsGeom]) -> Vec<u64> {
+    let mut v = vec![u64::from(flags.as_raw())];
+    for g in geoms {
+        match *g {
+            crate::tape::AsGeom::Triangles { flags, stride, max_vertex, indices, transform, .. } => {
+                v.push(1 | u64::from(flags.as_raw()) << 8 | u64::from(indices != 0) << 16 | u64::from(transform != 0) << 17);
+                v.push(u64::from(max_vertex) | stride << 32);
+            }
+            crate::tape::AsGeom::Aabbs { flags, stride, .. } => {
+                v.push(2 | u64::from(flags.as_raw()) << 8);
+                v.push(stride << 32);
+            }
+            crate::tape::AsGeom::Instances { flags, .. } => v.push(3 | u64::from(flags.as_raw()) << 8),
+        }
+    }
+    v
 }
 
 /// Bytes of the prep push block.
@@ -484,7 +508,7 @@ impl HwRt {
             }
         };
         let addr = unsafe { self.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
-        Ok(HostAs { accel, buf, addr, top, updatable: false, built: 0, prims: vec![], keeps: std::sync::Mutex::new(vec![]) })
+        Ok(HostAs { accel, buf, addr, top, updatable: false, built: 0, prims: vec![], shape: vec![], keeps: std::sync::Mutex::new(vec![]) })
     }
 
     /// The title pages under the console structure at `dest` changed (its registration was
@@ -1130,11 +1154,22 @@ impl VulkanBackend {
         // the update is built whole.
         let prims: Vec<u32> = p.ranges.iter().map(|r| r.primitive_count).collect();
         if p.build.is_update() {
+            // Vulkan's update repeats the source build: the same flags, and per geometry the same
+            // type, flags, highest vertex, index and transform presence (vkCmdBuildAccelerationStructuresKHR,
+            // mode UPDATE). vk261: an update of another shape took the driver down at the submit.
+            // (The flags as the build will have them: `ALLOW_DATA_ACCESS` below; an updatable build
+            // takes no `ALLOW_COMPACTION`.)
+            let mut final_flags = flags & !vk::BuildAccelerationStructureFlagsKHR::from_raw(0x20);
+            if h.data_access {
+                final_flags |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS;
+            }
+            let want = shape_of(final_flags, &p.geoms);
             if refit
                 && let Some(src) = h.map.get(&p.build.source)
                 && src.updatable
                 && !src.top
                 && src.prims == prims
+                && src.shape == want
             {
                 p.refit_of = Some(src.clone());
                 h.stats.refits += 1;
@@ -1173,6 +1208,7 @@ impl VulkanBackend {
         let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(ty).flags(p.flags).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&geoms);
         let counts: Vec<u32> = p.ranges.iter().map(|r| r.primitive_count).collect();
+        let shape = shape_of(p.flags, &p.geoms);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe { h.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, &counts, &mut sizes) };
         drop(geoms);
@@ -1208,6 +1244,7 @@ impl VulkanBackend {
                     m.built += 1;
                     m.updatable = updatable;
                     m.prims = counts.clone();
+                    m.shape = shape.clone();
                     let old = std::mem::replace(m.keeps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner), std::mem::take(&mut p.keeps));
                     (m.accel, old)
                 }
@@ -1229,6 +1266,7 @@ impl VulkanBackend {
             let mut a = h.create(d, sizes.acceleration_structure_size, top)?;
             a.updatable = updatable;
             a.prims = counts.clone();
+            a.shape = shape.clone();
             a.keeps = std::sync::Mutex::new(std::mem::take(&mut p.keeps));
             let accel = a.accel;
             if top {

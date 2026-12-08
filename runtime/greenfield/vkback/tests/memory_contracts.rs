@@ -2879,3 +2879,43 @@ fn rt_a_refit_of_a_copied_structure_leaves_the_copy_alone() {
     assert_eq!(after.1, before.1, "F9: the copy's structure changed with the source's refit");
     assert!(after.0.is_some() && after.0 != after.1, "the refit wrote into the structure the copy shows: {after:x?}");
 }
+
+/// vk261: an update whose geometry has another shape than its source's (here the highest vertex)
+/// is built whole, never refitted. Vulkan's update repeats the source build's geometry
+/// description; one that did not took the driver down at the submit.
+#[test]
+fn rt_an_update_of_another_shape_is_built_whole_not_refitted() {
+    let mut r = rig();
+    if r.be().hwrt_heap_room().is_none() {
+        r.end();
+        println!("no hardware RT on this device: nothing to show");
+        return;
+    }
+    let w = window_low(64 * MIB);
+    let (geo, dest) = (w, w + 8 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(geo, 0);
+    title.map(dest, 1);
+    // One triangle over three vertices, then the same triangle over four (the highest vertex
+    // differs: another shape, the same primitive count).
+    let (vb, ib) = rt_geometry(geo, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]], &[0, 1, 2]);
+    let start = r.be().hwrt_counts().unwrap_or_default();
+    let mut b = rt_bottom(dest, 0x8000, vb, 3, ib, 3);
+    b.flags = 1;
+    r.rt_build(&[b.clone()]);
+    let mut u = rt_bottom(dest, 0x8000, vb, 4, ib, 3);
+    u.flags = 1 | 0x20;
+    u.source = dest as u64;
+    r.rt_build(&[u]);
+    let after = r.be().hwrt_counts().unwrap();
+    // The same shape again: a refit.
+    let mut same = rt_bottom(dest, 0x8000, vb, 4, ib, 3);
+    same.flags = 1 | 0x20;
+    same.source = dest as u64;
+    r.rt_build(&[same]);
+    let again = r.be().hwrt_counts().unwrap();
+    title.end();
+    r.end();
+    assert_eq!(after.refits - start.refits, 0, "an update of another shape was refitted");
+    assert_eq!(again.refits - after.refits, 1, "an update of the same shape was not refitted");
+}
