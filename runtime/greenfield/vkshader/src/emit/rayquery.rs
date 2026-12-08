@@ -5625,6 +5625,14 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                 if observable(inst) {
                     // Observable only where the lanes that run it can hold the walk's value.
                     if reads.iter().any(|(_, l)| meets(l, &lanes_here)) {
+                        if why_enabled() {
+                            let show = |c: &[(Bool, bool)]| c.iter().map(|&(b, h)| format!("{}{:?}", if h { "" } else { "!" }, st.bools.support(b))).collect::<Vec<_>>().join(" & ");
+                            for (v, l) in &reads {
+                                for c in l.iter().filter(|c| meets(&vec![(*c).clone()], &lanes_here)) {
+                                    eprintln!("  HWRT-LANES {v:?} at {:#x}: walk value where [{}]; runs where [{}]", inst.machine.offset, show(c), show(&lanes_here));
+                                }
+                            }
+                        }
                         return Ok(Err(format!("B{bb} {:#x} {} reads it{}", inst.machine.offset, inst.name(), chain(&via, reads[0].0))));
                     }
                     continue;
