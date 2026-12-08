@@ -436,3 +436,18 @@ Answers to the four questions (Fable's report), for the two largest sites (91 % 
 4. **Read back.** In these functions the title never reads descriptor bytes back.
 
 For the design: these two sites are buffer views (typed, and raw). The raw ones are already read by address under item 2. The typed ones need the format: one shape row per (format, stride), as item 2 does for structured views. The placed **textures** are the third site's callers, to read next.
+
+**The placed textures** (third site, +0x4ecc821, read 2026-12-08):
+- **The wrapper.** FUN_144ecc800 is called from 7 places: +0x4ecc510, +0x4ec5a70, +0x4ec5bb0, +0x501f530, +0x15e6c70, +0x5bdb950, and one outside a known function.
+- **What FUN_144ecc510 does.** It makes a texture's SRV from the texture object (`*(param_1+8)`: format at +0x3f, dimension at +0x3e, size at +0x3c, mip count at +0x42, flags at +0x44/+0x45).
+  - View dimension: 4, 5, 8 or 9.
+  - The most detailed mip is `param_2` (0xf: the last one).
+  - Component mapping 0x1688 or a given swizzle.
+  - It writes into the descriptor kept in the owning object (`*(param_1+0x18)`), through the device call (+0x230) or, under a size threshold (`_DAT_14a943ab8`), through FUN_140164ee0.
+  - The view is made again with another most detailed mip when the streaming changes what is resident (the `uStack_50 >> param_2` mip-range shifts).
+- **So:** one record per texture object, rewritten in place, and rarely: at streaming changes, not by frame.
+
+**Consequence for item 3's design.** Every record is made by our own HLE's view creation (the device call +0x230). The title copies descriptors around but never reads them back. So the stable key of a placed texture entry is (texture address, shape, mip range) at its creation, with these properties:
+- a shape changes only by streaming;
+- an entry is released when no record names it any more: the C4 release rule, with the generations of the kept view table;
+- the buffer views (sites 1 and 2) need no image: typed views get a shape row per (format, stride), as item 2 gives raw and structured ones.
