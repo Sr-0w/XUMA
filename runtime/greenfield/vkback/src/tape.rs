@@ -70,6 +70,9 @@ pub struct Fns {
     pub accel: Option<ash::khr::acceleration_structure::Device>,
     /// GPU breadcrumbs (`VKB_BREADCRUMB=1` on a device with VK_AMD_buffer_marker, `crumbs::make`).
     pub marker: Option<(ash::amd::buffer_marker::Device, vk::Buffer)>,
+    /// VK_EXT_extended_dynamic_state3 (with `pipejob::DYN_FIXED`): the pipelines' fixed-function
+    /// state set per draw (`pipestate::FixedCmd`).
+    pub eds3: Option<ash::ext::extended_dynamic_state3::Device>,
 }
 
 /// One geometry of an acceleration-structure build, owned (pass E, `hwrt.rs`).
@@ -204,6 +207,8 @@ pub enum Op {
     DepthWriteEnable(bool),
     PrimitiveTopology(vk::PrimitiveTopology),
     PrimitiveRestartEnable(bool),
+    /// A pipeline's fixed-function state, per draw (`pipestate::FixedCmd`).
+    Fixed(crate::pipestate::FixedCmd),
     /// Pass E: an acceleration-structure build (`record_as_build`).
     BuildAs(Box<AsBuild>),
     /// Pass E: a structure's compacted size into a query (`vkCmdWriteAccelerationStructuresPropertiesKHR`).
@@ -701,6 +706,7 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DepthWriteEnable(e) => d.cmd_set_depth_write_enable(cb, *e),
             Op::PrimitiveTopology(t) => d.cmd_set_primitive_topology(cb, *t),
             Op::PrimitiveRestartEnable(e) => d.cmd_set_primitive_restart_enable(cb, *e),
+            Op::Fixed(c) => c.emit(d, f.eds3.as_ref().expect("tape: fixed-function state without VK_EXT_extended_dynamic_state3"), cb),
             Op::AsCompactedSize(a, p, q) => match &f.accel {
                 Some(x) => x.cmd_write_acceleration_structures_properties(cb, std::slice::from_ref(a), vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, *p, *q),
                 None => panic!("tape: a compacted-size query without VK_KHR_acceleration_structure"),
@@ -919,6 +925,13 @@ impl Tape {
     }
     pub unsafe fn cmd_set_primitive_restart_enable(&self, cb: vk::CommandBuffer, e: bool) {
         direct_or_tape!(self, cb, self.f.dev.cmd_set_primitive_restart_enable(cb, e), Op::PrimitiveRestartEnable(e))
+    }
+    pub unsafe fn cmd_set_fixed(&self, cb: vk::CommandBuffer, c: crate::pipestate::FixedCmd) {
+        if is_virtual(cb) {
+            self.push(cb, Op::Fixed(c))
+        } else {
+            unsafe { c.emit(&self.f.dev, self.f.eds3.as_ref().expect("tape: fixed-function state without VK_EXT_extended_dynamic_state3"), cb) }
+        }
     }
 }
 

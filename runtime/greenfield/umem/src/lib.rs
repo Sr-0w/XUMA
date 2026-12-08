@@ -677,6 +677,27 @@ impl Memory {
         }
     }
 
+    /// VK_EXT_extended_dynamic_state3 enabled with every feature the per-draw fixed-function state
+    /// needs (vkback pipestate.rs `FixedDyn`): depth clamp, depth clip (with
+    /// VK_EXT_depth_clip_enable), colour blend enable, equation and write mask, and the
+    /// conservative rasterization mode where VK_EXT_conservative_rasterization is enabled.
+    pub fn has_dynamic_fixed(&self) -> bool {
+        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
+            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::extended_dynamic_state3::NAME)));
+        offered && self.has_depth_clip_enable() && {
+            let mut f = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
+            let t = |b: vk::Bool32| b == vk::TRUE;
+            t(f.extended_dynamic_state3_depth_clamp_enable)
+                && t(f.extended_dynamic_state3_depth_clip_enable)
+                && t(f.extended_dynamic_state3_color_blend_enable)
+                && t(f.extended_dynamic_state3_color_blend_equation)
+                && t(f.extended_dynamic_state3_color_write_mask)
+                && (!self.has_conservative() || t(f.extended_dynamic_state3_conservative_rasterization_mode))
+        }
+    }
+
     /// VK_EXT_custom_border_color enabled with customBorderColors and customBorderColorWithoutFormat.
     pub fn has_custom_border_color(&self) -> bool {
         let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }

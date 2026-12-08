@@ -481,6 +481,10 @@ fn the_store_containers_lift_their_ray_queries() {
         if !(name.starts_with("compute-") && name.ends_with(".bin")) {
             continue;
         }
+        // XUMA_RT_ONLY=<substring>: only the containers whose name has it (one program's census).
+        if std::env::var("XUMA_RT_ONLY").is_ok_and(|only| !name.contains(&only)) {
+            continue;
+        }
         let bytes = std::fs::read(e.path()).expect("a container");
         // Only programs with a node test (decoding is cheap, translating is not).
         let walks = crate::dxbc::Container::parse(&bytes).ok().and_then(|c| {

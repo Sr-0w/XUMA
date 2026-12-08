@@ -241,6 +241,9 @@ pub(crate) struct Pipe {
     pub(crate) layout: vk::PipelineLayout,
     set2_layout: vk::DescriptorSetLayout,
     samplers: Vec<vk::Sampler>,
+    /// Its fixed-function state, set per draw (`pipejob::DYN_FIXED`; None without it, and for
+    /// compute).
+    pub(crate) fixed: Option<std::sync::Arc<pipestate::FixedDyn>>,
 }
 
 /// A pipeline the workers are making: what goes with it once it is there.
@@ -252,6 +255,7 @@ struct PartPipe {
     layout: vk::PipelineLayout,
     set2_layout: vk::DescriptorSetLayout,
     samplers: Vec<vk::Sampler>,
+    fixed: Option<std::sync::Arc<pipestate::FixedDyn>>,
 }
 
 /// A write the GPU must see in command order (descriptor memory, stride table).
@@ -844,7 +848,8 @@ impl VulkanBackend {
             // Pass E: acceleration structures only with `BOXON_HW_RT=1` on a device umem made with them.
             let accel = (hwrt::requested() && d.keep.as_ref().is_some_and(|m| m.has_ray_tracing())).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
             let marker = crumbs::make(&d);
-            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), accel, marker }, d.pool, d.family);
+            let eds3 = pipejob::DYN_FIXED.load(std::sync::atomic::Ordering::Relaxed).then(|| ash::ext::extended_dynamic_state3::Device::new(&d.instance, &d.dev));
+            let vk = tape::Tape::new(tape::Fns { dev: d.dev.clone(), m5: d.m5.clone(), mesh, dbx: dbx.clone(), accel, marker, eds3 }, d.pool, d.family);
             let mut be = VulkanBackend {
                 status: vec![],
                 list_start: (0, 0, 0, BTreeMap::new()),
@@ -1984,7 +1989,8 @@ impl VulkanBackend {
             }
             pipejob::Gfx { g, vbinds, vattrs }
         });
-        let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
+        let fixed = gfx.as_ref().filter(|_| pipejob::DYN_FIXED.load(std::sync::atomic::Ordering::Relaxed)).map(|gx| std::sync::Arc::new(pipestate::fixed_state(&gx.g, pipejob::depth_format(&gx.g), pipejob::DEPTH_CLIP_EXT.load(std::sync::atomic::Ordering::Relaxed))));
+        let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers, fixed };
         self.making_n += 1;
         let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx };
         if self.live {
@@ -2015,12 +2021,12 @@ impl VulkanBackend {
     fn pipe_made(&mut self, id: u64, r: Result<vk::Pipeline, String>, part: PartPipe) -> Result<(), pipewait::NotMade> {
         match r {
             Ok(pipeline) => {
-                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers } = part;
+                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers, fixed } = part;
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
                 let has_root_uav = trs.iter().any(|t| t.roots.iter().any(|(c, _)| *c == 'u'));
-                self.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
+                self.built.insert(id, Pipe { pipeline, vb_slots: vb_slots.into(), vb_floats, rect_gs, has_root_uav, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers, fixed });
                 Ok(())
             }
             Err(e) => {

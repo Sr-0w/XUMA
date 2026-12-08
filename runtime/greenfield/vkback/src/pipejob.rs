@@ -368,56 +368,111 @@ pub(crate) fn depth_clip(clip: bool, ext: bool) -> (bool, Option<vk::PipelineRas
     }
 }
 
+/// The device sets the pipelines' fixed-function state per draw (umem `has_dynamic_fixed`,
+/// `pipestate::FixedDyn`): a graphics pipeline holds its shaders, attachment formats, sample
+/// count, polygon mode, alpha to coverage and sample mask, and [`FIXED_DYNAMIC`] is dynamic.
+pub static DYN_FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// VK_EXT_conservative_rasterization is enabled (umem's device): with [`DYN_FIXED`], the
+/// conservative mode is dynamic too.
+pub static CONSERVATIVE_EXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The fixed-function state dynamic with [`DYN_FIXED`] (`pipestate::fixed_changes` sets it):
+/// rasterizer (cull, front face, depth bias, depth clamp and clip), depth-stencil (tests,
+/// compare ops, stencil ops and compare mask) and blend (enable, equation, write mask), as
+/// vkd3d-proton makes them dynamic where the device allows it.
+pub const FIXED_DYNAMIC: [vk::DynamicState; 16] = [
+    vk::DynamicState::CULL_MODE,
+    vk::DynamicState::FRONT_FACE,
+    vk::DynamicState::DEPTH_BIAS_ENABLE,
+    vk::DynamicState::DEPTH_BIAS,
+    vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT,
+    vk::DynamicState::DEPTH_CLIP_ENABLE_EXT,
+    vk::DynamicState::DEPTH_TEST_ENABLE,
+    vk::DynamicState::DEPTH_COMPARE_OP,
+    vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE,
+    vk::DynamicState::STENCIL_TEST_ENABLE,
+    vk::DynamicState::STENCIL_OP,
+    vk::DynamicState::STENCIL_COMPARE_MASK,
+    vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+    vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+    vk::DynamicState::COLOR_WRITE_MASK_EXT,
+    vk::DynamicState::CONSERVATIVE_RASTERIZATION_MODE_EXT,
+];
+
+/// [`FIXED_DYNAMIC`] on this device (the conservative mode only with its extension).
+fn fixed_dynamic() -> &'static [vk::DynamicState] {
+    if CONSERVATIVE_EXT.load(std::sync::atomic::Ordering::Relaxed) { &FIXED_DYNAMIC } else { &FIXED_DYNAMIC[..15] }
+}
+
+/// The depth format a pipeline renders to (UNDEFINED: none, or not mapped: a rule-32 error).
+pub(crate) fn depth_format(g: &frame::gfx::GraphicsState) -> vk::Format {
+    if g.depth_format == 0 {
+        return vk::Format::UNDEFINED;
+    }
+    crate::fmt::dxgi(g.depth_format, true).map_or_else(
+        || {
+            umem::loud::fail("pipeline depth format not mapped (made without depth)", || format!("vkback: DXGI format {}", g.depth_format));
+            vk::Format::UNDEFINED
+        },
+        |f| f.0,
+    )
+}
+
 fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::PipelineShaderStageCreateInfo], layout: vk::PipelineLayout, uses: &crate::pipestate::SpirvUses) -> Result<vk::Pipeline, String> {
     use crate::fmt;
     let g = &gx.g;
+    let dynamic = DYN_FIXED.load(std::sync::atomic::Ordering::Relaxed);
     let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&gx.vbinds).vertex_attribute_descriptions(&gx.vattrs);
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     // Counts set per draw (VIEWPORT_WITH_COUNT, viewport.rs), as vkd3d-proton (state.c dynamic viewports).
     let vp = vk::PipelineViewportStateCreateInfo::default();
-    // D3D12_COMPARISON_FUNC 1..=8 and D3D12_STENCIL_OP 1..=8 map to Vulkan's 0..=7. Compare 0 is
-    // D3D12_COMPARISON_FUNC_NONE (d3d12.h, for a disabled test) and a stencil op of 0 passes while
-    // stencil is off; anything else D3D12 does not define: a rule-32 error, passed on as before.
-    let cmp = |n: u32| {
-        if n > 8 {
-            umem::loud::fail("pipeline comparison function outside D3D12's 0..8", || format!("vkback: value {n}"));
+    let dfmt = depth_format(g);
+    let depth_clip_ext = DEPTH_CLIP_EXT.load(std::sync::atomic::Ordering::Relaxed);
+    let fx = crate::pipestate::fixed_state(g, dfmt, depth_clip_ext);
+    // With DYN_FIXED the fixed-function state is set per draw: the pipeline holds the same
+    // placeholder values for every state, so the pipelines of one shader set and attachment
+    // formats are one create info (one driver compile, one pipeline cache entry).
+    let shown = if dynamic {
+        crate::pipestate::FixedDyn {
+            cull: vk::CullModeFlags::NONE,
+            front: vk::FrontFace::COUNTER_CLOCKWISE,
+            bias: (false, [0; 3]),
+            clamp: false,
+            clip: None,
+            conservative: false,
+            depth_test: false,
+            depth_op: vk::CompareOp::NEVER,
+            bounds_test: false,
+            stencil_test: false,
+            stencil_ops: [[vk::StencilOp::KEEP; 3]; 2],
+            stencil_cmp: [vk::CompareOp::NEVER; 2],
+            stencil_read: 0,
+            blend: vec![(false, [0; 6], vk::ColorComponentFlags::empty()); fx.blend.len()],
         }
-        vk::CompareOp::from_raw(n.saturating_sub(1) as i32)
+    } else {
+        fx.clone()
     };
-    let sop = |n: u32| {
-        if n > 8 || (n == 0 && g.stencil_enable) {
-            umem::loud::fail("pipeline stencil op outside D3D12's 1..8", || format!("vkback: value {n}"));
-        }
-        vk::StencilOp::from_raw(n.saturating_sub(1) as i32)
-    };
-    if !(2..=3).contains(&g.fill_mode) {
-        umem::loud::fail("pipeline fill mode outside D3D12's 2..3 (solid)", || format!("vkback: value {}", g.fill_mode));
-    }
-    if !(1..=3).contains(&g.cull_mode) {
-        umem::loud::fail("pipeline cull mode outside D3D12's 1..3 (none)", || format!("vkback: value {}", g.cull_mode));
-    }
-    let (clamp, mut clip_info) = depth_clip(g.depth_clip, DEPTH_CLIP_EXT.load(std::sync::atomic::Ordering::Relaxed));
+    let f = f32::from_bits;
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
-        .depth_clamp_enable(clamp)
+        .depth_clamp_enable(shown.clamp)
         .polygon_mode(if g.fill_mode == 2 { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
-        .cull_mode(match g.cull_mode { 2 => vk::CullModeFlags::FRONT, 3 => vk::CullModeFlags::BACK, _ => vk::CullModeFlags::NONE })
-        .front_face(if g.front_ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
-        .depth_bias_enable(g.depth_bias != 0 || g.slope_scaled_bias != 0.0)
-        .depth_bias_constant_factor(g.depth_bias as f32)
-        .depth_bias_clamp(g.depth_bias_clamp)
-        .depth_bias_slope_factor(g.slope_scaled_bias)
+        .cull_mode(shown.cull)
+        .front_face(shown.front)
+        .depth_bias_enable(shown.bias.0)
+        .depth_bias_constant_factor(f(shown.bias.1[0]))
+        .depth_bias_clamp(f(shown.bias.1[1]))
+        .depth_bias_slope_factor(f(shown.bias.1[2]))
         .line_width(1.0);
     // ConservativeRaster ON: overestimate, no extra size, as vkd3d-proton rs_conservative_info_from_d3d12
     // (state.c:3757-3770). `host_state` has turned it off where the device lacks the extension.
     let mut cons = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
         .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE)
         .extra_primitive_overestimation_size(0.0);
-    let rs = if g.conservative != 0 {
+    if fx.conservative {
         CONSERVATIVE_PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        rs.push_next(&mut cons)
-    } else {
-        rs
-    };
+    }
+    let rs = if shown.conservative { rs.push_next(&mut cons) } else { rs };
+    let mut clip_info = shown.clip.map(|c| vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(c));
     let rs = match clip_info.as_mut() {
         Some(c) => rs.push_next(c),
         None => rs,
@@ -431,36 +486,20 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     }
     let mask = [g.sample_mask];
     let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(g.samples.max(1))).sample_mask(&mask).alpha_to_coverage_enable(a2c);
-    let face = |f: &[u32; 4]| {
-        vk::StencilOpState::default().fail_op(sop(f[0])).depth_fail_op(sop(f[1])).pass_op(sop(f[2])).compare_op(cmp(f[3])).compare_mask(u32::from(g.stencil_read_mask)).write_mask(u32::from(g.stencil_write_mask))
+    let face = |k: usize| {
+        let [fail, pass, dfail] = shown.stencil_ops[k];
+        vk::StencilOpState::default().fail_op(fail).pass_op(pass).depth_fail_op(dfail).compare_op(shown.stencil_cmp[k]).compare_mask(shown.stencil_read).write_mask(if dynamic { 0 } else { u32::from(g.stencil_write_mask) })
     };
-    let dfmt = if g.depth_format != 0 {
-        fmt::dxgi(g.depth_format, true).map_or_else(
-            || {
-                umem::loud::fail("pipeline depth format not mapped (made without depth)", || format!("vkback: DXGI format {}", g.depth_format));
-                vk::Format::UNDEFINED
-            },
-            |f| f.0,
-        )
-    } else {
-        vk::Format::UNDEFINED
-    };
-    // The depth bounds test (host GPU c96b4f2b, pipeline/host.rs `graphics_depth_bounds_pipeline`): only with a
-    // depth aspect to test, as vkd3d-proton state.c:5585-5590 turns it off for formats without one.
-    let depth_bounds = g.depth_bounds && fmt::is_depth(dfmt);
     let ds = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(g.depth_enable)
-        .depth_write_enable(g.depth_write_mask != 0)
-        .depth_compare_op(cmp(g.depth_func))
-        .depth_bounds_test_enable(depth_bounds)
-        .stencil_test_enable(g.stencil_enable)
-        .front(face(&g.stencil_faces[0]))
-        .back(face(&g.stencil_faces[1]));
+        .depth_test_enable(shown.depth_test)
+        // Dynamic in both forms (DYNAMIC): a placeholder with DYN_FIXED, as the rest.
+        .depth_write_enable(!dynamic && g.depth_write_mask != 0)
+        .depth_compare_op(shown.depth_op)
+        .depth_bounds_test_enable(shown.bounds_test)
+        .stencil_test_enable(shown.stencil_test)
+        .front(face(0))
+        .back(face(1));
     let mut cfmt = vec![];
-    let mut att = vec![];
-    // Dual-source blending writes render target 0 only: vkd3d-proton zeroes the other targets' blend
-    // state and keeps only RT 0 active (state.c:5670-5679), so they are not written (dualsrc.rs).
-    let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
     for i in 0..g.rt_count as usize {
         let f = fmt::dxgi(g.rt_formats[i], false).map_or_else(
             || {
@@ -472,24 +511,24 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
             |f| f.0,
         );
         cfmt.push(f);
-        if dual && i > 0 {
-            att.push(vk::PipelineColorBlendAttachmentState::default());
-            continue;
-        }
-        let b = if g.independent_blend { &g.blend[i] } else { &g.blend[0] };
-        let mut a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::from_raw(u32::from(b.write_mask)));
-        if b.blend_enable {
-            a = a
-                .blend_enable(true)
-                .src_color_blend_factor(fmt::blend_factor(b.src))
-                .dst_color_blend_factor(fmt::blend_factor(b.dst))
-                .color_blend_op(fmt::blend_op(b.op))
-                .src_alpha_blend_factor(fmt::blend_factor(b.src_alpha))
-                .dst_alpha_blend_factor(fmt::blend_factor(b.dst_alpha))
-                .alpha_blend_op(fmt::blend_op(b.op_alpha));
-        }
-        att.push(a);
     }
+    let att: Vec<vk::PipelineColorBlendAttachmentState> = shown
+        .blend
+        .iter()
+        .map(|&(on, e, mask)| {
+            let a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask);
+            if !on {
+                return a;
+            }
+            a.blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::from_raw(e[0]))
+                .dst_color_blend_factor(vk::BlendFactor::from_raw(e[1]))
+                .color_blend_op(vk::BlendOp::from_raw(e[2]))
+                .src_alpha_blend_factor(vk::BlendFactor::from_raw(e[3]))
+                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(e[4]))
+                .alpha_blend_op(vk::BlendOp::from_raw(e[5]))
+        })
+        .collect();
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
     let is_mesh = sci.iter().any(|x| x.stage == vk::ShaderStageFlags::MESH_EXT);
     let mut dyn_states = DYNAMIC.to_vec();
@@ -498,6 +537,9 @@ fn make_gfx(dev: &ash::Device, cache: vk::PipelineCache, gx: &Gfx, sci: &[vk::Pi
     }
     if strides_dynamic(gx.vbinds.len()) {
         dyn_states.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+    }
+    if dynamic {
+        dyn_states.extend_from_slice(fixed_dynamic());
     }
     let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt).depth_attachment_format(if fmt::is_depth(dfmt) { dfmt } else { vk::Format::UNDEFINED }).stencil_attachment_format(if fmt::has_stencil(dfmt) { dfmt } else { vk::Format::UNDEFINED });

@@ -43,6 +43,8 @@ pub struct DynSet {
     /// Whether the pipeline of the last draw had the binding strides as dynamic state
     /// ([`DynSet::pipeline`]); false for a command buffer without a draw yet.
     strides_dynamic: bool,
+    /// The fixed-function state last set ([`FixedDyn`], with `pipejob::DYN_FIXED`).
+    fixed: Option<FixedDyn>,
 }
 
 
@@ -277,6 +279,7 @@ pub trait DynSink {
     unsafe fn stencil_write_mask(&mut self, cb: vk::CommandBuffer, face: vk::StencilFaceFlags, m: u32);
     unsafe fn primitive_topology(&mut self, cb: vk::CommandBuffer, topo: vk::PrimitiveTopology);
     unsafe fn primitive_restart_enable(&mut self, cb: vk::CommandBuffer, on: bool);
+    unsafe fn fixed(&mut self, cb: vk::CommandBuffer, c: FixedCmd);
 }
 
 impl DynSink for &crate::tape::Tape {
@@ -298,6 +301,8 @@ impl DynSink for &crate::tape::Tape {
     unsafe fn primitive_topology(&mut self, cb: vk::CommandBuffer, topo: vk::PrimitiveTopology) { unsafe { self.cmd_set_primitive_topology(cb, topo) }; }
     #[inline]
     unsafe fn primitive_restart_enable(&mut self, cb: vk::CommandBuffer, on: bool) { unsafe { self.cmd_set_primitive_restart_enable(cb, on) }; }
+    #[inline]
+    unsafe fn fixed(&mut self, cb: vk::CommandBuffer, c: FixedCmd) { unsafe { self.cmd_set_fixed(cb, c) }; }
 }
 
 impl DynSink for &mut crate::tape::TapeData {
@@ -319,6 +324,8 @@ impl DynSink for &mut crate::tape::TapeData {
     unsafe fn primitive_topology(&mut self, _cb: vk::CommandBuffer, topo: vk::PrimitiveTopology) { self.push(crate::tape::Op::PrimitiveTopology(topo)); }
     #[inline]
     unsafe fn primitive_restart_enable(&mut self, _cb: vk::CommandBuffer, on: bool) { self.push(crate::tape::Op::PrimitiveRestartEnable(on)); }
+    #[inline]
+    unsafe fn fixed(&mut self, _cb: vk::CommandBuffer, c: FixedCmd) { self.push(crate::tape::Op::Fixed(c)); }
 }
 
 impl ListState {
@@ -329,7 +336,7 @@ impl ListState {
     ///
     /// # Safety
     /// `cb` is recording, inside the draw's rendering pass, with its graphics pipeline bound.
-    pub unsafe fn record(&mut self, mut dev: impl DynSink, cb: vk::CommandBuffer, g: Option<&GraphicsState>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
+    pub unsafe fn record(&mut self, mut dev: impl DynSink, cb: vk::CommandBuffer, g: Option<&GraphicsState>, fixed: Option<&FixedDyn>, topo: vk::PrimitiveTopology, mesh: bool, vp: &[vk::Viewport], sc: &[vk::Rect2D], counts: &mut Counts) {
         let set = &mut self.set;
         set.start(cb);
         unsafe {
@@ -377,6 +384,17 @@ impl ListState {
             if ro_depth || ro_stencil {
                 counts.read_only_dsv += 1;
             }
+            // The pipeline's fixed-function state (`pipejob::DYN_FIXED`): what changed.
+            if let Some(new) = fixed
+                && set.fixed.as_ref() != Some(new)
+            {
+                let mut cmds = Vec::new();
+                fixed_changes(set.fixed.as_ref(), new, &mut cmds);
+                for c in cmds {
+                    dev.fixed(cb, c);
+                }
+                set.fixed = Some(new.clone());
+            }
             let restart = !mesh && restart(g, topo);
             if mesh {
                 set.input = None;
@@ -386,6 +404,229 @@ impl ListState {
             }
             counts.draw(g, restart);
         }
+    }
+}
+
+/// The fixed-function state of a graphics pipeline in Vulkan's terms, from its D3D12 state as
+/// the host makes it (`host_state`): what `pipejob::make_gfx` writes into the pipeline, or, with
+/// `pipejob::DYN_FIXED` (VK_EXT_extended_dynamic_state 1 to 3, umem `has_dynamic_fixed`), what
+/// [`ListState::record`] sets per draw while the pipeline holds only its shaders and attachment
+/// formats (docs/xuma/pipeline-compile.md: 85,845 graphics pipelines are 19,819 then). One
+/// mapping for both, so the two cannot disagree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedDyn {
+    pub cull: vk::CullModeFlags,
+    pub front: vk::FrontFace,
+    /// Depth bias on, and its constant, clamp and slope factors (`f32` bits).
+    pub bias: (bool, [u32; 3]),
+    /// Depth clamp, and depth clip with VK_EXT_depth_clip_enable (`pipejob::depth_clip`).
+    pub clamp: bool,
+    pub clip: Option<bool>,
+    /// ConservativeRaster on (`host_state` turned it off without the extension).
+    pub conservative: bool,
+    pub depth_test: bool,
+    pub depth_op: vk::CompareOp,
+    pub bounds_test: bool,
+    pub stencil_test: bool,
+    /// Per face (front, back): fail, pass, depth fail, compare.
+    pub stencil_ops: [[vk::StencilOp; 3]; 2],
+    pub stencil_cmp: [vk::CompareOp; 2],
+    pub stencil_read: u32,
+    /// Per colour attachment: blend on; source, destination, op, source alpha, destination
+    /// alpha, alpha op; write mask.
+    pub blend: Vec<(bool, [i32; 6], vk::ColorComponentFlags)>,
+}
+
+/// [`FixedDyn`] of `g` (the host's state, `host_state`), with the depth format `dfmt` the
+/// pipeline renders to. Values D3D12 does not define are rule-32 errors, passed on as before.
+pub fn fixed_state(g: &GraphicsState, dfmt: vk::Format, depth_clip_ext: bool) -> FixedDyn {
+    use crate::fmt;
+    // D3D12_COMPARISON_FUNC 1..=8 and D3D12_STENCIL_OP 1..=8 map to Vulkan's 0..=7. Compare 0 is
+    // D3D12_COMPARISON_FUNC_NONE (d3d12.h, for a disabled test) and a stencil op of 0 passes while
+    // stencil is off.
+    let cmp = |n: u32| {
+        if n > 8 {
+            umem::loud::fail("pipeline comparison function outside D3D12's 0..8", || format!("vkback: value {n}"));
+        }
+        vk::CompareOp::from_raw(n.saturating_sub(1) as i32)
+    };
+    let sop = |n: u32| {
+        if n > 8 || (n == 0 && g.stencil_enable) {
+            umem::loud::fail("pipeline stencil op outside D3D12's 1..8", || format!("vkback: value {n}"));
+        }
+        vk::StencilOp::from_raw(n.saturating_sub(1) as i32)
+    };
+    if !(2..=3).contains(&g.fill_mode) {
+        umem::loud::fail("pipeline fill mode outside D3D12's 2..3 (solid)", || format!("vkback: value {}", g.fill_mode));
+    }
+    if !(1..=3).contains(&g.cull_mode) {
+        umem::loud::fail("pipeline cull mode outside D3D12's 1..3 (none)", || format!("vkback: value {}", g.cull_mode));
+    }
+    let (clamp, clip) = crate::pipejob::depth_clip(g.depth_clip, depth_clip_ext);
+    let face = |f: &[u32; 4]| [sop(f[0]), sop(f[2]), sop(f[1])];
+    // Dual-source blending writes render target 0 only: vkd3d-proton zeroes the other targets' blend
+    // state and keeps only RT 0 active (state.c:5670-5679), so they are not written (dualsrc.rs).
+    let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
+    let blend = (0..g.rt_count as usize)
+        .map(|i| {
+            if dual && i > 0 {
+                return (false, [0; 6], vk::ColorComponentFlags::empty());
+            }
+            let b = if g.independent_blend { &g.blend[i] } else { &g.blend[0] };
+            let mask = vk::ColorComponentFlags::from_raw(u32::from(b.write_mask));
+            if !b.blend_enable {
+                return (false, [0; 6], mask);
+            }
+            let eq = [fmt::blend_factor(b.src).as_raw(), fmt::blend_factor(b.dst).as_raw(), fmt::blend_op(b.op).as_raw(), fmt::blend_factor(b.src_alpha).as_raw(), fmt::blend_factor(b.dst_alpha).as_raw(), fmt::blend_op(b.op_alpha).as_raw()];
+            (true, eq, mask)
+        })
+        .collect();
+    FixedDyn {
+        cull: match g.cull_mode {
+            2 => vk::CullModeFlags::FRONT,
+            3 => vk::CullModeFlags::BACK,
+            _ => vk::CullModeFlags::NONE,
+        },
+        front: if g.front_ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE },
+        bias: (g.depth_bias != 0 || g.slope_scaled_bias != 0.0, [(g.depth_bias as f32).to_bits(), g.depth_bias_clamp.to_bits(), g.slope_scaled_bias.to_bits()]),
+        clamp,
+        clip: clip.map(|c| c.depth_clip_enable == vk::TRUE),
+        conservative: g.conservative != 0,
+        depth_test: g.depth_enable,
+        depth_op: cmp(g.depth_func),
+        // The depth bounds test (host GPU c96b4f2b, pipeline/host.rs `graphics_depth_bounds_pipeline`):
+        // only with a depth aspect to test, as vkd3d-proton state.c:5585-5590.
+        bounds_test: g.depth_bounds && fmt::is_depth(dfmt),
+        stencil_test: g.stencil_enable,
+        stencil_ops: [face(&g.stencil_faces[0]), face(&g.stencil_faces[1])],
+        stencil_cmp: [cmp(g.stencil_faces[0][3]), cmp(g.stencil_faces[1][3])],
+        stencil_read: u32::from(g.stencil_read_mask),
+        blend,
+    }
+}
+
+/// One per-draw command of [`FixedDyn`] (`DynSink::fixed`; taped as `tape::Op::Fixed`).
+#[derive(Clone, Debug)]
+pub enum FixedCmd {
+    Cull(vk::CullModeFlags),
+    Front(vk::FrontFace),
+    BiasEnable(bool),
+    Bias([u32; 3]),
+    Clamp(bool),
+    Clip(bool),
+    Conservative(bool),
+    DepthTest(bool),
+    DepthOp(vk::CompareOp),
+    BoundsTest(bool),
+    StencilTest(bool),
+    StencilOps(vk::StencilFaceFlags, [vk::StencilOp; 3], vk::CompareOp),
+    StencilRead(u32),
+    Blend(Vec<(bool, [i32; 6], vk::ColorComponentFlags)>),
+}
+
+impl FixedCmd {
+    /// Records the command (`eds3`: VK_EXT_extended_dynamic_state3's commands, present whenever
+    /// `pipejob::DYN_FIXED` is).
+    ///
+    /// # Safety
+    /// `cb` is recording.
+    pub unsafe fn emit(&self, dev: &ash::Device, eds3: &ash::ext::extended_dynamic_state3::Device, cb: vk::CommandBuffer) {
+        let f = f32::from_bits;
+        unsafe {
+            match self {
+                FixedCmd::Cull(c) => dev.cmd_set_cull_mode(cb, *c),
+                FixedCmd::Front(x) => dev.cmd_set_front_face(cb, *x),
+                FixedCmd::BiasEnable(on) => dev.cmd_set_depth_bias_enable(cb, *on),
+                FixedCmd::Bias([c, clamp, slope]) => dev.cmd_set_depth_bias(cb, f(*c), f(*clamp), f(*slope)),
+                FixedCmd::Clamp(on) => eds3.cmd_set_depth_clamp_enable(cb, *on),
+                FixedCmd::Clip(on) => eds3.cmd_set_depth_clip_enable(cb, *on),
+                FixedCmd::Conservative(on) => eds3.cmd_set_conservative_rasterization_mode(cb, if *on { vk::ConservativeRasterizationModeEXT::OVERESTIMATE } else { vk::ConservativeRasterizationModeEXT::DISABLED }),
+                FixedCmd::DepthTest(on) => dev.cmd_set_depth_test_enable(cb, *on),
+                FixedCmd::DepthOp(op) => dev.cmd_set_depth_compare_op(cb, *op),
+                FixedCmd::BoundsTest(on) => dev.cmd_set_depth_bounds_test_enable(cb, *on),
+                FixedCmd::StencilTest(on) => dev.cmd_set_stencil_test_enable(cb, *on),
+                FixedCmd::StencilOps(face, [fail, pass, dfail], c) => dev.cmd_set_stencil_op(cb, *face, *fail, *pass, *dfail, *c),
+                FixedCmd::StencilRead(m) => dev.cmd_set_stencil_compare_mask(cb, vk::StencilFaceFlags::FRONT_AND_BACK, *m),
+                FixedCmd::Blend(atts) => {
+                    if atts.is_empty() {
+                        return;
+                    }
+                    let on: Vec<vk::Bool32> = atts.iter().map(|a| vk::Bool32::from(a.0)).collect();
+                    // A disabled attachment's equation is not used; Vulkan's defaults stand in.
+                    let eq: Vec<vk::ColorBlendEquationEXT> = atts
+                        .iter()
+                        .map(|(on, e, _)| {
+                            if !*on {
+                                return vk::ColorBlendEquationEXT::default().src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ZERO).src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ZERO);
+                            }
+                            vk::ColorBlendEquationEXT::default()
+                                .src_color_blend_factor(vk::BlendFactor::from_raw(e[0]))
+                                .dst_color_blend_factor(vk::BlendFactor::from_raw(e[1]))
+                                .color_blend_op(vk::BlendOp::from_raw(e[2]))
+                                .src_alpha_blend_factor(vk::BlendFactor::from_raw(e[3]))
+                                .dst_alpha_blend_factor(vk::BlendFactor::from_raw(e[4]))
+                                .alpha_blend_op(vk::BlendOp::from_raw(e[5]))
+                        })
+                        .collect();
+                    let mask: Vec<vk::ColorComponentFlags> = atts.iter().map(|a| a.2).collect();
+                    eds3.cmd_set_color_blend_enable(cb, 0, &on);
+                    eds3.cmd_set_color_blend_equation(cb, 0, &eq);
+                    eds3.cmd_set_color_write_mask(cb, 0, &mask);
+                }
+            }
+        }
+    }
+}
+
+/// The commands that take a command buffer holding `old` (None: nothing set yet) to `new`.
+pub fn fixed_changes(old: Option<&FixedDyn>, new: &FixedDyn, out: &mut Vec<FixedCmd>) {
+    let o = old;
+    let differs = |f: &dyn Fn(&FixedDyn) -> bool| o.is_none_or(|o| f(o));
+    if differs(&|o| o.cull != new.cull) {
+        out.push(FixedCmd::Cull(new.cull));
+    }
+    if differs(&|o| o.front != new.front) {
+        out.push(FixedCmd::Front(new.front));
+    }
+    if differs(&|o| o.bias.0 != new.bias.0) {
+        out.push(FixedCmd::BiasEnable(new.bias.0));
+    }
+    if new.bias.0 && differs(&|o| !o.bias.0 || o.bias.1 != new.bias.1) {
+        out.push(FixedCmd::Bias(new.bias.1));
+    }
+    if differs(&|o| o.clamp != new.clamp) {
+        out.push(FixedCmd::Clamp(new.clamp));
+    }
+    if let Some(c) = new.clip
+        && differs(&|o| o.clip != new.clip)
+    {
+        out.push(FixedCmd::Clip(c));
+    }
+    if crate::pipejob::CONSERVATIVE_EXT.load(std::sync::atomic::Ordering::Relaxed) && differs(&|o| o.conservative != new.conservative) {
+        out.push(FixedCmd::Conservative(new.conservative));
+    }
+    if differs(&|o| o.depth_test != new.depth_test) {
+        out.push(FixedCmd::DepthTest(new.depth_test));
+    }
+    if differs(&|o| o.depth_op != new.depth_op) {
+        out.push(FixedCmd::DepthOp(new.depth_op));
+    }
+    if differs(&|o| o.bounds_test != new.bounds_test) {
+        out.push(FixedCmd::BoundsTest(new.bounds_test));
+    }
+    if differs(&|o| o.stencil_test != new.stencil_test) {
+        out.push(FixedCmd::StencilTest(new.stencil_test));
+    }
+    for (k, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
+        if differs(&|o| o.stencil_ops[k] != new.stencil_ops[k] || o.stencil_cmp[k] != new.stencil_cmp[k]) {
+            out.push(FixedCmd::StencilOps(face, new.stencil_ops[k], new.stencil_cmp[k]));
+        }
+    }
+    if differs(&|o| o.stencil_read != new.stencil_read) {
+        out.push(FixedCmd::StencilRead(new.stencil_read));
+    }
+    if differs(&|o| o.blend != new.blend) {
+        out.push(FixedCmd::Blend(new.blend.clone()));
     }
 }
 
@@ -513,6 +754,108 @@ pub fn spirv_uses(words: &[u32]) -> SpirvUses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain state: one target, back-face culling, depth test LESS, no blending.
+    fn state() -> GraphicsState {
+        let rt = frame::gfx::RtBlend { blend_enable: false, logic_enable: false, src: 2, dst: 1, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 0, write_mask: 0xF };
+        GraphicsState {
+            alpha_to_coverage: false,
+            independent_blend: false,
+            blend: [rt; 8],
+            sample_mask: u32::MAX,
+            fill_mode: 3,
+            cull_mode: 3,
+            front_ccw: false,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_bias: 0.0,
+            depth_clip: true,
+            multisample: false,
+            aa_lines: false,
+            forced_samples: 0,
+            conservative: 0,
+            depth_enable: true,
+            depth_write_mask: 1,
+            depth_func: 2,
+            depth_bounds: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            stencil_faces: [[1, 1, 1, 8]; 2],
+            inputs: vec![],
+            strip_cut: 0,
+            topology: 3,
+            rt_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            rt_count: 1,
+            depth_format: 40,
+            host_rt_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            host_depth_format: 40,
+            samples: 1,
+            sample_quality: 0,
+        }
+    }
+
+    /// The D3D12 state maps to Vulkan's: cull, front face, compare and stencil ops (fail, pass,
+    /// depth fail: D3D12 orders fail, depth fail, pass), blending per target, depth clip.
+    #[test]
+    fn fixed_state_maps_the_d3d12_description() {
+        let mut g = state();
+        g.stencil_enable = true;
+        g.stencil_faces[0] = [2, 3, 4, 3];
+        g.blend[0].blend_enable = true;
+        g.blend[0].src = 5; // SRC_ALPHA
+        g.blend[0].dst = 6; // INV_SRC_ALPHA
+        let f = fixed_state(&g, vk::Format::D32_SFLOAT, true);
+        assert_eq!(f.cull, vk::CullModeFlags::BACK);
+        assert_eq!(f.front, vk::FrontFace::CLOCKWISE);
+        assert_eq!(f.depth_op, vk::CompareOp::LESS);
+        assert_eq!(f.stencil_ops[0], [vk::StencilOp::ZERO, vk::StencilOp::INCREMENT_AND_CLAMP, vk::StencilOp::REPLACE]);
+        assert_eq!(f.stencil_cmp[0], vk::CompareOp::EQUAL);
+        assert_eq!(f.clip, Some(true));
+        assert!(f.clamp, "with VK_EXT_depth_clip_enable depth always clamps, as D3D");
+        assert_eq!(f.blend.len(), 1);
+        assert!(f.blend[0].0);
+        assert_eq!(f.blend[0].1[0], vk::BlendFactor::SRC_ALPHA.as_raw());
+        assert_eq!(f.blend[0].1[1], vk::BlendFactor::ONE_MINUS_SRC_ALPHA.as_raw());
+        // The depth bounds test needs a depth aspect.
+        g.depth_bounds = true;
+        assert!(fixed_state(&g, vk::Format::D32_SFLOAT, true).bounds_test);
+        assert!(!fixed_state(&g, vk::Format::UNDEFINED, true).bounds_test);
+    }
+
+    /// Dual-source blending writes target 0 only: the other targets are off with no channels.
+    #[test]
+    fn fixed_state_leaves_other_targets_unwritten_with_dual_source() {
+        let mut g = state();
+        g.rt_count = 2;
+        g.blend[0].blend_enable = true;
+        g.blend[0].dst = 16; // INV_SRC1_COLOR
+        let f = fixed_state(&g, vk::Format::UNDEFINED, true);
+        assert_eq!(f.blend[1], (false, [0; 6], vk::ColorComponentFlags::empty()));
+    }
+
+    /// Everything at the first draw of a command buffer, nothing when the state is the same, only
+    /// what changed otherwise.
+    #[test]
+    fn fixed_changes_sets_only_what_changed() {
+        let g = state();
+        let a = fixed_state(&g, vk::Format::D32_SFLOAT, true);
+        let mut out = vec![];
+        fixed_changes(None, &a, &mut out);
+        // Cull, front, bias enable, clamp, clip, depth test, op, bounds, stencil test, two faces,
+        // compare mask, blend (no bias values while bias is off; no conservative mode unless the
+        // extension is on, which a test does not set).
+        assert_eq!(out.len(), 13, "{out:?}");
+        out.clear();
+        fixed_changes(Some(&a), &a, &mut out);
+        assert!(out.is_empty());
+        let mut g2 = g.clone();
+        g2.cull_mode = 1;
+        g2.depth_bias = 4;
+        let b = fixed_state(&g2, vk::Format::D32_SFLOAT, true);
+        fixed_changes(Some(&a), &b, &mut out);
+        assert!(matches!(out[..], [FixedCmd::Cull(vk::CullModeFlags::NONE), FixedCmd::BiasEnable(true), FixedCmd::Bias(_)]), "{out:?}");
+    }
 
     #[test]
     fn spirv_scan_finds_interlock_and_sample_mask_output() {

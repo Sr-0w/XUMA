@@ -175,6 +175,12 @@ impl Dev {
             let conservative = m.has_conservative();
             let custom_border = m.has_custom_border_color();
             crate::pipejob::DEPTH_CLIP_EXT.store(m.has_depth_clip_enable(), std::sync::atomic::Ordering::Relaxed);
+            crate::pipejob::CONSERVATIVE_EXT.store(conservative, std::sync::atomic::Ordering::Relaxed);
+            // The fixed-function state per draw (docs/xuma/pipeline-compile.md). `XUMA_DYN_FIXED=0`:
+            // in the pipelines as before, for the A/B of its frame and bake times only (to go once
+            // measured).
+            let dyn_fixed = m.has_dynamic_fixed() && std::env::var("XUMA_DYN_FIXED").map_or(true, |v| v != "0");
+            crate::pipejob::DYN_FIXED.store(dyn_fixed, std::sync::atomic::Ordering::Relaxed);
             let depth_bounds = instance.get_physical_device_features(phys).depth_bounds == vk::TRUE;
             let present_queue = m.present_queue();
             let ray_query = rtcaps::RayQueryCapabilities::probe(&instance, phys, |ext| has_ext(&instance, phys, ext));

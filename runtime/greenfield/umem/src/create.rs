@@ -95,6 +95,7 @@ impl Memory {
                 let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
                 let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+                let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
                 if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
@@ -123,6 +124,10 @@ impl Memory {
                 // Border colours other than the three standard ones (heap samplers' BorderColor), as vkd3d-proton
                 // (resource.c:8505-8540, without format).
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
+                // The pipelines' fixed-function state set per draw (vkback pipestate.rs `FixedDyn`,
+                // docs/xuma/pipeline-compile.md): one pipeline per shaders and attachment formats,
+                // not one per rasterizer, depth-stencil and blend description.
+                if has(ash::ext::extended_dynamic_state3::NAME) { exts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr()); g2 = g2.push_next(&mut eds3); }
                 // Pass E (`BOXON_HW_RT=1`, off by default): hardware ray tracing. Acceleration
                 // structures (built by vkback `hwrt.rs` from the title's builder calls) and ray queries
                 // (the translator's lifted traversal loops: SPV_KHR_ray_query). Only with the switch:

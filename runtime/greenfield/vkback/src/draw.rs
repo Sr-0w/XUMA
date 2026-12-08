@@ -178,8 +178,8 @@ impl crate::VulkanBackend {
         self.census_draw();
         let built = &self.built[&id];
         let has_root_uav = built.has_root_uav;
-        let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats) =
-            (built.trs.clone(), built.pipeline, built.layout, built.rect_gs, built.vb_slots.clone(), built.vb_floats);
+        let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats, fixed) =
+            (built.trs.clone(), built.pipeline, built.layout, built.rect_gs, built.vb_slots.clone(), built.vb_floats, built.fixed.clone());
         // Rectangles (topology 17) without the geometry stage that completes them (`rect_stage`):
         // as boxon-gpu-vk's `draw` without one. Direct ones are expanded below; indexed ones are not
         // drawn (draw.rs `draw_indexed`: "indexed rectangles not drawn"); indirect ones are drawn as
@@ -355,7 +355,7 @@ impl crate::VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
+            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), fixed.as_deref(), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
             self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));

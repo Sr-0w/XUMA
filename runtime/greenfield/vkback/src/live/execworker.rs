@@ -587,7 +587,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             return;
         };
         self.census_draw(id, g);
-        let (trs, pipeline, layout, vb_slots, has_root_uav) = (&built.trs, built.pipeline, built.layout, &built.vb_slots, built.has_root_uav);
+        let (trs, pipeline, layout, vb_slots, has_root_uav, fixed) = (&built.trs, built.pipeline, built.layout, &built.vb_slots, built.has_root_uav, built.fixed.as_deref());
         self.pre_op("op: draw");
         let (words_buf, words_len) = self.push_block(Stage::Graphics, trs);
         let words = &words_buf[..words_len];
@@ -665,6 +665,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 &mut self.out.cbs[self.cur_cb_idx],
                 cb,
                 g,
+                fixed,
                 topo,
                 call_kind_mesh,
                 vp,
