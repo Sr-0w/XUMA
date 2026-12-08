@@ -50,6 +50,24 @@ XUMA's renderer CPU in vk260 (a 5 s window, 45 frames):
 | Copies of title memory | write-watched host copies of buffers, per 64 KiB, refreshed before submissions (1.1 GB) | none: umem's one physical identity (better by design) | keep ours | none |
 | GPU time | per-phase GPU timestamps (`LARP_CARD_TIMES`) | gpuprof (top pipelines) | per-phase card times in the run's line, to locate GPU cost | pass H tools (early, for measurement) |
 
+## Their history (larp City 799 commits, larp-amd 292, read 2026-12-08)
+
+Most perf commits are many small CPU fixes from contributors:
+* lock-free fast paths, buffers kept for reuse, sorted cursors;
+* each worth little alone, often behind its own opt-in switch.
+
+The structural ones, and what they mean here:
+
+| Commit (larp City) | What | For XUMA |
+|---|---|---|
+| 6308c71 | WDDM residency priorities by class | `VK_EXT_memory_priority` by class (pass A, listed above) |
+| 45ea36c | small GPU-owned copies placed in shared heaps | we place in the arena already |
+| feb3edc | mimalloc as the global allocator | the renderer thread is allocation-heavy (maps, vectors per frame): to measure (a one-line change, generic) |
+| 7e0a7f0 | `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` on translated ray queries | legal only if no structure holds procedural (AABB) geometry. The host builder knows each structure's geometry kinds, so the flag can be set while none has any (pass E, small) |
+| ecbd66e, 111bb0d | warm manifest of pipelines, cached root signatures | we have the warm-up list and `form_key` |
+| 672756a, 73c684b | copies coalesced into one copy send per submission | compare with our fill and copy path in the baseline profile |
+| d964563, 54bf91a | no empty submissions; fixed-function state deduplicated | we dedupe state (`fixed_changes`); check empty submissions in the profile |
+
 ## Not portable (title-specific or against the contracts)
 
 * Hash-chosen hand-written replacement shaders, 158 of them, among them the RT traversal: title-derived.
