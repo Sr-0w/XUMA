@@ -308,3 +308,32 @@ handled as follows:
 
 **Next in this family.** The chained pointer is then read as an address: attribute loads through
 the merged pointer. The query of whichever walk hit gives the attribute, chosen per lane.
+
+**Spill register exception (lead 2026-12-08, after the census showed spills as the wall).**
+What a walk's spill register holds after the walk is the walk's scalar stack state, not a result
+of the ray. A spill register is a VGPR the walk writes with `v_writelane`. The rule:
+* the lift gives that register its value from before the walk, in every lane
+  (`LiveOutKind::SpillEntry`, `spill_entry`);
+* the walk's results (T, hit status, barycentrics, attributes, accumulators) are classified
+  before this point and stay proven;
+* XUMA_RT_PARITY counts the lanes where the walk left something else (`SPILL_VALUES`,
+  `SPILL_DIFF`). These are reported, not counted as functional divergences.
+
+Census: 56 of 407.
+
+**Per-loop refusals, census after the exception (366 not lifted).** Counted by refusal, not by
+program:
+* 69 loops: the committed pointer is used past the walk (50 as an address, `global_load`, mostly
+  after a chained walk; 11 for an exec mask; 8 into another walk; plus image stores).
+* 63 loops: an unclassified live-out, not a spill, feeds another walk's ray inputs. Examples:
+  `v57` and `v62` through float math, the ray registers the walk transforms into object space
+  per instance and restores at the top level.
+* Live-outs observed by branches (`s_cbranch`, 46), exec masks (`s_and_saveexec`, 38; `v_cmpx`,
+  21), image loads and stores, buffer stores.
+* 16 loops: single-BVH templates (`orphan inner/unpaired`).
+* 14 loops: lane-mask joins the callback reads.
+
+**Next.**
+* Prove the restored ray registers equal their entry values. The walk ends at the top level
+  only, so this needs the walk's level as a path condition.
+* Attribute loads through a chain's merged pointer, chosen per lane by which walk hit.

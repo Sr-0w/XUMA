@@ -108,6 +108,10 @@ pub(super) enum LiveOutKind {
     DeadZero,
     /// Index into `Query::accumulators`.
     Accumulator(usize),
+    /// A register the walk spills its scalar state into ([`spill_entry`]): its value from before
+    /// the walk, in every lane (lead 2026-12-08: the walk's stack state is not reproduced;
+    /// XUMA_RT_PARITY counts the lanes where the walk left something else).
+    SpillEntry(Value),
 }
 
 /// A user-level loop-carried accumulator updated inside a non-opaque candidate
@@ -1708,6 +1712,31 @@ fn analyze_bvh32_structure(
     })
 }
 
+/// Live-out `v` of walk `cand` when it is the walk's spill register (G2 exception, lead
+/// 2026-12-08, g2-ray-queries.md): a VGPR the walk writes with `v_writelane_b32` (by lane number,
+/// whatever EXEC is) is the console compiler's storage for the walk's scalar state (its stack);
+/// what it holds after the walk is that state, not a result of the ray. The lift gives it its
+/// value from before the walk (the header join's single entry value, returned), in every lane.
+/// The walk's results (T, hit, barycentrics, attributes, accumulators) are classified before and
+/// stay proven.
+fn spill_entry(ir: &IrIndex<'_>, cand: &LoopCandidate, v: Value) -> Option<Value> {
+    let p = ir.p;
+    let reg = match (ir.def_phi.get(&v), ir.def_inst.get(&v)) {
+        (Some(&(b, pi)), _) => p.blocks[b].phis[pi].reg,
+        (_, Some(&(b, i))) => p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v)?.0,
+        _ => return None,
+    };
+    if !matches!(reg, Reg::V(_)) {
+        return None;
+    }
+    let spilled = cand.loop_blocks.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.name().starts_with("v_writelane") && i.writes.iter().any(|w| w.0 == reg)));
+    if !spilled {
+        return None;
+    }
+    let hp = p.blocks[cand.header].phis.iter().find(|ph| ph.reg == reg)?.value;
+    ir.header_phi_entry_val(hp, &cand.loop_blocks)
+}
+
 /// The values walk `cand`'s exits leave of its committed node pointer `hp` (its header join):
 /// those defined in the walk, used past it, that come back to `hp`.
 fn committed_outs(ir: &IrIndex<'_>, cand: &LoopCandidate, hp: Value) -> Vec<Value> {
@@ -1795,7 +1824,7 @@ fn finalize_candidate(
 
     // 8. Identify EVERY genuinely live-out SSA value defined in `loop_blocks` and
     //    used outside `loop_blocks`, and verify every single one is accounted for!
-    let (live_outs, accumulators, committed_inst_vals, committed_tri_vals, unproven) = classify_live_outs(
+    let (mut live_outs, accumulators, committed_inst_vals, committed_tri_vals, unproven) = classify_live_outs(
         ir,
         st,
         cand.header,
@@ -1866,7 +1895,18 @@ fn finalize_candidate(
     let konst = |v: Value| ir.const_val(v);
     let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds };
     for &v in &unproven {
-        let proof = observable_past(p, v, true, &replaced);
+        let mut proof = observable_past(p, v, true, &replaced);
+        if proof.is_err()
+            && let Some(e) = spill_entry(ir, cand, v)
+        {
+            if why_enabled() {
+                eprintln!("HWRT-SPILL {v:?}: the walk's spill register, given its value from before the walk {e:?}");
+            }
+            for lo in live_outs.iter_mut().filter(|lo| lo.0 == v) {
+                lo.1 = LiveOutKind::SpillEntry(e);
+            }
+            proof = Ok(());
+        }
         if why_enabled() {
             eprintln!("HWRT-DZ {v:?}: {proof:?}");
         }
@@ -7281,6 +7321,14 @@ impl<'a> Lower<'a> {
             }
         }
 
+        // Spill registers' values from before the walk ([`LiveOutKind::SpillEntry`]).
+        let mut spill_vals: HashMap<Value, V> = HashMap::new();
+        for &(val, kind, _) in &q.live_outs {
+            if let LiveOutKind::SpillEntry(e) = kind {
+                spill_vals.insert(val, self.i32_of(e).map_err(fail)?);
+            }
+        }
+
         // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
         //     preserving their pre-loop initial values in `merge_blk`!).
@@ -7295,11 +7343,12 @@ impl<'a> Lower<'a> {
             let active_cond = self.boolean(b_node, entry_blk).map_err(fail)?;
             // Capture pre-loop initial values for all live-outs before branching!
             let mut live_inits = Vec::with_capacity(q.live_outs.len());
-            for &(_, kind, init_phi) in &q.live_outs {
+            for &(val, kind, init_phi) in &q.live_outs {
                 let iv = match kind {
                     LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                     LiveOutKind::Accumulator(ai) => acc_inits[ai],
                     LiveOutKind::CommittedRayT => tmax_i32,
+                    LiveOutKind::SpillEntry(_) => spill_vals[&val],
                     _ => init_phi
                         .and_then(|hp| self.i32_of(hp).ok())
                         .unwrap_or(zero),
@@ -7349,7 +7398,7 @@ impl<'a> Lower<'a> {
         let mut cached_ff: Option<V> = None;
 
         let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());
-        for &(_, kind, init_phi) in &q.live_outs {
+        for &(val, kind, init_phi) in &q.live_outs {
             let v = match kind {
                 LiveOutKind::CommittedRayT => *cached_t.get_or_insert_with(|| {
                     let f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
@@ -7398,6 +7447,7 @@ impl<'a> Lower<'a> {
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
                 LiveOutKind::Accumulator(idx) => acc_phis[idx],
+                LiveOutKind::SpillEntry(_) => spill_vals[&val],
             };
             rq_live_vals.push(v);
         }

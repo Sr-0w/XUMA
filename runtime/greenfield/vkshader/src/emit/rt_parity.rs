@@ -208,6 +208,14 @@ impl<'a> Lower<'a> {
                         let set = self.s.m.cmp(d, pred::NE, x, zero);
                         self.parity_count(qidx, word::OVERFLOW, set);
                     }
+                    LiveOutKind::SpillEntry(e) => {
+                        let Ok(e) = self.i32_of(e) else { continue };
+                        let all = self.s.m.bool(true);
+                        self.parity_count(qidx, word::SPILL_VALUES, all);
+                        let d = self.cur;
+                        let differs = self.s.m.cmp(d, pred::NE, x, e);
+                        self.parity_count(qidx, word::SPILL_DIFF, differs);
+                    }
                     _ => {}
                 }
             }

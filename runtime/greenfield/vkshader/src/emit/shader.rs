@@ -192,7 +192,7 @@ pub const MATTRACK_SAMPLED_BYTES: u32 = super::lower::VKBACK_RAW_VIEWS / 8;
 /// another): the parity counts the host reports (vkback `flatviews.rs`).
 pub const RT_PARITY_AT: u32 = MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES;
 pub const RT_PARITY_ENTRIES: u32 = 4096;
-pub const RT_PARITY_WORDS: u32 = 19;
+pub const RT_PARITY_WORDS: u32 = 21;
 /// The entry of loop `query` of the program with container id `id`.
 pub const fn rt_parity_entry(id: u32, query: u32) -> u32 {
     (id.wrapping_mul(0x9E37_79B1) ^ query.wrapping_mul(0x85EB_CA6B)) % RT_PARITY_ENTRIES
@@ -233,6 +233,11 @@ pub mod rt_parity_word {
     /// read with the header, not a divergence by itself.
     pub const VERTEX_WORDS: u32 = 17;
     pub const VERTEX_DIFF: u32 = 18;
+    /// Spill register live-outs (G2 exception, lead 2026-12-08: the walk's spilled stack state is
+    /// not reproduced, the register keeps its value from before the walk): lanes compared, and
+    /// those where the walk left something else (by design, not a functional divergence).
+    pub const SPILL_VALUES: u32 = 19;
+    pub const SPILL_DIFF: u32 = 20;
 }
 
 /// `XUMA_RT_PARITY=1`: the lifted loops keep their walks and are compared with their queries.
