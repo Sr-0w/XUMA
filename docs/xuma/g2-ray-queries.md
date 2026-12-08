@@ -206,3 +206,29 @@ earlier, by their live-outs (step 4).
 Rejected alternatives:
 - a host geometry table over the title's vertex and index buffers (VIctory-AMD-4K): a second path to the same geometry, with its own decode and generation tracking;
 - a per-triangle normal table (VIctory-RTX): a copy.
+
+## Step 4 continued (2026-12-08): what the remaining bvh32 refusals are
+
+**Tried and removed: facts about the lanes that skipped a walk.** In the lanes outside a walk's
+active mask a register the walk never writes there keeps its value from before; where that value
+is a constant move those lanes ran, a compare of it has a fixed outcome there, and
+`observed_past` could split each question by activity. Built with its soundness checks (a
+write's lanes from its block's reach and guard, the constant moves checked per question,
+optimistic constant propagation through joins, compares of constants only), census 23 of 407
+before and after three versions: no refusal is of that kind. Removed (no complexity without
+effect); the census test keeps `XUMA_RT_ONLY=<name>` to look at one program, and WHY mode prints
+each unclassified live-out (`HWRT-LIVEOUT`: register, header join, entry values).
+
+**What they are (1250dc06, 36 walks).** The unclassified live-outs are not ray data. Example:
+`v28` in the first walk is the console compiler's scalar spill register: `v_writelane` /
+`v_readlane` keep the walk's scalar state (stack pointer and friends, `s10`, `s11`, `s14`) in
+lanes 12-14, and `v_mov v28, s11` / `v_mov v28, 0` use it as a stack address in the active
+lanes. After the walk, `v_mov v28, -1000.0` (the next walk's tmax) overwrites only the lanes
+then active; the others keep the walk's state, and the shading code after reads `v28` in lanes
+that become active again (`v_mul_f32` at 0x9714, `v_cmpx_ngt_f32` at 0x9720). Replacing the walk
+by a query leaves those lanes with nothing to give: a faithful lift has to give them the walk's
+final values. These are knowable (the walk ends with an empty stack, so its scalar state at the
+exit is fixed), but only by modelling the template's state registers: the next step is the
+bvh32 state roles (stack pointer, stack base, lane slots), from gpurt's RayQuery1_1 structure,
+with a proof per role that its exit value is a constant, then those constants as live-out values
+(a new `LiveOutKind`, its value checked by XUMA_RT_PARITY).

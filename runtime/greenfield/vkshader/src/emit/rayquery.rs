@@ -4746,6 +4746,14 @@ fn classify_live_outs(
         // attribute loads are known). There is no other ground: "BVH-internal scratch" or "only an
         // implicit old-destination read" are not proofs (a lane outside EXEC keeps the old value;
         // a walk register can hold a ray input: MiniVI's zeroed mutated origin).
+        if why_enabled() {
+            let reg = ir.def_phi.get(&v).map(|&(b, pi)| (b, p.blocks[b].phis[pi].reg)).or_else(|| ir.def_inst.get(&v).map(|&(b, i)| (b, p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v).map_or(Reg::Scc, |w| w.0))));
+            let entry = header_phi.and_then(|hp| ir.def_phi.get(&hp)).map(|&(b, pi)| {
+                let ph = &p.blocks[b].phis[pi];
+                ph.args.iter().enumerate().filter(|(n, _)| !loop_blocks.contains(&p.blocks[b].preds[*n])).map(|(_, &a)| (a, ir.const_val(a))).collect::<Vec<_>>()
+            });
+            eprintln!("HWRT-LIVEOUT {v:?} at {reg:?}: header phi {header_phi:?} (tmax {tmax_phi:?}, tri {:?}, inst {:?}), entry {entry:?}", tri.hit_tri_phi, tri.hit_inst_phi);
+        }
         live_outs.push((v, LiveOutKind::DeadZero, None));
         unproven.push(v);
     }
