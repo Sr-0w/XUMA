@@ -318,3 +318,17 @@ at the boat against the baseline; VRAM within the budget.
 
   Then the first slice: the big read-only title buffers (vertex, index, constant pools),
   measured with `gpuprof` at the boat.
+
+### VRAM room comes first (the lead's question, 2026-12-08)
+
+VRAM is at its limit, 13.8 of 14.0 GB, so card-side copies come after the room they need is
+taken back:
+1. **GPU-written images alias where the title shares physical pages:** 4.0 GB today (larp:
+   1,645 -> 476 MiB).
+2. **Size classes for the arena:** 2.6 GB free today but fragmented.
+3. **Title memory with no CPU access in VRAM, with no copy:** it leaves GTT, it is not added.
+4. **Only then the card-side copies,** as a bounded cache:
+   * the most-read buffers first;
+   * priority below targets;
+   * evicted at any time by pointing the binding back at the RAM page (slower, never wrong);
+   * never past the budget.
