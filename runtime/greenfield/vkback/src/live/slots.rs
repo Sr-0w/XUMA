@@ -713,7 +713,9 @@ impl Live {
                         }
                         continue;
                     }
-                    if stale_empty {
+                    // Only a slot nulled by a supersede (`stale_words`) needs the slow path's check
+                    // of its words; every other slot takes the fast path, whatever that map holds.
+                    if stale_empty || !self.stale_words.contains_key(&r.addr) {
                         if r.words[0] != frame::views::VIEW_TAG {
                             tm.kind = 2;
                             if self.be.write_not_a_view_slot(r.addr, fidx, r.words) {
