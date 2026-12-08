@@ -431,6 +431,7 @@ impl Live {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 4);
                 let fast_aside = self.be.can_fast_aside_buf();
                 self.be.stride_zeros_owed();
+                let tp = crate::tick::Tick::now();
                 let chunks = {
                     let snap = SlotPrepSnap {
                         slot_cache: self.slot_cache.snap(),
@@ -447,6 +448,7 @@ impl Live {
                     };
                     prepare_slots_parallel(&snap, slots, threads)
                 };
+                self.be.pf("live:  slot reads: prepare (parallel decode)", tp);
                 let mut all_sorted_unique = chunks.iter().all(|c| c.sorted_unique);
                 if all_sorted_unique {
                     for w in chunks.windows(2) {
@@ -457,7 +459,9 @@ impl Live {
                     }
                 }
                 if all_sorted_unique || !has_duplicates_or_deduped(slots) {
+                    let tc = crate::tick::Tick::now();
                     self.commit_prepared_chunks(slots, &chunks, seq);
+                    self.be.pf("live:  slot reads: commit (serial: caches, writes, jobs)", tc);
                     return;
                 }
             }
@@ -465,7 +469,9 @@ impl Live {
             if batch {
                 self.be.begin_aside_batch();
             }
+            let ts = crate::tick::Tick::now();
             self.slot_reads_fast_serial(slots, seq);
+            self.be.pf("live:  slot reads: serial path (duplicates or small batches)", ts);
             if batch {
                 self.be.flush_aside_batch();
             }
