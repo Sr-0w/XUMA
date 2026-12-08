@@ -655,3 +655,9 @@ copies are memcpy. The generic equivalent: the card expands the title's records 
   3. the expansion reading title records itself;
   4. naming by entry;
   5. deletion of the per-slot CPU path.
+* **Step 2's premise, measured (`vk-descprobe`, AMD 26.11.2, RX 7800 XT).** Storage, uniform
+  and texel buffer descriptors are 16 bytes. Each is exactly a fixed template XOR a field per
+  set bit of the address (bits 2-46) and of the size (bits 3-30): **0 mismatches** against
+  `vkGetDescriptorEXT` on 2,000 random (address, size) pairs per type. The card can build them
+  from 72 masks per type (a texel buffer's template per format). The same probe runs at start
+  in the renderer to decide; a refusal keeps the CPU path, said in the log.
