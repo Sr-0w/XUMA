@@ -793,6 +793,7 @@ impl VulkanBackend {
                     self.d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf))
                 };
                 *self.arena_buf_pieces.entry(piece.0).or_default() += 1;
+                self.arena_buf_bytes += piece.2;
                 let h = self.hwrt.as_mut().unwrap();
                 let heap = if which == 0 { &mut h.store } else { &mut h.heaps[0] };
                 heap.add_block(crate::dev::Buf { buf, mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut(), size: block, addr }, piece);
@@ -813,6 +814,7 @@ impl VulkanBackend {
         for (buf, p) in pieces {
             unsafe { self.d.dev.destroy_buffer(buf, None) };
             if let Some(n) = self.arena_buf_pieces.get_mut(&p.0) {
+                self.arena_buf_bytes -= p.2;
                 *n -= 1;
                 if *n == 0 {
                     self.arena_buf_pieces.remove(&p.0);

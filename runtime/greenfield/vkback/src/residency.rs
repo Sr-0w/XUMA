@@ -574,7 +574,7 @@ impl VulkanBackend {
         // E3 S0: RT heap blocks in the arena, images in place (title pages, no copy), blocks made past
         // the limit by requester.
         let rt_pieces: usize = self.arena_buf_pieces.values().sum();
-        let rt_b = rt_pieces as u64 * (crate::arena::block() / 4);
+        let rt_b = self.arena_buf_bytes;
         let (inplace, inplace_b) = (self.in_place.len(), self.in_place.values().map(|v| v.1).sum::<u64>());
         let past: Vec<String> = self.arena_past.iter().map(|(w, (n, b))| format!("{w} {n} ({} MB)", b >> 20)).collect();
         // E3 S3: blocks by class (blocks, MB free, the longest free range in MB), then the empty ones.
