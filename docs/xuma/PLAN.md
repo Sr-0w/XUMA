@@ -8,7 +8,50 @@ Passes A to G build a complete, coherent, faithful and stable architecture. Pass
 Do not optimise components that a later pass will still change. Do not chase side
 investigations unless they block the architecture or compromise its integrity.
 
-## A. Physical RAM/VRAM placement (closed for now)
+## Order now (lead, 2026-12-08)
+
+1. **Full hardware RT** (pass E, G2 pragmatic mode): every loop on ray queries (397/397), the
+   shaders' last reads of console structures gone, then the title's Xbox BVH builder off.
+2. **The official development baseline** (`baseline.md`):
+   * every built component and optimisation enabled; crashes and regressions fixed at their
+     source, never by turning a component off;
+   * measured under reproducible conditions: fps, P50/P95/P99, CPU and GPU time, RAM/VRAM,
+     synchronisations, cost per component, real bottlenecks;
+   * made the default; the obsolete paths and transition switches deleted (only diagnostic,
+     A/B and user-profile options kept);
+   * confirmed by a STRICT Native Only run with the default configuration.
+3. **Pass A reopened, before pass H** (below). Shaders and the backend are not optimised
+   massively before a possible memory-locality bottleneck is resolved.
+4. Then passes C, D, F, G and H as below.
+
+## A. Physical RAM/VRAM placement (reopened after the baseline, lead 2026-12-08)
+
+**Direction (lead, 2026-12-08).** Keeping every title page in RAM was justified by the old
+memory architecture. The ledger, generations, leases, ordered transactions and the VRAM budget
+manager now allow a placement close to a native PC game's, the Xbox memory semantics kept
+whole. This is not a memory redesign: it uses fully what was built.
+* **Placement targets:**
+  * CPU-only data in RAM;
+  * data truly shared by CPU and GPU in memory both reach;
+  * GPU-only data in VRAM;
+  * geometry, vertex and index buffers and stable streamed data directly in VRAM when their
+    use allows;
+  * no avoidable duplication, migration or copy;
+  * placement decided at allocation as far as possible.
+* **Order of work:**
+  1. **Measure first.** The cost of PCIe accesses, in particular the latency of dependent
+     reads, and the impact of pass B's direct descriptors. Identical GPU workloads with their
+     data in RAM and in VRAM, to quantify the real potential.
+  2. **Study larp-amd and larp City in depth** (memory architectures; repositories in
+     `rt-architecture-audit.md`). Take every relevant optimisation and adapt it to the ledger:
+     * no title-specific hooks, no second memory authority;
+     * their trees hold title-derived material, which is read for ideas and never copied.
+  3. **Implement only if the gain is significant.** Validate up to a new STRICT Native Only
+     baseline, then make it the default.
+* **Never again:** RAM/VRAM ping-pong, systematic reactive migrations, global
+  synchronisations, uncontrolled duplication, VRAM budget overruns.
+
+**Earlier state (closed 2026-12-07):**
 * Mechanism (`umem/src/devheap.rs`, `homes.rs`), the GPU-only PoC and the diagnostics stay in the
   tree, **off by default** (`UMEM_HOMES`, `UMEM_HOMES_POC`, `VKB_USAGE`, `BOXON_PAGE_USAGE`).
 * Known limits (details in `pass-a.md`):

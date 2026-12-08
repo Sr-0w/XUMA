@@ -1,5 +1,24 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-08 (evening, latest): full hardware RT, then the official baseline, then pass A.**
+This entry comes before the earlier ones, which stay as they were.
+* **Order** (lead, PLAN.md "Order now"): finish full hardware RT and turn the title's BVH
+  builder off; then the official development baseline (`baseline.md`: everything built
+  enabled, measured, made default, STRICT revalidation); then pass A reopened, before pass H.
+* **RT.**
+  * 397/397 loops lifted, 101 proven (e42ae79f: committed pointers merged by value, per-query
+    hit markers).
+  * Attribute loads still reading console structures: 371 -> 35.
+  * vkback makes a translation keeping software loops a rule-32 error (39281297).
+  * vk259 (builder still on): clean to the boat, 0 rule-32 errors, GPU median 111 ms, about
+    8 fps at the boat.
+  * vk260 (`BOXON_HW_RT_BUILDER=0`) running.
+* **Pass B.** vk258's crash is the title's 30 s stall watchdog during a burst of direct-mode
+  pipeline compiles (`pass-b.md`). The fix is cheaper direct-mode programs; compile cost is now
+  measured by `vk-xlcost` (`compile_ms`).
+* **RT refit.** Audit F9 fixed (474c17c2): a refit never changes a copy. Its GPU test is to run
+  on an idle GPU.
+
 **2026-12-08 (morning, latest): pipeline compilation and G2.** This entry comes before the
 pass B one below, which stays as it was.
 * **Pipeline compilation** ([pipeline-compile.md](pipeline-compile.md)). 85,845 graphics
