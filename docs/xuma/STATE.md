@@ -10,10 +10,15 @@ there need (`xlaudit.md` section 9; built and tested offline, no run yet).**
 * Static (driver code): -2.4 % instructions on 37 hot compute programs, -3.4 % on 200 random
   ones (`s_and_b32` -39 %, SGPR lane moves -9 %); a5dcdb5a -7.7 % (1.37x -> 1.27x the console),
   922e1d0e -13.7 %, 982f3ccc -21 %.
-* vkshader 383 and vkback 225 tests pass with it in the default; two new tests.
+* vkshader 383 and vkback 225 tests pass with it in the default; two new tests. The whole store
+  translates as before (25,750, the same 195 refused); pixel modules -1.35 % in bytes, compute
+  -2.72 %, none larger.
 * Needs: the A/B run (defaults against `XUMA_LOWER=117`, gpuprof at the boat), the picture, STRICT.
-* Next in the translator: selects between lane booleans (the driver makes 16-bit vector selects,
-  about 2 % of a5dcdb5a), legacy products the driver's matcher misses (about 2 %).
+* Measured and left (`xlaudit.md` section 9): mask operations instead of selects between lane
+  booleans (net +0.3 %, dropped); legacy products with a factor converted from an integer (the
+  driver's matcher misses them, 5 instructions for 1; the cheap form changes a zero's sign:
+  finding 4 first); buffer descriptors at 4 scalar instructions each in the driver (1.4 % of
+  compute code, driver-side).
 
 **2026-12-09, branch `xuma/xlaudit` (second audit of the translation chain, `xlaudit.md`; not
 merged; built and tested offline, no run yet).**

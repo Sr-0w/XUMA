@@ -398,22 +398,64 @@ on the 37; guards, branches and joins the rest (and most of a5dcdb5a's).
   and without the branch around the narrowed code, with and without CARE: the select under the
   EXEC its mask was made in, and the same mask read again after EXEC is restored, where the lanes
   that were outside must still read 0).
-* Not checked: the title's programs on the GPU (no level 2), the picture. Needs the run below.
+* The whole store (25,945 containers) translated at 117 and at 245: 25,750 translated and the
+  same 195 refused (geometry containers) on both sides; every program that changes gets a smaller
+  module, none a larger one:
 
-### Seen on the way, not done
+  | stage | programs | changed | DXIL bytes |
+  |---|---|---|---|
+  | compute | 2,734 | 1,650 | -2.72 % |
+  | pixel | 12,059 | 6,282 | -1.35 % |
+  | mesh | 8,765 | 1,011 | -0.08 % |
+  | vertex | 2,192 | 131 | -0.11 % |
 
-* **Selects between lane booleans.** The lowering writes a decision node with two non-constant
-  branches as `select i1`; the driver makes a 16-bit vector select of it (both booleans
-  materialised with `v_cndmask 0, 1`, `v_cndmask_b16`, `v_cmp_eq_u16`): a5dcdb5a has 187
-  `v_cndmask_b16`, 90 `v_and_b16`, 89 `v_cmp_eq_u16`, 73 `v_mov_b16` and about 80 materialising
-  selects (about 500 instructions, 2 %, and VGPRs). Mask logic (`and`, `xor`) would stay in SGPRs;
-  whether the driver's own passes turn it back into a select has to be tried.
-* **Legacy products the driver does not recognise.** Of a5dcdb5a's 2,763 `v_mul_legacy_f32`, about
-  225 keep a compare and a select beside a plain multiply (`v_cmp_neq_f32 .., 0` 160) where the
-  idiom of `dx9_operands` was reshaped before the driver's matcher (a factor that is itself a
-  product by a constant, in the cases read). `vk-idiomprobe` is the tool; about 2 % of the program.
-* **A mask kept through a loop.** Branch conditions inside some loops still AND a mask of the lanes
-  left in the loop (one `s_and_b32` a branch): the lanes that are done stay in the loop's blocks.
+  (9 min 44 s at 117 and 11 min 15 s at 245 on 12 threads, the second with other jobs running
+  beside it: the translation time is not compared cleanly.)
+* The layout contract holds on the 37 programs' SPIR-V (`contract_tests` with `VKB_SPIRV_DIR`).
+* Not checked: the title's programs on the GPU (no level 2), the picture, the driver's code of
+  the pixel programs (`vk-xlcost` reads compute only). Needs the run below.
+
+### Seen on the way (measured, not changed)
+
+* **Selects between lane booleans: tried, not taken.** The lowering writes a decision node with
+  two non-constant branches as `select i1`; the driver makes a 16-bit vector select of it (both
+  booleans materialised with `v_cndmask 0, 1`, then `v_cndmask_b16`, `v_cmp_eq_u16`): about 150
+  such instructions in a5dcdb5a. Written as mask operations instead (`l ^ (a & (h ^ l))`) the
+  16-bit code goes (154 -> 49) and 22 of the 37 programs shrink by 0.1-0.6 %, but a5dcdb5a grows
+  7 % (`s_xor_b32` 221 -> 1,269: the driver simplifies nested selects and not the xor form). Net
+  +0.3 % on the 37: dropped, no switch kept.
+* **Compares inside `if` regions: tried, not taken.** REGIONS closes a region at each compare of
+  a value the region wrote and opens the next under the same guard (a5dcdb5a has stretches of
+  eight consecutive `s_and_saveexec` on one mask). With such compares lowered inside the region
+  (their lane bit joined false outside) the 37 programs move by -0.04 % in sum (a5dcdb5a +0.6 %):
+  the split costs nothing measurable in the driver's code. Dropped, no switch kept.
+* **Legacy products the driver's matcher misses: the cause.** About 160 of a5dcdb5a's 2,763
+  `v_mul_legacy_f32` (30 in 2dc364df and in 940c2635) stay a multiply with two compares and two
+  selects (5 instructions for 1). In the cases read, one factor is an integer converted to float:
+  the driver's own optimiser rewrites that factor's zero test as an integer compare, and the
+  idiom of `dx9_operands` is no longer the one its matcher knows. A factor converted from an
+  integer is finite, so one select would do (`(i == 0 ? 0 : a) * float(i)`), but a zero `a` then
+  gives the sign of `a * b` where the hardware instruction gives +0: the open reference of
+  `shader-harness.md` finding 4. Left exact; about 1.4 % of a5dcdb5a waits on that answer.
+* **Buffer descriptors cost four scalar instructions each.** A constant buffer or storage buffer
+  taken from the heap is, in the driver's code, `s_lshl4_add_u32` (slot x 16 + place), `s_ashr_i32
+  .., 31` (the sum sign-extended), `s_add_u32`, `s_addc_u32` and the `s_load_b128`; an image or a
+  texel buffer of the same table is one `s_load` at a base and an immediate (the form
+  `TABLE_SLOTS` aimed at). The SPIR-V is the same shape for both (`UMin` + constant, one access
+  chain): the difference is the driver's own lowering of buffer-block descriptors. 5,433
+  sign extensions in the 200 random programs, about 16,000 instructions (1.4 %); 610 instructions
+  in a5dcdb5a. Not reachable from the translation short of reading those buffers another way.
+* **A dword of a constant buffer at a computed address** is a row load and three compare-select
+  pairs (`cbuffer_dword`: 9 instructions where the console has one `s_buffer_load_dword`): 76
+  places in the 37 programs (16 in 87bf9e3f, a twelfth of its code; 41 in a5dcdb5a), 17 in the
+  200 random ones. Small in sum.
+* **Region joins with a constant** (`v_cndmask v, x, 0, mask` after an `if`, 138 in a5dcdb5a) are
+  the driver's way of writing "zero before the branch, the value inside": one instruction either
+  way, not an excess.
+* **A mask ANDed into every branch of a stretch.** In a5dcdb5a some stretches still AND one
+  long-lived mask into each branch condition (one `s_and_b32` a branch; 292 mask ANDs are left
+  where 1,018 were). Not traced to its cause (a guess: lanes that are done but stay in a loop's
+  blocks).
 * **larp's rules by hash, read for what they say about the gap** (their texts are title-derived and
   not copied): 158 replaced shaders (f22a76fc and 6d7fe774 among ours) and per-program lowering
   rules for hosts of 32-lane waves (8dd8d739, 922e1d0e, f8f50ab8 among ours). Nothing there
@@ -421,7 +463,11 @@ on the 37; guards, branches and joins the rest (and most of a5dcdb5a's).
 * **Translation time.** `translate-dir` writes DXIL only: its 584-641 s for the store are our
   structuriser and lowering, with no dxil-spirv in them (that runs in vkback and in `vk-xlcost`).
   The 200 random programs translate and compile in 116 s at 117 and 97 s at 245 (one pass each,
-  indicative): CARE costs no translation time.
+  indicative).
+
+What is left of a5dcdb5a's expansion after CARE (22,635 against 17,890): selects (+1,200, of which
+the legacy products above and the joins), SGPR lane moves (+640), the buffer descriptors (+610),
+mask logic (+640), guard branches (+220). None is a single cause as large as the one removed.
 
 ### The run this needs
 
@@ -437,4 +483,22 @@ A translator change: the first run re-translates and re-bakes (never measure tha
   (section 7), so about -7 % there; 922e1d0e and 982f3ccc -14 % and -21 % of their code; a few
   tenths of a millisecond over the dispatch class as a whole (-2 to -3 % of compute code). Not a
   step towards 30 fps by itself: the first lever of the class stays the overlap between dispatches.
+
+## 10. Where the chain stands after this audit
+
+* **What the translation itself still costs** is known program by program: 1.27x the console's
+  instructions on a5dcdb5a after CARE, 1.25-1.37x on its family, about parity on the programs
+  larp also lists. The causes left are each 1-3 % of a heavy program (section 9) and three of
+  the five are the driver's (buffer descriptors, SGPR spills of hoisted loads, its matcher for
+  the legacy multiply). UNIFORM_READS, TABLE_SLOTS and CARE together took a5dcdb5a from 1.39x
+  to 1.27x.
+* **What it cannot cost**: the latency of a wave's path (memory waits are the console's count or
+  fewer, section 7.1), which is what a third of the dispatch time is made of. That time is spent
+  because dispatches run one after another; the translation has no lever on it.
+* **No stage of the chain loses what another could give back.** Lane booleans were the one place
+  where information the structuriser had (what the lanes that are there hold) was not used by
+  the lowering; it is now. A direct SPIR-V writer or a wave-level backend would change the
+  maintenance and translation time, not the card's code (sections 2 and 5).
+* **For the frame time** the order of levers stays: overlap between dispatches (renderer), then
+  the RT program's traversal, then this 1.27x.
 
