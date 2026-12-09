@@ -288,3 +288,57 @@ which: `an arena block past the limit for an RT heap block: 16384 KB ...; its bl
      present;
   3. at the limit the reclaimer then always has a block to give; an allocation past the limit
      stays the rule-32 error it is, and no longer happens while copies exist.
+
+### Built (2026-12-09 night; tested on the GPU, no game run yet)
+
+* `residency.rs` `evacuate(kind, min_idle, at_limit)`: the block whose every piece is a movable
+  texture copy, with the fewest bytes slots show, is emptied: idle copies evicted, shown ones
+  released (`slots_release`, `Reread`) and evicted.
+  * **At presents** (`keep_reserve`, when the device search finds no block of idle copies
+    alone): a block at least half idle, at most one every 30 presents. After the frame's last
+    lists nothing reads the released slots before the next Execute reads their records again.
+  * **At the limit** (`reclaim`, when no window of idle copies and no idle block exists): any
+    such block, before the allocation would pass the limit. The slots it releases stay null
+    until the retries that follow an Execute's slot reads; a submission made before them is the
+    rule-32 error `budget: slots released by an evacuation at the limit read null in this
+    submission` (`evacuated_check_submit`).
+* The arena's classes stay a preference: with evacuation a wall is an optimisation (fewer copies
+  to make again per evacuation), to decide on a run's `blocks of copies evacuated` counts.
+* A cascade seen in the test at the limit: the block freed for an allocation of device memory
+  (an image's own memory, a block of another class) leaves less room than a block, so the
+  copies released need a second evacuation while they are made again, during the retries; its
+  slots are read again only at the next Execute (the error above). Candidates if a run shows
+  it: the live loop repeats its retries while an evacuation released slots; or the reclaimer
+  evacuates for what the released copies need as well.
+* Default path too (`fill.rs` `defer_first_fill`): a first fill put off is forced in the next
+  refresh, named or not (section 9's finding).
+* Test: `a_block_of_copies_is_evacuated_before_an_allocation_passes_the_limit` (both paths:
+  at the limit, and at presents; no overrun, the textures read right).
+
+## 11. The first A/B (vk313 `XUMA_TEXSTREAM=0`, vk314 `=1`; against vk309)
+
+| | vk309 | vk313 (step 1) | vk314 (steps 1 and 2) |
+|---|---|---|---|
+| seconds in frames of 150 ms or more | 111.4 | 75.5 | 75.0 |
+| `be: supersede: destroy_object` | 21.66 s | 1.12 s | 0.92 s |
+| guards armed | 20.06 s, 162,883 calls | 6.66 s | 2.84 s, 663 calls |
+| derived registration | 7.47 s | 3.56 s | 0.78 s (drain) + 0.06 s |
+
+* Step 1 gave the 36 s. Step 2 moved 7 s of labels and not the slow frames: in vk314 the
+  title's own thread is the wall for 70 of the 75 s, so the renderer is no longer what those
+  frames wait for. No `noticed and not drained` error; both runs reached the boat.
+* The guard arm is 663 calls of 4.3 ms: the cost is per block protected, not per call
+  (`live_guard`); what is left of it is the guard layer's own work for about 780 new textures
+  a second.
+* **The census** (vk314): 177,483 placed textures made; the head rule ended 66,481, of them
+  65,441 at the same start with another length, 1,040 starting elsewhere in the head; 568 were
+  shown by a slot, 56,745 were behind a reported write. 15,276 ended keys were made again (21
+  within a present, 2,767 within 60, 12,488 later). On 2,773 sampled placements, 22,821
+  overlapped textures stayed (8 each).
+  * 85 % of what the rule ends is already behind a reported write: the content rule of section
+    4 ends the same textures from a fact instead of an address.
+  * Under 1 % were shown by a slot: the rule almost never takes a texture from a slot.
+  * About 8 overlapped textures stay per placement: the head rule leaves most overlaps alone;
+    they are the copies that pile up between evictions (section 10).
+  * 23 % of the ended keys come back, most of them later than 60 presents: the title streaming
+    a texture out and in again at its old place, not a ping-pong (21 within a present).

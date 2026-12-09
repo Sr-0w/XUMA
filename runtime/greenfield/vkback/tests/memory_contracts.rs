@@ -2184,6 +2184,156 @@ fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
     assert!(after.reclaimed.1 > before.reclaimed.1, "P1-11: nothing was evicted although {} MiB of copies were made within {} MiB: the limit did not bind (the test shows nothing)", textures as u64 * TEX_BYTES >> 20, 12);
 }
 
+/// docs/xuma/streaming.md section 10 (vk312): the card at its limit with two blocks of texture
+/// copies in which every other copy is shown by a slot. A texture twice a copy's size then needs
+/// a contiguous range no window of idle copies gives, and no block is idle copies alone: until
+/// 2026-12-09 the allocation passed the limit (rule 32). A block of copies is emptied whole
+/// instead: its idle copies evicted, the ones slots show released and made again when their
+/// records are read again. No overrun, the large texture reads right, and so does every texture
+/// the slots show at the next Execute.
+/// The copies made again are objects' textures made at a slot write with this present's refresh
+/// budget spent: their first fill is owed ahead of the lists all the same (a texture a slot
+/// shows is never left unfilled behind it), with the per-texture path and with the stream's.
+#[test]
+fn a_block_of_copies_is_evacuated_before_an_allocation_passes_the_limit() {
+    for level in [0u32, 1] {
+        let mut r = live_rig();
+        r.be().set_texstream(level);
+        const SIDE_B: u32 = 256;
+        const SMALL: u64 = (SIDE_B * SIDE_B * 4) as u64 * 2;
+        const LARGE: u64 = (SIDE_B * SIDE_B * 4) as u64 * 4;
+        const N: usize = 16;
+        let pages = (N as u64 * SMALL + LARGE) / PAGE;
+        let w = window_low(256 * MIB);
+        let mut title = Title::new(&r.mem, pages + 1);
+        let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+        let at = |n: usize| tex0 + n * SMALL as usize;
+        let tag = |n: usize| 0x3300_0000u32 + ((n as u32) << 16);
+        for p in 0..pages {
+            title.map(tex0 + (p * PAGE) as usize, p);
+        }
+        for n in 0..N {
+            fill_words(at(n), (SMALL / 4) as usize, tag(n));
+        }
+        fill_words(at(N), (LARGE / 4) as usize, tag(N));
+        title.map(out, pages);
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        r.view_heap(heap);
+        let slot = |i: u32| heap + i as usize * 32;
+        let id = |n: usize| 0x7000 + n as u64;
+        let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+        let outp = out as u64;
+        // One texture made and read: the renderer holds what it holds without the copies.
+        r.texture_sized(id(0), at(0), SIDE_B, 2);
+        let v = r.execute_with_slots(&[(slot(0), id(0))], |be| {
+            assert!(be.probe_slot(0, outp), "the slot probe was not recorded");
+        });
+        r.wait(v);
+        // The other fifteen, each shown at its slot: two blocks of copies.
+        let mut shown = vec![(slot(0), id(0))];
+        for n in 1..N {
+            r.texture_sized(id(n), at(n), SIDE_B, 2);
+            shown.push((slot(n as u32), id(n)));
+        }
+        let v = r.execute_with_slots(&shown, |_| {});
+        r.wait(v);
+        // Every other slot shows texture 0 instead: the odd textures are idle, between shown ones.
+        let odd: Vec<(usize, u64)> = (1..N).step_by(2).map(|n| (slot(n as u32), id(0))).collect();
+        let v = r.execute_with_slots(&odd, |_| {});
+        r.wait(v);
+        // The limit: what is held once the spare blocks went back. With presents at the limit
+        // (level 1) the reserve evacuates a block ahead of the allocation; without (level 0) the
+        // reclaimer does at the allocation.
+        books.set_cap(Kind::Vram, Some(books.held_on(Kind::Vram)));
+        if level == 0 {
+            // (The arena's maker may still hand over a block asked for ahead.)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            r.be().arena_give_back_empty();
+        } else {
+            r.present();
+            r.present();
+        }
+        let limit = books.held_on(Kind::Vram);
+        books.set_cap(Kind::Vram, Some(limit));
+        let before = books.report();
+        let counts = r.be().reclaim_report();
+        // An Execute as the live loop makes it: the slots written, then the records of the slots
+        // released meanwhile read again (`Live::retry_slot_reads`: here, what each slot shows).
+        let mut showing: std::collections::HashMap<usize, u64> = (0..N).map(|n| (slot(n as u32), if n % 2 == 0 { id(n) } else { id(0) })).collect();
+        let mut execute = |r: &mut Rig, slots: &[(usize, u64)], record: &dyn Fn(&mut VulkanBackend)| {
+            let seq = r.event();
+            let be = r.be();
+            be.derived_reach();
+            be.index_slots_begin();
+            let write = |be: &mut VulkanBackend, addr: usize, texture: u64, pass: u32| {
+                let view = frame::views::View::Shader { resource: texture, desc: Some(SRV_2D) };
+                be.write_view(&frame::backend::SlotView { addr: addr as u64, words: [seq as u32, texture as u32, pass], resolved: frame::views::Resolved::View(view) });
+            };
+            for &(addr, texture) in slots {
+                showing.insert(addr, texture);
+                write(be, addr, texture, 1);
+            }
+            for addr in be.retry_slots_now() {
+                if let Some(&texture) = showing.get(&(addr as usize)) {
+                    write(be, addr as usize, texture, 2);
+                }
+            }
+            be.index_slots_end();
+            be.refresh_dirty();
+            be.begin_list(LIST, ALLOCATOR, 0);
+            record(be);
+            be.end_list(LIST);
+            be.submit(QUEUE, &[LIST]);
+            be.submitted_serial()
+        };
+        let (errors, said) = (umem::loud::total(), umem::loud::count("budget: slots released by an evacuation at the limit read null in this submission (their records are read again at the next Execute)"));
+        // The large texture, shown at slot 20 and read.
+        r.texture_sized(id(N), at(N), SIDE_B, 4);
+        let v = execute(&mut r, &[(slot(20), id(N))], &|be| {
+            be.probe_slot(20, outp);
+        });
+        r.wait(v);
+        let large = unsafe { (rd(out), rd(out + 4)) };
+        // The next Execute reads the records of the even slots again (the live loop's retries do;
+        // here the test writes them), with the refresh budget of the present spent.
+        r.be().refresh_budget_spent();
+        let even: Vec<(usize, u64)> = (0..N).step_by(2).map(|n| (slot(n as u32), id(n))).collect();
+        let v = execute(&mut r, &even, &|be| {
+            for n in (0..N).step_by(2) {
+                be.probe_slot(n as u32, outp + 8 + n as u64 * 4);
+            }
+        });
+        r.wait(v);
+        // (At the limit, level 0, the block freed went to the large texture's own memory: making
+        // the released copies again evacuates a second block during the retries, whose slots are
+        // read again only at the next Execute. That is the error the reclaimer says then; the
+        // present's evacuation, level 1, is what keeps a run out of this case.)
+        const NULL_AT_SUBMIT: &str = "budget: slots released by an evacuation at the limit read null in this submission (their records are read again at the next Execute)";
+        let errors = umem::loud::total() - errors - if level == 0 { umem::loud::count(NULL_AT_SUBMIT) - said } else { 0 };
+        let mut wrong = vec![];
+        for n in (0..N).step_by(2) {
+            let got = unsafe { (rd(out + 8 + n * 4), rd(out + 12 + n * 4)) };
+            if got != (tag(n), PROBE_RAN) {
+                wrong.push(format!("slot {n}: read {:#x} (mark {:#x}), its texture is {:#x}", got.0, got.1, tag(n)));
+            }
+        }
+        let after = books.report();
+        let held = books.held_on(Kind::Vram);
+        let reclaim = r.be().reclaim_report();
+        books.set_cap(Kind::Vram, None);
+        title.end();
+        r.end();
+        println!("level {level}:\n{counts}\n{reclaim}");
+        assert_eq!(large, (tag(N), PROBE_RAN), "level {level}: the large texture does not read right");
+        assert_eq!(after.overruns, before.overruns, "level {level}: the allocation passed the memory limit although a block of copies could be emptied\n{reclaim}");
+        assert!(held <= limit, "level {level}: VRAM held {held} past the limit {limit}");
+        let not = if level == 0 { "blocks of copies evacuated 0 at the limit" } else { ", 0 at presents" };
+        assert!(!reclaim.contains(not), "level {level}: no block was evacuated where expected (the test shows nothing): {reclaim}");
+        assert!(wrong.is_empty(), "level {level}: a texture a slot shows does not read right after the evacuation:\n  {}", wrong.join("\n  "));
+        assert_eq!(errors, 0, "level {level}: rule-32 errors under the limit: {:?}\n{reclaim}", umem::loud::summary());
+    }
+}
+
 /// Audit C3 (performance-architecture-audit.md): with the card at its limit the reserve is short
 /// at every present. The search for copies to evict (every image no slot names, every block) runs
 /// when a copy may have become evictable since a search that took all there was, not at every

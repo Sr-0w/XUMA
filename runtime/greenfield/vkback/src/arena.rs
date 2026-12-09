@@ -699,6 +699,8 @@ impl crate::VulkanBackend {
             self.retry_slots.extend(due);
         }
         let retry = std::mem::take(&mut self.retry_slots);
+        // (Whatever an evacuation at the limit released is read again now.)
+        self.reclaimed.released_open = 0;
         self.count_remade(crate::remade::Why::Retry, retry.len());
         crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::RetrySlots, retry.len() as u64);
         retry

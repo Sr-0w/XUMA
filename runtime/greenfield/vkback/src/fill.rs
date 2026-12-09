@@ -145,6 +145,11 @@ impl VulkanBackend {
         }
         self.tex_key_put(id, (k, GPU_UNFILLED));
         self.texw.dirty.insert(id);
+        // Its first fill is the next refresh's, whoever names it (C8.4: owed ahead of the lists
+        // that follow the slot write that made it). The refresh takes a never-filled texture
+        // first only if a slot names it, and the slot write names an object's texture only once
+        // it is filled (`evictable`): put off, such a texture waited unfilled behind its own slot.
+        self.texw.forced.insert(id);
     }
 
     /// Fills the image from the replayer's texture contents (host.bin or detiled title memory),

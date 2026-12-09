@@ -141,6 +141,7 @@ impl VulkanBackend {
     /// Rule 32 at a submission: a texture noticed and not drained would be shown by this
     /// submission's slots with no fill ordered ahead of it.
     pub(crate) fn stream_check_submit(&mut self) {
+        self.evacuated_check_submit();
         let waiting = self.stream.noticed.iter().filter(|&&(id, _)| self.images.contains_key(&id) && self.naming.contains_key(&id)).count();
         if waiting != 0 {
             let first = self.stream.noticed.iter().find(|&&(id, _)| self.images.contains_key(&id) && self.naming.contains_key(&id)).map_or(0, |n| n.0);
@@ -151,6 +152,28 @@ impl VulkanBackend {
     /// The stats line of the stream (None with the per-texture path).
     pub(crate) fn stream_line(&self) -> Option<String> {
         (self.stream.level != 0).then(|| self.stream_report())
+    }
+
+    /// For tests: this present's refresh budget is spent (first fills named by index slots are
+    /// then put off to the refresh, `upload`).
+    #[doc(hidden)]
+    pub fn refresh_budget_spent(&mut self) {
+        self.texw.refresh_record(self.frame_no, u64::MAX / 4, 0);
+    }
+
+    /// For tests: the arena's empty blocks go back to the device now (as the reclaimer's first
+    /// step does at the limit).
+    #[doc(hidden)]
+    pub fn arena_give_back_empty(&mut self) -> usize {
+        self.arena.take_made();
+        self.arena.reclaim_empty(&self.d.dev, false)
+    }
+
+    /// For tests: the slots to read again at this Execute, as the live loop takes them after an
+    /// Execute's slot reads (`Live::retry_slot_reads`).
+    #[doc(hidden)]
+    pub fn retry_slots_now(&mut self) -> Vec<u64> {
+        self.take_retry_slots()
     }
 
     /// The stream's counts since the start.
