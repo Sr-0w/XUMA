@@ -146,40 +146,6 @@ fn title_views_are_in_the_ledger_exactly_while_they_are_in_the_book() {
     assert!(bad.is_empty(), "the book and the ledger apart at a publication step:\n{}", bad.join("\n"));
 }
 
-/// A split view whose host view goes whole (`title_keeps`): the parts the title keeps stay in the
-/// ledger through the unview, a page the title freed while it is still shown there included (it
-/// would leave the ledger with its last view: audit step 5, D1), and are the same pages, without
-/// a transition, once they are mapped again.
-#[test]
-fn the_parts_a_title_keeps_stay_in_the_ledger_while_their_view_is_made_again() {
-    let h = harness(small_cfg());
-    let (pool, section) = title_pool(&h, 16, 4 * MIB);
-    let page = |i: u64| Backing::Section(section, i);
-    let a = window_low(16 * MIB);
-    let at = |i: u64| a + (i * PG) as usize;
-    h.mem.pool_view_gpu_only(pool, 0, 3 * PG, at(0), None).unwrap();
-    // The title frees the first page while this view still shows it.
-    let number = ledger::lock().number_of(page(0)).unwrap();
-    assert!(ledger::lock().free(&[number]).unwrap().is_empty());
-    let kept = (generation(page(0)), generation(page(2)));
-    // The middle page is cut out: the host takes the whole view away and maps the rest again.
-    h.mem.title_keeps(at(0), PG);
-    h.mem.title_keeps(at(2), PG);
-    h.mem.unview(at(0), 3 * PG).unwrap();
-    assert_eq!([shown(at(0)), shown(at(1)), shown(at(2))], [Some(page(0)), None, Some(page(2))], "between the unview and the views made again");
-    assert!(h.mem.backing_of(at(0)).is_none(), "the book still maps a part in transit");
-    assert!(ledger::lock().take_released().is_empty(), "the freed page left the ledger with the view in transit");
-    h.mem.pool_view_gpu_only(pool, 0, PG, at(0), None).unwrap();
-    h.mem.pool_view_gpu_only(pool, 2 * PG, PG, at(2), None).unwrap();
-    assert_eq!([shown(at(0)), shown(at(2))], [Some(page(0)), Some(page(2))]);
-    assert_eq!((generation(page(0)), generation(page(2))), kept, "the kept pages saw a transition");
-    // Mapped again: an unview is an unview again, and the freed page goes with its last view.
-    h.mem.unview(at(0), PG).unwrap();
-    assert_eq!(shown(at(0)), None);
-    assert_eq!(ledger::lock().take_released(), vec![page(0)]);
-    h.mem.destroy_pool(pool).unwrap();
-}
-
 /// `Memory::in_place`: the device memory of the pages an address showed at the owner's position,
 /// from the book and the ledger together. A hole or a range over two mappings is not in place; a
 /// page the title maps after the owner's event is pending until the owner reaches it; a page of

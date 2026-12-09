@@ -470,6 +470,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vkback-bridge"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "umem",
+ "vkback",
+ "windows-sys",
+]
+
+[[package]]
 name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

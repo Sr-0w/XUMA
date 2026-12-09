@@ -68,7 +68,6 @@ struct BorderlessState {
     ex_style: u32,
     was_visible: bool,
     was_maximized: bool,
-    restore_guard: Option<(RECT, std::time::Instant, i32, i32)>,
 }
 
 static TITLE_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -356,26 +355,19 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
                     let has_rect = state.placement.showCmd != wm::SW_SHOWMAXIMIZED as u32
                         && r.right > r.left
                         && r.bottom > r.top;
-                    if super::vk_hle::xmem::on_wine() {
-                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                        let mut mi = MONITORINFO {
-                            cbSize: size_of::<MONITORINFO>() as u32,
-                            ..std::mem::zeroed()
-                        };
-                        let (mon_w, mon_h) = if GetMonitorInfoW(mon, &mut mi) != 0 {
-                            (
-                                mi.rcMonitor.right - mi.rcMonitor.left,
-                                mi.rcMonitor.bottom - mi.rcMonitor.top,
-                            )
-                        } else {
-                            (
-                                wm::GetSystemMetrics(wm::SM_CXSCREEN),
-                                wm::GetSystemMetrics(wm::SM_CYSCREEN),
-                            )
-                        };
-                        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, state.style as i32);
-                        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, state.ex_style as i32);
-                        wm::SetWindowPlacement(hwnd, &state.placement);
+                    wm::SetWindowLongW(hwnd, wm::GWL_STYLE, state.style as i32);
+                    wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, state.ex_style as i32);
+                    if has_rect {
+                        wm::SetWindowPos(
+                            hwnd,
+                            std::ptr::null_mut(),
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED,
+                        );
+                    } else {
                         wm::SetWindowPos(
                             hwnd,
                             std::ptr::null_mut(),
@@ -387,73 +379,8 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
                                 | wm::SWP_NOSIZE
                                 | wm::SWP_NOZORDER
                                 | wm::SWP_NOOWNERZORDER
-                                | wm::SWP_HIDEWINDOW,
+                                | wm::SWP_FRAMECHANGED,
                         );
-                        if has_rect {
-                            wm::SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                r.left,
-                                r.top,
-                                r.right - r.left,
-                                r.bottom - r.top,
-                                wm::SWP_NOZORDER
-                                    | wm::SWP_NOOWNERZORDER
-                                    | wm::SWP_SHOWWINDOW
-                                    | wm::SWP_FRAMECHANGED,
-                            );
-                            state.restore_guard = Some((
-                                r,
-                                std::time::Instant::now() + Duration::from_millis(750),
-                                mon_w,
-                                mon_h,
-                            ));
-                        } else {
-                            wm::SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                0,
-                                0,
-                                0,
-                                0,
-                                wm::SWP_NOMOVE
-                                    | wm::SWP_NOSIZE
-                                    | wm::SWP_NOZORDER
-                                    | wm::SWP_NOOWNERZORDER
-                                    | wm::SWP_SHOWWINDOW
-                                    | wm::SWP_FRAMECHANGED,
-                            );
-                            state.restore_guard = None;
-                        }
-                    } else {
-                        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, state.style as i32);
-                        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, state.ex_style as i32);
-                        if has_rect {
-                            wm::SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                r.left,
-                                r.top,
-                                r.right - r.left,
-                                r.bottom - r.top,
-                                wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED,
-                            );
-                        } else {
-                            wm::SetWindowPos(
-                                hwnd,
-                                std::ptr::null_mut(),
-                                0,
-                                0,
-                                0,
-                                0,
-                                wm::SWP_NOMOVE
-                                    | wm::SWP_NOSIZE
-                                    | wm::SWP_NOZORDER
-                                    | wm::SWP_NOOWNERZORDER
-                                    | wm::SWP_FRAMECHANGED,
-                            );
-                        }
-                        state.restore_guard = None;
                     }
                 }
             }
@@ -515,40 +442,15 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
                     | wm::SWP_NOACTIVATE,
             )
         };
-        if was_visible && super::vk_hle::xmem::on_wine() {
-            wm::SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                wm::SWP_NOMOVE
-                    | wm::SWP_NOSIZE
-                    | wm::SWP_NOZORDER
-                    | wm::SWP_NOOWNERZORDER
-                    | wm::SWP_HIDEWINDOW,
-            );
-            wm::SetWindowPos(
-                hwnd,
-                insert_after,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                swp_flags | wm::SWP_SHOWWINDOW,
-            );
-        } else {
-            wm::SetWindowPos(
-                hwnd,
-                insert_after,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                swp_flags,
-            );
-        }
+        wm::SetWindowPos(
+            hwnd,
+            insert_after,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            swp_flags,
+        );
         (style, ex_style, was_visible, was_maximized)
     };
     *guard = Some(BorderlessState {
@@ -559,7 +461,6 @@ fn toggle_title_borderless(hwnd: HWND) -> bool {
         ex_style,
         was_visible,
         was_maximized,
-        restore_guard: None,
     });
     boxon_core::live_config::set_borderless_state(true);
     true
@@ -790,34 +691,6 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    if message == wm::WM_ENTERSIZEMOVE
-        && let Ok(mut guard) = TITLE_FULLSCREEN.try_lock()
-        && let Some(state) = guard.as_mut()
-        && state.hwnd == hwnd as usize
-    {
-        state.restore_guard = None;
-    }
-    if message == wm::WM_WINDOWPOSCHANGING
-        && lparam != 0
-        && let Ok(mut guard) = TITLE_FULLSCREEN.try_lock()
-        && let Some(state) = guard.as_mut()
-        && state.hwnd == hwnd as usize
-        && !state.active
-        && let Some((r, deadline, mon_w, mon_h)) = state.restore_guard
-    {
-        if std::time::Instant::now() <= deadline {
-            // SAFETY: `lparam` points to a valid `WINDOWPOS` for `WM_WINDOWPOSCHANGING`.
-            let wp = unsafe { &mut *(lparam as *mut wm::WINDOWPOS) };
-            if (wp.flags & wm::SWP_NOSIZE) == 0 && (wp.cx >= mon_w || wp.cy >= mon_h) {
-                wp.x = r.left;
-                wp.y = r.top;
-                wp.cx = r.right - r.left;
-                wp.cy = r.bottom - r.top;
-            }
-        } else {
-            state.restore_guard = None;
-        }
-    }
     // Alt+Enter and F11 toggle borderless fullscreen on top-level title windows only.
     if is_top_level_hwnd(hwnd) && crate::is_fullscreen_hotkey(message, wparam, lparam) {
         TITLE_WINDOW.store(hwnd as usize, Ordering::Release);
@@ -943,7 +816,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    boxon_gpu_vk::unixgate::close();
+    boxon_gpu_vk::bridge::close();
 
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

@@ -4,7 +4,7 @@
 //! the queue before it and before the work after it ("order CopyPageMappingsBatchX behind a queue's
 //! timeline"): the batch is read at the call
 //! (the title's arrays may be reused at once) and mapped when the queue gets there. Here the queue is
-//! vkback's live renderer: the call is recorded and registered with vkback-unix (`vklive::remap`),
+//! vkback's live renderer: the call is recorded and registered with vkback (`vklive::remap`),
 //! the renderer releases it at its queue position (vkback maporder.rs, live.rs `remap_reached`) and
 //! waits, and this module's remapper thread maps it. Earlier D3D12-path races (a remap under a running
 //! submission faulted it, or GPU writes landed before a remap) are handled by vkback's umem binds:
@@ -107,7 +107,7 @@ pub(crate) fn pending_over(at: u64, len: u64) -> Option<u64> {
 }
 
 /// The call was recorded as event `seq`, under the event buffer's lock (`record_queue_call_then`):
-/// registers it with vkback-unix. None: deferred (kept here, mapped once released); the ops: the
+/// registers it with vkback. None: deferred (kept here, mapped once released); the ops: the
 /// caller maps them now (no renderer to release them). The legacy immediate call-time path
 /// is gone: it applied every remap ahead of its queue position (learnings map-order.md).
 pub(crate) fn registered(seq: u64, pool: u64, ops: Vec<PageOp>, dests: &[(u64, u64)], ids: Option<u64>) -> Option<Vec<PageOp>> {
@@ -115,7 +115,7 @@ pub(crate) fn registered(seq: u64, pool: u64, ops: Vec<PageOp>, dests: &[(u64, u
     if let Some(ids) = ids {
         SOURCE_IDS.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, ids);
     }
-    // Into PENDING before the unix side can release it (the renderer sees the event only after this
+    // Into PENDING before vkback can release it (the renderer sees the event only after this
     // call returns: we are under the event buffer's lock).
     PENDING.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, (pool, ops));
     PENDING_DESTS.lock().unwrap_or_else(|p| p.into_inner()).insert(seq, dests.to_vec());
@@ -142,7 +142,7 @@ fn start_remapper() {
             let mut done = 0;
             loop {
                 let Some(n) = crate::vklive::remaps_released(&mut out, 50, done) else {
-                    tracing::warn!("vkback live: the remapper has no unix side; it stops");
+                    tracing::warn!("vkback live: no answer from the remapper wait (process ending or renderer stopped); the remapper stops");
                     return;
                 };
                 for &seq in &out[..n] {

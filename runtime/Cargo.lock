@@ -1057,7 +1057,6 @@ name = "vkback-bridge"
 version = "0.1.0"
 dependencies = [
  "ash",
- "libc",
  "umem",
  "vkback",
  "windows-sys",

@@ -1,10 +1,7 @@
-//! The Linux (unix) side of the Wine unix library: umem plus its own Vulkan device,
-//! living in the Wine process, and vkback rendering the title's GPU calls live on that same
-//! device (`OP_LIVE_EVENTS`, a renderer thread; see `vkback::live`). A superset of umem-unix:
-//! `BOXON_UMEM_SO` may name this library instead. Loaded by the PE side through
-//! `NtQueryVirtualMemory(MemoryWineLoadUnixLibByName)`; Wine looks up the exported table
-//! `__wine_unix_call_funcs` and the PE side calls entries through
-//! `__wine_unix_call_dispatcher(handle, code, args)`. An entry is `NTSTATUS (*)(void *args)`.
+//! The in-process bridge between the runtime (boxon-gpu-vk, boxon-hle) and umem + vkback:
+//! umem with its own Vulkan device, and vkback rendering the title's GPU calls live on that same
+//! device (`OP_LIVE_EVENTS`, a renderer thread; see `vkback::live`). Callers reach it through
+//! [`dispatch`] with a call code and a [`Call`] block ([`codes`]: one definition for both sides).
 //! All entries are thread safe and do not care which thread calls them.
 use ash::vk;
 use std::collections::HashMap;
@@ -12,7 +9,8 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use umem::{Block, Config, Error, Kind, Memory, Pool, Prot};
 
-include!("../../codes.rs");
+pub mod codes;
+use codes::*;
 
 pub type Entry = extern "C" fn(*mut c_void) -> i32;
 
@@ -53,7 +51,7 @@ pub fn memory() -> Option<&'static Memory> {
     mem()
 }
 
-/// Run `f` with the call block; unwinding must not cross into Wine.
+/// Run `f` with the call block; unwinding must not cross the `extern "C"` entry.
 fn entry(args: *mut c_void, f: impl FnOnce(&mut Call, &'static Memory) -> i64) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mem() {
@@ -70,74 +68,6 @@ fn blocks() -> std::sync::MutexGuard<'static, Option<HashMap<u64, Block>>> {
     g
 }
 
-extern "C" fn hello(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    {
-        c.o[0] = unsafe { libc::getpid() } as u64;
-        c.o[1] = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-        c.o[0] = unsafe { GetCurrentProcessId() } as u64;
-        c.o[1] = unsafe { GetCurrentThreadId() } as u64;
-    }
-    c.ret = 0;
-    0
-}
-
-extern "C" fn create_bo(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    unsafe {
-        static DRI: OnceLock<i32> = OnceLock::new();
-        let dri = *DRI.get_or_init(|| libc::open(c"/dev/dri/renderD128".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC));
-        if dri < 0 { c.ret = -(*libc::__errno_location() as i64); return 0; }
-        let mut create: [u64; 4] = [c.a[1], 4096, c.a[0], if c.a[0] == 4 { 1 } else { 0 }];
-        let mut r = libc::ioctl(dri, 0xC020_6440u32 as libc::c_ulong as _, create.as_mut_ptr()) as i64;
-        if r == 0 {
-            let mut prime: [u32; 3] = [create[0] as u32, 0x80002, 0xffff_ffff];
-            r = libc::ioctl(dri, 0xC00C_642Du32 as libc::c_ulong as _, prime.as_mut_ptr()) as i64;
-            if r == 0 { r = prime[2] as i32 as i64; }
-        }
-        c.ret = r;
-    }
-    #[cfg(windows)]
-    {
-        c.ret = -38;
-    }
-    0
-}
-
-extern "C" fn map_fd(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    unsafe {
-        let p = libc::mmap(c.a[3] as *mut c_void, c.a[2] as usize, libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED, c.a[0] as i32, c.a[1] as libc::off_t);
-        c.ret = if p == libc::MAP_FAILED { -(*libc::__errno_location() as i64) } else { p as i64 };
-    }
-    #[cfg(windows)]
-    {
-        c.ret = -38;
-    }
-    0
-}
-
-extern "C" fn close_fd(args: *mut c_void) -> i32 {
-    let c = unsafe { &mut *(args as *mut Call) };
-    #[cfg(unix)]
-    {
-        c.ret = unsafe { libc::close(c.a[0] as i32) } as i64;
-    }
-    #[cfg(windows)]
-    {
-        c.ret = -38;
-    }
-    0
-}
-
 extern "C" fn init(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     let _g = INIT.lock().unwrap_or_else(|p| p.into_inner());
@@ -145,14 +75,6 @@ extern "C" fn init(args: *mut c_void) -> i32 {
         c.o[0] = m.device_bias();
         c.ret = 0;
         return 0;
-    }
-    // VKB_PTRACE_ANY=1: any process of this user may attach (yama ptrace_scope 1 allows only
-    // ancestors), so eu-stack/gdb can sample native stacks and read memory of a running title.
-    #[cfg(unix)]
-    if std::env::var_os("VKB_PTRACE_ANY").is_some() {
-        unsafe { libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0) };
-        // perf (`perf record -t <tid>`) needs the process dumpable: ptrace's read check.
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
     }
     let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
@@ -224,10 +146,6 @@ extern "C" fn unview(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
         if c.a[2] & UNVIEW_FAILED_REMAP != 0 {
             umem::timeline::left_by_failed_remap(c.a[0], c.a[1]);
-            return 0;
-        }
-        if c.a[2] & UNVIEW_KEEPS != 0 {
-            m.title_keeps(c.a[0] as usize, c.a[1]);
             return 0;
         }
         m.unview(c.a[0] as usize, c.a[1]).map_or_else(fail, |_| 0)
@@ -393,8 +311,8 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
     0
 }
 
-const FUNCS: [Entry; LIVE_OP_COUNT] = [
-    hello, create_bo, map_fd, close_fd, init, commit, commit_attr, view, unview, decommit, protect,
+const FUNCS: [Entry; OP_COUNT] = [
+    init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
     budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync, live_arm, c0_check,
 ];
@@ -403,9 +321,6 @@ extern "C" fn c0_check(args: *mut c_void) -> i32 {
     entry(args, |c, m| { c.ret = m.c0_check_sample(c.a[0] as usize) as i64; 0 })
 }
 
-pub const fn funcs_ptr() -> &'static [Entry; LIVE_OP_COUNT] {
-    &FUNCS
-}
 
 pub fn dispatch(op: u32, call: *mut Call) -> i32 {
     if call.is_null() {
@@ -463,12 +378,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     };
     umem::set_warn_sink(Box::new(|s: &str| log_line(s)));
     vkback::hotkey::set_sink(Box::new(|s: &str| log_line(s)));
-    let dir = env_path("VKB_LIVE_DIR", {
-        #[cfg(unix)]
-        { std::path::PathBuf::from("/tmp/vkback-live") }
-        #[cfg(windows)]
-        { std::env::temp_dir().join("vkback-live") }
-    });
+    let dir = env_path("VKB_LIVE_DIR", std::env::temp_dir().join("vkback-live"));
     let _ = std::fs::create_dir_all(&dir);
     // The translations live in the shader store (vkback shaderdb.rs: one SQLite file per translator
     // key, `<store>/db/`), read and written there directly: the run folder holds no shader cache
@@ -710,7 +620,7 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
     0
 }
 
-/// The PE remapper's wait for released page-mapping copies (`OP_LIVE_REMAPS`).
+/// The caller's remapper wait for released page-mapping copies (`OP_LIVE_REMAPS`).
 extern "C" fn live_remaps(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     if STOPPED.load(Relaxed) {
@@ -729,7 +639,7 @@ fn fill_overlay_outputs(c: &mut Call) {
     c.o[3] = upscaler;
 }
 
-/// A hotkey went down on the PE side (`vkback::hotkey`): only counts a request, never waits.
+/// A hotkey went down in the HLE (`vkback::hotkey`): only counts a request, never waits.
 extern "C" fn live_hotkey(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     vkback::hotkey::key(c.a[0] as u32);
@@ -747,11 +657,11 @@ extern "C" fn live_sync(args: *mut c_void) -> i32 {
     0
 }
 
-/// The PE side's entry for guard requests taken at once (`OP_LIVE_ARM`; one process only).
+/// boxon-gpu-vk's entry for guard requests taken at once (`OP_LIVE_ARM`).
 extern "C" fn live_arm(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     if c.a[0] != 0 {
-        // SAFETY: the PE side passes the address of a function of that type, in this process.
+        // SAFETY: boxon-gpu-vk passes the address of a function of that type, in this process.
         vkback::texwatch::set_arm_now(unsafe { std::mem::transmute::<usize, extern "C" fn(*const u64, usize)>(c.a[0] as usize) });
     }
     c.ret = 0;
@@ -776,14 +686,10 @@ extern "C" fn live_overlay(args: *mut c_void) -> i32 {
     0
 }
 
-/// The PE side's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
+/// boxon-gpu-vk's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
 extern "C" fn live_frame(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
-    // The Linux id of the title's presenting thread (this call runs on it): frames.py reads that
-    // thread's CPU time from sched.txt.
-    #[cfg(unix)]
-    let tid = unsafe { libc::gettid() } as u64;
-    #[cfg(windows)]
+    // The id of the title's presenting thread (this call runs on it).
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
     vkback::frec::pe_frame(c.a[0], [c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], tid]);
     c.ret = 0;
@@ -793,11 +699,8 @@ extern "C" fn live_frame(args: *mut c_void) -> i32 {
 /// The title's window, to present into (`vkback::present`).
 extern "C" fn live_window(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
-    log_line(&format!("vkback live: the title's window {:#x} is X window {:#x} (client {}x{})", c.a[1], c.a[0], c.a[2], c.a[3]));
-    #[cfg(unix)]
+    log_line(&format!("vkback live: the title's window {:#x} (client {}x{})", c.a[0], c.a[1], c.a[2]));
     vkback::present::set_game_window(c.a[0]);
-    #[cfg(windows)]
-    vkback::present::set_game_window(c.a[1]);
     c.ret = 0;
     0
 }
@@ -873,7 +776,7 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
             let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 let done = f.done;
-                // Timestamps of completed work first, then the fences behind it: the PE side writes
+                // Timestamps of completed work first, then the fences behind it: boxon-gpu-vk writes
                 // them (as the D3D12 path does when a list has run, with its clocks) before it moves
                 // the fences that follow in `ready`. A stamp is the pair (DONE_STAMP_GPU or
                 // DONE_STAMP_SYSTEM, address).

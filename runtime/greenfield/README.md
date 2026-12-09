@@ -1,10 +1,20 @@
 # greenfield / umem: title memory that is GPU memory
 
-Standalone native Linux library (no Wine). Own Cargo workspace; not part of the
-main workspace. Build/test: `cargo +1.98.1 test --offline -j 6`; GPU tests go
-through `tools/lock.sh gpu` (see "Tests").
+The greenfield workspace (`umem`, `vkback`, `vkshader`, `vkback-bridge`, `frame`, `vicrec`): its
+own Cargo workspace, used by the main workspace (boxon.exe) by path. Build and test on Windows:
+`cargo test --release -p vkback -p umem` (repository CLAUDE.md, "Working on XUMA").
 
-## Model
+`vkback-bridge` is the in-process call bridge between the runtime (boxon-gpu-vk, boxon-hle) and
+umem + vkback: one call code per operation and one argument block (`vkback-bridge/src/codes.rs`).
+
+> **History.** umem began as a native Linux library on RADV (amdgpu dma-buf buffer objects mapped
+> at the title's addresses) and was reached from the title's Wine process through a Wine unix
+> library. XUMA runs natively on Windows: title memory is host memory imported into Vulkan
+> (`VK_EXT_external_memory_host`, `os_win.rs`), bound into the sparse title window, and the Linux
+> and Wine paths are gone (2026-12-09). The model and the RADV findings below are kept as the
+> record of the decisions; the window, the bias and the 64 KiB granularity carry over.
+
+## Model (Linux/RADV, historical)
 
 Every piece of title memory is an amdgpu buffer object (BO) allocated through
 Vulkan as exportable dma-buf memory, mapped at the title's fixed CPU address with
@@ -93,39 +103,7 @@ Since flatimpl (2026-11-29) there is no directory: shaders read title memory by 
 `flatviews.rs`. (Until then a t254 directory of 64 KiB pages named a numbered copy per buffer object, with
 read-only pages for the bounded-stores guard.)
 
-## Wine unix library (greenfield/wine, own workspace)
-
-Built and verified under Proton Experimental (`experimental-11.0-20261112`, Wine 11, Valve branch
-`ValveSoftware/wine@experimental_11.0`): a PE DLL calls Linux code in the Wine process; the Linux code creates an amdgpu
-BO, exports a dma-buf, and mmaps it MAP_FIXED over ranges committed through `VirtualAlloc`; Wine's view stays consistent.
-
-- **Mechanism (no Wine headers, no builtin DLL, no mingw).** `ntdll!NtQueryVirtualMemory` class
-  `MemoryWineLoadUnixLibByName` (1002, `dlls/ntdll/unix/virtual.c` + `loader.c: load_unixlib_by_name`): with an explicit path
-  (contains `\` or `/`; NT or DOS path, e.g. `\??\Z:\tmp\x\libumem_unix.so`) it `dlopen`s the .so and returns the address of its exported
-  table `__wine_unix_call_funcs`. Calls go through ntdll's exported variable `__wine_unix_call_dispatcher(handle, code, args)`
-  (what `WINE_UNIX_CALL` expands to). Entry type `NTSTATUS (*)(void *args)`. The .so needs only to export that symbol.
-- **Headers / source.** Matching tag: Valve branch `experimental_11.0` (Proton Experimental 11.0); read raw from GitHub
-  (`include/wine/unixlib.h`, `dlls/ntdll/unix/{virtual,loader}.c`, `dlls/winecrt0/unix_lib.c`). Arch's `wine 11.22` headers are in
-  `/usr/include/wine` and `winegcc`/`winebuild` are installed, but are not needed. The ABI used (the info class numbers 1000-1004,
-  `__wine_unix_call_dispatcher`, `__wine_unix_call_funcs`) is the stable unixlib interface.
-- **Toolchain.** PE side: Rust `x86_64-pc-windows-msvc` via `cargo xwin` (offline from the xwin cache), linking only kernel32
-  (ntdll functions via GetProcAddress). Unix side: plain Rust `cdylib` with libc (a C .so with gcc would do the same). No mingw is installed.
-- **Discovery.** Not by DLL path or WINEDLLPATH: the PE side loads the .so by absolute path (env var / config).
-  Classic alternative, if a real builtin DLL is ever wanted: PE file with the 16-byte `Wine builtin DLL` signature at
-  offset 0x40 (loader.c `build_module`) plus `x86_64-unix/<name>.so` beside it under a `WINEDLLPATH` entry; not needed.
-- **Crates.** `wine/umem-unix` (cdylib, table with hello, create_bo, map_fd, close_fd), `wine/umem-pe` (`umem.dll`: umem_init,
-  umem_hello, umem_create_bo, umem_map_fd, umem_close_fd; `umem-test.exe`).
-  Build: `cargo +1.98.1 build --release -p umem-unix` and `cargo +1.98.1 xwin build --release -p umem-pe --target x86_64-pc-windows-msvc`
-  (inside `greenfield/wine`). Run: `UMEM_UNIX_SO=... PREFIX=<prefix> BOXON_EXE=<exe> scripts/proton-run.sh run`.
-- **Result** (throwaway prefix, GTT and VRAM BOs of 4 MiB): hello returns Linux pid == tid of the calling thread; dma-buf
-  mmapped over two `VirtualAlloc(MEM_COMMIT, RW)` ranges succeeds at exactly those addresses; writes via one range are seen via the
-  other; `VirtualQuery` still says committed RW; `VirtualProtect` RO and back keeps data; `VirtualFree` of the first leaves
-  the second intact. Raw syscalls (ioctl, mmap) from the .so are not trapped, because it is Linux code, not PE code.
-- Next step: link `umem` (the Rust library) into `umem-unix` and make the table entries commit/view/unview/decommit/protect/pool_*,
-  returning GPU addresses to the PE side. The Vulkan device inside the Wine process has to be the same one the D3D12
-  layer uses (or share dma-bufs with it).
-
-## The title's page pool on umem (`BOXON_UMEM_POOL=1`, branch greenfield/umem-pool)
+## The title's page pool on umem (historical: as first built under Wine; today umem's views replace placeholders with `MapViewOfFile3`)
 
 No umem API change: it uses `create_pool` / `pool_view` / `unview` / `pool_release` (OP 11/12/8/13) as they are.
 Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_pool`, `hide`, `Section::pool`).
@@ -172,7 +150,7 @@ Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_po
   mapped there is replaced. commit refuses ranges overlapping our own mappings. decommit/pool_release/unview
   assume the GPU is done with the memory.
 
-## Tests (all native; GPU ones via `tools/lock.sh gpu ...`)
+## Tests (as first written on Linux; the GPU tests run on Windows now)
 
 `tests/gpu.rs` (9): round trips per kind (CPU write -> GPU copy -> read through same + other view, GPU fill ->
 CPU read), views/re-point/unview/decommit/recommit, `gpu_address_of` boundaries, multi-extent + chunk reuse,
@@ -181,7 +159,7 @@ spill (vram_limit), 4 writer + 3 reader threads churn, protect/no-access commit,
 `tests/identity_probe.rs`, `tests/sparse_probe.rs`: the experiments behind findings 1-4. `tests/bench.rs`: timings.
 Unit tests: lookup (boundaries, concurrency), free list.
 
-Timings (release, RX 9070 XT, 64 KiB view, default 64 MiB chunks):
+Timings (Linux, release, RX 9070 XT, 64 KiB view, default 64 MiB chunks):
 | | Vram | GttCached | GttWC |
 |---|---|---|---|
 | commit 64 KiB / 4 MiB / 64 MiB | 5 / 3.5 / 19 us | 15 / 127 / 2466 us | 3.5 / 7 / 93 us |
@@ -190,25 +168,3 @@ Timings (release, RX 9070 XT, 64 KiB view, default 64 MiB chunks):
 | CPU write first / warm | 6.8 / 22.7 GB/s | 8.8 / 79 | 8.7 / 28.6 |
 | CPU read | 0.01 | 38-82 | 0.18 |
 (GTT commit cost is the kernel populating pages; it is paid at commit, not first touch.)
-
-## Open problems for running inside Wine
-
-- Wine's range must be committed (VirtualAlloc MEM_COMMIT RW) first; our MAP_FIXED over it makes Wine's view of
-  the pages inconsistent (its own protection bookkeeping, `VirtualQuery`, VirtualProtect, decommit by the title
-  all go through ntdll, not through `protect`/`unview`). Needs a ntdll-side hook or unix-lib calls on every
-  NtProtectVirtualMemory / NtFreeVirtualMemory for tracked ranges.
-- Wine's virtual-memory allocator and our mappings must agree on who owns an address; `commit` replaces mappings
-  blindly. Wine may also use address ranges reserved with PROT_NONE and its own `mmap` flags (placeholder tracking).
-- Fork/exec and `MAP_SHARED` dma-buf mappings across wineserver (it never maps title memory: fine) and
-  core-dump/ptrace behaviour of VRAM mappings (reads are 0.01 GB/s; debuggers/crash dumps will crawl).
-- Memory-type constraint: the amdgpu dma-buf mmap of VRAM BOs is only fast for write (22 GB/s). Title code
-  doing read-modify-write or memcpy-from on Vram kinds is catastrophically slow; the attribute mapping must
-  be right, and 0x801-style blocks must never be CPU-read.
-- Sparse mode: bind is synchronous and ~16 us; need batching or an async bind queue with timeline semaphores to
-  order against rendering; unmeasured shader-side speed; address limit < 2^40; PRT bit constant must be read at runtime.
-- GTT-cached commit cost (2.5 ms per 64 MiB) suggests committing pool chunks ahead in a background thread.
-- Freeing memory still referenced by in-flight GPU work is the caller's problem (needs fence/timeline tracking
-  from the backend); chunk free is immediate.
-- VRAM budget: `vram_headroom`/spill thresholds untuned against the real 10-11 GB working set; no eviction or
-  demotion of existing VRAM blocks to GTT (only new commits spill).
-- 4 KiB alignment of commits within shared chunks may fragment GPU TLB/page fragments; 64 KiB used for >= 64 KiB.

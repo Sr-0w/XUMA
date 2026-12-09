@@ -21,7 +21,7 @@ pub fn run(
     // A target binary that relaunched itself: the old process must be gone first.
     boxon_hle::modules::lifecycle::wait_for_previous();
     #[cfg(windows)]
-    boxon_loader::before_threads_end(boxon_gpu_vk::unixgate::close);
+    boxon_loader::before_threads_end(boxon_gpu_vk::bridge::close);
 
     let cfg = boxon_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;

@@ -422,10 +422,6 @@ struct State {
     /// The caller's own address space (start -> end, merged; [`Memory::host_range`]): never a title
     /// address, so no shader reaches it and the title window need not hold it.
     host: BTreeMap<usize, usize>,
-    /// Title ranges (start -> end) whose host view is being made again ([`Memory::title_keeps`]):
-    /// the title still holds their pages there, so the ledger goes on showing them while the book
-    /// does not map them. Empty between the title's mapping calls.
-    transit: BTreeMap<usize, usize>,
     /// Card-side copies of title pages (cardcopy.rs), and the memory of the replicas (replica.rs).
     cards: cardcopy::Cards,
     replicas: replica::Replicas,
@@ -461,7 +457,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
@@ -1008,7 +1004,7 @@ impl Memory {
         // it in the book (C0: one publication point): the title's pool pages, and committed
         // virtual memory (memory-ledger.md 6).
         if let Some(first) = title {
-            self.publish_title(st, start, len, first);
+            self.publish_title(start, len, first);
         } else if !st.pools.values().any(|p| p.block == block) {
             let mut ledger = ledger::lock();
             let mut k = 0;
@@ -1042,7 +1038,7 @@ impl Memory {
             let m = st.maps.remove(&ms).unwrap();
             if m.title.is_some() {
                 // The title's pages leave the ledger's views with the book's mapping (C0).
-                self.unpublish_title(st, ms.max(s), (ms + m.len as usize).min(e));
+                self.unpublish_title(ms.max(s), (ms + m.len as usize).min(e));
             } else if !st.pools.values().any(|p| p.block == m.block) {
                 // Committed virtual memory leaves the ledger's views (memory-ledger.md 6).
                 let (from, to) = (ms.max(s) as u64, (ms + m.len as usize).min(e) as u64);
@@ -1317,10 +1313,6 @@ impl Memory {
         let from = CURSOR.load(Relaxed);
         let extents: Vec<(u64, u64)> = ledger.extents().filter(|e| e.0 >= from).chain(ledger.extents().filter(|e| e.0 < from)).collect();
         let (mut looked, mut bad) = (0usize, Vec::new());
-        // No title mapping call is half done (the caller's lock): nothing is in transit.
-        if let Some((&s, &e)) = st.transit.iter().next() {
-            bad.push(format!("{s:#x}..{e:#x}: kept by the title through an unview and never mapped again ({} ranges)", st.transit.len()));
-        }
         let mut last = from;
         'outer: for (base, len) in extents {
             for k in 0..len / ledger::PAGE {

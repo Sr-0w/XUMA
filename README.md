@@ -12,7 +12,7 @@ the user supplies the title's files at run time.
 | Path | What |
 |---|---|
 | `runtime/` | The runtime's Cargo workspace: `apps/boxon` (the executable), `crates/boxon-*` (loader, HLE, GPU front end, formats, pipeline), `xtask` (asset policy) |
-| `runtime/greenfield/` | Its own workspace: `vkback` (Vulkan renderer, `translate/`: the offline translator), `vkshader` (console shader translation), `umem` (the memory ledger), `frame`, `vicrec`, `wine/vkback-bridge` (the in-process transport), `tools/` |
+| `runtime/greenfield/` | Its own workspace: `vkback` (Vulkan renderer, `translate/`: the offline translator), `vkshader` (console shader translation), `umem` (the memory ledger), `frame`, `vicrec`, `vkback-bridge` (the in-process call bridge to umem and vkback), `tools/` |
 | `runtime/scripts/xuma/` | Run, watch and comparison scripts |
 | `runtime/third_party/dxil-spirv/` | XUMA's patch to dxil-spirv (MIT) and its build script |
 | `docs/xuma/` | Design, passes, audits and run reports |

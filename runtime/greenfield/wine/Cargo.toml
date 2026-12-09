@@ -1,3 +1,0 @@
-[workspace]
-members = ["vkback-bridge"]
-resolver = "2"
