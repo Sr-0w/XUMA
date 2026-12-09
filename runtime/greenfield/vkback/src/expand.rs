@@ -315,9 +315,11 @@ impl VulkanBackend {
         self.xp.n[1] += 1;
         let index = VIEWS_AT + e;
         let ready = self.xp.built && !self.read_hooks.contains(index) && self.non_null_slots.contains(index);
-        // (The address a buffer view's slot answers; a texture's row has none.)
-        let va = if self.buffer_slots.contains(index) { self.view_addr.get(VIRT_SLOTS + u64::from(e) * 32) } else { 0 };
         let image = self.shown.0.get(index as usize).copied().unwrap_or(0);
+        // The address a slot answers for its view (`view_addr`, the draws' view-address words):
+        // what the slot write of a buffer view records, a constant buffer view's included (its
+        // stride-table address is 0, its `view_addr` is the buffer's); a texture's row has none.
+        let va = if image == 0 { self.view_addr.get(VIRT_SLOTS + u64::from(e) * 32) } else { 0 };
         let (id, epoch) = match self.images.get(&resource).filter(|i| image != 0 && i.image.as_raw() == image) {
             Some(i) => (resource, i.epoch),
             None => (0, 0),

@@ -259,6 +259,9 @@ pub(crate) struct Store {
     stats: Stats,
     /// Pass B v2: the rows and the expansions on the card (None: every slot is the renderer's).
     rows: Option<rows::Rows>,
+    /// `VKB_SLOT_BLOCKS=1` (diagnostic, without rows only): a copy carries its block whole, as
+    /// before the word masks (the bisection of the crashes of vk310-vk315, pass-b.md).
+    whole: bool,
     /// The bytes written since the last gather, by (buffer, offset): a hash of them
     /// (`XUMA_C9_EVIDENCE=1` only; cleared by `gather`).
     written: Option<Mutex<std::collections::HashMap<(u8, u64), (u64, u64)>>>,
@@ -374,6 +377,7 @@ impl Store {
                 stage: Mutex::new(Stage { chunks: vec![first], cur: 0, done: 0, ty }),
                 cbs: Mutex::new(Cbs { pool, free: vec![], used: vec![], prof }),
                 stats: Stats::default(),
+                whole: rows.is_none() && std::env::var("VKB_SLOT_BLOCKS").is_ok_and(|v| v == "1"),
                 rows,
                 written: crate::c9ev::on().then(|| Mutex::new(std::collections::HashMap::new())),
                 exec: AtomicU64::new(0),
@@ -404,7 +408,7 @@ impl Store {
             // The block's words the write covers: from word `lo` to word `hi` of it.
             let lo = if b == first { (off % BLOCK) / 4 } else { 0 };
             let hi = if b == last { ((end - 1) % BLOCK) / 4 } else { 7 };
-            let m = word_mask(lo, hi);
+            let m = if self.whole { 0xff } else { word_mask(lo, hi) };
             let have = &masks[b as usize];
             if have.load(Relaxed) & m != m {
                 have.fetch_or(m, Relaxed);
