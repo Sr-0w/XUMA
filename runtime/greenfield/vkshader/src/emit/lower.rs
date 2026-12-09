@@ -499,6 +499,8 @@ struct Lower<'a> {
     /// The heap index each heap handle was made with, and whether it differs between lanes
     /// (material tracker level 3, [`Lower::mark_sampled`]).
     handle_index: HashMap<V, (V, bool)>,
+    /// The vector instruction [`Self::valu_op`] is lowering (IR block, index).
+    site: Option<(usize, usize)>,
     /// Marks of the image instruction being lowered (heap index, per lane, guard), emitted when
     /// it is done ([`Lower::emit_marks`]): its lowering keeps values of the block it started in.
     pending_marks: Vec<(V, bool, Option<V>)>,
@@ -2347,6 +2349,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             handle_index: HashMap::new(),
+            site: None,
             pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -5434,6 +5437,14 @@ impl<'a> Lower<'a> {
     }
 
     // ---- lane booleans ----
+
+    /// The lane's bit of the lane mask `m` as the vector instruction being lowered reads it:
+    /// in the lanes that run the instruction ([`Structured::uses`], `XUMA_LOWER` CARE); the
+    /// others never see what it computes.
+    fn mask_read(&self, m: Value) -> Option<Bool> {
+        let st = self.x.st;
+        self.site.and_then(|(b, i)| st.uses.get(&(b, i, m))).or(st.masks.get(&m)).copied()
+    }
 
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
@@ -10301,7 +10312,9 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
+        self.site = Some((b, i));
         let r = self.valu_op(inst, guard);
+        self.site = None;
         self.src0 = None;
         r
     }
@@ -10813,7 +10826,7 @@ impl<'a> Lower<'a> {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = inst
                     .read(Reg::S(crate::ir::VCC))
-                    .and_then(|v| self.x.st.masks.get(&v).copied())
+                    .and_then(|v| self.mask_read(v))
                     .ok_or("v_div_fmas_f32 without VCC")?;
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fmad(a, bb, cc);
@@ -11132,7 +11145,7 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 const UNTRACKED: Why = "a select on an untracked mask";
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let cond = match mask.and_then(|m| self.mask_read(m)) {
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
@@ -11184,7 +11197,7 @@ impl<'a> Lower<'a> {
                         _ => None,
                     };
                     let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                        .and_then(|m| self.mask_read(m))
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {

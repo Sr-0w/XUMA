@@ -561,14 +561,24 @@ pub mod lowering {
     /// no iteration limit: it makes the console's passes whatever the stage's shortcut limit
     /// is, and keeps one exit (`counted.rs`, `xlaudit.md`).
     pub const COUNTED_LOOPS: u32 = 64;
-    pub const ALL: u32 = 127;
+    /// Lane booleans are lowered as the lanes that are there need them, with what holds in all
+    /// of those lanes taken out (`structure.rs` `Bools::care`): a lane mask read by a vector
+    /// instruction (a select's mask, a carry in) equals the lane's bit in the lanes that run
+    /// the instruction ([`crate::structure::Structured::uses`]), so the mask of a compare made
+    /// under EXEC and read under that EXEC is the compare alone, as on the console, not the
+    /// compare ANDed with every condition of the path; guards, branch conditions and joined
+    /// masks likewise for the lanes that reach their block or edge (`xlaudit.md` section 9).
+    pub const CARE: u32 = 128;
+    pub const ALL: u32 = 255;
     /// The baseline's lowering (2026-12-08, `lowering-poc.md`): REGIONS and NO_DIAG. Not FINITE
     /// (waits for the console's answer to finding 4), not WAVE (a regression). `XUMA_LOWER=0`
     /// gives the lowering before them. Under `VKB_STRICT=1` the past-the-window diagnostic stays
     /// in the shaders (no NO_DIAG): a STRICT run keeps counting those accesses (rule 32).
     /// UNIFORM_READS and TABLE_SLOTS since 2026-12-09 (`xleff.md`): `XUMA_LOWER=5` is the
     /// baseline's translation. COUNTED_LOOPS since 2026-12-09 (`xlaudit.md`).
-    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS | COUNTED_LOOPS;
+    /// CARE since 2026-12-09 (`xlaudit.md` section 9): `XUMA_LOWER=117` is the translation
+    /// before it.
+    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS | COUNTED_LOOPS | CARE;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
