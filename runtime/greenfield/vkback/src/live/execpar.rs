@@ -28,10 +28,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use umem::switches::{Kind as SwKind, Switch};
 
 /// Runtime switch (`<shot>.toggle`): worker count for parallel list translation (`1` = serial).
-/// Default 1 (2026-12-06, contract C9.4 / remediation C9-10): the parallel pre-pass runs a list's
-/// slot reads before any of its ops is recorded, so a slot that changes inside a list cannot get its
-/// queue position (its slot scope); serial recording can. More than 1 is not C9-conformant until the
-/// parallel path carries call positions (pass H).
+/// Default 1. Contract C9.4: a list whose calls change a slot runs serially at its place
+/// (`prepare_list_spec`), so the lists recorded in parallel change no slot and every slot change
+/// keeps its queue position (until 2026-12-09 the pre-pass wrote them before the chunk's ops).
 pub static LIST_THREADS: Switch = Switch::new("VKB_LIST_THREADS", SwKind::Num, 1);
 const MAX_LIST_THREADS: usize = 8;
 
@@ -743,6 +742,15 @@ impl Live {
                     }
                 }
             }
+        }
+        // C9.4: a slot a list's call changes takes effect at that call's place in the queue, which
+        // the parallel recorders cannot give (the pre-pass writes before any op of the chunk is
+        // recorded). Such a list runs serially at its place, after the chunk before it is recorded
+        // (`run_whole_lists`), with the slot scopes of the serial path; only lists whose slots all
+        // hold their words already are recorded in parallel.
+        if !miss_calls.is_empty() {
+            self.be.pf_count("execpar: fallback: a call changes a slot (C9.4, serial at its place) (count only)");
+            return None;
         }
 
         // Dry-validate only the sparse `special_calls` (targets, clears, copies).
