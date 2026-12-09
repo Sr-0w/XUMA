@@ -126,9 +126,10 @@ impl crate::VulkanBackend {
     /// past its memory); it is then told when something appears there.
     pub(crate) fn derived_register(&mut self, kind: Kind, ranges: &[(u64, u64)], owner: Owner, holes: bool) -> DerivedId {
         umem::derived::advance(self.cur_seq);
-        // C9 evidence (P1-A): the copy's fill runs ahead of a GPU write of its source recorded earlier
-        // in the open batch.
-        if ranges.iter().any(|&(a, l)| self.batch_gpu_writes.iter().any(|&(wa, wl)| a < wa + wl && wa < a + l)) {
+        // C9 evidence (P1-A, `XUMA_C9_EVIDENCE=1` only): the copy's fill runs ahead of a GPU write of
+        // its source recorded earlier in the open batch. (Every range against up to 4,096 writes:
+        // not paid outside the diagnostic, RT inputs register hundreds of ranges at a time.)
+        if crate::c9ev::on() && ranges.iter().any(|&(a, l)| self.batch_gpu_writes.iter().any(|&(wa, wl)| a < wa + wl && wa < a + l)) {
             self.c9.registered_after_batch_write += 1;
         }
         let id = if holes { umem::derived::register_over_holes(kind, ranges) } else { umem::derived::register(kind, ranges) };

@@ -37,7 +37,7 @@
 //!   is done, whatever their stamp.
 
 use crate::ledger::{self, Ledger, PAGE};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 /// The name of one registered object.
@@ -301,9 +301,13 @@ impl Registry {
         self.advance(ledger, self.position);
         self.next += 1;
         let id = self.next;
+        // (Each page once, in the order the ranges name them: the first is the object's own,
+        // `other_addresses_at_position`. A set, not a scan of the list: RT inputs name thousands
+        // of pages, and the scan made a registration quadratic, 1.8 ms per call at the boat.)
         let mut pages: Vec<(u64, Seen)> = Vec::new();
+        let mut taken: HashSet<u64> = HashSet::new();
         for addr in pages_of(ranges) {
-            if pages.iter().any(|p| p.0 == addr) {
+            if !taken.insert(addr) {
                 continue;
             }
             pages.push((addr, self.seen(ledger, addr)));
