@@ -9,5 +9,7 @@ Read in this order after a compaction:
 7. [shader-chain-study.md](shader-chain-study.md), [shader-harness.md](shader-harness.md): shader chain and lowering redesign.
 6. [profile-2026-12-04.md](profile-2026-12-04.md): GPU baseline before passes B-H.
 
-Run tools: `runtime/scripts/xuma/` (run.sh, vmatch.py, pmcap.sh, pmstat.py, stalldump.sh). Run reports: [runs/](runs/) (`runs/<date>-<topic>.md`, images in `runs/img/`).
-The Victory D3D12 documents are in [../victory/](../victory/) (frozen reference).
+Run tools: `runtime/scripts/xuma/` (run.sh, vmatch.py, pmcap.sh, pmstat.py, stalldump.sh). Run reports: [runs/](runs/) (`runs/<date>-<topic>.md`; no frame of the title is committed).
+The Victory D3D12 documents (`docs/victory/`, cited by some older documents here) stay in the
+frozen Victory-Native repository. How this repository was made from it, and how to carry work over:
+[migration.md](migration.md).

@@ -1,0 +1,6 @@
+# Build output anywhere in the tree (runtime/.gitignore has the full asset policy).
+target/
+target-*/
+*.spv
+.env
+.env.*

@@ -45,6 +45,19 @@ dependencies = [
 [[package]]
 name = "boxon-formats"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
+
+[[package]]
+name = "boxon-vkshader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "windows-sys",
+ "zlib-rs",
+]
 
 [[package]]
 name = "cc"
@@ -404,19 +417,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "umem-pe"
-version = "0.1.0"
-
-[[package]]
-name = "umem-unix"
-version = "0.1.0"
-dependencies = [
- "ash",
- "libc",
- "umem",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -445,6 +445,7 @@ dependencies = [
  "ash",
  "blake3",
  "boxon-formats",
+ "boxon-vkshader",
  "frame",
  "libc",
  "png",
@@ -464,13 +465,6 @@ dependencies = [
  "umem",
  "vkback",
  "windows-sys",
-]
-
-[[package]]
-name = "vkback-unix"
-version = "0.1.0"
-dependencies = [
- "vkback-bridge",
 ]
 
 [[package]]

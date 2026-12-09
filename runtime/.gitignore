@@ -33,7 +33,6 @@
 *.dll
 *.pdb
 *.lib
-tools/vk-layer-placed/libVkLayer_boxon_placed.so
 *.sys
 *.obj
 *.exp
