@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-0078d4">
-  <img alt="Renderer" src="https://img.shields.io/badge/renderer-Vulkan%201.3-a41e22">
+  <img alt="Renderer" src="https://img.shields.io/badge/renderer-Vulkan_1.3-ac162c?logo=vulkan&logoColor=white">
   <img alt="Ray tracing" src="https://img.shields.io/badge/ray%20tracing-hardware-76b900">
   <img alt="Language" src="https://img.shields.io/badge/written%20in-Rust-dea584">
   <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0-blue">
