@@ -78,6 +78,8 @@ impl crate::VulkanBackend {
         rtcheck::copy(dst, src, len);
         crate::maporder::check(src, len);
         crate::maporder::check(dst, len);
+        // The copy reads its source through the title window (usage.rs: the pages the card reads).
+        crate::usage::note(src, len);
         let cb = self.pre_op(cb, "op: copy");
         while len > 0 {
             let (Some(d), Some(s)) = (self.tm.as_ref().and_then(|t| t.locate(dst)), self.tm.as_ref().and_then(|t| t.locate(src))) else {

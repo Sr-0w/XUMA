@@ -16,6 +16,13 @@ pub(crate) const PAGE: u64 = 64 << 10;
 
 pub(crate) static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VKB_USAGE").is_ok_and(|v| v != "0"));
 
+/// Whether the pages are tracked: for the measurement (`VKB_USAGE`), or for card-side copies
+/// (`UMEM_CARD_COPY_MB`: their selection reads the history, derived/card.rs).
+#[inline]
+pub(crate) fn tracking() -> bool {
+    *ON || umem::cardcopy::LIMIT_MB.get() != 0
+}
+
 static FRAME: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
 static HISTORY: LazyLock<Mutex<HashMap<u64, u8>>> = LazyLock::new(Default::default);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -25,14 +32,14 @@ static BUFFERS: LazyLock<Mutex<std::collections::BTreeMap<u64, (u64, u32)>>> = L
 
 /// A buffer resource made at `addr` (`len` bytes, resource flags).
 pub(crate) fn buffer(addr: u64, len: u64, flags: u32) {
-    if *ON {
+    if tracking() {
         BUFFERS.lock().unwrap_or_else(|p| p.into_inner()).insert(addr, (addr + len, flags));
     }
 }
 
 #[inline]
 pub(crate) fn note(addr: u64, len: u64) {
-    if !*ON || len == 0 {
+    if len == 0 || !tracking() {
         return;
     }
     let mut f = FRAME.lock().unwrap_or_else(|p| p.into_inner());
@@ -114,7 +121,7 @@ pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bo
 
 /// Pages the shaders marked by address this frame (`BOXON_PAGE_USAGE`), merged into the frame's set.
 pub(crate) fn shader_pages(pages: &[u64]) {
-    if !*ON || pages.is_empty() {
+    if pages.is_empty() || !tracking() {
         return;
     }
     let mut f = FRAME.lock().unwrap_or_else(|p| p.into_inner());
@@ -125,7 +132,7 @@ pub(crate) static SHADER_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// At a present: the frame's pages into the history; a summary line now and then.
 pub(crate) fn present() -> Option<String> {
-    if !*ON {
+    if !tracking() {
         return None;
     }
     let frame: HashSet<u64> = std::mem::take(&mut *FRAME.lock().unwrap_or_else(|p| p.into_inner()));
@@ -138,7 +145,7 @@ pub(crate) fn present() -> Option<String> {
     }
     h.retain(|_, v| *v != 0);
     let n = PRESENTS.fetch_add(1, Relaxed) + 1;
-    (n % 60 == 0).then(|| {
+    (*ON && n % 60 == 0).then(|| {
         let steady_pages: Vec<u64> = h.iter().filter(|(_, v)| v.count_ones() >= 6).map(|(p, _)| *p).collect();
         let steady = steady_pages.len() as u64;
         let mb = |pages: u64| pages * PAGE >> 20;
@@ -162,6 +169,12 @@ pub(crate) fn present() -> Option<String> {
             mb(frame.len() as u64), mb(steady), mb(uav), mb(ro), mb(none), mb(h.len() as u64), MEM_BASE_USERS.swap(0, Relaxed), SHADER_PAGES.swap(0, Relaxed)
         )
     })
+}
+
+/// The history now: each page (title address / 64 KiB) read in the last 8 frames, with the frames
+/// it was read in (bit 0: the last one).
+pub(crate) fn history() -> Vec<(u64, u8)> {
+    HISTORY.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(&p, &v)| (p, v)).collect()
 }
 
 /// `VKB_WATCH_WRITER=<writer id, 8 hex digits>` (with `VKB_USAGE=1` and a translation with

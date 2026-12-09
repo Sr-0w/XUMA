@@ -2919,3 +2919,89 @@ fn rt_an_update_of_another_shape_is_built_whole_not_refitted() {
     assert_eq!(after.refits - start.refits, 0, "an update of another shape was refitted");
     assert_eq!(again.refits - after.refits, 1, "an update of the same shape was not refitted");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Card-side copies (umem cardcopy.rs, vkback derived/card.rs; docs/xuma/pass-a.md)
+// ---------------------------------------------------------------------------------------------
+
+const CARD_EARLY: &str = "card copy bound before its fill was published";
+
+/// Pass A, card-side copies, on the renderer: a page a list reads every frame gets a copy in the
+/// card's memory (selected from the usage history at a present, filled in a setup job, bound in at
+/// a present once that submission is published), and the title window reads the copy from then
+/// on. A write of the page's bytes reaches the copy whatever reports it (the guards' `WRITTEN`, a
+/// write by page number, an exact title write): uploaded ahead of the next list. A write of our
+/// own GPU work into the page evicts the copy before it lands: the bytes are in title memory.
+#[test]
+fn card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes() {
+    umem::cardcopy::LIMIT_MB.set("16").unwrap();
+    let mut r = rig();
+    let early = umem::loud::count(CARD_EARLY);
+    let w = window_low(64 * MIB);
+    let (a, out, src) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
+    let mut title = Title::new(&r.mem, 3);
+    title.map(a, 0);
+    title.map(out, 1);
+    title.map(src, 2);
+    const AT_A: u64 = 0x2101;
+    const OUT: u64 = 0x2102;
+    const SRC: u64 = 0x2103;
+    r.buffer(AT_A, a, PAGE);
+    r.buffer(OUT, out, PAGE);
+    r.buffer(SRC, src, PAGE);
+    fill_words(a, 64, 0x1100_0000);
+    fill_words(src, 64, 0x2200_0000);
+    let mut present = 0u64;
+    // A list copies A's first bytes to OUT (the GPU reads A through the title window), then a
+    // present: what the GPU read.
+    let mut read = |r: &mut Rig| -> u32 {
+        unsafe { wr(out, 0) };
+        let v = r.execute(|be| be.copy_buffer_region(OUT, 0, AT_A, 0, 256));
+        r.wait(v);
+        r.present();
+        present += 1;
+        r.be().card_present(present);
+        unsafe { rd(out) }
+    };
+    let mut frames = 0;
+    let copied = |r: &Rig| r.mem.card_at(a as u64).and_then(|n| r.mem.card_views(n)).is_some_and(|v| v.1);
+    while !copied(&r) && frames < 24 {
+        read(&mut r);
+        frames += 1;
+    }
+    let bound = copied(&r);
+    let number = r.mem.card_at(a as u64);
+    // A CPU store nobody reported: the card reads the copy (it reads VRAM, not the page).
+    fill_words(a, 64, 0x3300_0000);
+    let unreported = read(&mut r);
+    r.guard_reported(a);
+    let written = read(&mut r);
+    fill_words(a, 64, 0x4400_0000);
+    umem::derived::wrote_pages(&[title.number(0)], 0, 256);
+    let by_number = read(&mut r);
+    fill_words(a, 64, 0x5500_0000);
+    r.title_wrote(a, 256);
+    let exact = read(&mut r);
+    let line = r.be().mem_report();
+    // Our GPU work copies SRC over A: the copy goes first, the bytes land in title memory.
+    let v = r.execute(|be| be.copy_buffer_region(AT_A, 0, SRC, 0, 256));
+    r.wait(v);
+    let evicted = r.mem.card_at(a as u64);
+    let in_ram = unsafe { rd(a) };
+    let after = read(&mut r);
+    let stats = r.mem.card_stats();
+    let early = umem::loud::count(CARD_EARLY) - early;
+    umem::cardcopy::LIMIT_MB.set("0").unwrap();
+    title.end();
+    r.end();
+    assert!(bound, "no copy of a page read every frame was bound in after {frames} frames ({number:?}); {line}");
+    assert_eq!(unreported, 0x1100_0000, "the GPU did not read the copy (a store nobody reported was seen)");
+    assert_eq!(written, 0x3300_0000, "a store the guards reported (WRITTEN) did not reach the copy");
+    assert_eq!(by_number, 0x4400_0000, "a write by page number (wrote_pages) did not reach the copy");
+    assert_eq!(exact, 0x5500_0000, "an exact title write did not reach the copy");
+    assert!(line.contains("card copies (UMEM_CARD_COPY_MB 16): pages copied 1"), "the memory line: {line}");
+    assert_eq!(evicted, None, "a GPU write of ours into a copied page left the copy in");
+    assert_eq!((in_ram, after), (0x2200_0000, 0x2200_0000), "the GPU write did not land in title memory");
+    assert!(stats.evicted[umem::cardcopy::Evict::GpuWrite as usize] >= 1);
+    assert_eq!(early, 0, "a copy was bound in before its fill's submission was published");
+}

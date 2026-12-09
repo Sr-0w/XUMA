@@ -397,3 +397,41 @@ taken back:
 **Later.**
 * Copy-back for GPU-written pages, on larp's model: a before-copy compared on the card and a byte-exact merge that keeps concurrent CPU stores.
 * The descriptor heaps read in place (larp's `heapfeed`).
+
+### First slice built (2026-12-09, branch `xuma/cardcopy`)
+
+Off by default (`UMEM_CARD_COPY_MB=0`). Not run in the game yet.
+
+* **umem** (`umem/src/cardcopy.rs`):
+  * copies keyed by ledger page number;
+  * memory: device-local blocks of up to 64 MiB, of a type the title window binds (type 0 on
+    the RX 7800 XT, checked at setup), booked to the new account `CardCopy` (priority 0.65,
+    below texture copies) and made only within the budget;
+  * `card_enter` refuses (rule 32) a copy whose fill's submission is not published;
+  * the mapping rule: hooks in `queue_bind`, the lazy unview and `insert_mapping_with`.
+
+  Why umem's own blocks and not vkback's arena: the binds, their order and the pieces'
+  retirement are umem's, and the memory must be of a type the window binds.
+* **vkback** (`vkback/src/derived/card.rs`):
+  * selection every 8 presents from `usage.rs` (tracked whenever the switch is set);
+  * guards on every view before the fill;
+  * fills and uploads in the setup job;
+  * evictions:
+    * at `derived_gpu_wrote`;
+    * at unordered buffer views (`bufview.rs`) and root UAVs (`draw.rs`);
+    * at buffers with unordered access (`sync/reach.rs`);
+    * at images in place with unordered access (`imgmake.rs`);
+  * STRICT samples (4 copies a present, read back beside their RAM);
+  * counters at the end of the `memory:` line (`card copies (UMEM_CARD_COPY_MB N): ...`).
+* **Tests:** `umem/tests/cardcopy.rs` (6, on the device) and `vkback/tests/memory_contracts.rs`
+  `card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes`.
+* **Open risks:**
+  * **Drains.** Every bind of a copy overwrites a binding, so the next submission waits for the
+    work before it. Bringing copies in is batched once a present, but evictions happen when
+    they are needed.
+  * **Guard faults.** Copied pages are guarded on every view.
+  * **Stores by computed address to a copied page.** They land in the copy and RAM never sees
+    them; an eviction loses them. Only the STRICT samples see them.
+  * **Unordered views reached only through direct descriptors** (pass B) are not seen here.
+* **Next:** an A/B at the boat, `UMEM_CARD_COPY_MB=256` against 0. Read gpuprof's dispatch class
+  and the `card copies` part of the memory line. Then a STRICT run for the samples.

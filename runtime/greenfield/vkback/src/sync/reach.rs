@@ -75,6 +75,7 @@ pub(crate) fn buffer(id: u64, addr: u64, len: u64, flags: u32) {
     if flags & 4 == 0 {
         return;
     }
+    crate::derived::card::uav_buffer(addr, len);
     with(|r| {
         if let Some((a, l)) = r.buffer_of.insert(id, (addr, len)) {
             for p in pages(a, l) {

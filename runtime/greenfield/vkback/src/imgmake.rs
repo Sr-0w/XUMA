@@ -312,6 +312,7 @@ impl VulkanBackend {
             self.in_place.insert(image, (address, bytes, uav, registration));
             if uav {
                 crate::sync::reach::uav_image(image, Some((address, bytes)));
+                self.card_hazard(address, bytes, umem::cardcopy::Evict::InPlace);
             }
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base: 0, epoch: crate::imgview::next_epoch() }))

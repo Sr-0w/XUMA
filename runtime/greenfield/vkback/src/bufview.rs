@@ -172,6 +172,10 @@ impl VulkanBackend {
             self.exact_view(index, exact::Key { addr, len, kind });
             return false;
         }
+        if kind != 0 {
+            // An unordered view: a card-side copy under it goes back to RAM first (derived/card.rs).
+            self.card_hazard(addr, len, umem::cardcopy::Evict::Unordered);
+        }
         self.non_null_slots.insert(index);
         let entry_opt = st.and_then(|_| (va != 0 || entry != 0 || had_buf).then_some(entry));
         let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: entry_opt };
