@@ -179,6 +179,12 @@ impl VulkanBackend {
                 }
                 "op: draw" if !self.sync_stats.pending.to_gfx.0.is_empty() => {
                     b = self.sync_stats.pending.step_to_gfx(&mut self.since);
+                    // A step to the graphics stages has every write since the last barrier as its source (attachment
+                    // writes too) and every graphics stage's reads and writes as its destination: the draws'
+                    // attachments are ordered by it, no attachment barrier after it.
+                    if b.is_some() {
+                        self.att_written.clear();
+                    }
                 }
                 "op: dispatch" | "op: draw" => {}
                 _ if self.sync_stats.pending.any() => {
@@ -594,6 +600,33 @@ impl VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What lets `pre_op_precise` drop its attachment set after a step to the graphics stages: the
+    /// step's barrier orders every attachment write since the last barrier (draws, clears, and
+    /// draws whose writes a dispatch step moved to `to_gfx`) before every later graphics access.
+    #[test]
+    fn a_graphics_step_orders_earlier_attachment_writes() {
+        let draw = VulkanBackend::class_scope("op: draw");
+        let clear = VulkanBackend::class_scope("op: clear");
+        let att = vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        for first in [draw, clear] {
+            // Directly, and through a dispatch step in between.
+            for via_dispatch in [false, true] {
+                let mut since = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
+                let mut pending = SyncScopes::default();
+                since = or_scope(since, first);
+                if via_dispatch {
+                    let _ = pending.step_to_cs(&mut since);
+                    since = or_scope(since, VulkanBackend::class_scope("op: dispatch"));
+                }
+                let b = pending.step_to_gfx(&mut since).expect("graphics step");
+                assert!(b.src_stage_mask.contains(first.0 & vk::PipelineStageFlags2::ALL_GRAPHICS));
+                assert!(b.src_access_mask.contains(first.1 & att));
+                assert!(b.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_GRAPHICS));
+                assert!(b.dst_access_mask.contains(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE));
+            }
+        }
+    }
 
     #[test]
     fn narrow_draw_defers_cs_and_dispatch_defers_gfx_with_to_other_preserved() {

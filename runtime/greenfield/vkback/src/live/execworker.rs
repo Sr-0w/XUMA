@@ -215,6 +215,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             }
             "op: draw" if !self.carry.pending.to_gfx.0.is_empty() => {
                 pending_b = self.carry.pending.step_to_gfx(&mut self.carry.since);
+                // As in sync.rs: the step orders the draws' attachments.
+                if pending_b.is_some() {
+                    self.att_written.clear();
+                }
             }
             "op: dispatch" | "op: draw" => {}
             _ if self.carry.pending.any() => {
