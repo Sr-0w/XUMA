@@ -331,3 +331,110 @@ need an instrumented translation.)
    deciding on a direct SPIR-V backend.
 5. The other stages (vertex, pixel, mesh): `vk-xlcost` reads compute only; draws are 9-11 ms and
    at or under larp's, so they come after compute.
+
+## 9. Lane booleans by what the lanes there need (`CARE`, 2026-12-09)
+
+Built in the new repository (branch `xuma/xlaudit`), default, `XUMA_LOWER` bit 128 (the default is
+now 245; `XUMA_LOWER=117` is the translation before it, byte for byte: checked on the 37 programs
+below against the old tree's translator).
+
+### What was wrong
+
+Per mnemonic, a5dcdb5a against its console code (117): the largest scalar excess was mask logic
+(`s_and_b32` 366 on the console, 1,516 on the host; `s_or_b32` 471 / 956; `s_xor_b32` 162 / 378),
+then selects (`v_cndmask_b32` 644 / 1,951), SGPR lane reloads (136 / 835) and guard branches
+(320 / 556). Read in the host code, most of the `s_and_b32` stand in rows of two or three in front
+of a select: the select's condition is the compare ANDed with every condition of the path.
+
+The cause is in the hand-over between `structure.rs` and the lowering. A compare under EXEC writes
+a mask whose lane bit is "the compare, and the lane is in EXEC"; the structuriser keeps exactly
+that boolean for the mask (`Structured::masks`), and the lowering wrote it out in full wherever
+the mask was read (`Lower::boolean`). But a select that runs under the same EXEC is only seen by
+lanes that are in it: for them the mask is the compare alone, which is what the console's
+`v_cndmask` reads. The same holds, more weakly, for guards, branch conditions and joined masks:
+they were simplified against what the lanes that reach the block hold only atom by atom
+(`Bools::given`: an atom the path decides outright), not as functions.
+
+### The change
+
+`Bools::care(f, care)` (`structure.rs`): the restrict operator of Coudert and Madre on the pass's
+decision diagrams: a function equal to `f` wherever `care` holds, built by dropping the tests
+`care` already decides; never over an atom `f` does not test, and taken only when it has fewer
+nodes than `f`. Used for:
+* each lane mask a vector instruction reads (a select's mask, a carry in, `v_div_fmas`'s VCC), with
+  `care` = the lanes that run the instruction (reach its block, EXEC bit set): `Structured::uses`,
+  read by `Lower::mask_read` at the instruction being lowered;
+* guards and branch conditions, with `care` = what holds in every lane that enters the block;
+* masks joined over an edge, with `care` = what holds on that edge.
+
+Exactness: every boolean of a translated program is evaluated per lane from one valuation of the
+atoms; a lane runs an instruction only where `care` holds under that valuation, and there the
+restricted function is the mask's. Lanes elsewhere never see the instruction's result (a guarded
+write keeps the old value, a region is not entered). Nothing wave-wide (ballots, SCC "some lane",
+exchanges between host waves) reads the restricted forms: those keep `Structured::masks` and
+`scc_some`.
+
+### Static result (driver code, RX 7800 XT, `vk-xlcost --isa`, 117 -> 245)
+
+| set | instructions | `s_and_b32` | selects | SGPR lane moves | VGPRs (sum) | scratch (B) |
+|---|---|---|---|---|---|---|
+| 37 hot compute programs (the 20 of `xleff.md` and section 7's others) | 451,643 -> 440,596 (**-2.4 %**) | 14,059 -> 10,285 | 33,823 -> 33,170 | 18,304 -> 17,389 | 4,160 -> 4,161 | 672 -> 384 |
+| 200 random compute programs (seed 1209) | 1,221,455 -> 1,180,278 (**-3.4 %**) | 41,041 -> 25,198 (-39 %) | 94,225 -> 89,049 | 45,046 -> 40,959 (-9 %) | 15,333 -> 15,330 | 1,856 -> 1,824 |
+
+Of the 200: 118 changed, 114 with fewer instructions, 4 with more. Per program (console / 117 /
+245): a5dcdb5a 17,890 / 24,527 / 22,635 (**-7.7 %**, 1.37x -> 1.27x the console);
+922e1d0e 13,449 / 18,384 / 15,862 (-13.7 %); 982f3ccc 2,675 / 3,955 / 3,109 (-21 %);
+34fb51b8 1,319 / 1,498 / 1,425; the rest of the heavy family -0.2 to -3 % (1e1d0a49 -2.8 %,
+a4169662 -3.1 %, ccb2ef0f -3.1 %, b671c90c -2.8 %, 231d2daa -0.6 %). The uses alone give -1.7 %
+on the 37; guards, branches and joins the rest (and most of a5dcdb5a's).
+
+### Validation
+
+* `cargo test --release -p boxon-vkshader`: 383 passed, 0 failed, 8 ignored, with CARE in the
+  default (every host test of the suite now runs through it); `-p vkback`: 225 passed. New:
+  `a_function_restricted_to_its_care_set_is_the_function_there` (4,000 random pairs of functions
+  of six atoms, every valuation; no new atom; never larger) and
+  `a_select_reads_its_mask_under_the_exec_it_was_made_in_and_outside` (D3D12 and Vulkan hosts, with
+  and without the branch around the narrowed code, with and without CARE: the select under the
+  EXEC its mask was made in, and the same mask read again after EXEC is restored, where the lanes
+  that were outside must still read 0).
+* Not checked: the title's programs on the GPU (no level 2), the picture. Needs the run below.
+
+### Seen on the way, not done
+
+* **Selects between lane booleans.** The lowering writes a decision node with two non-constant
+  branches as `select i1`; the driver makes a 16-bit vector select of it (both booleans
+  materialised with `v_cndmask 0, 1`, `v_cndmask_b16`, `v_cmp_eq_u16`): a5dcdb5a has 187
+  `v_cndmask_b16`, 90 `v_and_b16`, 89 `v_cmp_eq_u16`, 73 `v_mov_b16` and about 80 materialising
+  selects (about 500 instructions, 2 %, and VGPRs). Mask logic (`and`, `xor`) would stay in SGPRs;
+  whether the driver's own passes turn it back into a select has to be tried.
+* **Legacy products the driver does not recognise.** Of a5dcdb5a's 2,763 `v_mul_legacy_f32`, about
+  225 keep a compare and a select beside a plain multiply (`v_cmp_neq_f32 .., 0` 160) where the
+  idiom of `dx9_operands` was reshaped before the driver's matcher (a factor that is itself a
+  product by a constant, in the cases read). `vk-idiomprobe` is the tool; about 2 % of the program.
+* **A mask kept through a loop.** Branch conditions inside some loops still AND a mask of the lanes
+  left in the loop (one `s_and_b32` a branch): the lanes that are done stay in the loop's blocks.
+* **larp's rules by hash, read for what they say about the gap** (their texts are title-derived and
+  not copied): 158 replaced shaders (f22a76fc and 6d7fe774 among ours) and per-program lowering
+  rules for hosts of 32-lane waves (8dd8d739, 922e1d0e, f8f50ab8 among ours). Nothing there
+  touches a5dcdb5a's family: its 3.4x in larp's list is not a replacement or a rule.
+* **Translation time.** `translate-dir` writes DXIL only: its 584-641 s for the store are our
+  structuriser and lowering, with no dxil-spirv in them (that runs in vkback and in `vk-xlcost`).
+  The 200 random programs translate and compile in 116 s at 117 and 97 s at 245 (one pass each,
+  indicative): CARE costs no translation time.
+
+### The run this needs
+
+A translator change: the first run re-translates and re-bakes (never measure that run's loading).
+* A = this branch's defaults (`XUMA_LOWER` unset = 245); B = `XUMA_LOWER=117` with the same
+  binaries (the translation of today's `main`).
+* Both with `translate-dir`, `dxil-probe` and `boxon` built from this branch; gpuprof at the boat as
+  vk298 (`VKB_LIVE_SHOT`), `tools/gpuprof/thru.py` for the per-program table.
+* Compare: the dispatch class (ms), a5dcdb5a (12 dispatches, 1.07 ms in vk298), 922e1d0e, 982f3ccc,
+  the heavy family's small dispatches (us a dispatch), fps and P95/P99; then the picture sheets and
+  a STRICT run (under `VKB_STRICT=1` the default is 244: CARE without NO_DIAG).
+* Expected from the static counts: a5dcdb5a's large dispatch is bound by its instruction count
+  (section 7), so about -7 % there; 922e1d0e and 982f3ccc -14 % and -21 % of their code; a few
+  tenths of a millisecond over the dispatch class as a whole (-2 to -3 % of compute code). Not a
+  step towards 30 fps by itself: the first lever of the class stays the overlap between dispatches.
+
