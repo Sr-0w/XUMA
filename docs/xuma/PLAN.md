@@ -20,6 +20,12 @@ Done since 2026-12-08:
 
 Boat: about 17.7 fps, CPU about 50 ms, GPU about 56 ms.
 
+0. **2026-12-09, vk294:** descriptor-resolved replicas (`UMEM_CARD_COPY_MB=512`) moved 381 MiB of
+   reads to VRAM and left gpuprof's dispatch class at 33 ms. The dispatch time is not
+   PCIe-bound for the hot programs, so pass A's replicas pay only where measurement shows memory-bound
+   programs. **First:** the execution efficiency of the translated hot programs (VGPRs,
+   occupancy, the lowered code; `vk-xlcost` statistics against gpuprof), and our sync. Section 13
+   stays the memory model; its steps run when a memory-bound case is measured.
 1. **Pass A, in the model of ARCHITECTURE.md section 13** ("logically unified, physically
    placed"). Each step is measured before the next; its net gain is shown in a run.
    1. **Measure the ceiling.** Descriptor-resolved replicas A/B (branch `xuma/cardcopy2`),
