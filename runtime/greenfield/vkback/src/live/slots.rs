@@ -4,12 +4,7 @@
 
 use super::*;
 
-/// Batches of at least this many slots (an Execute's index slots: tens of thousands) are decoded on
-/// several threads (`prepare_slots_parallel`) and committed serially in order; smaller ones take the
-/// serial path. Was `usize::MAX` (off) since the import; the prepare keeps superseded slots per
-/// slot and an Execute's batch is de-duplicated (vk267), and its output matches the serial path's
-/// (`parallel_slots_preparation_matches_serial_exactly`).
-const PARALLEL_SLOTS_MIN: usize = 2048;
+const PARALLEL_SLOTS_MIN: usize = usize::MAX;
 
 /// Canonical sentinel stored in `SlotCache` for any non-view descriptor (`words[0] != VIEW_TAG`).
 /// Must be non-zero (`!= [0; 3]`, which `Paged::pages` reserves for unset slots) and distinct from `VIEW_TAG`.
