@@ -61,9 +61,11 @@ pub enum Kind {
     RtStructure,
     /// The geometry (vertices, indices, instances) an RT build reads.
     RtInput,
+    /// A card-side copy of a title page (cardcopy.rs), by the addresses that show the page.
+    CardCopy,
 }
 
-const KINDS: [Kind; 7] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput];
+const KINDS: [Kind; 8] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput, Kind::CardCopy];
 
 impl Kind {
     fn index(self) -> usize {
@@ -170,8 +172,8 @@ struct Pending {
 /// Counters, since the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    pub registered: [u64; 7],
-    pub invalidated: [u64; 7],
+    pub registered: [u64; 8],
+    pub invalidated: [u64; 8],
     pub transitions: u64,
     /// Registrations made while a change over their pages was pending.
     pub registered_behind: u64,

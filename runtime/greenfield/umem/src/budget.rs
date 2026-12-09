@@ -59,6 +59,8 @@ pub enum Account {
     Upload,
     /// Descriptor buffers and the tables shaders read beside them.
     Descriptor,
+    /// Card-side copies of title pages the card reads steadily (umem cardcopy.rs).
+    CardCopy,
     /// Anything else, named (diagnostics, presentation, probes).
     Other(&'static str),
 }
@@ -81,6 +83,7 @@ impl fmt::Display for Account {
             Account::Staging => f.write_str("staging"),
             Account::Upload => f.write_str("upload"),
             Account::Descriptor => f.write_str("descriptors"),
+            Account::CardCopy => f.write_str("card copies"),
             Account::Other(s) => f.write_str(s),
         }
     }
@@ -770,6 +773,8 @@ pub fn priority(account: Account) -> Option<f32> {
         Account::Descriptor => Some(1.0),
         Account::RtStructure => Some(0.9),
         Account::TextureCopy => Some(0.7),
+        // Below the renderer's images and targets: a copy evicted reads RAM, slower and never wrong.
+        Account::CardCopy => Some(0.65),
         Account::RtScratch => Some(0.6),
         Account::Upload => Some(0.4),
         Account::Staging => Some(0.2),

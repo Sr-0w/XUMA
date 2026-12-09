@@ -12,6 +12,7 @@ use frame::indirect::IndirectKind;
 
 impl crate::VulkanBackend {
     fn record_pro_root_uavs(&mut self, stage: Stage, trs: &[Translated]) {
+        self.card_root_uavs(stage, trs);
         if self.clamp_pro.is_none() {
             return;
         }

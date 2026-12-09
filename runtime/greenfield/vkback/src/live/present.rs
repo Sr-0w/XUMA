@@ -63,7 +63,8 @@ impl Live {
                 (self.log)(&line);
             }
         }
-        if let Some(line) = crate::usage::present() {
+        // The usage history folded, then card-side copies (derived/card.rs).
+        for line in self.be.card_present(self.stats.presents) {
             (self.log)(&line);
         }
         let arm = self.frec.at_present(self.stats.presents, self.busy_us, self.be.prof_snap());
