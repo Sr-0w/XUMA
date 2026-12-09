@@ -30,10 +30,33 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/boxon-formats/src/bcpack-tables.bin",
-    "DirectStorage BCPack codec constant tables (128 rANS models, 5 rank tables, 512 BC7 control words, BCn dictionaries; 77,982 bytes, zero target binary or asset data): required to decode BCPack streams and cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/boxon-formats/src/bcpack-tables.bin",
+        "DirectStorage BCPack codec constant tables (128 rANS models, 5 rank tables, 512 BC7 control words, BCn dictionaries; 77,982 bytes, zero target binary or asset data): required to decode BCPack streams and cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    // XUMA's own branding (owner's decision, 2026-12-09): checked by eye before being allowed,
+    // no title material. Added with the loading screen (c430574 in this history).
+    (
+        "brand/xuma/background.png",
+        "XUMA's loading-screen background (2560x1440, XUMA's own artwork: no title frame, asset or logo)",
+    ),
+    ("brand/xuma/logo.png", "XUMA's word mark on the loading screen (XUMA's own artwork)"),
+    // dxil-spirv's XUMA build (third_party/dxil-spirv/README.md; MIT, LICENSE-MIT there). Checked
+    // 2026-12-09: no title material, only upstream code and our generic changes.
+    (
+        "third_party/dxil-spirv/BASE",
+        "the upstream dxil-spirv commit xuma.patch applies to (one 40-character hash, no extension by convention)",
+    ),
+    (
+        "third_party/dxil-spirv/xuma.patch",
+        "XUMA's changes to dxil-spirv as a diff against BASE (wide root space, SignedZeroInfNanPreserve): upstream MIT code plus ours, text",
+    ),
+    (
+        "third_party/dxil-spirv/build-dxil-probe.bat",
+        "the Windows build script of dxil-spirv and dxil-probe (VS Build Tools environment needs a .bat), text",
+    ),
+];
 
 /// Text source files exempted only from the 512 KiB size limit (magic/NUL/encoded-run checks still run).
 const SIZE_EXCEPTIONS: &[&str] = &[
