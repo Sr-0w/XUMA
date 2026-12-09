@@ -2619,7 +2619,7 @@ impl Backend for VulkanBackend {
             // C9.2 (closure C3): the shared prologue reads the record before the ops recorded since
             // it opened; one that may store (root views overlapping the record, or any store of a
             // program: `pro_stores`) puts this clamp at its own op.
-            let overlaps_uav = self.clamp_pro.is_some() && (self.pro_uav_overlaps(base, arg_size, count_range) || self.pro_stores != 0);
+            let overlaps_uav = self.clamp_pro.is_some() && (self.pro_uav_overlaps(base, arg_size, count_range) || self.pro_stores_may_reach());
             if overlaps_uav {
                 self.count_clamp_split();
             }

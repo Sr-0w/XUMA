@@ -543,6 +543,26 @@ impl VulkanBackend {
         self.vk.end(pro);
     }
 
+    /// Whether a program since the clamp prologue opened may have stored to an indirect record
+    /// (closure C3, the translator's store kinds). Image stores reach title memory only through an
+    /// image bound in place with unordered access: with none, a program that stores to images
+    /// alone cannot reach a record, and the shared prologue reads it as final (vk281: 37 % of the
+    /// clamps put at their op came from such programs).
+    pub(crate) fn pro_stores_may_reach(&self) -> bool {
+        use boxon_vkshader::emit::stores::IMAGE;
+        match self.pro_stores {
+            0 => false,
+            IMAGE => {
+                let reach = crate::imgmake::IN_PLACE_UAV.load(std::sync::atomic::Ordering::Relaxed) != 0;
+                if !reach {
+                    self.pf_count("sync: clamp kept in the shared prologue: image stores only, no image in place with unordered access (count only)");
+                }
+                reach
+            }
+            _ => true,
+        }
+    }
+
     /// A clamp put at its own op (closure C3), counted by the kinds of memory the programs since
     /// the prologue store to (`pro_stores`, the translator's reflection): which refinement of the
     /// rule would keep the shared prologue.

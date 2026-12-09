@@ -309,7 +309,10 @@ impl VulkanBackend {
             // The image is these pages (C1): it goes when the title shows other pages at the address
             // or these pages elsewhere (derived.rs).
             let registration = self.derived_register(umem::derived::Kind::InPlaceImage, &[(address, bytes)], crate::derived::Owner::InPlace(image), false);
-            self.in_place.insert(image, (address, bytes, uav, registration));
+            if let Some(old) = self.in_place.insert(image, (address, bytes, uav, registration)) {
+                IN_PLACE_UAV.fetch_sub(u64::from(old.2), std::sync::atomic::Ordering::Relaxed);
+            }
+            IN_PLACE_UAV.fetch_add(u64::from(uav), std::sync::atomic::Ordering::Relaxed);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base: 0, epoch: crate::imgview::next_epoch() }))
         }
@@ -359,7 +362,8 @@ impl VulkanBackend {
     /// An image bound in place leaves the register (retired, destroyed or dropped) and its
     /// registration ends.
     pub(crate) fn forget_in_place(&mut self, image: vk::Image) {
-        if let Some((.., registration)) = self.in_place.remove(&image) {
+        if let Some((_, _, uav, registration)) = self.in_place.remove(&image) {
+            IN_PLACE_UAV.fetch_sub(u64::from(uav), std::sync::atomic::Ordering::Relaxed);
             self.derived_drop(registration);
         }
     }
@@ -444,3 +448,7 @@ impl VulkanBackend {
         self.derived_texture_gone(id);
     }
 }
+
+/// Images bound in place that shaders may store to (`in_place` entries with `uav`): an image store
+/// can reach title memory only through one of them (sync.rs `pro_stores_may_reach`).
+pub(crate) static IN_PLACE_UAV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
