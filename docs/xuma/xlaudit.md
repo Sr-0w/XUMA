@@ -287,12 +287,41 @@ What this says about the levers:
   peak. Either larp's code for it is far shorter or its stretch does not hold the whole dispatch.
   The offline comparison (larp's translator on this program, same driver statistics) decides.
 
+### 7.1 One wave's path in the heavy family, console against host (static)
+
+1e1d0a49 and a5dcdb5a, console code against the host code of the current default (117), the
+operations a wave waits on or that lengthen its path:
+
+| | 1e1d0a49 console / host | a5dcdb5a console / host |
+|---|---|---|
+| memory waits (`s_waitcnt`) | 1,180 / 1,017 | 1,236 / 1,163 |
+| descriptor loads (`s_load`) | 772 / 392 | 707 / 392 |
+| scalar buffer loads | 645 / 838 | 531 / 694 |
+| vector buffer loads | 208 / 222 | 392 / 363 |
+| texture operations | 182 / 186 | 170 / 165 |
+| waterfall loops | 55 / 11 | 64 / 14 |
+| SGPR lane reloads and saves (`v_readlane`, `v_writelane`) | 14 / 881 | 190 / 981 |
+| guard branches (`s_cbranch_execz`) | 252 / 361 | 320 / 556 |
+| scratch (driver statistics, bytes) | 0 / 0 | 0 / 32 |
+
+The host wave does **not** wait on memory more often than the console's (fewer waits, half the
+descriptor loads, a fifth of the waterfalls, 0 and 32 bytes of scratch at 117). What it has more of is register
+traffic (about 900 lane moves for spilled SGPRs) and guard branches: instructions, not waits.
+So, statically, the path of a wave is the console's times about 1.3, and **the latency of these
+small dispatches is mostly the programs' own length**: 20,000 instructions and several hundred
+memory waits, in loops, take tens of microseconds on any card. The console pays the same
+latency; what it does not do is wait for each dispatch before starting the next. In our frames
+the serialised sum of gpuprof (57-59 ms) is the frame's real GPU time (56 ms): the dispatches do
+not overlap. For this class the first lever is therefore **overlap between dispatches** (barriers
+and drains between them: the renderer's side, taken by the lead), and the code inside is worth
+at most the 1.3x. (Static: the dynamic path is not measured; a per-block execution count would
+need an instrumented translation.)
+
 ## 8. Next
 
-1. The latency-bound class: for two programs of the heavy family, the executed path of one wave,
-   console against host (waits, spills, scratch, waterfalls per loop pass), from the ISA of both;
-   then the lowering change that shortens it (lifetimes of descriptors and constant rows, the
-   lane masks kept in SGPRs).
+1. The latency-bound class is first a scheduling matter (7.1; the lead's side). In the code: the
+   SGPR lane traffic (about 900 moves a program) and the guard branches, which are the same
+   work as item 2's second part.
 2. a5dcdb5a through larp's translator, offline, against ours (driver statistics): what the 3.4x
    is made of.
    Then the guard scaffolding in `structure.rs` for the programs bound by instruction count.
