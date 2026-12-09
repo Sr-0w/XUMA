@@ -36,6 +36,23 @@ use crate::ir::{Exit, Inst, Program, Reg, Value};
 /// without a counter is one the default limit could never have stopped.
 pub(super) const FOLLOWED: u32 = super::lower::LOOP_LIMIT;
 
+/// The loops of the program this thread lowered last (tools): the passes of each loop left
+/// without a limit, and how many loops kept one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Loops {
+    pub counted: Vec<u32>,
+    pub limited: u32,
+}
+
+thread_local! {
+    pub(super) static LAST: std::cell::RefCell<Loops> = const { std::cell::RefCell::new(Loops { counted: Vec::new(), limited: 0 }) };
+}
+
+/// [`Loops`] of the program this thread lowered last (the last form tried).
+pub fn last_loops() -> Loops {
+    LAST.with(|l| l.borrow().clone())
+}
+
 /// `base + add` (wrapping), or the constant `add` without a base.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Affine {

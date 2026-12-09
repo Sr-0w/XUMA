@@ -3075,20 +3075,28 @@ impl<'a> Lower<'a> {
         // own loops get their counters in `emit_ray_query`). Not those of loops that end by
         // a count the code states (`super::counted`).
         let count_free = super::lowering() & super::lowering::COUNTED_LOOPS != 0;
-        let mut counted = None;
+        let mut stated = None;
+        let mut loops = super::counted::Loops::default();
         for &b in &order {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
-            let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && !(count_free && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_some());
-            if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
+            if !p.blocks[b].preds.iter().any(|&q| back(q)) {
+                continue;
+            }
+            let passes = if count_free { stated.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back) } else { None };
+            match passes {
+                Some(n) => loops.counted.push(n),
+                None => {
+                    loops.limited += 1;
+                    let blk = self.block[b].expect("reachable");
+                    let phi = self.s.m.phi(blk, self.s.t.i32);
+                    self.counters.insert(b, (phi, Vec::new()));
+                }
             }
         }
+        super::counted::LAST.with(|l| *l.borrow_mut() = loops);
         self.cur = self.s.entry;
         self.hoist_lds_inits();
         self.find_sections();

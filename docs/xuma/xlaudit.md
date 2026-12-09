@@ -189,15 +189,23 @@ compute loop of 5,000 passes gives the full sum with the switch and not without 
 
 ## 6. Validation state and what the run must show
 
-Not built or run at the time of writing (a measured run held the machine; no build, test or
-driver compile may run beside it): the tree compiles and the tests pass are **not yet checked**.
+**Not built.** Measured runs held the machine back to back during this turn (vk295, vk296,
+vk297); the one build attempt between them found one compile error (fixed) and was stopped
+when the next run began. Whether the tree compiles and its tests pass is **not checked**. Do not
+merge or install from this branch before step 1 below has passed.
+
+`loop-census IN_DIR` (`vkback/translate/src/bin/loop-census.rs`, with `emit::last_loops`) is
+written for step 2: per program, the loops that keep the limit and the passes of each counted
+loop, and how many counted loops run past their stage's shortcut limit.
+
 In order:
 1. `cargo test --release -p boxon-vkshader` (level 1, D3D12 and Vulkan hosts) and
    `cargo test --release -p vkback`;
 2. byte-identity of the translation with `XUMA_LOWER=53` against the installed translator on the
-   220 programs of xleff (the new bit off must change nothing), and the census of loops left
-   without a limit over the store (how many, with which counts, how many past their stage's
-   shortcut: the size of the fidelity defect);
+   220 programs of xleff (the new bit off must change nothing), and `loop-census` over the
+   store's 25,945 containers (how many loops are counted, with which counts, how many past
+   their stage's shortcut: the size of the fidelity defect; if none is past it, the change is
+   a code-shape change only and says so);
 3. `vk-xlcost` on the 220 programs, 53 against 117;
 4. in game (a re-translation and re-bake): defaults (117) against `XUMA_LOWER=53`, gpuprof with
    the new dispatch sizes, the picture sheets (a program that was cut short may now look

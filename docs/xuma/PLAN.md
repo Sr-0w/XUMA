@@ -26,6 +26,19 @@ Boat: about 17.7 fps, CPU about 50 ms, GPU about 56 ms.
    programs. **First:** the execution efficiency of the translated hot programs (VGPRs,
    occupancy, the lowered code; `vk-xlcost` statistics against gpuprof), and our sync. Section 13
    stays the memory model; its steps run when a memory-bound case is measured.
+
+   **Amended by the second audit (`xlaudit.md`, branch `xuma/xlaudit`, not merged):**
+   * larp's compute is 7.4 to about 18 ms a frame at the boat (the list read in larp5 holds
+     draws only), so the gap is 2x to 4x, and on the programs both sides list we are not
+     slower. The dispatch time is in about 330 dispatches of about 150 programs.
+   * The order for the translated programs: (a) per-program throughput in lane instructions
+     from gpuprof's dispatch sizes (which programs are bound by instruction count, which are
+     stalled); (b) the classes that are slower than larp's: a5dcdb5a's family (3.4x), the
+     console's wave64 programs, the RT program; (c) the guard scaffolding in `structure.rs`
+     for the programs bound by instruction count. A direct SPIR-V backend is a translation-time
+     and maintenance question, not a GPU one.
+   * Counted loops no longer carry the stage's iteration limit (`XUMA_LOWER` bit 64): a
+     fidelity fix, to validate with the next re-bake.
 1. **Pass A, in the model of ARCHITECTURE.md section 13** ("logically unified, physically
    placed"). Each step is measured before the next; its net gain is shown in a run.
    1. **Measure the ceiling.** Descriptor-resolved replicas A/B (branch `xuma/cardcopy2`),

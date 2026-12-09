@@ -3460,6 +3460,9 @@ fn a_loop_counting_to_a_literal_states_its_passes() {
     let mut by = counting_do_while(0, 1, S_CMP_LT_U32, 100);
     by[3] = sop2(0, 16, 16, 1); // s_add_u32 s16, s16, s1
     assert_eq!(counted_passes(&by), [None]);
+    // the 16-bit immediate forms: s_movk_i32 s16, 0; L: ...; s_addk_i32 s16, 3; s_cmpk_lt_u32 s16, 300
+    let keyed = [s_mov_b32(7, int(0) as u8), sopk(0x00, 16, 0), sop2(0, 7, 7, 16), sopk(0x0F, 16, 3), sopk(0x0D, 16, 300), sopp(S_CBRANCH_SCC1, -4)];
+    assert_eq!(counted_passes(&keyed), [Some(100)]);
 }
 
 /// `XUMA_LOWER` COUNTED_LOOPS on the hosts: a compute loop of 5,000 passes, past the compute

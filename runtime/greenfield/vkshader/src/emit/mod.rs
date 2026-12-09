@@ -83,6 +83,7 @@
 mod bitcode;
 mod container;
 mod counted;
+pub use counted::{Loops, last_loops};
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
