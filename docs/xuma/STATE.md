@@ -35,6 +35,16 @@ comes before the earlier ones, which stay as they were.
   * Step 2 is done (a80f82a7): buffer descriptors built on the card from the driver's template
     are byte-exact against the driver (GPU test).
   * Next: the entry table and the expansion reading the records (steps 1 and 3).
+* **2026-12-09 night, the boat:** about 15 fps; CPU 56-64 ms, GPU 64-68 ms. The GPU is the limit.
+  * **CPU fixes, all measured** (`runs/2026-12-08-common.md`, vk268-vk276):
+    * C9.4's scope check (-9.5 ms a frame);
+    * the reserve's listing (-5.7 ms);
+    * the RT instance table's alias cache, by each object's own views version in umem.
+  * **STRICT (vk277), defaults only:** no rule-32 abort to the boat.
+  * **Memory priorities by account** (vk278): about 2 ms, at the edge of noise.
+  * **Tried and reverted:** ExecuteIndirect draws in place (vk280). Most of them are mesh dispatches.
+  * **larp-amd with `LARP_CARD_TIMES`:** 30.7 ms of GPU a frame. Its hashes match ours by prefix, and it has no compute program above 0.065 ms, while our dispatches take 33 ms.
+  * **Next:** pass A's card-side copies of the title's buffers read by compute (`pass-a.md` "Revised design"), then our own sync (11 ms: clamp splits of mesh records).
 * **The reserve search at presents** still cost 6.4 ms a frame with nothing to evict. VRAM is
   full, so the reserve is short at every present. The memo was left out once in 2,471 searches,
   because naming changes every frame. The candidates are now listed once per present instead of
