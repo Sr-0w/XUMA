@@ -129,6 +129,7 @@ impl VulkanBackend {
                 self.slot_set(s, None);
                 self.write_null_slot(s);
                 self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
+                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SourceGoneNulled, 1);
                 let at = heap + u64::from(s) * 32;
                 // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
                 self.slot_retry.clock(self.frame_no);
@@ -140,6 +141,7 @@ impl VulkanBackend {
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
         self.unnamed_drop(id);
+        self.texp_life(id, crate::mattrack::texpresence::Life::LetGo);
         umem::texpath::gone_as(id, umem::texpath::Gone::SourceGone);
         self.derived_texture_gone(id);
         let views = self.take_views(img.image);

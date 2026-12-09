@@ -87,6 +87,7 @@ impl VulkanBackend {
             }
             let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
             self.count_remade(crate::remade::Why::Supersede, slots.len());
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SupersedeNulled, slots.len() as u64);
             for s in slots {
                 self.slot_set(s, None);
                 self.write_null_slot(s);
@@ -156,7 +157,9 @@ impl VulkanBackend {
     pub(crate) fn retire_image_at(&mut self, img: crate::Img, views: Vec<vk::ImageView>, why: &'static str, serial: u64) {
         use vk::Handle;
         let raw = img.image.as_raw();
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::Retired, 1);
         if let Some(&n) = self.shown.1.get(&raw) {
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::RetiredShown, 1);
             self.note(why, || format!("{n} slots; kept until they are written again"));
             self.kept_shown.insert(raw, (views, img));
             return;
@@ -204,6 +207,7 @@ impl VulkanBackend {
                     // time is the unproven assumption there).
                     let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| s != index && self.slot_img.get(s as usize) == Some(&id)).collect();
                     self.count_remade(crate::remade::Why::Level, slots.len());
+                    crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::LevelNulled, slots.len() as u64);
                     for s in slots {
                         self.slot_set(s, None);
                         self.write_null_slot(s);

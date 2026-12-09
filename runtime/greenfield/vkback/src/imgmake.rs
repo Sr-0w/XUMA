@@ -398,6 +398,8 @@ impl VulkanBackend {
         let heap = self.view_heaps.first().map_or(0, |&(s, _)| s);
         let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
         self.count_remade(crate::remade::Why::Supersede, slots.len());
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StaleNulled, slots.len() as u64);
+        self.texp_life(id, crate::mattrack::texpresence::Life::LetGo);
         for s in slots {
             self.slot_set(s, None);
             self.write_null_slot(s);

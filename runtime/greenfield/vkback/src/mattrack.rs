@@ -40,6 +40,8 @@ use frame::scan::SlotRead;
 use std::collections::HashMap;
 use umem::mattrack as mt;
 
+pub(crate) mod texpresence;
+
 /// A slot read farther than this past a table's start is not that table's.
 const TABLE_REACH: u64 = 1 << 20;
 /// Entries a pipeline's footprint keeps (a table read past it is counted, not learned).
@@ -82,6 +84,14 @@ pub(crate) struct DrawTrack {
     pub unledgered: u64,
     pub past_footprint: u64,
     pub ops: u64,
+    /// `XUMA_TEXPRESENCE` (texpresence.rs).
+    pub(crate) texp: texpresence::Presence,
+}
+
+/// Whether the causes of slot writes are kept (`slot_why`): the tracker's or texpresence's.
+#[inline]
+pub(crate) fn why_on() -> bool {
+    mt::on() || texpresence::on()
 }
 
 /// `slot_why`'s code for a write that ended `Exit::Written` with a view of something (not the
@@ -427,10 +437,10 @@ impl VulkanBackend {
     }
 
     /// The tracker's note of how a write of slot `index` ended (`why`: a [`mt::Slot`] or
-    /// [`WRITTEN`]). One load of a `OnceLock<bool>` when the tracker is off.
+    /// [`WRITTEN`]). Two loads of a `OnceLock<bool>` when the tracker and texpresence are off.
     #[inline]
     pub(crate) fn mt_why(&mut self, index: u32, why: u8) {
-        if !mt::on() {
+        if !why_on() {
             return;
         }
         let i = index as usize;

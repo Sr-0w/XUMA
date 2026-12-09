@@ -292,6 +292,7 @@ impl Store {
         let end = off as usize + bytes.len();
         if end > s.len || bytes.is_empty() {
             if end > s.len {
+                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreWritePast, 1);
                 umem::loud::invariant("descriptor write past its buffer (not written)", || format!("vkback: buffer {sel} +{off:#x} len {} of {:#x}", bytes.len(), s.len));
             }
             return;
@@ -368,6 +369,7 @@ impl Store {
                 let Some((ptr, addr, count)) = stage.take(&self.dev, left, serial) else {
                     // No staging memory: every block stays dirty for the next update, said aloud.
                     drop(stage);
+                    crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreNoStaging, 1);
                     umem::loud::invariant("slot update: no staging memory (blocks left for the next submission)", || format!("vkback: {total} blocks, serial {serial}"));
                     for (sel, d) in dirty.iter().enumerate() {
                         for &(wi, mut bits) in d {
@@ -414,6 +416,8 @@ impl Store {
 
     fn note_gather(&self, out: &[Update], blocks: u64, t0: std::time::Instant) {
         self.stats.updates.fetch_add(1, Relaxed);
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreUpdates, 1);
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreBlocks, blocks);
         self.stats.pieces.fetch_add(out.len() as u64, Relaxed);
         self.stats.blocks.fetch_add(blocks, Relaxed);
         self.stats.largest.fetch_max(blocks, Relaxed);
@@ -435,12 +439,14 @@ impl Store {
                 None => match self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cbs.pool).command_buffer_count(1)) {
                     Ok(v) => v[0],
                     Err(e) => {
+                        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreLost, 1);
                         umem::loud::invariant("slot update: no command buffer (the update is lost)", || format!("vkback: {e}, serial {serial}"));
                         return None;
                     }
                 },
             };
             if let Err(e) = self.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) {
+                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreLost, 1);
                 umem::loud::invariant("slot update: no command buffer (the update is lost)", || format!("vkback: begin {e}, serial {serial}"));
                 cbs.free.push(cb);
                 return None;
@@ -471,6 +477,7 @@ impl Store {
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT)];
             self.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
             if let Err(e) = self.dev.end_command_buffer(cb) {
+                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreLost, 1);
                 umem::loud::invariant("slot update: no command buffer (the update is lost)", || format!("vkback: end {e}, serial {serial}"));
                 cbs.free.push(cb);
                 return None;

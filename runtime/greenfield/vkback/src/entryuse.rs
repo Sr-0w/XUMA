@@ -240,6 +240,7 @@ impl VulkanBackend {
     pub(crate) fn entry_idle_evicted(&mut self, id: u64) {
         let present = self.entry_use_present;
         let slots: Vec<u32> = self.img_slots.get(&id).map_or(vec![], |v| v.iter().copied().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect());
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::EntryIdleNulled, slots.len() as u64);
         for s in slots {
             self.slot_reset(s);
             self.write_null_slot(s);

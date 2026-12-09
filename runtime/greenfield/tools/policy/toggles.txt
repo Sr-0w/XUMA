@@ -218,6 +218,7 @@ XUMA_DXIL_PROBE        test   dxil-probe for the shader tests (shtest.rs)
 XUMA_MATTRACK          debug  material tracking (umem mattrack.rs)
 XUMA_MATTRACK_FILE     path   material tracking output (umem mattrack.rs)
 XUMA_MATTRACK_SPV      debug  material tracking of SPIR-V (umem mattrack.rs)
+XUMA_TEXPRESENCE       debug  1 = per present, the textures the graphics calls read by class, the events that touch many at once, and a line on a spike (vkback mattrack/texpresence.rs): removed once the periodic texture blackout is explained
 XUMA_PRESENT_DEPTH     tune   frames a present may run ahead (boxon-gpu-vk queue.rs)
 XUMA_SHADER_INFO       debug  shader statistics of the driver (dev.rs)
 XUMA_SHTEST_KEEP       test   keeps the shader test files (shtest.rs)

@@ -654,6 +654,11 @@ impl Live {
         }
         if matches!(rec.call, Call::ViewEntry { .. } | Call::ViewShape { .. } | Call::ViewForget { .. }) {
             let ok = self.table.apply(&rec.call);
+            crate::mattrack::texpresence::ev(match (ok, &rec.call) {
+                (false, _) => crate::mattrack::texpresence::Ev::ViewRefused,
+                (true, Call::ViewForget { .. }) => crate::mattrack::texpresence::Ev::ViewForgets,
+                _ => crate::mattrack::texpresence::Ev::ViewEntries,
+            }, 1);
             // Pass B item 2: a shape's row, once, for the shaders that read placed buffer views
             // by address.
             if ok
@@ -729,6 +734,7 @@ impl Live {
                 self.be.derived_reach();
                 self.be.hwrt_execute_upkeep();
                 self.be.index_slots_begin();
+                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::IndexSlots, slots.len() as u64);
                 self.slot_reads(slots, seq);
                 // Slots written again from title memory (`Live::retry_slot_reads`).
                 let retry = self.retry_slot_reads();
@@ -1085,6 +1091,7 @@ impl Live {
                 self.be.tick(seq);
                 if with_slots {
                     self.slot_reads(&c.slots, seq);
+                    self.texp_call(c.entry, &c.slots);
                 }
                 _timer = fastlist::CallTimer::new(c);
                 if self.run_fast_call(list, c) {
@@ -1123,6 +1130,7 @@ impl Live {
                 self.be.tick(seq);
                 if with_slots {
                     self.slot_reads(&c.slots, seq);
+                    self.texp_call(c.entry, &c.slots);
                 }
             }
             let be = &mut self.be;

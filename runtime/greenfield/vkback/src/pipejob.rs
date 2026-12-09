@@ -906,6 +906,7 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
     if cache == vk::PipelineCache::null() {
         return Ok(0);
     }
+    crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::CacheSaves, 1);
     let parts = SHARD_SETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&vk::Handle::as_raw(cache)).cloned()).unwrap_or_else(|| vec![cache]);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

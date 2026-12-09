@@ -127,6 +127,7 @@ impl VulkanBackend {
     }
 
     pub(crate) fn rebuild_view_heaps(&mut self) {
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::HeapRebuilds, 1);
         self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
         self.hot_counts.clear_view_heap();
         if let Some(&(s, e)) = self.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
@@ -1026,7 +1027,7 @@ impl VulkanBackend {
     fn slot_exit(&mut self, addr: u64, exit: Exit) {
         // The material tracker's cause of a null slot (mattrack.rs `mt_slot`).
         let null_view = std::mem::take(&mut self.mt_null_view);
-        if umem::mattrack::on()
+        if crate::mattrack::why_on()
             && let Some(index) = self.slot_index(addr)
         {
             self.mt_why(index, crate::mattrack::exit_code(exit, null_view));
@@ -1161,6 +1162,7 @@ impl VulkanBackend {
     /// Null descriptors at a shader-visible slot, in every binding it can be read through (and its
     /// raw twin).
     pub(crate) fn write_null_slot(&mut self, index: u32) {
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::NullWrites, 1);
         if self.image_slots.contains(index) {
             self.show_image(index, None);
         }

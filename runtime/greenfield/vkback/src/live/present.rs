@@ -54,6 +54,10 @@ impl Live {
         if let Some(line) = self.be.mattrack_present(self.stats.presents) {
             (self.log)(&line);
         }
+        // `XUMA_TEXPRESENCE`: the textures the frame's draws read, by class; spikes at once.
+        for line in self.be.texp_present(self.stats.presents) {
+            (self.log)(&line);
+        }
         if self.stats.presents % 300 == 0 {
             for line in self.be.derived_lines() {
                 (self.log)(&line);

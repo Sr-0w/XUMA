@@ -477,6 +477,7 @@ impl TexWatch {
         self.partial_at.entry(id).or_insert((std::time::Instant::now(), named));
         self.partial_held.insert(id, held);
         self.partial_fills += 1;
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::FillsPartial, 1);
         self.stale_mark(id, Stale::Partial);
         self.retry.after(id, PARTIAL_EVERY);
     }
@@ -506,6 +507,11 @@ impl TexWatch {
     /// Whether `id` is partly filled now.
     pub fn is_partial(&self, id: u64) -> bool {
         self.stale.get(&id).is_some_and(|&(_, h)| h == Stale::Partial)
+    }
+
+    /// What `id` shows other than its memory's contents now (None: filled with them, or not watched).
+    pub fn stale_of(&self, id: u64) -> Option<Stale> {
+        self.stale.get(&id).map(|s| s.1)
     }
 
     /// Partly filled textures now that `named` says a slot names.

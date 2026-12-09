@@ -287,6 +287,12 @@ impl VulkanBackend {
         if key.1 != GPU_UNFILLED && !self.tex_filled(id) {
             self.reserve.gains += 1;
         }
+        if crate::mattrack::texpresence::on() {
+            crate::mattrack::texpresence::ev(if key.1 == GPU_UNFILLED { crate::mattrack::texpresence::Ev::FillsDeferred } else { crate::mattrack::texpresence::Ev::Fills }, 1);
+            if key.1 != GPU_UNFILLED {
+                self.texp_life(id, crate::mattrack::texpresence::Life::Filled);
+            }
+        }
         self.tex_keys.insert(id, key);
     }
 

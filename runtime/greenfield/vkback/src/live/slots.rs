@@ -447,6 +447,15 @@ impl Live {
         retry
     }
 
+    /// `XUMA_TEXPRESENCE`: a list call's slot reads, after its slot writes (mattrack/texpresence.rs).
+    #[inline]
+    pub(super) fn texp_call(&mut self, entry: u16, slots: &[SlotRead]) {
+        if crate::mattrack::texpresence::on() {
+            let stale = &self.stale_words;
+            self.be.texp_reads(entry, slots, &self.table, |a| stale.contains_key(&a));
+        }
+    }
+
     pub(super) fn slot_reads(&mut self, slots: &[SlotRead], seq: u64) {
         if slots.is_empty() {
             return;

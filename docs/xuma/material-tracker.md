@@ -340,3 +340,40 @@ emits.
 5. Is the occurrence ordinal good enough for instancing in the title's main passes? The first run
    will tell, from the swap rate on sites with occurrence > 0.
 6. Contribution: the lead chose (a), written as a proposal (section 3.1); not built.
+
+## 11. Texture presence per present (`XUMA_TEXPRESENCE=1`, 2026-12-09)
+
+A light companion, built for the periodic blackout the lead saw at the boat (every few seconds
+every mesh texture black for a fraction of a second). Code: vkback `mattrack/texpresence.rs`. It
+needs neither `XUMA_TEXPATH` nor `XUMA_MATTRACK` (it shares their slot causes, `slot_why`). No
+run has used it yet.
+
+* **What it counts.** The slot reads the PE side sends with each graphics call (draw, indexed
+  draw, mesh dispatch, an indirect execute under a graphics pipeline), each host index once per
+  present at its first read, after the call's slot writes. Each texture read is classed from the
+  title's words (view table) and the renderer's state: `ok` (a filled copy, or an image not from
+  title memory), `null` (the title's null view), `unfilled` (not filled yet, partly filled, an
+  older fill), `remade` (let go and not made again, made again in the last two presents, or a
+  slot naming a copy that is gone), `stale` (a view-table entry forgotten or of another
+  generation, past the table, or words that are no view where the slot showed an image),
+  `dropped` (nulled by a supersede, level replacement, in-place drop, source gone, or Live's
+  `stale_words`), `other` (retry owed, refused for good, no write recorded, a buffer view where
+  the words name a texture).
+* **Events per present** (relaxed atomics, any thread): null descriptors written, evictions (and
+  those of the reserve), reclaims at the limit and their GPU waits, copies made again, images
+  retired (and kept for slots still showing them), slots nulled by kind, retry and index slots,
+  fills (deferred, partial), view-table entries, forgets and refusals, view heap rebuilds, slot
+  updates and blocks, slot updates skipped (no staging) or lost (no command buffer), descriptor
+  writes past the buffer, pipeline cache saves.
+* **Lines in err.log.** Every 60 presents `texpresence: presents A-B: ...` (the window's sums,
+  the worst present, the events). On a spike, at once, `texpresence SPIKE present N t=<unix>
+  run <s>: ...`: non-`ok` reads above 4 times their median over the last 120 presents and at
+  least 64 above it, or `ok` reads below a quarter of their median (when that is at least 256);
+  the present's classes, the events of this present and the one before, and the first 16
+  offending reads (`[slot index, res, tex, class: cause; made / let go / filled N presents and
+  ms ago]`).
+* **Limits.** It sees what the CPU knows when the call is recorded: a blackout with every read
+  `ok` and no event points past the CPU state (the slot update on the GPU, the descriptor buffer
+  binding, the samplers, the shaders). Slots reached only through a dynamic heap index (bindless)
+  are not in the calls' reads. With `VKB_LIST_THREADS` above 1, an indirect execute is classed
+  by the renderer's bound pipeline, not the list's. Cost when off: one `OnceLock` load per hook.

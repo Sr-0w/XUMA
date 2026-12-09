@@ -190,6 +190,8 @@ impl VulkanBackend {
                 self.images.insert(id, i);
                 self.reserve.gains += 1;
                 self.lazy.remove(&id);
+                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::Remade, 1);
+                self.texp_life(id, crate::mattrack::texpresence::Life::Made);
                 self.unnamed_put(id);
                 Ensured::Made
             }
@@ -352,6 +354,8 @@ impl VulkanBackend {
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::Evicted, 1);
+        self.texp_life(id, crate::mattrack::texpresence::Life::LetGo);
         umem::texpath::gone_as(id, umem::texpath::Gone::Idle);
         self.derived_texture_gone(id);
         let views = self.take_views(img.image);
@@ -503,6 +507,7 @@ impl VulkanBackend {
         let piece = piece.is_some();
         let tick = crate::tick::Tick::now();
         self.reclaimed.at_limit += 1;
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::ReclaimAtLimit, 1);
         // Empty blocks first: free now, nothing evicted.
         let freed = self.arena.reclaim_empty(&self.d.dev, false);
         self.reclaimed.blocks += freed as u64;
@@ -533,6 +538,7 @@ impl VulkanBackend {
         let (sems, vals) = ([self.timeline], [self.serial]);
         let passed = unsafe { self.d.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 5_000_000_000) }.is_ok();
         self.reclaimed.waits += 1;
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::ReclaimWaits, 1);
         self.reclaimed.waited += t0.elapsed();
         self.pf("wait: budget reclaim (the GPU past the evicted images)", tick);
         if !passed || self.lost {
@@ -599,6 +605,7 @@ impl VulkanBackend {
                 continue;
             }
             let n = self.evict_for_reserve(short as u64, kind, true, &mut cands);
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::ReserveEvicted, n);
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }
@@ -612,6 +619,7 @@ impl VulkanBackend {
                 continue;
             }
             let n = self.evict_for_reserve(short as u64, kind, false, &mut cands);
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::ReserveEvicted, n);
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }

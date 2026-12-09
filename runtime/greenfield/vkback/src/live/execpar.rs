@@ -919,6 +919,12 @@ impl Live {
             self.be.exact.clear_due();
             self.be.pf("live: slot_reads in lists (resolve, cache, write_view)", t_slots);
         }
+        if crate::mattrack::texpresence::on() {
+            for &cidx in &cl.slot_calls {
+                let c = &calls[cidx as usize];
+                self.texp_call(c.entry, &c.slots);
+            }
+        }
         for (cidx, sidx, key, off) in exact_slots {
             if cl.last_op_idx.is_some_and(|lo| cidx <= lo) {
                 exact_reads.push((cidx, key, off));

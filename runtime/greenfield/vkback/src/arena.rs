@@ -700,6 +700,7 @@ impl crate::VulkanBackend {
         }
         let retry = std::mem::take(&mut self.retry_slots);
         self.count_remade(crate::remade::Why::Retry, retry.len());
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::RetrySlots, retry.len() as u64);
         retry
     }
 
