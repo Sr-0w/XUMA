@@ -35,6 +35,22 @@ comes before the earlier ones, which stay as they were.
   * Step 2 is done (a80f82a7): buffer descriptors built on the card from the driver's template
     are byte-exact against the driver (GPU test).
   * Next: the entry table and the expansion reading the records (steps 1 and 3).
+* **2026-12-09 morning (latest), the boat: about 17.7 fps; CPU about 50 ms, GPU about 56 ms** (vk288; STRICT clean with defaults, vk289).
+  * **New defaults:** parallel list recording (4 threads, C9.4-conformant: a list that changes a slot runs serially at its place).
+  * **Also in:**
+    * the clamp prologue kept shared when no store since it can reach the record (`sync/reach.rs`: images by physical page, buffers by unordered-access buffers): GPU -4 ms;
+    * list starts in O(1);
+    * memory priorities.
+  * **Card-side copies, first slice** (merged, `UMEM_CARD_COPY_MB`, off):
+    * correct in STRICT (vk291: 11,681 samples, 0 differing);
+    * ineffective: 8 of 63 MiB copied, with remap churn and drains from rebinds;
+    * vk290 crashed once (exit 139), unexplained.
+  * **Next for the GPU:**
+    * measure what the binds cost against what copies save;
+    * consider copies at an address of their own read by the shaders (larp's way: a translator change, no rebind);
+    * find what the 33 ms of dispatches read (by-address reads are not in `VKB_USAGE`).
+  * **Next for the CPU:** pass B v2 (slot misses about 21 ms); run_list's remaining serial work.
+  * **Texture blackout:** seen once by the lead (vk281), not since; `XUMA_TEXPRESENCE=1` is the switch to catch it.
 * **2026-12-09 night, the boat:** about 15 fps; CPU 56-64 ms, GPU 64-68 ms. The GPU is the limit.
   * **CPU fixes, all measured** (`runs/2026-12-08-common.md`, vk268-vk276):
     * C9.4's scope check (-9.5 ms a frame);
