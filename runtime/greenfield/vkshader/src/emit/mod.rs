@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod counted;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -555,14 +556,18 @@ pub mod lowering {
     /// clamp and shift back per descriptor load, and an offset the driver folds into the load
     /// (`xleff.md`).
     pub const TABLE_SLOTS: u32 = 32;
-    pub const ALL: u32 = 63;
+    /// A loop that ends by a count written in the code (constant start, step and bound) gets
+    /// no iteration limit: it makes the console's passes whatever the stage's shortcut limit
+    /// is, and keeps one exit (`counted.rs`, `xlaudit.md`).
+    pub const COUNTED_LOOPS: u32 = 64;
+    pub const ALL: u32 = 127;
     /// The baseline's lowering (2026-12-08, `lowering-poc.md`): REGIONS and NO_DIAG. Not FINITE
     /// (waits for the console's answer to finding 4), not WAVE (a regression). `XUMA_LOWER=0`
     /// gives the lowering before them. Under `VKB_STRICT=1` the past-the-window diagnostic stays
     /// in the shaders (no NO_DIAG): a STRICT run keeps counting those accesses (rule 32).
     /// UNIFORM_READS and TABLE_SLOTS since 2026-12-09 (`xleff.md`): `XUMA_LOWER=5` is the
-    /// baseline's translation.
-    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS;
+    /// baseline's translation. COUNTED_LOOPS since 2026-12-09 (`xlaudit.md`).
+    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS | COUNTED_LOOPS;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

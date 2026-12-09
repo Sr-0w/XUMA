@@ -512,6 +512,12 @@ impl crate::VulkanBackend {
         let cb = self.cb.unwrap_or(cb);
         self.twins_before_op();
         let cb = self.pre_op(cb, "op: dispatch");
+        if self.marks_on {
+            if let (Some((x, y, z)), Some(m)) = (direct, self.marks.iter().rposition(|m| m.1 == "op: dispatch")) {
+                let size = tr.first().and_then(|t| t.threads).unwrap_or([0; 3]);
+                self.prof_direct.push((m as u32, [x, y, z], size));
+            }
+        }
         let (words_buf, words_len) = self.push_block(Stage::Compute, &tr);
         let words = &words_buf[..words_len];
         self.threads_x = 0;
