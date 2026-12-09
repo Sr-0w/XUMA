@@ -46,21 +46,6 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         if loc.remaining < need {
             return;
         }
-        // Draw records: read in place by the driver, no clamp (lib.rs `indirect_draw_native`).
-        if matches!(kind, IndirectKind::Draw | IndirectKind::DrawIndexed) && loc.offset % 4 == 0 {
-            let count = match count_range.filter(|_| count != 0) {
-                Some((b, _)) => match self.span(b + count_offset, 4, "indirect count past its buffer object run") {
-                    Some(c) if c.remaining >= 4 && c.offset % 4 == 0 => Some(Some((c.buffer, c.offset))),
-                    _ => None,
-                },
-                None => Some(None),
-            };
-            if let Some(count) = count {
-                self.draw_call(DrawCall::Indirect { kind, buffer: loc.buffer, offset: loc.offset, count });
-                self.out.indirects += 1;
-                return;
-            }
-        }
         let code = match kind {
             IndirectKind::Draw => 0u32,
             IndirectKind::DrawIndexed => 1,
@@ -115,7 +100,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         self.out.dirty = true;
         match kind {
             IndirectKind::Dispatch | IndirectKind::DispatchSingle => self.dispatch_call(None, Some((sbuf, off))),
-            k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off, count: None }),
+            k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off }),
         }
         self.out.indirects += 1;
     }
