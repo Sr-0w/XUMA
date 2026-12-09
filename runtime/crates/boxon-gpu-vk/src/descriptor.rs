@@ -473,10 +473,6 @@ pub(crate) extern "system" fn copy_simple(_this: This, count: u32, dst: u64, src
             crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
         };
         // SAFETY: as above.
-        #[cfg(not(windows))]
-        unsafe {
-            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
-        };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
@@ -615,8 +611,6 @@ pub(crate) extern "system" fn create_heap(
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
     }
-    #[cfg(not(windows))]
-    let _ = visible;
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 

@@ -1,13 +1,6 @@
-//! Live present into the title's own window. winex11 keeps each HWND's X window in the window
-//! property `__wine_x11_whole_window` (winex11 window.c `whole_window_prop`); the PE side reads it
-//! (boxon-gpu-vk vklive) and hands it over (`OP_LIVE_WINDOW`, [`set_game_window`]). Here, as winex11
-//! does for a Vulkan surface (window.c `create_client_window`), a child X window is made inside it,
-//! on a connection of our own, and a swapchain on the shared device shows the title's present
-//! source in it. Input stays Wine's: the child selects no input, so the X server delivers keys and
-//! the mouse to the whole window, as for winex11's own client window.
-//!
-//! Only winex11: with winewayland the property is not set and nothing is shown (the PE side logs
-//! it). See docs/learnings/present.md.
+//! Live present into the title's own window: boxon-gpu-vk (vklive) hands over the title's HWND
+//! (`OP_LIVE_WINDOW`, [`set_game_window`]), and a swapchain on the shared device shows the title's
+//! present source in it (`win32.rs`).
 use crate::dev::Dev;
 use ash::vk;
 use std::collections::VecDeque;
@@ -20,13 +13,7 @@ mod menu;
 mod overlay;
 mod scale;
 mod shot;
-#[cfg(unix)]
-mod xcb;
-#[cfg(windows)]
 mod win32;
-#[cfg(unix)]
-use xcb as platform;
-#[cfg(windows)]
 use win32 as platform;
 
 /// What a present shows: the title's frame (with the compile line over it for a moment after a
@@ -36,10 +23,10 @@ pub enum Source<'a> {
     Overlay { text: &'a str, done: usize, total: usize },
 }
 
-/// The X window of the title's HWND (0: none known yet), from the PE side.
+/// The title's HWND (0: none known yet), from the PE side.
 static GAME_WINDOW: AtomicU64 = AtomicU64::new(0);
 
-/// The PE side's `OP_LIVE_WINDOW`: the title's window is now X window `window`.
+/// The PE side's `OP_LIVE_WINDOW`: the title's window is now `window` (an HWND).
 pub fn set_game_window(window: u64) {
     GAME_WINDOW.store(window, Relaxed);
 }
@@ -48,7 +35,7 @@ pub fn set_game_window(window: u64) {
 #[derive(Default)]
 pub struct Window {
     presenter: Option<Presenter>,
-    /// The X window a presenter could not be made for (tried again once the PE side names another).
+    /// The window a presenter could not be made for (tried again once the PE side names another).
     failed_for: u64,
     /// Presents with no game window known (logged once).
     no_window: u64,

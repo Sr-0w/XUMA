@@ -12,12 +12,6 @@ use vicrec::event::{Parsed, Reader};
 
 #[allow(unused_mut)]
 fn read_exact_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        f.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
         while !buf.is_empty() {

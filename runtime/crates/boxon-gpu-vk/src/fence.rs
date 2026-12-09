@@ -118,8 +118,6 @@ fn set_event(event: usize) {
     unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
     };
-    #[cfg(not(windows))]
-    let _ = event;
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

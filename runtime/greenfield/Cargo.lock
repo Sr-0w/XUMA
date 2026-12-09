@@ -425,7 +425,6 @@ name = "umem"
 version = "0.1.0"
 dependencies = [
  "ash",
- "libc",
  "windows-sys",
 ]
 
@@ -446,7 +445,6 @@ name = "vicrec"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "libc",
  "lz4_flex",
  "windows-sys",
 ]
@@ -460,12 +458,21 @@ dependencies = [
  "boxon-formats",
  "boxon-vkshader",
  "frame",
- "libc",
  "png",
  "rusqlite",
  "serde_json",
  "umem",
  "vicrec",
+ "windows-sys",
+]
+
+[[package]]
+name = "vkback-bridge"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "umem",
+ "vkback",
  "windows-sys",
 ]
 

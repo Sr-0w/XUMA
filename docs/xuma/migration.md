@@ -10,7 +10,11 @@ This repository holds XUMA alone.
   "Merge branch 'xuma/xlaudit': a wave's path, console against host"). It corresponds to commit
   **`13f4b1bbd49078b0edb43d22426a9b9a0a02fcd4`** here (same tree). Work committed on the old branch
   after `f468ef8b` is not here: carry it over as below.
-* Paths are unchanged (`runtime/`, `docs/xuma/`), so patches apply as they are.
+* Paths are unchanged (`runtime/`, `docs/xuma/`), so patches apply as they are, except the bridge:
+  `runtime/greenfield/wine/vkback-bridge/` is `runtime/greenfield/vkback-bridge/` here, and
+  `runtime/greenfield/wine/codes.rs` is `runtime/greenfield/vkback-bridge/src/codes.rs` (renumbered:
+  the Linux-only calls are gone). Patches to those paths are ported by hand (legacy removal,
+  2026-12-09, branch `xuma/legacy-removal`).
 
 ## How it was made
 

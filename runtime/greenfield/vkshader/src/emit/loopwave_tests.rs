@@ -62,12 +62,9 @@ fn a_wave_loop_s_closing_branch_is_taken_by_each_host_wave() {
         });
         lower::TEST_HOST_WAVE.set(was);
         let out = out.unwrap_or_else(|e| panic!("host waves of {host_wave}: {e}"));
-        #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
             let mut dxil = out.dxil.clone();
             v.validate(&mut dxil).unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
         }
-        #[cfg(not(windows))]
-        let _ = out;
     }
 }

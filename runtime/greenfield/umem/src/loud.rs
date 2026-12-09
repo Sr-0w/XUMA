@@ -2,7 +2,7 @@
 //! fails loudly instead of being made to work by a guess.
 //!
 //! [`fail`] is the one place such an error goes, for umem and vkback (vkback links umem, so both
-//! share these statics in vkback-unix.so). Per kind: the first [`FULL`] hits are logged in full
+//! share these statics in one process). Per kind: the first [`FULL`] hits are logged in full
 //! (the caller's detail: raw words, hash, queue, frame; plus the call site and thread), every hit
 //! is counted, and [`summary`] gives the counts for the renderer's stats line, so nothing is
 //! silent. [`invariant`] is the same for our own bookkeeping (rule 32c).
@@ -13,7 +13,7 @@
 //! Reason: rule 32d, the gates run once per branch with it. Removal: not planned (a kept option).
 //! boxon-hle (PE side, no umem) has its own copy reading the same variable: `boxon_hle::loud`.
 //!
-//! Thread: any caller's. The full lines go through the warn sink (vkback-unix: its log writer
+//! Thread: any caller's. The full lines go through the warn sink (vkback-bridge: its log writer
 //! thread, rule 31); only a strict abort writes in place, as the process ends anyway.
 
 use std::panic::Location;

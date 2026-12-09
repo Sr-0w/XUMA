@@ -1,5 +1,5 @@
 //! Live driver: the title's GPU calls as they happen (the recorder's event
-//! stream, handed over in batches by the Wine side), replayed on
+//! stream, handed over in batches by boxon-gpu-vk through the bridge), replayed on
 //! [`VulkanBackend`] the way [`frame::replay::Replayer`] replays a capture.
 //!
 //! Differences to the capture replay, all because the title is running:
@@ -257,15 +257,6 @@ pub struct Live {
 fn rdc_api() -> Option<*const *const std::ffi::c_void> {
     static API: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let a = *API.get_or_init(|| unsafe {
-        #[cfg(unix)]
-        let get = {
-            let lib = libc::dlopen(c"librenderdoc.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
-            if lib.is_null() {
-                return 0;
-            }
-            libc::dlsym(lib, c"RENDERDOC_GetAPI".as_ptr())
-        };
-        #[cfg(windows)]
         let get = {
             use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
             let lib = GetModuleHandleA(c"renderdoc.dll".as_ptr().cast());
@@ -1338,15 +1329,8 @@ pub fn gpu_clock() -> u64 {
     (now - *START.get_or_init(|| now)) / 10
 }
 
-/// The title's QueryPerformanceCounter: Wine counts CLOCK_MONOTONIC_RAW in 100 ns ticks.
+/// The title's QueryPerformanceCounter, in 100 ns ticks.
 pub fn system_clock() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
-        t.tv_sec as u64 * 10_000_000 + t.tv_nsec as u64 / 100
-    }
-    #[cfg(windows)]
     {
         use std::sync::OnceLock;
         use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};

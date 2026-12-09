@@ -10,8 +10,10 @@ handles them); world clock from autorun.txt 'in the world at'. For every frame i
   - from vkback's `frec` line (frec.rs): renderer CPU, profile labels that moved, pipelines made / translation jobs
     (other threads), title bytes, and the PE side's note (title thread wall and CPU between Presents, heap-sync us,
     DirectStorage requests/KiB);
-  - from sched.txt (schedsamp.py): on-CPU and run-queue wait per thread group;
-  - from perf.data (perfrun.sh, CLOCK_MONOTONIC samples): the top leaf functions per thread group in the frame.
+  - from sched.txt: on-CPU and run-queue wait per thread group;
+  - from perf.data (CLOCK_MONOTONIC samples): the top leaf functions per thread group in the frame.
+  (sched.txt and perf.data came from Linux-only samplers, removed with the Linux path on 2026-12-09:
+  Windows runs have neither, and those parts are skipped.)
 Prints the distribution over ALL frames of the window (except frames with fresh shader work, frec pexl/xl/pipe:
 exempt from the goal, counted apart), the class split of the frames over min_ms (default 33.3), and
 the N (20) slowest frames with their cause class and evidence. Classes (largest share of the frame wins):

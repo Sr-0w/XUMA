@@ -727,20 +727,6 @@ fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
 
-#[cfg(not(windows))]
-fn host() -> Box<dyn Source> {
-    struct Nothing;
-    impl Source for Nothing {
-        fn pad(&mut self, _: usize) -> Option<PadState> {
-            None
-        }
-        fn keys(&mut self) -> Vec<KeyState> {
-            Vec::new()
-        }
-        fn rumble(&mut self, _: usize, _: Motors) {}
-    }
-    Box::new(Nothing)
-}
 
 fn configured_source() -> Box<dyn Source> {
     if let Some(raw) = boxon_core::env::var_os("BOXON_INPUT_REPLAY")

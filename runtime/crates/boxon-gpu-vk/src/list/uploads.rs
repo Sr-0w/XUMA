@@ -8,18 +8,7 @@ use crate::object::This;
 pub(super) use crate::upload::Upload;
 
 /// The memory of [`allocate_upload`] where no host GPU reads it by address.
-#[cfg(not(windows))]
-pub(super) struct Upload(Vec<u8>);
 
-#[cfg(not(windows))]
-impl Upload {
-    pub(super) fn new(len: usize) -> Option<Upload> {
-        Some(Upload(vec![0; len]))
-    }
-    pub(super) fn start(&mut self) -> *mut u8 {
-        self.0.as_mut_ptr()
-    }
-}
 
 /// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
 /// owns until it is reset, which the CPU writes and the GPU reads at the

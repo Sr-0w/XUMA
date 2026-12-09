@@ -185,12 +185,11 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// The library that holds dxil-spirv (the DXIL -> SPIR-V translation itself) for `probe`: on
-/// Windows `dxil-spirv-c-shared.dll` beside dxil-probe.exe, which the loader takes first (the
-/// build script copies it there, runtime/third_party/dxil-spirv). `None` elsewhere: the Unix build
-/// links it by rpath from its own build tree (tools/build-dxil-probe.sh), not beside the probe.
+/// The library that holds dxil-spirv (the DXIL -> SPIR-V translation itself) for `probe`:
+/// `dxil-spirv-c-shared.dll` beside dxil-probe.exe, which the loader takes first (the build script
+/// copies it there, runtime/third_party/dxil-spirv).
 pub fn probe_library(probe: &std::path::Path) -> Option<std::path::PathBuf> {
-    cfg!(windows).then(|| probe.with_file_name("dxil-spirv-c-shared.dll"))
+    Some(probe.with_file_name("dxil-spirv-c-shared.dll"))
 }
 
 /// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries and of dxil-spirv's library
@@ -219,7 +218,7 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 /// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
 /// a folder of files until 2026-11-28, hence the function's name.
 ///
-/// The one place that names it (rule 3): the live renderer (vkback-unix) and `vk-store
+/// The one place that names it (rule 3): the live renderer (vkback-bridge) and `vk-store
 /// warm` both call it, so a warmed cache is the one the run reads. translate-dir is a child that
 /// inherits this process's environment, and its `--fingerprint` is boxon-vkshader's
 /// `emit::translation_fingerprint()`: the translator's source hash, the value of every `BOXON_*`

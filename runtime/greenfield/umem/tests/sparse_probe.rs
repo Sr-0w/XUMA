@@ -58,10 +58,7 @@ fn sparse_window_aliases_title_pages() {
         // (AMD's Windows driver makes capture/replay sparse buffers only below 2^48 and of at most
         // 16 GiB (umem lib.rs `WIN_SHIFT`): there the two windows take the addresses it gives; the
         // aliasing they show is the same.)
-        #[cfg(windows)]
         let (t1, t2) = (0u64, 0u64);
-        #[cfg(not(windows))]
-        let (t1, t2) = (BIAS + 0x10_0000_0000u64, BIAS + 0x20_0000_0000u64);
         let (s1, a1) = sparse_buffer(&h, GIB, t1).unwrap();
         let (s2, a2) = sparse_buffer(&h, GIB, t2).unwrap();
         println!("  windows at {a1:#x} and {a2:#x}");

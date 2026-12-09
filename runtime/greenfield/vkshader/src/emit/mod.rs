@@ -2529,19 +2529,7 @@ mod tests {
             v.validate(&mut vs.dxil.clone()).unwrap();
         }
         host.pipeline(&vs, &ps).unwrap();
-        // The hash check is Windows' D3D12 runtime's. Under wine the runtime is
-        // vkd3d-proton, which checks no hash (a zero digest is accepted), so the
-        // refusals are not asked there (found 2026-11-29, tests-shwin.sh).
-        // SAFETY: plain lookups of a loaded module and an export by name.
-        let under_wine = unsafe {
-            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        };
-        if under_wine {
-            eprintln!("under wine (vkd3d-proton checks no container hash): refusals not asked");
-            return;
-        }
+        // The hash check is Windows' D3D12 runtime's.
         // The runtime checks the container hash: no hash or a wrong one is
         // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
         // value; ours works with older ones too.)

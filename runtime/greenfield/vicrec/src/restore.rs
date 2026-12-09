@@ -18,12 +18,6 @@ use std::path::Path;
 
 #[allow(unused_mut)]
 fn read_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        f.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
         while !buf.is_empty() {
@@ -132,29 +126,6 @@ impl AnonMmap {
 
 impl MemoryBackend for AnonMmap {
     fn reserve(&mut self, base: u64, len: u64) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
-            let p = unsafe {
-                libc::mmap(
-                    base as *mut libc::c_void,
-                    len as usize,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED_NOREPLACE,
-                    -1,
-                    0,
-                )
-            };
-            if p == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
-            if p as u64 != base {
-                // Old kernels ignore the flag and treat it as a hint.
-                unsafe { libc::munmap(p, len as usize) };
-                return Err(io::Error::other(format!("mapped at {:#x}, not {base:#x}", p as u64)));
-            }
-        }
-        #[cfg(windows)]
         {
             use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
             let p = unsafe { VirtualAlloc(base as *const std::ffi::c_void, len as usize, MEM_RESERVE, PAGE_NOACCESS) };
@@ -180,24 +151,6 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.region_of(g).is_none() {
-                #[cfg(unix)]
-                {
-                    // SAFETY: MAP_FIXED_NOREPLACE never replaces a mapping.
-                    let p = unsafe {
-                        libc::mmap(
-                            g as *mut libc::c_void,
-                            GRANULE as usize,
-                            libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-                            -1,
-                            0,
-                        )
-                    };
-                    if p == libc::MAP_FAILED || p as u64 != g {
-                        return Err(io::Error::other(format!("{g:#x} is outside the reserved regions and cannot be mapped")));
-                    }
-                }
-                #[cfg(windows)]
                 {
                     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
                     let p = unsafe { VirtualAlloc(g as *const std::ffi::c_void, GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -217,18 +170,6 @@ impl MemoryBackend for AnonMmap {
         let mut g = addr & !(GRANULE - 1);
         while g < end {
             if self.committed.insert(g) {
-                #[cfg(unix)]
-                {
-                    // SAFETY: the granule lies inside a range we reserved.
-                    let r = unsafe {
-                        libc::mprotect(g as *mut libc::c_void, GRANULE as usize, libc::PROT_READ | libc::PROT_WRITE)
-                    };
-                    if r != 0 {
-                        self.committed.remove(&g);
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                #[cfg(windows)]
                 {
                     use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
                     let p = unsafe { VirtualAlloc(g as *const std::ffi::c_void, GRANULE as usize, MEM_COMMIT, PAGE_READWRITE) };
@@ -279,7 +220,7 @@ impl MemoryBackend for AnonMmap {
     }
 }
 
-/// A mapping of this process (from `/proc/self/maps`).
+/// A mapping of this process (from a `VirtualQuery` walk).
 #[derive(Clone, Debug)]
 pub struct HostMapping {
     pub start: u64,
@@ -288,19 +229,6 @@ pub struct HostMapping {
 }
 
 pub fn self_maps() -> Vec<HostMapping> {
-    #[cfg(unix)]
-    {
-        let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-        text.lines()
-            .filter_map(|l| {
-                let mut f = l.split_whitespace();
-                let (s, e) = f.next()?.split_once('-')?;
-                let name = f.nth(4).unwrap_or("").to_owned();
-                Some(HostMapping { start: u64::from_str_radix(s, 16).ok()?, end: u64::from_str_radix(e, 16).ok()?, name })
-            })
-            .collect()
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_FREE};
         let mut out = Vec::new();

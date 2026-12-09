@@ -53,8 +53,7 @@ pub mod runtime_thread {
         OURS.with(|o| o.get())
     }
 }
-#[cfg_attr(unix, path = "os_unix.rs")]
-#[cfg_attr(windows, path = "os_win.rs")]
+#[path = "os_win.rs"]
 mod os;
 pub mod timeline;
 
@@ -137,15 +136,9 @@ pub enum Prot { None, Read, ReadWrite }
 /// agree). A window is that big: `WIN_SHIFT`.
 pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// The device address umem asks for title address 0 (capture replay): every title mapping is bound into
-/// sparse windows at `title address + bias` (see [`Memory::device_bias`]; RADV ORs its PRT bit in, so the
-/// bias it gives is 0xffff_e000_0000_0000, flatva.md). Needs sparse binding and
-/// bufferDeviceAddressCaptureReplay. The only mode since flatimpl (the per-chunk mode without windows,
-/// which the HLE never chose, is gone); the value the sparse runs vk40-vk51 used.
-#[cfg(not(windows))]
-pub const BIAS_REQUEST: u64 = 0xffff_a000_0000_0000;
-/// AMD's Windows driver places capture-replay buffers only inside the 48-bit space (0x1_0000_0000_0000
-/// and above: VK_ERROR_UNKNOWN; vk-poc 2026-12-04).
-#[cfg(windows)]
+/// sparse windows at `title address + bias` (see [`Memory::device_bias`]). Needs sparse binding and
+/// bufferDeviceAddressCaptureReplay. AMD's Windows driver places capture-replay buffers only inside
+/// the 48-bit space (0x1_0000_0000_0000 and above: VK_ERROR_UNKNOWN; vk-poc 2026-12-04).
 pub const BIAS_REQUEST: u64 = 0x2000_0000_0000;
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -377,10 +370,7 @@ struct Window { buffer: vk::Buffer, da: u64 }
 /// AMD's Windows driver makes a capture-replay sparse buffer of at most 16 GiB (32 GiB:
 /// VK_ERROR_UNKNOWN; vk-poc 2026-12-04), so the title space is 8 back-to-back windows there, one
 /// flat device range (`title_window` makes them all).
-#[cfg(windows)]
 pub(crate) const WIN_SHIFT: u32 = 34;
-#[cfg(not(windows))]
-pub(crate) const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
 const WIN_SIZE: u64 = 1 << WIN_SHIFT;
 
 struct State {
@@ -422,10 +412,6 @@ struct State {
     /// The caller's own address space (start -> end, merged; [`Memory::host_range`]): never a title
     /// address, so no shader reaches it and the title window need not hold it.
     host: BTreeMap<usize, usize>,
-    /// Title ranges (start -> end) whose host view is being made again ([`Memory::title_keeps`]):
-    /// the title still holds their pages there, so the ledger goes on showing them while the book
-    /// does not map them. Empty between the title's mapping calls.
-    transit: BTreeMap<usize, usize>,
     /// Card-side copies of title pages (cardcopy.rs), and the memory of the replicas (replica.rs).
     cards: cardcopy::Cards,
     replicas: replica::Replicas,
@@ -461,7 +447,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
@@ -949,7 +935,6 @@ impl Memory {
         st.windows.insert(idx, w);
         eprintln!("umem: window {idx:#x} at {da:#x}");
         // The title windows all at once, first (they are one flat device range: `title_window`).
-        #[cfg(windows)]
         if idx == 0 {
             for k in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
                 self.window(st, k)?;
@@ -1008,7 +993,7 @@ impl Memory {
         // it in the book (C0: one publication point): the title's pool pages, and committed
         // virtual memory (memory-ledger.md 6).
         if let Some(first) = title {
-            self.publish_title(st, start, len, first);
+            self.publish_title(start, len, first);
         } else if !st.pools.values().any(|p| p.block == block) {
             let mut ledger = ledger::lock();
             let mut k = 0;
@@ -1042,7 +1027,7 @@ impl Memory {
             let m = st.maps.remove(&ms).unwrap();
             if m.title.is_some() {
                 // The title's pages leave the ledger's views with the book's mapping (C0).
-                self.unpublish_title(st, ms.max(s), (ms + m.len as usize).min(e));
+                self.unpublish_title(ms.max(s), (ms + m.len as usize).min(e));
             } else if !st.pools.values().any(|p| p.block == m.block) {
                 // Committed virtual memory leaves the ledger's views (memory-ledger.md 6).
                 let (from, to) = (ms.max(s) as u64, (ms + m.len as usize).min(e) as u64);
@@ -1317,10 +1302,6 @@ impl Memory {
         let from = CURSOR.load(Relaxed);
         let extents: Vec<(u64, u64)> = ledger.extents().filter(|e| e.0 >= from).chain(ledger.extents().filter(|e| e.0 < from)).collect();
         let (mut looked, mut bad) = (0usize, Vec::new());
-        // No title mapping call is half done (the caller's lock): nothing is in transit.
-        if let Some((&s, &e)) = st.transit.iter().next() {
-            bad.push(format!("{s:#x}..{e:#x}: kept by the title through an unview and never mapped again ({} ranges)", st.transit.len()));
-        }
         let mut last = from;
         'outer: for (base, len) in extents {
             for k in 0..len / ledger::PAGE {

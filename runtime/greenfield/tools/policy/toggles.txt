@@ -22,7 +22,7 @@
 #   gpu       boxon-gpu-vk toggle not reviewed yet for the vkback path (most serve the D3D12 path)
 #   option    a kept user option (not removed when an A/B ends): a setting the user chooses, off by default
 
-# --- greenfield: vkback, vkback-unix, umem
+# --- greenfield: vkback, umem
 VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_COVER              debug  coverage dump of one pipeline
@@ -60,7 +60,6 @@ VKB_PREAPPLY           debug  vk-replay
 VKB_PRESENT_CALL       ab     present target from Present, not from the barrier hint
 VKB_PRESENT_MODE       option swapchain present mode override (fifo, mailbox, immediate; default prefers immediate/mailbox, fifo uses 3 images for vsync/streaming, present.rs)
 VKB_PROBE              debug  vk-replay
-VKB_PTRACE_ANY         debug  prctl(PR_SET_PTRACER_ANY) for eu-stack
 VKB_REFRESH_MB         tune
 VKB_REFRESH_MS         tune
 VKB_ROOT_VRAM          ab     t254/scratch in BAR VRAM (replay: no difference, one run)
@@ -116,8 +115,6 @@ MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 XDG_CONFIG_HOME                  external
 XDG_DATA_HOME                    external
-WINEPREFIX                       external
-WINEHOMEDIR                      external
 BOXON_DATA_DIR                   gpu
 BOXON_OVERLAY_SCHEMA             path      external overlay config schema (.overlay.toml / .overlay.json; config_overlay.rs)
 BOXON_RENDER_SCALE               gpu
@@ -169,10 +166,6 @@ BOXON_TIMELINE                         gpu
 BOXON_TIMELINE_AT                      gpu
 BOXON_TIMELINE_FRAMES                  gpu
 BOXON_TRANSLATOR                       gpu
-BOXON_UMEM_SO                            gpu
-BOXON_VKB_UNIX                           path   override path to Wine libvkback_unix.so (unixgate.rs)
-VKB_UNIX_LIB                             path   override path to Wine libvkback_unix.so (unixgate.rs)
-BOXON_VKBACK_UNIX_DISABLE                option 1 = disable Wine libvkback_unix.so and route in-process via vkback-bridge (auto on native Windows)
 BOXON_UPLOAD_LOW                       gpu
 BOXON_VIEW_GUARD                       gpu
 BOXON_VIEW_INLINE                      gpu
