@@ -11,32 +11,42 @@ impl HwRt {
         let mut rows: Vec<(u64, Arc<HostAs>)> = self.map.iter().filter(|(_, a)| !a.top).map(|(&k, a)| (k, a.clone())).collect();
         let ids: Vec<umem::derived::DerivedId> = rows.iter().filter_map(|r| self.dests.get(&r.0).map(|d| d.0)).collect();
         let at: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| self.dests.contains_key(&r.0)).map(|(i, _)| i).collect();
-        // The aliases from the cache of this views epoch; the ledger asked for the rest.
-        if self.aliases.0 != key.1 {
-            self.aliases = (key.1, HashMap::default());
-        }
-        let missing: Vec<umem::derived::DerivedId> = ids.iter().copied().filter(|id| !self.aliases.1.contains_key(id)).collect();
+        // The aliases from the cache where the structure's views version is the one they were
+        // read at; the ledger asked for the rest.
+        let versions = umem::derived::views_versions(&ids);
+        let missing: Vec<(umem::derived::DerivedId, u64)> = ids.iter().zip(&versions).filter_map(|(&id, v)| {
+            let v = (*v)?;
+            (self.aliases.get(&id).map(|a| a.0) != Some(v)).then_some((id, v))
+        }).collect();
         self.stats.alias_asked += missing.len() as u64;
-        let mut found: HashMap<umem::derived::DerivedId, Vec<u64>> = missing.iter().map(|&id| (id, vec![])).collect();
-        for (i, others) in umem::derived::other_addresses_at_position(&missing) {
-            found.insert(missing[i], others);
+        let ask: Vec<umem::derived::DerivedId> = missing.iter().map(|m| m.0).collect();
+        for &(id, v) in &missing {
+            self.aliases.insert(id, (v, vec![]));
         }
-        self.aliases.1.extend(found);
-        if self.aliases.1.len() > 2 * ids.len() + 1024 {
+        for (i, others) in umem::derived::other_addresses_at_position(&ask) {
+            if let Some(a) = self.aliases.get_mut(&ask[i]) {
+                a.1 = others;
+            }
+        }
+        if self.aliases.len() > 2 * ids.len() + 1024 {
             let live: std::collections::HashSet<umem::derived::DerivedId> = ids.iter().copied().collect();
-            self.aliases.1.retain(|id, _| live.contains(id));
+            self.aliases.retain(|id, _| live.contains(id));
         }
         // STRICT: the cache against the ledger now (rule 32 if a structure's aliases moved
-        // without the views epoch changing).
+        // without its views version changing).
         if umem::loud::strict() {
             for (i, fresh) in umem::derived::other_addresses_at_position(&ids) {
-                if self.aliases.1.get(&ids[i]) != Some(&fresh) {
-                    umem::loud::fail("hardware RT: a bottom level's other addresses changed within one views epoch (instance table cache)", || format!("{:?}", ids[i]));
+                if self.aliases.get(&ids[i]).map(|a| &a.1) != Some(&fresh) {
+                    umem::loud::fail("hardware RT: a bottom level's other addresses changed with no change of its views version (instance table cache)", || format!("{:?}", ids[i]));
                 }
             }
         }
         for (i, id) in ids.iter().enumerate() {
-            let Some(others) = self.aliases.1.get(id).filter(|o| !o.is_empty()) else { continue };
+            // (A structure the ledger no longer knows shows nowhere else.)
+            if versions[i].is_none() {
+                continue;
+            }
+            let Some(others) = self.aliases.get(id).map(|a| &a.1).filter(|o| !o.is_empty()) else { continue };
             let a = rows[at[i]].1.clone();
             self.stats.alias_rows += others.len() as u64;
             rows.extend(others.iter().map(|&o| (o, a.clone())));

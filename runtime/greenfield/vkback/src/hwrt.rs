@@ -266,9 +266,9 @@ pub(crate) struct HwRt {
     /// (key, buffer, entries, the structures in it).
     table: Option<((u64, u64), Sub, u32, Vec<Arc<HostAs>>)>,
     /// The other addresses each registered bottom level shows at (`other_addresses_at_position`),
-    /// valid for the views epoch they were read at: a table made again asks the ledger only for
-    /// the structures it has not answered for since the views last changed.
-    aliases: (u64, HashMap<umem::derived::DerivedId, Vec<u64>>),
+    /// with the object's views version they were read at (`umem::derived::views_versions`): a
+    /// table made again asks the ledger only for structures whose own pages' views changed.
+    aliases: HashMap<umem::derived::DerivedId, (u64, Vec<u64>)>,
     /// Leases in use until a serial, and free ones (device local, host visible).
     leases: Vec<(u64, Sub, bool)>,
     /// Lease heaps: device local, host visible (`bufheap.rs`: one allocation per block).
@@ -360,7 +360,7 @@ impl HwRt {
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
         let data_access = d.keep.as_ref().is_some_and(|m| m.has_position_fetch());
-        Ok(HwRt { data_access, accel, prep, map: HashMap::default(), version: 0, table: None, aliases: (u64::MAX, HashMap::default()), leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
+        Ok(HwRt { data_access, accel, prep, map: HashMap::default(), version: 0, table: None, aliases: HashMap::default(), leases: vec![], heaps, store, graves: HashMap::default(), empty: None, tlas_entries: HashMap::default(), tlas_taken, pending_tops: vec![], missing_tops: Default::default(), entry0: false, fresh: vec![], compacts: std::collections::VecDeque::new(), qpool, qnext: 0, scratch_align, dests: HashMap::default(), inputs: vec![], named: vec![], stats: Stats::default(), unresolved_keys: vec![], built_at: HashMap::default(), made_how: HashMap::default(), forgotten_at: HashMap::default(), altered: None })
     }
 
     /// A lease of at least `size` bytes (device local, or host visible and mapped), given back

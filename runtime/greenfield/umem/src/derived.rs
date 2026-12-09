@@ -145,6 +145,9 @@ struct Object {
     /// Page-aligned title addresses and what each showed.
     pages: Vec<(u64, Seen)>,
     invalid: Option<(u64, u64)>,
+    /// Page transitions applied on the physical pages it showed (`views_versions`): what
+    /// `other_addresses_at_position` answers for it changes only with this count.
+    views: u64,
 }
 
 /// A change not yet reached by the owner's position.
@@ -185,6 +188,8 @@ pub struct Registry {
     next: u64,
     objects: HashMap<u64, Object>,
     by_addr: HashMap<u64, Vec<u64>>,
+    /// The objects by the physical pages they showed at registration (`Object::views`).
+    by_number: HashMap<u64, Vec<u64>>,
     pending: VecDeque<Pending>,
     /// Reported writes not yet reached by the owner's position, apart from the transitions: a
     /// write is applied as soon as the position reaches its own stream position, whatever
@@ -314,11 +319,14 @@ impl Registry {
         if self.pending.iter().any(|p| pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
             self.stats.registered_behind += 1;
         }
-        for &(addr, _) in &pages {
+        for &(addr, seen) in &pages {
             self.by_addr.entry(addr).or_default().push(id);
+            if let Seen::Page { number, .. } = seen {
+                self.by_number.entry(number).or_default().push(id);
+            }
         }
         self.stats.registered[kind.index()] += 1;
-        self.objects.insert(id, Object { kind, pages, ranges: ranges.iter().copied().filter(|r| r.1 > 0).collect(), content: 0, invalid: None });
+        self.objects.insert(id, Object { kind, pages, ranges: ranges.iter().copied().filter(|r| r.1 > 0).collect(), content: 0, invalid: None, views: 0 });
         DerivedId(id)
     }
 
@@ -411,6 +419,11 @@ impl Registry {
             match p.page {
                 Some((number, _, kind)) => {
                     self.views_epoch += 1;
+                    for id in self.by_number.get(&number).into_iter().flatten() {
+                        if let Some(o) = self.objects.get_mut(id) {
+                            o.views += 1;
+                        }
+                    }
                     let now = match kind {
                         ledger::TransitionKind::Shown => (Some(number), false),
                         ledger::TransitionKind::Hidden => (None, false),
@@ -489,8 +502,11 @@ impl Registry {
             crate::loud::invariant("derived: unregister of an object that is not registered", || format!("{id:?}"));
             return;
         };
-        for (addr, _) in o.pages {
+        for (addr, seen) in o.pages {
             unlink(&mut self.by_addr, addr, id.0);
+            if let Seen::Page { number, .. } = seen {
+                unlink(&mut self.by_number, number, id.0);
+            }
         }
         self.out.retain(|i| i.id != id);
     }
@@ -680,6 +696,14 @@ impl Registry {
         self.views_epoch
     }
 
+    /// Per object, the page transitions applied on the physical pages it showed, at the owner's
+    /// position (`None`: not registered): its `other_addresses_at_position` changes only when
+    /// this count does, whatever happens on other pages.
+    pub fn views_versions(&mut self, ledger: &mut Ledger, ids: &[DerivedId]) -> Vec<Option<u64>> {
+        self.drain(ledger);
+        ids.iter().map(|id| self.objects.get(&id.0).map(|o| o.views)).collect()
+    }
+
     /// The other addresses at which object `id` was seen whole at the owner's position (RT audit
     /// 4.4: a structure is named by any address that shows its pages): for each address that
     /// showed the page of its first byte, the same offset there, kept when every later page of
@@ -855,6 +879,14 @@ pub fn views_epoch() -> u64 {
         return 0;
     }
     with(|r, _| r.views_epoch())
+}
+
+/// See [`Registry::views_versions`] (empty while no registry exists).
+pub fn views_versions(ids: &[DerivedId]) -> Vec<Option<u64>> {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return vec![None; ids.len()];
+    }
+    with(|r, l| r.views_versions(l, ids))
 }
 
 /// [`Registry::other_addresses_at_position`] for many objects under one lock: `(index in ids,
@@ -1223,7 +1255,7 @@ mod tests {
         const C: u64 = 0x30_0000_0000;
         const D: u64 = 0x40_0000_0000;
         const E: u64 = 0x50_0000_0000;
-        let (mut l, mut r, n) = setup(2);
+        let (mut l, mut r, n) = setup(3);
         l.map(B, &[n[0], n[1]]).unwrap(); // whole, in order
         l.map(C, &[n[0]]).unwrap(); // the first page only
         l.map(D, &[n[1], n[0]]).unwrap(); // both, in the other order
@@ -1243,9 +1275,18 @@ mod tests {
         }
         assert_eq!(r.other_addresses_at_position(&mut l, o), vec![B + 0x100], "at the owner's position B still shows it and E not yet");
         let epoch = r.views_epoch();
+        let version = r.views_versions(&mut l, &[o])[0].unwrap();
         r.advance(&mut l, 9);
         assert!(r.views_epoch() > epoch, "the answer may change only with the epoch");
+        assert!(r.views_versions(&mut l, &[o])[0].unwrap() > version, "and with the object's own views version");
         assert_eq!(r.other_addresses_at_position(&mut l, o), vec![E + 0x100]);
+        // A transition on a page the object does not show moves the epoch, not its version.
+        const F: u64 = 0x60_0000_0000;
+        let (epoch, version) = (r.views_epoch(), r.views_versions(&mut l, &[o])[0].unwrap());
+        l.map(F, &[n[2]]).unwrap();
+        r.advance(&mut l, 9);
+        assert!(r.views_epoch() > epoch);
+        assert_eq!(r.views_versions(&mut l, &[o])[0], Some(version), "another page's transition is not its");
         // Invalidated (its own address unmapped): nowhere.
         l.unmap(A, 2 * PAGE).unwrap();
         r.advance(&mut l, 9);
