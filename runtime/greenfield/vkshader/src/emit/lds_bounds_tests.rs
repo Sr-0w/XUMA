@@ -59,13 +59,10 @@ fn lds_accesses_past_the_program_s_memory_lower_on_both_wave_sizes() {
             });
             lower::TEST_HOST_WAVE.set(was);
             let out = out.unwrap_or_else(|e| panic!("wave64 {wave64}, host waves of {host_wave}: {e}"));
-            #[cfg(windows)]
             if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
                 let mut dxil = out.dxil.clone();
                 v.validate(&mut dxil).unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
             }
-            #[cfg(not(windows))]
-            let _ = out;
         }
     }
 }

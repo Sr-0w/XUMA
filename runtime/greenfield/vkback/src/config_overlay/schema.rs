@@ -353,7 +353,6 @@ fn load_schema_file(path: &Path) -> Option<(PathBuf, ExternalConfigSchema)> {
 }
 
 fn resolve_host_path(p: PathBuf) -> PathBuf {
-    #[cfg(windows)]
     if let Some(s) = p.to_str()
         && s.starts_with('/')
     {
@@ -381,7 +380,6 @@ fn profile_search_dirs() -> Vec<PathBuf> {
     if let Some(c) = xdg_cfg {
         dirs.push(c.join("boxon/profiles"));
     }
-    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(local).join("Boxon/profiles"));
     }
@@ -389,30 +387,11 @@ fn profile_search_dirs() -> Vec<PathBuf> {
 }
 
 pub fn translate_storage_hint(raw: &str) -> Option<PathBuf> {
-    #[cfg(windows)]
     {
         if (raw.len() >= 3 && raw.as_bytes()[1] == b':') || raw.starts_with('/') {
             return Some(resolve_host_path(PathBuf::from(raw)));
         }
         return None;
-    }
-    #[cfg(not(windows))]
-    if raw.len() >= 3 && raw.as_bytes()[1] == b':' {
-        let drive = raw.as_bytes()[0].to_ascii_lowercase() as char;
-        let rest = raw[2..].replace('\\', "/");
-        if drive == 'z' {
-            Some(PathBuf::from(rest))
-        } else if drive == 'c' {
-            std::env::var_os("WINEPREFIX")
-                .filter(|v| !v.is_empty())
-                .map(|wp| PathBuf::from(wp).join("drive_c").join(rest.trim_start_matches('/')))
-        } else {
-            None
-        }
-    } else if raw.starts_with('/') {
-        Some(PathBuf::from(raw))
-    } else {
-        None
     }
 }
 
@@ -441,20 +420,11 @@ pub fn resolve_target_path(schema: &ExternalConfigSchema, storage_hint: Option<&
     if let Some(d) = std::env::var_os("BOXON_DATA_DIR").filter(|v| !v.is_empty()) {
         data_roots.push(resolve_host_path(PathBuf::from(d)));
     }
-    if let Some(wp) = std::env::var_os("WINEPREFIX").filter(|v| !v.is_empty()) {
-        let users = resolve_host_path(PathBuf::from(wp)).join("drive_c/users");
-        if let Ok(rd) = std::fs::read_dir(users) {
-            for e in rd.flatten() {
-                data_roots.push(e.path().join("AppData/Local/boxon/data"));
-            }
-        }
-    }
     if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         data_roots.push(resolve_host_path(PathBuf::from(d)).join("boxon/data"));
     } else if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         data_roots.push(resolve_host_path(PathBuf::from(h)).join(".local/share/boxon/data"));
     }
-    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         data_roots.push(PathBuf::from(local).join("Boxon/data"));
     }

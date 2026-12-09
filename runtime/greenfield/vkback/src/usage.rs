@@ -215,7 +215,6 @@ pub(crate) fn writer_pages(present: u64, pages: &[u64], writer: impl Fn(u64) -> 
 
 /// Whether `[at, at + len)` is committed and readable in this process (Windows; elsewhere: no).
 fn cpu_readable(at: usize, len: usize) -> bool {
-    #[cfg(windows)]
     {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery};
         let mut a = at;
@@ -229,10 +228,5 @@ fn cpu_readable(at: usize, len: usize) -> bool {
             a = mbi.BaseAddress as usize + mbi.RegionSize;
         }
         true
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (at, len);
-        false
     }
 }

@@ -73,21 +73,8 @@ impl Memory {
     }
 
     /// The ledger shows the title pages from `first` on at `[start, start + len)`, in the critical
-    /// section that entered the mapping in the book. A page already shown there (a part of a view
-    /// kept through a split) is left as it is.
-    pub(crate) fn publish_title(&self, st: &mut State, start: usize, len: u64, first: ledger::Backing) {
-        // Made again: no longer in transit.
-        let (s, e) = (start, start + len as usize);
-        let hit: Vec<(usize, usize)> = st.transit.range(..e).rev().take_while(|(_, &te)| te > s).map(|(&ts, &te)| (ts, te)).collect();
-        for (ts, te) in hit {
-            st.transit.remove(&ts);
-            if ts < s {
-                st.transit.insert(ts, s);
-            }
-            if te > e {
-                st.transit.insert(e, te);
-            }
-        }
+    /// section that entered the mapping in the book. A page already shown there is left as it is.
+    pub(crate) fn publish_title(&self, start: usize, len: u64, first: ledger::Backing) {
         let mut ledger = ledger::lock();
         let mut k = 0;
         while k < len {
@@ -99,27 +86,13 @@ impl Memory {
     }
 
     /// The ledger stops showing title pages at `[from, to)`, in the critical section that took the
-    /// mapping out of the book; not the parts the title keeps (`State::transit`).
-    pub(crate) fn unpublish_title(&self, st: &State, from: usize, to: usize) {
-        let mut at = from;
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (&ts, &te) in st.transit.range(..to) {
-            if te <= at {
-                continue;
-            }
-            if ts > at {
-                parts.push((at, ts));
-            }
-            at = at.max(te);
+    /// mapping out of the book.
+    pub(crate) fn unpublish_title(&self, from: usize, to: usize) {
+        if from >= to {
+            return;
         }
-        if at < to {
-            parts.push((at, to));
-        }
-        let mut ledger = ledger::lock();
-        for (a, b) in parts {
-            if let Err(e) = ledger.hide_title(a as u64, (b - a) as u64) {
-                crate::loud::invariant("C0: the page ledger refused the end of a title view umem unmapped", || format!("{a:#x}..{b:#x}: {e:?}"));
-            }
+        if let Err(e) = ledger::lock().hide_title(from as u64, (to - from) as u64) {
+            crate::loud::invariant("C0: the page ledger refused the end of a title view umem unmapped", || format!("{from:#x}..{to:#x}: {e:?}"));
         }
     }
 
@@ -136,16 +109,5 @@ impl Memory {
         }
         st.pools.get_mut(&pool.0).unwrap().title = Some(first);
         Ok(())
-    }
-
-    /// The title keeps its pages at `[at, at + len)` through the unview that comes next: the host
-    /// takes a whole view away to cut a part out of it and maps the rest again at once (a view of
-    /// the OS cannot be cut). The ledger goes on showing those pages (no transition: for the title
-    /// nothing changed there) until the range is mapped again. A range never mapped again is a
-    /// broken invariant, said at the next C0 check.
-    pub fn title_keeps(&self, at: usize, len: u64) {
-        if len != 0 {
-            self.lock_state().transit.insert(at, at + len as usize);
-        }
     }
 }

@@ -400,13 +400,6 @@ thread_local! {
 }
 
 fn file_id(path: &Path) -> Result<(u64, u64), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((m.dev(), m.ino()))
-    }
-    #[cfg(not(unix))]
     {
         if !path.is_file() {
             return Err(format!("{}: not found", path.display()));

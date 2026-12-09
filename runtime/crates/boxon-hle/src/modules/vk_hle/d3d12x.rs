@@ -41,11 +41,6 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     {
         boxon_gpu_vk::shader_cache::precompile(container)
     }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no host".into())
-    }
 }
 
 /// Of the cached translations met since the start: those an earlier build
@@ -56,10 +51,6 @@ pub fn stale_shaders() -> (u64, u64, u64) {
     {
         boxon_gpu_vk::shader_cache::stale_counts()
     }
-    #[cfg(not(windows))]
-    {
-        (0, 0, 0)
-    }
 }
 
 /// Offline warm-up (`boxon translate --warm`), by
@@ -69,11 +60,6 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     {
         boxon_gpu_vk::shader_cache::precompile(container).map(|was_there| !was_there)
     }
-    #[cfg(not(windows))]
-    {
-        let _ = container;
-        Err("no shader cache on this host".into())
-    }
 }
 
 /// Keeps the PE side's translations of the title's shaders in `dir` (a folder of the cache)
@@ -81,8 +67,6 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     boxon_gpu_vk::shader_cache::use_shader_cache(dir);
-    #[cfg(not(windows))]
-    let _ = dir;
 }
 
 pub(crate) fn module() -> HleModule {

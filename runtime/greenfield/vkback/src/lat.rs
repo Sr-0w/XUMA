@@ -30,13 +30,6 @@ pub fn on() -> bool {
 }
 
 pub fn now_ns() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-    }
-    #[cfg(windows)]
     {
         use std::sync::OnceLock;
         use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -107,15 +100,6 @@ pub fn ev_text(kind: &str, text: &str) {
 /// The calling thread's CPU time (ns) and rusage counters: voluntary and involuntary switches, minor and major
 /// faults (`split_line`).
 pub fn thread_usage() -> (u64, [i64; 4]) {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-        (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, [ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_minflt, ru.ru_majflt])
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
@@ -373,51 +357,10 @@ pub fn thread_lines() -> Vec<String> {
     v
 }
 
-/// Where the renderer's off-CPU time may go besides locks, since the last call (streaming-4, to test
-/// whether its major faults are swap-ins: zram with swappiness 150 here, and ~13 GB of GTT the kernel
-/// can't reclaim): its run-queue wait (`/proc/thread-self/schedstat`), the system's memory and IO
-/// stall time (PSI `some`), swap-ins and swap-outs (`/proc/vmstat`, pages) and the process's swapped-out
-/// memory (`VmSwap`). Reads four small proc files once per profile line.
+/// Where the renderer's off-CPU time may go besides locks: the Linux build read the run queue,
+/// PSI and swap counters from /proc here; Windows has no such line yet.
 fn stall_line() -> String {
-    #[cfg(unix)]
-    {
-        static LAST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
-        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
-        let run_delay = read("/proc/thread-self/schedstat").split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        let psi = |p: &str| {
-            read(p).lines().find(|l| l.starts_with("some")).and_then(|l| l.rsplit("total=").next().and_then(|t| t.trim().parse::<u64>().ok())).unwrap_or(0)
-        };
-        let (mem_us, io_us) = (psi("/proc/pressure/memory"), psi("/proc/pressure/io"));
-        let vmstat = read("/proc/vmstat");
-        let vm = |k: &str| vmstat.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.trim().parse::<u64>().ok())).unwrap_or(0);
-        let now = [run_delay, mem_us, io_us, vm("pswpin "), vm("pswpout ")];
-        let was = std::mem::replace(&mut *umem::lockwait::lock(&LAST).unwrap_or_else(|p| p.into_inner()), now);
-        let swapped = read("/proc/self/status").lines().find_map(|l| l.strip_prefix("VmSwap:").map(|r| r.trim().to_string())).unwrap_or_default();
-        format!(
-            "  stalls since the last line: renderer waited for a CPU {} ms; system memory stalls (PSI some) {} ms, IO {} ms; swap-ins {} pages, swap-outs {} (system); this process swapped out {swapped}",
-            now[0].wrapping_sub(was[0]) / 1_000_000,
-            now[1].wrapping_sub(was[1]) / 1000,
-            now[2].wrapping_sub(was[2]) / 1000,
-            now[3].wrapping_sub(was[3]),
-            now[4].wrapping_sub(was[4]),
-        )
-    }
-    #[cfg(windows)]
-    {
-        "  stalls: (unavailable on Windows)".into()
-    }
-}
-
-#[cfg(all(test, unix))]
-mod stall_tests {
-    #[test]
-    fn stall_line_reads_the_proc_files() {
-        let _ = super::stall_line();
-        // A second call reports deltas; this thread waited for a CPU at most the test's run time.
-        let l = super::stall_line();
-        assert!(l.starts_with("  stalls since the last line: renderer waited for a CPU "), "{l}");
-        assert!(l.contains("this process swapped out ") && l.contains(" kB"), "{l}");
-    }
+    "  stalls: (unavailable on Windows)".into()
 }
 
 #[cfg(test)]

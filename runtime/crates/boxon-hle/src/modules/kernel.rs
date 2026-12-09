@@ -320,7 +320,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
         }
     };
     if r != -1 {
-        boxon_gpu_vk::unixgate::close();
+        boxon_gpu_vk::bridge::close();
     }
     r
 }
@@ -329,7 +329,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
-        boxon_gpu_vk::unixgate::close();
+        boxon_gpu_vk::bridge::close();
     }
     host::terminate_process(process, code)
 }
@@ -559,7 +559,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
-        boxon_gpu_vk::unixgate::close();
+        boxon_gpu_vk::bridge::close();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }
@@ -625,83 +625,6 @@ mod host {
     }
 }
 
-#[cfg(not(windows))]
-mod host {
-    use std::ffi::c_void;
-
-    pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn get_module_handle_a(_: *const u8) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn load_library_ex_a(_: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn get_module_file_name_w(_: *mut c_void, _: *mut u16, _: u32) -> u32 {
-        0
-    }
-
-    pub(super) fn get_module_file_name_a(_: *mut c_void, _: *mut u8, _: u32) -> u32 {
-        0
-    }
-
-    pub(super) fn set_last_error(_: u32) {}
-
-    pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn get_proc_address(_: *mut c_void, _: *const u8) -> *mut c_void {
-        std::ptr::null_mut()
-    }
-
-    pub(super) fn free_library(_: *mut c_void) -> i32 {
-        0
-    }
-
-    pub(super) fn disable_thread_library_calls(_: *mut c_void) -> i32 {
-        0
-    }
-
-    pub(super) fn exit(code: i32) -> ! {
-        std::process::exit(code)
-    }
-
-    pub(super) fn abort() -> ! {
-        std::process::abort()
-    }
-
-    pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {
-        std::process::exit(code as i32)
-    }
-
-    pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
-        0
-    }
-
-    pub(super) fn virtual_protect(
-        _: *const c_void,
-        _: usize,
-        _: u32,
-        _: *mut u32,
-    ) -> i32 {
-        0
-    }
-
-    pub(super) fn set_unhandled_exception_filter(_: extern "system" fn(*const c_void) -> i32) {}
-
-    pub(super) fn report_unhandled(_: *const c_void) {}
-
-    pub(super) fn note_title_output(_: &str) {}
-
-    pub(super) fn callers() -> String {
-        String::new()
-    }
-}
 
 #[cfg(test)]
 mod tests {

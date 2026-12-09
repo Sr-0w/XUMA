@@ -1,6 +1,6 @@
 //! Mechanical checks of AGENTS.md (greenfield/AGENTS.md in the Custom Software Runtime until the
 //! branch root has it): rule 4 (file size), rule 2 (every env toggle is registered), rule 25 (the
-//! tape) and rule 3 for the unix call codes (`unix_call_codes_come_from_codes_rs`).
+//! tape) and rule 3 for the bridge's call codes (`bridge_call_codes_come_from_codes_rs`).
 //!
 //! Both run over the Rust sources of `ROOTS`. Their data lives in `greenfield/tools/policy/`:
 //! - `oversize.txt`: files over the 1,500-line limit, each with the count it had when listed.
@@ -290,14 +290,14 @@ fn list_commands_go_through_the_tape() {
     assert!(failures.is_empty(), "direct vkCmd calls:\n  {}", failures.join("\n  "));
 }
 
-/// The unix calls' codes have one definition, greenfield/wine/codes.rs, which both sides include
-/// (rule 3). boxon-hle's umem.rs kept a hand copy of eleven of them until flatimpl renumbered
+/// The bridge's call codes have one definition, greenfield/vkback-bridge/src/codes.rs, which both
+/// sides use (rule 3). boxon-hle's umem.rs kept a hand copy of eleven of them until flatimpl renumbered
 /// codes.rs (2026-11-29): the copy would have sent OP_STATS to OP_GPU_COPY. Fails on a
 /// `const OP_<name>: u32 = <number>` of a codes.rs name anywhere else.
 #[test]
-fn unix_call_codes_come_from_codes_rs() {
+fn bridge_call_codes_come_from_codes_rs() {
     let root = repo_root();
-    let codes = std::fs::read_to_string(root.join("greenfield/wine/codes.rs")).unwrap();
+    let codes = std::fs::read_to_string(root.join("greenfield/vkback-bridge/src/codes.rs")).unwrap();
     let names: BTreeSet<String> = codes
         .lines()
         .filter_map(|l| l.trim().strip_prefix("pub const OP_"))
@@ -322,16 +322,16 @@ fn unix_call_codes_come_from_codes_rs() {
     files.extend(hle);
     let mut failures = vec![];
     for (rel, text) in files {
-        if rel.ends_with("wine/codes.rs") {
+        if rel.ends_with("vkback-bridge/src/codes.rs") {
             continue;
         }
         for (i, l) in text.lines().enumerate() {
             if let Some(name) = hand_copied_op_const(l, &names) {
-                failures.push(format!("{rel}:{}: {name} copied by hand (include greenfield/wine/codes.rs)", i + 1));
+                failures.push(format!("{rel}:{}: {name} copied by hand (use vkback_bridge::codes)", i + 1));
             }
         }
     }
-    assert!(failures.is_empty(), "unix call codes outside codes.rs:\n  {}", failures.join("\n  "));
+    assert!(failures.is_empty(), "bridge call codes outside codes.rs:\n  {}", failures.join("\n  "));
 }
 
 fn hand_copied_op_const<'a>(line: &'a str, names: &BTreeSet<String>) -> Option<&'a str> {
@@ -369,10 +369,10 @@ fn is_u32_literal(raw: &str) -> bool {
 
 #[test]
 fn op_code_scanner_handles_hex_and_whitespace() {
-    let names = BTreeSet::from(["OP_HELLO".to_owned(), "OP_STATS".to_owned()]);
-    assert_eq!(hand_copied_op_const("const OP_HELLO : u32 = 0x10 ;", &names), Some("OP_HELLO"));
+    let names = BTreeSet::from(["OP_INIT".to_owned(), "OP_STATS".to_owned()]);
+    assert_eq!(hand_copied_op_const("const OP_INIT : u32 = 0x10 ;", &names), Some("OP_INIT"));
     assert_eq!(hand_copied_op_const("pub(crate) const OP_STATS: u32 = 0X00_2A;", &names), Some("OP_STATS"));
-    assert_eq!(hand_copied_op_const("pub const OP_HELLO : u32 = 1_23_u32; // note", &names), Some("OP_HELLO"));
-    assert_eq!(hand_copied_op_const("const OP_HELLO: u64 = 0x10;", &names), None);
+    assert_eq!(hand_copied_op_const("pub const OP_INIT : u32 = 1_23_u32; // note", &names), Some("OP_INIT"));
+    assert_eq!(hand_copied_op_const("const OP_INIT: u64 = 0x10;", &names), None);
     assert_eq!(hand_copied_op_const("const OP_OTHER: u32 = 0x10;", &names), None);
 }

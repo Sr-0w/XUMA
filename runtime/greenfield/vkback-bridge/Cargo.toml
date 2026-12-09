@@ -2,6 +2,7 @@
 name = "vkback-bridge"
 version = "0.1.0"
 edition = "2021"
+description = "The in-process call bridge between the runtime (boxon-gpu-vk, boxon-hle) and umem + vkback."
 
 [lib]
 name = "vkback_bridge"
@@ -9,11 +10,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 ash = "=0.38.0"
-umem = { path = "../../umem" }
-vkback = { path = "../../vkback" }
-
-[target.'cfg(unix)'.dependencies]
-libc = "=0.2.191"
-
-[target.'cfg(windows)'.dependencies]
+umem = { path = "../umem" }
+vkback = { path = "../vkback" }
 windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }

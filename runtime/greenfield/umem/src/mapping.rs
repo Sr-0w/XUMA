@@ -22,9 +22,9 @@
 //! returned; an unview leaves the lookup and queues its unbind before its munmap), and the sparse
 //! binds (queued at the same points, under the lock, `binds.rs`).
 //!
-//! Reference: no boxon-gpu-vk counterpart (the D3D12 path maps title memory through Wine's
-//! sections, and Wine holds its `virtual_mutex` through mmap; that is the behaviour this
-//! replaces). The D3D12 path's answer to the same contention was fewer calls (xmem.rs
+//! Reference: no boxon-gpu-vk counterpart (the D3D12 path maps title memory through host sections; under
+//! Wine, where this was first written, the host's `virtual_mutex` was held through mmap: the
+//! behaviour this replaces). The D3D12 path's answer to the same contention was fewer calls (xmem.rs
 //! `Section::window`, one kept view instead of one per DirectStorage write).
 
 use crate::lockwait;
@@ -223,7 +223,7 @@ impl Memory {
     /// Allocate `len` bytes of `kind` and map them at exactly `addr`.
     ///
     /// The range must be address space the caller owns (e.g. from [`crate::reserve`]
-    /// or committed through Wine first); whatever is there is replaced. It
+    /// or committed by the caller first); whatever is there is replaced. It
     /// must not overlap memory this library already maps. If `kind` is
     /// `Vram` and VRAM is full, the block is placed in `GttWriteCombined`
     /// (see `Block::kind`) and the spill is logged.

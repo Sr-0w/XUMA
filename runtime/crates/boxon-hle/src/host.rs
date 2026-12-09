@@ -165,12 +165,6 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-mod imp {
-    pub(super) fn resolve(_dll: &str, _symbol: &boxon_pe::ImportSymbol) -> Option<usize> {
-        None
-    }
-}
 
 #[cfg(all(test, windows))]
 mod tests {

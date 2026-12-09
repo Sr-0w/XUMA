@@ -255,8 +255,6 @@ pub(crate) fn line() -> String {
     let hle = hle.iter().map(|((a, b), by)| format!("alloc {} MB {}: {}", s.allocations.get(a).map_or(0, |l| l >> 20), class_name(*b), by >> 20)).collect::<Vec<_>>().join(", ");
     #[cfg(windows)]
     let probe = if super::cpuprobe::on() { format!(" || CPU probe: {}", probe_line(&s)) } else { String::new() };
-    #[cfg(not(windows))]
-    let probe = String::new();
     let dest: Vec<String> = ["cpu", "gpu", "wc", "both", "?", "unmapped"]
         .iter()
         .zip(&COPY_DEST)

@@ -20,8 +20,8 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_PRIVATE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -33,19 +33,6 @@ use windows_sys::core::BOOL;
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
-
-/// Whether we run under Wine (its ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
-    static WINE: LazyLock<bool> = LazyLock::new(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    });
-    *WINE
-}
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
@@ -202,8 +189,8 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    // `BOXON_UMEM`: a buffer object of GPU memory under what Wine committed (every
-    // reservation is committed whole then, `commit_whole`).
+    // `BOXON_UMEM`: a umem block under what was committed (every reservation is committed whole
+    // then, `commit_whole`).
     if !at.is_null() && !placeholder && constrained && kind & MEM_COMMIT != 0 {
         super::umem::commit_range(asked, protect, false, at as usize, size);
     }
@@ -228,24 +215,18 @@ pub extern "system" fn XMemVirtualAlloc(
     at
 }
 
-/// `BOXON_INPLACE_COMMIT=1`, under Wine: a reservation of the title's
-/// (not of 64 KiB pages) is committed whole and read-write at once, and a
-/// decommit of the title's inside it zeroes the pages instead
-/// ([`title_virtual_free`]). The host's import of memory into the card
-/// (`boxon_gpu_vk::inplace`, `BOXON_INPLACE`) takes only memory that is
-/// one read-write host mapping and stays so: title memory outside buffers
-/// that reaches across what the title committed piecewise (e.g. 1.4 GB of
-/// 3.6 GB in streaming scenes) can then be in place too, and a decommit never
-/// changes a page under a heap. Under Wine a commit costs nothing until the
-/// page is touched; what the title commits later is committed already and
-/// reads zeros, as it would. Off by default.
+/// With umem: a reservation of the title's (not of 64 KiB pages) is committed
+/// whole and read-write at once, and a decommit of the title's inside it zeroes
+/// the pages instead ([`title_virtual_free`]). umem's block then covers the
+/// whole reservation, and a decommit never changes a page under a heap; what the
+/// title commits later is committed already and reads zeros, as it would.
 ///
 /// shortcut: the title's later commits with a protection other than
 /// read-write still change it (and split the host mapping: such memory is
 /// not put in place).
 fn commit_whole() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        super::umem::enabled() || (on_wine() && boxon_core::env::flag("BOXON_INPLACE_COMMIT"))
+        super::umem::enabled()
     });
     *ON
 }
@@ -305,7 +286,7 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
-        // A GPU-only pool view has no host mapping, only Wine's placeholder ([`gpu_only_space`]): told as
+        // A GPU-only pool view has no host mapping, only the placeholder ([`gpu_only_space`]): told as
         // the committed read-write region it was while every view was CPU-mapped (`show_pool`), so the
         // title's queries (its BVH builder asks for graphics memory) see committed memory as expected.
         let at = address as usize;
@@ -1153,11 +1134,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | SEC_RESERVE,
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
@@ -1177,7 +1154,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    boxon_gpu_vk::title_memory_section(handle as usize, size as u64, on_wine());
+    boxon_gpu_vk::title_memory_section(handle as usize, size as u64, false);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -2243,7 +2220,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             continue;
         }
         op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
-        // A GPU-only pool view makes no Wine call ([`show_pool`]): nothing to cut out of the placeholder.
+        // A GPU-only pool view makes no host call ([`show_pool`]): nothing to cut out of the placeholder.
         let gpu_only = op.slice.as_ref().is_some_and(|s| s.section.pool.is_some()) && gpu_only_space(op.at, PAGE);
         if op.slice.is_some() && !op.own && !gpu_only {
             // Cut out of a larger placeholder here, not side by side: a
@@ -2365,7 +2342,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             pending_cpu_unmaps.push(run);
         }
     }
-    let in_proc = boxon_gpu_vk::unixgate::use_in_process();
     if !cpu_pool_maps.is_empty() {
         cpu_pool_maps.sort_by_key(|op| op.at);
         let mut prepared = Vec::with_capacity(cpu_pool_maps.len());
@@ -2377,41 +2353,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             if op.had && op.pool {
                 boxon_gpu_vk::title_umem_mapped(op.at, PAGE, false);
                 super::viewspace::hidden(op.at, PAGE);
-                if !in_proc {
-                    let mut old = 0;
-                    // SAFETY: `op.at` is a `PAGE`-sized private commit from `show_pool`.
-                    if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_NOACCESS, &mut old) } == 0 {
-                        tracing::warn!(address = format_args!("{:#x}", op.at), error = %std::io::Error::last_os_error(), "pool pages protect failed");
-                        let _ = super::umem::pool_hide(op.at, PAGE); // revert after a failure: loud in umem
-                        // SAFETY: revert the private commit back to a placeholder.
-                        unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                        done.push((op, false));
-                        continue;
-                    }
-                }
-            } else if in_proc {
-                // In-process Windows `umem` replaces the placeholder directly via `MapViewOfFile3`.
+            } else {
+                // umem replaces the placeholder with its view (`MapViewOfFile3`).
                 // SAFETY: `op.at` is inside a placeholder; ensure it is split to `PAGE`.
                 unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-            } else {
-                // SAFETY: `op.at` is a `PAGE`-sized placeholder (`split` or `hide` above).
-                let at = unsafe {
-                    VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-                    VirtualAlloc2(
-                        GetCurrentProcess(),
-                        op.at as *const c_void,
-                        PAGE,
-                        MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                        PAGE_NOACCESS,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                } as usize;
-                if at != op.at {
-                    tracing::warn!(address = format_args!("{:#x}", op.at), len = PAGE, error = %std::io::Error::last_os_error(), "mapping pool pages failed (not a placeholder?)");
-                    done.push((op, false));
-                    continue;
-                }
             }
             prepared.push(op);
         }
@@ -2444,13 +2389,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         }
         for run in pending_cpu_unmaps {
             for op in run {
-                let freed = if in_proc {
-                    ok_batch
-                } else {
-                    // SAFETY: a commit of ours over a placeholder; it becomes one again.
-                    (unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }) != 0
-                };
-                done.push((op, ok_batch && freed));
+                // umem's unview restored the placeholder (`UnmapViewOfFile2`).
+                done.push((op, ok_batch));
             }
         }
         for run in pending_cpu_maps {
@@ -2463,31 +2403,13 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                         // The page's old view stays: this op is not done (books keep it, P1-13).
                         host_failed("scatter: an old pool view was not hidden", op.at, PAGE);
                     }
-                    if !in_proc {
-                        // SAFETY: revert the commit back to a placeholder.
-                        unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                    }
                     done.push((op, false));
                 }
                 continue;
             }
             for op in run {
-                if in_proc {
-                    boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
-                    done.push((op, true));
-                } else {
-                    let mut old = 0;
-                    // SAFETY: the commit is in place and umem mapped the pool pages over it.
-                    if unsafe { VirtualProtect(op.at as *const c_void, PAGE, PAGE_READWRITE, &mut old) } != 0 {
-                        boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
-                        done.push((op, true));
-                    } else {
-                        let _ = super::umem::pool_hide(op.at, PAGE); // revert after a failure: loud in umem
-                        // SAFETY: revert the commit back to a placeholder.
-                        unsafe { VirtualFree(op.at as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                        done.push((op, false));
-                    }
-                }
+                boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
+                done.push((op, true));
             }
         }
     }
@@ -2661,7 +2583,7 @@ fn revert_maps(ops: &[super::umem::GpuPoolOp]) {
     }
 }
 
-/// Maps multiple consecutive-slice runs, batching pool runs in one Wine->Unix call.
+/// Maps multiple consecutive-slice runs, batching pool runs in one umem call.
 fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end: usize) -> bool {
     if runs.is_empty() {
         return true;
@@ -2692,39 +2614,13 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             return true;
         }
         if none_gpu {
-            let in_proc = boxon_gpu_vk::unixgate::use_in_process();
             let mut prepared = Vec::with_capacity(runs.len());
             let mut batch_ops = Vec::with_capacity(runs.len());
             for (at, len, slice) in runs {
                 physical.holes.remove(&at);
-                if in_proc {
-                    // In-process Windows `umem` replaces the placeholder via `MapViewOfFile3`.
-                    // SAFETY: splits an enclosing placeholder if needed.
-                    unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                } else {
-                    // SAFETY: splits and replaces a placeholder as in `show_pool`.
-                    let mapped_at = unsafe {
-                        VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-                        VirtualAlloc2(
-                            GetCurrentProcess(),
-                            at as *const c_void,
-                            len,
-                            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-                            PAGE_NOACCESS,
-                            std::ptr::null_mut(),
-                            0,
-                        )
-                    } as usize;
-                    if mapped_at != at {
-                        tracing::warn!(address = format_args!("{at:#x}"), len, error = %std::io::Error::last_os_error(), "mapping pool pages failed (not a placeholder?)");
-                        for (pat, plen, _) in prepared {
-                            // SAFETY: revert prior commits in this batch back to placeholders.
-                            unsafe { VirtualFree(pat as *mut c_void, plen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                        }
-                        super::umem::remap_failed(at, fail_end - at);
-                        return false;
-                    }
-                }
+                // umem replaces the placeholder with its view (`MapViewOfFile3`).
+                // SAFETY: splits an enclosing placeholder if needed.
+                unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
                 let off = slice.section.pool.unwrap() + (slice.index * PAGE) as u64;
                 super::viewspace::shown(at, len, off);
                 batch_ops.push(super::umem::pool_map_op(off, len, at));
@@ -2733,31 +2629,10 @@ fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end:
             if !counted(Call::Map, || super::umem::pool_cpu_batch(&batch_ops, false)) {
                 revert_maps(&batch_ops);
                 let first_at = prepared[0].0;
-                if !in_proc {
-                    for (at, len, _) in prepared {
-                        // SAFETY: revert the commit back to a placeholder.
-                        unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                    }
-                }
                 super::umem::remap_failed(first_at, fail_end - first_at);
                 return false;
             }
-            for (idx, (at, len, slice)) in prepared.iter().enumerate() {
-                if !in_proc {
-                    let mut old = 0;
-                    // SAFETY: the commit is in place and umem mapped the pool pages over it.
-                    if unsafe { VirtualProtect(*at as *const c_void, *len, PAGE_READWRITE, &mut old) } == 0 {
-                        tracing::warn!(address = format_args!("{:#x}", *at), len = *len, error = %std::io::Error::last_os_error(), "pool pages protect failed");
-                        for &(rat, rlen, _) in &prepared[idx..] {
-                            let _ = super::umem::pool_hide(rat, rlen); // revert after a failure: loud in umem
-                            // SAFETY: revert the commit back to a placeholder.
-                            unsafe { VirtualFree(rat as *mut c_void, rlen, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-                        }
-                        super::umem::remap_failed(*at, fail_end - *at);
-                        return false;
-                    }
-                }
-                let _ = idx;
+            for (at, len, slice) in &prepared {
                 boxon_gpu_vk::title_umem_mapped(*at, *len, true);
                 physical.view_insert(*at, *len, slice);
                 boxon_gpu_vk::title_memory_remapped(*at, *len);
@@ -2862,19 +2737,16 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool, kept: bool) -> bool {
     true
 }
 
-/// [`map`] of pages of umem's pool (`BOXON_UMEM_POOL=1`), from pool offset
-/// `offset` on. Not a view of the section: Wine's would show the section's
-/// own pages, readable by the title's threads before umem's are over them.
-/// The placeholder becomes a private commit, no access until umem's pages are
-/// there, then read-write (a fault in between waits for the change).
+/// [`map`] of pages of umem's pool, from pool offset `offset` on. Not a view of the section: umem
+/// replaces the placeholder with its own view of the pool's pages (`MapViewOfFile3`).
 ///
-/// `kept`: a part of a split view. In process umem never took it away ([`pool_hide_cut`]): it is in
-/// umem's book, in the ledger and mapped for the CPU as before, and only our own notes of the view
-/// are made again.
+/// `kept`: a part of a split view. umem never took it away ([`pool_hide_cut`]): it is in umem's
+/// book, in the ledger and mapped for the CPU as before, and only our own notes of the view are
+/// made again.
 fn show_pool(base: usize, len: usize, offset: u64, kept: bool) -> bool {
-    let remake = !(kept && boxon_gpu_vk::unixgate::use_in_process());
+    let remake = !kept;
     if gpu_only_space(base, len) {
-        // A view in a GPU-only space: the GPU's mapping alone ([`gpu_only_space`]). No Wine call: the
+        // A view in a GPU-only space: the GPU's mapping alone ([`gpu_only_space`]). No host call: the
         // placeholder stays as it is, and no CPU mapping is made.
         super::viewspace::shown(base, len, offset);
         if remake && !super::umem::pool_show_gpu_only(offset, len, base) {
@@ -2885,59 +2757,18 @@ fn show_pool(base: usize, len: usize, offset: u64, kept: bool) -> bool {
         boxon_gpu_vk::title_gpu_only_mapped(base, len, true);
         return true;
     }
-    if boxon_gpu_vk::unixgate::use_in_process() {
-        // Native Windows `umem` (`MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`)
-        // requires the target region to remain a `MEM_RESERVE_PLACEHOLDER`, not private commit.
-        if remake {
-            // SAFETY: splits an enclosing placeholder if needed; harmless when already exact.
-            unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
-        }
-        super::viewspace::shown(base, len, offset);
-        if remake && !super::umem::pool_show(offset, len, base) {
-            tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown");
-            let _ = super::umem::pool_hide(base, len); // what was mapped of it goes: loud in umem
-            return false;
-        }
-        boxon_gpu_vk::title_umem_mapped(base, len, true);
-        return true;
-    }
-    // SAFETY: splits the placeholder around the range (failing harmlessly
-    // when the range is the whole placeholder), then replaces it; both act
-    // only on placeholders.
-    let at = unsafe {
-        VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base as *const c_void,
-            len,
-            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
-            PAGE_NOACCESS,
-            std::ptr::null_mut(),
-            0,
-        )
-    } as usize;
-    if at != base {
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "mapping pool pages failed (not a placeholder?)"
-        );
-        return false;
-    }
-    let mut old = 0;
-    super::viewspace::shown(base, len, offset);
-    let shown = super::umem::pool_show(offset, len, base)
-        // SAFETY: the commit just made; Wine opens umem's mapping over it.
-        && unsafe { VirtualProtect(base as *const c_void, len, PAGE_READWRITE, &mut old) } != 0;
-    if !shown {
-        tracing::warn!(address = format_args!("{base:#x}"), len, error = %std::io::Error::last_os_error(), "pool pages not shown");
-        let _ = super::umem::pool_hide(base, len); // revert after a failure: loud in umem
-        // SAFETY: the commit just made, back to a placeholder.
+    // Native Windows `umem` (`MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`)
+    // requires the target region to remain a `MEM_RESERVE_PLACEHOLDER`, not private commit.
+    if remake {
+        // SAFETY: splits an enclosing placeholder if needed; harmless when already exact.
         unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+    }
+    super::viewspace::shown(base, len, offset);
+    if remake && !super::umem::pool_show(offset, len, base) {
+        tracing::warn!(address = format_args!("{base:#x}"), len, "pool pages not shown");
+        let _ = super::umem::pool_hide(base, len); // what was mapped of it goes: loud in umem
         return false;
     }
-    // Private memory as far as Windows says: watched by the guards like a view.
     boxon_gpu_vk::title_umem_mapped(base, len, true);
     true
 }
@@ -2945,29 +2776,10 @@ fn show_pool(base: usize, len: usize, offset: u64, kept: bool) -> bool {
 /// What umem is asked when the pool view `[at, at + len)` is hidden and the title keeps what lies
 /// outside `cut` (a split view; `cut` is all of it otherwise).
 ///
-/// In process umem unviews the cut alone: its views are 64 KiB each, so the kept parts stay in its
-/// book, in the ledger and mapped for the CPU, and nothing is made again ([`show_pool`], `kept`).
-/// Through Wine's unix library the commit under the view is one allocation and goes whole: umem
-/// is told first which parts the title keeps, so that the ledger goes on showing them while the
-/// host makes them again (`umem::Memory::title_keeps`; a page freed by the title and still shown
-/// there would leave the ledger with its last view otherwise, audit step 5, D1).
-fn pool_hide_cut(at: usize, len: usize, cut: (usize, usize)) -> bool {
-    if boxon_gpu_vk::unixgate::use_in_process() {
-        return super::umem::pool_hide(cut.0, cut.1 - cut.0);
-    }
-    pool_keep_outside(at, len, cut);
-    super::umem::pool_hide(at, len)
-}
-
-/// Tells umem the parts of the pool view `[at, at + len)` outside `cut` that the title keeps
-/// through the unview of the whole view that comes next ([`pool_hide_cut`]).
-fn pool_keep_outside(at: usize, len: usize, cut: (usize, usize)) {
-    if cut.0 > at {
-        super::umem::pool_keep(at, cut.0 - at);
-    }
-    if cut.1 < at + len {
-        super::umem::pool_keep(cut.1, at + len - cut.1);
-    }
+/// umem unviews the cut alone: its views are 64 KiB each, so the kept parts stay in its book, in
+/// the ledger and mapped for the CPU, and nothing is made again ([`show_pool`], `kept`).
+fn pool_hide_cut(cut: (usize, usize)) -> bool {
+    super::umem::pool_hide(cut.0, cut.1 - cut.0)
 }
 
 /// Takes the view at `at` (`len` bytes) away, back to a placeholder: a view
@@ -2976,21 +2788,16 @@ fn pool_keep_outside(at: usize, len: usize, cut: (usize, usize)) {
 /// the caller, [`map_kept`]).
 fn hide(at: usize, len: usize, pool: bool, cut: (usize, usize)) -> bool {
     if pool && gpu_only_space(at, len) {
-        // A GPU-only view ([`show_pool`]): only umem's GPU mapping goes; Wine's placeholder was never touched.
+        // A GPU-only view ([`show_pool`]): only umem's GPU mapping goes; the placeholder was never touched.
         boxon_gpu_vk::title_gpu_only_mapped(at, len, false);
         super::viewspace::hidden(at, len);
-        return pool_hide_cut(at, len, cut);
+        return pool_hide_cut(cut);
     }
     if pool {
         boxon_gpu_vk::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
-        let hidden = pool_hide_cut(at, len, cut);
-        if boxon_gpu_vk::unixgate::use_in_process() {
-            // In-process Windows `umem` already restored the placeholder via `UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)`.
-            return hidden;
-        }
-        // SAFETY: a commit of ours over a placeholder; it becomes one again.
-        return unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } != 0;
+        // umem restores the placeholder (`UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)`).
+        return pool_hide_cut(cut);
     }
     // SAFETY: a view we mapped; it becomes a placeholder again.
     let gone = unsafe {
@@ -3001,7 +2808,7 @@ fn hide(at: usize, len: usize, pool: bool, cut: (usize, usize)) -> bool {
 
 /// Whether `[base, base + len)` lies in one of the title's GPU-only view spaces (console protection 0x800:
 /// the console's CPU has no access there, viewspace.rs). A pool view there gets the GPU's mapping alone
-/// ([`show_pool`]): no CPU mapping, no Wine call. Every page-mapping copy destination of
+/// ([`show_pool`]): no CPU mapping, no host call. Every page-mapping copy destination of
 /// GPU-only spaces avoids CPU mappings and five host
 /// calls under the process's address-space lock. What can still reach such a page:
 /// - the title's CPU code: it faults on the console too; here the access faults on the placeholder and
@@ -3064,9 +2871,6 @@ pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
-    }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
@@ -3203,17 +3007,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             non_pool.push((at, size, slice));
         }
     }
-    let in_process = boxon_gpu_vk::unixgate::use_in_process();
     // umem's unview of a pool view, of which the title keeps what lies outside the call's range
     // (`pool_hide_cut`).
     let push_unmap = |ops: &mut Vec<super::umem::GpuPoolOp>, at: usize, size: usize| {
         let (from, to) = cut(at, size);
-        let op = if in_process {
-            super::umem::pool_unmap_op(from, to - from)
-        } else {
-            pool_keep_outside(at, size, (from, to));
-            super::umem::pool_unmap_op(at, size)
-        };
+        let op = super::umem::pool_unmap_op(from, to - from);
         if let Some(last) = ops.last_mut()
             && (last.at as usize) + (last.len as usize) == op.at as usize
         {
@@ -3258,12 +3056,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
         let ok_batch = counted(Call::Unmap, || super::umem::pool_cpu_batch(&ops, false));
         for (at, size, slice) in cpu_pool {
-            let gone = if in_process {
-                ok_batch
-            } else {
-                // SAFETY: a commit of ours over a placeholder; it becomes one again.
-                (unsafe { VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }) != 0
-            };
+            let gone = ok_batch;
             if !gone {
                 host_failed("unmap: a CPU pool view was not hidden (it stays recorded)", at, size);
                 physical.view_failed(at);
@@ -3557,39 +3350,6 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
-    }
-
-    /// umem under Wine, with the unix library in `UMEM_TEST_SO`: GPU-attribute
-    /// allocations get buffer objects, CPU-only ones do not, and a release gives them back.
-    #[test]
-    fn umem_backs_gpu_allocations() {
-        let Ok(so) = std::env::var("UMEM_TEST_SO") else { return };
-        // SAFETY: before any other thread reads the environment.
-        unsafe {
-            std::env::set_var("BOXON_UMEM_SO", so);
-        }
-        if !on_wine() {
-            return;
-        }
-        let mut taken = Vec::new();
-        for (attr, backed) in [(0x2004u32, true), (0x2404, true), (0x801, true), (0x4, false)] {
-            let p = XMemVirtualAlloc(std::ptr::null_mut(), 2 * MIB, MEM_RESERVE, GRAPHICS, attr);
-            assert!(!p.is_null());
-            // SAFETY: committed read-write by commit_whole, whatever the console protection.
-            unsafe {
-                p.cast::<u32>().write_volatile(0x1234_5678);
-                p.cast::<u8>().add(MIB).cast::<u32>().write_volatile(0xabcd);
-                assert_eq!(p.cast::<u32>().read_volatile(), 0x1234_5678);
-            }
-            let (blocks, _) = crate::modules::vk_hle::umem::totals();
-            taken.push((p, backed, blocks));
-        }
-        let counts: Vec<u64> = taken.iter().map(|t| t.2).collect();
-        assert_eq!(counts, [1, 2, 3, 3], "three GPU allocations were taken, the CPU-only one not");
-        for (p, _, _) in &taken {
-            assert_eq!(title_virtual_free(*p, 0, MEM_RELEASE), 1);
-        }
-        assert_eq!(crate::modules::vk_hle::umem::totals().0, 0);
     }
 
     /// An aligned block costs the host heap its size and the alignment

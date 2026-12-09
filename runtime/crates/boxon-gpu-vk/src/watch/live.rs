@@ -6,10 +6,10 @@ use super::*;
 // ---- vkback live: title writes pushed to the renderer -------------------------------------------
 //
 // The D3D12 path asks, per submission, which pages of each texture it samples were written
-// (`writes`). vkback (`BOXON_VKBACK`) renders in the unix library and cannot ask; instead it
+// (`writes`). vkback live renders the title's GPU work itself and cannot ask; instead it
 // names the texture ranges to guard (`OP_LIVE_GUARDS`, [`live_guard`]) and the stores the guards
 // see come to it: every guard fault and every block whose guard was opened is noted, and at each
-// batch handed to the unix side ([`live_take_written`]) the notes go along and the blocks are
+// batch handed to vkback ([`live_take_written`]) the notes go along and the blocks are
 // guarded again. These notes are by block: a store somewhere in 64 KiB. The writers that know
 // their bytes (kernel reads, DirectStorage) do not travel here: they report to
 // `umem::derived::wrote` where they write, once, when the bytes are there (one write path,

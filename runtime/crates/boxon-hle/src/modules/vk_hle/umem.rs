@@ -1,15 +1,10 @@
-//! `BOXON_UMEM=1`: title GPU memory is GPU memory (greenfield, `umem`).
+//! Title GPU memory is umem's (greenfield `umem`; `BOXON_UMEM=0` turns it off).
 //!
-//! The runtime's GPU-attribute allocations get a dma-buf buffer object (GTT, host cached) mapped over
-//! the committed range, at the same address. The D3D12 path above reads and writes it through the
-//! same CPU pointers as before. The Linux side is `libumem_unix.so` (umem + its own Vulkan device),
-//! loaded into the Wine process by path (`BOXON_UMEM_SO`) through
-//! `NtQueryVirtualMemory(MemoryWineLoadUnixLibByName)` and called through ntdll's
-//! `__wine_unix_call_dispatcher`.
+//! The runtime's GPU-attribute allocations are umem blocks over the committed range, at the same
+//! address. umem (with its own Vulkan device) runs in this process; it is reached through the
+//! in-process bridge (`boxon_gpu_vk::bridge`, `vkback-bridge`).
 //!
 //! Environment:
-//! - On under Wine (`BOXON_UMEM`); `BOXON_UMEM_SO` the path of the .so
-//!   (default `/tmp/libumem_unix.so`).
 //! - Placement by the title's attributes (umem's kinds; was `UMEM_PLACE=auto`, see [`TITLE_VRAM_MAX`]).
 //! - 8 GiB per allocation and 16 GiB in all: what
 //!   is not taken stays ordinary memory.
@@ -21,11 +16,10 @@
 //! The physical page pool (always with umem): one umem pool (offset
 //! space [`POOL_SPACE`], backed lazily in 64 MiB buffer objects)
 //! holds the pages of every `XMemAllocatePhysicalPages` allocation, each at a chunk-aligned range of
-//! offsets of its own ([`pool_alloc`]). The sections stay for Wine's bookkeeping: a view the title
-//! maps is still a `MapViewOfFile3` view of its section (Wine and the guards keep seeing a mapped
-//! view, VirtualProtect works on it), and the pool's pages are mapped over it at once
-//! ([`pool_show`]); before Wine unmaps it, umem does ([`pool_hide`]). The section's own (file)
-//! pages are never touched. Writes of ours to pages (DirectStorage, the GPU side's writes beside
+//! offsets of its own ([`pool_alloc`]). The sections stay for the bookkeeping: a view the title maps
+//! is umem's view of the pool's pages, put in place of the placeholder ([`pool_show`]); umem takes
+//! it away again, back to a placeholder ([`pool_hide`]). The section's own (file) pages are never
+//! touched. Writes of ours to pages (DirectStorage, the GPU side's writes beside
 //! the title's views) go through the pool's window, a reservation of [`POOL_SPACE`] bytes where
 //! pool offset `o` is at `window + o` ([`pool_window`]). An allocation's range is released (its
 //! buffer objects freed) when the last of its pages is freed and unmapped (its section is dropped);
@@ -39,12 +33,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// The unix library's call codes and argument block: one definition for both sides (they were copied
-/// here by hand until flatimpl renumbered them, 2026-11-29).
-#[allow(dead_code)]
-mod codes {
-    include!("../../../../../greenfield/wine/codes.rs");
-}
+/// The bridge's call codes and argument block: one definition for both sides.
+use boxon_gpu_vk::bridge::codes;
 use codes::{
     Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
     OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW, OP_C0_CHECK,
@@ -54,8 +44,6 @@ pub(crate) use codes::GpuPoolOp;
 const MIB: u64 = 1 << 20;
 
 struct Client {
-    dispatch: boxon_gpu_vk::unixgate::Dispatcher,
-    funcs: u64,
     max_alloc: u64,
     max_total: u64,
 }
@@ -138,10 +126,7 @@ fn client() -> Option<&'static Client> {
 const TITLE_VRAM_MAX: u64 = 3584 * MIB;
 
 fn load() -> Option<Client> {
-    let (dispatch, funcs) = boxon_gpu_vk::unixgate::open_vkback()?;
     let c = Client {
-        dispatch,
-        funcs,
         // Allocation caps (`BOXON_UMEM_MAX_ALLOC_MB` / `BOXON_UMEM_MAX_TOTAL_MB` defaults).
         max_alloc: 8192 * MIB,
         max_total: 16384 * MIB,
@@ -153,17 +138,16 @@ fn load() -> Option<Client> {
     // objects was cut where the first ends (vk39: 1.26M views over 4 MiB cut); it cost nothing (vk51 16.3 fps
     // against vk34 16.0 fps, geometry.md, round 4).
     init.a[1] = TITLE_VRAM_MAX;
-    // SAFETY: `init` outlives the synchronous call through `unixgate`.
-    let st = unsafe { boxon_gpu_vk::unixgate::dispatch(c.dispatch, c.funcs, OP_INIT, (&raw mut init).cast()) };
+    // SAFETY: `init` outlives the synchronous call.
+    let st = unsafe { boxon_gpu_vk::bridge::call(OP_INIT, &mut init) };
     if st != 0 || init.ret != 0 {
         tracing::warn!(
             "{}",
-            boxon_gpu_vk::unixgate::format_bridge_init_error(st, init.ret, &last_error(&c))
+            boxon_gpu_vk::bridge::format_init_error(st, init.ret, &last_error(&c))
         );
         return None;
     }
     tracing::info!(
-        in_process = boxon_gpu_vk::unixgate::use_in_process(),
         capture_replay = init.o[1],
         device_bias = %format!("{:#x}", init.o[0]),
         "umem: on (title GPU memory placed by umem by its attributes, VRAM title memory at most {} MiB)",
@@ -181,8 +165,7 @@ fn load() -> Option<Client> {
 /// The checked entry point for CPU reads of title memory by our own code (HLE): false when part
 /// of `[at, at + len)` is VRAM or write-combined GTT (0.02-0.16 GB/s for the CPU), which the
 /// caller should not read in place. Such reads are counted per caller, with a warning once per
-/// caller per 5 s: "CPU read of VRAM: X MB by <caller>". True without umem (or with a unix
-/// library that cannot tell: umem-unix).
+/// caller per 5 s: "CPU read of VRAM: X MB by <caller>". True without umem.
 pub(crate) fn cpu_read_ok(at: usize, len: usize, caller: &'static str) -> bool {
     let Some(Some(c)) = CLIENT.get() else { return true };
     if call(c, OP_CPU_READ_SLOW, &[at as u64, len as u64]).ret != 1 {
@@ -205,11 +188,12 @@ pub(crate) fn cpu_read_ok(at: usize, len: usize, caller: &'static str) -> bool {
     false
 }
 
-fn call(c: &Client, op: u32, a: &[u64]) -> Call {
+/// `_up`: umem is up (its client was made).
+fn call(_up: &Client, op: u32, a: &[u64]) -> Call {
     let mut call = Call::default();
     call.a[..a.len()].copy_from_slice(a);
-    // SAFETY: the dispatcher of ntdll with the table the library exported; `call` outlives it.
-    let st = unsafe { boxon_gpu_vk::unixgate::dispatch(c.dispatch, c.funcs, op, (&raw mut call).cast()) };
+    // SAFETY: the callers pass what entry `op` takes; `call` outlives the call.
+    let st = unsafe { boxon_gpu_vk::bridge::call(op, &mut call) };
     if st != 0 {
         call.ret = -0x1000_0000 - i64::from(st);
     }
@@ -411,7 +395,7 @@ pub(crate) fn backs(at: usize) -> bool {
 }
 
 /// The title frees (`release`) or decommits `[at, at + len)` (len 0: from `at` to the end of its
-/// allocation). Called before Wine does it: a release gives the buffer object back, a decommit of
+/// allocation). Called before the host does it: a release gives the buffer object back, a decommit of
 /// part of one only drops the mapping of that part.
 /// Memory of ours the title's lists hand out and its shaders read at the same address
 /// (`boxon_gpu_vk`'s upload arenas, committed read-write by the caller): GPU memory like the
@@ -448,7 +432,7 @@ pub(crate) fn free_range(at: usize, len: usize, release: bool) {
         }
         return;
     }
-    // A decommit inside a block: the mapping of that part goes (Wine puts anonymous memory there).
+    // A decommit inside a block: the mapping of that part goes (the host puts anonymous memory there).
     let hit = m.range(..=at).next_back().map(|(&s, b)| (s, b.len)).filter(|&(s, l)| at < s + l);
     if let Some((s, blen)) = hit {
         let end = if len == 0 { s + blen } else { (at + len).min(s + blen) };
@@ -527,15 +511,10 @@ fn create_pool(c: &Client) -> Option<PagePool> {
 fn reserve_window(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-        MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VirtualAlloc, VirtualAlloc2,
+        MemExtendedParameterAddressRequirements, PAGE_NOACCESS, VirtualAlloc2,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let in_proc = boxon_gpu_vk::unixgate::use_in_process();
-    let alloc_flags = if in_proc {
-        MEM_RESERVE | MEM_RESERVE_PLACEHOLDER
-    } else {
-        MEM_RESERVE
-    };
+    let alloc_flags = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 41) as *mut c_void,
         HighestEndingAddress: 0x7fef_ffff_ffff_usize as *mut c_void,
@@ -558,23 +537,18 @@ fn reserve_window(len: usize) -> Option<usize> {
     } as usize;
     if at == 0 {
         tracing::info!(error = %std::io::Error::last_os_error(), "umem: the pool's window not above 2^41, anywhere then");
-        at = if in_proc {
-            // SAFETY: fallback placeholder reservation without address constraint.
-            (unsafe {
-                VirtualAlloc2(
-                    GetCurrentProcess(),
-                    std::ptr::null(),
-                    len,
-                    alloc_flags,
-                    PAGE_NOACCESS,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            }) as usize
-        } else {
-            // SAFETY: as above.
-            (unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) }) as usize
-        };
+        // SAFETY: fallback placeholder reservation without address constraint.
+        at = (unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                len,
+                alloc_flags,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        }) as usize;
     }
     if at == 0 {
         tracing::warn!(error = %std::io::Error::last_os_error(), "umem: no address space for the page pool's window");
@@ -655,7 +629,7 @@ pub(crate) fn pool_show_gpu_only(offset: u64, len: usize, at: usize) -> bool {
 }
 
 /// Applies a batch of GPU-only pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
-/// otherwise view `[offset, offset + len)` at `at`) in a single Wine->Unix call.
+/// otherwise view `[offset, offset + len)` at `at`) in a single umem call.
 pub(crate) fn pool_gpu_only_batch(ops: &[codes::GpuPoolOp]) -> bool {
     if ops.is_empty() {
         return true;
@@ -679,7 +653,7 @@ pub(crate) fn pool_gpu_only_batch(ops: &[codes::GpuPoolOp]) -> bool {
 }
 
 /// Applies a batch of CPU-mapped pool ops (`offset == u64::MAX`: unview `[at, at + len)`;
-/// otherwise view `[offset, offset + len)` at `at`) in a single Wine->Unix call.
+/// otherwise view `[offset, offset + len)` at `at`) in a single umem call.
 pub(crate) fn pool_cpu_batch(ops: &[codes::GpuPoolOp], own: bool) -> bool {
     if ops.is_empty() {
         return true;
@@ -699,7 +673,7 @@ pub(crate) fn pool_cpu_batch(ops: &[codes::GpuPoolOp], own: bool) -> bool {
     }
     if n_maps > 0 {
         POOL_SHOWN.fetch_add(n_maps, Ordering::Relaxed);
-        // Cache chunk kind lookups per 64 MiB chunk within the batch to avoid per-op Unix calls.
+        // Cache chunk kind lookups per 64 MiB chunk within the batch to avoid per-op umem calls.
         let mut chunk_kinds: Vec<(u64, i64)> = Vec::new();
         for op in ops {
             if op.offset == u64::MAX || op.len == 0 {
@@ -785,8 +759,7 @@ fn pool_view(offset: u64, len: usize, at: usize, own: bool, gpu_only: bool) -> b
     true
 }
 
-/// `[at, at + len)` shows pool pages no more (before Wine unmaps the view there): an
-/// inaccessible reservation, as Wine leaves it.
+/// `[at, at + len)` shows pool pages no more: umem takes its view away, back to a placeholder.
 /// Whether umem hid the pool view (false: the view stays; its OS failure was loud in umem). Audit
 /// step 5, D2: the result was dropped and xmem took every pool view for hidden.
 #[must_use]
@@ -800,14 +773,6 @@ pub(crate) fn pool_hide(at: usize, len: usize) -> bool {
     }
     POOL_HIDDEN.fetch_add(1, Ordering::Relaxed);
     true
-}
-
-/// The title keeps its pages at `[at, at + len)` through the unview of the whole view that comes
-/// next (xmem `pool_hide_cut`: a split view whose host view cannot be cut): the ledger goes on
-/// showing them (umem `title_keeps`).
-pub(crate) fn pool_keep(at: usize, len: usize) {
-    let Some(Some(c)) = CLIENT.get() else { return };
-    call(c, OP_UNVIEW, &[at as u64, len as u64, codes::UNVIEW_KEEPS]);
 }
 
 /// Striped mutexes for [`pool_window`]'s slow path, keyed by `chunk_idx % 64`.
@@ -929,7 +894,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn enabled_depends_on_vulkan_backend_and_umem_toggle_not_wine() {
+    fn enabled_depends_on_vulkan_backend_and_umem_toggle() {
         assert!(enabled_for(true, true));
         assert!(!enabled_for(true, false));
         assert!(!enabled_for(false, true));

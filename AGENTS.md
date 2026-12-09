@@ -90,7 +90,11 @@ redesigned whole when measurements show a better design. Details in [CLAUDE.md](
 ## The development cycle (permanent)
 
 1. Discover with non-STRICT Native Only runs; the rule-32 inventory in the run log is the list.
-2. Analyse root causes globally.
+2. Analyse root causes globally. For a significant problem this includes, as a reflex: why the
+   work exists, and how larp-amd and larp City, native PC titles, the console and Vulkan avoid it
+   or do it. Use the audits first, then the sources and their history. Prefer the design that
+   removes the problem at its source; no earlier XUMA choice is settled. Keep it proportionate:
+   no survey for small fixes (CLAUDE.md "Method").
 3. Fix in one grouped pass.
 4. Validate in STRICT (`VKB_STRICT=1`).
 5. Iterate.

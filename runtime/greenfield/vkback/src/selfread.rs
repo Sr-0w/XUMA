@@ -37,13 +37,6 @@ fn on() -> bool {
 }
 
 fn faults() -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
-        (ru.ru_minflt as u64, ru.ru_majflt as u64)
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -158,14 +151,6 @@ fn read_self_plain(addr: u64, out: &mut [u8]) -> bool {
     if UMEM.get().is_some_and(|m| !m.cpu_read_ok(addr as usize, out.len() as u64, "vkback live read_self")) {
         return false;
     }
-    #[cfg(unix)]
-    {
-        let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: out.len() };
-        let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: out.len() };
-        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-        n == out.len() as isize
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -212,66 +197,10 @@ fn peek_small_inner(addr: u64, out: &mut [u8]) -> bool {
     p.as_ref().is_some_and(|p| p.peek(addr, out))
 }
 
-/// A pipe for fault-safe reads of this process's memory ([`peek_small`] has one behind a lock; a
-/// diagnostic thread that reads a lot takes its own, so it never holds the renderer's up).
-#[cfg(unix)]
-pub(crate) struct Peeker {
-    r: i32,
-    w: i32,
-}
-
-#[cfg(windows)]
+/// Fault-safe reads of this process's memory (`ReadProcessMemory`; [`peek_small`] has one behind a
+/// lock, a diagnostic thread that reads a lot takes its own).
 pub(crate) struct Peeker;
 
-#[cfg(unix)]
-impl Peeker {
-    pub(crate) fn new() -> Option<Peeker> {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` takes the two descriptors.
-        (unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0).then_some(Peeker { r: fds[0], w: fds[1] })
-    }
-
-    /// Reads `out.len()` bytes (at most 32 KiB) at `addr`; false when any of it is not mapped.
-    pub(crate) fn peek(&self, addr: u64, out: &mut [u8]) -> bool {
-        if addr == 0 || out.is_empty() || out.len() > 32768 {
-            return false;
-        }
-        let (r, w) = (self.r, self.w);
-        let n = out.len();
-        // SAFETY: the kernel copies from our address space with its fault-safe copy (EFAULT, never a signal).
-        let wrote = unsafe { libc::write(w, addr as *const libc::c_void, n) };
-        if wrote != n as isize {
-            // A range that is readable only at its start is written in part: those bytes must leave the
-            // pipe again, or they stay in it for good and, once it is full, every later peek fails
-            // (gi-chain run t1: after two such ranges every read of the run was "unreadable").
-            let mut left = wrote.max(0) as usize;
-            while left > 0 {
-                // SAFETY: `out` holds at least `left.min(n)` bytes.
-                let got = unsafe { libc::read(r, out.as_mut_ptr().cast(), left.min(n)) };
-                if got <= 0 {
-                    break;
-                }
-                left -= got as usize;
-            }
-            return false;
-        }
-        // SAFETY: `out` holds `n` bytes.
-        unsafe { libc::read(r, out.as_mut_ptr().cast(), n) == n as isize }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Peeker {
-    fn drop(&mut self) {
-        // SAFETY: the descriptors are this pipe's own.
-        unsafe {
-            libc::close(self.r);
-            libc::close(self.w);
-        }
-    }
-}
-
-#[cfg(windows)]
 impl Peeker {
     pub(crate) fn new() -> Option<Peeker> {
         Some(Peeker)
@@ -328,25 +257,6 @@ mod tests {
     #[test]
     fn a_peek_that_ends_in_unmapped_memory_leaves_the_pipe_empty() {
         const PAGE: usize = 4096;
-        #[cfg(unix)]
-        {
-            // SAFETY: an anonymous mapping of our own, its second half unmapped again.
-            let at = unsafe { libc::mmap(std::ptr::null_mut(), 16 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-            assert_ne!(at, libc::MAP_FAILED);
-            unsafe {
-                std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE);
-                assert_eq!(libc::munmap(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE), 0);
-            }
-            let mut out = vec![0u8; 8 * PAGE];
-            // 7 readable pages, then nothing: more than a pipe holds over the 40 tries if they stayed in it.
-            for _ in 0..40 {
-                assert!(!peek_small(at as u64 + PAGE as u64, &mut out));
-            }
-            assert!(peek_small(at as u64, &mut out));
-            assert!(out.iter().all(|b| *b == 0x5a));
-            unsafe { libc::munmap(at, 8 * PAGE) };
-        }
-        #[cfg(windows)]
         {
             use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
             let at = unsafe { VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };

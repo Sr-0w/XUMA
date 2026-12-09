@@ -23,7 +23,7 @@
 //! Cost: nothing when off (one relaxed load of a once-read flag per call). On: the mapping side
 //! (`mapped`/`unmapped`, under umem's state lock, title mapping threads and the remapper) updates
 //! one hash entry per 64 KiB page under this module's own lock; a reader (`hole`, renderer, descjob
-//! helpers) does one lookup and at most one insert. Lines go through `crate::warn` (vkback-unix:
+//! helpers) does one lookup and at most one insert. Lines go through `crate::warn` (vkback-bridge:
 //! its log writer thread, rule 31), the first [`SAMPLES`] per kind and class; the rest is counted
 //! and summed up in the stats line ([`summary`]). Memory: about 40 bytes per page ever mapped
 //! (50 GiB of title addresses: ~30 MB).

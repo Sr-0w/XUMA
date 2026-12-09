@@ -1,23 +1,23 @@
-//! vkback live (diagnostics builds under Wine): the title's GPU calls go, live, to vkback, the
-//! Vulkan renderer running in the unix library that holds umem (`BOXON_UMEM_SO`, built from
-//! `greenfield/wine/vkback-unix`). vkback runs the title's GPU work alone and answers its fences.
+//! vkback live: the title's GPU calls go, live, to vkback, the Vulkan renderer that runs in this
+//! process beside umem (through the bridge, `crate::bridge`). vkback runs the title's GPU work alone
+//! ("standalone" in the logs) and answers its fences.
 //!
 //! The recorder (`crate::record`) makes the events, in the capture's own format, from process
-//! start; instead of a file they go into a buffer handed to the unix side in batches: at each
-//! queue call (Execute, Signal, Wait, Present) and at 8 MiB. The unix side copies a batch and
-//! returns; its renderer thread replays it on the umem device and shows the title's present source
-//! in the title's own window ([`send_window`]).
+//! start; instead of a file they go into a buffer handed to vkback in batches: at each queue call
+//! (Execute, Signal, Wait, Present) and at [`FLUSH_AT`]. vkback copies a batch and returns; its
+//! renderer thread replays it on the umem device and shows the title's present source in the
+//! title's own window ([`send_window`]).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-/// The unix/bridge library's call codes and argument block: one definition for both sides.
-pub(crate) use crate::unixgate::codes;
+/// The bridge's call codes and argument block: one definition for both sides.
+pub(crate) use crate::bridge::codes;
 use codes::{Call, DONE_STAMP_GPU, DONE_STAMP_SYSTEM, OP_LIVE_ARM, OP_LIVE_DONE, OP_LIVE_EVENTS, OP_LIVE_GUARDS, OP_LIVE_OVERLAY, OP_LIVE_STATS, OP_LIVE_SYNC, OP_LIVE_WINDOW};
 /// Event kind (`vicrec::event::WRITTEN`): blocks of title memory in which the page guards saw a
 /// store, (address, length) u64 pairs.
 const WRITTEN: u8 = 9;
 
-/// Buffered events go to the unix side at each queue call and whenever this much has gathered.
+/// Buffered events go to vkback at each queue call and whenever this much has gathered.
 /// 256 KiB, not the 8 MiB it was: a frame's first submissions come after 3-7 MB of list
 /// recording, and with one batch at the Execute the renderer's list stage (vkback
 /// live/liststage.rs) began its 4-6 ms on them only then, with the renderer and the GPU idle
@@ -26,11 +26,6 @@ const WRITTEN: u8 = 9;
 const FLUSH_AT: usize = 256 << 10;
 /// Timestamps written at completion so far.
 static STAMPS: AtomicU64 = AtomicU64::new(0);
-
-struct Client {
-    dispatch: crate::unixgate::Dispatcher,
-    funcs: u64,
-}
 
 /// `BOXON_VKBACK_FENCE_LOG=1` (standalone): every queue signal, CPU signal and fence the GPU
 /// reached is logged, to find a fence the title waits for that never moves. Owner: vkback
@@ -41,26 +36,26 @@ pub(crate) fn fence_log() -> bool {
     *ON.get_or_init(|| boxon_core::env::var_os("BOXON_VKBACK_FENCE_LOG").is_some())
 }
 
-/// Standalone: a thread that takes the fences the GPU has reached from the unix side and sets
+/// Standalone: a thread that takes the fences the GPU has reached from vkback and sets
 /// them (and the events waiting for them). Started with the first batch.
 fn start_watcher() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("vkback-fences".into()).spawn(|| {
-            let Some(c) = client() else { return };
+            start();
             let mut pairs = vec![0u64; 2 * 256];
             loop {
                 let mut call = Call::default();
                 call.a[0] = pairs.as_mut_ptr() as u64;
                 call.a[1] = 256;
                 call.a[2] = 50;
-                // SAFETY: the dispatcher of ntdll with the library's table; `call` and `pairs` outlive it.
-                let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DONE, (&raw mut call).cast()) };
-                if st == crate::unixgate::ENDING {
+                // SAFETY: `call` and `pairs` outlive the call.
+                let st = unsafe { crate::bridge::call(OP_LIVE_DONE, &mut call) };
+                if st == crate::bridge::ENDING {
                     return;
                 }
                 if st != 0 || call.ret < 0 {
-                    tracing::warn!(status = st, ret = call.ret, "vkback live: no fences from the unix side; the watcher stops");
+                    tracing::warn!(status = st, ret = call.ret, "vkback live: no fences from vkback; the watcher stops");
                     return;
                 }
                 for i in 0..call.ret as usize {
@@ -91,12 +86,12 @@ fn start_watcher() {
     });
 }
 
-/// Standalone: the unix side's counters (draws, renderer µs, GPU-busy µs, dispatches), totals.
+/// Standalone: vkback's counters (draws, renderer µs, GPU-busy µs, dispatches), totals.
 pub(crate) fn counters() -> Option<[u64; 4]> {
-    let c = client()?;
+    start();
     let mut call = Call::default();
     // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_STATS, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(OP_LIVE_STATS, &mut call) };
     (st == 0).then(|| [call.o[3], call.o[4], call.o[5] & ((1 << 40) - 1), call.o[5] >> 40])
 }
 
@@ -107,15 +102,12 @@ pub(crate) fn title_window_made(hwnd: usize) {
     TITLE_WINDOW.store(hwnd, Relaxed);
 }
 
-/// Standalone: hands the title window's X window to the unix side, which presents into it, when
-/// it is new or changed. winex11 keeps it in the window property `__wine_x11_whole_window`
-/// (winex11 window.c `whole_window_prop`) and makes it again on some style changes, so it is read
-/// again once a second (a wineserver call). Only winex11 sets it: under winewayland nothing can be
-/// shown, which is logged once.
+/// Hands the title's window to vkback, which presents into it, when it is new or changed (checked
+/// again once a second).
 fn send_window() {
     use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetPropW};
-    static SENT: AtomicU64 = AtomicU64::new(0);
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let hwnd = TITLE_WINDOW.load(Relaxed);
     if hwnd == 0 {
@@ -124,48 +116,29 @@ fn send_window() {
         }
         return;
     }
-    let in_process = crate::unixgate::use_in_process();
-    let xid = if in_process {
-        hwnd as u64
-    } else {
-        let name: Vec<u16> = "__wine_x11_whole_window\0".encode_utf16().collect();
-        // SAFETY: a property read of the title's window; the name is NUL-terminated.
-        let xid = unsafe { GetPropW(hwnd as HWND, name.as_ptr()) } as u64;
-        if xid == 0 {
-            if !WARNED.swap(true, Relaxed) {
-                tracing::warn!(
-                    hwnd = format_args!("{hwnd:#x}"),
-                    "vkback live: the title's window has no X11 window (__wine_x11_whole_window unset; the winewayland driver?): vkback presents through winex11 only, so nothing is shown"
-                );
-            }
-            return;
-        }
-        xid
-    };
-    if SENT.swap(xid, Relaxed) == xid {
+    if SENT.swap(hwnd, Relaxed) == hwnd {
         return;
     }
-    let Some(c) = client() else { return };
+    start();
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: as above; `rect` is ours.
+    // SAFETY: a query of the title's window; `rect` is ours.
     unsafe { GetClientRect(hwnd as HWND, &mut rect) };
     let mut call = Call::default();
-    call.a = [xid, hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0];
+    call.a = [hwnd as u64, (rect.right - rect.left) as u64, (rect.bottom - rect.top) as u64, 0, 0, 0];
     // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_WINDOW, (&raw mut call).cast()) };
-    tracing::info!(hwnd = format_args!("{hwnd:#x}"), xid = format_args!("{xid:#x}"), status = st, "vkback live: the title's window handed to the unix side");
+    let st = unsafe { crate::bridge::call(OP_LIVE_WINDOW, &mut call) };
+    tracing::info!(hwnd = format_args!("{hwnd:#x}"), status = st, "vkback live: the title's window handed to vkback");
 }
 
 /// The frame flight recorder's note of title present `frame` (vkback frec.rs, `OP_LIVE_FRAME`), on the
-/// title's thread at its Present: one unix call that only stores five words (~1 us). Only once the live
-/// path has loaded the library, as [`hotkey`].
+/// title's thread at its Present: one call that only stores five words (~1 us). Only once vkback live
+/// started, as [`hotkey`].
 pub(crate) fn frame_note(frame: u64) {
     crate::PRESENTED.store(true, Relaxed);
-    // The title thread's CPU time is not taken here: GetThreadTimes under Wine moves in 10 ms ticks
-    // (0 or multiples of 10 ms); greenfield/tools/frec/schedsamp.py samples every thread's
-    // schedstat from outside instead (2026-11-29).
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let Some(Some(c)) = CLIENT.get() else { return };
+    if !started() {
+        return;
+    }
     let now = std::time::Instant::now();
     let wall = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map_or(0, |t| now.duration_since(t).as_micros() as u64);
     let io = [0, 1].map(|i| crate::FRAME_IO[i].swap(0, Relaxed));
@@ -177,7 +150,7 @@ pub(crate) fn frame_note(frame: u64) {
     let fresh = misses.saturating_sub(MISSES.swap(misses, Relaxed));
     let mut call = Call { a: [frame, wall, crate::FRAME_SYNC_US.swap(0, Relaxed), io[0], io[1] >> 10, fresh], ..Default::default() };
     // SAFETY: as in `send`.
-    unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_FRAME, (&raw mut call).cast()) };
+    unsafe { crate::bridge::call(codes::OP_LIVE_FRAME, &mut call) };
 }
 
 /// Standalone: at each present, once a second, the frame line in the host's format.
@@ -216,10 +189,9 @@ pub(crate) fn frame_presented() {
     // line that says it does not run standalone.
     crate::descriptor::sync_line(frames);
     let mut call = Call::default();
-    if let Some(c) = client() {
-        // SAFETY: as in `send`; a1 = 0 asks for the counters.
-        unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_DONE, (&raw mut call).cast()) };
-    }
+    start();
+    // SAFETY: as in `send`; a1 = 0 asks for the counters.
+    unsafe { crate::bridge::call(OP_LIVE_DONE, &mut call) };
     let lw: Vec<u64> = LIVE_WAITS.iter().map(|a| a.swap(0, Relaxed)).collect();
     tracing::info!(
         "vkback standalone event stream since the last line: buffer waits {} ({:.1} ms), sending waits {} ({:.1} ms), cover prunings {} ({:.1} ms), write faults opened {}, blocks guarded again {}",
@@ -239,31 +211,32 @@ pub(crate) fn frame_presented() {
     *line = Line { since: std::time::Instant::now(), frames: 0, last: now };
 }
 
-static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+/// Set once vkback live started ([`start`]).
+static STARTED: OnceLock<()> = OnceLock::new();
 
-fn client() -> Option<&'static Client> {
-    CLIENT
-        .get_or_init(|| {
-            let client = crate::unixgate::open_vkback().map(|(dispatch, funcs)| Client { dispatch, funcs });
-            // One process: the renderer hands its guard requests to us at once, on its own thread,
-            // so that a copy's guard is up before its fill is recorded (audit P1-5a).
-            if let (Some(c), true) = (client.as_ref(), crate::unixgate::use_in_process()) {
-                let mut call = Call::default();
-                call.a[0] = crate::watch::live_arm_now as usize as u64;
-                // SAFETY: as in `send`.
-                unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_ARM, (&raw mut call).cast()) };
-            }
-            client
-        })
-        .as_ref()
+/// Starts vkback live once: the renderer hands its guard requests to us at once, on its own
+/// thread, so that a copy's guard is up before its fill is recorded (audit P1-5a).
+fn start() {
+    STARTED.get_or_init(|| {
+        let mut call = Call::default();
+        call.a[0] = crate::watch::live_arm_now as usize as u64;
+        // SAFETY: as in `send`.
+        unsafe { crate::bridge::call(OP_LIVE_ARM, &mut call) };
+    });
+}
+
+/// Whether vkback live started ([`start`]): the calls that never start it (hotkeys, overlay,
+/// frame notes) do nothing before the first event batch.
+fn started() -> bool {
+    STARTED.get().is_some()
 }
 
 static BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-/// Batches taken from [`BUF`] (in sequence order: taken under its lock), not with the unix side
+/// Batches taken from [`BUF`] (in sequence order: taken under its lock), not with vkback
 /// yet, and emptied buffers kept for their room.
 static TAKEN: Mutex<(std::collections::VecDeque<(Vec<u8>, bool)>, Vec<Vec<u8>>)> =
     Mutex::new((std::collections::VecDeque::new(), Vec::new()));
-/// Held while taken batches go to the unix side, one after another in order.
+/// Held while taken batches go to vkback, one after another in order.
 static SENDING: Mutex<()> = Mutex::new(());
 static SENT: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -321,7 +294,7 @@ pub(crate) fn write_packed(packed: &[u8], count: usize, sequence: &AtomicU64) {
 }
 
 /// [`write`], with `then` called with the last event's sequence number under the buffer's lock,
-/// before the batch can reach the unix side (the remap registration, `crate::maporder`).
+/// before the batch can reach vkback (the remap registration, `crate::maporder`).
 pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Option<&mut dyn FnMut(u64)>) {
     // The page ledger stamps its transitions with the event stream position (M2, memory-interfaces.md 6).
     static STREAM: std::sync::Once = std::sync::Once::new();
@@ -339,7 +312,7 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
         if kind == crate::record::CALL && payload.len() >= 2 {
             let entry = u16::from_le_bytes([payload[0], payload[1]]);
             // Execute, Signal, Wait, Present; and CopyPageMappingsRanges (105), a queue operation the
-            // renderer releases in queue order (maporder): it goes to the unix side at once.
+            // renderer releases in queue order (maporder): it goes to vkback at once.
             queue_call |= (100..=103).contains(&entry) || entry == crate::record::Entry::CopyPageMappingsRanges as u16;
         }
     }
@@ -354,7 +327,7 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
 /// Sends what `b` (the locked [`BUF`]) holds. Split: the batch is queued in [`TAKEN`] under
 /// [`BUF`] (so in sequence order), [`BUF`] is let go at once, and the batches queued so far go out
 /// in order under [`SENDING`] while the other threads append. The call returns only once its batch
-/// (and every one before it) is with the unix side, as before: a queue call's batch is there when
+/// (and every one before it) is with vkback, as before: a queue call's batch is there when
 /// the title's call returns. (The whole hand-over under [`BUF`] made the title's five list-recording
 /// threads wait 4-10 ms a frame each, twait t2; the A/B switch `BOXON_LIVE_SEND_SPLIT` was removed in
 /// the merge, rule 28: [`BUF`] waits 52-55 -> 8 s per 45 s of stream-in, title-waits.md.)
@@ -384,7 +357,7 @@ fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
 /// Texture writes for vkback (`crate::watch` live guards): takes the ranges vkback wants guarded,
 /// then puts what was written since the last batch in front of this one, so its textures are
 /// filled again before the batch's lists run.
-fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
+fn written_first(b: &mut Vec<u8>, take_written: bool) {
     const CAP: usize = 1024;
     let mut pairs = vec![0u64; 2 * CAP];
     loop {
@@ -392,7 +365,7 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
         call.a[0] = pairs.as_mut_ptr() as u64;
         call.a[1] = CAP as u64;
         // SAFETY: as in `send`; `pairs` holds `CAP` pairs.
-        let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_GUARDS, (&raw mut call).cast()) };
+        let st = unsafe { crate::bridge::call(OP_LIVE_GUARDS, &mut call) };
         if st != 0 || call.ret <= 0 {
             break;
         }
@@ -425,25 +398,25 @@ fn written_first(c: &Client, b: &mut Vec<u8>, take_written: bool) {
 }
 
 /// Page mappings in queue order (`crate::maporder`): registers remap `seq` with its destination
-/// ranges (`what`: codes `REMAP_*`). Whether the unix side took it as deferred (false: map now).
+/// ranges (`what`: codes `REMAP_*`). Whether vkback took it as deferred (false: map now).
 pub(crate) fn remap(seq: u64, ranges: &[(u64, u64)], what: u64) -> bool {
-    let Some(c) = client() else { return false };
+    start();
     let flat: Vec<u64> = ranges.iter().flat_map(|&(a, n)| [a, n]).collect();
     let mut call = Call::default();
     call.a = [seq, flat.as_ptr() as u64, ranges.len() as u64, what, 0, 0];
     // SAFETY: as in `send`; `flat` outlives the call.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAP, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(codes::OP_LIVE_REMAP, &mut call) };
     st == 0 && call.ret == 0 && what == codes::REMAP_DEFERRED
 }
 
 /// The remapper's wait (`OP_LIVE_REMAPS`): reports every number up to `done` mapped, then fills
-/// `out` with released numbers (waiting up to `wait_ms`). None: no unix side, or it is ending.
+/// `out` with released numbers (waiting up to `wait_ms`). None: no answer (the process is ending, or vkback refused).
 pub(crate) fn remaps_released(out: &mut [u64], wait_ms: u64, done: u64) -> Option<usize> {
-    let c = client()?;
+    start();
     let mut call = Call::default();
     call.a = [out.as_mut_ptr() as u64, out.len() as u64, wait_ms, done, 0, 0];
     // SAFETY: as in `send`; `out` holds `a1` numbers.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_REMAPS, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(codes::OP_LIVE_REMAPS, &mut call) };
     (st == 0 && call.ret >= 0).then_some(call.ret as usize)
 }
 
@@ -460,14 +433,15 @@ fn sync_overlay_outputs(call: &Call) {
     }
 }
 
-/// A hotkey went down (`OP_LIVE_HOTKEY`): the unix side only counts it, so any thread may call this.
-/// Only once the live path has loaded the library (the first event batch): this never loads it, so a run
-/// whose `BOXON_UMEM_SO` is umem-unix (no live calls in its table) never calls past its table.
+/// A hotkey went down (`OP_LIVE_HOTKEY`): vkback only counts it, so any thread may call this.
+/// Only once vkback live started (the first event batch): this never starts it.
 pub(crate) fn hotkey(vk: u8) {
-    let Some(Some(c)) = CLIENT.get() else { return };
+    if !started() {
+        return;
+    }
     let mut call = Call { a: [u64::from(vk), 0, 0, 0, 0, 0], ..Default::default() };
     // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, codes::OP_LIVE_HOTKEY, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(codes::OP_LIVE_HOTKEY, &mut call) };
     if st == 0 {
         sync_overlay_outputs(&call);
     }
@@ -476,10 +450,12 @@ pub(crate) fn hotkey(vk: u8) {
 
 /// Sends an overlay navigation/toggle action (`OP_LIVE_OVERLAY`, cmd 1) and syncs live config back.
 pub(crate) fn overlay_nav(action: u64) -> bool {
-    let Some(Some(c)) = CLIENT.get() else { return false };
+    if !started() {
+        return false;
+    }
     let mut call = Call { a: [1, action, 0, 0, 0, 0], ..Default::default() };
     // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_OVERLAY, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(OP_LIVE_OVERLAY, &mut call) };
     if st == 0 {
         sync_overlay_outputs(&call);
         call.o[0] != 0
@@ -489,12 +465,14 @@ pub(crate) fn overlay_nav(action: u64) -> bool {
 }
 
 /// Sends the title's storage directory hint (`OP_LIVE_OVERLAY`, cmd 2) so `vkback` can locate external config targets.
-/// Returns `true` once the unix library was loaded and received the hint.
+/// Returns `true` once vkback live started and received the hint.
 pub(crate) fn overlay_storage(path: &str) -> bool {
-    let Some(Some(c)) = CLIENT.get() else { return false };
+    if !started() {
+        return false;
+    }
     let mut call = Call { a: [2, path.as_ptr() as u64, path.len() as u64, 0, 0, 0], ..Default::default() };
-    // SAFETY: `path` outlives the synchronous unix call.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_OVERLAY, (&raw mut call).cast()) };
+    // SAFETY: `path` outlives the synchronous call.
+    let st = unsafe { crate::bridge::call(OP_LIVE_OVERLAY, &mut call) };
     if st == 0 {
         sync_overlay_outputs(&call);
         true
@@ -505,10 +483,12 @@ pub(crate) fn overlay_storage(path: &str) -> bool {
 
 /// Polls overlay open state and Tier 2 values (`OP_LIVE_OVERLAY`, cmd 0).
 pub(crate) fn overlay_sync() {
-    let Some(Some(c)) = CLIENT.get() else { return };
+    if !started() {
+        return;
+    }
     let mut call = Call::default();
     // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_OVERLAY, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(OP_LIVE_OVERLAY, &mut call) };
     if st == 0 {
         sync_overlay_outputs(&call);
     }
@@ -563,7 +543,7 @@ pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], write: bool) -> Option
     thread_local! {
         static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    let c = client()?;
+    start();
     let (at, len) = pages.first().map_or((0, 0), |p| (p.number as usize, p.len as usize));
     // A thread the renderer waits on never waits for the renderer.
     if umem::runtime_thread::is() {
@@ -578,13 +558,13 @@ pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], write: bool) -> Option
     let token = TOKEN.fetch_add(1, Relaxed) + 1;
     let began = std::time::Instant::now();
     let payload = sync_payload(token, if write { SYNC_WRITE } else { SYNC_STORE }, pages);
-    // In the stream's order, and with the unix side before this thread waits.
+    // In the stream's order, and with vkback before this thread waits.
     let position = crate::record::stream_position();
     crate::record::sync_event(&payload);
     let mut call = Call::default();
     call.a[0] = token;
     // SAFETY: as in `send`.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_SYNC, (&raw mut call).cast()) };
+    let st = unsafe { crate::bridge::call(OP_LIVE_SYNC, &mut call) };
     INSIDE.with(|i| i.set(false));
     if st == 0 && call.ret == 0 {
         // The renderer passed every Execute before this event and set its marks (C8 step 4).
@@ -601,23 +581,23 @@ pub(crate) fn sync_access(pages: &[umem::pagesync::Owed], write: bool) -> Option
 /// The pre-write entry's last step for a writer that reports its own bytes: the write that was
 /// synchronised with `token` is published. In the stream's order behind its report; nobody waits.
 pub(crate) fn write_published(token: u64) {
-    if client().is_some() {
-        crate::record::sync_event(&sync_payload(token, SYNC_PUBLISHED, &[]));
-    }
+    start();
+    crate::record::sync_event(&sync_payload(token, SYNC_PUBLISHED, &[]));
 }
 
-/// Whether the unix side is there (vkback live runs the title's GPU work).
+/// Whether vkback live runs the title's GPU work: always, once started (here).
 pub(crate) fn live() -> bool {
-    client().is_some()
+    start();
+    true
 }
 
-/// Hands what is buffered to the unix side as a batch that is not a queue call's: the guards'
+/// Hands what is buffered to vkback as a batch that is not a queue call's: the guards'
 /// notes stay for the next queue call's batch, in front of its work.
 pub(crate) fn flush_events() {
     hand_over(lock_counted(&BUF, 0), false);
 }
 
-/// Hands what is buffered to the unix side.
+/// Hands what is buffered to vkback.
 pub(crate) fn flush() {
     hand_over(lock_counted(&BUF, 0), true);
 }
@@ -626,10 +606,7 @@ fn send(b: &mut Vec<u8>, queue: bool) {
     if b.is_empty() {
         return;
     }
-    let Some(c) = client() else {
-        b.clear();
-        return;
-    };
+    start();
     start_watcher();
     // Written blocks are guarded again (and the writes told) only with batches that end in a queue call,
     // as the D3D12 path asks per submission which pages were written (`writes`); writes still reach vkback
@@ -638,12 +615,12 @@ fn send(b: &mut Vec<u8>, queue: bool) {
     // made a block the title keeps writing fault several times a frame. The A/B switch
     // `BOXON_LIVE_REGUARD_AT_SUBMIT` was removed in the merge (rule 28; faults opening a block 227k -> 197k
     // per 45 s of stream-in, kept under rule 26, title-waits.md).
-    written_first(c, b, queue);
+    written_first(b, queue);
     let mut call = Call::default();
     call.a[0] = b.as_ptr() as u64;
     call.a[1] = b.len() as u64;
-    // SAFETY: the dispatcher of ntdll with the library's table; `call` and the buffer outlive it.
-    let st = unsafe { crate::unixgate::dispatch(c.dispatch, c.funcs, OP_LIVE_EVENTS, (&raw mut call).cast()) };
+    // SAFETY: `call` and the buffer outlive the call.
+    let st = unsafe { crate::bridge::call(OP_LIVE_EVENTS, &mut call) };
     if st != 0 || call.ret != 0 {
         if REFUSED.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(status = st, ret = call.ret, "vkback live: the renderer refused events (stopped?)");

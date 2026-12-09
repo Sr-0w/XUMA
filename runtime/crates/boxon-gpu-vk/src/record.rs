@@ -1,5 +1,5 @@
 //! The title's GPU calls as events for vkback live (diagnostics builds only; `crate::vklive`
-//! hands them to the unix side). The format is vicrec's (`greenfield/vicrec`, `VICREC02`): an
+//! hands them to vkback). The format is vicrec's (`greenfield/vicrec`, `VICREC02`): an
 //! event is its kind (u8), its sequence number (u64: one order across all threads), the length
 //! of its payload (u32) and the payload. Little-endian throughout. A call's payload is the entry
 //! it called (u16), the object it was called on (u64), then its arguments in order: integers
@@ -307,7 +307,7 @@ fn write(kind: u8, payload: &[u8]) {
 }
 
 /// A `SYNC` event (`crate::vklive::sync_access`), in the stream's order behind every event sent so
-/// far, handed to the unix side at once. Called from the write-fault handler: this thread's own
+/// far, handed to vkback at once. Called from the write-fault handler: this thread's own
 /// buffered list events are left where they are (they are no GPU work until their Execute).
 pub(crate) fn sync_event(payload: &[u8]) {
     crate::vklive::write(&[(crate::vklive::SYNC, payload)], &SEQUENCE);

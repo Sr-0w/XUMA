@@ -776,8 +776,6 @@ fn raise_priority() {
     tracing::info!(%error, priority, "XMA decoder: no MMCSS");
 }
 
-#[cfg(not(windows))]
-fn raise_priority() {}
 
 /// Runs an XMA command; false for one this does not know.
 fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {

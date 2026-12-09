@@ -29,7 +29,7 @@ mod sections;
 #[cfg(windows)]
 pub mod port_descriptors;
 pub mod list;
-pub mod unixgate;
+pub mod bridge;
 pub mod object;
 pub mod pipeline;
 #[cfg(all(windows, feature = "vklive"))]
@@ -180,10 +180,6 @@ pub fn gpu_work_over(at: u64, len: u64) -> Option<String> {
         umem::inflight::Over::Recorded => "recorded, not submitted".to_string(),
         umem::inflight::Over::Submitted(s) => format!("submitted (serial {s}), not completed"),
     })
-}
-#[cfg(not(windows))]
-pub fn gpu_work_over(_at: u64, _len: u64) -> Option<String> {
-    None
 }
 
 /// Diagnostic (corruption G): the event number of a queue-ordered page-mapping copy, registered and not yet
