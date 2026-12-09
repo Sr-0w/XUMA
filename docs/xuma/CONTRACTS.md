@@ -122,6 +122,21 @@ lands.
   invalidation reaches the slots only by a write of the row (the store marks it changed, the
   sweep expands or nulls its slots at that place of the queue). No path nulls or holds an
   expanded slot by itself. An image a row shows is named while a slot is expanded from the row.
+  With the texture lifecycle (C11, branch `xuma/streaming`), agreed 2026-12-09:
+  * a row is written only from a `Ready` answer and keeps `(image, epoch)`; the incarnation is
+    the same fact (a row made for incarnation `n` is not expanded for `n + 1`: its image or
+    epoch differs). No stream position is needed on `Ready`: a row is written at the renderer's
+    stream position and reaches the device at a slot scope (C9.4);
+  * `slots_release(id, how)` is the slot side's function. Over rows its body is the ordinary
+    null of each index that shows `id`, a row's included, addressed by `slot_addr` (a row by
+    its virtual slot): the store marks the row changed and the sweep nulls its slots at that
+    place of the queue. `Reread` also uncaches the address and asks for its retry, which
+    writes a row again through its making; `Await` does not. A row no slot uses (it names and
+    shows nothing) needs no release: it is checked against `(image, epoch)` before any use;
+  * `named(id)`: a slot the renderer wrote shows `id`, or a slot is expanded from a row that
+    shows it (the row's slot count is not zero);
+  * retirement: C11.5. A row shows its image (the shown count) while a slot is expanded from
+    it or until the present after its last slot went.
   Check: `rows::tests::the_card_expands_records_as_the_cpu_writes_them`, `memory_contracts`
   `b2_*`; in runs, the card's count of expansions from a row not ready and `VKB_EXPAND_CHECK`
   (rule 32).
