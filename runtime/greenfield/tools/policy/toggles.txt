@@ -101,8 +101,6 @@ VKB_WINDOW             tune   collect window
 UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
 UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.rs)
 UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)
-UMEM_SPARSE            test   umem-test
-UMEM_UNIX_SO           test   umem-test
 # BOXON_SHADER_LOOP_LIMIT and the translator's other BOXON_* switches are read in greenfield/vkshader
 # (not walked here); its build.rs lists them (BOXON_SHADER_SWITCHES) and each one's value keys
 # the shader cache through `translate-dir --fingerprint` (vkback shader.rs `cache_folder`).
