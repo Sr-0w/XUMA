@@ -211,6 +211,10 @@ impl Ctx {
                 self.null_slot(out, index);
             }
             Job::Buf(b) => {
+                // Pass B v2 step C: built on the card from one record, where the card can.
+                if self.buf_on_card(b, mem, notes) {
+                    return Located::Yes;
+                }
                 if let Some(e) = b.entry {
                     let va = if b.cbv { 0 } else { b.addr };
                     out(2, u64::from(b.index) * 4, &e.to_le_bytes());
@@ -236,6 +240,42 @@ impl Ctx {
             },
         }
         Located::Yes
+    }
+
+    /// Pass B v2 step C (slotstore/rows.rs `OP_BUFFER`): the buffer view of `j` as one record
+    /// the card builds its descriptors from, instead of the driver's calls and the store's
+    /// writes here. Only a view the card's descriptor says whole: of a title slot, on the window
+    /// (no replica), committed and not cut at its run's or the device's end, in whole dwords,
+    /// with the raw twin and no texel form. What this job decides stays decided here (the
+    /// lookup); every other view keeps the bytes path below, counted by cause.
+    fn buf_on_card(&self, j: &BufJob, mem: Option<&umem::Memory>, notes: &mut Notes) -> bool {
+        let Some((store, (window, slots))) = self.store.as_ref().and_then(|s| Some((s, s.expands_buffers()?))) else { return false };
+        if j.index >= slots {
+            return false;
+        }
+        let entry = j.entry.unwrap_or(0);
+        if j.replica != 0 || j.texel.is_some() || (!j.cbv && !j.twin) || j.len % 4 != 0 || j.len < 4 || entry > 0xffff || (j.cbv && entry != 0) {
+            notes.note("slot expansion: buffer view kept on the renderer's job (a replica, a texel form, no raw twin, or not in whole dwords)", || format!("slot {} {:#x}+{:#x}", j.index, j.addr, j.len));
+            return false;
+        }
+        let limit = if j.cbv { self.lim[0].min(self.lim[1]) } else { self.lim[0] };
+        let Some(loc) = mem.and_then(|m| m.locate_span(j.addr as usize, j.len)) else {
+            // (Not committed: the bytes path nulls the slot and says so.)
+            return false;
+        };
+        if loc.remaining < j.len || j.len > limit || j.len >> 31 != 0 {
+            notes.note("slot expansion: buffer view kept on the renderer's job (cut at its run's end or the device's limit)", || format!("slot {} {:#x}+{:#x} run {:#x}", j.index, j.addr, j.len, loc.remaining));
+            return false;
+        }
+        if loc.device_address != window.wrapping_add(j.addr) {
+            // The card would build another address than the lookup's: never sent, said aloud.
+            umem::loud::invariant("slot expansion: a buffer view's device address is not the title window's plus its address (kept on the renderer's job)", || format!("vkback: {:#x} at {:#x}, window {window:#x}", j.addr, loc.device_address));
+            return false;
+        }
+        crate::maporder::check(j.addr, j.len);
+        let kind = if j.cbv { 0 } else if j.kind == 0 { 1 } else { 2 };
+        store.expand(j.index, crate::slotstore::rows::buffer_record(kind, entry, j.addr, j.len as u32));
+        true
     }
 
     /// `write_null_slot`'s bytes: null descriptors in every binding (and the raw twin's).

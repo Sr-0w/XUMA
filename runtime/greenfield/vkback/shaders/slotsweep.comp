@@ -5,10 +5,13 @@
 // when a row changed since the update before: one invocation per title slot. A slot expanded from
 // a row that changed (`ROW_CHANGED`, set by the renderer's write and cleared with the next
 // update's copies) is brought up to date: expanded again from the row, or nulled when the row is
-// another generation's (the entry was freed: its records are stale) or not ready any more (its
-// image went; the renderer writes the row again and the sweep after that expands the slot).
-// So a slot the card expanded always shows what its row shows: an image a row stops showing is
-// shown by no slot from this place of the queue on (contract C4).
+// not ready any more (its image went; the renderer writes the row again and the sweep after that
+// expands the slot). So a slot the card expanded shows what its row shows: an image a row stops
+// showing is shown by no slot of the row from this place of the queue on (contract C4).
+// A row of another generation (the title freed the entry) is no longer the slot's: the slot is
+// let go as it is. It keeps the descriptors of its record until the title writes it, as on the
+// console, where a record's bytes stay in the heap; the renderer holds the image behind those
+// slots until each was written again (expand.rs, the orphans).
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
 #include "slotrows.glsl"
 layout(push_constant) uniform P { Params q; Words recs; uint count; uint epoch; } p;
@@ -30,7 +33,6 @@ void main() {
         return;
     }
     if ((info & ROW_GEN) != q.src.w[slot * 3u + 1u]) {
-        put_null(q, slot);
         q.src.w[slot * 3u] = 0u;
         atomicAdd(q.counters.w[COUNT_SWEPT_STALE], 1u);
     } else if ((info & ROW_READY) != 0u) {

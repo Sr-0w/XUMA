@@ -20,7 +20,9 @@
 //!   generation it was expanded from (and by which update: the sweep of that same update has
 //!   nothing to do for it). Every write of a row marks it changed; the update that
 //!   carries the change runs the sweep (shaders/slotsweep.comp), which expands the row's slots
-//!   again, or nulls them when the row is another generation's or not ready. So whatever the
+//!   again, or nulls them when the row is not ready. Slots of a row that is another generation's
+//!   (the title freed the entry) are let go as they are: they keep the view of their record
+//!   until the title writes them, and the renderer holds its image until then (expand.rs). So whatever the
 //!   renderer does to a row (the image evicted, remade, replaced; a replica resolved; the entry
 //!   freed) reaches every slot expanded from it at the same place of the queue, and an image a
 //!   row stops showing is shown by no slot behind that place (C4).
@@ -29,6 +31,9 @@
 //!   (C9.4). Within an update the copies run first, then the expansions, then the sweep; the
 //!   latest record of a slot wins, and a slot the renderer writes itself is released first
 //!   ([`OP_RELEASE`]): the sweep leaves it alone.
+//! * **A slot's last writer in an update wins whole.** A write of the renderer to a title slot
+//!   that has a record pending turns the record into a release ([`Rows::wrote`]): the copies run
+//!   before the expansions, so the record would otherwise land over the later write.
 //! * **Nothing silent.** The renderer routes to the card only records of rows it made ready. A
 //!   record that reaches a row that is not ready is written null and counted on the card; the
 //!   count is read back when the submission completed and is a rule-32 error ([`Rows::judge`]).
@@ -73,8 +78,6 @@ pub(crate) fn entry_record(entry: u32, generation: u32) -> [u32; 4] {
 
 /// The record of a buffer view named whole: `kind` 0 a constant buffer view, 1 a shader view,
 /// 2 an unordered view; `stride` its stride word, `addr` its title address, `len` its bytes.
-/// (Sent by the tests only until step C routes these records, docs/xuma/pass-b.md.)
-#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn buffer_record(kind: u32, stride: u32, addr: u64, len: u32) -> [u32; 4] {
     [OP_BUFFER | kind << 4 | (stride & 0xffff) << 8, addr as u32, (addr >> 32) as u32, len]
@@ -181,6 +184,8 @@ pub(crate) struct Rows {
     rows_ready: AtomicU64,
     sweeps: AtomicU64,
     checks: AtomicU64,
+    /// Records a later write of the renderer to their slot overtook (made releases).
+    overtaken: AtomicU64,
     /// The card's counts already judged (`judge`): not ready, mismatches.
     judged: [AtomicU64; 2],
 }
@@ -265,6 +270,7 @@ impl Rows {
                 rows_ready: AtomicU64::new(0),
                 sweeps: AtomicU64::new(0),
                 checks: AtomicU64::new(0),
+                overtaken: AtomicU64::new(0),
                 judged: Default::default(),
                 lay: lay.clone(),
                 info,
@@ -289,6 +295,12 @@ impl Rows {
 
     pub(super) fn info_addr(&self) -> u64 {
         self.info.addr
+    }
+
+    /// Whether buffer views named whole may be sent (`OP_BUFFER`): the device address of title
+    /// address 0, when the driver's templates were read.
+    pub(super) fn window(&self) -> Option<u64> {
+        (self.tab.is_some() && self.lay.window != 0).then_some(self.lay.window)
     }
 
     pub(super) fn heap_slots(&self) -> u32 {
@@ -361,6 +373,18 @@ impl Rows {
             2 => ((off - lay.addr_at) / 8, None),
             _ => return,
         };
+        if index < u64::from(lay.heap_slots) {
+            // A title slot: a record pending for it is older than this write.
+            if self.pend_bits.contains(index) {
+                // SAFETY: a slot's records and writes are one thread's (the module's text).
+                let rec = unsafe { &mut *self.pend[index as usize].get() };
+                if rec[0] & 15 != OP_RELEASE {
+                    *rec = [OP_RELEASE, 0, 0, 0];
+                    self.overtaken.fetch_add(1, Relaxed);
+                }
+            }
+            return;
+        }
         let Some(entry) = index.checked_sub(u64::from(lay.views_at)).filter(|&e| e < u64::from(lay.entries)) else { return };
         let at = entry * 2;
         if let Some(p) = part {
@@ -561,8 +585,8 @@ impl Rows {
     pub(super) fn report(&self) -> String {
         let c = self.counts();
         format!(
-            "expanded on the card: {} entry records, {} buffer views, {} nulls, {} slots given back to the renderer; {} rows made ready, {} sweeps ({} slots expanded again, {} nulled for a freed entry, {} nulled for a row not ready); rows not ready at an expansion {} (rule 32); checks {} sent, {} compared, {} differ (rule 32)",
-            c.sent[OP_ENTRY as usize], c.sent[OP_BUFFER as usize], c.sent[OP_NULL as usize], c.sent[OP_RELEASE as usize], c.rows_ready, c.sweeps, c.swept, c.swept_stale, c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch
+            "expanded on the card: {} entry records, {} buffer views, {} nulls, {} slots given back to the renderer ({} of them records a later write overtook); {} rows made ready, {} sweeps ({} slots expanded again, {} let go as they are for a freed entry, {} nulled for a row not ready); rows not ready at an expansion {} (rule 32); checks {} sent, {} compared, {} differ (rule 32)",
+            c.sent[OP_ENTRY as usize], c.sent[OP_BUFFER as usize], c.sent[OP_NULL as usize], c.sent[OP_RELEASE as usize], self.overtaken.load(Relaxed), c.rows_ready, c.sweeps, c.swept, c.swept_stale, c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch
         )
     }
 
@@ -838,7 +862,10 @@ mod tests {
                     let part = rng.below(9) as usize;
                     let bytes = rng.bytes(DSZ[part_binding(part)]);
                     let stride = (rng.below(2) == 0).then(|| rng.below(1 << 16) as u32);
+                    // (And a sampler: the copies' second buffer.)
+                    let sampler = rng.bytes(16);
                     for side in [&a, &b] {
+                        side.store.write(1, u64::from(s % 64) * 32 + 8, &sampler);
                         side.store.write(0, part_at(part, s), &bytes);
                         if let Some(x) = stride {
                             side.store.write(2, u64::from(s) * 4, &x.to_le_bytes());
@@ -888,7 +915,7 @@ mod tests {
                 }
                 let m = &rows[e as usize];
                 if m.generation != g {
-                    write_null(&b.store, s);
+                    // (The entry was freed: the slot keeps what its record showed.)
                     src[s as usize] = None;
                 } else if m.ready {
                     write_view(&b.store, s, m.view.as_ref().unwrap());
@@ -908,10 +935,19 @@ mod tests {
                     assert_eq!(da[at..at + n], db[at..at + n], "step {step}: slot {s} part {part} differs (the card's expansion, the renderer's write); its source {:?}", src[s as usize]);
                 }
             }
+            assert!(a.bytes(1) == b.bytes(1), "step {step}: the sampler buffers differ");
             let n = HEAP as usize * 4;
             assert_eq!(a.bytes(2)[..n], b.bytes(2)[..n], "step {step}: a stride word differs");
             let at = ADDR_AT as usize;
             assert_eq!(a.bytes(2)[at..at + 2 * n], b.bytes(2)[at..at + 2 * n], "step {step}: a view address differs");
+        }
+        // The reference's card holds exactly what its store holds, word for word, in all three
+        // buffers: the masked copies (the path of every run, expansion or not) carry every word
+        // written and write nowhere else in the buffers.
+        for sel in 0..3u8 {
+            let dev = b.bytes(sel as usize);
+            let wrong = (0..dev.len() / 4).find(|&i| u32::from_le_bytes(dev[i * 4..i * 4 + 4].try_into().unwrap()) != b.store.word(sel, i as u64));
+            assert_eq!(wrong, None, "buffer {sel}: a word on the card is not the store's");
         }
         let c = a.store.expand_counts().unwrap();
         println!("  {expanded_ready} expansions from ready rows, {not_ready} from rows not ready; {c:?}");

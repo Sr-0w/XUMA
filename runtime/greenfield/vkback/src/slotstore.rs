@@ -43,8 +43,6 @@
 //! by the thread that submits (the submission thread, or the renderer without one), from a command
 //! pool of the store's own.
 
-// Wired into the expansions by pass B v2 step C (docs/xuma/pass-b.md); tested on the card now.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod bufdesc;
 pub(crate) mod rows;
 
@@ -504,6 +502,13 @@ impl Store {
                 umem::loud::invariant("slot expansion without the rows (record not applied)", || format!("vkback: slot {slot} {rec:x?}"));
             }
         }
+    }
+
+    /// Pass B v2 step C: the card builds buffer views named whole (`rows::buffer_record`) for
+    /// title slots below the count given, at device address title address + the window given.
+    pub(crate) fn expands_buffers(&self) -> Option<(u64, u32)> {
+        let r = self.rows.as_ref()?;
+        Some((r.window()?, r.heap_slots()))
     }
 
     /// Pass B v2: a change of row `entry`'s state (`rows::RowOp`).

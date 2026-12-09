@@ -95,6 +95,14 @@ pub struct Xp {
     src_gen: Vec<u32>,
     /// The title heap's address (slot 0), from the first expansion.
     base: u64,
+    /// Slots let go by the card when their entry was freed (key: entry, the generation they
+    /// were expanded at): they keep showing the view of their record until the title writes
+    /// them, as the renderer's own slots do. How many are left, and the index the image is held
+    /// by (`show_image`: an image is retired only once no index shows it; 0: no image).
+    orphans: crate::fx::HashMap<(u32, u32), (u32, u32)>,
+    /// Holder indices free again, and the next new one (past every slot and raw twin).
+    holders: Vec<u32>,
+    next_holder: u32,
     /// Entries whose last slot went (`unname` at the present).
     zero: Vec<u32>,
     /// The entry whose row is being written, and whether that write showed a view.
@@ -104,11 +112,15 @@ pub struct Xp {
     /// again, rows that stopped naming, slots given back to the renderer, scans for a row's
     /// slots, slots uncached by them, expanded slots nulled on the card; records to the CPU by
     /// cause.
-    n: [u64; 9],
+    n: [u64; 10],
     cpu: [u64; 4],
 }
 
-const N_LABELS: [&str; 9] = [
+/// The indices that hold the images of freed entries' slots (`Xp::orphans`): past every slot
+/// index (`SLOT_STRIDES_COUNT`), so no descriptor, hook or per-slot bit is theirs.
+const HOLDERS_AT: u32 = 1 << 21;
+
+const N_LABELS: [&str; 10] = [
     "live: slot records: expanded on the card: entry rows (count only)",
     "live: slot records: rows written (count only)",
     "live: slot records: rows written that are not ready (count only)",
@@ -118,6 +130,7 @@ const N_LABELS: [&str; 9] = [
     "live: slot records: scans for the slots of a row that left the card (count only)",
     "live: slot records: slots uncached by those scans (count only)",
     "live: slot records: expanded on the card: nulls, records that name no view (count only)",
+    "live: slot records: slots of a freed entry left showing its view until written (count only)",
 ];
 
 /// `VKB_SLOT_EXPAND=1` (A/B until the game runs decide; docs/xuma/pass-b.md "Pass B v2"): the
@@ -159,6 +172,20 @@ impl VulkanBackend {
     /// The rows' setup for the store, if the expansion was asked for.
     pub(crate) fn xp_setup(&self) -> Option<rows::Setup> {
         let check = self.xp.wanted?;
+        // Step C: the driver's buffer descriptors as templates, and where title memory is on the
+        // device. A driver the model refuses keeps buffer views on the renderer's job, said here.
+        let window = self.tm.as_ref().map_or(0, |t| t.m.device_bias());
+        let sizes = [self.dsz[4], self.dsz[6], self.dsz[2], self.dsz[3]].map(|s| s as usize);
+        let templates = match crate::slotstore::bufdesc::Templates::probe(&self.dbx, sizes, 200) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("vkback: slot expansion: buffer views stay on the renderer's job ({e})");
+                None
+            }
+        };
+        if window == 0 {
+            eprintln!("vkback: slot expansion: buffer views stay on the renderer's job (no title window yet)");
+        }
         let mut null = [[0u8; 64]; 7];
         for (b, n) in null.iter_mut().enumerate() {
             let blob = &self.null_blobs[b];
@@ -173,8 +200,8 @@ impl VulkanBackend {
             entries: crate::VIEW_ENTRIES,
             raw_twin: crate::RAW_TWIN,
             addr_at: crate::VIEW_ADDRESSES,
-            window: 0,
-            templates: None,
+            window,
+            templates,
             check,
         })
     }
@@ -385,11 +412,25 @@ impl VulkanBackend {
     /// Slot `index` is no longer expanded from entry `old - 1`: that row has a slot less.
     fn xp_unsource(&mut self, index: u32, old: u32) {
         let e = old - 1;
+        let generation = self.xp.src_gen[index as usize];
         let row = &mut self.xp.rows[e as usize];
-        if row.generation == self.xp.src_gen[index as usize] && row.slots > 0 {
-            row.slots -= 1;
-            if row.slots == 0 {
-                self.xp.zero.push(e);
+        if row.generation == generation {
+            if row.slots > 0 {
+                row.slots -= 1;
+                if row.slots == 0 {
+                    self.xp.zero.push(e);
+                }
+            }
+        } else if let Some(o) = self.xp.orphans.get_mut(&(e, generation)) {
+            // A slot of a freed entry is written again: one slot less shows the freed view.
+            o.0 -= 1;
+            if o.0 == 0 {
+                let holder = o.1;
+                self.xp.orphans.remove(&(e, generation));
+                if holder != 0 {
+                    self.show_image(holder, None);
+                    self.xp.holders.push(holder);
+                }
             }
         }
     }
@@ -453,14 +494,32 @@ impl VulkanBackend {
     }
 
     /// The view table changed entry `e` (a new view, or freed): to generation `generation`. Its
-    /// row shows nothing from the next slot update on, and the slots expanded from the earlier
-    /// generation are nulled there by the sweep (their records are stale).
+    /// row shows nothing from the next slot update on. The slots expanded from the earlier
+    /// generation are let go by the sweep as they are: on the console a record's bytes stay in
+    /// the heap, so such a slot shows the freed view until the title writes it. The image is
+    /// held behind them (an index of its own shows it) until the last was written again.
     pub fn xp_entry_changed(&mut self, e: u32, generation: u32) {
         let Some(&row) = self.xp.rows.get(e as usize) else { return };
         if row.generation == generation || e >= crate::VIEW_ENTRIES {
             return;
         }
         let index = VIEWS_AT + e;
+        if row.slots > 0 {
+            // (Before the row lets go of the image: it must never be shown nowhere in between.)
+            let image = self.shown.0.get(index as usize).copied().unwrap_or(0);
+            let holder = if image == 0 {
+                0
+            } else {
+                let h = self.xp.holders.pop().unwrap_or_else(|| {
+                    self.xp.next_holder += 1;
+                    HOLDERS_AT + self.xp.next_holder
+                });
+                self.show_image(h, Some(ash::vk::Image::from_raw(image)));
+                h
+            };
+            self.xp.orphans.insert((e, row.generation), (row.slots, holder));
+            self.xp.n[9] += u64::from(row.slots);
+        }
         if row.state != State::Unmade || row.slots > 0 || self.slot_holds(index) {
             self.xp.building = Some(e);
             self.slot_reset(index);
@@ -526,8 +585,8 @@ impl VulkanBackend {
     }
 
     /// For tests and the stats line: what the store sent to the card and the card counted.
-    pub fn slot_expand_counts(&self) -> Option<[u64; 10]> {
+    pub fn slot_expand_counts(&self) -> Option<[u64; 11]> {
         let c = self.slots.as_ref()?.expand_counts()?;
-        Some([c.sent[rows::OP_ENTRY as usize], c.sent[rows::OP_RELEASE as usize], c.rows_ready, c.sweeps, c.swept, c.swept_stale + c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch])
+        Some([c.sent[rows::OP_ENTRY as usize], c.sent[rows::OP_RELEASE as usize], c.rows_ready, c.sweeps, c.swept, c.swept_stale + c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch, c.sent[rows::OP_BUFFER as usize]])
     }
 }

@@ -41,7 +41,7 @@ const uint PART_TWIN5 = 8u;
 // Counters the card keeps (`Rows::counters`): only what the renderer cannot count itself.
 const uint COUNT_NOT_READY = 0u;     // an expansion from a row that was not ready (rule 32)
 const uint COUNT_SWEPT = 1u;         // slots expanded again because their row changed
-const uint COUNT_SWEPT_STALE = 2u;   // slots nulled because their row has another generation
+const uint COUNT_SWEPT_STALE = 2u;   // slots let go as they are: their row has another generation
 const uint COUNT_SWEPT_NULL = 3u;    // slots nulled because their row is not ready any more
 const uint COUNT_CHECKED = 4u;       // check records compared
 const uint COUNT_MISMATCH = 5u;      // check records that differ (rule 32)

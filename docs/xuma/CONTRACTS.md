@@ -121,7 +121,9 @@ lands.
   can be shown at a stream position (today the slot write of the row and its retry), and an
   invalidation reaches the slots only by a write of the row (the store marks it changed, the
   sweep expands or nulls its slots at that place of the queue). No path nulls or holds an
-  expanded slot by itself. An image a row shows is named while a slot is expanded from the row.
+  expanded slot by itself. Slots of an entry the title freed keep its view until the title
+  writes them (the console's heap keeps the record's bytes); the slot side holds the image
+  shown until the last of them was written. An image a row shows is named while a slot is expanded from the row.
   With the texture lifecycle (C11, branch `xuma/streaming`), agreed 2026-12-09:
   * a row is written only from a `Ready` answer and keeps `(image, epoch)`; the incarnation is
     the same fact (a row made for incarnation `n` is not expanded for `n + 1`: its image or

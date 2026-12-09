@@ -13,9 +13,9 @@ built").**
   renderer's own bytes.
 * Always on: the store's copies carry a mask of the words written (10-word records).
 * Tests on the card: the store against the renderer's writes byte for byte on a random stream (`the_card_expands_records_as_the_cpu_writes_them`), four tests on the renderer's entry points (`memory_contracts` `b2_*`: C4 in flight, the sweep, C9.4 scopes, the budget); vkback 229 unit tests and 44 `memory_contracts` pass.
-* Step C (buffer views named whole): the card builds their descriptors (tested against the
-  driver's); the routing waits for the windows' bases on the card and the cut's evidence. E-G
-  open (`pass-b.md`).
+* Step C (buffer views named whole), added after milestone B: the buffer job sends one record
+  where the card can say the view whole (committed, uncut, on the window); the lookup stays in
+  the job. The gain is on the helper threads, not the renderer. E-G open (`pass-b.md`).
 * Needs (main agent): the A/B run (`VKB_SLOT_EXPAND=1` against without), then STRICT with
   `VKB_EXPAND_CHECK=16`, the picture. Then: default, and the deletion of the per-slot path of
   entry records.

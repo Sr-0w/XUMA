@@ -2114,12 +2114,13 @@ struct Expanded {
     checks: u64,
     checked: u64,
     mismatch: u64,
+    buffers: u64,
 }
 
 impl Rig {
     fn expanded(&mut self) -> Expanded {
-        let [entries, released, rows_ready, sweeps, swept, swept_null, not_ready, checks, checked, mismatch] = self.be().slot_expand_counts().expect("a store with rows");
-        Expanded { entries, released, rows_ready, sweeps, swept, swept_null, not_ready, checks, checked, mismatch }
+        let [entries, released, rows_ready, sweeps, swept, swept_null, not_ready, checks, checked, mismatch, buffers] = self.be().slot_expand_counts().expect("a store with rows");
+        Expanded { entries, released, rows_ready, sweeps, swept, swept_null, not_ready, checks, checked, mismatch, buffers }
     }
 
     /// As `execute_with_slots`, the index slots holding records of view-table entries (slot
@@ -2243,8 +2244,8 @@ fn b2_an_expanded_slot_shows_its_entrys_texture_at_its_place_in_the_queue() {
 /// Pass B v2: a row that changes takes its slots along at the same place of the queue (the
 /// sweep). A row written again under the same generation (its image remade or replaced) shows
 /// in every slot expanded from it without a record for any of them; an entry freed or given
-/// another view (another generation) leaves the slots that still hold its old record null, as a
-/// stale record reads, and the image the row showed is shown by no slot any more.
+/// another view (another generation) leaves the slots that still hold its old record showing the
+/// old view until the title writes them (the console's heap keeps a record's bytes).
 #[test]
 fn b2_a_row_that_changes_takes_its_slots_along() {
     let mut r = expand_rig();
@@ -2299,8 +2300,8 @@ fn b2_a_row_that_changes_takes_its_slots_along() {
     assert_eq!(unchanged, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "expanded slots changed although neither they nor their row did");
     assert_eq!(swept, ((tb, PROBE_RAN), (tb, PROBE_RAN)), "the slots expanded from a row written again do not show what the row shows now (B {tb:#x}; A {ta:#x}; 0: null)");
     assert_eq!((c1.entries, c1.swept, c1.swept_null), (2, 2, 0), "two slots expanded once, both expanded again by the sweep: {c1:?}");
-    assert_eq!(freed, ((ta, PROBE_RAN), (0, PROBE_RAN)), "after the entry changed: the slot with its new record shows the new view (A {ta:#x}), the slot with the stale record is null (0)");
-    assert_eq!((c2.entries, c2.swept_null), (3, 1), "one slot expanded from the new generation, the slot of the old one nulled by the sweep: {c2:?}");
+    assert_eq!(freed, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "after the entry changed: the slot with its new record shows the new view (A {ta:#x}); the slot that still holds the old record shows the old view (B {tb:#x}) until the title writes it, as on the console (0: nulled)");
+    assert_eq!((c2.entries, c2.swept_null), (3, 1), "one slot expanded from the new generation, the slot of the old one let go by the sweep: {c2:?}");
     assert_eq!((c2.not_ready, c2.mismatch), (0, 0), "rule 32: {c2:?}");
 }
 
@@ -2338,6 +2339,73 @@ fn b2_a_slot_expanded_inside_an_execute_shows_each_op_its_content_at_that_op() {
     assert_eq!(before, (ta, PROBE_RAN), "C9.4: the op recorded before the slot's expansion read its later content (A {ta:#x}; B {tb:#x}; 0: null)");
     assert_eq!(after, (tb, PROBE_RAN), "C9.4: the op recorded after the slot's expansion did not read the new content (B {tb:#x}; A {ta:#x}; 0: null)");
     assert_eq!((c.entries, c.rows_ready, c.not_ready, c.mismatch), (3, 2, 0, 0), "{c:?}");
+}
+
+/// Pass B v2 step C: a constant buffer view its record names whole is built on the card from
+/// one record (the driver's template, the title window's address): a list op reads the view's
+/// first word through the slot. Then the same slot takes a view-table entry's record (expanded
+/// from its row), then the constant view again: each op reads what the slot holds at its place.
+#[test]
+fn b2_a_buffer_view_named_whole_is_built_on_the_card() {
+    let mut r = expand_rig();
+    let (ta, tb) = (0xa800_0000u32, 0xb800_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    SLOT_HEAP_AT.with(|h| h.set(s.heap));
+    const B: u64 = 0x1072;
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j) = (42u32, 43u32);
+    let out = s.out as u64;
+    let constant = |be: &mut VulkanBackend, addr: usize, at: usize, seq: u32| {
+        let view = frame::views::View::Constant { address: at as u64, size: 256 };
+        be.write_view(&frame::backend::SlotView { addr: addr as u64, words: [seq, 7, 1 << 30], resolved: frame::views::Resolved::View(view) });
+    };
+    let (slot_i, slot_j, mem_a) = (s.slot(i), s.slot(j), s.tex[0]);
+    // E1: slot i is a constant view of A's memory, slot j (the next slot
+    // ) holds entry 9's record, a view of texture B.
+    r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.index_slots_begin();
+    constant(be, slot_i, mem_a, 1);
+    record_slot(be, slot_j, 9, 1, B);
+    be.index_slots_end();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    assert!(be.probe_buffer_slot(i, out, true) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+    be.end_list(LIST);
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1));
+    let c1 = r.expanded();
+    // E2: slot i takes entry 9's record; E3: the constant view again.
+    let v = r.execute_with_records(&[(slot_i, 9, 1, B)], |be| {
+        be.probe_slot(i, out + 16);
+    });
+    r.wait(v);
+    let second = s.probe(2);
+    r.event();
+    let be = r.be();
+    be.index_slots_begin();
+    constant(be, slot_i, mem_a, 2);
+    be.index_slots_end();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_buffer_slot(i, out + 24, true);
+    be.probe_slot(j, out + 32);
+    be.end_list(LIST);
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    r.wait(v);
+    let third = (s.probe(3), s.probe(4));
+    let c3 = r.expanded();
+    s.end(r);
+    if c1.buffers == 0 {
+        eprintln!("this driver's buffer descriptors are not a template (or no title window): buffer views stay on the renderer's job, nothing to check");
+        return;
+    }
+    assert_eq!(first, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "the constant view built on the card does not read its memory's first word (A's {ta:#x}), or its neighbour's expansion is wrong (B {tb:#x})");
+    assert_eq!(second, (tb, PROBE_RAN), "the slot expanded from a row over a buffer view the card built");
+    assert_eq!(third, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "the constant view built again over an expanded slot, its neighbour untouched");
+    assert_eq!((c3.buffers, c3.entries, c3.not_ready, c3.mismatch), (2, 2, 0, 0), "two buffer views and two entry records on the card: {c3:?}");
 }
 
 /// The budget with rows (the rule stays "an image is named while a slot shows it"): as
