@@ -421,3 +421,48 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
         assert_eq!(got[..2], [0, 2], "vulkan, direct");
     }
 }
+
+/// A view loaded from a table at a constant offset: its heap index is the table's slot clamped
+/// once to the first slot of the host heap's null run, plus its place in the table (`lower.rs`
+/// `table_index`), with no clamp per descriptor. A table inside the heap reads its own views; a
+/// table whose slot is past the run's first (a table address no title heap has: one a program
+/// computes from data, say) reads null views, as the clamp per descriptor made it read the null
+/// slot or a slot of the run: zeros, no fault.
+#[test]
+fn a_tables_views_are_its_own_or_null_past_the_heap() {
+    let program = |table_byte: u32, at: u32| {
+        let words = [
+            0x8006_FF00u32, // s_add_u32 s6, s0, table_byte
+            table_byte,
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], at
+            0xFA00_0000 | at,
+            0xE030_0004, // buffer_load_dword v5, off, s[8:11], 0 offset:4
+            0x8002_0500,
+            0x7E0A_0505, // v_readfirstlane_b32 s5, v5
+            0xBE84_0380, // s_mov_b32 s4, 0
+        ];
+        both(|| build(&[TABLE, &words, STORE].concat(), (4, 0)).expect("translates"))
+    };
+    let (first, second, texel) = ([1u32, 2, 3, 4], [5u32, 6, 7, 8], [[0.0; 4]; 1]);
+    let raw = |data| View::Buffer { data, stride: Stride::Raw };
+    let views = [raw(&first), View::Texture(1, 1, &texel), View::RawUav(2), raw(&second)];
+    let null_slot = super::lower::VKBACK_RAW_VIEWS - 1;
+    let run = super::shader::NULL_RUN;
+    for (table_byte, at, expected) in [
+        (0, 0, 2),
+        // past the run's first slot: slots of the run (before: the null slot or the run)
+        ((null_slot - run + 1) * 32, 0, 0),
+        ((null_slot - 1) * 32, 64, 0),
+        // a table far past the heap
+        (0x4000_0000, 96, 0),
+    ] {
+        let lowering = super::lowering::DEFAULT;
+        for bits in [lowering, lowering & !super::lowering::TABLE_SLOTS] {
+            let shader = super::with_lowering(bits, || program(table_byte, at));
+            if let Some(got) = run_vulkan(&shader, &views) {
+                assert_eq!(got[..2], [0, expected], "vulkan, lowering {bits:#x}: table at byte {table_byte:#x}, view at {at}");
+            }
+        }
+    }
+}

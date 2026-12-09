@@ -6407,7 +6407,8 @@ impl<'a> Lower<'a> {
         // no lane in EXEC: read this lane (one that is here); the read is not used
         let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let lane = self.s.m.select(c, any, lane, me);
-        let at = self.read_lane(x, lane);
+        // (`any` is the same in every lane, so `lane` is: the ballot's lowest lane, or no read)
+        let at = self.read_lane_uniform(x, lane);
         (self.s.m.select(c, any, at, first), any)
     }
 
@@ -6420,6 +6421,19 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// [`Self::read_lane`] of a lane every host lane here names alike (a console SGPR, a lane
+    /// picked from a ballot): the same value in every lane, which the driver is told with
+    /// `WaveReadLaneFirst` (`lowering::UNIFORM_READS`); a constant lane needs nothing (a
+    /// broadcast already).
+    fn read_lane_uniform(&mut self, x: V, lane: V) -> V {
+        let r = self.read_lane(x, lane);
+        if matches!(lane, V::Const(_)) || super::lowering() & super::lowering::UNIFORM_READS == 0 {
+            return r;
+        }
+        let i32t = self.s.t.i32;
+        self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[r])
     }
 
     /// The float value of a register value.
@@ -9202,8 +9216,11 @@ impl<'a> Lower<'a> {
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let (index, bounded) = match self.table_index(*load, *first, sampler)? {
+                    Some(index) => (index, true),
+                    None => (self.heap_index(*load, *first, sampler)?, false),
+                };
+                let (index, bounded) = self.raw_twin_of(src, index, bounded, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
@@ -9309,6 +9326,13 @@ impl<'a> Lower<'a> {
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+        self.raw_twin_of(src, index, false, sampler, props)
+    }
+
+    /// [`Self::raw_twin`] of an index that is `bounded` already (at or below the host heap's
+    /// null slot, [`Self::table_index`]): its twin needs no clamp, and a view that has none
+    /// stays bounded.
+    fn raw_twin_of(&mut self, src: &Source, index: V, bounded: bool, sampler: bool, props: (u32, u32)) -> (V, bool) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
         const CONSTANT: u32 = 13;
@@ -9325,9 +9349,15 @@ impl<'a> Lower<'a> {
                 })
         };
         if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
-            return (index, false);
+            return (index, bounded);
         }
         let c = self.cur;
+        if bounded {
+            // (`index` is below `first`, a power of two: the OR is this add, which the driver
+            // folds with the table's constant into the descriptor load's offset)
+            let first = self.s.m.i32(first);
+            return (self.s.m.bin(c, Bin::Add, index, first), true);
+        }
         let (last, first) = (self.s.m.i32(first - 1), self.s.m.i32(first));
         let i32t = self.s.t.i32;
         // (As `dx.op.binary` UMin, see `heap_handle`.)
@@ -9708,6 +9738,61 @@ impl<'a> Lower<'a> {
 
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
+    /// The heap index of a view descriptor loaded from a table at a constant offset, made
+    /// inside the host's heap once per table instead of once per descriptor: the table's slot,
+    /// at most the first slot of the host heap's null run ([`super::shader::NULL_RUN`]), plus
+    /// the descriptor's place in the table. None where that form does not apply (a sampler,
+    /// direct descriptors, an offset in a register, an offset not on a slot or past the null
+    /// run, a host heap without a limit): [`Self::heap_index`] then, and the clamp per
+    /// descriptor.
+    ///
+    /// The same slot as `min((table + offset) >> 5, null slot)` (the clamp
+    /// [`super::shader::Shader::heap_handle_at`] puts on every view index): with the offset on
+    /// a slot, `(table + offset) >> 5` is `(table >> 5) + offset / 32`; a table whose slot is
+    /// at or below the run's first gives that slot unclamped, at most the null slot; any other
+    /// table gives a slot of the null run, every one of them null, where the clamp gives the
+    /// null slot or a slot of the run. Only a table within `offset` bytes of 4 GiB differs:
+    /// the 32-bit sum wrapped there to a low slot, where this reads a null one (the console
+    /// adds in 64 bits and wraps nowhere).
+    fn table_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<Option<V>, Why> {
+        let limit = super::shader::view_heap_limit();
+        let run = super::shader::NULL_RUN;
+        if sampler
+            || limit <= run
+            || super::shader::direct_desc()
+            || self.plain_slots
+            || super::lowering() & super::lowering::TABLE_SLOTS == 0
+        {
+            return Ok(None);
+        }
+        let a = *self.scalar.get(&load).ok_or("an untracked descriptor load")?;
+        if !matches!(self.x.native.layout.get(a.param).map(|p| p.root), Some(RootType::Table | RootType::ResourceHeap)) {
+            return Ok(None);
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { base: Operand::Scalar { code, .. }, offset, soffset, .. } = &li.fields else {
+            return Ok(None);
+        };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return Ok(None);
+        }
+        let at = (*offset as u32).wrapping_add(4 * u32::from(first));
+        if at % 32 != 0 || at / 32 >= run {
+            return Ok(None);
+        }
+        let base = li.read(Reg::S(*code)).ok_or("a descriptor load")?;
+        let base = self.i32_of(base)?;
+        let c = self.cur;
+        let (five, top) = (self.s.m.i32(5), self.s.m.i32(limit - run));
+        let table = self.s.m.bin(c, Bin::LShr, base, five);
+        let i32t = self.s.t.i32;
+        // (As `dx.op.binary` UMin, see `heap_handle`.)
+        let table = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[table, top]);
+        self.s.m.tag(table, Tag::Clamp);
+        let k = self.s.m.i32(at / 32);
+        Ok(Some(self.s.m.bin(c, Bin::Add, table, k)))
+    }
+
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
         let addr = self.heap_byte(load, first)?;
         let c = self.cur;
@@ -11238,7 +11323,8 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
-                let r = self.read_lane(a, lane);
+                // The lane is an SGPR, the same in every lane: so is what it reads.
+                let r = self.read_lane_uniform(a, lane);
                 int(self, r)
             }
             "v_writelane_b32" => {

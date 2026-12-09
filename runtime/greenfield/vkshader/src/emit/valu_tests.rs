@@ -784,6 +784,28 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
     }
 }
 
+/// `v_readlane_b32` with the lane in an SGPR (a computed lane, as the console's loops over the
+/// lanes of a mask pick one with `s_ff1`): every lane gets the value of that lane, wrapped to the
+/// wave, with the read told uniform to the driver (`lowering::UNIFORM_READS`) or not.
+#[test]
+fn v_readlane_b32_of_a_computed_lane_reads_that_lane() {
+    let mut body = Vec::new();
+    body.push(vop2(0x25, 1, sgpr(1), 0)); // v_add_nc_u32 v1, s1, v0 (lane + s1)
+    body.extend_from_slice(&vop3(0x360, 12, vgpr(1), sgpr(0), 0)); // v_readlane_b32 s12, v1, s0
+    body.extend_from_slice(&vop3(0x360, 13, vgpr(1), sgpr(2), 0)); // v_readlane_b32 s13, v1, s2
+    body.push(vop1(0x001, 0, sgpr(12))); // v_mov_b32 v0, s12 (every lane stores the same)
+    body.extend_from_slice(&vop3(0x169, 0, vgpr(0), sgpr(13), 0)); // v_mul_lo_u32 v0, v0, s13
+    let inputs: Vec<[u32; 4]> = vec![[0, 1000, 1, 0], [5, 1000, 31, 0], [31, 7, 0, 0], [33, 7, 40, 0], [17, 0xffff_fff0, 3, 0]];
+    for bits in [super::lowering::DEFAULT, super::lowering::DEFAULT & !super::lowering::UNIFORM_READS] {
+        let shader = super::with_lowering(bits, || build_cs(&body, 32, 0));
+        run_cases_on(&shader, &inputs, &[("hardware", false)], |backend, _, inp, got| {
+            let read = |lane: u32| (lane & 31).wrapping_add(inp[1]);
+            let want = read(inp[0]).wrapping_mul(read(inp[2]));
+            assert_eq!(got, want, "{backend}: lowering {bits:#x}, lanes {} and {}, s1 {}", inp[0], inp[2], inp[1]);
+        });
+    }
+}
+
 #[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)

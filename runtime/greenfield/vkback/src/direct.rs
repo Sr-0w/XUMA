@@ -7,7 +7,7 @@ use crate::RAW_TWIN;
 /// Pass B (vkshader `VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`; checked by `t255_tests`): host index of
 /// view-table entry 0, how many entries fit, and the virtual slots' address range.
 pub const VIEWS_AT: u32 = 0x14_0000;
-pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT - 1;
+pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT - 1 - boxon_vkshader::emit::NULL_RUN;
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
 
 /// Pass B item 2 (vkshader `VIEW_SIZES`, `VIEW_SHAPES`, `VIEW_SHAPE_ROWS`): the t255 buffer's
@@ -105,8 +105,8 @@ pub fn direct_entry(words: [u32; 3]) -> Option<u32> {
 }
 
 /// Pass B: whether host index `index` is a view-table entry's own (`VIEWS_AT + i`, `i <
-/// VIEW_ENTRIES`). The index after the last entry, right below the raw twins, is the heap's null
-/// slot (vkshader `set_view_heap_limit`) and is never written.
+/// VIEW_ENTRIES`). The indices after the last entry, right below the raw twins, are the heap's
+/// null run and null slot (vkshader `NULL_RUN`, `set_view_heap_limit`) and are never written.
 #[inline(always)]
 pub fn entry_index(index: u32) -> bool {
     index >= VIEWS_AT && index - VIEWS_AT < VIEW_ENTRIES
@@ -140,17 +140,23 @@ pub fn direct_desc() -> bool {
 mod tests {
     use super::*;
 
-    /// The last index below the raw twins is the heap's null slot: no entry has it, in the
-    /// record test (`direct_entry`) or in the index test (`entry_index`).
+    /// The last index below the raw twins is the heap's null slot, and the `NULL_RUN` indices
+    /// below it are null too (the translator clamps a table's slot once to the run's first,
+    /// vkshader `table_index`): no entry has any of them, in the record test (`direct_entry`) or
+    /// in the index test (`entry_index`), and no title heap slot reaches them.
     #[test]
     fn no_entry_takes_the_heaps_null_slot() {
         let null_slot = RAW_TWIN - 1;
+        let run = boxon_vkshader::emit::NULL_RUN;
         assert_eq!(boxon_vkshader::emit::VKBACK_RAW_VIEWS - 1, null_slot);
-        assert!(!entry_index(null_slot));
-        assert!(entry_index(null_slot - 1) && entry_index(VIEWS_AT) && !entry_index(VIEWS_AT - 1) && !entry_index(RAW_TWIN));
+        assert_eq!(boxon_vkshader::emit::VIEW_ENTRIES, VIEW_ENTRIES, "one null run for the renderer and the PE side");
+        assert_eq!(VIEWS_AT + VIEW_ENTRIES, null_slot - run, "the entries end where the null run starts");
+        assert!((null_slot - run..=null_slot).all(|i| !entry_index(i)));
+        assert!(entry_index(null_slot - run - 1) && entry_index(VIEWS_AT) && !entry_index(VIEWS_AT - 1) && !entry_index(RAW_TWIN));
+        assert!(1_245_184 <= VIEWS_AT, "the title's heap slots stay below the entries and the null run (`with_dev` refuses more)");
         let tag = frame::views::VIEW_TAG;
         assert_eq!(direct_entry([tag, VIEW_ENTRIES - 1, 7]), Some(VIEW_ENTRIES - 1));
-        assert_eq!(direct_entry([tag, VIEW_ENTRIES, 7]), None, "the entry that would sit on the null slot keeps the slot path");
+        assert_eq!(direct_entry([tag, VIEW_ENTRIES, 7]), None, "the entry that would sit on the null run keeps the slot path");
         assert_eq!(direct_entry([tag, 3, 1 << 30]), None, "a constant buffer view named whole is no entry");
         assert_eq!(direct_entry([0, 3, 7]), None);
     }

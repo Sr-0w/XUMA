@@ -142,7 +142,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     FLAT_PAST, FLAT_PAST_ENTRIES, FLAT_PAST_TABLE, FLAT_SLICE_BITS, FLAT_VIEW_BYTES, FLAT_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, TLAS_KEYS, TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash,
     TITLE_ADDRESS_BITS, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, direct_desc, USER_HEAP_BASE, VIEWS_AT, VIEW_ENTRIES, VIRT_SLOTS, VIEW_TAG_WORD,
+    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit, direct_desc, USER_HEAP_BASE, VIEWS_AT, VIEW_ENTRIES, NULL_RUN, VIRT_SLOTS, VIEW_TAG_WORD,
     MATTRACK_SAMPLED_AT, MATTRACK_SAMPLED_BYTES, MATTRACK_WATCH_AT, PAGE_USAGE_AT, PAGE_USAGE_BYTES, PAGE_WRITER_BYTES, RT_PARITY_AT, RT_PARITY_ENTRIES, RT_POSITIONS_SPACE, TITLE_SPACE, RT_PARITY_WORDS, mattrack_spv, rt_parity, rt_parity_entry, rt_parity_word, use_marks,
     VIEW_SIZES, VIEW_SHAPES, VIEW_SHAPE_ROWS, buffer_view_by_address,
 };
@@ -542,12 +542,27 @@ pub mod lowering {
     /// console's wave size): uniform control flow the driver sees, with the scalars it holds
     /// kept scalar (study S5).
     pub const WAVE: u32 = 8;
-    pub const ALL: u32 = 15;
+    /// A console read of one lane by number (`v_readlane_b32` with a computed lane, or
+    /// `v_readfirstlane_b32` where EXEC is a part of the wave) gives one value to the whole
+    /// wave, an SGPR: its host read is wrapped in `WaveReadLaneFirst`, so that the driver keeps
+    /// the value and what is computed from it scalar (a dynamic `WaveReadLaneAt` is a shuffle,
+    /// whose result the driver must take as different in every lane). The same value in every
+    /// lane, so the same result (`xleff.md`).
+    pub const UNIFORM_READS: u32 = 16;
+    /// A view loaded from a table at a constant offset on a slot takes the table's slot,
+    /// clamped once to the first slot of the host heap's null run, plus its place in the table
+    /// (`lower.rs` `table_index`), instead of a clamp to the null slot per descriptor: no shift,
+    /// clamp and shift back per descriptor load, and an offset the driver folds into the load
+    /// (`xleff.md`).
+    pub const TABLE_SLOTS: u32 = 32;
+    pub const ALL: u32 = 63;
     /// The baseline's lowering (2026-12-08, `lowering-poc.md`): REGIONS and NO_DIAG. Not FINITE
     /// (waits for the console's answer to finding 4), not WAVE (a regression). `XUMA_LOWER=0`
     /// gives the lowering before them. Under `VKB_STRICT=1` the past-the-window diagnostic stays
     /// in the shaders (no NO_DIAG): a STRICT run keeps counting those accesses (rule 32).
-    pub const DEFAULT: u32 = REGIONS | NO_DIAG;
+    /// UNIFORM_READS and TABLE_SLOTS since 2026-12-09 (`xleff.md`): `XUMA_LOWER=5` is the
+    /// baseline's translation.
+    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

@@ -355,10 +355,10 @@ pub const USER_HEAP_BASE: u32 = 0x107;
 /// `heap_slots` 1,245,184) and below the raw twins (`RAW_VIEWS`, 2^21). The host writes it once per
 /// entry, through the virtual slot at [`VIRT_SLOTS`] `+ 32 i`, not per heap slot write.
 pub const VIEWS_AT: u32 = 0x14_0000;
-/// Pass B: entries that fit between [`VIEWS_AT`] and the raw twins, less the last index below
-/// them: that one is the host heap's null slot (`set_view_heap_limit`: an index past the heap
-/// reads it), which no entry may write.
-pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT - 1;
+/// Pass B: entries that fit between [`VIEWS_AT`] and the raw twins, less the heap's null run
+/// ([`NULL_RUN`]) and the last index below them: that one is the host heap's null slot
+/// (`set_view_heap_limit`: an index past the heap reads it). No entry may write either.
+pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT - 1 - NULL_RUN;
 /// Pass B: the address range of the virtual slots (one per view-table entry, 32 bytes apart); no
 /// title memory (above the 47-bit user space).
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
@@ -480,6 +480,13 @@ pub(crate) struct Geometry {
 /// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The slots right below the null slot ([`set_view_heap_limit`]) that the host keeps null too,
+/// so that `NULL_RUN + 1` slots end its view heap: a view index made from a table's slot clamped
+/// once to the run's first (`lower.rs` `table_index`), plus the descriptor's place in the table
+/// (less than this), lands at or below the null slot without a clamp per descriptor. The host
+/// writes nothing there: vkback `VIEW_ENTRIES` ends before the run.
+pub const NULL_RUN: u32 = 4096;
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {

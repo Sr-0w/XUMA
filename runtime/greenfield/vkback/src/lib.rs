@@ -810,6 +810,11 @@ impl VulkanBackend {
         // Live (no capture): no host.bin, the index is empty.
         let host = if host_path.exists() { hostbin::index(&host_path).map_err(|e| format!("host.bin: {e}"))? } else { HostIndex { packed: false, textures: vec![] } };
         let n = cfg.heap_slots;
+        // The host's own indices start at `VIEWS_AT`: view-table entries, then the null run and
+        // the null slot that translated shaders count on being null (vkshader `NULL_RUN`).
+        if n > direct::VIEWS_AT {
+            return Err(format!("heap of {n} view slots: past the host's own indices at {}", direct::VIEWS_AT));
+        }
         let e = |x: vk::Result| format!("vulkan: {x}");
         unsafe {
             let layout = layout::make(&d, n)?;
