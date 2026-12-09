@@ -750,8 +750,10 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
                 Op::Draw(vertex_count, instance_count, start_vertex, start_instance)
             }
             DrawCall::Mesh { x, y, z } => Op::DrawMesh(x, y, z),
-            DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset } => Op::DrawIndirect(buffer, offset, 1, 16),
-            DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset } => Op::DrawIndexedIndirect(buffer, offset, 1, 20),
+            DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset, count: Some((c, co)) } => Op::DrawIndirectCount(buffer, offset, c, co, 1, 16),
+            DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset, count: Some((c, co)) } => Op::DrawIndexedIndirectCount(buffer, offset, c, co, 1, 20),
+            DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset, .. } => Op::DrawIndirect(buffer, offset, 1, 16),
+            DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset, .. } => Op::DrawIndexedIndirect(buffer, offset, 1, 20),
             DrawCall::Indirect { buffer, offset, .. } => Op::DrawMeshIndirect(buffer, offset, 1, 12),
         };
         let crumb = crate::crumbs::begin(id, crate::crumbs::Kind::Draw);

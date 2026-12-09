@@ -189,6 +189,10 @@ pub enum Op {
     DrawIndexed(u32, u32, u32, i32, u32),
     DrawIndirect(vk::Buffer, u64, u32, u32),
     DrawIndexedIndirect(vk::Buffer, u64, u32, u32),
+    /// The title's ExecuteIndirect draw record read by the driver where the title wrote it, with
+    /// its count buffer: (record buffer, offset, count buffer, offset, most draws, stride).
+    DrawIndirectCount(vk::Buffer, u64, vk::Buffer, u64, u32, u32),
+    DrawIndexedIndirectCount(vk::Buffer, u64, vk::Buffer, u64, u32, u32),
     DrawMesh(u32, u32, u32),
     DrawMeshIndirect(vk::Buffer, u64, u32, u32),
     Dispatch(u32, u32, u32),
@@ -688,6 +692,8 @@ pub unsafe fn replay(f: &Fns, cb: vk::CommandBuffer, op: &Op, bytes: &[u8]) {
             Op::DrawIndexed(a, b, c, v, e) => d.cmd_draw_indexed(cb, *a, *b, *c, *v, *e),
             Op::DrawIndirect(b, o, n, s) => d.cmd_draw_indirect(cb, *b, *o, *n, *s),
             Op::DrawIndexedIndirect(b, o, n, s) => d.cmd_draw_indexed_indirect(cb, *b, *o, *n, *s),
+            Op::DrawIndirectCount(b, o, c, co, n, s) => d.cmd_draw_indirect_count(cb, *b, *o, *c, *co, *n, *s),
+            Op::DrawIndexedIndirectCount(b, o, c, co, n, s) => d.cmd_draw_indexed_indirect_count(cb, *b, *o, *c, *co, *n, *s),
             Op::DrawMesh(x, y, z) => f.mesh.cmd_draw_mesh_tasks(cb, *x, *y, *z),
             Op::DrawMeshIndirect(b, o, n, s) => f.mesh.cmd_draw_mesh_tasks_indirect(cb, *b, *o, *n, *s),
             Op::Dispatch(x, y, z) => d.cmd_dispatch(cb, *x, *y, *z),
@@ -856,6 +862,12 @@ impl Tape {
     }
     pub unsafe fn cmd_draw_indexed_indirect(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, n: u32, s: u32) {
         direct_or_tape!(self, cb, self.f.dev.cmd_draw_indexed_indirect(cb, b, o, n, s), Op::DrawIndexedIndirect(b, o, n, s))
+    }
+    pub unsafe fn cmd_draw_indirect_count(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, c: vk::Buffer, co: u64, n: u32, s: u32) {
+        direct_or_tape!(self, cb, self.f.dev.cmd_draw_indirect_count(cb, b, o, c, co, n, s), Op::DrawIndirectCount(b, o, c, co, n, s))
+    }
+    pub unsafe fn cmd_draw_indexed_indirect_count(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, c: vk::Buffer, co: u64, n: u32, s: u32) {
+        direct_or_tape!(self, cb, self.f.dev.cmd_draw_indexed_indirect_count(cb, b, o, c, co, n, s), Op::DrawIndexedIndirectCount(b, o, c, co, n, s))
     }
     pub unsafe fn cmd_draw_mesh_tasks(&self, cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
         direct_or_tape!(self, cb, self.f.mesh.cmd_draw_mesh_tasks(cb, x, y, z), Op::DrawMesh(x, y, z))

@@ -278,7 +278,7 @@ pub(crate) enum DrawCall {
     Draw { vertex_count: u32, instance_count: u32, start_vertex: u32, start_instance: u32 },
     Indexed { index_count: u32, instance_count: u32, start_index: u32, base_vertex: i32, start_instance: u32 },
     Mesh { x: u32, y: u32, z: u32 },
-    Indirect { kind: IndirectKind, buffer: vk::Buffer, offset: u64 },
+    Indirect { kind: IndirectKind, buffer: vk::Buffer, offset: u64, count: Option<(vk::Buffer, u64)> },
 }
 
 /// What one list did (per-pass status for the driver's log).
@@ -2578,7 +2578,7 @@ impl Backend for VulkanBackend {
         };
         // The clamp reads the record by raw device address: a record cut by its run would be read from another
         // object's bytes, so the op is not run (counted by `span` above; spans review #9).
-        if loc.remaining < need {
+        if loc.remaining < need || self.indirect_draw_native(kind, loc, count_range.filter(|_| count != 0).map(|(b, _)| b + count_offset)) {
             return;
         }
         let code = match kind {
@@ -2664,7 +2664,7 @@ impl Backend for VulkanBackend {
         let _ = cb;
         match kind {
             IndirectKind::Dispatch | IndirectKind::DispatchSingle => self.dispatch_call(None, Some((sbuf, off))),
-            k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off }),
+            k => self.draw_call(DrawCall::Indirect { kind: k, buffer: sbuf, offset: off, count: None }),
         }
         self.indirects += 1;
     }

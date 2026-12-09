@@ -156,6 +156,32 @@ impl crate::VulkanBackend {
         }
     }
 
+    /// ExecuteIndirect of a draw record (D3D12_DRAW_ARGUMENTS, _INDEXED): the driver reads the
+    /// title's record where the title wrote it, at the draw's own place in the queue, with the
+    /// title's count buffer (`vkCmdDraw(Indexed)IndirectCount`, at most one draw): the console's
+    /// semantics. No clamp: none ever changed a draw record (each change is a rule-32 error, and
+    /// STRICT runs had none), while the clamp's prologues and the clamps put at their op cost
+    /// barriers that drained the card (vk279: 11.4 ms of sync a frame at the boat). Mesh and
+    /// dispatch records keep the clamp (the console's one-dimensional mesh records, the group
+    /// limits). False: not taken here (a misaligned record or count, a count past its memory),
+    /// the clamp path runs it.
+    pub(crate) fn indirect_draw_native(&mut self, kind: IndirectKind, loc: umem::GpuLocation, count_at: Option<u64>) -> bool {
+        if !matches!(kind, IndirectKind::Draw | IndirectKind::DrawIndexed) || loc.offset % 4 != 0 {
+            return false;
+        }
+        let count = match count_at {
+            Some(a) => match self.span(a, 4, "indirect count past its buffer object run") {
+                Some(c) if c.remaining >= 4 && c.offset % 4 == 0 => Some((c.buffer, c.offset)),
+                _ => return false,
+            },
+            None => None,
+        };
+        self.pf_count("rec: indirect draws read in place by the driver (count only)");
+        self.draw_call(DrawCall::Indirect { kind, buffer: loc.buffer, offset: loc.offset, count });
+        self.indirects += 1;
+        true
+    }
+
     pub(crate) fn draw_call(&mut self, call: DrawCall) {
         let t0 = crate::tick::Tick::now();
         self.draw_call_inner(call);
@@ -436,8 +462,10 @@ impl crate::VulkanBackend {
                     self.vk.cmd_draw(cb, vertex_count, instance_count, start_vertex, start_instance)
                 }
                 DrawCall::Mesh { x, y, z } => self.vk.cmd_draw_mesh_tasks(cb, x, y, z),
-                DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset } => self.vk.cmd_draw_indirect(cb, buffer, offset, 1, 16),
-                DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset } => self.vk.cmd_draw_indexed_indirect(cb, buffer, offset, 1, 20),
+                DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset, count: Some((c, co)) } => self.vk.cmd_draw_indirect_count(cb, buffer, offset, c, co, 1, 16),
+                DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset, count: Some((c, co)) } => self.vk.cmd_draw_indexed_indirect_count(cb, buffer, offset, c, co, 1, 20),
+                DrawCall::Indirect { kind: IndirectKind::Draw, buffer, offset, .. } => self.vk.cmd_draw_indirect(cb, buffer, offset, 1, 16),
+                DrawCall::Indirect { kind: IndirectKind::DrawIndexed, buffer, offset, .. } => self.vk.cmd_draw_indexed_indirect(cb, buffer, offset, 1, 20),
                 DrawCall::Indirect { buffer, offset, .. } => self.vk.cmd_draw_mesh_tasks_indirect(cb, buffer, offset, 1, 12),
                 },
             }
