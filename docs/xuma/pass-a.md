@@ -435,3 +435,22 @@ Off by default (`UMEM_CARD_COPY_MB=0`). Not run in the game yet.
   * **Unordered views reached only through direct descriptors** (pass B) are not seen here.
 * **Next:** an A/B at the boat, `UMEM_CARD_COPY_MB=256` against 0. Read gpuprof's dispatch class
   and the `card copies` part of the memory line. Then a STRICT run for the samples.
+
+## Card-side copies, second design: copies at their own address, as larp (2026-12-09, lead's go)
+
+**Why the first slice failed** (vk290, vk291). Copies bound into the title window are correct (STRICT: 11,681 samples, 0 differing), but:
+* each bind in or out overwrites a binding and drains the queue;
+* the title remaps the pages the card reads often, and every remap evicts the copy (8 of 63 MiB stayed copied).
+
+**larp's way** (`shadow.rs`, ideas only). A title buffer the card reads gets a copy at an address of its own. "A title GPU address inside the buffer is the same offset in its copy": the layer writes the copy's address where it builds vertex and index views, constant views, buffer views and root descriptors. The pages the title wrote are brought up to date before each submission. Nothing is rebound.
+
+**For XUMA (lead's go: a translator change is fine):**
+1. **Descriptor-level retargeting** (no translator change). vkback builds every buffer descriptor, root view and vertex/index binding from a title address (`locate_span` gives the window). Where a card copy covers `[addr, addr + len)`, the copy's device address is written instead. vk287: 55 of the 63 MiB steady read set goes through views, so this covers most of the declared reads.
+   * The title window stays bound to RAM, and RAM stays the one authority.
+   * A remap no longer destroys a copy: the copy follows the physical pages (ledger numbers) or its title range, re-validated by the ledger when the mapping changes.
+2. **Coherence.**
+   * CPU writes reach the copy through the derived registry (the first slice's uploads, in the submission's setup).
+   * GPU writes: ranges written through unordered views stay uncopied; a writer found later evicts (the descriptors are rewritten to the window before the write's op).
+   * Stores by computed address land in RAM; a copy they make stale is caught by the STRICT VRAM/RAM samples (rule 32).
+3. **Descriptor caches.** Slot descriptors are cached by title words (the slot cache, the entry cache). A copy made or evicted must rewrite the slots, root views and bindings that show its range, in queue order. Each copy keeps the slots that point into it, as `img_slots` does for images.
+4. **Second step, the translator.** Reads by computed address (the flat window base in translated shaders) go through a page table on the card (title page -> copy address or window) for the pages that have copies: one extra dependent read from VRAM, against up to 45 times the cost over PCIe. Only after step 1 is measured.
