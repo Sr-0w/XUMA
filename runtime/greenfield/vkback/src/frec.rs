@@ -13,9 +13,9 @@
 //! - the renderer's busy time (`Live::busy_us`) and its thread's CPU time (`rcpu`, us);
 //! - counters other threads bump with one relaxed atomic add ([`add`]): pipelines made and their time
 //!   (pipejob.rs, any thread), translation jobs and their time (xlate.rs pool threads), title bytes
-//!   received (vkback-unix's call thread);
+//!   received (the bridge's calling thread);
 //! - the PE side's note for the same title present ([`pe_frame`], `OP_LIVE_FRAME`): title heap-sync
-//!   time, the title thread's wall time between presents (its CPU time comes from schedsamp.py, by the thread id `ttid`), DirectStorage requests and bytes. Tied by the
+//!   time, the title thread's wall time between presents (its thread id `ttid`), DirectStorage requests and bytes. Tied by the
 //!   title's present number (the PE side counts Present calls as the renderer does).
 //!
 //! GPU time per frame is not here: the trace's `gpu`/`gpuend` pairs per submission already give it,
@@ -41,7 +41,7 @@ pub enum C {
     /// Keyed translation jobs finished (xlate.rs pool), and their microseconds.
     XlateN,
     XlateUs,
-    /// Title event bytes received (vkback-unix `live_events`).
+    /// Title event bytes received (vkback-bridge `live_events`).
     RecvBytes,
 }
 
@@ -54,7 +54,7 @@ pub fn add(c: C, v: u64) {
     CNT[c as usize].fetch_add(v, Relaxed);
 }
 
-/// Words of a PE frame note (`OP_LIVE_FRAME` a1..a5, and the Linux id of the title's presenting thread).
+/// Words of a PE frame note (`OP_LIVE_FRAME` a1..a5, and the id of the title's presenting thread).
 /// `pexl`: shader translations that missed the PE side's cache (fresh shader work: the frame is exempt
 /// from the goal, frames.py).
 pub const PE_WORDS: usize = 6;
@@ -146,8 +146,7 @@ impl Rec {
             return arm;
         }
         use std::fmt::Write;
-        // The renderer thread's own CPU time (one clock read; every other thread's is sampled from
-        // outside, greenfield/tools/frec/schedsamp.py).
+        // The renderer thread's own CPU time (one clock read).
         let cpu = thread_cpu_us();
         let mut line = format!("{n} busy={} rcpu={}", busy_us.saturating_sub(self.last_busy), cpu.saturating_sub(self.last_cpu));
         self.last_busy = busy_us;
@@ -217,13 +216,6 @@ mod tests {
 }
 
 fn thread_cpu_us() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};

@@ -853,11 +853,6 @@ impl Tools {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};

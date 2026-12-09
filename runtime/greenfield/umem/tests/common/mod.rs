@@ -94,19 +94,7 @@ pub unsafe fn wr(a: usize, v: u32) { std::ptr::write_volatile(a as *mut u32, v) 
 
 /// Is the first byte at `a` readable (without faulting)? Uses write(2) to a pipe on Unix,
 /// or `VirtualQuery` on Windows.
-#[cfg(unix)]
-pub fn readable(a: usize) -> bool {
-    unsafe {
-        let mut fds = [0i32; 2];
-        libc::pipe(fds.as_mut_ptr());
-        let r = libc::write(fds[1], a as *const _, 1);
-        libc::close(fds[0]);
-        libc::close(fds[1]);
-        r == 1
-    }
-}
 
-#[cfg(windows)]
 pub fn readable(a: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         VirtualQuery, MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
@@ -225,7 +213,6 @@ pub fn books_vs_os(mem: &Memory, at: usize) -> std::result::Result<Option<u64>, 
 /// (test T9): the faulting access is tried again until the page is back. Pages whose bit is set in
 /// `may_fault` are in transition (a fault there is the caller's own race, as on the console);
 /// a fault on any other page is the failure the test looks for.
-#[cfg(windows)]
 pub mod faults {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
     use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;

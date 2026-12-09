@@ -75,7 +75,7 @@ API (`Memory`):
    measure before committing to it.
 6. Title addresses must stay below 2^40 in this scheme (bias + 2^40 < top of VA); larger fails in `window()`.
 
-## Shader read speed through sparse windows (tests/sparse_speed.rs)
+## Shader read speed through sparse windows (Linux test `sparse_speed.rs`, removed 2026-12-09)
 
 128 MiB region, compute shader reading through a raw device address (buffer_reference), best of 5, release build.
 "stream" = coalesced reads over all of it; "chase" = 65536 independent pointer chains over random 64-byte lines,
@@ -156,7 +156,7 @@ Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_po
 CPU read), views/re-point/unview/decommit/recommit, `gpu_address_of` boundaries, multi-extent + chunk reuse,
 spill (vram_limit), 4 writer + 3 reader threads churn, protect/no-access commit, lazy pool + spill + release.
 `tests/sparse_mode.rs` (3): bias identity for all kinds, GPU access through second-address views, pools.
-`tests/identity_probe.rs`, `tests/sparse_probe.rs`: the experiments behind findings 1-4. `tests/bench.rs`: timings.
+`tests/identity_probe.rs` (Linux, removed 2026-12-09), `tests/sparse_probe.rs`: the experiments behind findings 1-4. `tests/bench.rs`: timings.
 Unit tests: lookup (boundaries, concurrency), free list.
 
 Timings (Linux, release, RX 9070 XT, 64 KiB view, default 64 MiB chunks):

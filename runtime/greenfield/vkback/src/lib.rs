@@ -6,7 +6,7 @@
 //! 1: samplers; 2: static samplers). Images stay in GENERAL layout; every
 //! dispatch/draw is followed by a global barrier (correct, not fast).
 /// `std::env::var(name)`, read once per call site: the per-op paths test debug variables, and a
-/// read of the environment takes its lock and scans it (Wine's is long).
+/// read of the environment takes its lock and scans it.
 #[macro_export]
 macro_rules! envc {
     ($name:literal) => {{

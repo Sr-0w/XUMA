@@ -319,7 +319,7 @@ pub fn submit_on(dev: &Device, queue: vk::Queue, mem: Option<&umem::Memory>, cbs
 }
 
 /// The device queue is shared by vkback's renderer, its submission thread and umem's copies
-/// (vkback-unix `gpu_run`, title threads): Vulkan wants submissions to one queue serialised.
+/// (vkback-bridge `gpu_run`, title threads): Vulkan wants submissions to one queue serialised.
 static QUEUE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Held while submitting to (or presenting on, or waiting idle for) the device queue.

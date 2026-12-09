@@ -1,5 +1,5 @@
 //! The list stage of a batch: what of the title's event stream only builds list recordings, split
-//! from the renderer so it can run on a thread of its own (vkback-unix `decoder`).
+//! from the renderer so it can run on a thread of its own (vkback-bridge `decoder`).
 //!
 //! The title records its lists on its own threads; their calls and the slot and target records
 //! they read arrive interleaved with everything else. Sorting them into per-list recordings

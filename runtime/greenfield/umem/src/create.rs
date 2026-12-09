@@ -32,14 +32,6 @@ impl Memory {
             let avail = instance.enumerate_device_extension_properties(pdev)?;
             let has = |n: &std::ffi::CStr| avail.iter().any(|e| e.extension_name_as_c_str().map(|x| x == n).unwrap_or(false));
             let mut exts = vec![];
-            #[cfg(unix)]
-            {
-                for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
-                    if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
-                    exts.push(need.as_ptr());
-                }
-            }
-            #[cfg(windows)]
             {
                 if !has(ash::ext::external_memory_host::NAME) {
                     return Err(Error::Setup("missing device extension \"VK_EXT_external_memory_host\"".into()));
@@ -218,16 +210,13 @@ impl Memory {
             budget::register_device(&instance, pdev, &device, has_budget, true);
             os::probe_device(&device, &mut ext, &types);
             let heaps = types.map(|t| t.map(|t| mp.memory_types[t as usize].heap_index).unwrap_or(0));
-            #[cfg(windows)]
             let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p11 = vk::PhysicalDeviceMaintenance3Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
-            #[cfg(windows)]
             {
                 p2 = p2.push_next(&mut host_props);
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
-            #[cfg(windows)]
             if host_props.min_imported_host_pointer_alignment == 0
                 || host_props.min_imported_host_pointer_alignment > os::WIN_GRAN
             {

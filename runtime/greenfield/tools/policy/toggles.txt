@@ -115,7 +115,6 @@ MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 XDG_CONFIG_HOME                  external
 XDG_DATA_HOME                    external
-WINEPREFIX                       external
 BOXON_DATA_DIR                   gpu
 BOXON_OVERLAY_SCHEMA             path      external overlay config schema (.overlay.toml / .overlay.json; config_overlay.rs)
 BOXON_RENDER_SCALE               gpu

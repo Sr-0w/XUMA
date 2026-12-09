@@ -1,5 +1,5 @@
-# Native Linux tool (separate workspace, not part of the Windows PE build): translates console shader
-# containers with the CURRENT boxon-vkshader, same host settings as the RX 9070 XT run.
+# Offline translator (separate workspace, not part of boxon.exe's build): translates console shader
+# containers with the CURRENT boxon-vkshader, with the live renderer's host settings.
 [package]
 name = "translate-dir"
 version = "0.0.0"

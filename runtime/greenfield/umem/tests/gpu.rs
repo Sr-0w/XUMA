@@ -70,38 +70,6 @@ fn views_repoint_unview_decommit_recommit() {
                 assert_eq!(rd(pool(1)), 0x1005);
                 assert_eq!(rd(pool(0)), 0x1003);
                 // sub-window view/unview in the middle of a mapped range (4 KiB on Unix, 64 KiB on Windows)
-                #[cfg(unix)]
-                {
-                    h.mem.view(&blk, 7 * 64 * KIB + 4096, 4096, pool(0) + 8192).unwrap();
-                    wr(w + 7 * 64 * KIB as usize + 4096, 0x7777);
-                    assert_eq!(rd(pool(0) + 8192), 0x7777);
-                    assert_eq!(rd(pool(0)), 0x1003); // still mapped around the hole
-                    // lookup agrees on both sides of the carved window
-                    let base = h.mem.locate(pool(0)).unwrap();
-                    let mid = h.mem.locate(pool(0) + 8192).unwrap();
-                    let after = h.mem.locate(pool(0) + 12288).unwrap();
-                    // (The device address is bias + title address; where the bytes live is the chunk offset.)
-                    assert_eq!(base.device_address, h.mem.device_bias() + pool(0) as u64);
-                    assert_eq!(mid.device_address, h.mem.device_bias() + pool(0) as u64 + 8192);
-                    let at = |a: usize| h.mem.memory_of(a).unwrap().1 - blk.extents[0].memory_offset;
-                    assert_eq!(at(pool(0)), 3 * 64 * KIB);
-                    assert_eq!(at(pool(0) + 8192), 7 * 64 * KIB + 4096);
-                    assert_eq!(at(pool(0) + 12288), 3 * 64 * KIB + 12288);
-                    let _ = after;
-                    assert_eq!(base.remaining, 8192);
-                    // unview the middle
-                    h.mem.unview(pool(0) + 8192, 4096).unwrap();
-                    assert!(!readable(pool(0) + 8192));
-                    assert!(readable(pool(0) + 4096));
-                    assert!(h.mem.gpu_address_of(pool(0) + 8192).is_none());
-                    // decommit unmaps the primary range and every view; ranges stay reserved
-                    h.mem.decommit(&blk).unwrap();
-                    for a in [w, pool(0), pool(1), pool(0) + 12288] {
-                        assert!(!readable(a), "{a:#x} still readable");
-                        assert!(h.mem.gpu_address_of(a).is_none());
-                    }
-                }
-                #[cfg(windows)]
                 {
                     h.mem.view(&blk, 3 * 64 * KIB, 3 * 64 * KIB, pool(2)).unwrap();
                     h.mem.view(&blk, 7 * 64 * KIB, 64 * KIB, pool(3)).unwrap();
@@ -144,7 +112,7 @@ fn views_repoint_unview_decommit_recommit() {
             h.fill(w + 4096, 4096, 0x99);
             assert_eq!(rd(w + 4096), 0x99);
             // overlapping commit is refused
-            let overlap_unit = if cfg!(windows) { 64 * KIB } else { 4096 };
+            let overlap_unit = 64 * KIB;
             assert!(matches!(h.mem.commit(kind, w + overlap_unit as usize, overlap_unit), Err(Error::Overlap)));
             // a stale block cannot be decommitted twice
             assert!(matches!(h.mem.decommit(&blk), Err(Error::UnknownBlock)));
@@ -157,7 +125,7 @@ fn views_repoint_unview_decommit_recommit() {
 fn gpu_address_of_boundaries() {
     let h = harness(small_cfg());
     let w = window(64 * MIB);
-    let unit = if cfg!(windows) { 64 * KIB } else { 4096 };
+    let unit = 64 * KIB;
     let a = h.mem.commit(Kind::GttCached, w, 64 * KIB).unwrap();
     let b = h.mem.commit(Kind::GttCached, w + 64 * KIB as usize, unit).unwrap(); // adjacent
     let c = h.mem.commit(Kind::GttCached, w + 2 * MIB as usize, 3 * MIB).unwrap(); // large aligned
@@ -225,7 +193,7 @@ fn large_commit_extents_and_chunk_reuse() {
         assert_eq!(rd(w + 16 * MIB as usize + 4096), 11);
     }
     // a view spanning the extent border is split into two mappings
-    let half = if cfg!(windows) { 64 * KIB } else { 8192 };
+    let half = 64 * KIB;
     let half_u = half as usize;
     if h.mem.supports_host_alias() {
         h.mem.view(&big, 8 * MIB - half, 2 * half, w + 100 * MIB as usize).unwrap();
@@ -478,7 +446,7 @@ fn span_of_follows_view_changes() {
     assert_eq!(h.mem.span_of(pool(0)), Some(5 * 64 * KIB));
     assert_eq!(h.mem.span_of(pool(1) + 4096), Some(4 * 64 * KIB - 4096));
     // A hole in the middle cuts the run.
-    let (hole_off, hole_len) = if cfg!(windows) { (0usize, 64 * KIB) } else { (8192usize, 4096u64) };
+    let (hole_off, hole_len) = (0usize, 64 * KIB);
     h.mem.unview(pool(2) + hole_off, hole_len).unwrap();
     check("hole");
     assert_eq!(h.mem.span_of(pool(0)), Some(2 * 64 * KIB + hole_off as u64));

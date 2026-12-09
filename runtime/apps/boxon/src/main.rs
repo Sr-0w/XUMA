@@ -20,7 +20,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "boxon",
     version,
-    about = "Custom Software Runtime and proving ground for homebrew D3D12.X / RDNA2 workloads on Linux/Proton and Windows"
+    about = "Custom Software Runtime and proving ground for homebrew D3D12.X / RDNA2 workloads on Windows"
 )]
 struct Cli {
     #[command(subcommand)]

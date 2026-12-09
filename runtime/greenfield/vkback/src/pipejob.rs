@@ -729,7 +729,6 @@ impl Workers {
 }
 
 fn resolve_host_path(p: PathBuf) -> PathBuf {
-    #[cfg(windows)]
     if let Some(s) = p.to_str()
         && s.starts_with('/')
     {
@@ -739,11 +738,6 @@ fn resolve_host_path(p: PathBuf) -> PathBuf {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -765,7 +759,6 @@ pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".cache").join("boxon")));
-    #[cfg(windows)]
     let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
     let base = base?;
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();

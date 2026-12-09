@@ -17,10 +17,7 @@ fn cfg() -> Config { small_cfg() }
 /// Windows since that change.)
 #[test]
 fn the_title_window_holds_every_title_address_at_its_own_offset() {
-    #[cfg(windows)]
     const WIN: u64 = 1 << 34;
-    #[cfg(not(windows))]
-    const WIN: u64 = 1 << TITLE_ADDRESS_BITS;
     let h = harness(cfg());
     let (buffer, da) = h.mem.title_window().expect("a title window in sparse mode");
     assert_eq!(h.mem.title_window(), Some((buffer, da)), "made once");
@@ -168,7 +165,7 @@ fn sparse_span_crosses_runs_up_to_a_hole() {
     assert_eq!(span(at(0), 8 * 64 * KIB), Some(8 * 64 * KIB));
     assert_eq!(span(at(1) + 4096, 64 * MIB), Some(7 * 64 * KIB - 4096), "ends where the views end");
     assert_eq!(span(at(0), 64 * KIB), Some(64 * KIB), "no longer than the run: the run");
-    let (hole_off, hole_len) = if cfg!(windows) { (0usize, 64 * KIB) } else { (8192usize, 4096u64) };
+    let (hole_off, hole_len) = (0usize, 64 * KIB);
     h.mem.unview(at(3) + hole_off, hole_len).unwrap();
     assert_eq!(span(at(0), 8 * 64 * KIB), Some(3 * 64 * KIB + hole_off as u64), "a hole ends it");
     let after_off = hole_off + hole_len as usize;

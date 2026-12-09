@@ -53,8 +53,7 @@ pub mod runtime_thread {
         OURS.with(|o| o.get())
     }
 }
-#[cfg_attr(unix, path = "os_unix.rs")]
-#[cfg_attr(windows, path = "os_win.rs")]
+#[path = "os_win.rs"]
 mod os;
 pub mod timeline;
 
@@ -137,15 +136,9 @@ pub enum Prot { None, Read, ReadWrite }
 /// agree). A window is that big: `WIN_SHIFT`.
 pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// The device address umem asks for title address 0 (capture replay): every title mapping is bound into
-/// sparse windows at `title address + bias` (see [`Memory::device_bias`]; RADV ORs its PRT bit in, so the
-/// bias it gives is 0xffff_e000_0000_0000, flatva.md). Needs sparse binding and
-/// bufferDeviceAddressCaptureReplay. The only mode since flatimpl (the per-chunk mode without windows,
-/// which the HLE never chose, is gone); the value the sparse runs vk40-vk51 used.
-#[cfg(not(windows))]
-pub const BIAS_REQUEST: u64 = 0xffff_a000_0000_0000;
-/// AMD's Windows driver places capture-replay buffers only inside the 48-bit space (0x1_0000_0000_0000
-/// and above: VK_ERROR_UNKNOWN; vk-poc 2026-12-04).
-#[cfg(windows)]
+/// sparse windows at `title address + bias` (see [`Memory::device_bias`]). Needs sparse binding and
+/// bufferDeviceAddressCaptureReplay. AMD's Windows driver places capture-replay buffers only inside
+/// the 48-bit space (0x1_0000_0000_0000 and above: VK_ERROR_UNKNOWN; vk-poc 2026-12-04).
 pub const BIAS_REQUEST: u64 = 0x2000_0000_0000;
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -377,10 +370,7 @@ struct Window { buffer: vk::Buffer, da: u64 }
 /// AMD's Windows driver makes a capture-replay sparse buffer of at most 16 GiB (32 GiB:
 /// VK_ERROR_UNKNOWN; vk-poc 2026-12-04), so the title space is 8 back-to-back windows there, one
 /// flat device range (`title_window` makes them all).
-#[cfg(windows)]
 pub(crate) const WIN_SHIFT: u32 = 34;
-#[cfg(not(windows))]
-pub(crate) const WIN_SHIFT: u32 = TITLE_ADDRESS_BITS;
 const WIN_SIZE: u64 = 1 << WIN_SHIFT;
 
 struct State {
@@ -945,7 +935,6 @@ impl Memory {
         st.windows.insert(idx, w);
         eprintln!("umem: window {idx:#x} at {da:#x}");
         // The title windows all at once, first (they are one flat device range: `title_window`).
-        #[cfg(windows)]
         if idx == 0 {
             for k in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
                 self.window(st, k)?;

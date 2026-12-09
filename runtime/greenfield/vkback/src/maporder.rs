@@ -7,7 +7,7 @@
 //! title's call, while vkback still had earlier work of that queue in its decode, record or hold
 //! (live.rs `held`), so that work read the new mapping: a hole or another texture's pages.
 //!
-//! The protocol (one place for both sides' state, shared by vkback-unix's calls and the renderer):
+//! The protocol (one place for both sides' state, shared by vkback-bridge's calls and the renderer):
 //! - The PE side (boxon-gpu-vk `queue::copy_page_mappings`) records the call; under the event
 //!   buffer's lock it registers the call's event sequence number here with its destination ranges
 //!   ([`register`]): `deferred` when it leaves the mapping to its remapper thread, otherwise it
