@@ -5,10 +5,9 @@ what it costs on the card, after `xleff.md` (compute only, static counts). It re
 context first, because two of the premises the roadmap stood on do not hold. Only counts, hashes,
 mnemonics and structure are reported (no title code).
 
-Status of this note: first turn. The evidence below comes from logs of runs already made (vk279,
-vk294, larp5) and from the artefacts of `xleff`; no game run and no driver compile was made for it
-(a measured run held the machine). What was built is at the end, with what is validated and what
-is not.
+Status of this note: first turn. The evidence of sections 1 and 2 comes from logs of runs already
+made (vk279, vk294, larp5) and from the artefacts of `xleff`. What was built is in section 4, its
+offline validation in section 6; no game run yet.
 
 ## 1. Two premises corrected
 
@@ -142,8 +141,7 @@ edge), whose bound is a uniform read from memory, and the callbacks of lifted ra
 the limit (not covered yet).
 
 For the card it also removes a counter, a compare and a second exit per pass, and hands the
-driver a single-exit loop with a known trip count (the form it unrolls). No static figure yet (it
-needs the driver compiles: section 6).
+driver a single-exit loop with a known trip count (the form it unrolls; it does: section 6).
 
 ## 4. What was built
 
@@ -187,33 +185,53 @@ compute loop of 5,000 passes gives the full sum with the switch and not without 
   Vulkan hint reaches AMD's register allocator. Specialisation constants could fold the heap's
   constants, which are literals already.
 
-## 6. Validation state and what the run must show
+## 6. Validation (offline, 2026-12-09) and what the run must show
 
-**Not built.** Measured runs held the machine back to back during this turn (vk295, vk296,
-vk297); the one build attempt between them found one compile error (fixed) and was stopped
-when the next run began. Whether the tree compiles and its tests pass is **not checked**. Do not
-merge or install from this branch before step 1 below has passed.
+Built and run in a window without measured runs (own target directories; heavy jobs under a
+watchdog that stops them when `BENCH.lock` appears).
 
-`loop-census IN_DIR` (`vkback/translate/src/bin/loop-census.rs`, with `emit::last_loops`) is
-written for step 2: per program, the loops that keep the limit and the passes of each counted
-loop, and how many counted loops run past their stage's shortcut limit.
+* **Tests.** `cargo test --release -p boxon-vkshader`: 381 passed, 0 failed, 8 ignored (D3D12
+  hardware, WARP and Vulkan hosts), the two new tests among them. `cargo test --release -p
+  vkback`: 280 passed, 0 failed.
+* **Identity.** With `XUMA_LOWER=53` the new translator writes xleff's DXIL byte for byte on its
+  200 random compute programs (200 of 200; the 20 hot ones have no kept reference at 53). With the
+  default (117), 80 of the 219 translated programs change.
+* **The loops of the store** (`loop-census`, 25,945 containers, 25,750 translated, 195 geometry
+  containers not): 116,935 loops, of which **9,344 are counted** (8 %) in 3,270 programs:
 
-In order:
-1. `cargo test --release -p boxon-vkshader` (level 1, D3D12 and Vulkan hosts) and
-   `cargo test --release -p vkback`;
-2. byte-identity of the translation with `XUMA_LOWER=53` against the installed translator on the
-   220 programs of xleff (the new bit off must change nothing), and `loop-census` over the
-   store's 25,945 containers (how many loops are counted, with which counts, how many past
-   their stage's shortcut: the size of the fidelity defect; if none is past it, the change is
-   a code-shape change only and says so);
-3. `vk-xlcost` on the 220 programs, 53 against 117;
-4. in game (a re-translation and re-bake): defaults (117) against `XUMA_LOWER=53`, gpuprof with
-   the new dispatch sizes, the picture sheets (a program that was cut short may now look
-   different, and right), then STRICT.
+  | stage | programs with loops | loops that keep the limit | counted loops | programs with a counted loop |
+  |---|---|---|---|---|
+  | compute | 1,972 | 67,998 | 5,046 | 1,042 |
+  | pixel | 4,816 | 32,221 | 4,296 | 2,226 |
+  | mesh | 1,366 | 6,456 | 0 | 0 |
+  | vertex | 172 | 916 | 2 | 2 |
+
+  Passes: 9,285 loops of 8 or fewer, 53 of 9 to 64, 6 of 256 or 512.
+  **The fidelity defect is real and small: 3 pixel programs (8992ac65, a467d848, f9b6e272) have 6
+  loops of 256 or 512 passes that the pixel limit cut at 128, discarding the pixel.** They now
+  run to their count. Whether they are drawn at the boat is not known.
+* **Driver code, 219 compute programs** (`vk-xlcost --isa`, 53 -> 117): instructions 1,414,471
+  -> 1,446,661 (**+2.3 %**; 73 programs larger, 4 smaller), branches +1.6 %, SGPR lane spills
+  +0.8 %, VGPRs +0.6 % in sum, scratch 2,288 -> 2,304 B; the driver's compile time for the set
+  229 -> 196 s (one pass each, the driver's own cache not set aside: indicative only).
+  The growth is the driver **unrolling** the loops it now sees as counted: in the smallest case
+  (c98c71d7) 85 instructions with one branch become 177 with none, and its loads go from 17 to
+  65. Per pass the counter, its compare and the limit's branch are gone; the code is larger.
+  Larger code is not slower code, and it is not proven faster either: this is the one point the
+  run decides. If the dispatch class does not improve, the switch still stands on fidelity (the 3
+  programs), and the unrolling can be weighed separately.
+
+What the run must show (a re-translation and a re-bake: the lowering is in the key):
+1. A = defaults (`XUMA_LOWER` unset = 117), B = `XUMA_LOWER=53` (the current merged default);
+   gpuprof at the boat as vk279 (`VKB_LIVE_SHOT`): the dispatch class, the hot programs, fps and
+   P95/P99; translation and bake times of both;
+2. the `gpuprof op` lines' new fields (groups and group size of each direct dispatch) for the
+   throughput table of section 4.1 (from either run);
+3. the picture sheets (the 3 pixel programs may look different, and right), then STRICT.
 
 ## 7. Next
 
-1. Section 6's validations, then the lane-instruction throughput table from the run (4.1).
+1. The run of section 6, then the lane-instruction throughput table (4.1).
 2. From that table: the stalled programs first (what they wait on), then the guard scaffolding in
    `structure.rs` for the programs bound by instruction count.
 3. The wave64 programs' expansion (1.8-1.9x on 8dd8d739, 87bf9e3f): guards and unpaired LDS

@@ -8,6 +8,7 @@
 use std::{fs, path::PathBuf};
 
 use boxon_vkshader::emit;
+use rayon::prelude::*;
 
 fn main() {
     let Some(dir) = std::env::args().nth(1) else {
@@ -18,21 +19,29 @@ fn main() {
     emit::set_early_depth(true);
     let mut files: Vec<PathBuf> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
     files.sort();
+    // Per program: stage, hash, and its loops (None: not translated).
+    let rows: Vec<(String, String, Option<emit::Loops>)> = files
+        .par_iter()
+        .filter_map(|p| {
+            let name = p.file_stem()?.to_string_lossy().to_string();
+            let (stage, hash) = name.split_once('-')?;
+            let bytes = fs::read(p).ok()?;
+            // (the translation and its loop report are this thread's)
+            let loops = emit::translate(&bytes).is_ok().then(emit::last_loops);
+            Some((stage.to_string(), hash.to_string(), loops))
+        })
+        .collect();
     let (mut programs, mut failed, mut limited, mut counted, mut past, mut past_programs) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
-    for p in &files {
-        let name = p.file_stem().unwrap().to_string_lossy().to_string();
-        let Some((stage, hash)) = name.split_once('-') else { continue };
-        let bytes = fs::read(p).unwrap();
-        if emit::translate(&bytes).is_err() {
+    for (stage, hash, loops) in &rows {
+        let Some(l) = loops else {
             failed += 1;
             continue;
-        }
+        };
         programs += 1;
-        let l = emit::last_loops();
         if l.limited == 0 && l.counted.is_empty() {
             continue;
         }
-        let cut = match stage {
+        let cut = match stage.as_str() {
             "pixel" => 128,
             "compute" => 4096,
             _ => 256,
