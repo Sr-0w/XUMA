@@ -192,6 +192,9 @@ impl VulkanBackend {
                 eprintln!("[uncommitted-view] {} slot {index} {addr:#x}+{len:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
             }
         }
+        if made == descjob::Located::Yes {
+            self.xp_built(index);
+        }
         made == descjob::Located::Yes
     }
 

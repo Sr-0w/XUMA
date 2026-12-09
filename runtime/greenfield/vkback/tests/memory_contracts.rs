@@ -2086,6 +2086,349 @@ fn c4_a_large_slot_update_reaches_every_slot_at_its_submission() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Pass B v2: slots expanded on the card (docs/xuma/pass-b.md, src/expand.rs, src/slotstore/rows.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// As `live_rig`, with the card expanding the records of view-table entries (`VKB_SLOT_EXPAND=1`)
+/// and every expansion compared on the card with the renderer's own bytes (`VKB_EXPAND_CHECK=1`).
+fn expand_rig() -> Rig {
+    let mut r = rig();
+    r.be().slot_expand_wanted(1);
+    r.be().use_direct_descriptors();
+    r.be().start_submitter();
+    assert!(r.be().slot_expand(), "the store was made without rows: the card expands nothing (the test shows nothing)");
+    r
+}
+
+/// The counts of `VulkanBackend::slot_expand_counts`, by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+struct Expanded {
+    entries: u64,
+    released: u64,
+    rows_ready: u64,
+    sweeps: u64,
+    swept: u64,
+    swept_null: u64,
+    not_ready: u64,
+    checks: u64,
+    checked: u64,
+    mismatch: u64,
+}
+
+impl Rig {
+    fn expanded(&mut self) -> Expanded {
+        let [entries, released, rows_ready, sweeps, swept, swept_null, not_ready, checks, checked, mismatch] = self.be().slot_expand_counts().expect("a store with rows");
+        Expanded { entries, released, rows_ready, sweeps, swept, swept_null, not_ready, checks, checked, mismatch }
+    }
+
+    /// As `execute_with_slots`, the index slots holding records of view-table entries (slot
+    /// address, entry, generation, the texture the entry's view names), routed as live/slots.rs
+    /// `xp_try` routes them.
+    fn execute_with_records(&mut self, slots: &[(usize, u32, u32, u64)], record: impl FnOnce(&mut VulkanBackend)) -> u64 {
+        self.event();
+        let be = self.be();
+        be.derived_reach();
+        be.index_slots_begin();
+        for &(addr, e, generation, texture) in slots {
+            record_slot(be, addr, e, generation, texture);
+        }
+        be.index_slots_end();
+        be.refresh_dirty();
+        be.begin_list(LIST, ALLOCATOR, 0);
+        record(be);
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        be.submitted_serial()
+    }
+}
+
+/// The slot write of a view-table entry's record (`[tag, e, generation]`: a shader view of
+/// `texture`) at the entry's virtual slot or at a title slot, as the renderer's own path makes it.
+fn entry_view(be: &mut VulkanBackend, addr: u64, e: u32, generation: u32, texture: u64) {
+    let view = frame::views::View::Shader { resource: texture, desc: Some(SRV_2D) };
+    be.write_view(&frame::backend::SlotView { addr, words: [frame::views::VIEW_TAG, e, generation], resolved: frame::views::Resolved::View(view) });
+}
+
+/// The row of entry `e` is written (again). Whether it is ready.
+fn make_row(be: &mut VulkanBackend, e: u32, generation: u32, texture: u64) -> bool {
+    be.xp_row_begin(e, generation);
+    entry_view(be, vkback::VIRT_SLOTS + u64::from(e) * 32, e, generation, texture);
+    be.xp_row_end(e, generation, texture)
+}
+
+/// A title slot comes to hold the record of entry `e` (live/slots.rs `xp_try`): expanded on the
+/// card when the row is or can be made ready, else written by the renderer.
+fn record_slot(be: &mut VulkanBackend, addr: usize, e: u32, generation: u32, texture: u64) {
+    use vkback::expand::Route;
+    let index = ((addr - SLOT_HEAP_AT.with(|h| h.get())) / 32) as u32;
+    let card = match be.xp_route(e, generation) {
+        Route::Card => true,
+        Route::Row => make_row(be, e, generation, texture),
+        Route::Cpu => false,
+    };
+    if !(card && be.xp_slot(addr as u64, index, e, generation)) {
+        entry_view(be, addr as u64, e, generation, texture);
+    }
+}
+
+thread_local! {
+    /// The address of slot 0 of the scene's view heap (`slot_scene`, the budget test's own heap).
+    static SLOT_HEAP_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pass B v2 step B: a title slot holding a view-table entry's record shows the entry's texture
+/// when the card expands it from the entry's row, with one record and no slot write of the
+/// renderer; a slot the renderer then writes itself is the renderer's again; and a batch in
+/// flight reads the slot as it was when the batch was submitted (C4). Every expansion is compared
+/// on the card with the bytes the renderer's write stores (the check: none differs).
+#[test]
+fn b2_an_expanded_slot_shows_its_entrys_texture_at_its_place_in_the_queue() {
+    let mut r = expand_rig();
+    let (ta, tb) = (0xa500_0000u32, 0xb500_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    SLOT_HEAP_AT.with(|h| h.set(s.heap));
+    const A: u64 = 0x1041;
+    const B: u64 = 0x1042;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j, k) = (7u32, 8u32, 300u32);
+    let out = s.out as u64;
+    // E1: entry 3 is a view of A, entry 4 of B; slots i and k hold entry 3's record, slot j entry 4's.
+    let v = r.execute_with_records(&[(s.slot(i), 3, 1, A), (s.slot(j), 4, 1, B), (s.slot(k), 3, 1, A)], |be| {
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8) && be.probe_slot(k, out + 16), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1), s.probe(2));
+    let c1 = r.expanded();
+    // E2: slot i takes entry 4's record (expanded); slot j is written by the renderer with a view
+    // of A that is no entry's record path (a slot write of its own).
+    let seq = r.event();
+    let addr_j = s.slot(j) as u64;
+    let v = r.execute_with_records(&[(s.slot(i), 4, 1, B)], |be| {
+        let view = frame::views::View::Shader { resource: A, desc: Some(SRV_2D) };
+        be.write_view(&frame::backend::SlotView { addr: addr_j, words: [seq as u32, A as u32, 1], resolved: frame::views::Resolved::View(view) });
+        be.probe_slot(i, out + 24);
+        be.probe_slot(j, out + 32);
+    });
+    r.wait(v);
+    let second = (s.probe(3), s.probe(4));
+    let c2 = r.expanded();
+    // E3: long, reads slot i at its end. E4, while E3 runs: slot i holds entry 3's record again.
+    let e3 = r.execute_with_records(&[], |be| {
+        slot_busy_work(be);
+        be.probe_slot(i, out + 40);
+    });
+    let e4 = r.execute_with_records(&[(s.slot(i), 3, 1, A)], |be| {
+        be.probe_slot(i, out + 48);
+    });
+    let e3_done_at_e4 = r.be().completed_serial() >= e3;
+    r.wait(e4);
+    let (in_e3, in_e4) = (s.probe(5), s.probe(6));
+    let c4 = r.expanded();
+    let report = r.be().slot_updates_report();
+    s.end(r);
+    println!("  {}", report.unwrap_or_default());
+    assert_eq!(first, ((ta, PROBE_RAN), (tb, PROBE_RAN), (ta, PROBE_RAN)), "expanded slots do not show their entries' textures (A {ta:#x}, B {tb:#x}; 0: a null descriptor)");
+    assert_eq!((c1.entries, c1.rows_ready, c1.released), (3, 2, 0), "three records expanded from two rows, no slot written by the renderer: {c1:?}");
+    assert_eq!(second, ((tb, PROBE_RAN), (ta, PROBE_RAN)), "slot {i} expanded from another row, slot {j} written by the renderer over an expansion (B {tb:#x}, A {ta:#x})");
+    assert_eq!((c2.entries, c2.rows_ready, c2.released), (4, 2, 1), "one more record on the card, no row written again, slot {j} given back to the renderer: {c2:?}");
+    assert!(!e3_done_at_e4, "E3 had completed when E4 was submitted: the test's busy work is too short to show anything");
+    assert_eq!(in_e3, (tb, PROBE_RAN), "C4: the batch in flight did not read the texture the expanded slot showed when it was recorded (B {tb:#x}; A {ta:#x})");
+    assert_eq!(in_e4, (ta, PROBE_RAN), "C4: the Execute that brought the slot's new record did not read its texture (A {ta:#x}; B {tb:#x})");
+    assert_eq!((c4.not_ready, c4.mismatch), (0, 0), "rule 32: an expansion from a row not ready, or an expanded slot that differs from the renderer's bytes: {c4:?}");
+    assert_eq!((c4.checks, c4.checked), (c4.entries, c4.entries), "every expansion was to be compared on the card: {c4:?}");
+}
+
+/// Pass B v2: a row that changes takes its slots along at the same place of the queue (the
+/// sweep). A row written again under the same generation (its image remade or replaced) shows
+/// in every slot expanded from it without a record for any of them; an entry freed or given
+/// another view (another generation) leaves the slots that still hold its old record null, as a
+/// stale record reads, and the image the row showed is shown by no slot any more.
+#[test]
+fn b2_a_row_that_changes_takes_its_slots_along() {
+    let mut r = expand_rig();
+    let (ta, tb) = (0xa600_0000u32, 0xb600_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    SLOT_HEAP_AT.with(|h| h.set(s.heap));
+    const A: u64 = 0x1051;
+    const B: u64 = 0x1052;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j) = (21u32, 22u32);
+    let out = s.out as u64;
+    let v = r.execute_with_records(&[(s.slot(i), 5, 1, A), (s.slot(j), 5, 1, A)], |be| {
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1));
+    // The row is written again under the same generation, showing B (as when its image is
+    // replaced): no slot gets a record.
+    r.event();
+    let v = r.execute_with_records(&[], |be| {
+        be.probe_slot(i, out + 16);
+        be.probe_slot(j, out + 24);
+    });
+    r.wait(v);
+    let unchanged = (s.probe(2), s.probe(3));
+    r.event();
+    let be = r.be();
+    be.index_slots_begin();
+    assert!(make_row(be, 5, 1, B), "the row was not ready after its second write");
+    be.index_slots_end();
+    let v = r.execute_with_records(&[], |be| {
+        be.probe_slot(i, out + 32);
+        be.probe_slot(j, out + 40);
+    });
+    r.wait(v);
+    let swept = (s.probe(4), s.probe(5));
+    let c1 = r.expanded();
+    // The entry is given another view: generation 2, of A. Slot i gets the new record; slot j
+    // still holds the old one.
+    r.event();
+    r.be().xp_entry_changed(5, 2);
+    let v = r.execute_with_records(&[(s.slot(i), 5, 2, A)], |be| {
+        be.probe_slot(i, out + 48);
+        be.probe_slot(j, out + 56);
+    });
+    r.wait(v);
+    let freed = (s.probe(6), s.probe(7));
+    let c2 = r.expanded();
+    s.end(r);
+    assert_eq!(first, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "the slots do not show their entry's texture: the test's setup is wrong");
+    assert_eq!(unchanged, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "expanded slots changed although neither they nor their row did");
+    assert_eq!(swept, ((tb, PROBE_RAN), (tb, PROBE_RAN)), "the slots expanded from a row written again do not show what the row shows now (B {tb:#x}; A {ta:#x}; 0: null)");
+    assert_eq!((c1.entries, c1.swept, c1.swept_null), (2, 2, 0), "two slots expanded once, both expanded again by the sweep: {c1:?}");
+    assert_eq!(freed, ((ta, PROBE_RAN), (0, PROBE_RAN)), "after the entry changed: the slot with its new record shows the new view (A {ta:#x}), the slot with the stale record is null (0)");
+    assert_eq!((c2.entries, c2.swept_null), (3, 1), "one slot expanded from the new generation, the slot of the old one nulled by the sweep: {c2:?}");
+    assert_eq!((c2.not_ready, c2.mismatch), (0, 0), "rule 32: {c2:?}");
+}
+
+/// C9.4 with an expansion: a slot that takes another entry's record inside one Execute, after an
+/// op that reads it was recorded. The op before reads the first entry's texture, the op after the
+/// second's: the expansion belongs to a slot scope behind the first op, as a slot write does.
+#[test]
+fn b2_a_slot_expanded_inside_an_execute_shows_each_op_its_content_at_that_op() {
+    let mut r = expand_rig();
+    let (ta, tb) = (0xa700_0000u32, 0xb700_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    SLOT_HEAP_AT.with(|h| h.set(s.heap));
+    const A: u64 = 0x1061;
+    const B: u64 = 0x1062;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j) = (31u32, 33u32);
+    let out = s.out as u64;
+    let v = r.execute_with_records(&[(s.slot(i), 6, 1, A), (s.slot(j), 7, 1, B)], |be| {
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1));
+    let addr = s.slot(i);
+    let e2 = r.execute_with_records(&[], |be| {
+        be.probe_slot(i, out + 16);
+        record_slot(be, addr, 7, 1, B);
+        be.probe_slot(i, out + 24);
+    });
+    r.wait(e2);
+    let (before, after) = (s.probe(2), s.probe(3));
+    let c = r.expanded();
+    s.end(r);
+    assert_eq!(first, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "the slots do not show their entries' textures: the test's setup is wrong");
+    assert_eq!(before, (ta, PROBE_RAN), "C9.4: the op recorded before the slot's expansion read its later content (A {ta:#x}; B {tb:#x}; 0: null)");
+    assert_eq!(after, (tb, PROBE_RAN), "C9.4: the op recorded after the slot's expansion did not read the new content (B {tb:#x}; A {ta:#x}; 0: null)");
+    assert_eq!((c.entries, c.rows_ready, c.not_ready, c.mismatch), (3, 2, 0, 0), "{c:?}");
+}
+
+/// The budget with rows (the rule stays "an image is named while a slot shows it"): as
+/// `p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed`, every slot holding a
+/// view-table entry's record expanded on the card. Rows whose last slot took another record stop
+/// naming their image at the present, so allocations past the limit evict those images and
+/// succeed, while the rows four slots still use keep theirs (they read right in every round).
+#[test]
+fn b2_rows_no_slot_uses_let_the_budget_evict_their_images() {
+    let mut r = expand_rig();
+    const SIDE_B: u32 = 256;
+    const LAYERS: u16 = 2;
+    const TEX_BYTES: u64 = (SIDE_B * SIDE_B * 4) as u64 * LAYERS as u64;
+    const ROUNDS: usize = 10;
+    let pages_per = TEX_BYTES / PAGE;
+    let textures = 4 + ROUNDS * 4;
+    let w = window_low(256 * MIB);
+    let mut title = Title::new(&r.mem, textures as u64 * pages_per + 1);
+    let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+    let at = |n: usize| tex0 + n * TEX_BYTES as usize;
+    let tag = |n: usize| 0x1200_0000u32 + ((n as u32) << 16);
+    for n in 0..textures {
+        for p in 0..pages_per {
+            title.map(at(n) + (p * PAGE) as usize, n as u64 * pages_per + p);
+        }
+        fill_words(at(n), (TEX_BYTES / 4) as usize, tag(n));
+    }
+    title.map(out, textures as u64 * pages_per);
+    unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+    r.view_heap(heap);
+    SLOT_HEAP_AT.with(|h| h.set(heap));
+    let slot = |i: u32| heap + i as usize * 32;
+    let id = |n: usize| 0x3100 + n as u64;
+    let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+    let outp = out as u64;
+    // Entry n is the view of texture n. The four that stay shown (slots 4-7).
+    let mut stay = vec![];
+    for n in 0..4 {
+        r.texture_sized(id(n), at(n), SIDE_B, LAYERS);
+        stay.push((slot(4 + n as u32), n as u32, 1, id(n)));
+    }
+    let v = r.execute_with_records(&stay, |be| {
+        assert!(be.probe_slot(4, outp), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    r.be().xp_present();
+    r.present();
+    let limit = books.held_on(Kind::Vram) + 12 * MIB;
+    books.set_cap(Kind::Vram, Some(limit));
+    let before = books.report();
+    let mut wrong = vec![];
+    for round in 0..ROUNDS {
+        let first = 4 + round * 4;
+        let mut slots = vec![];
+        for k in 0..4 {
+            r.texture_sized(id(first + k), at(first + k), SIDE_B, LAYERS);
+            slots.push((slot(k as u32), (first + k) as u32, 1, id(first + k)));
+        }
+        let v = r.execute_with_records(&slots, |be| {
+            for i in 0..8u32 {
+                be.probe_slot(i, outp + u64::from(i) * 8);
+            }
+        });
+        r.wait(v);
+        for i in 0..8usize {
+            let want = if i < 4 { tag(first + i) } else { tag(i - 4) };
+            let got = unsafe { (rd(out + i * 8), rd(out + i * 8 + 4)) };
+            if got != (want, PROBE_RAN) {
+                wrong.push(format!("round {round} slot {i}: read {:#x} (mark {:#x}), its texture is {want:#x}", got.0, got.1));
+            }
+        }
+        r.be().xp_present();
+        r.present();
+    }
+    let after = books.report();
+    let held = books.held_on(Kind::Vram);
+    let reclaim = r.be().reclaim_report();
+    let c = r.expanded();
+    books.set_cap(Kind::Vram, None);
+    title.end();
+    r.end();
+    println!("  {after}\n{reclaim}");
+    assert!(wrong.is_empty(), "a slot expanded on the card did not show its texture under memory pressure (0: a null descriptor):\n  {}", wrong.join("\n  "));
+    assert_eq!(after.overruns, before.overruns, "allocations passed the memory limit (rule 32) although the images of rows no slot used could be evicted");
+    assert!(held <= limit, "VRAM held {held} past the limit {limit}");
+    assert!(after.reclaimed.1 > before.reclaimed.1, "nothing was evicted although {} MiB of copies were made within {} MiB: rows no slot uses kept naming their images (or the limit did not bind)", textures as u64 * TEX_BYTES >> 20, 12);
+    assert_eq!(c.entries, (4 + ROUNDS * 4) as u64, "every record was to be expanded on the card: {c:?}");
+    assert_eq!((c.not_ready, c.mismatch), (0, 0), "rule 32: {c:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
 // The budget enforces (audit P1-11)
 // ---------------------------------------------------------------------------------------------
 

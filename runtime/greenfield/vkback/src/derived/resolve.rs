@@ -123,7 +123,8 @@ impl crate::VulkanBackend {
             Job::Null { index, .. } => {
                 self.derived.replicas.slots.remove(index);
             }
-            Job::Bytes { .. } => {}
+            // (A slot the card expands is forgotten at its expansion, expand.rs `xp_slot`.)
+            Job::Bytes { .. } | Job::Expand { .. } | Job::Row { .. } => {}
         }
     }
 

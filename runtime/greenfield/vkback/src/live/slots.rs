@@ -317,7 +317,7 @@ pub(super) fn prepare_slots_parallel(snap: &SlotPrepSnap<'_>, slots: &[SlotRead]
 
 /// Sampled cost of the serial slot path by what a slot turned out to be (profile labels
 /// `SLOT_KINDS`): one slot in 64 is timed, its time counted 64 times, every slot counted.
-const SLOT_KINDS: [&str; 10] = [
+const SLOT_KINDS: [&str; 11] = [
     "live:   slot kind: unclassified (sampled x64)",
     "live:   slot kind: cache hit (sampled x64)",
     "live:   slot kind: not a view (sampled x64)",
@@ -328,10 +328,11 @@ const SLOT_KINDS: [&str; 10] = [
     "live:   slot kind: texture view of a resource (sampled x64)",
     "live:   slot kind: stale record (sampled x64)",
     "live:   slot kind: slow path (sampled x64)",
+    "live:   slot kind: expanded on the card, or a row written (sampled x64)",
 ];
 
 thread_local! {
-    static SLOT_SAMPLES: std::cell::Cell<[(u64, u64); 10]> = const { std::cell::Cell::new([(0, 0); 10]) };
+    static SLOT_SAMPLES: std::cell::Cell<[(u64, u64); 11]> = const { std::cell::Cell::new([(0, 0); 11]) };
 }
 
 /// One slot's kind and, for one in 64, its time (`SLOT_KINDS`), added when the slot is done.
@@ -410,7 +411,7 @@ impl Live {
                 // entry's, from the view table. (Until 2026-12-07 it was read as title memory, not
                 // readable, and dropped: an entry whose image went under it, or was not there yet
                 // when the entry was made, stayed null for the rest of the run.)
-                let words: [u32; 3] = if let Some(e) = crate::virtual_entry(addr) {
+                let words: [u32; 3] = if let Some(e) = self.be.row_entry(addr) {
                     match self.table.entries.get(e as usize) {
                         Some(&(_, generation)) if generation >> 30 == 0 => [frame::views::VIEW_TAG, e, generation],
                         _ => {
@@ -472,7 +473,7 @@ impl Live {
         // Latency trace: the split of a slot read pass that made images (`imgbatch`, image-create).
         let before = (crate::lat::on() && self.be.index_slots).then(|| (self.be.prof_snap(), crate::lat::thread_usage()));
         self.slot_reads_inner(slots, seq);
-        let samples = SLOT_SAMPLES.with(|c| c.replace([(0, 0); 10]));
+        let samples = SLOT_SAMPLES.with(|c| c.replace([(0, 0); 11]));
         for (k, &(ns, n)) in samples.iter().enumerate() {
             if n > 0 {
                 self.be.pf_add_n(SLOT_KINDS[k], std::time::Duration::from_nanos(ns), n);
@@ -618,6 +619,9 @@ impl Live {
                         if self.be.stride_owed.is_some() {
                             self.be.stride_zeros_owed();
                         }
+                        if self.be.slot_expand() {
+                            self.be.xp_cpu_write(index);
+                        }
                         self.be.view_addr.insert_at(addr, Some(fidx), buf_addr);
                         let entry_opt = if cbv {
                             self.be.buffer_slots.remove(index).then_some(0)
@@ -676,6 +680,7 @@ impl Live {
             let n = slots.len();
             let mut hits = 0u64;
             let skip = crate::direct_skip();
+            let expand = self.be.slot_expand();
             let virt_lo = crate::VIRT_SLOTS - u64::from(crate::VIEWS_AT) * 32;
             for i in 0..n {
                 if i + 12 < n {
@@ -752,6 +757,17 @@ impl Live {
                         continue;
                     }
                     crate::slotwrite::lap(0);
+                    // Pass B v2: the record of a view-table entry is expanded on the card from the
+                    // entry's row (expand.rs); what the card does not take falls through.
+                    if expand && r.words[0] == frame::views::VIEW_TAG && r.words[2] >> 30 == 0 {
+                        let done = self.xp_try(r, fidx, seq);
+                        stale_empty = self.stale_words.is_empty();
+                        fast_aside = self.be.can_fast_aside_buf();
+                        if done {
+                            tm.kind = 10;
+                            continue;
+                        }
+                    }
                     // Only a slot nulled by a supersede (`stale_words`) needs the slow path's check
                     // of its words; every other slot takes the fast path, whatever that map holds.
                     if stale_empty || !self.stale_words.contains_key(&r.addr) {
@@ -944,8 +960,86 @@ impl Live {
                 }
                 return;
             }
+            if self.be.slot_expand() && self.xp_try(r, fast_idx, seq) {
+                return;
+            }
         }
         self.slot_read_miss(r, fast_idx, seq);
+    }
+
+    /// Pass B v2 (expand.rs): a slot read that missed the cache and holds the record of a
+    /// view-table entry. A title slot whose entry's row is ready (or can be made ready now) is
+    /// expanded on the card: one record, no translation. A row's own virtual slot (a retry of the
+    /// row, `retry_slot_reads`) is written through the row's making. False: the caller writes
+    /// the slot as before (counted by cause in the backend).
+    fn xp_try(&mut self, r: &SlotRead, fidx: Option<u32>, seq: u64) -> bool {
+        let done = self.xp_try_record(r, fidx, seq);
+        // (Slots of a row that left the card are read again through the renderer from now on.)
+        if !self.be.uncache.is_empty() {
+            self.forget_slots();
+        }
+        done
+    }
+
+    fn xp_try_record(&mut self, r: &SlotRead, fidx: Option<u32>, seq: u64) -> bool {
+        if r.words[0] != frame::views::VIEW_TAG || r.words[2] >> 30 != 0 {
+            return false;
+        }
+        let (e, generation) = (r.words[1], r.words[2]);
+        if let Some(row) = self.be.row_entry(r.addr) {
+            if row != e {
+                return false;
+            }
+            self.xp_row(e, generation, seq);
+            return true;
+        }
+        let Some(idx) = fidx.filter(|&i| i < self.be.cfg.heap_slots) else { return false };
+        // (A slot nulled by a supersede keeps the serial path's check of its words.)
+        if !self.stale_words.is_empty() && self.stale_words.contains_key(&r.addr) {
+            return false;
+        }
+        match self.be.xp_route(e, generation) {
+            crate::expand::Route::Card => {}
+            crate::expand::Route::Cpu => return false,
+            crate::expand::Route::Row => {
+                if !self.xp_row(e, generation, seq) {
+                    return false;
+                }
+            }
+        }
+        if !self.be.xp_slot(r.addr, idx, e, generation) {
+            return false;
+        }
+        self.slot_cache.insert_at(r.addr, Some(idx), r.words);
+        true
+    }
+
+    /// Writes the row of view-table entry `e` at `generation`: the entry's virtual slot, through
+    /// the ordinary slot write. True: the row is ready, its records may be expanded.
+    fn xp_row(&mut self, e: u32, generation: u32, seq: u64) -> bool {
+        use frame::views::View;
+        let resource = match self.table.entries.get(e as usize) {
+            Some((view, current)) if *current == generation => match view {
+                View::Shader { resource, desc: Some(d) } | View::Unordered { resource, desc: Some(d), .. } if d[1] != crate::viewdesc::SRV_STRUCTURE => *resource,
+                View::Constant { .. } => 0,
+                _ => {
+                    self.be.xp_to_cpu(crate::expand::CPU_KIND);
+                    return false;
+                }
+            },
+            _ => {
+                self.be.xp_to_cpu(crate::expand::CPU_STALE);
+                return false;
+            }
+        };
+        let virt = SlotRead { addr: crate::VIRT_SLOTS + u64::from(e) * 32, words: [frame::views::VIEW_TAG, e, generation] };
+        self.be.xp_row_begin(e, generation);
+        // (Its own words in the cache would make the write a hit.)
+        self.slot_cache.remove(virt.addr);
+        self.slot_read_miss(&virt, None, seq);
+        let ready = self.be.xp_row_end(e, generation, resource);
+        self.forget_slots();
+        ready
     }
 
     #[inline(never)]

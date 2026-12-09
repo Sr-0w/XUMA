@@ -84,7 +84,18 @@ impl VulkanBackend {
         let made = (|| -> Result<slotstore::Store, String> {
             let st = self.strides.as_ref().ok_or("no stride table")?;
             let bufs = [&self.dbuf0, &self.dbuf1, st];
-            let store = slotstore::Store::new(&self.d, bufs)?;
+            // Pass B v2: with the rows when the expansion on the card was asked for (expand.rs). A
+            // device or a layout the rows refuse keeps every slot on the renderer, said aloud.
+            let store = match self.xp_setup() {
+                Some(setup) => match slotstore::Store::new(&self.d, bufs, Some(setup)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        umem::loud::fail("slot expansion asked for and unavailable (every slot stays the renderer's)", || format!("vkback: {e}"));
+                        slotstore::Store::new(&self.d, bufs, None)?
+                    }
+                },
+                None => slotstore::Store::new(&self.d, bufs, None)?,
+            };
             // What the device's buffers hold (the null fill, the views over title memory, the
             // top-level table's descriptor): read back part by part.
             const PART: u64 = 32 << 20;
@@ -135,6 +146,7 @@ impl VulkanBackend {
         }
         self.direct = true;
         self.desc_ctx_reset();
+        self.xp_started();
     }
 
     /// The resource a target handle resolved to, its image size and format (live trace).

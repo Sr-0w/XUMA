@@ -226,3 +226,7 @@ XUMA_SHTEST_NAN_PRESERVE test 1 = the shader tests preserve NaNs (shtest.rs)
 XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)
 XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk descriptor/placedcallers.rs): pass B item 3
+# --- registered 2026-12-09 (pass B v2: slots expanded on the card, docs/xuma/pass-b.md)
+VKB_SLOT_EXPAND        ab     1 = the records of view-table entries are expanded on the card from the entries' rows (vkback expand.rs, slotstore/rows.rs): off until the game A/B decides; then the default, and the per-slot path of those records goes
+VKB_EXPAND_CHECK       debug  N = with VKB_SLOT_EXPAND, one expansion in N is compared on the card with the renderer's own bytes (rule 32; vkback expand.rs): for STRICT validation runs
+VKB_SLOT_PROF          debug  1 = GPU time of the slot update's passes, by timestamps that serialise them (vkback slotstore.rs): never for measurement runs

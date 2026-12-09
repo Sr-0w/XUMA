@@ -130,7 +130,7 @@ impl VulkanBackend {
                 self.write_null_slot(s);
                 self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
                 crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SourceGoneNulled, 1);
-                let at = heap + u64::from(s) * 32;
+                let at = self.slot_addr(heap, s);
                 // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
                 self.slot_retry.clock(self.frame_no);
                 self.slot_retry.failed(at);

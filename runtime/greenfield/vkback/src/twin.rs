@@ -139,10 +139,18 @@ impl VulkanBackend {
                 self.note(if plane == PLANE_STENCIL { "colour twin made: stencil plane" } else { "colour twin made: depth plane" }, || format!("{id:#x} {w}x{h} {:?} as {fmt:?}", img.fmt));
                 self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, buf, regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
                 // Reads of the slots that show the texture act on its twin now (`slot_read_at`).
+                let mut rows = vec![];
                 for &s in self.img_slots.get(&id).map_or(&[][..], |v| v.as_slice()) {
                     if self.slot_img.get(s as usize) == Some(&id) {
                         self.read_hooks.insert(s);
+                        if self.xp.on && crate::entry_index(s) {
+                            rows.push(s - crate::VIEWS_AT);
+                        }
                     }
+                }
+                // Pass B v2: a row with a hook is the renderer's, and so are its slots (expand.rs).
+                for e in rows {
+                    self.xp_row_hooked(e);
                 }
             }
         }

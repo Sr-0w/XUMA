@@ -47,6 +47,10 @@ impl Live {
         // The use marks the shaders set (pass B, the material tracker's level 3): taken once,
         // before their consumers.
         self.be.entry_use_take(self.stats.presents);
+        // Pass B v2: rows no slot uses stop naming their image; the counts go to the profile.
+        self.be.xp_present();
+        self.be.xp_counts();
+        self.be.xp_pass_times();
         if let Some(line) = self.be.entry_use_line(self.stats.presents) {
             (self.log)(&line);
         }

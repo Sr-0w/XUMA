@@ -418,7 +418,7 @@ impl VulkanBackend {
             // `superseded`, which waits for the title to write the slot again: it never does, and
             // the slot read null from then on (docs/xuma/texture-latency.md 6, vk151: 6,225 of
             // 6,235 dropped in-place textures never shown again).
-            let at = heap + u64::from(s) * 32;
+            let at = self.slot_addr(heap, s);
             self.uncache.push(at);
             self.retry_slots.push(at);
         }

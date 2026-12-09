@@ -95,11 +95,25 @@ impl VulkanBackend {
         Some(((addr - s) >> 5) as u32)
     }
 
-    /// Whether a view index has descriptors: a title heap slot, or (pass B, direct descriptors) a
-    /// view-table entry's own index (`crate::entry_index`).
+    /// Whether a view index has descriptors: a title heap slot, or a view-table entry's own
+    /// index (`crate::entry_index`): with direct descriptors (pass B), or as the row the card
+    /// expands the entry's records from (pass B v2, expand.rs).
     #[inline(always)]
     pub(crate) fn slot_in_arrays(&self, index: u32) -> bool {
-        index < self.cfg.heap_slots || (crate::direct_desc() && crate::entry_index(index))
+        index < self.cfg.heap_slots || ((crate::direct_desc() || self.xp.on) && crate::entry_index(index))
+    }
+
+    /// The address of host index `index`, for the paths that write a slot again from its record
+    /// (`retry_slots`, `uncache`, `slot_retry`): a view-table entry's own index is its virtual
+    /// slot, whose record is the entry's (live/slots.rs `retry_slot_reads`); any other index is a
+    /// slot of the title heap at `heap`.
+    #[inline]
+    pub(crate) fn slot_addr(&self, heap: u64, index: u32) -> u64 {
+        if (crate::direct_desc() || self.xp.on) && crate::entry_index(index) {
+            crate::VIRT_SLOTS + u64::from(index - crate::VIEWS_AT) * 32
+        } else {
+            heap + u64::from(index) * 32
+        }
     }
 
     /// The largest of the title's view heaps (the slot cache's flat range, live/slots.rs): never
@@ -136,7 +150,8 @@ impl VulkanBackend {
         // Pass B (`BOXON_DIRECT_DESC=1`): the view-table entries' virtual slots, so that the slot at
         // `VIRT_SLOTS + 32 i` resolves to host index `VIEWS_AT + i` (the range starts VIEWS_AT slots
         // below VIRT_SLOTS; nothing lies there). After the title's heaps: `slot_index` finds those first.
-        if crate::direct_desc() {
+        // Pass B v2: the same slots are the rows' (expand.rs).
+        if crate::direct_desc() || self.xp.on {
             use crate::{VIEW_ENTRIES, VIEWS_AT, VIRT_SLOTS};
             self.view_heaps.push((VIRT_SLOTS - u64::from(VIEWS_AT) * 32, VIRT_SLOTS + u64::from(VIEW_ENTRIES) * 32));
         }
@@ -649,6 +664,7 @@ impl VulkanBackend {
                 if self.placed_keys.contains_key(&resource) || self.evictable(resource) {
                     self.slot_set(index, Some(resource));
                 }
+                self.xp_built(index);
                 self.slot_read_hooks(v.addr, index);
                 Exit::Written
             }
@@ -747,6 +763,12 @@ impl VulkanBackend {
             self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
         }
         if let Some(index) = index {
+            // Pass B v2: a slot the card expanded is nulled there, by one record (expand.rs).
+            if self.xp.on && self.xp_null(addr, index) {
+                self.mt_why(index, umem::mattrack::Slot::NotAView as u8);
+                self.end_fast_slot(addr);
+                return true;
+            }
             if !self.image_slots.contains(index)
                 && !self.read_hooks.contains(index)
                 && self.stride_owed.is_none()
@@ -817,6 +839,10 @@ impl VulkanBackend {
             || self.stride_owed.is_some()
         {
             return false;
+        }
+        // (This path collects its job itself: no scope check passes, expand.rs `xp_cpu_write`.)
+        if self.xp.on {
+            self.xp_cpu_write(index);
         }
         self.view_addr.insert_at(slot_addr, Some(index), addr);
         lap(6);
@@ -971,6 +997,7 @@ impl VulkanBackend {
         if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {
             self.slot_set(index, Some(resource));
         }
+        self.xp_built(index);
         lap(5);
         self.slot_read_hooks(addr, index);
         self.end_fast_slot(addr);

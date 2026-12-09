@@ -9,10 +9,11 @@
 //! GPU had passed a submission made after its allocation: a wait on the renderer).
 //!
 //! Now the CPU side writes a **store**: host copies of the three buffers (resource descriptors,
-//! samplers, the stride table) with one dirty bit per 32-byte block. Each submission begins with
-//! its **slot update**: the blocks changed since the submission before, copied from the store into
-//! staging memory and written into the device's buffers by one compute dispatch
-//! (shaders/slotupdate.comp) at the head of the submission. So:
+//! samplers, the stride table) with one dirty bit per 32-byte block and a mask of the block's
+//! 4-byte words that were written. Each submission begins with its **slot update**: the words
+//! changed since the submission before, copied from the store into staging memory and written
+//! into the device's buffers by a compute dispatch (shaders/slotupdate.comp) at the head of the
+//! submission. So:
 //! * a batch in flight reads every slot as it was when the batch was submitted;
 //! * the next submission reads the new descriptor, with no null in between;
 //! * a slot is never rewritten under work that may read it: the device's buffers change only at
@@ -25,7 +26,16 @@
 //! a time. A version of the heap per submission is 384 MiB each; a last-reader serial per slot
 //! cannot spare any write, because material textures are read by a heap index computed in the
 //! shader (every live slot may be read by every batch in flight). The store costs the buffers' size
-//! in host memory once and 36 bytes of staging per changed block.
+//! in host memory once and 40 bytes of staging per changed block.
+//!
+//! Pass B v2 (docs/xuma/pass-b.md, `rows.rs`): the card may write title slots itself. A slot
+//! update is then up to three passes at the same place of the queue: the **copies** above (which
+//! carry the rows, the host descriptors of view-table entries, like any slot), the
+//! **expansions** (one record a slot: the slot takes its row's descriptors, a buffer descriptor
+//! built from the driver's template, or nulls) and the **sweep** (slots whose row changed are
+//! expanded again or nulled). The store's copy of a slot the card expanded is not that slot's
+//! content: hence the word masks, which keep a copy from writing a neighbour's words in the
+//! same block.
 //!
 //! Threads. Writers are the renderer and the descriptor helper's threads (`descjob`), never at the
 //! same time as a gather: a gather runs on the helper after the round's jobs, or on the renderer
@@ -33,32 +43,48 @@
 //! by the thread that submits (the submission thread, or the renderer without one), from a command
 //! pool of the store's own.
 
-// Wired into the slot update by pass B v2 step 3 (docs/xuma/pass-b.md); tested on the card now.
+// Wired into the expansions by pass B v2 step C (docs/xuma/pass-b.md); tested on the card now.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod bufdesc;
+pub(crate) mod rows;
 
 use ash::vk;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 
 /// Bytes of a block, the unit a slot update carries.
 pub(crate) const BLOCK: u64 = 32;
-/// Words of a record in staging: the destination and the block.
-const RECORD_WORDS: usize = 9;
+/// Words of a copy record in staging: the destination, the mask of its words, the block.
+const RECORD_WORDS: usize = 10;
 const RECORD: u64 = RECORD_WORDS as u64 * 4;
-/// Bytes of a staging chunk (116,508 records).
+/// Bytes of a staging chunk (104,857 copy records).
 const CHUNK: u64 = 4 << 20;
+/// The buffers a store holds a copy of: 0 resource descriptors, 1 samplers, 2 the stride table,
+/// 3 the row table (`rows.rs`; empty without the expansion).
+const BUFS: usize = 4;
+
+/// What a piece of a slot update is (`Update::kind`), in the order the passes run.
+pub(crate) const COPY: u8 = 0;
+pub(crate) const EXPAND: u8 = 1;
+pub(crate) const SWEEP: u8 = 2;
+pub(crate) const CHECK: u8 = 3;
 
 // The stride table's third part (the top-level table's keys, hwrt.rs `hwrt_publish_tops`) is written
 // by the GPU in command order, not through the store: it shares no block with the entries the
 // store carries (strides and view addresses), so no update writes the store's copy over it.
 const _: () = assert!(boxon_vkshader::emit::TLAS_KEYS as u64 % BLOCK == 0 && boxon_vkshader::emit::VIEW_ADDRESSES as u64 % BLOCK == 0);
 
-/// A piece of a slot update in staging: `count` records at device address `addr`.
+/// A piece of a slot update: `count` records of pass `kind` in staging at device address `addr`
+/// (the sweep has no records: `count` title slots). `first`: the first piece of a gather; what a
+/// gather wrote may be written again by the next one, so they are applied one after the other.
+/// `epoch`: the gather's number for the expansion passes (`rows::Plan::epoch`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Update {
     addr: u64,
     count: u32,
+    epoch: u32,
+    kind: u8,
+    first: bool,
 }
 
 /// A host copy of one of the device's buffers, zeroed at the start (pages never written stay
@@ -90,19 +116,19 @@ impl Drop for Shadow {
 }
 
 /// One dirty bit per block, with a summary bit per word of them.
-struct Bits {
+pub(super) struct Bits {
     words: Box<[AtomicU64]>,
     top: Box<[AtomicU64]>,
 }
 
 impl Bits {
-    fn new(blocks: u64) -> Bits {
+    pub(super) fn new(blocks: u64) -> Bits {
         let words = blocks.div_ceil(64) as usize;
         Bits { words: (0..words).map(|_| AtomicU64::new(0)).collect(), top: (0..words.div_ceil(64)).map(|_| AtomicU64::new(0)).collect() }
     }
 
     #[inline]
-    fn set(&self, block: u64) {
+    pub(super) fn set(&self, block: u64) {
         let (wi, m) = ((block >> 6) as usize, 1u64 << (block & 63));
         let w = &self.words[wi];
         if w.load(Relaxed) & m != 0 {
@@ -113,8 +139,14 @@ impl Bits {
         }
     }
 
+    /// Whether `block`'s bit is set.
+    #[inline]
+    pub(super) fn contains(&self, block: u64) -> bool {
+        self.words[(block >> 6) as usize].load(Relaxed) >> (block & 63) & 1 != 0
+    }
+
     /// Takes the dirty bits: (word index, bits) of every word that had some, in block order.
-    fn take(&self, out: &mut Vec<(u32, u64)>) {
+    pub(super) fn take(&self, out: &mut Vec<(u32, u64)>) {
         for (ti, t) in self.top.iter().enumerate() {
             if t.load(Relaxed) == 0 {
                 continue;
@@ -130,6 +162,20 @@ impl Bits {
             }
         }
     }
+}
+
+/// The bits of `taken` (`Bits::take`) as indices, in order.
+pub(super) fn indices(taken: &[(u32, u64)]) -> impl Iterator<Item = u64> + '_ {
+    taken.iter().flat_map(|&(wi, bits)| {
+        let mut b = bits;
+        std::iter::from_fn(move || {
+            (b != 0).then(|| {
+                let i = u64::from(wi) * 64 + u64::from(b.trailing_zeros());
+                b &= b - 1;
+                i
+            })
+        })
+    })
 }
 
 /// A staging chunk: host-visible memory the update's dispatch reads.
@@ -154,13 +200,6 @@ struct Stage {
     ty: u32,
 }
 
-struct Cbs {
-    pool: vk::CommandPool,
-    free: Vec<vk::CommandBuffer>,
-    /// Recorded for the submission of this serial.
-    used: Vec<(u64, vk::CommandBuffer)>,
-}
-
 /// Counters of the store since the start (the stats line, `Store::report`).
 #[derive(Default)]
 struct Stats {
@@ -180,18 +219,48 @@ struct Stats {
     rewritten_same_exec: AtomicU64,
 }
 
+/// The GPU time of the passes (`VKB_SLOT_PROF=1`): a timestamp before the first pass of a
+/// recorded update and one after each pass, read when its submission completed.
+struct Prof {
+    pool: vk::QueryPool,
+    /// Nanoseconds a tick.
+    period: f64,
+    /// The next query of the ring.
+    next: u32,
+    /// Recorded and not read: (serial, first query, the passes' kinds; `kinds.len() + 1` queries).
+    open: Vec<(u64, u32, Vec<u8>)>,
+    /// Per kind of pass: nanoseconds and passes, since the start and since `Store::pass_times`.
+    sums: [(f64, u64); 4],
+    taken: [(f64, u64); 4],
+}
+
+/// Queries of the profile's ring.
+const PROF_QUERIES: u32 = 4096;
+
+struct Cbs {
+    pool: vk::CommandPool,
+    free: Vec<vk::CommandBuffer>,
+    /// Recorded for the submission of this serial.
+    used: Vec<(u64, vk::CommandBuffer)>,
+    prof: Option<Prof>,
+}
+
 pub(crate) struct Store {
     dev: ash::Device,
-    /// 0 resource descriptors, 1 samplers, 2 the stride table.
-    shadow: [Shadow; 3],
-    bits: [Bits; 3],
-    /// The device addresses of the three buffers.
-    gpu: [u64; 3],
+    /// The host copies (`BUFS`).
+    shadow: [Shadow; BUFS],
+    bits: [Bits; BUFS],
+    /// Per block: the words written since the last gather (one bit a word).
+    masks: [Box<[AtomicU8]>; BUFS],
+    /// The device addresses of the buffers.
+    gpu: [u64; BUFS],
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     stage: Mutex<Stage>,
     cbs: Mutex<Cbs>,
     stats: Stats,
+    /// Pass B v2: the rows and the expansions on the card (None: every slot is the renderer's).
+    rows: Option<rows::Rows>,
     /// The bytes written since the last gather, by (buffer, offset): a hash of them
     /// (`XUMA_C9_EVIDENCE=1` only; cleared by `gather`).
     written: Option<Mutex<std::collections::HashMap<(u8, u64), (u64, u64)>>>,
@@ -209,61 +278,105 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     umem::lockwait::lock(m).unwrap_or_else(|e| e.into_inner())
 }
 
+/// A compute pipeline of the store from SPIR-V `code`, with `push` bytes of push constants.
+pub(super) fn compute_pipeline(dev: &ash::Device, code: &[u8], push: u32) -> Result<(vk::Pipeline, vk::PipelineLayout), String> {
+    let code: Vec<u32> = code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let e = |x: vk::Result| format!("vulkan: {x}");
+    // SAFETY: plain object creation on the live device; the create infos outlive the calls.
+    unsafe {
+        let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(push)];
+        let layout = dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(e)?;
+        let m = match dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) {
+            Ok(m) => m,
+            Err(x) => {
+                dev.destroy_pipeline_layout(layout, None);
+                return Err(e(x));
+            }
+        };
+        let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(layout);
+        let made = dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, x)| e(x));
+        dev.destroy_shader_module(m, None);
+        match made {
+            Ok(p) => Ok((p[0], layout)),
+            Err(x) => {
+                dev.destroy_pipeline_layout(layout, None);
+                Err(x)
+            }
+        }
+    }
+}
+
 impl Store {
     /// A store for the three buffers `bufs` (their sizes whole blocks), empty: `load` gives it
-    /// what the device's buffers hold.
-    pub(crate) fn new(d: &crate::dev::Dev, bufs: [&crate::dev::Buf; 3]) -> Result<Store, String> {
+    /// what the device's buffers hold. `expand`: with the rows and the expansions on the card
+    /// (pass B v2), for the descriptor layout it names.
+    pub(crate) fn new(d: &crate::dev::Dev, bufs: [&crate::dev::Buf; 3], expand: Option<rows::Setup>) -> Result<Store, String> {
         if let Some(b) = bufs.iter().find(|b| b.size % BLOCK != 0 || b.size / BLOCK >= 1 << 30) {
             return Err(format!("a descriptor buffer of {} bytes is not a whole number of {BLOCK}-byte blocks below 2^30", b.size));
         }
-        let shadow = [Shadow::new(bufs[0].size)?, Shadow::new(bufs[1].size)?, Shadow::new(bufs[2].size)?];
-        let bits = [Bits::new(bufs[0].size / BLOCK), Bits::new(bufs[1].size / BLOCK), Bits::new(bufs[2].size / BLOCK)];
-        let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/slotupdate.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let (pipeline, layout) = compute_pipeline(&d.dev, include_bytes!(concat!(env!("OUT_DIR"), "/slotupdate.spv")), 44)?;
+        let undo = |x: String| {
+            // SAFETY: made just above, used by nothing yet.
+            unsafe {
+                d.dev.destroy_pipeline(pipeline, None);
+                d.dev.destroy_pipeline_layout(layout, None);
+            }
+            x
+        };
+        let rows = match expand {
+            Some(setup) => Some(rows::Rows::new(d, setup, [bufs[0].addr, bufs[2].addr]).map_err(undo)?),
+            None => None,
+        };
+        let free_rows = |x: String| {
+            if let Some(r) = &rows {
+                r.destroy(&d.dev);
+            }
+            undo(x)
+        };
+        let sizes = [bufs[0].size, bufs[1].size, bufs[2].size, rows.as_ref().map_or(0, |r| r.info_bytes())];
+        let mut shadow = Vec::with_capacity(BUFS);
+        for s in sizes {
+            shadow.push(Shadow::new(s).map_err(free_rows)?);
+        }
+        let Ok(shadow) = <[Shadow; BUFS]>::try_from(shadow) else { unreachable!("one shadow a buffer") };
+        let bits = sizes.map(|s| Bits::new(s / BLOCK));
+        let masks = sizes.map(|s| (0..s / BLOCK).map(|_| AtomicU8::new(0)).collect::<Box<[AtomicU8]>>());
         let e = |x: vk::Result| format!("vulkan: {x}");
         // SAFETY: plain object creation on the live device; the create infos outlive the calls.
         unsafe {
-            let pr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(36)];
-            let layout = d.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pr), None).map_err(e)?;
-            let m = d.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(e)?;
-            let ci = vk::ComputePipelineCreateInfo::default().stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main")).layout(layout);
-            let made = d.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, x)| e(x));
-            d.dev.destroy_shader_module(m, None);
-            let pipeline = match made {
-                Ok(p) => p[0],
+            let pool = d.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(d.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|x| free_rows(e(x)))?;
+            // The chunks' memory type, from a probe buffer's requirements.
+            let probe = match d.dev.create_buffer(&chunk_info(), None) {
+                Ok(p) => p,
                 Err(x) => {
-                    d.dev.destroy_pipeline_layout(layout, None);
-                    return Err(x);
+                    d.dev.destroy_command_pool(pool, None);
+                    return Err(free_rows(e(x)));
                 }
             };
-            let undo = |x: String| {
-                d.dev.destroy_pipeline(pipeline, None);
-                d.dev.destroy_pipeline_layout(layout, None);
-                x
-            };
-            let pool = d.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(d.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|x| undo(e(x)))?;
-            // The chunks' memory type, from a probe buffer's requirements.
-            let probe = d.dev.create_buffer(&chunk_info(), None).map_err(|x| undo(e(x)))?;
             let bits_ok = d.dev.get_buffer_memory_requirements(probe).memory_type_bits;
             d.dev.destroy_buffer(probe, None);
             let Some(ty) = d.find_mem(bits_ok, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) else {
                 d.dev.destroy_command_pool(pool, None);
-                return Err(undo("no host-visible memory type for the slot updates' staging".into()));
+                return Err(free_rows("no host-visible memory type for the slot updates' staging".into()));
             };
             // The first chunk now: not inside the first submission's gather.
             let Some(first) = Chunk::new(&d.dev, ty) else {
                 d.dev.destroy_command_pool(pool, None);
-                return Err(undo("no memory for the slot updates' staging".into()));
+                return Err(free_rows("no memory for the slot updates' staging".into()));
             };
+            let prof = prof_on().then(|| Prof::new(d)).flatten();
             Ok(Store {
                 dev: d.dev.clone(),
                 shadow,
                 bits,
-                gpu: [bufs[0].addr, bufs[1].addr, bufs[2].addr],
+                masks,
+                gpu: [bufs[0].addr, bufs[1].addr, bufs[2].addr, rows.as_ref().map_or(0, |r| r.info_addr())],
                 pipeline,
                 layout,
                 stage: Mutex::new(Stage { chunks: vec![first], cur: 0, done: 0, ty }),
-                cbs: Mutex::new(Cbs { pool, free: vec![], used: vec![] }),
+                cbs: Mutex::new(Cbs { pool, free: vec![], used: vec![], prof }),
                 stats: Stats::default(),
+                rows,
                 written: crate::c9ev::on().then(|| Mutex::new(std::collections::HashMap::new())),
                 exec: AtomicU64::new(0),
             })
@@ -284,7 +397,25 @@ impl Store {
         }
     }
 
-    /// `bytes` at `off` of buffer `sel`: into the store, its blocks dirty. They reach the device's
+    /// The words of `[off, end)` in buffer `sel` are dirty: their blocks' bits and masks.
+    #[inline]
+    fn dirty(&self, sel: usize, off: u64, end: u64) {
+        let (bits, masks) = (&self.bits[sel], &self.masks[sel]);
+        let (first, last) = (off / BLOCK, (end - 1) / BLOCK);
+        for b in first..=last {
+            // The block's words the write covers: from word `lo` to word `hi` of it.
+            let lo = if b == first { (off % BLOCK) / 4 } else { 0 };
+            let hi = if b == last { ((end - 1) % BLOCK) / 4 } else { 7 };
+            let m = word_mask(lo, hi);
+            let have = &masks[b as usize];
+            if have.load(Relaxed) & m != m {
+                have.fetch_or(m, Relaxed);
+            }
+            bits.set(b);
+        }
+    }
+
+    /// `bytes` at `off` of buffer `sel`: into the store, its words dirty. They reach the device's
     /// buffer with the next submission's slot update.
     #[inline]
     pub(crate) fn write(&self, sel: u8, off: u64, bytes: &[u8]) {
@@ -323,13 +454,10 @@ impl Store {
         }
         // SAFETY: inside the shadow; writers write disjoint bytes and no gather runs (the module's text).
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), s.ptr.add(off as usize), bytes.len()) };
-        let bits = &self.bits[sel as usize];
-        let (first, last) = (off / BLOCK, (end as u64 - 1) / BLOCK);
-        bits.set(first);
-        if last != first {
-            for b in first + 1..=last {
-                bits.set(b);
-            }
+        self.dirty(sel as usize, off, end as u64);
+        // A write of a row: the slots the card expanded from it follow (`rows.rs`).
+        if let Some(r) = &self.rows {
+            r.wrote(self, sel, off);
         }
     }
 
@@ -343,73 +471,144 @@ impl Store {
         unsafe { std::ptr::read_volatile(s.ptr.add(index as usize * 4).cast::<u32>()) }
     }
 
-    /// The slot update of the submission with serial `serial`: every block changed since the last
-    /// gather goes to staging (clean afterwards). The pieces, in the order to apply them (they
-    /// name disjoint blocks). Empty: nothing changed.
+    /// Word `index` of buffer `sel` becomes `v` (dirty when that changes it).
+    pub(super) fn set_word(&self, sel: u8, index: u64, v: u32) {
+        let s = &self.shadow[sel as usize];
+        if (index as usize + 1) * 4 > s.len {
+            umem::loud::invariant("descriptor write past its buffer (not written)", || format!("vkback: buffer {sel} word {index} of {:#x} bytes", s.len));
+            return;
+        }
+        // SAFETY: inside the shadow; a word has one writer at a time (the module's text).
+        unsafe {
+            let p = s.ptr.add(index as usize * 4).cast::<u32>();
+            if p.read() == v {
+                return;
+            }
+            p.write(v);
+        }
+        self.dirty(sel as usize, index * 4, index * 4 + 4);
+    }
+
+    /// Pass B v2: whether the card expands slots (`rows.rs`).
+    pub(crate) fn expands(&self) -> bool {
+        self.rows.is_some()
+    }
+
+    /// Pass B v2: title slot `slot` comes to hold `rec` (`rows::OP_*`) with the next slot
+    /// update's expansions; the latest record of a slot wins.
+    #[inline]
+    pub(crate) fn expand(&self, slot: u32, rec: [u32; 4]) {
+        match &self.rows {
+            Some(r) => r.pend(slot, rec),
+            None => {
+                umem::loud::invariant("slot expansion without the rows (record not applied)", || format!("vkback: slot {slot} {rec:x?}"));
+            }
+        }
+    }
+
+    /// Pass B v2: a change of row `entry`'s state (`rows::RowOp`).
+    pub(crate) fn row(&self, entry: u32, op: rows::RowOp) {
+        match &self.rows {
+            Some(r) => r.row(self, entry, op),
+            None => {
+                umem::loud::invariant("slot expansion without the rows (row not changed)", || format!("vkback: entry {entry} {op:?}"));
+            }
+        }
+    }
+
+    /// Pass B v2: what the store and the card counted (`rows::Counts`); None without the rows.
+    pub(crate) fn expand_counts(&self) -> Option<rows::Counts> {
+        self.rows.as_ref().map(|r| r.counts())
+    }
+
+    /// The staging pieces for `total` records of `record` bytes read by the submission of
+    /// `serial`: (where, device address, records). None: no staging memory.
+    fn pieces(&self, total: u64, record: u64, serial: u64) -> Option<Vec<(*mut u32, u64, u32)>> {
+        let mut out = Vec::with_capacity(1);
+        let mut stage = lock(&self.stage);
+        let mut left = total;
+        while left > 0 {
+            let (ptr, addr, count) = stage.take(&self.dev, left, serial, record)?;
+            out.push((ptr.cast(), addr, count));
+            left -= u64::from(count);
+        }
+        Some(out)
+    }
+
+    /// The slot update of the submission with serial `serial`: every word changed since the last
+    /// gather goes to staging (clean afterwards), with the expansions pending and, when a row
+    /// changed, the sweep. The pieces, in the order to apply them. Empty: nothing changed.
     pub(crate) fn gather(&self, serial: u64) -> Vec<Update> {
         let t0 = std::time::Instant::now();
         if let Some(w) = &self.written {
             lock(w).clear();
         }
-        let mut dirty: [Vec<(u32, u64)>; 3] = Default::default();
+        // The rows first: what a row's change owes is written into the row table's copy.
+        let plan = self.rows.as_ref().map(|r| r.begin(self));
+        let mut dirty: [Vec<(u32, u64)>; BUFS] = Default::default();
         let mut total = 0u64;
         for (sel, d) in dirty.iter_mut().enumerate() {
             self.bits[sel].take(d);
             total += d.iter().map(|&(_, b)| u64::from(b.count_ones())).sum::<u64>();
         }
-        if total == 0 {
+        let expansions = plan.as_ref().map_or(0, |p| p.slots.len() as u64);
+        let checks = plan.as_ref().map_or(0, |p| p.checks.len() as u64);
+        let sweep = plan.as_ref().is_some_and(|p| p.sweep);
+        if total == 0 && expansions == 0 && !sweep {
             return vec![];
         }
-        // The staging pieces first (all of them, or the blocks stay dirty), then the records.
-        let mut pieces: Vec<(*mut u32, u64, u32)> = Vec::with_capacity(1);
-        {
-            let mut stage = lock(&self.stage);
-            let mut left = total;
-            while left > 0 {
-                let Some((ptr, addr, count)) = stage.take(&self.dev, left, serial) else {
-                    // No staging memory: every block stays dirty for the next update, said aloud.
-                    drop(stage);
-                    crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreNoStaging, 1);
-                    umem::loud::invariant("slot update: no staging memory (blocks left for the next submission)", || format!("vkback: {total} blocks, serial {serial}"));
-                    for (sel, d) in dirty.iter().enumerate() {
-                        for &(wi, mut bits) in d {
-                            while bits != 0 {
-                                self.bits[sel].set(u64::from(wi) * 64 + u64::from(bits.trailing_zeros()));
-                                bits &= bits - 1;
-                            }
-                        }
-                    }
-                    return vec![];
-                };
-                pieces.push((ptr.cast(), addr, count));
-                left -= u64::from(count);
+        // The staging pieces first (all of them, or everything stays dirty), then the records.
+        let check_record = self.rows.as_ref().map_or(4, |r| r.check_record());
+        let staged = (|| Some((self.pieces(total, RECORD, serial)?, self.pieces(expansions, rows::RECORD, serial)?, self.pieces(checks, check_record, serial)?)))();
+        let Some((copies, expand, check)) = staged else {
+            // No staging memory: everything stays dirty for the next update, said aloud.
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreNoStaging, 1);
+            umem::loud::invariant("slot update: no staging memory (blocks left for the next submission)", || format!("vkback: {total} blocks, {expansions} expansions, serial {serial}"));
+            for (sel, d) in dirty.iter().enumerate() {
+                for block in indices(d) {
+                    self.bits[sel].set(block);
+                }
             }
-        }
-        let mut next = pieces.iter();
+            if let (Some(r), Some(p)) = (&self.rows, plan) {
+                r.put_back(p);
+            }
+            return vec![];
+        };
+        let mut next = copies.iter();
         let (mut at, mut room) = (std::ptr::null_mut::<u32>(), 0u32);
         for (sel, d) in dirty.iter().enumerate() {
             let s = &self.shadow[sel];
-            for &(wi, mut bits) in d {
-                while bits != 0 {
-                    let block = u64::from(wi) * 64 + u64::from(bits.trailing_zeros());
-                    bits &= bits - 1;
-                    if room == 0 {
-                        let &(ptr, _, count) = next.next().expect("pieces for every dirty block");
-                        (at, room) = (ptr, count);
-                    }
-                    // SAFETY: `at` has room for one record (`Stage::take`); the block is inside the
-                    // shadow (bits exist only for blocks of the buffer); staging pieces are not
-                    // read by the GPU before this submission.
-                    unsafe {
-                        at.write_unaligned((sel as u32) << 30 | block as u32);
-                        std::ptr::copy_nonoverlapping(s.ptr.add((block * BLOCK) as usize), at.add(1).cast::<u8>(), BLOCK as usize);
-                        at = at.add(RECORD_WORDS);
-                    }
-                    room -= 1;
+            for block in indices(d) {
+                if room == 0 {
+                    let &(ptr, _, count) = next.next().expect("pieces for every dirty block");
+                    (at, room) = (ptr, count);
                 }
+                let mask = self.masks[sel][block as usize].swap(0, Relaxed);
+                // SAFETY: `at` has room for one record (`Stage::take`); the block is inside the
+                // shadow (bits exist only for blocks of the buffer); staging pieces are not
+                // read by the GPU before this submission.
+                unsafe {
+                    at.write_unaligned((sel as u32) << 30 | block as u32);
+                    at.add(1).write_unaligned(u32::from(mask));
+                    std::ptr::copy_nonoverlapping(s.ptr.add((block * BLOCK) as usize), at.add(2).cast::<u8>(), BLOCK as usize);
+                    at = at.add(RECORD_WORDS);
+                }
+                room -= 1;
             }
         }
-        let out: Vec<Update> = pieces.iter().map(|&(_, addr, count)| Update { addr, count }).collect();
+        let mut out: Vec<Update> = copies.iter().map(|&(_, addr, count)| Update { addr, count, epoch: 0, kind: COPY, first: false }).collect();
+        if let (Some(r), Some(p)) = (&self.rows, plan) {
+            r.stage(self, &p, &expand, &check);
+            let epoch = p.epoch;
+            out.extend(expand.iter().map(|&(_, addr, count)| Update { addr, count, epoch, kind: EXPAND, first: false }));
+            if p.sweep {
+                out.push(Update { addr: 0, count: r.heap_slots(), epoch, kind: SWEEP, first: false });
+            }
+            out.extend(check.iter().map(|&(_, addr, count)| Update { addr, count, epoch, kind: CHECK, first: false }));
+        }
+        if let Some(u) = out.first_mut() {
+            u.first = true;
+        }
         self.note_gather(&out, total, t0);
         out
     }
@@ -431,8 +630,9 @@ impl Store {
             return None;
         }
         let mut cbs = lock(&self.cbs);
+        let cbs = &mut *cbs;
         // SAFETY: the pool and its command buffers are used under the lock only; the buffers the
-        // dispatch names live as long as the store.
+        // dispatches name live as long as the store.
         unsafe {
             let cb = match cbs.free.pop() {
                 Some(cb) => cb,
@@ -458,16 +658,48 @@ impl Store {
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
             self.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-            self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            let mut pc = [0u8; 36];
+            // A pass reads what the pass before it wrote (the rows, the slots).
+            let between = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+            let mut pc = [0u8; 44];
             for (i, a) in self.gpu.iter().enumerate() {
                 pc[8 + i * 8..16 + i * 8].copy_from_slice(&a.to_le_bytes());
             }
+            // The passes' times (`VKB_SLOT_PROF`): a timestamp before the first pass and after each.
+            let passes = 1 + updates.windows(2).filter(|w| w[1].first || w[1].kind != w[0].kind).count() as u32;
+            let mut prof = cbs.prof.as_mut().and_then(|p| p.begin(&self.dev, cb, passes).map(|q| (p, q, Vec::with_capacity(passes as usize))));
+            let mut pass: Option<u8> = None;
             for u in updates {
-                pc[..8].copy_from_slice(&u.addr.to_le_bytes());
-                pc[32..].copy_from_slice(&u.count.to_le_bytes());
-                self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-                self.dev.cmd_dispatch(cb, u.count.div_ceil(64), 1, 1);
+                if let Some(k) = pass.filter(|&k| u.first || k != u.kind) {
+                    if let Some((p, q, kinds)) = prof.as_mut() {
+                        kinds.push(k);
+                        p.stamp(&self.dev, cb, *q + kinds.len() as u32);
+                    }
+                    self.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&between));
+                    pass = None;
+                }
+                if u.kind == COPY {
+                    if pass.is_none() {
+                        self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+                    }
+                    pc[..8].copy_from_slice(&u.addr.to_le_bytes());
+                    pc[40..].copy_from_slice(&u.count.to_le_bytes());
+                    self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                    self.dev.cmd_dispatch(cb, u.count.div_ceil(64), 1, 1);
+                } else if let Some(r) = &self.rows {
+                    r.dispatch(&self.dev, cb, u.kind, u.addr, u.count, u.epoch, pass.is_none());
+                } else {
+                    umem::loud::invariant("slot update: an expansion pass without the rows (left out)", || format!("vkback: kind {}, serial {serial}", u.kind));
+                }
+                pass = Some(u.kind);
+            }
+            if let (Some((p, q, mut kinds)), Some(k)) = (prof, pass) {
+                kinds.push(k);
+                p.stamp(&self.dev, cb, q + kinds.len() as u32);
+                p.open.push((serial, q, kinds));
             }
             // The submission's own work reads the blocks as written.
             let after = [vk::MemoryBarrier2::default()
@@ -488,18 +720,26 @@ impl Store {
     }
 
     /// The timeline passed `done`: the staging and the command buffers of the submissions up to
-    /// it are free again.
+    /// it are free again; what the card counted in them is judged (rule 32, `rows.rs`).
     pub(crate) fn retire(&self, done: u64) {
         lock(&self.stage).done = done;
-        let mut cbs = lock(&self.cbs);
-        let cbs = &mut *cbs;
-        let mut i = 0;
-        while i < cbs.used.len() {
-            if cbs.used[i].0 <= done {
-                cbs.free.push(cbs.used.swap_remove(i).1);
-            } else {
-                i += 1;
+        {
+            let mut cbs = lock(&self.cbs);
+            let cbs = &mut *cbs;
+            let mut i = 0;
+            while i < cbs.used.len() {
+                if cbs.used[i].0 <= done {
+                    cbs.free.push(cbs.used.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
             }
+            if let Some(p) = cbs.prof.as_mut() {
+                p.collect(&self.dev, done);
+            }
+        }
+        if let Some(r) = &self.rows {
+            r.judge();
         }
     }
 
@@ -518,7 +758,7 @@ impl Store {
     pub(crate) fn report(&self) -> String {
         let (chunks, shadow) = (lock(&self.stage).chunks.len() as u64, self.shadow.iter().map(|s| s.len as u64).sum::<u64>());
         let (updates, blocks) = (self.stats.updates.load(Relaxed), self.stats.blocks.load(Relaxed));
-        format!(
+        let mut line = format!(
             "slot updates {updates} ({blocks} blocks of {BLOCK} bytes, {} per update, largest {}, {} pieces; gathered in {:.1} ms, {} ns a block; staging {} MiB in {chunks} chunks; store {} MiB of host memory, {} MiB not zeros at the load)",
             if updates == 0 { 0 } else { blocks / updates },
             self.stats.largest.load(Relaxed),
@@ -528,7 +768,21 @@ impl Store {
             chunks * CHUNK >> 20,
             shadow >> 20,
             self.stats.loaded.load(Relaxed) >> 20
-        )
+        );
+        if let Some(r) = &self.rows {
+            line.push_str(&format!("; {}", r.report()));
+        }
+        if let Some(p) = &lock(&self.cbs).prof {
+            let ms = |k: u8| format!("{:.2} ms in {}", p.sums[k as usize].0 / 1e6, p.sums[k as usize].1);
+            line.push_str(&format!("; GPU time of the passes (serialised by their timestamps): copies {}, expansions {}, sweeps {}, checks {}", ms(COPY), ms(EXPAND), ms(SWEEP), ms(CHECK)));
+        }
+        line
+    }
+
+    /// The GPU time of the passes since the last call (`VKB_SLOT_PROF=1`), per kind of pass
+    /// (copies, expansions, sweeps, checks): (nanoseconds, passes). None: not measured.
+    pub(crate) fn pass_times(&self) -> Option<[(f64, u64); 4]> {
+        lock(&self.cbs).prof.as_mut().map(|p| std::mem::take(&mut p.taken))
     }
 
     /// Frees the store's device objects (the GPU is idle, no thread uses the store any more).
@@ -541,9 +795,86 @@ impl Store {
                 self.dev.destroy_buffer(c.buf, None);
                 umem::budget::free_memory(&self.dev, c.mem);
             }
+            if let Some(p) = &cbs.prof {
+                self.dev.destroy_query_pool(p.pool, None);
+            }
             self.dev.destroy_command_pool(cbs.pool, None);
             self.dev.destroy_pipeline(self.pipeline, None);
             self.dev.destroy_pipeline_layout(self.layout, None);
+        }
+        if let Some(r) = &self.rows {
+            r.destroy(&self.dev);
+        }
+    }
+}
+
+/// The mask of a block's words `lo..=hi` (one bit a word).
+#[inline]
+fn word_mask(lo: u64, hi: u64) -> u8 {
+    ((0xffu32 >> (7 - hi)) & (0xffu32 << lo)) as u8
+}
+
+/// `VKB_SLOT_PROF=1`: the GPU time of the slot update's passes, in the store's stats line and
+/// the profile. Off by default: its timestamps wait for the work before them.
+fn prof_on() -> bool {
+    std::env::var("VKB_SLOT_PROF").is_ok_and(|v| v == "1")
+}
+
+impl Prof {
+    fn new(d: &crate::dev::Dev) -> Option<Prof> {
+        // SAFETY: plain object creation and a host reset on the live device.
+        unsafe {
+            let pool = d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_QUERIES), None).ok()?;
+            d.dev.reset_query_pool(pool, 0, PROF_QUERIES);
+            let period = f64::from(d.instance.get_physical_device_properties(d.phys).limits.timestamp_period);
+            Some(Prof { pool, period, next: 0, open: vec![], sums: [(0.0, 0); 4], taken: [(0.0, 0); 4] })
+        }
+    }
+
+    /// Room for an update of `passes` passes: its first query, stamped. None: the ring holds
+    /// updates not read yet where this one would go (it is not measured).
+    fn begin(&mut self, dev: &ash::Device, cb: vk::CommandBuffer, passes: u32) -> Option<u32> {
+        let need = passes + 1;
+        if need > PROF_QUERIES {
+            return None;
+        }
+        let from = if self.next + need > PROF_QUERIES { 0 } else { self.next };
+        if self.open.iter().any(|o| o.1 < from + need && from < o.1 + o.2.len() as u32 + 1) {
+            return None;
+        }
+        self.next = from + need;
+        self.stamp(dev, cb, from);
+        Some(from)
+    }
+
+    fn stamp(&self, dev: &ash::Device, cb: vk::CommandBuffer, query: u32) {
+        // SAFETY: `query` is inside the pool and reset (`new`, `collect`).
+        unsafe { dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, query) };
+    }
+
+    /// Reads the updates of the submissions up to `done` and frees their queries.
+    fn collect(&mut self, dev: &ash::Device, done: u64) {
+        let mut i = 0;
+        while i < self.open.len() {
+            if self.open[i].0 > done {
+                i += 1;
+                continue;
+            }
+            let (_, q, kinds) = self.open.swap_remove(i);
+            let mut r = vec![0u64; kinds.len() + 1];
+            // SAFETY: the queries were written by a submission that completed.
+            unsafe {
+                if dev.get_query_pool_results(self.pool, q, &mut r, vk::QueryResultFlags::TYPE_64).is_ok() {
+                    for (k, w) in kinds.iter().zip(r.windows(2)) {
+                        let ns = w[1].saturating_sub(w[0]) as f64 * self.period;
+                        for sums in [&mut self.sums, &mut self.taken] {
+                            sums[*k as usize].0 += ns;
+                            sums[*k as usize].1 += 1;
+                        }
+                    }
+                }
+                dev.reset_query_pool(self.pool, q, r.len() as u32);
+            }
         }
     }
 }
@@ -553,12 +884,12 @@ fn chunk_info() -> vk::BufferCreateInfo<'static> {
 }
 
 impl Stage {
-    /// Room for up to `want` records read by the submission of `serial`: (where, its device
-    /// address, records). A chunk whose every piece the GPU is past is used again; else a new
-    /// chunk is made. None: no memory for a new chunk.
-    fn take(&mut self, dev: &ash::Device, want: u64, serial: u64) -> Option<(*mut u8, u64, u32)> {
+    /// Room for up to `want` records of `record` bytes read by the submission of `serial`:
+    /// (where, its device address, records). A chunk whose every piece the GPU is past is used
+    /// again; else a new chunk is made. None: no memory for a new chunk.
+    fn take(&mut self, dev: &ash::Device, want: u64, serial: u64, record: u64) -> Option<(*mut u8, u64, u32)> {
         let done = self.done;
-        let fits = |c: &Chunk| c.head + RECORD <= CHUNK;
+        let fits = |c: &Chunk| c.head + record <= CHUNK;
         if !self.chunks.get(self.cur).is_some_and(fits) {
             match self.chunks.iter().position(|c| c.last <= done) {
                 Some(i) => {
@@ -575,9 +906,9 @@ impl Stage {
             self.chunks[self.cur].head = 0;
         }
         let c = &mut self.chunks[self.cur];
-        let count = want.min((CHUNK - c.head) / RECORD);
+        let count = want.min((CHUNK - c.head) / record);
         let at = c.head;
-        c.head += count * RECORD;
+        c.head += count * record;
         c.last = serial;
         // SAFETY: inside the chunk's mapping.
         Some((unsafe { c.ptr.add(at as usize) }, c.addr + at, count as u32))

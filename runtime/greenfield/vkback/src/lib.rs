@@ -71,6 +71,7 @@ mod slotprobe;
 mod slotstore;
 pub mod slotstable;
 mod direct;
+pub mod expand;
 pub mod entryuse;
 pub use direct::*;
 mod skiplist;
@@ -532,6 +533,7 @@ pub struct VulkanBackend {
     flat_past: Option<dev::Buf>,
     /// The use marks of descriptors, taken once per present (entryuse.rs).
     pub(crate) entry_use: entryuse::EntryUse,
+    pub(crate) xp: expand::Xp,
     /// The present of the last take of the use marks (`entry_use_take`).
     pub(crate) entry_use_present: u64,
     /// Pass B item 2: per shape number of views of placed memory, whether it is a buffer view
@@ -994,6 +996,7 @@ impl VulkanBackend {
                 clamp_rep: None,
                 flat_past: None,
                 entry_use: Default::default(),
+                xp: Default::default(),
                 entry_use_present: 0,
                 shape_direct: Vec::new(),
                 mattrack: Default::default(),
@@ -3170,9 +3173,6 @@ impl Drop for VulkanBackend {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: Buf) {}
 
 /// boxon-gpu-vk `sampler::console`: the console's 27-word sampler description as the D3D12 13-word one.
 fn console_sampler(words: &[u32; 27]) -> [u32; 13] {

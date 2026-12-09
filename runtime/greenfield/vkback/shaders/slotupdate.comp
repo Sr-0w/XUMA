@@ -1,37 +1,34 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
-// A submission's slot update (vkback slotstore.rs, contract C4): the descriptor and stride-table
-// blocks the renderer changed since the submission before, written into the device's buffers at
-// this place of the queue. Work submitted earlier read the blocks as they were; this submission's
-// lists read them as they are now.
+// A submission's slot update, pass 1 of 3: the copies (vkback slotstore.rs, contract C4). The
+// descriptor, stride-table and row-table words the renderer changed since the submission before
+// are written into the device's buffers at this place of the queue. Work submitted earlier read
+// the words as they were; this submission's lists read them as they are now.
 //
-// A record is nine words: the destination (bits 30-31 the buffer: 0 resource descriptors,
-// 1 samplers, 2 the stride table; bits 0-29 the 32-byte block's number) and the block's eight
-// words. No two records of one update name the same block (the store keeps one bit per block), so
-// the invocations write disjoint memory.
+// A record is ten words: the destination (bits 30-31 the buffer: 0 resource descriptors,
+// 1 samplers, 2 the stride table, 3 the row table; bits 0-29 the 32-byte block's number), a mask
+// with one bit per 4-byte word of the block the renderer wrote, and the block's eight words. Only
+// the masked words are stored: the others may belong to a slot the card expanded itself
+// (slotexpand.comp), which the renderer's copy of the block does not hold. No two records of one
+// update name the same block (the store keeps one mask per block), so the invocations write
+// disjoint memory.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
-layout(push_constant) uniform P { Words src; Words dst0; Words dst1; Words dst2; uint count; } p;
+layout(push_constant) uniform P { Words src; Words dst0; Words dst1; Words dst2; Words dst3; uint count; } p;
 layout(local_size_x = 64) in;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.count) {
         return;
     }
-    uint at = i * 9u;
+    uint at = i * 10u;
     uint to = p.src.w[at];
+    uint mask = p.src.w[at + 1u];
     uint sel = to >> 30;
     uint block = (to & 0x3fffffffu) * 8u;
-    if (sel == 0u) {
-        for (uint k = 0u; k < 8u; k++) {
-            p.dst0.w[block + k] = p.src.w[at + 1u + k];
-        }
-    } else if (sel == 1u) {
-        for (uint k = 0u; k < 8u; k++) {
-            p.dst1.w[block + k] = p.src.w[at + 1u + k];
-        }
-    } else {
-        for (uint k = 0u; k < 8u; k++) {
-            p.dst2.w[block + k] = p.src.w[at + 1u + k];
+    Words dst = sel == 0u ? p.dst0 : sel == 1u ? p.dst1 : sel == 2u ? p.dst2 : p.dst3;
+    for (uint k = 0u; k < 8u; k++) {
+        if ((mask >> k & 1u) != 0u) {
+            dst.w[block + k] = p.src.w[at + 2u + k];
         }
     }
 }

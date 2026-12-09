@@ -729,3 +729,87 @@ Reading title memory stays an option once `XUMA_C9_EVIDENCE` shows that window i
   * `live: slot records: in-list compare`;
   * counts of expanded records by kind, of records sent to the CPU by class, of rows written, of slots re-expanded by the sweep, and of rows not ready (rule 32);
   * `gpuprof` for the three passes.
+
+## Pass B v2: what is built (2026-12-09, branch `xuma/pass-b-v2`, not run in the game)
+
+Steps A, B and D of the plan are built and tested on the card; step C's card half is built and tested, its routing is not; E-G are open (below). Off by default: `VKB_SLOT_EXPAND=1` turns it on. With the switch off the only change to the slot path is the store's copies, which now carry a mask of the words written (below).
+
+### How it works
+
+* **Rows** (`vkback/src/expand.rs`). A view-table entry's host descriptors are its row: host index `VIEWS_AT + e` in every binding, with its raw twins, stride word and view address. A row is written by today's slot write on the entry's virtual address, between `xp_row_begin` and `xp_row_end`. Everything that write does therefore holds for a row as for a slot: the image it shows, the budget's naming, retries, replicas, supersedes.
+* **Expansion** (`vkback/src/slotstore/rows.rs`, `shaders/slotexpand.comp`). A title slot that comes to hold the record of an entry whose row is ready gets one expansion record (slot, entry, generation) instead of a translation. The slot update's second pass copies the row's parts to the slot on the card.
+* **The parts mask.** A view's write touches some bindings only. The store notes which parts of a row were written since its last reset; the expansion copies those parts, the stride word and the view address. That is byte for byte what the renderer's write of the same record into that slot stores.
+* **The sweep** (`shaders/slotsweep.comp`). The card keeps, per title slot, the entry and generation it was expanded from. Every write of a row, by anything, marks the row changed in the store. The update that carries the change runs the sweep: the row's slots are expanded again, or nulled when the row is another generation's or not ready. So an image a row stops showing is shown by no slot behind that place of the queue (C4), and nothing in the renderer needs to know which slots a row has.
+* **The store** (`vkback/src/slotstore.rs`). A slot update is up to three passes, each behind a barrier: copies, expansions, sweep (and the check). The copies carry one mask bit per 4-byte word, so a block copy never writes a neighbour the card expanded. Pending records are one a slot, the latest wins. Records and row changes travel as descriptor jobs (`Job::Expand`, `Job::Row`) in the renderer's one stream, so they are gathered with the slot scope they belong to (C9.4) and keep their order with the renderer's own writes of the same slot.
+
+### Routing (never a silent fallback)
+
+A record of a view-table entry (kind 0) read at a title slot that missed live's slot cache is routed by `Live::xp_try` (`live/slots.rs`):
+
+| Case | What happens | Counted as |
+|---|---|---|
+| The row is ready | One expansion record | `slot records: expanded on the card: entry rows` |
+| The row is not made for this generation | The row is written now (the entry's virtual slot, the ordinary slot write), then the record is expanded | `slot records: rows written` |
+| The row is ready but no slot uses it (below) | It names its image again without a write, if the image is the same one; else it is written again | `rows naming their image again, no write` |
+| The row has a read hook (depth twin, exact copy, write-back), or shows no view (null, a failure to retry, a twin's or an alias's image) | The renderer's slot write | `to the CPU: the row needs the renderer at reads or shows no view` |
+| The entry is a sampler, a ray-tracing structure's view, or has no description | The renderer's slot write | `to the CPU: the entry is no view the card expands` |
+| The record is stale or names no entry | The renderer's path; an expanded slot is nulled on the card by one record (step D) | `to the CPU: a stale or unknown entry`, `expanded on the card: nulls` |
+| Records of other kinds (constant views named whole, placed views), samplers, slots off the title's heap, slots nulled by a supersede | The renderer's slot write, as before | the slot kinds' labels, unchanged |
+
+A record never reaches the card unless the renderer made its row ready. If one does, the card writes null and counts it; the count is read back when the submission completed and is a rule-32 error (`Rows::judge`).
+
+### What the renderer still keeps per slot, and what it no longer does
+
+* **Kept:** the slot cache's compare (a record that did not change costs what it cost), the C9.4 scope check (one fingerprint per expansion), and two words per title slot: the entry it was expanded from and that entry's generation.
+* **Naming by row** (the plan's step G, with the counts on the CPU for now). The rule stays "an image is named while a slot shows it". Each row counts the slots expanded from it. A row whose last slot went stops naming and showing its image at the next present; its descriptors stay. A record that names it again takes the naming back if the image is still the same one (handle and epoch), else the row is written again. So the budget evicts the image of a row no slot uses exactly as it evicts one no slot shows, and an evicted image's row is never expanded from.
+* **A slot the renderer writes itself** after the card expanded it is released first, in stream order. The release is made in `slot_scope_check`, the one place every descriptor write passes (`write_aligned_buf_aside`, which collects its job itself, calls it too).
+* **A row that gets a read hook** while slots are expanded from it (a twin made for its depth texture): its slots leave live's cache, so their next read writes them through the renderer, with the hook.
+* **Gone for an expanded record:** the view-table lookup, the image and view lookups, the descriptor bytes, the descriptor job and its shard, the store write of each binding, the gather of its blocks, `show_image` and `slot_set` per slot.
+
+### Deviations from the plan, and why
+
+1. **Pass order: copies, expansions, sweep** (the plan: copies, sweep, expansions). A slot the renderer writes itself must be released before the sweep, or the sweep would write the row over the renderer's bytes; the release is an expansion record. The sweep skips the slots the same update expanded (an update number per slot), so nothing is written twice.
+2. **Naming by row is in step B, with CPU counts.** Without it a row would pin its image for as long as the entry lives and the budget could evict nothing. The card's counts (the plan's G) are needed only when the CPU stops seeing each record (F).
+3. **`VKB_EXPAND_CHECK=N` compares on the card.** One expansion in N gets a check record: the bytes the renderer's write stores for that record (the row's parts, from the store). A fourth pass (`shaders/slotcheck.comp`) compares them with the slot after the update's passes and counts differences; the count is read back and is a rule-32 error. Running the renderer's slot write itself for the comparison would change the renderer's state (naming, hooks) and the slot.
+4. **A slot's last writer in an update wins whole.** An expansion followed, in the same slot update, by a write of the renderer to the same slot is not applied. The bindings that write does not cover then hold what they held before the update, where the renderer's path left the dropped record's bytes. Both are leftovers of a view the slot no longer shows.
+5. **Slots of a freed entry read null from the next slot update.** The renderer's path left such a slot showing the freed view until the title rewrote it (the image was kept for it). On the card it is nulled by the sweep when the entry's generation changes, as a stale record reads when the renderer resolves it.
+6. **The labels.** `live: slot records: route scan (index slots)` and `in-list compare` are steps F's: in step B the routing is inside the slot loop, not a pass of its own. Its time is the sampled label `live:   slot kind: expanded on the card, or a row written`.
+7. **GPU time of the passes: `VKB_SLOT_PROF=1`,** by timestamps of the store's own (the profile's labels `gpu: slot update: ...` and the store's stats line), not through `gpuprof`'s marks: the update is recorded by the submission thread, outside the lists.
+8. **The expansion is refused, said in the log at start,** with `BOXON_DIRECT_DESC=1`, the material tracker (`XUMA_MATTRACK`, `XUMA_TEXPRESENCE`) or a shader or bind watch: they read what a slot shows from the renderer's per-slot state.
+
+### Tests (on the card, RX 7800 XT)
+
+| Test | What it shows |
+|---|---|
+| `slotstore::rows::tests::the_card_expands_records_as_the_cpu_writes_them` | Step A. Two stores on the device, one with rows driven by records, one written as the renderer writes slots, by one random stream of 6,000 operations: rows made, rewritten, touched, freed; slots expanded (also from rows not ready and stale generations), written by the renderer after an expansion, nulled; several operations a slot between updates; neighbours in one block. After every update the title's slots are byte-equal in every binding, raw twin, stride and view address. The card's count of rows not ready equals the model's; every ready expansion passes the check. |
+| `the_check_counts_an_expanded_slot_that_differs_from_the_renderers_bytes` | The check sees a row changed behind the store. |
+| `the_card_builds_the_buffer_views_a_record_names_whole` | Step C's card half: 300 buffer records (constant, shader, unordered) give the driver's own descriptors in the bindings the buffer job writes. |
+| `memory_contracts::b2_an_expanded_slot_shows_its_entrys_texture_at_its_place_in_the_queue` | Step B on the renderer's entry points: a list op samples through expanded slots; a slot the renderer writes over an expansion; a batch in flight reads the slot as it was (C4); every expansion checked. |
+| `b2_a_row_that_changes_takes_its_slots_along` | The sweep: a row written again shows in its slots with no record; a freed entry's slots read null. |
+| `b2_a_slot_expanded_inside_an_execute_shows_each_op_its_content_at_that_op` | C9.4: an expansion inside a list opens a slot scope behind the ops recorded before it. |
+| `b2_rows_no_slot_uses_let_the_budget_evict_their_images` | Naming by row: the budget test (`p1_11`) with every slot expanded. |
+
+### Not built, and what each needs
+
+* **C, routing of buffer views named whole.** The card builds the descriptor (tested). The renderer's buffer job also decides things the card cannot: whether the memory is committed (else null), where its run ends (the cut), which of several windows holds the address (`umem::Memory::locate_span`: the device address is the window's base plus the offset, per window), and whether a card copy (a replica) holds a read-only view. Needed first: the windows' bases as a table on the card, and the evidence the plan asks for (under STRICT, `locate_span(a).device_address` against the table). Until then these records keep the buffer job.
+* **E, the slot ranges owned by the card.** The store's copy of an expanded slot is not the slot's content. Nothing reads it today for title slots; `opwatch` and the stride words `Store::word` serves must read the device's buffer before a store write there can be made an error.
+* **F, the index payload copied after a route scan.** Needs the PE side to send an Execute's index slots as one payload and the card's counts of slots per row (G); the per-record cost left on the CPU after step B (cache compare, two array writes, one job) is what F removes.
+* **G on the card.** The per-row slot counts kept by the expansion and read at completion, when F makes the CPU stop seeing records.
+* **Deletion** of the per-slot paths of entry records (`write_existing_texture_slot` at title slots, the entry cache `tex_entry_cache`, the dead parallel prepare) waits for the game A/B and the STRICT validation: validate, make default, delete.
+
+### Runs to make (main agent; each on the reference save, same profile)
+
+1. **A/B, frame time and CPU.** `VKB_SLOT_EXPAND=1` against the same build without it. Read: the host line (P, G, fps, P95/P99), `live: slot_reads at Execute (index slots)`, `live: slot_reads in lists`, `aside: descriptor bytes on the helper thread`, the new `live: slot records: ...` counts, the store's stats line (`expanded on the card: ...`). The first line `vkback live: slot expansion on` confirms the switch took.
+2. **STRICT validation.** `VKB_STRICT=1 VKB_SLOT_EXPAND=1 VKB_EXPAND_CHECK=16`: any expansion from a row not ready, or any expanded slot that differs from the renderer's bytes, aborts with its rule-32 line. Then the console | A | B sheets (`vmatch.py`).
+3. **GPU cost of the passes** (not a measurement run): `VKB_SLOT_EXPAND=1 VKB_SLOT_PROF=1`, labels `gpu: slot update: ...`.
+
+Expected: of the about 72,000 records translated a frame at the boat, those of view-table entries (texture views of resources, buffer views of resources, table constant views) leave the translation: the misses of kinds "texture view of a resource" (1.28 us each in vk266) and "buffer view of a resource". Constant views named whole and placed views (step C and the placed textures) stay. The gain is to be read in the two `slot_reads` labels and the helper's time, not assumed.
+
+### The boundary with texture streaming (lead, 2026-12-09; CONTRACTS.md C4 "Rows")
+
+The slot side (this pass) owns the store, the expansion, the routing, naming and eviction by row, and what a slot holds or reads null. The texture lifecycle (notice, creation, fills, replacement and invalidation in stream order, deferred destruction) is the streaming work's. What the rows consume of it today, all through the ordinary slot write of the row:
+* whether the entry's view can be shown now (the write shows an image: `xp_built`), or not yet (the write's retry, which writes the row again through `xp_row`);
+* the image's identity (`images[id].image` and `Img::epoch`), to take a row's naming back without a write;
+* an invalidation: anything that writes the row's index again (a null, another image) is seen by the store, which marks the row changed; the sweep brings its slots along. The paths that null an image's slots and ask for a retry address a row by its virtual slot (`slot_addr`).
+
+Changed in the boundary's files by this branch: `slotwrite.rs` (`slot_addr`, `slot_in_arrays` and `rebuild_view_heaps` know the rows; `xp_built` after `show_image` in `write_slot` and `write_texture_slot_bytes`; `write_not_a_view_slot` nulls an expanded slot on the card; `write_aligned_buf_aside` releases an expanded slot), `placed.rs`, `imgmake.rs`, `srclife.rs` (`slot_addr` for the slots written again), `twin.rs` (a row whose texture gets a twin), `bufview.rs` (`xp_built`). Not touched: the placed path of `write_slot`, `fill.rs`, `refresh.rs`. Placed textures (kind 2 records) are not expanded: they keep the renderer's slot write, whatever the streaming work makes of it.

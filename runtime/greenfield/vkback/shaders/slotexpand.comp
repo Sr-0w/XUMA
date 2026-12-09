@@ -1,0 +1,100 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+// A submission's slot update, pass 2 of 3: the expansions (vkback slotstore.rs and
+// slotstore/rows.rs, docs/xuma/pass-b.md "Pass B v2"). Runs after the copies (pass 1), which
+// brought the rows and the row table up to date.
+//
+// A record is five words: the title slot, then what it comes to hold (`Rows::OP_*`):
+//   0 RELEASE  the renderer wrote the slot itself (pass 1): it follows no row any more;
+//   1 ENTRY    the record of view-table entry w1 at generation w2: the row's parts are copied
+//              (a row that is not ready or of another generation: null, counted, rule 32);
+//   2 NULL     a record that names no view: null in every binding;
+//   3 BUFFER   a buffer view named whole by its record: the descriptor is built here from the
+//              driver's template (bufdesc.glsl). Bits 4-5 of w0: 0 constant, 1 shader,
+//              2 unordered view; bits 8-23 the stride word; w1/w2 the title address; w3 the bytes.
+// No two records of one update name the same slot (the store keeps the latest per slot).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+#include "slotrows.glsl"
+#include "bufdesc.glsl"
+layout(push_constant) uniform P { Params q; Words recs; uint count; uint epoch; } p;
+layout(local_size_x = 64) in;
+
+// The descriptor types' places in the template table (src/slotstore/bufdesc.rs `TYPES`).
+const uint TY_STORAGE = 0u;
+const uint TY_UNIFORM = 1u;
+
+void put_buf(Params q, uint b, uint to, uint ty, uvec2 addr, uint range) {
+    uint n = q.dsz[b];
+    uint d = q.boff[b] + to * n;
+    for (uint k = 0u; k < n; k++) {
+        q.desc.w[d + k] = bufdesc_word(q.tab, ty, n, addr, range, k);
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) {
+        return;
+    }
+    Params q = p.q;
+    uint at = i * 5u;
+    uint slot = p.recs.w[at];
+    uint w0 = p.recs.w[at + 1u];
+    uint w1 = p.recs.w[at + 2u];
+    uint w2 = p.recs.w[at + 3u];
+    uint w3 = p.recs.w[at + 4u];
+    uint op = w0 & 15u;
+    if (slot >= q.heap_slots) {
+        return;
+    }
+    // (The sweep of this update leaves the slot alone: it is expanded from the rows as they are now.)
+    q.src.w[slot * 3u + 2u] = p.epoch;
+    if (op == 1u && w1 < q.entries) {
+        uint info = q.rowinfo.w[w1 * 2u];
+        if ((info & ROW_GEN) == w2 && (info & ROW_READY) != 0u) {
+            put_row(q, slot, q.views_at + w1, q.rowinfo.w[w1 * 2u + 1u]);
+            q.src.w[slot * 3u] = w1 + 1u;
+            q.src.w[slot * 3u + 1u] = w2;
+        } else {
+            // Never routed here by the renderer: null, and said (the counter is read back).
+            put_null(q, slot);
+            // (Of the same generation: the sweep expands it when the row is ready.)
+            q.src.w[slot * 3u] = (info & ROW_GEN) == w2 ? w1 + 1u : 0u;
+            q.src.w[slot * 3u + 1u] = w2;
+            atomicAdd(q.counters.w[COUNT_NOT_READY], 1u);
+        }
+        return;
+    }
+    q.src.w[slot * 3u] = 0u;
+    q.src.w[slot * 3u + 1u] = 0u;
+    if (op == 2u) {
+        put_null(q, slot);
+    } else if (op == 3u) {
+        uint kind = w0 >> 4 & 3u;
+        uint stride = w0 >> 8 & 0xffffu;
+        // The device address: the title window's plus the view's title address.
+        uint lo = q.window_lo + w1;
+        uvec2 addr = uvec2(lo, q.window_hi + w2 + (lo < w1 ? 1u : 0u));
+        if (kind == 0u) {
+            // A constant buffer view: the uniform buffer and its raw twin (binding 4).
+            put_buf(q, 6u, slot, TY_UNIFORM, addr, w3);
+            put_buf(q, 4u, slot + q.raw_twin, TY_STORAGE, addr, w3);
+            q.strides.w[slot] = 0u;
+            q.strides.w[q.addr_at + slot * 2u] = 0u;
+            q.strides.w[q.addr_at + slot * 2u + 1u] = 0u;
+        } else {
+            put_buf(q, 4u, slot, TY_STORAGE, addr, w3);
+            put_buf(q, 4u, slot + q.raw_twin, TY_STORAGE, addr, w3);
+            if (kind == 2u) {
+                put_buf(q, 5u, slot, TY_STORAGE, addr, w3);
+                put_buf(q, 5u, slot + q.raw_twin, TY_STORAGE, addr, w3);
+            } else {
+                null_part(q, 5u, slot + q.raw_twin);
+            }
+            q.strides.w[slot] = stride;
+            q.strides.w[q.addr_at + slot * 2u] = w1;
+            q.strides.w[q.addr_at + slot * 2u + 1u] = w2;
+        }
+    }
+}

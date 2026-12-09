@@ -86,6 +86,10 @@ pub(crate) enum Job {
     /// optionally zeroing its t255 stride and view-address entries in the same job.
     Null { index: u32, zero_stride: bool },
     Buf(BufJob),
+    /// Pass B v2: title slot `slot` is expanded on the card from `rec` (slotstore/rows.rs `OP_*`).
+    Expand { slot: u32, rec: [u32; 4] },
+    /// Pass B v2: the row of view-table entry `entry` changes state.
+    Row { entry: u32, op: crate::slotstore::rows::RowOp },
 }
 
 /// What a buffer job found.
@@ -217,6 +221,19 @@ impl Ctx {
                 }
                 return self.buf_view(b, mem, out, notes);
             }
+            // (Not bytes: the store's records and row table, which exist only with the store.)
+            &Job::Expand { slot, rec } => match &self.store {
+                Some(s) => s.expand(slot, rec),
+                None => {
+                    umem::loud::invariant("slot expansion job without a slot store (not applied)", || format!("vkback: slot {slot} {rec:x?}"));
+                }
+            },
+            &Job::Row { entry, op } => match &self.store {
+                Some(s) => s.row(entry, op),
+                None => {
+                    umem::loud::invariant("slot expansion job without a slot store (not applied)", || format!("vkback: entry {entry} {op:?}"));
+                }
+            },
         }
         Located::Yes
     }
@@ -407,6 +424,16 @@ fn job_print(job: &Job) -> u64 {
             // (A view on a replica is other content than the same view on the window.)
             if b.replica != 0 { add(add(h, b.replica), b.replica_len) } else { h }
         }
+        Job::Expand { slot, rec } => add(add(add(0x5157_0004, u64::from(*slot)), u64::from(rec[0]) << 32 | u64::from(rec[1])), u64::from(rec[2]) << 32 | u64::from(rec[3])),
+        Job::Row { entry, op } => {
+            use crate::slotstore::rows::RowOp;
+            let (k, g) = match op {
+                RowOp::Reset => (1u64, 0),
+                RowOp::Ready(g) => (2, *g),
+                RowOp::Generation(g) => (3, *g),
+            };
+            add(add(0x5157_0005, u64::from(*entry)), k << 32 | u64::from(g))
+        }
     };
     let mut x = h ^ (h >> 33);
     x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
@@ -545,7 +572,7 @@ impl Aside {
     }
 
     /// `job` is collected (true) or the caller runs it now.
-    fn collect(&mut self, job: Job) -> bool {
+    pub(crate) fn collect(&mut self, job: Job) -> bool {
         if self.collecting {
             if self.sharding {
                 if let Some(ctx) = &self.ctx {
@@ -604,6 +631,9 @@ fn slot_key(boff: &[u64; 7], dsz: &[u64; 7], job: &Job) -> u32 {
     match job {
         Job::Null { index, .. } => *index,
         Job::Buf(b) => b.index,
+        Job::Expand { slot, .. } => *slot,
+        // (With the row's own descriptor writes: one thread, in order.)
+        Job::Row { entry, .. } => crate::VIEWS_AT + *entry,
         Job::Bytes { sel, off, .. } => match sel {
             0 => {
                 for b in (0..7).rev() {
@@ -893,6 +923,17 @@ impl VulkanBackend {
             u64::from_le_bytes(a).min(SlotLast::UNSET - 1)
         };
         let (slot, class, v) = match job {
+            // Pass B v2: the card writes the slot whole (descriptors, stride, view address): a
+            // change of any of the three, and none of them is a value the renderer wrote.
+            Job::Expand { slot, .. } => {
+                // (No stride or view address is this value: they have 32 and 47 bits.)
+                let on_card = SlotLast::UNSET - 1;
+                let changed = self.slot_last.set(*slot, 0, job_print(job)) | self.slot_last.set(*slot, 1, on_card) | self.slot_last.set(*slot, 2, on_card);
+                if changed && self.scope_ops > 0 {
+                    self.open_slot_scope();
+                }
+                return;
+            }
             Job::Bytes { sel: 1, off, .. } => ((off / 32) as u32, 3, job_print(job)),
             Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SHAPES => (slot, 5, job_print(job)),
             Job::Bytes { sel: 2, off, .. } if *off >= crate::VIEW_SIZES => (slot, 4, job_print(job)),
@@ -902,6 +943,12 @@ impl VulkanBackend {
         };
         if self.slot_last.set(slot, class, v) && self.scope_ops > 0 {
             self.open_slot_scope();
+        }
+        // Pass B v2: a slot the card expanded is released before the renderer writes it, in the
+        // scope of that write (the scope before it still follows the slot's row); a row written
+        // outside its own making is to be made again (expand.rs).
+        if self.xp.on && class <= 2 && !matches!(job, Job::Row { .. }) {
+            self.xp_cpu_write(slot);
         }
     }
 
@@ -932,8 +979,9 @@ impl VulkanBackend {
         if self.derived.replicas.tracking() {
             self.replica_slot_job(&job);
         }
-        // (A job run here writes through `queue_write`, which checks each write.)
-        if !now && self.collecting() {
+        // (A job run here writes through `queue_write`, which checks each write; a record for
+        // the card writes no bytes and is checked here either way.)
+        if !now && (self.collecting() || matches!(job, Job::Expand { .. } | Job::Row { .. })) {
             self.slot_scope_check(&job);
         }
         if !now && self.aside.get_mut().collect(job) {
@@ -950,6 +998,8 @@ impl VulkanBackend {
                     Job::Bytes { sel, off, .. } => format!("bytes buffer {sel} +{off:#x}"),
                     Job::Null { index, .. } => format!("null slot {index}"),
                     Job::Buf(b) => format!("buffer view slot {}", b.index),
+                    Job::Expand { slot, .. } => format!("expansion of slot {slot}"),
+                    Job::Row { entry, .. } => format!("row of entry {entry}"),
                 };
                 format!("{what}; index slots {index_slots}, in a list {in_list}")
             });

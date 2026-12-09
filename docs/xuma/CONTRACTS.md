@@ -113,6 +113,18 @@ lands.
   `c4_a_large_slot_update_reaches_every_slot_at_its_submission` (a list op samples the slot on the
   GPU). To add: reuse-with-work-in-flight for umem pieces (free + reallocate while a submission
   that reads it is pending; the pending read must see the old content).
+* **Rows** (pass B v2, `VKB_SLOT_EXPAND=1`; vkback `expand.rs`, `slotstore/rows.rs`; pass-b.md): a
+  view-table entry's host descriptors are a row, written by the ordinary slot write; title slots
+  holding the entry's record are expanded from it on the card by the slot update. The slot side
+  owns the store, the expansion, the routing, naming and eviction by row, and what a slot holds
+  or reads null. The texture lifecycle owns readiness: one place says whether an entry's image
+  can be shown at a stream position (today the slot write of the row and its retry), and an
+  invalidation reaches the slots only by a write of the row (the store marks it changed, the
+  sweep expands or nulls its slots at that place of the queue). No path nulls or holds an
+  expanded slot by itself. An image a row shows is named while a slot is expanded from the row.
+  Check: `rows::tests::the_card_expands_records_as_the_cpu_writes_them`, `memory_contracts`
+  `b2_*`; in runs, the card's count of expansions from a row not ready and `VKB_EXPAND_CHECK`
+  (rule 32).
 * **Gaps**: view-table entries cooled by 8 presents (`COOL_FRAMES`), virtual slot nulled at once,
   shader ignores the generation (B); commit pieces reused at once after decommit (D/G); pushed TLAS
   address not held by the recording (E).

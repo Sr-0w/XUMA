@@ -1,5 +1,25 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-09 (pass B v2), branch `xuma/pass-b-v2` (worktree XUMA-passb, not merged, not run in
+the game): the card expands the records of view-table entries (`pass-b.md` "Pass B v2: what is
+built").**
+* Built, off by default (`VKB_SLOT_EXPAND=1`): steps A, B and D of the plan. A view-table entry's
+  host descriptors are a row at host index `VIEWS_AT + e`, written once by the ordinary slot
+  write; a title slot that holds the entry's record gets one expansion record and is filled on
+  the card by the slot update (copies, expansions, sweep). The sweep keeps every expanded slot
+  equal to its row at each place of the queue. Naming is by row (CPU counts of slots per row).
+* Routing is explicit and counted; a record that reaches a row not ready is null on the card and
+  a rule-32 error. `VKB_EXPAND_CHECK=N` compares one expansion in N on the card with the
+  renderer's own bytes.
+* Always on: the store's copies carry a mask of the words written (10-word records).
+* Tests on the card: the store against the renderer's writes byte for byte on a random stream (`the_card_expands_records_as_the_cpu_writes_them`), four tests on the renderer's entry points (`memory_contracts` `b2_*`: C4 in flight, the sweep, C9.4 scopes, the budget); vkback 229 unit tests and 44 `memory_contracts` pass.
+* Step C (buffer views named whole): the card builds their descriptors (tested against the
+  driver's); the routing waits for the windows' bases on the card and the cut's evidence. E-G
+  open (`pass-b.md`).
+* Needs (main agent): the A/B run (`VKB_SLOT_EXPAND=1` against without), then STRICT with
+  `VKB_EXPAND_CHECK=16`, the picture. Then: default, and the deletion of the per-slot path of
+  entry records.
+
 **2026-12-09 (later), branch `xuma/xlaudit` of this repository: lane booleans by what the lanes
 there need (`xlaudit.md` section 9; built and tested offline, no run yet).**
 * `XUMA_LOWER` bit 128 `CARE`, default (245; `XUMA_LOWER=117` is the translation before it, byte

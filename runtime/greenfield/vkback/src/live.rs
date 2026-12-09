@@ -340,6 +340,11 @@ impl Live {
         // recordings use the recording arena, where the builder does not work yet.
         be.debug_ops(false);
         crate::watch::start();
+        // Pass B v2 (`VKB_SLOT_EXPAND=1`): the card expands the records of view-table entries.
+        let expand = crate::expand::wanted(&be);
+        if let Ok(check) = expand {
+            be.slot_expand_wanted(check);
+        }
         be.use_direct_descriptors();
         be.lat_init();
         be.start_submitter();
@@ -389,6 +394,12 @@ impl Live {
             dedupe_check: [0; 3],
         };
         live.store_start();
+        match expand {
+            Ok(check) if live.be.slot_expand() => (live.log)(&format!("vkback live: slot expansion on (VKB_SLOT_EXPAND=1): the records of view-table entries are expanded on the card from their rows; check {}", if check == 0 { "off (VKB_EXPAND_CHECK=N compares one expansion in N)".to_string() } else { format!("one expansion in {check} (VKB_EXPAND_CHECK)") })),
+            Ok(_) => (live.log)("vkback live: slot expansion asked for (VKB_SLOT_EXPAND=1) and not available: every slot is written by the renderer"),
+            Err(Some(why)) => (live.log)(&format!("vkback live: slot expansion asked for (VKB_SLOT_EXPAND=1) and off: {why}")),
+            Err(None) => {}
+        }
         live
     }
 
@@ -659,6 +670,13 @@ impl Live {
                 (true, Call::ViewForget { .. }) => crate::mattrack::texpresence::Ev::ViewForgets,
                 _ => crate::mattrack::texpresence::Ev::ViewEntries,
             }, 1);
+            // Pass B v2: the entry's row shows nothing of its earlier generation (expand.rs).
+            if ok && self.be.slot_expand() {
+                match &rec.call {
+                    Call::ViewEntry { i, generation, .. } | Call::ViewForget { i, generation } => self.be.xp_entry_changed(*i, *generation),
+                    _ => {}
+                }
+            }
             // Pass B item 2: a shape's row, once, for the shaders that read placed buffer views
             // by address.
             if ok

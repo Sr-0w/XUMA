@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+// A submission's slot update, pass 3 of 3: the sweep (vkback slotstore/rows.rs). Dispatched only
+// when a row changed since the update before: one invocation per title slot. A slot expanded from
+// a row that changed (`ROW_CHANGED`, set by the renderer's write and cleared with the next
+// update's copies) is brought up to date: expanded again from the row, or nulled when the row is
+// another generation's (the entry was freed: its records are stale) or not ready any more (its
+// image went; the renderer writes the row again and the sweep after that expands the slot).
+// So a slot the card expanded always shows what its row shows: an image a row stops showing is
+// shown by no slot from this place of the queue on (contract C4).
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+#include "slotrows.glsl"
+layout(push_constant) uniform P { Params q; Words recs; uint count; uint epoch; } p;
+layout(local_size_x = 64) in;
+void main() {
+    uint slot = gl_GlobalInvocationID.x;
+    Params q = p.q;
+    if (slot >= p.count || slot >= q.heap_slots) {
+        return;
+    }
+    uint e1 = q.src.w[slot * 3u];
+    // (A slot this update's expansions wrote holds what its row holds now.)
+    if (e1 == 0u || q.src.w[slot * 3u + 2u] == p.epoch) {
+        return;
+    }
+    uint e = e1 - 1u;
+    uint info = q.rowinfo.w[e * 2u];
+    if ((info & ROW_CHANGED) == 0u) {
+        return;
+    }
+    if ((info & ROW_GEN) != q.src.w[slot * 3u + 1u]) {
+        put_null(q, slot);
+        q.src.w[slot * 3u] = 0u;
+        atomicAdd(q.counters.w[COUNT_SWEPT_STALE], 1u);
+    } else if ((info & ROW_READY) != 0u) {
+        put_row(q, slot, q.views_at + e, q.rowinfo.w[e * 2u + 1u]);
+        atomicAdd(q.counters.w[COUNT_SWEPT], 1u);
+    } else {
+        put_null(q, slot);
+        atomicAdd(q.counters.w[COUNT_SWEPT_NULL], 1u);
+    }
+}
