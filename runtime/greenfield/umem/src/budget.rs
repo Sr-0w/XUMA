@@ -759,6 +759,40 @@ pub fn set_console_profile(console: &'static str, title_bytes: u64) {
     }
 }
 
+/// Whether allocations carry a priority (`VK_EXT_memory_priority` enabled with its feature).
+pub(crate) static MEMORY_PRIORITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The residency priority of an account's memory (larp City's tiers, `larp-audit.md`): what the
+/// card reads every frame and cannot rebuild first, transfer memory last. None: the title's own
+/// memory (imported host pages and chunks keep the driver's default).
+pub fn priority(account: Account) -> Option<f32> {
+    match account {
+        Account::Descriptor => Some(1.0),
+        Account::RtStructure => Some(0.9),
+        Account::TextureCopy => Some(0.7),
+        Account::RtScratch => Some(0.6),
+        Account::Upload => Some(0.4),
+        Account::Staging => Some(0.2),
+        Account::Other(_) => Some(0.5),
+        Account::PoolPages | Account::Chunk(_) => None,
+    }
+}
+
+/// `vkAllocateMemory` with the account's priority chained in front of `info`'s own chain.
+fn allocate_with_priority(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, account: Account) -> ash::prelude::VkResult<vk::DeviceMemory> {
+    match priority(account).filter(|_| MEMORY_PRIORITY.load(std::sync::atomic::Ordering::Relaxed)) {
+        Some(p) => {
+            let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(p);
+            prio.p_next = info.p_next;
+            let mut chained = *info;
+            chained.p_next = (&prio as *const vk::MemoryPriorityAllocateInfoEXT).cast();
+            // SAFETY: `prio` and the rest of `info`'s chain outlive the call.
+            unsafe { device.allocate_memory(&chained, None) }
+        }
+        None => unsafe { device.allocate_memory(info, None) },
+    }
+}
+
 /// `vkAllocateMemory`, booked to `account` first. The callers of this wrapper cannot evict, so a
 /// charge over a limit keeps the memory as an overrun (rule 32, [`BudgetError::overrun`]); a failed
 /// allocation releases its charge (the memory never existed).
@@ -769,7 +803,7 @@ pub fn allocate_memory(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, 
         Ok(c) => c,
         Err(e) => e.overrun(),
     };
-    match unsafe { device.allocate_memory(info, None) } {
+    match allocate_with_priority(device, info, account) {
         Ok(m) => {
             books.record(m, c);
             Ok(m)
@@ -792,7 +826,7 @@ pub fn allocate_memory_within(device: &ash::Device, info: &vk::MemoryAllocateInf
         // (The BudgetError dropped: nothing booked, nothing made.)
         return Ok(None);
     };
-    match unsafe { device.allocate_memory(info, None) } {
+    match allocate_with_priority(device, info, account) {
         Ok(m) => {
             books.record(m, c);
             Ok(Some(m))

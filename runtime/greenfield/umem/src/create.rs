@@ -96,6 +96,7 @@ impl Memory {
                 let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                 let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+                let mut mprio = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
                 if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
@@ -128,6 +129,15 @@ impl Memory {
                 // docs/xuma/pipeline-compile.md): one pipeline per shaders and attachment formats,
                 // not one per rasterizer, depth-stencil and blend description.
                 if has(ash::ext::extended_dynamic_state3::NAME) { exts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr()); g2 = g2.push_next(&mut eds3); }
+                // Allocation priorities by the budget's account (budget.rs `priority`, larp City's
+                // residency tiers): with VRAM at its limit, the OS pages the low ones out first.
+                let prio_ok = has(ash::ext::memory_priority::NAME) && {
+                    let mut f = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f));
+                    f.memory_priority == vk::TRUE
+                };
+                if prio_ok { exts.push(ash::ext::memory_priority::NAME.as_ptr()); g2 = g2.push_next(&mut mprio); }
+                crate::budget::MEMORY_PRIORITY.store(prio_ok, std::sync::atomic::Ordering::Relaxed);
                 // Pass E (`BOXON_HW_RT=1`, off by default): hardware ray tracing. Acceleration
                 // structures (built by vkback `hwrt.rs` from the title's builder calls) and ray queries
                 // (the translator's lifted traversal loops: SPV_KHR_ray_query). Only with the switch:
