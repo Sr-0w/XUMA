@@ -352,3 +352,48 @@ taken back:
   error (the title reading undefined contents, said aloud).
 * **Fidelity.** The same as the console's: there too the title's aliased targets hold what the
   last writer left, and the title discards before use.
+
+## Card-side copies: implementation plan (2026-12-09, after the larp card times)
+
+**The measure.** larp-amd at the boat spends 30.7 ms of GPU a frame, with no compute program above 0.065 ms. XUMA spends about 33 ms in about 2,250 dispatches (`runs/2026-12-08-common.md`, larp5 and vk279). The case for card-side copies is measured.
+
+**What exists, so no translator change.**
+* **The title window.** Every title address is bound into one sparse buffer, at the window address plus the title address. Shaders, views and aliases all read through it, so rebinding a page changes what they all read.
+* **CPU writes.** They reach umem's derived registry in stream order:
+  * the guards' `WRITTEN` event at the head of each batch;
+  * exact writers through `wrote` / `wrote_pages`;
+  * the per-object content version.
+* **Rebinds** (`binds.rs`) take effect at submission boundaries. A flush that overwrites a binding waits for the work before it (a drain), so rebinds are batched once a present.
+* **Room.** Sparse pages need no contiguous range: a copy takes 64 KiB pieces from the arena's free space (2.6 GB, fragmented).
+
+**The open problem: GPU writes.** Our own writes are known (`derived_gpu_wrote`, unordered views, UAV buffers). Shader stores by computed address are not tracked in production. larp declares writes by UAV views, compares a before-copy on the card and merges changed bytes back.
+
+**First slice: classify and evict, no copy-back.**
+1. **umem `cardcopy`.**
+   * A table of copies keyed by ledger page number (one copy serves every alias).
+   * `card_enter` binds every view of the page to the copy; `card_evict` binds back to RAM and retires the piece after the flush and the reader passed it.
+   * `ram_location` gives the chunk's own memory, the upload source.
+   * The mapping paths drop a copy whose address shows another page: no VRAM binding survives at an address that shows something else.
+2. **Order.**
+   * The first fill RAM -> VRAM goes in a submission's setup; the binds that bring copies in are queued after that submission is published, once a present.
+   * Dirty pages are uploaded in each submission's setup, before every op.
+3. **Selection.**
+   * Title buffer resources of 1 MiB or more without the UAV flag, in CPU-accessible umem memory, guarded on every view.
+   * Not under images bound in place or GPU-written images, and not pages the CPU writes many times a second.
+   * Largest first, within `UMEM_CARD_COPY_MB`.
+4. **Evict on write.** A recorded op that may write a copied page (our exact writes, an unordered view or UAV buffer over it, an image in place over it) queues the rebind to RAM, so the write lands in RAM. The page is held out for a while.
+5. **STRICT.** Each present, a card pass hashes a rotating sample of clean copied pages, the VRAM copy against RAM. A mismatch is a rule-32 error naming the page, its views and its writer. This catches a store by address to a copied page.
+6. **Tests** (umem, on a real device):
+   * reads through the window see the copy;
+   * a CPU write plus upload is seen by the next submission;
+   * evict brings RAM back, and the piece is freed only after it was reaped;
+   * an unview or a new view unbinds the copy;
+   * two views of one page share the copy;
+   * a bind queued before its fill's submission is published is refused.
+
+   vkback contracts: copies reached by `WRITTEN`, `wrote_pages` and GPU writes.
+7. **Measure.** `UMEM_CARD_COPY_MB` A/B, with gpuprof's dispatch class at the boat. Before the slice, `VKB_USAGE` says how much of the read set is buffer resources: in vk89, 90 % of reads went through computed addresses, so selecting buffer resources may miss most of it.
+
+**Later.**
+* Copy-back for GPU-written pages, on larp's model: a before-copy compared on the card and a byte-exact merge that keeps concurrent CPU stores.
+* The descriptor heaps read in place (larp's `heapfeed`).
