@@ -1024,12 +1024,17 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             return;
         }
         self.pre_op("op: copy");
+        // A label is a release (landing.rs `label_release`, the serial path's barriers).
+        let (before, after) = crate::landing::label_release();
+        self.cur_tape().mem_barrier2(before[0]);
         self.cur_tape().push_bytes(&bytes[..n as usize], |at, len| Op::UpdateBuffer {
             buf: d.buffer,
             offset: d.offset,
             at,
             len,
         });
+        self.cur_tape().mem_barrier2(after[0]);
+        self.out.sync.barriers += 2;
         self.out.dirty = true;
     }
 

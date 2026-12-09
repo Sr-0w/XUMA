@@ -161,16 +161,41 @@ impl VulkanBackend {
             self.fail("label write unaligned or past its buffer object run", || format!("{address:#x}"));
             return;
         }
-        // Everything before it is done (and visible) first (a copy-class op is bracketed by barriers).
-        if !self.precise {
-            self.barrier_all(cb);
-        }
         let cb = self.pre_op(cb, "op: copy");
-        unsafe { self.vk.cmd_update_buffer(cb, d.buffer, d.offset, &bytes[..n as usize]) };
+        // A label is a release (the console's end-of-pipe write with its cache write-back): every
+        // write recorded before it reaches memory, for the host too, before the label does, and the
+        // label then reaches the host. A title that polls the label reuses the memory it guards at
+        // once; a GPU write landing after that is corruption in the title's heap (crash G suspect,
+        // 2026-12-09: the narrow barrier before a label had neither the host domain nor every
+        // stage as its source).
+        let (before, after) = label_release();
+        unsafe {
+            self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            self.vk.cmd_update_buffer(cb, d.buffer, d.offset, &bytes[..n as usize]);
+            self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+        self.sync_stats.barriers += 2;
         self.dirty = true;
         self.sync_op(|| format!("label write {address:#x} = {value:#x}"));
     }
 
+}
+
+/// The barriers around a label write (`write_label`): before it, every stage's writes made available
+/// to the host and to every later stage; after it, the label's own transfer write made available
+/// to the host.
+pub(crate) fn label_release() -> ([vk::MemoryBarrier2<'static>; 1], [vk::MemoryBarrier2<'static>; 1]) {
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_READ)];
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ)];
+    (before, after)
 }
 
 #[cfg(test)]

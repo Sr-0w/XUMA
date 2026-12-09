@@ -1128,7 +1128,7 @@ impl Live {
                     crate::rtcheck::copy(db + doff, sb + soff, len);
                     crate::maporder::check(sb + soff, len);
                     crate::maporder::check(db + doff, len);
-                    self.be.replica_hazard(db + doff, len, umem::replica::Evict::GpuWrite);
+                    self.be.derived_gpu_wrote(db + doff, len, None);
                 }
                 Entry::CopyResource => {
                     let mut a = frame::rd::Rd::new(&c.args);
@@ -1138,7 +1138,7 @@ impl Live {
                         crate::rtcheck::copy(db, sb, n);
                         crate::maporder::check(sb, n);
                         crate::maporder::check(db, n);
-                        self.be.replica_hazard(db, n, umem::replica::Evict::GpuWrite);
+                        self.be.derived_gpu_wrote(db, n, None);
                     } else {
                         self.be.used_now(src);
                         self.be.census_copy_dst(dst);
@@ -1159,7 +1159,7 @@ impl Live {
                     if count > 0 && offset + total <= size && kind == 2 {
                         self.be.stamps.push((base + offset, 1, count, bytes));
                     }
-                    self.be.replica_hazard(base + offset, total, umem::replica::Evict::GpuWrite);
+                    self.be.derived_gpu_wrote(base + offset, total, None);
                 }
                 Entry::CopyMemory => {
                     let mut a = frame::rd::Rd::new(&c.args);
@@ -1167,7 +1167,7 @@ impl Live {
                     crate::rtcheck::copy(dst, src, len);
                     crate::maporder::check(src, len);
                     crate::maporder::check(dst, len);
-                    self.be.replica_hazard(dst, len, umem::replica::Evict::GpuWrite);
+                    self.be.derived_gpu_wrote(dst, len, None);
                 }
                 Entry::Write64 => {
                     let mut a = frame::rd::Rd::new(&c.args);
@@ -1175,11 +1175,11 @@ impl Live {
                     if flags == 1 || flags == 2 {
                         self.be.stamps.push((addr, flags as u8, 1, 8));
                     }
-                    self.be.replica_hazard(addr, 8, umem::replica::Evict::GpuWrite);
+                    self.be.derived_gpu_wrote(addr, 8, None);
                 }
                 Entry::Write32 => {
                     let addr = frame::rd::Rd::new(&c.args).u64();
-                    self.be.replica_hazard(addr, 4, umem::replica::Evict::GpuWrite);
+                    self.be.derived_gpu_wrote(addr, 4, None);
                 }
                 _ => {}
             }
