@@ -377,8 +377,8 @@ taken back:
 2. **Order.**
    * The first fill RAM -> VRAM goes in a submission's setup; the binds that bring copies in are queued after that submission is published, once a present.
    * Dirty pages are uploaded in each submission's setup, before every op.
-3. **Selection.**
-   * Title buffer resources of 1 MiB or more without the UAV flag, in CPU-accessible umem memory, guarded on every view.
+3. **Selection** (revised after vk287: the card's steady declared read set is 63 MiB a frame, 55 MiB of it in no buffer resource and 0 MiB in read-only buffers, so larp's rule of buffers of 1 MiB or more would select nothing).
+   * The pages the card reads steadily: `usage.rs`'s 8-frame history, read in at least 6 frames, minus the pages in buffers with unordered access. Guarded on every view.
    * Not under images bound in place or GPU-written images, and not pages the CPU writes many times a second.
    * Largest first, within `UMEM_CARD_COPY_MB`.
 4. **Evict on write.** A recorded op that may write a copied page (our exact writes, an unordered view or UAV buffer over it, an image in place over it) queues the rebind to RAM, so the write lands in RAM. The page is held out for a while.
