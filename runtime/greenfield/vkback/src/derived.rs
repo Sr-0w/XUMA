@@ -125,14 +125,20 @@ impl crate::VulkanBackend {
     /// `holes`: the object may cover addresses that show nothing (a partly streamed texture, a view
     /// past its memory); it is then told when something appears there.
     pub(crate) fn derived_register(&mut self, kind: Kind, ranges: &[(u64, u64)], owner: Owner, holes: bool) -> DerivedId {
-        umem::derived::advance(self.cur_seq);
         // C9 evidence (P1-A, `XUMA_C9_EVIDENCE=1` only): the copy's fill runs ahead of a GPU write of
         // its source recorded earlier in the open batch. (Every range against up to 4,096 writes:
         // not paid outside the diagnostic, RT inputs register hundreds of ranges at a time.)
         if crate::c9ev::on() && ranges.iter().any(|&(a, l)| self.batch_gpu_writes.iter().any(|&(wa, wl)| a < wa + wl && wa < a + l)) {
             self.c9.registered_after_batch_write += 1;
         }
-        let id = if holes { umem::derived::register_over_holes(kind, ranges) } else { umem::derived::register(kind, ranges) };
+        // At the renderer's position; one range, the usual case, in one round of the locks.
+        let id = match ranges {
+            [range] => umem::derived::register_at(self.cur_seq, &[(kind, *range, holes)])[0],
+            _ => {
+                umem::derived::advance(self.cur_seq);
+                if holes { umem::derived::register_over_holes(kind, ranges) } else { umem::derived::register(kind, ranges) }
+            }
+        };
         self.derived.by_id.insert(id, owner);
         id
     }
@@ -164,6 +170,28 @@ impl crate::VulkanBackend {
         // C8 step 3: the synchronisation mark of a GPU-written copy is on the pages it is made
         // from, which are those of this registration.
         self.texw.sync_pages_again(id);
+    }
+
+    /// `derived_copy` for many texture copies at once (the stream's drain, texstream.rs): one
+    /// round of the registry's locks for all of them. None of them is registered, each has a
+    /// range, and none is a copy the GPU writes (no synchronisation mark to move).
+    pub(crate) fn derived_copies(&mut self, copies: &[(u64, (u64, u64))]) {
+        let what: Vec<(Kind, (u64, u64), bool)> = copies.iter().map(|&(_, range)| (Kind::TextureCopy, range, true)).collect();
+        if crate::c9ev::on() && copies.iter().any(|&(_, (a, l))| self.batch_gpu_writes.iter().any(|&(wa, wl)| a < wa + wl && wa < a + l)) {
+            self.c9.registered_after_batch_write += 1;
+        }
+        let ids = umem::derived::register_at(self.cur_seq, &what);
+        for (&(id, range), did) in copies.iter().zip(ids) {
+            umem::texpath::range(id, range.0, range.1, false);
+            self.derived.by_id.insert(did, Owner::Copy(id));
+            self.derived.copies.insert(id, did);
+            self.derived.copy_ranges.insert(id, range);
+        }
+    }
+
+    /// Whether texture copy `id` is registered.
+    pub(crate) fn derived_copy_registered(&self, id: u64) -> bool {
+        self.derived.copies.contains_key(&id)
     }
 
     /// The write-back job of texture `id` writes `range`: registered if it is not.

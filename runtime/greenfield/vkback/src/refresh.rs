@@ -39,9 +39,12 @@ impl VulkanBackend {
         if self.texw.unordered_unhooked.contains(&id) && self.texback.unordered_shows(id) {
             self.texw.unordered_named.insert(id);
         }
-        let t0 = crate::tick::Tick::now();
-        self.texw.publish();
-        self.pf("tex:   watch: page guards armed (publish)", t0);
+        // (`XUMA_TEXSTREAM`: with the batch, `stream_arm`, before the fills are submitted.)
+        if !self.stream_batched() {
+            let t0 = crate::tick::Tick::now();
+            self.texw.publish();
+            self.pf("tex:   watch: page guards armed (publish)", t0);
+        }
     }
 
     /// Live: the GPU writes copy `id` in the list being recorded (the destination of a copy or a
@@ -122,6 +125,8 @@ impl VulkanBackend {
         if self.tex_poll {
             return self.refresh_textures(byte_limit);
         }
+        // The textures the slot reads noticed: registered now, filled first below.
+        self.stream_drain();
         self.texw.refresh_begin_frame(self.frame_no);
         // The refused refills whose next try is due (`backoff`) are dirty again.
         self.texw.tick(self.frame_no);
@@ -397,7 +402,10 @@ impl VulkanBackend {
             self.release_temp(t);
         }
         self.texw.refresh_us = self.texw.refresh_us.saturating_add(t0.elapsed().as_micros() as u64);
-        self.texw.publish();
+        // (`XUMA_TEXSTREAM`: one place arms, `stream_arm`, ahead of the submission of these fills.)
+        if !self.stream_batched() {
+            self.texw.publish();
+        }
         self.pf("tex: refresh dirty (recorded, no wait)", t0);
     }
 

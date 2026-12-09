@@ -137,7 +137,12 @@ impl VulkanBackend {
     /// and `refresh_dirty` (or `used_now`) fills it later.
     fn defer_first_fill(&mut self, id: u64, img: &Img, k: frame::texture::TexKey, info: &frame::texture::TextureInfo) {
         self.fill_info.insert(id, std::sync::Arc::new(info.clone()));
-        self.watch_texture(id, img, info);
+        if self.stream_batched() && img.desc.flags & 7 == 0 && !self.tex_poll && !self.derived_copy_registered(id) {
+            // Noticed: registered and watched by the drain, with the others of this batch.
+            self.stream_notice(id, (address_of(info), tiled_of(info)));
+        } else {
+            self.watch_texture(id, img, info);
+        }
         self.tex_key_put(id, (k, GPU_UNFILLED));
         self.texw.dirty.insert(id);
     }
@@ -152,6 +157,7 @@ impl VulkanBackend {
             let t0 = crate::tick::Tick::now();
             let got = p(&k);
             self.pf("replay: texture provider (detile/host.bin)", t0);
+            self.last_described = got.as_ref().map(|(i, _)| (id, i.tiled_bytes));
             match got {
                 Some((info, Some(data))) => {
                     if self.live {
@@ -180,7 +186,9 @@ impl VulkanBackend {
                     let from = info.hold_from(self.held_from.get(&id).copied().unwrap_or(0));
                     let forced = self.texw.forced.remove(&id);
                     let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0 && !self.tex_poll;
-                    if speculative && (again || self.texw.refresh_over_budget(self.frame_no, 0)) {
+                    // (`XUMA_TEXSTREAM`: every first fill named by index slots is the drain's, with
+                    // no budget: noticed here, registered, filled and guarded with its batch.)
+                    if speculative && (self.stream_batched() || again || self.texw.refresh_over_budget(self.frame_no, 0)) {
                         umem::texpath::put(id, umem::texpath::Put::Budget);
                         let td = crate::tick::Tick::now();
                         self.defer_first_fill(id, img, k, &info);

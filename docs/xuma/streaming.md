@@ -104,16 +104,28 @@ What the architecture knows instead, and uses:
   (remap, unmap, free: `umem::derived`, applied when the renderer's position reaches them)
   invalidate the registration: a copy whose address shows other pages owes a refill; a copy
   whose pages are gone ends (`srclife.rs`, unchanged).
-* **A copy nobody names that is behind its bytes ends.** A texture that no slot or row shows
-  (C11: naming is the slot side's) and that the registry reports written or changed has no
-  value left: any later use would need a whole fill. It ends at that report's position, its
-  image retired with the batch. This is how reused memory is reclaimed: the title's new
-  texture arrives by DirectStorage or CPU writes, which are reported (C8.2); the old texture's
-  records were rewritten or left behind, so it is unnamed.
-* **A named copy over rewritten bytes is refilled** (C8.4), as the console would show the new
-  bytes through the old description. Counted (`refills of a copy another placement overlaps`):
-  if a run shows stale records keeping dead textures alive at a cost, the answer is the row
-  generations of pass B v2, not an address rule.
+* **A copy ends when its bytes are rewritten under another placement, never by a placement
+  alone.** The title's memory reuse inside a pool is not a ledger event; what shows it is a
+  *content* fact the registry already holds: a write reported over a copy's bytes (C8.2) while
+  another description is placed over those bytes (overlap by byte range through the page's
+  identity, so partial overlaps and aliases count the same). Such a copy is behind its bytes
+  and contested: refilling it would show the new texture's bytes through the old description.
+  It ends at the report's stream position with `Await` (C11): its slots read null, and a list
+  that reads its record again makes it again, filled from the bytes there then (the existing
+  rule of superseded slots, which is what keeps an end from ever being a wrong picture).
+  * Not contested and behind: refilled (C8.4), as today (more levels streamed into the same
+    texture).
+  * Contested and not behind: both stay (two views of the same bytes).
+  * Nobody names it and it is behind: ends, contested or not (any later use needs a whole fill).
+* **Why not "an unnamed copy ends" alone.** A record the title abandons keeps its words in the
+  heap until the slot is written again, so a dead texture can stay named for long; naming is not
+  liveness. Hence the content rule above.
+* **Decided on numbers.** `texstream.rs` counts, in every run, what the head rule ends (same
+  start or elsewhere in the head; shown by a slot; behind a write; GPU-written), which ended keys
+  are made again and how soon (ends the title did not mean), and on a sample of placements the
+  overlapped textures the head rule leaves. The rule above replaces the head rule
+  (`XUMA_TEXSTREAM=2`) once that census confirms the cases; after step 1 the head rule costs
+  little, so this step is about correctness, not time.
 * **GPU-written placed textures** (targets, unordered) keep C9.3: one authority per byte. Their
   replacement stays the current rule in this branch (they are not streamed); the byte-range
   form of it belongs with pass A's aliasing of GPU-written images by physical page.
@@ -220,3 +232,59 @@ Tests (vkback `tests/memory_contracts.rs` rig and unit tests; production entry p
 A/B recipe for the main agent (same save, defaults, latency trace on):
 `XUMA_TEXSTREAM=0` against `=1` (then `=2`), reading the frames of 150 ms or more, the labels of
 section 1, the 4-5 s hitch at gameplay, the picture (console | A | B), then one STRICT run.
+
+## 9. State (2026-12-09 evening): steps 1 and 2 built and tested, no game run yet
+
+* **Step 1 (no switch).**
+  * `destroy_object`: the attachment-view index (`attach_of`) answered only for images that had
+    attachment views; for every other image, so for every texture copy, the fallback scanned
+    every key of `attach_cache`. An image without an entry has no such view: the scan is gone.
+    `texback_gone` scans its maps only for a texture an unordered slot showed (`TexBack::shown`);
+    `twin_slots` only for a depth texture.
+  * `supersede_placed` takes the size from the provider's answer of the fill just made.
+  * `umem::derived::register_at`: the position and the registrations in one round of the locks.
+* **Step 2 (`XUMA_TEXSTREAM=1`, `vkback/src/texstream.rs`).** Notice at the slot write
+  (`stream_notice`), drain at the head of `refresh_dirty` (`stream_drain`: one `register_at`
+  for the batch, each texture forced into the refresh that follows), a copy watched again over
+  the same memory asks for no guard, the one arm in `take_setup` (`stream_arm`), rule 32 at
+  `submit` (`stream_check_submit`).
+  * Found by the tests: the refresh takes a never-filled texture first only if a slot *names* it,
+    and the slot write names an object's texture only once it is filled (`evictable`). An
+    object's texture made again at a slot write after an eviction, with its first fill put off,
+    therefore waited unfilled behind its own slot. With the per-texture path this needs the
+    refresh budget to be exceeded at that moment; with the drain it was every such texture. The
+    drain forces its textures' first fills, named or not.
+* **C11.** `vkback/src/slotrelease.rs`: `slots_release(id, Reread | Await | Later, heap, keep)`
+  with today's slot path as its body, called by the superseded placed texture, the image
+  replaced for more levels, the copy dropped with its pages and the copy let go with its source.
+  `slot_addr` is defined there with the plain body; pass B v2's replaces it at the merge.
+* **Census.** Printed every 300 presents (`texture stream census:`), section 4.
+* **Tests** (`tests/memory_contracts.rs`, on the GPU): the three `stream_*` tests of section 8's
+  first, second and last lines; the whole of vkback's and umem's tests pass with the default,
+  and `memory_contracts`, `direct_contracts`, `live_contracts` with `XUMA_TEXSTREAM=1` in the
+  environment.
+* **Not done:** the game A/B; step 3 (records and incarnations, the replacement rule); step 4.
+
+## 10. The budget under the stream (vk312, 2026-12-09)
+
+vk312 (STRICT, pass B v2's expansion on) aborted on an allocation past the limit. Its log says
+which: `an arena block past the limit for an RT heap block: 16384 KB ...; its blocks hold
+207 MB free, the largest range 14976 KB`. Not the reclaimer's pace: its shape.
+* 34,092 texture copies (4.8 GB) lie in 44 blocks with 217 MB free in ranges of at most 5 MB.
+  A 16 MiB piece needs a contiguous window of idle copies (`evict_window`); none exists, because
+  copies some slot names are interleaved with the idle ones in every block; and no block is made
+  of idle pieces only, so none can go back to the device (`evict_for(.., device)`).
+* The arena's classes are a preference (`Arena::fit`): copies spill into every block.
+* What the lifecycle gives the budget that it does not use yet: **a texture copy can always be
+  made again** from title memory (it is derived). So a block can always be emptied: its idle
+  copies evicted, its named copies released with `Reread` (C11) and made again elsewhere at the
+  next Execute. Done at a present, after the frame's last lists, no draw reads the nulls: the
+  next Execute reads the records again before its lists.
+* **Design (next step on this branch):**
+  1. texture copies only in blocks of their own class, small copies (128 KiB or less) in blocks
+     of their own (larp-audit.md "Placed textures": their churn leaves the large ranges whole);
+  2. the present's reserve keeps one empty block per device heap by *evacuating* the copy block
+     with the fewest named bytes (idle evicted, named released with `Reread`), bounded per
+     present;
+  3. at the limit the reclaimer then always has a block to give; an allocation past the limit
+     stays the rule-32 error it is, and no longer happens while copies exist.

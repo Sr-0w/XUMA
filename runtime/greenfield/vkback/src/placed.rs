@@ -71,7 +71,12 @@ impl VulkanBackend {
             return;
         }
         let t0 = crate::tick::Tick::now();
-        let len = self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes);
+        // The size the provider gave when the texture was filled a moment ago (`upload`); asked
+        // again only for a texture made without a fill (bound in place).
+        let len = match self.last_described.take() {
+            Some((described, len)) if described == id => len,
+            _ => self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes),
+        };
         self.pf("be:    supersede: provider lookup (tiled bytes)", t0);
         let Some(len) = len else { return };
         let end = address + len.max(1);
@@ -81,6 +86,7 @@ impl VulkanBackend {
             .filter(|&(&(at, other), &e)| other != id && !(at == address && e == end) && heads_meet(at, e, address, end))
             .map(|(&(_, other), _)| other)
             .collect();
+        self.stream_census_placed(id, address, end, desc, &gone);
         for old in gone {
             // C9.3 (audit A1): the GPU wrote this copy since it last matched its memory: dropping it
             // loses bytes no other holder has.
@@ -89,15 +95,9 @@ impl VulkanBackend {
                 self.fail("C9: a copy ahead of its title memory superseded by a view placed at its memory (its GPU-written bytes are lost)", || format!("{old:#x} by {id:#x} at {address:#x}"));
             }
             let t1 = crate::tick::Tick::now();
-            let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
-            self.count_remade(crate::remade::Why::Supersede, slots.len());
-            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SupersedeNulled, slots.len() as u64);
-            for s in slots {
-                self.slot_set(s, None);
-                self.write_null_slot(s);
-                self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
-                self.superseded.push(heap + u64::from(s) * 32);
-            }
+            let released = self.slots_release(old, crate::slotrelease::Release::Await, heap, None);
+            self.count_remade(crate::remade::Why::Supersede, released);
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SupersedeNulled, released as u64);
             self.pf("be:    supersede: slots nulled", t1);
             if let Some(key) = self.placed_keys.remove(&old) {
                 self.placed_ids.remove(&key);
@@ -212,17 +212,9 @@ impl VulkanBackend {
                     // words (their words stay cached: which heap a slot index of the shared index
                     // space belongs to is not kept, audit A6; one shader-visible view heap at a
                     // time is the unproven assumption there).
-                    let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| s != index && self.slot_img.get(s as usize) == Some(&id)).collect();
-                    self.count_remade(crate::remade::Why::Level, slots.len());
-                    crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::LevelNulled, slots.len() as u64);
-                    for s in slots {
-                        self.slot_set(s, None);
-                        self.write_null_slot(s);
-                        self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
-                        let at = heap + u64::from(s) * 32;
-                        self.uncache.push(at);
-                        self.retry_slots.push(at);
-                    }
+                    let released = self.slots_release(id, crate::slotrelease::Release::Reread, heap, Some(index));
+                    self.count_remade(crate::remade::Why::Level, released);
+                    crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::LevelNulled, released as u64);
                     if self.texw.gpu_ahead.contains(&id) {
                         // C9.3 (audit A1): made again from title memory it would lose the GPU's bytes:
                         // kept as it is, said aloud.

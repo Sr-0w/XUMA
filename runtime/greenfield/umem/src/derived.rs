@@ -817,6 +817,18 @@ pub fn register_over_holes(kind: Kind, ranges: &[(u64, u64)]) -> DerivedId {
     with(|r, l| r.register_over_holes(l, kind, ranges))
 }
 
+/// The owner, at event `position` of the title's stream ([`Registry::advance`]), registers the
+/// objects of `what` (kind, the one range each is made from, over holes or not), in order: one
+/// round of the registry's and the ledger's locks for all of them. Textures come by the
+/// thousand while the title streams (vk309: two lock rounds per texture, 46 us each, 7.5 s of a
+/// 111 s scene on the renderer thread).
+pub fn register_at(position: u64, what: &[(Kind, (u64, u64), bool)]) -> Vec<DerivedId> {
+    with(|r, l| {
+        r.advance(l, position);
+        what.iter().map(|&(kind, range, holes)| r.register_with(l, kind, &[range], holes)).collect()
+    })
+}
+
 /// See [`Registry::pending_over`].
 pub fn pending_over(ranges: &[(u64, u64)]) -> bool {
     with(|r, l| r.pending_over(l, ranges))

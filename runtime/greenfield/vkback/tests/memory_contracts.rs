@@ -464,8 +464,14 @@ fn rig() -> Rig {
     let cpu_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cpu = cpu_reads.clone();
     be.set_texture_provider(Box::new(move |k| {
-        let frame::texture::TexKey::Object(id) = k else { return None };
-        let (desc, address) = *known.lock().unwrap().get(id)?;
+        // (A placed texture is its own description, as the live provider reads it: `live.rs` `provide`.)
+        let (desc, address) = match k {
+            frame::texture::TexKey::Object(id) => *known.lock().unwrap().get(id)?,
+            frame::texture::TexKey::Placed { address, desc } => {
+                let bytes: Vec<u8> = desc.iter().flat_map(|w| w.to_le_bytes()).collect();
+                (ResourceDesc::parse(&bytes)?, *address)
+            }
+        };
         let info = frame::texture::TextureInfo::build(*k, desc, Some(address), None, 0)?;
         if !cpu.load(std::sync::atomic::Ordering::Acquire) {
             return Some((info, None));
@@ -3007,6 +3013,176 @@ fn card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes() {
     assert_eq!((in_ram, after), (0x2200_0000, 0x2200_0000), "the GPU write did not land in title memory");
     assert!(stats.evicted[umem::cardcopy::Evict::GpuWrite as usize] >= 1);
     assert_eq!(early, 0, "a copy was bound in before its fill's submission was published");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The texture stream (vkback texstream.rs; docs/xuma/streaming.md; `XUMA_TEXSTREAM`)
+// ---------------------------------------------------------------------------------------------
+
+/// The title's record of a shader view placed over a swizzled texture of `layers` layers at
+/// `address` (no resource object: the description words, then the view's with the address in
+/// words 10 and 11). Swizzled, so always a copy filled from title memory.
+fn placed_texture(address: usize, layers: u16) -> frame::views::View {
+    let mut resource = [0u32; 14];
+    resource[0] = 3;
+    resource[4] = SIDE;
+    resource[6] = SIDE;
+    resource[7] = u32::from(layers) | 1 << 16;
+    resource[8] = RGBA8;
+    resource[9] = 1;
+    resource[11] = copy_layout(layers);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&SRV_2D);
+    desc[10] = address as u32;
+    desc[11] = (address as u64 >> 32) as u32;
+    frame::views::View::Placed { unordered: false, resource, desc }
+}
+
+const STREAM_NOT_DRAINED: &str = "texture stream: a submission while textures its slots show were noticed and not drained (no fill ordered ahead of it)";
+
+/// The stream's batch (streaming.md sections 3 and 5), on the production path of placed textures
+/// named by an Execute's index slots:
+/// * the textures are noticed at their slot writes and nothing is asked of the guard layer then;
+/// * the drain ahead of the lists registers them and orders their first fills: the lists read
+///   their contents, never an empty texture;
+/// * a store made after the notice and before the submission is in what the fill reads (the fill
+///   runs on the GPU behind the submission);
+/// * the guards of the whole batch are asked for before the submission that holds the fills is
+///   handed to the queue, in one call: none waits past it;
+/// * there is no final state: a write reported after the fill (an exact writer, then the guards)
+///   reaches the copy before the next lists.
+/// The same reads with the per-texture path (`XUMA_TEXSTREAM=0`) as the control.
+#[test]
+fn stream_placed_textures_are_registered_guarded_and_filled_with_their_batch() {
+    for level in [0u32, 1] {
+        let mut r = live_rig();
+        r.be().set_texstream(level);
+        let (ta, tb) = (0xa700_0000u32, 0xb700_0000u32);
+        let s = slot_scene(&mut r, [0, 0, 0]);
+        fill_words_swizzled(s.tex[0], 2, ta);
+        fill_words_swizzled(s.tex[1], 2, tb);
+        let (i, j) = (11u32, 12u32);
+        let out = s.out as u64;
+        let errors = umem::loud::count(STREAM_NOT_DRAINED);
+        let _ = vkback::texwatch::take_requests(usize::MAX);
+        // The Execute, step by step as `live.rs` makes it.
+        r.event();
+        let be = r.be();
+        be.derived_reach();
+        be.index_slots_begin();
+        for (slot, at) in [(i, s.tex[0]), (j, s.tex[1])] {
+            be.write_view(&frame::backend::SlotView { addr: s.slot(slot) as u64, words: [1, slot, 2], resolved: frame::views::Resolved::View(placed_texture(at, 2)) });
+        }
+        be.index_slots_end();
+        let asked_at_the_notice = vkback::texwatch::take_requests(usize::MAX).len();
+        // A store of the title between the notice and the submission.
+        let tb2 = 0xb800_0000u32;
+        fill_words_swizzled(s.tex[1], 2, tb2);
+        be.refresh_dirty();
+        let asked_at_the_drain = vkback::texwatch::take_requests(usize::MAX).len();
+        be.begin_list(LIST, ALLOCATOR, 0);
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        let asked_at_the_submission = vkback::texwatch::take_requests(usize::MAX);
+        let waiting = be.texw.has_requests();
+        let v = be.submitted_serial();
+        r.wait(v);
+        let first = (s.probe(0), s.probe(1));
+        // No final state: an exact write, then a store the guards report.
+        let ta2 = 0xa900_0000u32;
+        fill_words_swizzled(s.tex[0], 2, ta2);
+        r.title_wrote(s.tex[0], PAGE);
+        let tb3 = 0xba00_0000u32;
+        fill_words_swizzled(s.tex[1], 2, tb3);
+        r.guard_reported(s.tex[1]);
+        // (A report by page is filled within the refresh's budget of the present: a new one.)
+        r.present();
+        let v = r.execute_with_slots(&[], |be| {
+            be.probe_slot(i, out + 16);
+            be.probe_slot(j, out + 24);
+        });
+        r.wait(v);
+        let later = (s.probe(2), s.probe(3));
+        let errors = umem::loud::count(STREAM_NOT_DRAINED) - errors;
+        s.end(r);
+        assert_eq!(first, ((ta, PROBE_RAN), (tb2, PROBE_RAN)), "level {level}: the lists did not read the textures' contents at their first use (texel, mark of slots i and j); the second holds the store made before its submission");
+        assert_eq!(later, ((ta2, PROBE_RAN), (tb3, PROBE_RAN)), "level {level}: a write reported after the first fill did not reach the copy");
+        assert_eq!(errors, 0, "level {level}: a submission left with noticed textures");
+        let guards = |v: &[(u64, u64)]| v.iter().filter(|r| r.1 & vkback::texwatch::UNGUARD == 0).count();
+        if level >= 1 {
+            assert_eq!((asked_at_the_notice, asked_at_the_drain), (0, 0), "guards were asked for per texture, before the batch's submission");
+            assert_eq!(guards(&asked_at_the_submission), 2, "the batch's guards were not asked for with its submission: {asked_at_the_submission:x?}");
+            assert!(!waiting, "guard requests waited past the submission that holds their fills");
+        } else {
+            assert!(asked_at_the_notice + asked_at_the_drain >= 2, "the control arm did not take the per-texture path");
+        }
+    }
+}
+
+/// A texture noticed by an Execute whose lists are left out (dropped under lag: no drain, no
+/// submission) is drained by the next Execute: its guard goes up with the submission that holds
+/// its first fill, and that fill holds a store made in between.
+#[test]
+fn stream_a_texture_noticed_by_one_execute_and_drained_by_a_later_one_is_guarded_with_its_fill() {
+    let mut r = live_rig();
+    r.be().set_texstream(1);
+    let ta = 0xa300_0000u32;
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    fill_words_swizzled(s.tex[0], 2, ta);
+    let i = 21u32;
+    let out = s.out as u64;
+    let _ = vkback::texwatch::take_requests(usize::MAX);
+    r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.index_slots_begin();
+    be.write_view(&frame::backend::SlotView { addr: s.slot(i) as u64, words: [1, i, 2], resolved: frame::views::Resolved::View(placed_texture(s.tex[0], 2)) });
+    be.index_slots_end();
+    // (No refresh, no lists, no submission: the Execute's lists were dropped.)
+    let asked_early = vkback::texwatch::take_requests(usize::MAX).len();
+    let ta2 = 0xa400_0000u32;
+    fill_words_swizzled(s.tex[0], 2, ta2);
+    let v = r.execute_with_slots(&[], |be| {
+        be.probe_slot(i, out);
+    });
+    let asked = vkback::texwatch::take_requests(usize::MAX);
+    let waiting = r.be().texw.has_requests();
+    r.wait(v);
+    let got = s.probe(0);
+    s.end(r);
+    assert_eq!(asked_early, 0, "a guard was asked for at the notice");
+    assert_eq!(asked.iter().filter(|r| r.1 & vkback::texwatch::UNGUARD == 0).count(), 1, "the guard did not go up with the submission of the fill: {asked:x?}");
+    assert!(!waiting);
+    assert_eq!(got, (ta2, PROBE_RAN), "the first fill, made by a later drain, does not hold the bytes there at its submission");
+}
+
+/// A texture noticed and ended within one batch of slot reads (another description placed at its
+/// address before the drain) is not registered, filled or guarded; the one that replaced it is.
+#[test]
+fn stream_a_texture_superseded_before_its_drain_leaves_nothing_behind() {
+    let mut r = live_rig();
+    r.be().set_texstream(1);
+    let ta = 0xa500_0000u32;
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    fill_words_swizzled(s.tex[0], 3, ta);
+    let (i, j) = (31u32, 32u32);
+    let out = s.out as u64;
+    let _ = vkback::texwatch::take_requests(usize::MAX);
+    let before = umem::loud::total();
+    let v = r.execute_views(&[(s.slot(i), placed_texture(s.tex[0], 2)), (s.slot(j), placed_texture(s.tex[0], 3))], |be| {
+        be.probe_slot(j, out);
+    });
+    let asked = vkback::texwatch::take_requests(usize::MAX);
+    r.wait(v);
+    let got = s.probe(0);
+    let line = r.be().stream_report();
+    let errors = umem::loud::total() - before;
+    s.end(r);
+    assert_eq!(got, (ta, PROBE_RAN), "the texture placed last does not hold its memory's bytes");
+    assert_eq!(asked.len(), 1, "one guard request, for the texture that stayed: {asked:x?}");
+    assert!(line.contains("noticed 2, registered by drains 1 in 1 drains, gone before their drain 1"), "the stream's line: {line}");
+    assert_eq!(errors, 0, "rule-32 errors in the batch");
 }
 
 // ---------------------------------------------------------------------------------------------
