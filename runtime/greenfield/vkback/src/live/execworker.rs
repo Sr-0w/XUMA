@@ -387,6 +387,25 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         Some(loc.device_address)
     }
 
+    /// A read a replica holds whole (vertex and index buffers, root constant views, copy sources):
+    /// the replica's location (derived/resolve.rs), the pages noted as read.
+    #[inline]
+    fn replica_read(&mut self, addr: u64, len: u64) -> Option<umem::GpuLocation> {
+        let l = self.snap.replicas.cover(addr, len)?;
+        crate::maporder::check(addr, len);
+        crate::usage::note(addr, len);
+        crate::derived::resolve::WORKER_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(l)
+    }
+
+    /// A vertex or index buffer: `span`, on a replica that holds it whole.
+    fn read_span(&mut self, addr: u64, len: u64, what: &'static str) -> Option<umem::GpuLocation> {
+        match self.replica_read(addr, len) {
+            Some(l) => Some(l),
+            None => self.span(addr, len, what),
+        }
+    }
+
     fn span(&mut self, addr: u64, len: u64, what: &'static str) -> Option<umem::GpuLocation> {
         let end = addr.saturating_add(len);
         for &(s, e, buf, off, va) in &self.span_cache {
@@ -431,7 +450,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             let va = match (*c, *slot) {
                 ('s', 255) => self.snap.strides_addr,
                 _ => match self.rec.root_view(stage, *slot) {
-                    Some(a) => match self.device_addr_cached(a) {
+                    // A root constant view a replica holds reads the replica (derived/resolve.rs).
+                    Some(a) => match (*c == 'c').then(|| self.replica_read(a, crate::derived::resolve::ROOT_CBV).map(|l| l.device_address)).flatten().or_else(|| self.device_addr_cached(a)) {
                         Some(d) => Some(d),
                         None => {
                             self.fail("root view over memory that is not committed", format!("{c}{slot} = {a:#x}"));
@@ -677,7 +697,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         if !call_kind_mesh {
             for &s in &**vb_slots {
                 let vv = self.rec.vertex_views[s as usize];
-                let (buf, off, size, stride) = match vv.and_then(|v| self.span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
+                let (buf, off, size, stride) = match vv.and_then(|v| self.read_span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
                     Some((l, v)) => (l.buffer, l.offset, u64::from(v.size).min(l.remaining), u64::from(v.stride)),
                     None => {
                         let (a, tl) = (vv.map(|v| v.address), vv.map_or(String::new(), |v| umem::timeline::hole("vertex buffer over no title memory", v.address)));
@@ -703,7 +723,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             let iv = self
                 .rec
                 .index_view
-                .and_then(|v| self.span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
+                .and_then(|v| self.read_span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
             match iv {
                 Some((l, v)) => {
                     let (ty, isz) = if v.format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
@@ -966,11 +986,15 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
 
     fn copy_memory_range(&mut self, mut dst: u64, mut src: u64, mut len: u64) {
         self.pre_op("op: copy");
+        // A source a replica holds whole is read from the replica (derived/resolve.rs).
+        let src0 = src;
+        let replica = self.replica_read(src, len);
         while len > 0 {
-            let (Some(d), Some(s)) = (
-                self.snap.tm.and_then(|t| t.locate(dst)),
-                self.snap.tm.and_then(|t| t.locate(src)),
-            ) else {
+            let s = match replica {
+                Some(c) => Some(umem::GpuLocation { offset: c.offset + (src - src0), device_address: c.device_address + (src - src0), remaining: c.remaining - (src - src0), ..c }),
+                None => self.snap.tm.and_then(|t| t.locate(src)),
+            };
+            let (Some(d), Some(s)) = (self.snap.tm.and_then(|t| t.locate(dst)), s) else {
                 self.fail("memory copy over memory that is not committed", format!("{dst:#x} <- {src:#x}"));
                 return;
             };
@@ -1475,6 +1499,7 @@ mod tests {
                 HashMap::default(),
             );
             let va = crate::slotcache::Paged::default();
+            let replicas = crate::derived::resolve::Table::default();
             let snap = BackendSnap {
                 built: &built_empty.0,
                 pipelines: &built_empty.1,
@@ -1495,6 +1520,7 @@ mod tests {
                 merge_pass: true,
                 clear_convert: true,
                 skip_rr: true,
+                replicas: &replicas,
             };
             let mut att_set = HashSet::default();
             let mut w = WorkerCtx {
@@ -1561,6 +1587,7 @@ mod tests {
             HashMap::default(),
         );
         let va = crate::slotcache::Paged::default();
+        let replicas = crate::derived::resolve::Table::default();
         let snap = BackendSnap {
             built: &built_empty.0,
             pipelines: &built_empty.1,
@@ -1581,6 +1608,7 @@ mod tests {
             merge_pass: true,
             clear_convert: true,
             skip_rr: true,
+            replicas: &replicas,
         };
         let mut rec = ListRec::new();
         let mut out = ListOut::default();

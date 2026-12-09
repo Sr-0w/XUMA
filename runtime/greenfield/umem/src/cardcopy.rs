@@ -1,5 +1,8 @@
-//! Card-side copies of title pages (docs/xuma/pass-a.md, "Card-side copies: implementation plan"
-//! and "Revised design after the larp audit"): a page the card reads steadily gets a copy in the
+//! Card-side copies of title pages bound into the title window: the first slice (docs/xuma/pass-a.md,
+//! "Card-side copies: implementation plan" and "Revised design after the larp audit"), kept off
+//! behind `UMEM_CARD_REBIND` (below) as the window-rebinding path (ARCHITECTURE.md 13.7); the
+//! replicas at their own address (replica.rs) are what `UMEM_CARD_COPY_MB` drives by default.
+//! The first slice: a page the card reads steadily gets a copy in the
 //! card's own memory, and the title window's binding of every title address that shows the page
 //! points at the copy, so every shader, view and alias reads VRAM with no translator change.
 //!
@@ -42,6 +45,18 @@ use std::collections::{BTreeMap, HashMap};
 /// points the views back at RAM: slower, never wrong); 0 stops new copies and evicts the rest.
 /// Removal: once the A/B is answered, the mechanism is the default or goes.
 pub static LIMIT_MB: Switch = Switch::new("UMEM_CARD_COPY_MB", SwitchKind::Num, 0);
+
+/// `UMEM_CARD_REBIND` (ab, runtime, default 0). Owner: pass A, card-side copies. Reason: the first
+/// slice (this module: copies bound into the title window) is kept, off, as the window-rebinding
+/// path ARCHITECTURE.md 13.7 keeps for home moves, and for A/B against the replicas (replica.rs,
+/// vkback derived/replica.rs), which `UMEM_CARD_COPY_MB` drives by default. 1: `UMEM_CARD_COPY_MB`
+/// drives this module instead (no replica is made). Removal: when home moves get their own policy.
+pub static REBIND: Switch = Switch::new("UMEM_CARD_REBIND", SwitchKind::Flag, 0);
+
+/// The MiB of copies bound into the window: `UMEM_CARD_COPY_MB` under `UMEM_CARD_REBIND=1`, else 0.
+pub fn rebind_mb() -> u64 {
+    if REBIND.get() != 0 { LIMIT_MB.get() } else { 0 }
+}
 
 /// One block of copies' memory.
 const BLOCK: u64 = 64 << 20;
@@ -175,7 +190,7 @@ impl Memory {
     /// The first call with the switch set makes the setup: the title window's memory types must
     /// include a device-local one, else a rule-32 error and the feature stays off (said once).
     pub fn card_on(&self) -> bool {
-        if LIMIT_MB.get() == 0 {
+        if rebind_mb() == 0 {
             return false;
         }
         let mut st = self.lock_state();
@@ -208,7 +223,7 @@ impl Memory {
         match pick {
             Some(t) => {
                 st.cards.mem_type = Some(t);
-                self.log(&format!("umem: card copies: up to {} MiB of copies in memory type {t} (device local), blocks of {} MiB; the title window binds types {:#x}", LIMIT_MB.get(), BLOCK >> 20, req.memory_type_bits));
+                self.log(&format!("umem: card copies: up to {} MiB of copies in memory type {t} (device local), blocks of {} MiB; the title window binds types {:#x}", rebind_mb(), BLOCK >> 20, req.memory_type_bits));
                 true
             }
             None => {
@@ -221,7 +236,7 @@ impl Memory {
 
     /// The copy's bytes most: `UMEM_CARD_COPY_MB` in 64 KiB pieces.
     fn card_limit_pieces() -> u64 {
-        LIMIT_MB.get().saturating_mul(1 << 20) / PAGE
+        rebind_mb().saturating_mul(1 << 20) / PAGE
     }
 
     /// Makes a copy of the page the ledger shows at `addr` (not bound in yet): a piece of the
@@ -233,7 +248,7 @@ impl Memory {
         let mut grown = false;
         loop {
             let mut st = self.lock_state();
-            if LIMIT_MB.get() == 0 || !self.card_setup(&mut st) {
+            if rebind_mb() == 0 || !self.card_setup(&mut st) {
                 return Err(Refusal::Off);
             }
             let (number, views) = {

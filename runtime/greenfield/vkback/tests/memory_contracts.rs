@@ -2934,8 +2934,10 @@ const CARD_EARLY: &str = "card copy bound before its fill was published";
 /// own GPU work into the page evicts the copy before it lands: the bytes are in title memory.
 #[test]
 fn card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes() {
-    umem::cardcopy::LIMIT_MB.set("16").unwrap();
+    // The first slice: copies bound into the window, under `UMEM_CARD_REBIND=1`.
     let mut r = rig();
+    umem::cardcopy::REBIND.set("1").unwrap();
+    umem::cardcopy::LIMIT_MB.set("16").unwrap();
     let early = umem::loud::count(CARD_EARLY);
     let w = window_low(64 * MIB);
     let (a, out, src) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize);
@@ -2992,6 +2994,7 @@ fn card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes() {
     let stats = r.mem.card_stats();
     let early = umem::loud::count(CARD_EARLY) - early;
     umem::cardcopy::LIMIT_MB.set("0").unwrap();
+    umem::cardcopy::REBIND.set("0").unwrap();
     title.end();
     r.end();
     assert!(bound, "no copy of a page read every frame was bound in after {frames} frames ({number:?}); {line}");
@@ -3004,4 +3007,198 @@ fn card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes() {
     assert_eq!((in_ram, after), (0x2200_0000, 0x2200_0000), "the GPU write did not land in title memory");
     assert!(stats.evicted[umem::cardcopy::Evict::GpuWrite as usize] >= 1);
     assert_eq!(early, 0, "a copy was bound in before its fill's submission was published");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replicas (umem replica.rs, vkback derived/replica.rs and derived/resolve.rs; ARCHITECTURE.md
+// 13.2; docs/xuma/pass-a.md "Card-side copies, second design")
+// ---------------------------------------------------------------------------------------------
+
+const REPLICA_STALE_VIEW: &str = "replicas: a slot view names a replica that left or does not hold the view";
+
+/// A raw shader view of the first `bytes` bytes of a buffer (`D3D12_SHADER_RESOURCE_VIEW_DESC`:
+/// dimension buffer, the default mapping, `FirstElement` 0, `NumElements` in words, flag raw).
+fn raw_srv(bytes: u32) -> [u32; 10] {
+    [0, 1, 5768, 0, 0, 0, bytes / 4, 0, 1, 0]
+}
+
+/// The same as an unordered view (`D3D12_UNORDERED_ACCESS_VIEW_DESC`).
+fn raw_uav(bytes: u32) -> [u32; 10] {
+    [0, 1, 0, 0, bytes / 4, 0, 0, 0, 1, 0]
+}
+
+impl Rig {
+    /// `execute_with_slots` with any views (slot address, view).
+    fn execute_views(&mut self, views: &[(usize, frame::views::View)], record: impl FnOnce(&mut VulkanBackend)) -> u64 {
+        let seq = self.event();
+        let be = self.be();
+        be.derived_reach();
+        be.index_slots_begin();
+        for (addr, view) in views {
+            be.write_view(&frame::backend::SlotView { addr: *addr as u64, words: [seq as u32, *addr as u32, 2], resolved: frame::views::Resolved::View(view.clone()) });
+        }
+        be.index_slots_end();
+        be.refresh_dirty();
+        be.begin_list(LIST, ALLOCATOR, 0);
+        record(be);
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        be.submitted_serial()
+    }
+
+    /// A present as the live loop makes it, with the copies' turn (`live/present.rs`).
+    fn replica_present(&mut self, n: &mut u64) {
+        self.present();
+        *n += 1;
+        let p = *n;
+        self.be().card_present(p);
+        self.be().replica_present(p);
+    }
+}
+
+/// Replicas, end to end on the renderer, with what a shader reads through the slots (the slot
+/// probe, binding 4 for a shader view and 6 for a constant view):
+/// * a shader view and a constant view the slots show over a buffer get a replica at a present,
+///   and the slots, written once (the live cache keeps them), are resolved onto it: the GPU reads
+///   the replica (a CPU store nobody reported is not seen);
+/// * a reported CPU store is refreshed into the replica before the next ops;
+/// * a remap of the replicated address to another page is filled again: the views read the page
+///   the address shows now, never the old one;
+/// * a GPU write of ours into the range ends the replica before the write's op: the views are
+///   resolved to the window again (the reads after it see the write), and the piece goes back
+///   once the reader passed.
+#[test]
+fn replicas_serve_read_views_and_follow_cpu_writes_remaps_and_gpu_writes() {
+    // (Set under the GPU tests' lock the rig holds: the switches are the process's.)
+    let mut r = live_rig();
+    umem::cardcopy::REBIND.set("0").unwrap();
+    umem::cardcopy::LIMIT_MB.set("16").unwrap();
+    let stale = umem::loud::count(REPLICA_STALE_VIEW);
+    let w = window_low(64 * MIB);
+    let (buf, out, other, src, heap) = (w, w + 8 * MIB as usize, w + 16 * MIB as usize, w + 24 * MIB as usize, w + 32 * MIB as usize);
+    let mut title = Title::new(&r.mem, 4);
+    title.map(buf, 0);
+    title.map(out, 1);
+    title.map(other, 2);
+    title.map(src, 3);
+    const BUF: u64 = 0x2201;
+    const SRC: u64 = 0x2202;
+    r.buffer(BUF, buf, PAGE);
+    r.buffer(SRC, src, PAGE);
+    r.view_heap(heap);
+    fill_words(buf, 64, 0x1100_0000);
+    fill_words(other, 64, 0x4400_0000);
+    fill_words(src, 64, 0x5500_0000);
+    let (i, j) = (21u32, 23u32);
+    let views = [(heap + i as usize * 32, frame::views::View::Shader { resource: BUF, desc: Some(raw_srv(4096)) }), (heap + j as usize * 32, frame::views::View::Constant { address: buf as u64, size: 256 })];
+    let o = out as u64;
+    let read = |r: &mut Rig, views: &[(usize, frame::views::View)], before: &mut dyn FnMut(&mut VulkanBackend)| -> (u32, u32) {
+        unsafe {
+            wr(out, 0);
+            wr(out + 16, 0);
+        }
+        let v = r.execute_views(views, |be| {
+            before(be);
+            assert!(be.probe_buffer_slot(i, o, false) && be.probe_buffer_slot(j, o + 16, true), "the slot probe was not recorded");
+        });
+        r.wait(v);
+        unsafe { (rd(out), rd(out + 16)) }
+    };
+    let mut n = 0u64;
+    let first = read(&mut r, &views, &mut |_| {});
+    let mut frames = 0;
+    while r.be().replica_counts().views < 2 && frames < 32 {
+        read(&mut r, &[], &mut |_| {});
+        r.replica_present(&mut n);
+        frames += 1;
+    }
+    let made = r.be().replica_counts();
+    // (The fill runs in the next submission's setup: one list after it.)
+    read(&mut r, &[], &mut |_| {});
+    // A store nobody reported: the views read the replica.
+    unsafe { wr(buf, 0x3300_0000) };
+    let unreported = read(&mut r, &[], &mut |_| {});
+    // The guards report it: refreshed before the next ops.
+    r.guard_reported(buf);
+    let reported = read(&mut r, &[], &mut |_| {});
+    // The title shows another page at the address: filled again.
+    title.map(buf, 2);
+    let remapped = read(&mut r, &[], &mut |_| {});
+    let after_remap = r.be().replica_counts();
+    // Our GPU work copies SRC over the range, then the views are read in the same list.
+    let gpu = read(&mut r, &[], &mut |be| be.copy_buffer_region(BUF, 0, SRC, 0, 256));
+    let after_write = r.be().replica_counts();
+    let line = r.be().mem_report();
+    r.mem.collect_retired();
+    let held = r.mem.replica_stats();
+    let stale = umem::loud::count(REPLICA_STALE_VIEW) - stale;
+    umem::cardcopy::LIMIT_MB.set("0").unwrap();
+    title.end();
+    r.end();
+    assert_eq!(first, (0x1100_0000, 0x1100_0000), "the views do not read their buffer (setup)");
+    assert!(made.views >= 2, "no replica of the views' range after {frames} frames: {made:?}");
+    assert!(made.rewritten_in >= 2, "the slots written before the replica was made were not resolved onto it: {made:?}");
+    assert_eq!(unreported, (0x1100_0000, 0x1100_0000), "the GPU did not read the replica (a store nobody reported was seen): {made:?}");
+    assert_eq!(reported, (0x3300_0000, 0x3300_0000), "a reported CPU store was not refreshed into the replica");
+    assert_eq!(remapped, (0x4400_0000, 0x4400_0000), "after a remap the views did not read the page the address shows now");
+    assert!(after_remap.refills >= 1 && after_remap.views >= 2, "a remap ended the replica instead of filling it again: {after_remap:?}");
+    assert_eq!(gpu, (0x5500_0000, 0x5500_0000), "a GPU write of ours into the range was not seen by the views after it");
+    assert_eq!(after_write.views, 0, "views still on a replica after a GPU write into its range: {after_write:?}");
+    assert!(after_write.evicted[umem::replica::Evict::GpuWrite as usize] >= 1 && after_write.rewritten_out >= 2, "{after_write:?}");
+    assert_eq!(held.live as usize, after_write.ranges, "a replica's piece left live: {held:?} {after_write:?}");
+    assert!(line.contains("replicas (UMEM_CARD_COPY_MB 16)"), "the memory line: {line}");
+    assert_eq!(stale, 0, "a slot view named a replica that left");
+}
+
+/// An unordered view written over a replicated range ends the replica before the next op: writers
+/// always get the window, and the shader views over the range read the window again.
+#[test]
+fn an_unordered_view_over_a_replica_sends_its_readers_back_to_the_window() {
+    // (Set under the GPU tests' lock the rig holds: the switches are the process's.)
+    let mut r = live_rig();
+    umem::cardcopy::REBIND.set("0").unwrap();
+    umem::cardcopy::LIMIT_MB.set("16").unwrap();
+    let w = window_low(64 * MIB);
+    let (buf, out, heap) = (w, w + 8 * MIB as usize, w + 32 * MIB as usize);
+    let mut title = Title::new(&r.mem, 2);
+    title.map(buf, 0);
+    title.map(out, 1);
+    const BUF: u64 = 0x2301;
+    r.buffer(BUF, buf, PAGE);
+    r.view_heap(heap);
+    fill_words(buf, 64, 0x6600_0000);
+    let (i, k) = (31u32, 33u32);
+    let srv = [(heap + i as usize * 32, frame::views::View::Shader { resource: BUF, desc: Some(raw_srv(4096)) })];
+    let o = out as u64;
+    let read = |r: &mut Rig, views: &[(usize, frame::views::View)]| -> u32 {
+        unsafe { wr(out, 0) };
+        let v = r.execute_views(views, |be| {
+            be.probe_buffer_slot(i, o, false);
+        });
+        r.wait(v);
+        unsafe { rd(out) }
+    };
+    let mut n = 0u64;
+    read(&mut r, &srv);
+    let mut frames = 0;
+    while r.be().replica_counts().views < 1 && frames < 32 {
+        read(&mut r, &[]);
+        r.replica_present(&mut n);
+        frames += 1;
+    }
+    let made = r.be().replica_counts();
+    read(&mut r, &[]);
+    unsafe { wr(buf, 0x7700_0000) };
+    let on_replica = read(&mut r, &[]);
+    let uav = [(heap + k as usize * 32, frame::views::View::Unordered { resource: BUF, counter: 0, desc: Some(raw_uav(4096)) })];
+    let on_window = read(&mut r, &uav);
+    let after = r.be().replica_counts();
+    umem::cardcopy::LIMIT_MB.set("0").unwrap();
+    title.end();
+    r.end();
+    assert!(made.views >= 1, "no replica after {frames} frames: {made:?}");
+    assert_eq!(on_replica, 0x6600_0000, "the view did not read the replica");
+    assert_eq!(on_window, 0x7700_0000, "after an unordered view over the range the shader view still read the replica");
+    assert_eq!(after.views, 0, "{after:?}");
+    assert!(after.evicted[umem::replica::Evict::Unordered as usize] >= 1, "{after:?}");
 }

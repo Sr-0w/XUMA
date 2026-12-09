@@ -28,6 +28,7 @@ mod extents;
 pub(crate) use extents::try_alloc_extents;
 pub mod switches;
 pub mod cardcopy;
+pub mod replica;
 mod mapping;
 mod publish;
 pub use publish::observe_publications;
@@ -425,8 +426,9 @@ struct State {
     /// the title still holds their pages there, so the ledger goes on showing them while the book
     /// does not map them. Empty between the title's mapping calls.
     transit: BTreeMap<usize, usize>,
-    /// Card-side copies of title pages (cardcopy.rs).
+    /// Card-side copies of title pages (cardcopy.rs), and the memory of the replicas (replica.rs).
     cards: cardcopy::Cards,
+    replicas: replica::Replicas,
 }
 
 impl State {
@@ -459,7 +461,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new(), cards: Default::default() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
@@ -1396,6 +1398,7 @@ impl Drop for Memory {
             self.device.device_wait_idle().ok();
             self.reap_all(&mut st);
             self.card_teardown(&mut st);
+            self.replica_teardown(&mut st);
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
             drop(st);

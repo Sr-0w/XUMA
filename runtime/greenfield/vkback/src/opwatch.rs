@@ -81,8 +81,14 @@ impl crate::VulkanBackend {
         // The copy reads its source through the title window (usage.rs: the pages the card reads).
         crate::usage::note(src, len);
         let cb = self.pre_op(cb, "op: copy");
+        // A source a replica holds whole is read from the replica (derived/resolve.rs).
+        let card = self.replica_read(src, len, 3);
         while len > 0 {
-            let (Some(d), Some(s)) = (self.tm.as_ref().and_then(|t| t.locate(dst)), self.tm.as_ref().and_then(|t| t.locate(src))) else {
+            let s = match card {
+                Some(c) => Some(umem::GpuLocation { offset: c.offset + (src - src0), device_address: c.device_address + (src - src0), remaining: c.remaining - (src - src0), ..c }),
+                None => self.tm.as_ref().and_then(|t| t.locate(src)),
+            };
+            let (Some(d), Some(s)) = (self.tm.as_ref().and_then(|t| t.locate(dst)), s) else {
                 self.fail("memory copy over memory that is not committed", || format!("{dst:#x} <- {src:#x}"));
                 return;
             };

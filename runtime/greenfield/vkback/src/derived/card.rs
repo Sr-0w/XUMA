@@ -1,5 +1,8 @@
-//! The renderer's side of card-side copies (umem cardcopy.rs; docs/xuma/pass-a.md "Card-side
-//! copies: implementation plan"): which pages get a copy, the copies' fills and uploads in the
+//! The renderer's side of card-side copies bound into the title window (umem cardcopy.rs; the
+//! first slice of docs/xuma/pass-a.md "Card-side copies: implementation plan"), kept off as the
+//! window-rebinding path (ARCHITECTURE.md 13.7): it runs only under `UMEM_CARD_REBIND=1`, where
+//! `UMEM_CARD_COPY_MB` drives it instead of the replicas (replica.rs). The first slice: which
+//! pages get a copy, the copies' fills and uploads in the
 //! setup of the submission that follows, their evictions before a write of ours lands, and the
 //! STRICT samples. umem owns the copies, their memory and their binds; this file decides and
 //! orders.
@@ -30,7 +33,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
-use umem::cardcopy::{Evict, Refusal, EVICT_KINDS, EVICT_NAMES, LIMIT_MB};
+use umem::cardcopy::{Evict, Refusal, EVICT_KINDS, EVICT_NAMES, rebind_mb as limit_mb};
 use umem::derived::{Cause, DerivedId};
 
 const PAGE: u64 = umem::ledger::PAGE;
@@ -148,7 +151,7 @@ impl crate::VulkanBackend {
         let first = addr & !(PAGE - 1);
         let end = addr.saturating_add(len);
         let cards = &mut self.derived.cards;
-        if LIMIT_MB.get() != 0 && cards.writes.last() != Some(&(first, end)) && cards.writes.len() < WRITES_KEPT {
+        if limit_mb() != 0 && cards.writes.last() != Some(&(first, end)) && cards.writes.len() < WRITES_KEPT {
             // Held out of the selection at the present (`Cards::fold_writes`).
             cards.writes.push((first, end));
         }
@@ -163,7 +166,7 @@ impl crate::VulkanBackend {
 
     /// The root UAVs of a draw or dispatch about to be recorded (address only: the page at it).
     pub(crate) fn card_root_uavs(&mut self, stage: frame::backend::Stage, trs: &[crate::shader::Translated]) {
-        if LIMIT_MB.get() == 0 && self.derived.cards.by_addr.is_empty() {
+        if limit_mb() == 0 && self.derived.cards.by_addr.is_empty() {
             return;
         }
         for tr in trs {
@@ -328,13 +331,13 @@ impl crate::VulkanBackend {
         let mut lines: Vec<String> = crate::usage::present().into_iter().collect();
         self.derived.cards.present = present;
         let Some(m) = self.tm.as_ref().map(|t| t.m.clone()) else { return lines };
-        if LIMIT_MB.get() == 0 && self.derived.cards.live.is_empty() {
+        if limit_mb() == 0 && self.derived.cards.live.is_empty() {
             return lines;
         }
         self.card_drain_hazards();
         self.derived.cards.fold_writes();
         // Past the limit (lowered at run time): the least-read copies go first.
-        let limit = (LIMIT_MB.get() << 20) / PAGE;
+        let limit = (limit_mb() << 20) / PAGE;
         if self.derived.cards.live.len() as u64 > limit {
             let bits: HashMap<u64, u8> = crate::usage::history().into_iter().collect();
             let mut by: Vec<(u32, u64)> = self.derived.cards.live.iter().map(|(&n, c)| (c.views.iter().map(|v| bits.get(&(v / PAGE)).map_or(0, |b| b.count_ones())).max().unwrap_or(0), n)).collect();
@@ -358,7 +361,7 @@ impl crate::VulkanBackend {
                 }
             }
         }
-        if LIMIT_MB.get() != 0 && present % SELECT_EVERY == 0 && m.card_on() {
+        if limit_mb() != 0 && present % SELECT_EVERY == 0 && m.card_on() {
             self.card_select(&m, limit);
         }
         if umem::loud::strict() {
@@ -539,7 +542,7 @@ impl crate::VulkanBackend {
     /// The memory line's part (residency.rs `mem_report`).
     pub(crate) fn card_line(&self) -> String {
         let s = &self.derived.cards.stats;
-        if LIMIT_MB.get() == 0 && s.made == 0 {
+        if limit_mb() == 0 && s.made == 0 {
             return "card copies off (UMEM_CARD_COPY_MB 0)".into();
         }
         let u = self.tm.as_ref().map(|t| t.m.card_stats()).unwrap_or_default();
@@ -547,7 +550,7 @@ impl crate::VulkanBackend {
         let held = self.derived.cards.held.len();
         format!(
             "card copies (UMEM_CARD_COPY_MB {}): pages copied {} ({} MiB; {} filling, {} retiring; memory held {} MiB), made {}, brought in {}; uploads {} ({:.1} pages/frame lately); evictions by cause: {}; pages held out {held}; refused: no room {}, not settled {}, taken {}, other {}; STRICT samples checked {} (left out, written since {}), differing {}",
-            LIMIT_MB.get(),
+            limit_mb(),
             u.bound,
             u.bound * PAGE >> 20,
             u.filling,

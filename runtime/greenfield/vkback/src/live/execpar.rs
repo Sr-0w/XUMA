@@ -335,6 +335,8 @@ struct BackendSnap<'a> {
     merge_pass: bool,
     clear_convert: bool,
     skip_rr: bool,
+    /// The replicas the reads of the lists resolve to (derived/resolve.rs).
+    replicas: &'a crate::derived::resolve::Table,
 }
 
 pub(super) fn snap_target_sub(
@@ -1126,6 +1128,7 @@ impl Live {
                     crate::rtcheck::copy(db + doff, sb + soff, len);
                     crate::maporder::check(sb + soff, len);
                     crate::maporder::check(db + doff, len);
+                    self.be.replica_hazard(db + doff, len, umem::replica::Evict::GpuWrite);
                 }
                 Entry::CopyResource => {
                     let mut a = frame::rd::Rd::new(&c.args);
@@ -1135,6 +1138,7 @@ impl Live {
                         crate::rtcheck::copy(db, sb, n);
                         crate::maporder::check(sb, n);
                         crate::maporder::check(db, n);
+                        self.be.replica_hazard(db, n, umem::replica::Evict::GpuWrite);
                     } else {
                         self.be.used_now(src);
                         self.be.census_copy_dst(dst);
@@ -1155,6 +1159,7 @@ impl Live {
                     if count > 0 && offset + total <= size && kind == 2 {
                         self.be.stamps.push((base + offset, 1, count, bytes));
                     }
+                    self.be.replica_hazard(base + offset, total, umem::replica::Evict::GpuWrite);
                 }
                 Entry::CopyMemory => {
                     let mut a = frame::rd::Rd::new(&c.args);
@@ -1162,6 +1167,7 @@ impl Live {
                     crate::rtcheck::copy(dst, src, len);
                     crate::maporder::check(src, len);
                     crate::maporder::check(dst, len);
+                    self.be.replica_hazard(dst, len, umem::replica::Evict::GpuWrite);
                 }
                 Entry::Write64 => {
                     let mut a = frame::rd::Rd::new(&c.args);
@@ -1169,8 +1175,26 @@ impl Live {
                     if flags == 1 || flags == 2 {
                         self.be.stamps.push((addr, flags as u8, 1, 8));
                     }
+                    self.be.replica_hazard(addr, 8, umem::replica::Evict::GpuWrite);
+                }
+                Entry::Write32 => {
+                    let addr = frame::rd::Rd::new(&c.args).u64();
+                    self.be.replica_hazard(addr, 4, umem::replica::Evict::GpuWrite);
                 }
                 _ => {}
+            }
+        }
+        // Replicas: the list's writes above, and its root views a program of the list takes as
+        // unordered, end the replicas under them before the chunk is recorded (its recorders
+        // cannot; derived/resolve.rs).
+        if !self.be.derived.replicas.live.is_empty() {
+            let pipes: Vec<u64> = cl.pipes.iter().map(|p| p.0).collect();
+            for c in calls {
+                if matches!(Entry::from_u16(c.entry), Some(Entry::GraphicsView | Entry::ComputeView)) {
+                    let mut a = frame::rd::Rd::new(&c.args);
+                    let (slot, addr) = (a.u32(), a.u64());
+                    self.be.replica_list_root_view(slot, addr, &pipes);
+                }
             }
         }
 
@@ -1206,6 +1230,8 @@ impl Live {
         let n = specs.len();
         let mut outs: Vec<ListOut> = (0..n).map(|_| ListOut::default()).collect();
         let want_total = (LIST_THREADS.get() as usize).clamp(1, MAX_LIST_THREADS).min(n);
+        // Replicas that left in the pre-pass: their views resolved to the window before the chunk.
+        self.be.replica_settle();
         let snap = BackendSnap {
             built: &self.be.built,
             pipelines: &self.be.pipelines,
@@ -1226,6 +1252,7 @@ impl Live {
             merge_pass: self.be.merge_pass,
             clear_convert: self.be.clear_convert,
             skip_rr: skip_rr_setting(),
+            replicas: &self.be.derived.replicas.table,
         };
 
         thread_local! {

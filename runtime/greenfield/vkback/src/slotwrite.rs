@@ -644,6 +644,7 @@ impl VulkanBackend {
                 // the next submission's slot update, which no earlier batch reads, slotstore.rs.)
                 let blob = self.img_blob(binding, view);
                 self.queue_desc(binding, index, &blob);
+                self.replica_slot_image(index);
                 self.show_image(index, im);
                 if self.placed_keys.contains_key(&resource) || self.evictable(resource) {
                     self.slot_set(index, Some(resource));
@@ -826,16 +827,9 @@ impl VulkanBackend {
             Some(entry)
         };
         self.non_null_slots.insert(index);
-        self.aside.get_mut().push_buf(descjob::BufJob {
-            index,
-            kind,
-            cbv,
-            twin,
-            addr,
-            len,
-            texel: None,
-            entry: entry_opt,
-        });
+        let mut job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel: None, entry: entry_opt, replica: 0, replica_len: 0 };
+        self.replica_buf_job(&mut job);
+        self.aside.get_mut().push_buf(job);
         lap(4);
         self.slot_writes.0 += 1;
         self.end_fast_slot(slot_addr);
@@ -971,6 +965,7 @@ impl VulkanBackend {
         }
         self.texback_slot(index, (!srv).then_some(resource));
         self.queue_desc(binding, index, blob);
+        self.replica_slot_image(index);
         lap(4);
         self.show_image(index, Some(image));
         if known_placed || self.placed_keys.contains_key(&resource) || self.evictable(resource) {

@@ -1420,6 +1420,8 @@ impl VulkanBackend {
     /// or a global barrier when only a previous op's writes are the hazard.
     /// Returns the command buffer to record the op into (precise mode may start a new epoch).
     fn pre_op(&mut self, cb: vk::CommandBuffer, class: &'static str) -> vk::CommandBuffer {
+        // Replicas that left: their views resolved to the window before this op (a slot scope may begin).
+        let cb = if self.derived.replicas.leaving.is_empty() { cb } else { self.replica_settle(); self.cb.unwrap_or(cb) };
         // An indirect op leaves the pass to the draw or dispatch it issues when its clamp runs
         // out of line (precise: the epoch's prologue).
         let keeps = class == "op: draw" || (self.precise && class == INDIRECT_CLASS);
@@ -1519,18 +1521,6 @@ impl VulkanBackend {
     fn bind_descriptors(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout) {
         // Both descriptor buffers, sets 0 and 1 at their starts, set 2's embedded samplers (tape.rs `Op::BindDescriptors`).
         unsafe { self.vk.bind_descriptor_buffers(cb, bp, layout, [self.dbuf0.addr, self.dbuf1.addr]) };
-    }
-
-    /// Title memory `[addr, addr + len)` as one GPU range (`TitleMemory::locate_span`). When the range runs past the
-    /// run of its buffer object, the bytes past the run are not the title's next bytes: counted as `what` (rule 5).
-    /// The caller must then bind or use at most `remaining` bytes, or refuse the operation; a caller that reads by
-    /// raw device address past the run reads another object's bytes (spans review #8, #9).
-    fn span(&mut self, addr: u64, len: u64, what: &'static str) -> Option<umem::GpuLocation> {
-        let l = self.tm.as_ref().and_then(|t| t.locate_span(addr, len))?;
-        if l.remaining < len {
-            self.note(what, || format!("{addr:#x}+{len:#x} run {:#x}", l.remaining));
-        }
-        Some(l)
     }
 
     /// A placed footprint's bytes as one GPU range (`span`): from its first byte to the last row's last byte (the

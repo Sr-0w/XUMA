@@ -16,15 +16,19 @@
 //! | exact home (`exact.rs`) | at its first slot | copied again at its next read, whatever the sync epoch |
 //! | RT structure (`hwrt.rs`), by its console address | when placed or copied | forgotten (the title's structure there is gone) |
 //! | RT build inputs (`hwrt.rs`) | at the build, until its submission completed | counted; a rule-32 error if the build was not submitted yet |
+//! | replica (`derived/replica.rs`), page by page | at its selection | filled again from the window (registered again); ended when the address shows nothing |
 //!
 //! Buffer views are not registered: a view is the title window at the view's address (contract C2:
 //! `bias + address`, stable for the process), so it keeps no resolution of pages; the views that
-//! are copies are the exact homes above.
+//! are copies are the exact homes above, and the views resolved to replicas follow their replica
+//! (`derived/resolve.rs`: resolved to the window again before the replica goes).
 
 use crate::exact;
 use ash::vk;
 
 pub(crate) mod card;
+pub(crate) mod replica;
+pub(crate) mod resolve;
 use std::collections::{HashMap, HashSet};
 use umem::derived::{DerivedId, Kind};
 
@@ -42,6 +46,8 @@ pub(crate) enum Owner {
     RtInput(u64),
     /// A card-side copy of a title page, by the page's ledger number (card.rs).
     Card(u64),
+    /// A page of a replica, by its title address (replica.rs).
+    Replica(u64),
 }
 
 #[derive(Default)]
@@ -86,6 +92,8 @@ pub(crate) struct Owners {
     gpu_writes_at: HashMap<u64, (u64, (u64, u64), u64, u64)>,
     /// Card-side copies (card.rs).
     pub(crate) cards: card::Cards,
+    /// Replicas (replica.rs).
+    pub(crate) replicas: replica::Replicas,
 }
 
 /// Why a copy is filled again from title memory (the refill instrument).
@@ -250,7 +258,9 @@ impl crate::VulkanBackend {
     /// brought up to date before the work of the next Execute (which runs after this write on the
     /// queue). `own`: the texture whose write-back this is, which holds the bytes and is not told.
     pub(crate) fn derived_gpu_wrote(&mut self, addr: u64, len: u64, own: Option<u64>) {
-        // A card-side copy there goes back to RAM before this write lands (card.rs).
+        // A card-side copy there goes back to RAM before this write lands (card.rs), and a replica
+        // leaves the lookup (replica.rs).
+        self.replica_hazard(addr, len, umem::replica::Evict::GpuWrite);
         self.card_hazard(addr, len, umem::cardcopy::Evict::GpuWrite);
         let except = own.and_then(|id| self.derived.copies.get(&id).copied());
         if self.batch_gpu_writes.len() < 4096 {
@@ -340,6 +350,8 @@ impl crate::VulkanBackend {
         let gone = umem::derived::take_invalidated();
         if gone.is_empty() {
             self.card_upload_dirty();
+        self.replica_upload_dirty();
+            self.replica_upload_dirty();
             return;
         }
         let mut tops = false;
@@ -453,6 +465,7 @@ impl crate::VulkanBackend {
                         }
                     }
                     Some(Owner::Card(n)) => self.card_told(n, inv.cause),
+                    Some(Owner::Replica(p)) => self.replica_told(p, inv.cause),
                     // An image in place is the bytes; a write-back job holds no copy of them; an
                     // RT structure is not ended by a write that is not exact (above); a build in
                     // flight reads them in submission order.
@@ -514,6 +527,7 @@ impl crate::VulkanBackend {
                     }
                 }
                 Owner::Card(n) => self.card_told(n, umem::derived::Cause::Mapping),
+                Owner::Replica(p) => self.replica_told(p, umem::derived::Cause::Mapping),
                 Owner::RtInput(serial) => {
                     self.derived.acted[6] += 1;
                     // The build's serial as sealed at its submission (`HwRt::OPEN` while its
@@ -540,6 +554,7 @@ impl crate::VulkanBackend {
         }
         // The copies written since: uploaded ahead of this event's work.
         self.card_upload_dirty();
+        self.replica_upload_dirty();
     }
 
     /// A queue-ordered page-mapping copy is done: its transitions are applied now, at the copy's

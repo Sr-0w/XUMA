@@ -626,16 +626,9 @@ impl Live {
                             Some(entry)
                         };
                         self.be.non_null_slots.insert(index);
-                        self.be.aside.get_mut().push_buf_sharded(crate::descjob::BufJob {
-                            index,
-                            kind,
-                            cbv,
-                            twin,
-                            addr: buf_addr,
-                            len,
-                            texel: None,
-                            entry: entry_opt,
-                        });
+                        let mut job = crate::descjob::BufJob { index, kind, cbv, twin, addr: buf_addr, len, texel: None, entry: entry_opt, replica: 0, replica_len: 0 };
+                        self.be.replica_buf_job(&mut job);
+                        self.be.aside.get_mut().push_buf_sharded(job);
                         self.be.slot_writes.0 += 1;
                         if !self.be.slot_retry.is_empty() {
                             if let Some(tries) = self.be.slot_retry.done(addr) {

@@ -69,6 +69,13 @@ pub(crate) struct BufJob {
     /// The slot's t255 stride entry, written with its view address (`addr`, 0 for a CBV) into
     /// the stride table (`write_buffer`): one job, not two byte jobs beside this one.
     pub entry: Option<u32>,
+    /// A read-only view (SRV, CBV) a replica holds whole (derived/resolve.rs): the replica's
+    /// device address of `addr` and the bytes it holds from there. 0: the title window (every
+    /// unordered view, every view no replica holds, and always with `UMEM_CARD_COPY_MB=0`).
+    /// Resolved by the renderer in queue order when it makes the job, so the job's content
+    /// (`job_print`) says which.
+    pub replica: u64,
+    pub replica_len: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -230,7 +237,9 @@ impl Ctx {
     fn buf_view(&self, j: &BufJob, mem: Option<&umem::Memory>, out: &mut Sink, notes: &mut Notes) -> Located {
         let (index, addr, len) = (j.index, j.addr, j.len);
         crate::maporder::check(addr, len);
-        let Some(loc) = mem.and_then(|m| m.locate_span(addr as usize, len)) else {
+        // A replica holds the view whole: its address, nothing of the window (derived/resolve.rs).
+        let replica = (j.replica != 0).then_some(umem::GpuLocation { buffer: vk::Buffer::null(), offset: 0, device_address: j.replica, remaining: j.replica_len });
+        let Some(loc) = replica.or_else(|| mem.and_then(|m| m.locate_span(addr as usize, len))) else {
             // Null, not the slot's previous view.
             self.null_slot(out, index);
             return Located::Uncommitted;
@@ -394,7 +403,9 @@ fn job_print(job: &Job) -> u64 {
             let texel = b.texel.map_or(0, |(signed, f)| 1 << 40 | u64::from(signed) << 32 | u64::from(f));
             let entry = b.entry.map_or(0, |e| 1 << 32 | u64::from(e));
             let h = add(add(add(0x5157_0003, u64::from(b.index) << 16 | flags), b.addr), b.len);
-            add(add(h, texel), entry)
+            let h = add(add(h, texel), entry);
+            // (A view on a replica is other content than the same view on the window.)
+            if b.replica != 0 { add(add(h, b.replica), b.replica_len) } else { h }
         }
     };
     let mut x = h ^ (h >> 33);
@@ -917,6 +928,10 @@ impl VulkanBackend {
 
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, job: Job, now: bool) -> Located {
+        // What each slot's buffer view is, for the replicas' re-resolution (derived/resolve.rs).
+        if self.derived.replicas.tracking() {
+            self.replica_slot_job(&job);
+        }
         // (A job run here writes through `queue_write`, which checks each write.)
         if !now && self.collecting() {
             self.slot_scope_check(&job);
@@ -1269,11 +1284,13 @@ mod tests {
     #[test]
     fn slot_last_says_a_change_once_and_tells_contents_apart() {
         let mut l = SlotLast::default();
-        let a = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(4) });
-        let b = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 68, texel: None, entry: Some(4) });
+        let a = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(4), replica: 0, replica_len: 0 });
+        let b = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 68, texel: None, entry: Some(4), replica: 0, replica_len: 0 });
         assert!(l.set(7, 0, job_print(&a)), "a first write is a change");
         assert!(!l.set(7, 0, job_print(&a)), "the same content again is none");
         assert!(l.set(7, 0, job_print(&b)), "another length is a change");
+        let on_replica = Job::Buf(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 68, texel: None, entry: Some(4), replica: 0x7000_0000, replica_len: 0x1_0000 });
+        assert!(l.set(7, 0, job_print(&on_replica)), "the same view resolved to a replica is a change");
         assert_ne!(job_print(&Job::Null { index: 7, zero_stride: false }), job_print(&Job::Null { index: 7, zero_stride: true }));
         // The stride and the view address by value, per slot; the rare classes in the map.
         assert!(l.set(7, 1, 16) && !l.set(7, 1, 16) && l.set(7, 1, 0));
@@ -1286,7 +1303,7 @@ mod tests {
         let boff = [0, 0x800_0000, 0x1000_0000, 0x1800_0000, 0x2000_0000, 0x2800_0000, 0x3000_0000];
         let dsz = [32; 7];
         let slot = 42u32;
-        let buf = Job::Buf(BufJob { index: slot, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(1) });
+        let buf = Job::Buf(BufJob { index: slot, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: Some(1), replica: 0, replica_len: 0 });
         assert_eq!(slot_key(&boff, &dsz, &buf), slot);
         assert_eq!(slot_key(&boff, &dsz, &Job::Null { index: slot, zero_stride: false }), slot);
         // Primary resource bindings and RAW_TWIN offsets on bindings 4/5 map to the same slot.
@@ -1312,8 +1329,8 @@ mod tests {
         a.enable_sharding(&boff, &dsz);
         assert!(a.jobs.is_empty());
         // Batched sharded pushes land behind earlier flat writes for the same slot.
-        a.push_buf_sharded(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None });
-        a.push_buf_sharded(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1) });
+        a.push_buf_sharded(BufJob { index: 5, kind: 0, cbv: true, twin: false, addr: 0x1000, len: 64, texel: None, entry: None, replica: 0, replica_len: 0 });
+        a.push_buf_sharded(BufJob { index: 7, kind: 0, cbv: false, twin: true, addr: 0x2000, len: 128, texel: None, entry: Some(1), replica: 0, replica_len: 0 });
         assert!(a.has_pending());
         let batch = a.take_batch_jobs(Vec::new, Default::default).expect("sharded batch");
         assert!(a.sent);

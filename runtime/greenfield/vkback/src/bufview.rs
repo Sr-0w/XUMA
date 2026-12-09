@@ -178,7 +178,9 @@ impl VulkanBackend {
         }
         self.non_null_slots.insert(index);
         let entry_opt = st.and_then(|_| (va != 0 || entry != 0 || had_buf).then_some(entry));
-        let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: entry_opt };
+        let mut job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: entry_opt, replica: 0, replica_len: 0 };
+        // Resolved to a replica that holds it when it only reads; an unordered one ends the replicas under it (derived/resolve.rs).
+        self.replica_buf_job(&mut job);
         let made = self.run_job(descjob::Job::Buf(job), now);
         crate::slotwrite::lap(4);
         if made == descjob::Located::Uncommitted {

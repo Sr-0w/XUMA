@@ -64,7 +64,8 @@ impl crate::VulkanBackend {
                 }
                 _ => match self.rec.root_view(stage, *slot) {
                     Some(a) if *c == 'u' && { crate::cpuwrites::note(self.rec.cur_pipeline, a, 1, b'r'); false } => None,
-                    Some(a) => match self.tm.as_ref().and_then(|t| t.device_address(a)) {
+                    // A root constant view a replica holds reads the replica (derived/resolve.rs).
+                    Some(a) => match (*c == 'c').then(|| self.replica_root_cbv(a)).flatten().or_else(|| self.tm.as_ref().and_then(|t| t.device_address(a))) {
                         Some(d) => Some(d),
                         None => {
                             self.fail("root view over memory that is not committed", || format!("{c}{slot} = {a:#x}"));
@@ -199,6 +200,12 @@ impl crate::VulkanBackend {
                 _ => {}
             }
         }
+        // Root UAVs end the replicas under them before the op (their views are resolved to the
+        // window again: a slot scope may begin, so the command buffer is read again).
+        if has_root_uav {
+            self.replica_root_uavs(Stage::Graphics, &trs);
+        }
+        let cb = self.cb.unwrap_or(cb);
         self.twins_before_op();
         let cb = self.pre_op(cb, "op: draw");
         if self.rec.topology == 17 && !rect_gs && !call_kind_mesh && self.precise && self.sync_stats.pending.any() {
@@ -362,7 +369,7 @@ impl crate::VulkanBackend {
                 for &s in &*vb_slots {
                     // Bound with at most its run (reads 0 past it, robustness2); a cut one is counted (spans review #7).
                     let vv = self.rec.vertex_views[s as usize];
-                    let (buf, off, size, stride) = match vv.and_then(|v| self.span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
+                    let (buf, off, size, stride) = match vv.and_then(|v| self.read_span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
                         Some((l, v)) => (l.buffer, l.offset, u64::from(v.size).min(l.remaining), u64::from(v.stride)),
                         None => {
                             let (a, tl) = (vv.map(|v| v.address), vv.map_or(String::new(), |v| umem::timeline::hole("vertex buffer over no title memory", v.address))); self.fail("vertex buffer over memory that is not committed", || format!("slot {s} {a:x?} {tl}"));
@@ -382,7 +389,7 @@ impl crate::VulkanBackend {
                 // Bound with the view's size, cut at its buffer object run (counted in `span`), as boxon-gpu-vk's
                 // draw.rs:392 (`SizeInBytes: v.size`) and vkd3d-proton's command.c:9201 (vkCmdBindIndexBuffer2KHR):
                 // indices past it read 0 (robustness2), not the object's next bytes (spans review #6).
-                let iv = self.rec.index_view.and_then(|v| self.span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
+                let iv = self.rec.index_view.and_then(|v| self.read_span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
                 match iv {
                     Some((l, v)) => {
                         let (ty, isz) = if v.format == 57 { (vk::IndexType::UINT16, 2) } else { (vk::IndexType::UINT32, 4) };
@@ -501,6 +508,8 @@ impl crate::VulkanBackend {
             direct = Some((threads[0].div_ceil(size[0].max(1)), threads[1].div_ceil(size[1].max(1)), threads[2].div_ceil(size[2].max(1))));
             self.threads_x = threads[0];
         }
+        self.replica_root_uavs(Stage::Compute, &tr);
+        let cb = self.cb.unwrap_or(cb);
         self.twins_before_op();
         let cb = self.pre_op(cb, "op: dispatch");
         let (words_buf, words_len) = self.push_block(Stage::Compute, &tr);

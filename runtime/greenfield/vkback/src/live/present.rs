@@ -64,7 +64,9 @@ impl Live {
             }
         }
         // The usage history folded, then card-side copies (derived/card.rs).
-        for line in self.be.card_present(self.stats.presents) {
+        let mut card = self.be.card_present(self.stats.presents);
+        card.extend(self.be.replica_present(self.stats.presents));
+        for line in card {
             (self.log)(&line);
         }
         let arm = self.frec.at_present(self.stats.presents, self.busy_us, self.be.prof_snap());

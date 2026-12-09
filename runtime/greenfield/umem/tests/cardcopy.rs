@@ -1,5 +1,6 @@
-//! Card-side copies (umem cardcopy.rs; docs/xuma/pass-a.md "Card-side copies: implementation
-//! plan"), on the real device: the title window's binding of a copied page points at its copy in
+//! Card-side copies bound into the title window (umem cardcopy.rs, the first slice kept under
+//! `UMEM_CARD_REBIND=1`; docs/xuma/pass-a.md "Card-side copies: implementation plan"), on the real
+//! device: the title window's binding of a copied page points at its copy in
 //! the card's memory, for every view of the page, and back at the page's own memory when the copy
 //! goes. Through umem's production entry points (`card_begin`, `card_fill_recorded`, `card_enter`,
 //! `card_evict`, the mapping calls), with the fills and uploads recorded as the renderer records
@@ -7,12 +8,14 @@
 mod common;
 use ash::vk;
 use common::*;
-use umem::cardcopy::{CardFill, Evict, Refusal, LIMIT_MB};
+use umem::cardcopy::{CardFill, Evict, Refusal, LIMIT_MB, REBIND};
 use umem::*;
 
 const P: usize = 64 << 10;
 
+/// The first slice runs under `UMEM_CARD_REBIND=1` (the replicas are `UMEM_CARD_COPY_MB`'s default).
 fn on(h: &Harness) {
+    REBIND.set("1").unwrap();
     LIMIT_MB.set("16").unwrap();
     assert!(h.mem.card_on(), "card copies set up (a device-local type the title window binds)");
 }
@@ -197,6 +200,7 @@ fn a_bind_queued_before_its_fills_submission_is_published_is_refused() {
 #[test]
 fn copies_stay_within_the_limit() {
     let h = harness(small_cfg());
+    REBIND.set("1").unwrap();
     LIMIT_MB.set("1").unwrap();
     assert!(h.mem.card_on());
     let w = window_low(64 * MIB);

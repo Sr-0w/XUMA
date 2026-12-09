@@ -1,6 +1,6 @@
 //! A list op that reads one heap slot as the title's shaders do (shaders/slotprobe.comp): the
-//! renderer's descriptor buffers bound as for a title dispatch, the slot's sampled image read at
-//! its index, the texel stored in title memory. For the memory contract tests
+//! renderer's descriptor buffers bound as for a title dispatch, the slot's sampled image (or buffer
+//! view) read at its index, the word stored in title memory. For the memory contract tests
 //! (`tests/memory_contracts.rs`, contract C4): what a batch reads at a slot is what the queue held
 //! for it there, which no CPU-side state shows.
 
@@ -32,6 +32,17 @@ impl VulkanBackend {
     /// 0x600d600d. False: not recorded (no list, `out` not in title memory, no pipeline).
     #[doc(hidden)]
     pub fn probe_slot(&mut self, index: u32, out: u64) -> bool {
+        self.probe(index, out, 0)
+    }
+
+    /// As `probe_slot`, for a buffer view: word 0 of the shader view (`constant` false: binding 4)
+    /// or constant view (true: binding 6) slot `index` shows, then the probe's mark.
+    #[doc(hidden)]
+    pub fn probe_buffer_slot(&mut self, index: u32, out: u64, constant: bool) -> bool {
+        self.probe(index, out, if constant { 2 } else { 1 })
+    }
+
+    fn probe(&mut self, index: u32, out: u64, mode: u32) -> bool {
         let Some(cb) = self.cb else { return false };
         let Some(loc) = self.span(out, 8, "slot probe output past its buffer object run") else { return false };
         let pipeline = match self.slot_probe_pipeline() {
@@ -44,9 +55,10 @@ impl VulkanBackend {
         let cb = self.pre_op(cb, "op: dispatch");
         self.end_pass(cb);
         let layout = self.pipe_layout;
-        let mut pc = [0u8; 12];
+        let mut pc = [0u8; 16];
         pc[..8].copy_from_slice(&loc.device_address.to_le_bytes());
-        pc[8..].copy_from_slice(&index.to_le_bytes());
+        pc[8..12].copy_from_slice(&index.to_le_bytes());
+        pc[12..].copy_from_slice(&mode.to_le_bytes());
         // SAFETY: `cb` is the list's command buffer, being recorded on this thread.
         unsafe {
             self.vk.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);

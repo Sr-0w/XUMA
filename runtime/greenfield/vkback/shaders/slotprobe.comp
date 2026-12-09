@@ -2,16 +2,27 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
-// Reads texel (0, 0) of the texture heap slot `slot` shows, through the renderer's own set 0
-// (binding 0, the sampled images), and stores it in title memory: what a shader of the title
-// reads at that slot at this place of the queue (vkback `probe_slot`, the memory contract tests).
+// Reads what heap slot `slot` shows through the renderer's own set 0 and stores it in title memory:
+// what a shader of the title reads at that slot at this place of the queue (vkback `probe_slot`,
+// `probe_buffer_slot`, the memory contract tests). `mode` 0: texel (0, 0) of the sampled image
+// (binding 0); 1: word 0 of the read-only storage buffer (binding 4, a shader view); 2: word 0 of
+// the constant buffer (binding 6, a constant view).
 layout(set = 0, binding = 0) uniform texture2D heap[];
+layout(set = 0, binding = 4) readonly buffer Ro { uint w[]; } ro[];
+layout(set = 0, binding = 6) uniform Cb { uvec4 v[4096]; } cb[];
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out { uint w[]; };
-layout(push_constant) uniform P { Out o; uint slot; } p;
+layout(push_constant) uniform P { Out o; uint slot; uint mode; } p;
 layout(local_size_x = 1) in;
 void main() {
-    vec4 t = texelFetch(heap[nonuniformEXT(p.slot)], ivec2(0, 0), 0);
-    p.o.w[0] = packUnorm4x8(t);
+    uint v;
+    if (p.mode == 1u) {
+        v = ro[nonuniformEXT(p.slot)].w[0];
+    } else if (p.mode == 2u) {
+        v = cb[nonuniformEXT(p.slot)].v[0].x;
+    } else {
+        v = packUnorm4x8(texelFetch(heap[nonuniformEXT(p.slot)], ivec2(0, 0), 0));
+    }
+    p.o.w[0] = v;
     // The probe ran (a null descriptor reads 0 above).
     p.o.w[1] = 0x600d600du;
 }

@@ -700,7 +700,7 @@ impl Memory {
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
     pub(crate) fn reap(&self, st: &mut State) {
         let o = self.order();
-        if st.graveyard.is_empty() && st.retiring.is_empty() && !Self::card_retiring(st) { return; }
+        if st.graveyard.is_empty() && st.retiring.is_empty() && !Self::card_retiring(st) && !Self::replica_retiring(st) { return; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
@@ -708,6 +708,7 @@ impl Memory {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
         self.card_reap(st, done, read);
+        self.replica_reap(st, done, read);
         if !st.retiring.is_empty() {
             let (ready, wait): (Vec<Retiring>, Vec<Retiring>) =
                 std::mem::take(&mut st.retiring).into_iter().partition(|r| r.after <= done && r.reader_after <= read);

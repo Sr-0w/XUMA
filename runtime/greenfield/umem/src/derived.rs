@@ -63,9 +63,12 @@ pub enum Kind {
     RtInput,
     /// A card-side copy of a title page (cardcopy.rs), by the addresses that show the page.
     CardCopy,
+    /// A page of a replica of title memory at its own address (ARCHITECTURE.md 13.2; vkback
+    /// derived/replica.rs, its memory replica.rs).
+    Replica,
 }
 
-const KINDS: [Kind; 8] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput, Kind::CardCopy];
+const KINDS: [Kind; 9] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput, Kind::CardCopy, Kind::Replica];
 
 impl Kind {
     fn index(self) -> usize {
@@ -172,8 +175,8 @@ struct Pending {
 /// Counters, since the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    pub registered: [u64; 8],
-    pub invalidated: [u64; 8],
+    pub registered: [u64; 9],
+    pub invalidated: [u64; 9],
     pub transitions: u64,
     /// Registrations made while a change over their pages was pending.
     pub registered_behind: u64,
