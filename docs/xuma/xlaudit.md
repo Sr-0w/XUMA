@@ -229,11 +229,73 @@ What the run must show (a re-translation and a re-bake: the lowering is in the k
    throughput table of section 4.1 (from either run);
 3. the picture sheets (the 3 pixel programs may look different, and right), then STRICT.
 
-## 7. Next
+## 7. The run (vk298) and the throughput table
 
-1. The run of section 6, then the lane-instruction throughput table (4.1).
-2. From that table: the stalled programs first (what they wait on), then the guard scaffolding in
-   `structure.rs` for the programs bound by instruction count.
+In game (the lead's runs, merged as f394758d): defaults (117), vk298: boat 17.6 fps, CPU 51.8 ms,
+GPU 56.0 ms (P95 58.3), gpuprof's dispatch class 41.5 / 42.0 / 31.6 ms on three frames. The 53 arm
+(vk299, vk300) hit the title's intermittent crash twice; the earlier 53 run (vk297) had 16.7 fps
+and 57.5 ms. No measured regression, no measured gain: counted loops stay the default on fidelity.
+
+The dispatch sizes (`tools/gpuprof/thru.py`; the hot dispatches are indirect, so their groups
+come from the `gpuprof indirect` lines and the group size from the translation) change the
+picture of where the dispatch time is. Three frames of vk298, dispatch time by **threads a
+dispatch**:
+
+| threads a dispatch | ms (three frames) | programs | dispatches |
+|---|---|---|---|
+| up to 4,096 (at most one wave32 on each of the card's 120 SIMDs) | 11.9 / 12.8 / 10.1 | about 245 | 1,018-1,246 |
+| 4,097 to 65,536 | 9.4 / 10.6 / 7.8 | about 137 | 351-490 |
+| 65,537 to 1 M | 14.3 / 12.5 / 9.3 | about 113 | about 175 |
+| over 1 M (full-screen passes) | 5.7 / 6.0 / 4.2 | 35-39 | 35-39 |
+
+**A third of the dispatch time is in dispatches so small that the card runs one wave per SIMD or
+less, and over half in dispatches under 65,536 threads. Full-screen passes are 4-6 ms.** For the
+small ones the card's throughput is irrelevant: the time is one wave's latency from first to last
+instruction.
+
+Per program (one frame; "of peak": threads x compiled instructions / time against 9.2 x 10^9 lane
+instructions a millisecond, an upper bound since not every instruction runs):
+
+| program | ms | dispatches | threads | us a dispatch | of peak | reading |
+|---|---|---|---|---|---|---|
+| a5dcdb5a | 1.07 | 12 (one of 308,672 threads) | 310,208 | 89 | 66-111 % | bound by its instruction count: the expansion costs time one for one |
+| 940c2635, 2dc364df | 0.28, 0.34 | 1 | 0.8 M, 2.9 M | | about 100 % and over (branches skip code) | bound by instruction count |
+| 6d7fe774, b48d48f8 | 0.68, 0.25 | 3, 1 | 266 k, 86 k | 226, 253 | 39 %, 27 % | mixed |
+| 776d835d | 0.63-1.34 | 1 | 1,472-2,176 | 634-1,339 | 0 % | latency: about 30 groups, each thread loops for about a millisecond (larp: 1.57 ms, the same) |
+| f22a76fc (RT) | 1.81 | 1 | 143,808 | | 3 % | the traversal (ray queries) |
+| 8bbcbda6 | 0.41 | 1 | 43,904 | | 5 % | latency |
+| 66081415, f8f50ab8 | 0.95, 0.53 | 23 | 64 a dispatch | 41, 23 | 0 % | latency: one group a dispatch |
+| 1e1d0a49, 3a659496, 46539424, a73284b6, ebd66fe3, b7a7fb5b, 3d547602, a4169662 | 0.14-0.25 each | 4 | 56 to 1,408 a dispatch | 35-65 | 0-5 % | latency: the heavy family's small dispatches |
+| 8dd8d739, 269b802f, 7c90a988, c519f7a7 | 0.56, 0.25, 0.33, 0.41 | 7, 13, 1, 1 | 115 k to 1.5 M | | 1-6 % | stalled: 48 to 497 instructions; stores, atomics, memory |
+
+Checked against vk294 (the replicas in VRAM): the latency-bound programs did not move (1e1d0a49
+71 -> 76 us a dispatch, a5dcdb5a 73 -> 70, 8dd8d739 75 -> 77, 3a659496 56 -> 61), so their latency
+is not reads of title memory over PCIe. The descriptor buffers are in VRAM (`lib.rs`,
+`DEVICE_LOCAL`). A fixed cost per dispatch is not it either: dispatches of 3 and 8 us exist in
+numbers (c9da71da, 3b471c12).
+
+What this says about the levers:
+* For the latency-bound class (the largest), what counts is the **length of one wave's path**:
+  instructions executed, memory round trips that the wave waits for one after another (scratch
+  spills, SGPR spills to lanes, waterfall loops, loads the driver does not batch), not occupancy
+  or instruction totals. The heavy family is exactly where xleff found 107 SGPRs, 600-1,100 lane
+  spills and 48-112 B of scratch. The console code of these programs is the reference for the
+  path length, block by block.
+* For the instruction-bound class (a5dcdb5a's large dispatch, the full-screen passes) the 1.3x
+  expansion is the cost, and guards are its largest part.
+* The 3.4x against larp on a5dcdb5a is not explained by a bound we hit: we run it near the card's
+  peak. Either larp's code for it is far shorter or its stretch does not hold the whole dispatch.
+  The offline comparison (larp's translator on this program, same driver statistics) decides.
+
+## 8. Next
+
+1. The latency-bound class: for two programs of the heavy family, the executed path of one wave,
+   console against host (waits, spills, scratch, waterfalls per loop pass), from the ISA of both;
+   then the lowering change that shortens it (lifetimes of descriptors and constant rows, the
+   lane masks kept in SGPRs).
+2. a5dcdb5a through larp's translator, offline, against ours (driver statistics): what the 3.4x
+   is made of.
+   Then the guard scaffolding in `structure.rs` for the programs bound by instruction count.
 3. The wave64 programs' expansion (1.8-1.9x on 8dd8d739, 87bf9e3f): guards and unpaired LDS
    accesses.
 4. Translation time: a profile of `translate-dir` (our lowering against dxil-spirv), before

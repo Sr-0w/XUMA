@@ -15,8 +15,16 @@ merged; built and tested offline, no run yet).**
   (200 programs); 9,344 of the store's 116,935 loops are counted; **3 pixel programs had loops of
   256 or 512 passes cut at 128** (fixed); the driver unrolls the counted loops (compute code
   +2.3 % in instructions on 219 programs: larger, not known faster).
-* Next: the in-game A/B (117 against 53, gpuprof with dispatch sizes, the picture, STRICT), then
-  the throughput table and the slower classes.
+* In game (vk298, merged f394758d): 17.6 fps, GPU 56.0 ms with counted loops; the 53 arm crashed
+  twice (the title's intermittent crash); no measured regression; the default stays.
+* **The throughput table (`tools/gpuprof/thru.py`, `xlaudit.md` section 7): a third of the
+  dispatch time (10-13 ms) is in dispatches of at most 4,096 threads, over half under 65,536;
+  full-screen passes are 4-6 ms.** The small dispatches are bound by one wave's latency (path
+  length, spills, scratch, waits), not by throughput, and not by PCIe reads (unchanged with
+  vk294's replicas). a5dcdb5a's large dispatch runs near the card's peak: bound by instruction
+  count.
+* Next: one wave's executed path, console against host, on the heavy family; a5dcdb5a through
+  larp's translator; then guards in `structure.rs`.
 
 **2026-12-09, branch `xuma/xleff` (translation efficiency of the hot compute programs,
 `xleff.md`; no run yet).**
