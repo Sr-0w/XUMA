@@ -441,7 +441,7 @@ impl VulkanBackend {
             self.mark(body, "other (list start, non-op commands)");
             self.clamp_pro = Some(pro);
             self.pro_root_uavs.clear();
-        self.pro_stores = false;
+        self.pro_stores = 0;
             self.sync_stats.clamp_prologues += 1;
             (pro, false)
         }
@@ -538,9 +538,26 @@ impl VulkanBackend {
         }
         self.epoch_clamps.clear();
         self.pro_root_uavs.clear();
-        self.pro_stores = false;
+        self.pro_stores = 0;
         self.clamp_barrier(pro);
         self.vk.end(pro);
+    }
+
+    /// A clamp put at its own op (closure C3), counted by the kinds of memory the programs since
+    /// the prologue store to (`pro_stores`, the translator's reflection): which refinement of the
+    /// rule would keep the shared prologue.
+    pub(crate) fn count_clamp_split(&mut self) {
+        use boxon_vkshader::emit::stores::{BUFFER, GLOBAL, IMAGE, SCALAR, UNKNOWN};
+        self.sync_stats.clamp_splits += 1;
+        let m = self.pro_stores;
+        self.pf_count(match m {
+            0 => "sync: clamp at its op: a root unordered view over the record (count only)",
+            UNKNOWN => "sync: clamp at its op: a program of unknown stores (count only)",
+            IMAGE => "sync: clamp at its op: image stores only (count only)",
+            _ if m & GLOBAL != 0 => "sync: clamp at its op: stores by address (count only)",
+            _ if m & (BUFFER | SCALAR) != 0 => "sync: clamp at its op: buffer stores, no store by address (count only)",
+            _ => "sync: clamp at its op: other (count only)",
+        });
     }
 
     /// Clamp writes (compute) before indirect argument reads.

@@ -743,7 +743,7 @@ pub struct VulkanBackend {
     pub(crate) pro_root_uavs: Vec<u64>,
     /// C9.2/C9.5 (closure C3): an op recorded since the clamp prologue opened runs a program that may
     /// store to memory (its `stores` mask, or unknown): a later clamp cannot read its record early.
-    pub(crate) pro_stores: bool,
+    pub(crate) pro_stores: u8,
     /// Precise: narrow barrier source scopes to the stages that ran since the last barrier (VKB_NARROW=0 off).
     pub(crate) narrow: bool,
     /// Stages and write accesses of work recorded since the last barrier.
@@ -1107,7 +1107,7 @@ impl VulkanBackend {
                 epoch_clamps: vec![],
                 clamp_pro: None,
                 pro_root_uavs: Vec::new(),
-                pro_stores: false,
+                pro_stores: 0,
                 narrow: crate::envc!("VKB_NARROW").map_or(true, |v| v != "0"),
                 since: (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
                 body_ops: 0,
@@ -1840,7 +1840,7 @@ impl VulkanBackend {
         // An open clamp prologue is in `ended` already.
         self.clamp_pro = None;
         self.pro_root_uavs.clear();
-        self.pro_stores = false;
+        self.pro_stores = 0;
         let (dev, pool) = (&self.d.dev, self.d.pool);
         self.vk.ledger.free_lost(dev, pool, &std::mem::take(&mut self.ended));
         if let Some(cb) = self.cb.take() {
@@ -2619,9 +2619,9 @@ impl Backend for VulkanBackend {
             // C9.2 (closure C3): the shared prologue reads the record before the ops recorded since
             // it opened; one that may store (root views overlapping the record, or any store of a
             // program: `pro_stores`) puts this clamp at its own op.
-            let overlaps_uav = self.clamp_pro.is_some() && (self.pro_uav_overlaps(base, arg_size, count_range) || self.pro_stores);
+            let overlaps_uav = self.clamp_pro.is_some() && (self.pro_uav_overlaps(base, arg_size, count_range) || self.pro_stores != 0);
             if overlaps_uav {
-                self.sync_stats.clamp_splits += 1;
+                self.count_clamp_split();
             }
             let at_risk = overlaps_uav && !self.epoch_copies.is_empty();
             if at_risk {
@@ -2876,7 +2876,7 @@ impl Backend for VulkanBackend {
         // buffer, and a dispatch before its own tables would read the previous list's.
         self.rec.reset(pipeline);
         self.pro_root_uavs.clear();
-        self.pro_stores = false;
+        self.pro_stores = 0;
         self.status.push(ListStatus { list, ..Default::default() });
         let seq = self.cur_seq;
         if self.tm.as_ref().is_some_and(|t| t.pending_until(seq)) {

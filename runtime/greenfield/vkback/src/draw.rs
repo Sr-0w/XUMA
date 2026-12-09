@@ -17,9 +17,7 @@ impl crate::VulkanBackend {
         }
         for tr in trs {
             // C9.5: a program that may store (unknown counts as may).
-            if tr.stores.is_none_or(|m| m != 0) {
-                self.pro_stores = true;
-            }
+            self.pro_stores |= tr.stores.unwrap_or(boxon_vkshader::emit::stores::UNKNOWN);
             for (c, slot) in &tr.roots {
                 if *c == 'u' {
                     if let Some(a) = self.rec.root_view(stage, *slot) {
