@@ -98,8 +98,6 @@ pub fn run(title_dir: &Path) -> Result<()> {
         DONE.store(true, Relaxed);
         drop(ui);
     }
-    #[cfg(not(windows))]
-    CLOSED.store(true, Relaxed);
     r?;
     println!("precompile     done in {:.1} s", t0.elapsed().as_secs_f64());
     Ok(())

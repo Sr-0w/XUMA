@@ -744,10 +744,6 @@ fn title_fps_disabled(val: Option<&str>) -> bool {
     val.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"))
 }
 
-#[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console, _: &[String]) -> Result<()> {
-    anyhow::bail!("running target binaries requires Windows")
-}
 
 #[cfg(test)]
 mod title_fps_tests {

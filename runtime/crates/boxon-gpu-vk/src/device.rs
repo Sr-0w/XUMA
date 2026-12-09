@@ -278,8 +278,6 @@ fn user_space() -> (u64, u64) {
             info.lpMaximumApplicationAddress as u64,
         )
     }
-    #[cfg(not(windows))]
-    (0x1_0000, 0x7fff_fffe_ffff)
 }
 
 extern "system" fn node_count(_: This) -> u32 {
@@ -444,8 +442,6 @@ extern "system" fn refused_deserialize<const SLOT: usize>(
                     .collect()
             })
         };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
         let first = description
             .as_ref()

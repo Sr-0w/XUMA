@@ -155,13 +155,6 @@ static SHELL_VTABLE: Methods<6> = Methods([
     acquire_deferral as *const (), // 0x20
     close_deferral as *const (),   // 0x28
 ]);
-#[cfg(not(windows))]
-static SHELL_VTABLE: Methods<4> = Methods([
-    missing::<0> as *const (),
-    add_ref as *const (),
-    add_ref as *const (),
-    launch_uri as *const (),
-]);
 
 static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<0> as *const (),

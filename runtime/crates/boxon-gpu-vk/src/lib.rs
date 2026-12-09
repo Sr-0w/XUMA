@@ -181,10 +181,6 @@ pub fn gpu_work_over(at: u64, len: u64) -> Option<String> {
         umem::inflight::Over::Submitted(s) => format!("submitted (serial {s}), not completed"),
     })
 }
-#[cfg(not(windows))]
-pub fn gpu_work_over(_at: u64, _len: u64) -> Option<String> {
-    None
-}
 
 /// Diagnostic (corruption G): the event number of a queue-ordered page-mapping copy, registered and not yet
 /// applied, whose destination overlaps `[at, at + len)` (a CPU write there lands before that remap).

@@ -135,8 +135,6 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 fn changed(this: This) {
     #[cfg(windows)]
     with_state(this, |state| state.changed());
-    #[cfg(not(windows))]
-    let _ = this;
 }
 
 /// Runs `f` with the draw state of a title list (what its draws read, for vkback's slot reads).
@@ -244,8 +242,6 @@ fn new_list(
             std::sync::Mutex::new(state)
         },
     });
-    #[cfg(not(windows))]
-    let _ = pipeline;
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -548,8 +544,6 @@ pub(crate) extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_state(this, |state| state.set_pipeline(pipeline));
-    #[cfg(not(windows))]
-    let _ = this;
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or bottom of the pipe
@@ -855,32 +849,6 @@ pub(crate) mod state {
 }
 
 /// Without Windows every draw state call is ignored.
-#[cfg(not(windows))]
-mod state {
-    pub(super) use super::dispatch;
-    pub(super) use super::draw;
-    pub(super) use super::draw as draw_indexed;
-    pub(super) use super::draw as dispatch_mesh;
-    pub(super) use super::draw as dispatch_mesh_x;
-    pub(super) use super::ignored_state as blend_factor;
-    pub(super) use super::ignored_state as compute_constant;
-    pub(super) use super::ignored_state as compute_constants;
-    pub(super) use super::ignored_state as compute_table;
-    pub(super) use super::ignored_state as compute_view;
-    pub(super) use super::ignored_state as graphics_constant;
-    pub(super) use super::ignored_state as graphics_constants;
-    pub(super) use super::ignored_state as graphics_table;
-    pub(super) use super::ignored_state as graphics_view;
-    pub(super) use super::ignored_state as heaps;
-    pub(super) use super::ignored_state as index_buffer;
-    pub(super) use super::ignored_state as scissors;
-    pub(super) use super::ignored_state as stencil_ref;
-    pub(super) use super::ignored_state as depth_bounds;
-    pub(super) use super::ignored_state as targets;
-    pub(super) use super::ignored_state as topology;
-    pub(super) use super::ignored_state as vertex_buffers;
-    pub(super) use super::ignored_state as viewports;
-}
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -896,10 +864,6 @@ std::thread_local! {
 }
 
 /// Without Windows: draws and dispatches only counted.
-#[cfg(not(windows))]
-pub(crate) extern "system" fn draw(_: This) {
-    count_draw();
-}
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. Modern D3D12.X command signatures
@@ -958,10 +922,6 @@ pub(crate) extern "system" fn execute_indirect(
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-#[cfg(not(windows))]
-pub(crate) extern "system" fn dispatch(_: This) {
-    count_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

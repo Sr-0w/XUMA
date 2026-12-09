@@ -278,8 +278,6 @@ fn system_timestamp() -> u64 {
         unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
         count as u64
     }
-    #[cfg(not(windows))]
-    0
 }
 
 /// Frames presented so far.
@@ -307,10 +305,6 @@ extern "system" fn present(
             let now_drawn = crate::draw::drawn();
             now_drawn.saturating_sub(PREV_DRAWN.swap(now_drawn, Ordering::Relaxed))
         }
-        #[cfg(not(windows))]
-        {
-            0
-        }
     };
     boxon_core::frame_clock::note_present(frame_draws);
     #[cfg(all(windows, feature = "vklive"))]
@@ -331,8 +325,6 @@ extern "system" fn present(
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
-        #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
             draws,

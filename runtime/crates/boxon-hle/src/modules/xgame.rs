@@ -87,8 +87,6 @@ extern "system" fn launch_new_game(
         "XLaunchNewGame",
         Box::new(move || super::lifecycle::relaunch(command)),
     );
-    #[cfg(not(windows))]
-    let _ = command;
     loop {
         std::thread::park();
     }

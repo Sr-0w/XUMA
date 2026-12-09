@@ -58,8 +58,6 @@ fn folder() -> Option<String> {
     }
     #[cfg(windows)]
     return super::files::mount(&storage).map(|letter| format!("{letter}:\\"));
-    #[cfg(not(windows))]
-    None
 }
 
 extern "system" fn path_size(_: This, out: *mut usize) -> HRESULT {
