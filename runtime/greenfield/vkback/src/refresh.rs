@@ -17,11 +17,15 @@ impl VulkanBackend {
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return };
         // Stage M4: the copy is what these title pages hold; when the title shows other pages there
         // it is filled again from what the address shows then (`derived_reach`).
+        let t0 = crate::tick::Tick::now();
         self.derived_copy(id, (address, tiled_bytes));
+        self.pf("tex:   watch: derived copy registered (umem)", t0);
         if self.tex_poll {
             return;
         }
+        let t0 = crate::tick::Tick::now();
         self.texw.add(id, (address, tiled_bytes));
+        self.pf("tex:   watch: added", t0);
         if img.desc.flags & GPU_WRITTEN != 0 {
             self.texw.gpu_kind.insert(id);
             self.texw.sync_on_store(id);
@@ -35,7 +39,9 @@ impl VulkanBackend {
         if self.texw.unordered_unhooked.contains(&id) && self.texback.unordered_shows(id) {
             self.texw.unordered_named.insert(id);
         }
+        let t0 = crate::tick::Tick::now();
         self.texw.publish();
+        self.pf("tex:   watch: page guards armed (publish)", t0);
     }
 
     /// Live: the GPU writes copy `id` in the list being recorded (the destination of a copy or a

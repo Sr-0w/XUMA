@@ -443,6 +443,66 @@ impl Bools {
         r
     }
 
+    /// A function that equals `f` in every lane where `care` holds and is free elsewhere:
+    /// `f` with the tests `care` already decides taken out (the restrict operator of Coudert
+    /// and Madre). Its atoms are atoms of `f`; `f` itself when that is not smaller.
+    fn care(&mut self, f: Bool, care: Bool) -> Bool {
+        let r = self.care_in(f, care, &mut Map::default());
+        if self.size(r) < self.size(f) { r } else { f }
+    }
+
+    fn care_in(&mut self, f: Bool, c: Bool, memo: &mut Map<(Bool, Bool), Bool>) -> Bool {
+        let (fv, flo, fhi) = self.nodes[f.0 as usize];
+        let (cv, clo, chi) = self.nodes[c.0 as usize];
+        if fv == TERMINAL || cv == TERMINAL {
+            // (no lane cares: anything; every lane does: `f`)
+            return f;
+        }
+        if f == c {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = memo.get(&(f, c)) {
+            return r;
+        }
+        let r = if cv < fv {
+            // `f` does not test this atom: lanes care whichever way it is.
+            let either = self.or(clo, chi);
+            self.care_in(f, either, memo)
+        } else {
+            let (c0, c1) = self.split(c, fv);
+            if c0 == Bool::FALSE {
+                self.care_in(fhi, c1, memo)
+            } else if c1 == Bool::FALSE {
+                self.care_in(flo, c0, memo)
+            } else {
+                let lo = self.care_in(flo, c0, memo);
+                let hi = self.care_in(fhi, c1, memo);
+                self.mk(fv, lo, hi)
+            }
+        };
+        memo.insert((f, c), r);
+        r
+    }
+
+    /// The nodes of `b`.
+    fn size(&self, b: Bool) -> usize {
+        let (mut seen, mut stack) = (HashSet::new(), vec![b]);
+        while let Some(b) = stack.pop() {
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v != TERMINAL && seen.insert(b) {
+                stack.extend([lo, hi]);
+            }
+        }
+        seen.len()
+    }
+
+    /// `b` as the lanes where `known` holds need it: [`Self::given`], and with `care` also
+    /// [`Self::care`].
+    fn known(&mut self, b: Bool, known: Bool, care: bool) -> Bool {
+        let g = self.given(b, known);
+        if care { self.care(g, known) } else { g }
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
@@ -498,6 +558,12 @@ pub struct Structured {
     /// ballot there gives the mask as data. No split low dword, as in
     /// `masks`.
     pub active: HashSet<Value>,
+    /// With `XUMA_LOWER` CARE: per vector instruction (block, index) and lane mask it reads
+    /// (low dword's value), a boolean equal to the lane's bit of the mask in every lane that
+    /// runs the instruction (reaches its block with its EXEC bit set), with what those lanes
+    /// are known to hold taken out: a select under EXEC reads its mask without the EXEC it
+    /// was made under. Only where that is smaller than the mask's own boolean.
+    pub uses: HashMap<(usize, usize, Value), Bool>,
     /// Incoming lane boolean per predecessor edge (in block predecessor order)
     /// for each [`Atom::Phi`] id.
     pub phi_masks: HashMap<Value, Vec<Bool>>,
@@ -860,6 +926,9 @@ impl<'a> Lanes<'a> {
         execs: &[Vec<Option<Bool>>],
         cond: &[Bool],
     ) -> Result<Structured, ShaderError> {
+        // `XUMA_LOWER` CARE: what the lanes that are there are known to hold is taken out of
+        // guards, branch conditions, joined masks and the masks vector instructions read.
+        let care = crate::emit::lowering() & crate::emit::lowering::CARE != 0;
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity(phi_joins.len());
         for pj in phi_joins {
@@ -871,7 +940,7 @@ impl<'a> Lanes<'a> {
                     let (q, taken) = self.incoming[pj.block][n];
                     let e = self.edge(cond[q], q, taken);
                     let m = self.mask(a).0;
-                    self.b.given(m, e)
+                    self.b.known(m, e, care)
                 })
                 .collect();
             phi_masks.insert(pj.id, incoming);
@@ -900,7 +969,7 @@ impl<'a> Lanes<'a> {
                             {
                                 return guard;
                             }
-                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+                            let guard = (!b.implies(cond[n], e)).then(|| b.known(e, cond[n], care));
                             last_guard = Some((e, guard));
                             guard
                         }
@@ -916,7 +985,7 @@ impl<'a> Lanes<'a> {
                 Exit::End => LaneExit::End,
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => LaneExit::Branch {
-                    when: b.given(self.when[n].unwrap_or(Bool::FALSE), cond[n]),
+                    when: b.known(self.when[n].unwrap_or(Bool::FALSE), cond[n], care),
                     taken,
                     not_taken,
                 },
@@ -939,6 +1008,30 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let mut uses = HashMap::new();
+        if care {
+            let by_low: Map<Value, Bool> = self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect();
+            for (n, block) in blocks.iter().enumerate() {
+                for (i, (inst, exec)) in block.insts.iter().zip(&execs[n]).enumerate() {
+                    let (&Some(e), Fields::Valu(_)) = (exec, &inst.fields) else { continue };
+                    let mut runs = None;
+                    for &(reg, v) in &inst.reads {
+                        let (Reg::S(code), Some(&m)) = (reg, by_low.get(&v)) else { continue };
+                        if code == EXEC || code == EXEC + 1 {
+                            continue;
+                        }
+                        let runs = *runs.get_or_insert_with(|| self.b.and(cond[n], e));
+                        let u = self.b.care(m, runs);
+                        if u != m {
+                            uses.insert((n, i, v), u);
+                        }
+                    }
+                }
+            }
+            if self.b.overflow {
+                return Err(TOO_LARGE);
+            }
+        }
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -959,6 +1052,7 @@ impl<'a> Lanes<'a> {
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
             phi_masks,
+            uses,
             bools: self.b,
             exits,
             guards,
@@ -1599,6 +1693,62 @@ mod tests {
 
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
+    }
+
+    /// [`Bools::care`] on random functions of six atoms: equal to the function wherever the
+    /// care set holds, over no atom the function does not test, and never larger.
+    #[test]
+    fn a_function_restricted_to_its_care_set_is_the_function_there() {
+        let mut b = Bools::new();
+        let atoms: Vec<Bool> = (0..6u32).map(|n| b.atom(Atom::Constant(u64::from(n) + 2), 0)).collect();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut pool = atoms.clone();
+        for _ in 0..300 {
+            let (x, y) = (pool[next(pool.len())], pool[next(pool.len())]);
+            let f = match next(4) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            };
+            pool.push(f);
+        }
+        fn eval(b: &Bools, mut f: Bool, bits: u32) -> bool {
+            while let Some((Atom::Constant(k), lo, hi)) = b.node(f) {
+                f = if bits >> (k - 2) & 1 != 0 { hi } else { lo };
+            }
+            f == Bool::TRUE
+        }
+        let mut smaller = 0;
+        for _ in 0..4000 {
+            let (f, c) = (pool[next(pool.len())], pool[next(pool.len())]);
+            let r = b.care(f, c);
+            for bits in 0..64 {
+                if eval(&b, c, bits) {
+                    assert_eq!(eval(&b, r, bits), eval(&b, f, bits), "{f:?} given {c:?} at {bits:#b}");
+                }
+            }
+            let (of_f, of_r) = (b.support(f), b.support(r));
+            assert!(of_r.iter().all(|a| of_f.contains(a)), "{f:?} given {c:?}: a new atom");
+            assert!(b.size(r) <= b.size(f));
+            smaller += usize::from(r != f);
+        }
+        assert!(smaller > 400, "only {smaller} of 4000 got smaller");
+        // The plain cases: a conjunct the lanes hold, the whole function, and no lane at all.
+        let (x, y, z) = (atoms[0], atoms[1], atoms[2]);
+        let xy = b.and(x, y);
+        let xyz = b.and(xy, z);
+        assert_eq!(b.care(xyz, xy), z);
+        assert_eq!(b.care(xy, xy), Bool::TRUE);
+        assert_eq!(b.care(xy, Bool::FALSE), xy);
+        let nx = b.not(x);
+        assert_eq!(b.care(xy, nx), Bool::FALSE);
     }
 
     /// The search of [`Bools::meet`] with every case split made anew, as it

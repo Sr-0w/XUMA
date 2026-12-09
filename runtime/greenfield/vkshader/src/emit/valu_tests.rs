@@ -3343,6 +3343,53 @@ fn a_region_of_several_writes_keeps_the_old_values_outside() {
     });
 }
 
+/// A select's mask, made by a compare under a narrowed EXEC, read under that EXEC and again
+/// after EXEC is restored (`XUMA_LOWER` CARE: under the EXEC it was made in, the mask is lowered
+/// as the compare alone; outside it the lanes that were not in EXEC must still read 0). With and
+/// without the branch around the narrowed code (a lane branch, or a guard). 32 lanes:
+/// `v5 = 7; v6 = 9; EXEC &= t < s0; m = EXEC & (t < s1); [if any] v5 = m ? t + 2000 : t + 1000;
+/// EXEC restored; v6 = m ? 5 : 3`; lane t stores v5 and v6.
+#[test]
+fn a_select_reads_its_mask_under_the_exec_it_was_made_in_and_outside() {
+    for (branch, bits) in [(true, super::lowering::DEFAULT & !super::lowering::CARE), (false, super::lowering::DEFAULT & !super::lowering::CARE), (true, super::lowering::DEFAULT), (false, super::lowering::DEFAULT)] {
+        let mut body = vec![
+            sop1(0x03, 20, 128),               // s_mov_b32 s20, 0 (the mask where the branch skips its compare)
+            vop1(0x001, 5, int(7)),            // v_mov_b32 v5, 7
+            vop1(0x001, 6, int(9)),            // v_mov_b32 v6, 9
+            vop2(0x25, 10, LITERAL, 0), 1000,  // v_add_nc_u32 v10, 1000, v0
+            vop2(0x25, 11, LITERAL, 0), 2000,  // v_add_nc_u32 v11, 2000, v0
+            vopc(0xC4, sgpr(0), 0),            // v_cmp_gt_u32 vcc, s0, v0
+            sop1(S_AND_SAVEEXEC_B32, 13, VCC_LO),
+        ];
+        let mut narrowed = vop3(0x0C4, 20, sgpr(1), vgpr(0), 0x80).to_vec(); // v_cmp_gt_u32 s20, s1, v0
+        narrowed.extend(vop3(0x101, 5, vgpr(10), vgpr(11), sgpr(20)));      // v_cndmask_b32 v5, v10, v11, s20
+        if branch {
+            body.push(sopp(S_CBRANCH_EXECZ, narrowed.len() as i32));
+        }
+        body.extend(narrowed);
+        body.push(sop1(0x03, EXEC_LO, 13)); // s_mov_b32 exec_lo, s13
+        body.extend(vop3(0x101, 6, int(3), int(5), sgpr(20))); // v_cndmask_b32 v6, 3, 5, s20
+        body.push(lane_offset(8));
+        body.extend(store_lane(5, 8));
+        body.push(vop2(0x25, 8, LITERAL, 8));
+        body.push(128);
+        body.extend(store_lane(6, 8));
+        body.push(V0_ZERO);
+        let shader = super::with_lowering(bits, || build_cs(&body, 32, 0));
+        let cases: Vec<[u32; 4]> = [(0u32, 0u32), (32, 32), (32, 0), (0, 32), (13, 20), (20, 13), (1, 31), (31, 1)].iter().map(|&(s0, s1)| [s0, s1, 0, 0]).collect();
+        run_buffer_cases_on(&shader, &cases, &[("hardware", false)], 65, |backend, _, inp, out| {
+            for t in 0..32u32 {
+                let (inside, m) = (t < inp[0], t < inp[0] && t < inp[1]);
+                let v5 = if !inside { 7 } else if m { t + 2000 } else { t + 1000 };
+                let v6 = if m { 5 } else { 3 };
+                let what = format!("{backend}, branch {branch}, lowering {bits}: s0 = {}, s1 = {}, lane {t}", inp[0], inp[1]);
+                assert_eq!(out[1 + t as usize], v5, "{what}: v5");
+                assert_eq!(out[33 + t as usize], v6, "{what}: v6");
+            }
+        });
+    }
+}
+
 /// Legacy products whose factor is a finite number only across a join (FINITE proves it over the
 /// whole module; today's local check does not): `v8 = float(t - 16)`, and in lanes `t < s0`
 /// `v8 = float(t - 20)`; after the region `v9 = v8 *legacy s1` and `v10 = v8 *legacy float(t)`.

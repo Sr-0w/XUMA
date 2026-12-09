@@ -75,8 +75,24 @@ The lead sets the goal and the principles. Within them, the agent owns the techn
   benches (`vk-pcie`, `vk-xlcost`, the GPU tests), reproducible comparisons. Find the root cause;
   check that a change removes work rather than moving it to another component. A theoretical gain
   is not a measured one.
-* **Prefer removing work.** Ask first what larp, a native PC title or the console avoids entirely,
-  then what it does faster. Structural gains before micro-optimisations.
+* **Question the work before speeding it up (a reflex; lead, 2026-12-09).** On every significant
+  problem (performance, stability, fidelity or architecture), and without waiting to be asked,
+  first ask why the work exists. Then ask whether another design avoids it entirely, and only
+  then how to make it faster.
+  * **Compare where it is relevant:**
+    * larp-amd and larp City (sources and history in `C:\Users\robin\Documents\Projects\ext\`; ideas only, never their title-derived material);
+    * how a native PC title and the console do it;
+    * what Vulkan offers (extensions, driver mechanisms).
+  * **Start from the audits** (`docs/xuma/larp-audit.md` and the others). Where they hold no
+    answer, read the implementations and their commit history directly, or delegate that study to
+    an agent.
+  * **Keep the goal in view.** We do not copy larp. Its best ideas and those of others become
+    XUMA-native designs: generic, one memory authority, STRICT-correct.
+  * **Treat no earlier choice of ours as settled.** A better design that removes the problem at
+    its source replaces the old one, with everything that depended on it.
+  * **Stay proportionate.** A small fix needs no survey. A problem that costs frames, stability
+    or fidelity gets the comparison and a design question before the fix.
+  * **Structural gains come before micro-optimisations.**
 * **Validate, integrate, simplify.**
   1. Validate in STRICT, with fidelity and frame time.
   2. Make the solution the default.
