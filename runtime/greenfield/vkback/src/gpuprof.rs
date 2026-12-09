@@ -136,6 +136,7 @@ impl VulkanBackend {
         self.marks.clear();
         self.mark_tags.clear();
         self.prof_indirect.clear();
+        self.prof_direct.clear();
         self.prof_tags = ProfTags::default();
         self.marks_on = true;
     }
@@ -213,9 +214,12 @@ impl VulkanBackend {
             let what = self.prof_tags.passes.get(&pass).map_or("?", |s| s.as_str());
             out.push(format!("gpuprof pass {pass} list {list} ({title:#x}): {:.2} ms in {ops} ops, {} pipelines; {what}; top {}", us / 1e3, pp.len(), top.join(", ")));
         }
-        // Every op of the frame in recording order (`gpuprof op <i> <kind> <list> <pass> <pipeline> <us>`)
+        // Every op of the frame in recording order (`gpuprof op <i> <kind> <list> <pass> <pipeline> <us>`;
+        // a direct dispatch adds `<groups x y z> <group size x y z>`: its threads, for the program's
+        // throughput in lane instructions against its compiled size, `xlaudit.md`)
         // and every pipeline's full shader hashes once (`gpuprof pipe`): for offline attribution by the
         // title's shader names (greenfield/tools/gpuprof/attr.py). Lines go to the log writer thread.
+        let direct: HashMap<u32, ([u32; 3], [u32; 3])> = self.prof_direct.iter().map(|&(m, g, t)| (m, (g, t))).collect();
         let mut seen: HashMap<u64, ()> = HashMap::default();
         let mut seen_pass: HashMap<u32, ()> = HashMap::default();
         for i in 0..n - 1 {
@@ -230,7 +234,8 @@ impl VulkanBackend {
             if seen_pass.insert(pass, ()).is_none() {
                 out.push(format!("gpuprof passdesc {pass} {list} {}", self.prof_tags.passes.get(&pass).map_or("?", |s| s.as_str())));
             }
-            out.push(format!("gpuprof op {i} {kind} {list} {pass} {pipe:#x} {us:.2}"));
+            let dims = direct.get(&(i as u32)).map_or(String::new(), |(g, t)| format!(" {} {} {} {} {} {}", g[0], g[1], g[2], t[0], t[1], t[2]));
+            out.push(format!("gpuprof op {i} {kind} {list} {pass} {pipe:#x} {us:.2}{dims}"));
             if seen.insert(pipe, ()).is_none() {
                 let sh: Vec<String> = self.pipelines.get(&pipe).map(|p| p.shaders.iter().map(|(st, x)| format!("{st}:{}", self.cfg.shaders.get(*x as usize).map_or("?", |s| s.1.as_str()))).collect()).unwrap_or_default();
                 out.push(format!("gpuprof pipe {pipe:#x} {}", sh.join(" ")));

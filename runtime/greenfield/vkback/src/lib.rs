@@ -762,6 +762,9 @@ pub struct VulkanBackend {
     /// gpuprof.rs: the profiled frame's indirect ops (pipeline, scratch slot offset, kind code), so
     /// the report can give the clamped argument sizes per pipeline.
     prof_indirect: Vec<(u64, u64, u32)>,
+    /// gpuprof.rs: the profiled frame's direct dispatches (their op mark, the groups dispatched,
+    /// the program's group size), so the report can give each op's thread count.
+    prof_direct: Vec<(u32, [u32; 3], [u32; 3])>,
     /// The per-format clear value conversion (clear.rs `color_value`) on; `VKB_CLEAR_CONVERT=0` turns it
     /// off (A/B; s1 switched it within one run through a `<shot>.convert` trigger since removed).
     /// Owner: correctness/sentinel agent. Removed once a run on main with it on has shown nothing
@@ -1123,6 +1126,7 @@ impl VulkanBackend {
                 mark_tags: vec![],
                 prof_tags: gpuprof::ProfTags::default(),
                 prof_indirect: vec![],
+                prof_direct: vec![],
                 clear_convert: crate::envc!("VKB_CLEAR_CONVERT").map_or(true, |v| v != "0"),
                 sync_stats: SyncStats::default(),
             };

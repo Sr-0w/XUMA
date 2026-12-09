@@ -3399,3 +3399,90 @@ fn legacy_products_of_factors_finite_across_a_join() {
         }
     });
 }
+
+/// The passes [`super::counted`] finds for each loop header of `body` (in block order).
+fn counted_passes(body: &[u32]) -> Vec<Option<u32>> {
+    let code: Vec<u8> = body.iter().chain([&S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 8).expect("ir");
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    let counted = super::counted::Counted::new(&p);
+    (0..p.blocks.len())
+        .filter(|&b| rpo[b] != usize::MAX)
+        .filter_map(|b| {
+            let back = |q: usize| rpo[q] != usize::MAX && rpo[b] <= rpo[q];
+            p.blocks[b].preds.iter().any(|&q| back(q)).then(|| counted.passes(b, back))
+        })
+        .collect()
+}
+
+/// `s16 = start; do { s7 += s16; s16 += step } while (s16 <cmp> bound)`, the compare by its
+/// SOPC opcode, the bound a literal.
+fn counting_do_while(start: u8, step: u8, cmp: u8, bound: u32) -> Vec<u32> {
+    vec![
+        s_mov_b32(7, int(0) as u8),
+        s_mov_b32(16, int(start) as u8),
+        sop2(0, 7, 7, 16),                // L: s_add_u32 s7, s7, s16
+        sop2(0, 16, 16, int(step) as u8), // s_add_u32 s16, s16, step
+        sopc(cmp, 16, LITERAL as u8),     // s_cmp_* s16, bound
+        bound,
+        sopp(S_CBRANCH_SCC1, -5),
+    ]
+}
+
+const S_CMP_LG_U32: u8 = 7;
+const S_CMP_LT_U32: u8 = 10;
+
+/// `XUMA_LOWER` COUNTED_LOOPS, the analysis: a loop that counts to a literal states its passes;
+/// one whose bound, start or step is data, or whose count never meets its bound, does not.
+#[test]
+fn a_loop_counting_to_a_literal_states_its_passes() {
+    assert_eq!(counted_passes(&counting_do_while(0, 1, S_CMP_LT_U32, 5000)), [Some(5000)]);
+    assert_eq!(counted_passes(&counting_do_while(3, 2, S_CMP_LT_U32, 10)), [Some(4)], "3, 5, 7, 9");
+    assert_eq!(counted_passes(&counting_do_while(1, 1, S_CMP_LT_U32, 0)), [Some(1)], "a do-while runs once");
+    assert_eq!(counted_passes(&counting_do_while(0, 4, S_CMP_LG_U32, 64)), [Some(16)]);
+    // even counts never equal 5 before the default limit: not told from a loop without end
+    assert_eq!(counted_passes(&counting_do_while(0, 2, S_CMP_LG_U32, 5)), [None]);
+    // the bound in a register (data)
+    let mut data = counting_do_while(0, 1, S_CMP_LT_U32, 0);
+    data[4] = sopc(S_CMP_LT_U32, 16, 1); // s_cmp_lt_u32 s16, s1
+    data.remove(5);
+    data[5] = sopp(S_CBRANCH_SCC1, -4);
+    assert_eq!(counted_passes(&data), [None]);
+    // the start from a register (data)
+    let mut from = counting_do_while(0, 1, S_CMP_LT_U32, 100);
+    from[1] = s_mov_b32(16, 0); // s16 = s0
+    assert_eq!(counted_passes(&from), [None]);
+    // the count stepped by a register (data)
+    let mut by = counting_do_while(0, 1, S_CMP_LT_U32, 100);
+    by[3] = sop2(0, 16, 16, 1); // s_add_u32 s16, s16, s1
+    assert_eq!(counted_passes(&by), [None]);
+    // the 16-bit immediate forms: s_movk_i32 s16, 0; L: ...; s_addk_i32 s16, 3; s_cmpk_lt_u32 s16, 300
+    let keyed = [s_mov_b32(7, int(0) as u8), sopk(0x00, 16, 0), sop2(0, 7, 7, 16), sopk(0x0F, 16, 3), sopk(0x0D, 16, 300), sopp(S_CBRANCH_SCC1, -4)];
+    assert_eq!(counted_passes(&keyed), [Some(100)]);
+}
+
+/// `XUMA_LOWER` COUNTED_LOOPS on the hosts: a compute loop of 5,000 passes, past the compute
+/// stage's shortcut limit of 4,096, makes them all and the lane lives (`s7 = sum of 0..4999`,
+/// `v0 = s7 ^ s0`). Without the switch the lane leaves the program at the limit and stores
+/// nothing: the result is not the sum.
+#[test]
+fn a_counted_loop_past_the_stage_limit_runs_to_its_count() {
+    let mut body = counting_do_while(0, 1, S_CMP_LT_U32, 5000);
+    body.push(sop2(18, 7, 7, 0)); // s_xor_b32 s7, s7, s0
+    body.push(vop1(0x001, 0, sgpr(7)));
+    let cases = [[0, 0, 0, 0], [0x8000_0001, 0, 0, 0]];
+    let on = super::lowering::DEFAULT;
+    assert_ne!(on & super::lowering::COUNTED_LOOPS, 0, "the default lowering");
+    let shader = super::with_lowering(on, || build_valu_cs(&body));
+    run_cases(&shader, &cases, |backend, _, inp, got| {
+        assert_eq!(got, (4999 * 5000 / 2) ^ inp[0], "{backend}: s0 = {:#x}", inp[0]);
+    });
+    let shader = super::with_lowering(on & !super::lowering::COUNTED_LOOPS, || build_valu_cs(&body));
+    run_cases(&shader, &cases, |backend, _, inp, got| {
+        assert_ne!(got, (4999 * 5000 / 2) ^ inp[0], "{backend}: cut at the limit without the switch");
+    });
+}

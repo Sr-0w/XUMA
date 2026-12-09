@@ -1,5 +1,23 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-09, branch `xuma/xlaudit` (second audit of the translation chain, `xlaudit.md`; not
+merged; built and tested offline, no run yet).**
+* Corrected: larp-amd's compute at the boat is 7.4 to about 18 ms a frame (the list read in larp5
+  holds draws only); the gap to our 32.7 ms is 2x to 4x, and on the programs both sides list we
+  are not slower (10.3 against 14.1 ms). Slower classes: a5dcdb5a's family (3.4x), the console's
+  wave64 programs, the RT program.
+* Corrected: the dispatch time is in about 330 dispatches of about 150 programs; 1,700 of the
+  2,250 dispatches cost under 1 ms together.
+* Built: gpuprof gives each direct dispatch's groups and group size (throughput in lane
+  instructions per program); `XUMA_LOWER` bit 64 `COUNTED_LOOPS` (default 117): loops whose
+  passes the code states carry no iteration limit; `loop-census`.
+* Offline: vkshader 381 and vkback 280 tests pass; 53 is byte-identical to xleff's translation
+  (200 programs); 9,344 of the store's 116,935 loops are counted; **3 pixel programs had loops of
+  256 or 512 passes cut at 128** (fixed); the driver unrolls the counted loops (compute code
+  +2.3 % in instructions on 219 programs: larger, not known faster).
+* Next: the in-game A/B (117 against 53, gpuprof with dispatch sizes, the picture, STRICT), then
+  the throughput table and the slower classes.
+
 **2026-12-09, branch `xuma/xleff` (translation efficiency of the hot compute programs,
 `xleff.md`; no run yet).**
 * The expansion is 1.3-1.4x the console's instructions on the heavy programs; their waterfalls are

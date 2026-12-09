@@ -15,7 +15,7 @@ def load_frames(run):
             cur = {'ops': [], 'pipe': {}, 'pass': {}, 'head': l}; frames.append(cur)
         elif cur is None: continue
         elif l.startswith('gpuprof op '):
-            _, _, i, kind, lst, ps, pipe, us = l.split()
+            _, _, i, kind, lst, ps, pipe, us = l.split()[:8]  # a direct dispatch adds its groups and group size
             cur['ops'].append((int(i), kind, int(lst), int(ps), pipe, float(us)))
         elif l.startswith('gpuprof pipe '):
             p = l.split()
