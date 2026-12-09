@@ -182,12 +182,16 @@ impl VulkanBackend {
                     let speculative = self.live && self.index_slots && !forced && !self.images.contains_key(&id) && img.desc.flags & 7 == 0 && !self.tex_poll;
                     if speculative && (again || self.texw.refresh_over_budget(self.frame_no, 0)) {
                         umem::texpath::put(id, umem::texpath::Put::Budget);
+                        let td = crate::tick::Tick::now();
                         self.defer_first_fill(id, img, k, &info);
+                        self.pf("fill:  of which first fill deferred (over the refresh budget)", td);
                         return Ok(());
                     }
                     let t_fill = crate::tick::Tick::now();
                     if from > img.base {
+                        let tc = crate::tick::Tick::now();
                         self.flush_pending_img_barriers()?;
+                        self.pf("fill:  of which barriers flushed for a clear of unheld levels", tc);
                         let (image, fmt) = (img.image, img.fmt);
                         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count((from - img.base).min(img.mips)).layer_count(vk::REMAINING_ARRAY_LAYERS);
                         self.record_setup(|d, cb| unsafe { d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]) })?;
@@ -203,9 +207,12 @@ impl VulkanBackend {
                         }
                         if matches!(prepared, Prepared::Busy) && speculative {
                             umem::texpath::put(id, umem::texpath::Put::Ring);
+                            let td = crate::tick::Tick::now();
                             self.defer_first_fill(id, img, k, &info);
+                            self.pf("fill:  of which first fill deferred (ring busy)", td);
                             return Ok(());
                         }
+                        let tn = crate::tick::Tick::now();
                         let d = img.desc;
                         let what = if again { "texture still without contents at a retry of its first fill" } else { "texture without contents (title memory unreadable or unchanged)" };
                         self.note(what, || format!("{id:#x}: {}x{} fmt {} {:?}", d.width, d.height, d.format, info.source));
@@ -229,6 +236,7 @@ impl VulkanBackend {
                                 self.texw.stale_mark(id, crate::texwatch::Stale::Empty);
                             }
                         }
+                        self.pf("fill:  of which first fill not possible now (noted, watched)", tn);
                         return Ok(());
                     }
                     let partial = rec[0].partial;

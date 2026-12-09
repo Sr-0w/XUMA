@@ -70,7 +70,10 @@ impl VulkanBackend {
             self.placed_keys.insert(id, (address, desc));
             return;
         }
-        let Some(len) = self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes) else { return };
+        let t0 = crate::tick::Tick::now();
+        let len = self.tex.as_mut().and_then(|p| p(&frame::texture::TexKey::Placed { address, desc })).and_then(|(i, _)| i.tiled_bytes);
+        self.pf("be:    supersede: provider lookup (tiled bytes)", t0);
+        let Some(len) = len else { return };
         let end = address + len.max(1);
         let gone: Vec<u64> = self
             .placed_at
@@ -85,6 +88,7 @@ impl VulkanBackend {
                 self.c9.ahead_replaced += 1;
                 self.fail("C9: a copy ahead of its title memory superseded by a view placed at its memory (its GPU-written bytes are lost)", || format!("{old:#x} by {id:#x} at {address:#x}"));
             }
+            let t1 = crate::tick::Tick::now();
             let slots: Vec<u32> = self.img_slots.remove(&old).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&old)).collect();
             self.count_remade(crate::remade::Why::Supersede, slots.len());
             crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SupersedeNulled, slots.len() as u64);
@@ -94,11 +98,14 @@ impl VulkanBackend {
                 self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
                 self.superseded.push(heap + u64::from(s) * 32);
             }
+            self.pf("be:    supersede: slots nulled", t1);
             if let Some(key) = self.placed_keys.remove(&old) {
                 self.placed_ids.remove(&key);
                 self.placed_at.remove(&(key.0, old));
             }
+            let t2 = crate::tick::Tick::now();
             self.destroy_object(old);
+            self.pf("be:    supersede: destroy_object", t2);
             self.placed_gone += 1;
         }
         self.placed_at.insert((address, id), end);
