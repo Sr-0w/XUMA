@@ -543,19 +543,20 @@ impl VulkanBackend {
         self.vk.end(pro);
     }
 
-    /// Whether a program since the clamp prologue opened may have stored to an indirect record
-    /// (closure C3, the translator's store kinds). Image stores reach title memory only through an
-    /// image bound in place with unordered access: with none, a program that stores to images
-    /// alone cannot reach a record, and the shared prologue reads it as final (vk281: 37 % of the
-    /// clamps put at their op came from such programs).
-    pub(crate) fn pro_stores_may_reach(&self) -> bool {
+    /// Whether a program since the clamp prologue opened may have stored to the indirect record
+    /// `record` (address, bytes) or its count at `count_at` (closure C3, the translator's store
+    /// kinds). Image stores reach title memory only through an image bound in place with unordered
+    /// access: when no such image shares a physical page with the record or its count, a program
+    /// that stores to images alone cannot reach them, and the shared prologue reads them as final
+    /// (vk281: 37 % of the clamps put at their op came from such programs).
+    pub(crate) fn pro_stores_may_reach(&self, record: (u64, u64), count_at: Option<u64>) -> bool {
         use boxon_vkshader::emit::stores::IMAGE;
         match self.pro_stores {
             0 => false,
             IMAGE => {
-                let reach = crate::imgmake::IN_PLACE_UAV.load(std::sync::atomic::Ordering::Relaxed) != 0;
+                let reach = crate::imgmake::uav_in_place_over(record.0, record.1) || count_at.is_some_and(|c| crate::imgmake::uav_in_place_over(c, 4));
                 if !reach {
-                    self.pf_count("sync: clamp kept in the shared prologue: image stores only, no image in place with unordered access (count only)");
+                    self.pf_count("sync: clamp kept in the shared prologue: image stores only, no writable image in place over the record (count only)");
                 }
                 reach
             }

@@ -309,10 +309,10 @@ impl VulkanBackend {
             // The image is these pages (C1): it goes when the title shows other pages at the address
             // or these pages elsewhere (derived.rs).
             let registration = self.derived_register(umem::derived::Kind::InPlaceImage, &[(address, bytes)], crate::derived::Owner::InPlace(image), false);
-            if let Some(old) = self.in_place.insert(image, (address, bytes, uav, registration)) {
-                IN_PLACE_UAV.fetch_sub(u64::from(old.2), std::sync::atomic::Ordering::Relaxed);
+            self.in_place.insert(image, (address, bytes, uav, registration));
+            if uav {
+                in_place_uav_pages(image, Some((address, bytes)));
             }
-            IN_PLACE_UAV.fetch_add(u64::from(uav), std::sync::atomic::Ordering::Relaxed);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers, mips, depth: false, base: 0, epoch: crate::imgview::next_epoch() }))
         }
@@ -363,7 +363,9 @@ impl VulkanBackend {
     /// registration ends.
     pub(crate) fn forget_in_place(&mut self, image: vk::Image) {
         if let Some((_, _, uav, registration)) = self.in_place.remove(&image) {
-            IN_PLACE_UAV.fetch_sub(u64::from(uav), std::sync::atomic::Ordering::Relaxed);
+            if uav {
+                in_place_uav_pages(image, None);
+            }
             self.derived_drop(registration);
         }
     }
@@ -449,6 +451,48 @@ impl VulkanBackend {
     }
 }
 
-/// Images bound in place that shaders may store to (`in_place` entries with `uav`): an image store
-/// can reach title memory only through one of them (sync.rs `pro_stores_may_reach`).
-pub(crate) static IN_PLACE_UAV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The physical pages (umem ledger numbers) of the images bound in place that shaders may store
+/// to (`in_place` entries with `uav`), counted, and each image's own: an image store reaches title
+/// memory only through them (sync.rs `pro_stores_may_reach`). An image's pages are those it was
+/// made over; it is dropped when they change (derived.rs).
+struct UavPages {
+    pages: crate::fx::HashMap<u64, u32>,
+    of: HashMap<vk::Image, Vec<u64>>,
+}
+
+static IN_PLACE_UAV: std::sync::Mutex<Option<UavPages>> = std::sync::Mutex::new(None);
+
+/// Image `image` bound in place with unordered access over `range` (Some), or forgotten (None).
+fn in_place_uav_pages(image: vk::Image, range: Option<(u64, u64)>) {
+    let mut g = IN_PLACE_UAV.lock().unwrap_or_else(|e| e.into_inner());
+    let u = g.get_or_insert_with(|| UavPages { pages: Default::default(), of: HashMap::new() });
+    if let Some(old) = u.of.remove(&image) {
+        for n in old {
+            if let Some(c) = u.pages.get_mut(&n) {
+                *c -= 1;
+                if *c == 0 {
+                    u.pages.remove(&n);
+                }
+            }
+        }
+    }
+    let Some((address, bytes)) = range else { return };
+    let page = umem::ledger::PAGE;
+    let l = umem::ledger::lock();
+    let numbers: Vec<u64> = ((address & !(page - 1))..address + bytes.max(1)).step_by(page as usize).filter_map(|a| l.shown_at(a).map(|(n, _)| n)).collect();
+    drop(l);
+    for &n in &numbers {
+        *u.pages.entry(n).or_insert(0) += 1;
+    }
+    u.of.insert(image, numbers);
+}
+
+/// Whether title bytes `[addr, addr + len)` share a physical page with an image bound in place
+/// with unordered access. A page the ledger does not know is taken as shared.
+pub(crate) fn uav_in_place_over(addr: u64, len: u64) -> bool {
+    let g = IN_PLACE_UAV.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(u) = g.as_ref().filter(|u| !u.pages.is_empty()) else { return false };
+    let page = umem::ledger::PAGE;
+    let l = umem::ledger::lock();
+    ((addr & !(page - 1))..addr + len.max(1)).step_by(page as usize).any(|a| l.shown_at(a).is_none_or(|(n, _)| u.pages.contains_key(&n)))
+}
