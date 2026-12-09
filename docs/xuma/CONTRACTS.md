@@ -442,6 +442,53 @@ unguarded, outside wave-wide regions; `overwrites_whole`, as `Lower::write_place
 | the walks' set-up before them (root word +48, LDS stack, the structure view's load) | (was: constants, removed) | none needed: runs as the title wrote it, the title's builder made what it reads | **removed** (2026-12-08) |
 | loads the lift drops (a bottom level's base through a node pointer it gives as another value) | removed | nothing observable depends on them (closure, step 14) | **proven** |
 
+## C11. Texture lifecycle <-> slot side (proposed 2026-12-09, [streaming.md](streaming.md); to agree with pass B v2)
+
+C4 owns lifetimes, C8 content, C9 queue order. Nothing owned the seam between "which image a
+texture is, and whether it may be shown" and "which slots and rows show it": five code paths
+nulled slots themselves (supersede, level change, stale drop, source gone, eviction), and the
+slot write made, filled, watched and superseded textures inline.
+
+* **Contract.**
+  1. *One place decides readiness*: the texture lifecycle (vkback `texstream`). For a texture id
+     it answers `Ready { image, epoch, incarnation }`, `NotReady`, or `Ended { at }` (`at`: the
+     stream position of the end). `Ready` means: registered with the ledger at the renderer's
+     position, guards in the arm that precedes its fill's submission, first fill ordered on the
+     queue ahead of the first consumer. A texture is never `Ready` without contents ordered.
+  2. *One place writes, nulls, holds and names*: the slot side (the slot store, its rows, the
+     per-slot or per-row naming). It shows a texture only from a `Ready` answer, and keeps
+     `(image, epoch)` to know its descriptors are still that texture's. `NotReady` is never
+     written as a null for a texture that exists: the record goes to the path that makes the
+     texture (pass B v2: route `NotBuilt`).
+  3. *An end is told once, in stream order*: when a texture ends or its image changes, the
+     lifecycle calls `slots_release(id, how)` at the renderer's stream position, before it
+     retires the image. `Reread`: the title's record is still right (the slot side nulls and
+     reads it again at the next Execute); `Await`: the record is dead (null until the title
+     writes the slot). The slot side applies it in its own queue order (slot scopes, C9.4; rows:
+     the row's reset or generation change and the sweep). The lifecycle never writes a slot, a
+     row, or the naming.
+  4. *Naming is the slot side's fact*: "a slot or row shows texture id" is asked of it
+     (`named(id)`) by the budget and by the lifecycle's rule for unnamed copies behind their
+     bytes (streaming.md section 4).
+  5. *Physical destruction waits for both sides*: the lifecycle retires a released image behind
+     the submission serial that may still read it (C4), and not before the slot side shows it
+     nowhere (the image's shown count is zero).
+  6. *Generations*: an incarnation number per texture id, bumped at every end. Work prepared
+     for incarnation `n` (asynchronously or put off) is integrated only while the record's
+     incarnation is `n`; a `Ready` answer carries it; a row made for `n` is not expanded for
+     `n + 1`.
+* **Owner.** Readiness, creation, description, fills and refills, the ledger registration and
+  guards, replacement, destruction: `texstream` (branch `xuma/streaming`). Slot store, rows,
+  expansion, route scan, naming and eviction by row, hold and null semantics: the slot side
+  (branch `xuma/pass-b-v2`).
+* **Check.** To add with the code: a submission whose slots show a texture that is not `Ready`
+  is a rule-32 error; `slots_release` for a texture whose slots are then still shown at the
+  image's retirement is a rule-32 error (today's "kept until they are written again" becomes
+  the counted exception it is); the tests of streaming.md section 8.
+* **Status.** Proposed; the calls exist in `xuma/streaming` first with today's slot path
+  behind them (`slots_release` is the five loops made one), then pass B v2 implements them
+  over rows.
+
 ## Integration tests (game-independent), status
 | Test | Covers | Status |
 |---|---|---|
