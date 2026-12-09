@@ -1,5 +1,17 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-09, branch `xuma/xleff` (translation efficiency of the hot compute programs,
+`xleff.md`; no run yet).**
+* The expansion is 1.3-1.4x the console's instructions on the heavy programs; their waterfalls are
+  the console's own (51-72 loops there, 7-14 on the host).
+* Two translator fixes, default, `XUMA_LOWER` bits: `UNIFORM_READS` (16: lane reads with a
+  computed lane stay scalar) and `TABLE_SLOTS` (32: one clamp per table against a null run of
+  4,096 slots, vkshader `NULL_RUN`, vkback `VIEW_ENTRIES`). Static: instructions -2.0 % (hot 20) /
+  -2.9 % (200 random), vector buffer loads -35 % / -21 %, more SGPR lane spills (+12 % / +5 %).
+  `XUMA_LOWER=5` is the baseline's translation byte for byte.
+* Next: the in-game A/B (defaults against `XUMA_LOWER=5`, gpuprof's dispatch class), STRICT and
+  the picture; then SGPR pressure (descriptors and constant rows the driver keeps live).
+
 **2026-12-08 (night, latest): the baseline's first runs, larp audit, CPU-bound now.** This entry
 comes before the earlier ones, which stay as they were.
 
