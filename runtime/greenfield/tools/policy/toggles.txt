@@ -53,7 +53,7 @@ VKB_NO_PIPELINE_CACHE  debug
 VKB_NO_RTBUILD         ab     vk-replay only: drop the ray-tracing structure builder (recordings use the recording arena, where the builder does not work yet; remove when replays run the builder)
 VKB_PEEK               debug
 VKB_POOL_TRIM_MS       debug runtime  command pool trim interval in ms; 0 = every retire (stress repro of the m2 device loss, residency.rs)
-VKB_LIST_THREADS       tune runtime   threads that translate closed command lists into tapes at Execute; 1 = serial on the renderer (live/execpar.rs)
+VKB_LIST_THREADS       tune runtime   threads that translate closed command lists into tapes at Execute (default 4; a list that changes a slot runs serially at its place, C9.4); 1 = serial on the renderer (live/execpar.rs)
 VKB_REC_THREADS        tune runtime   threads that record taped lists into Vulkan; 1 = every command on the renderer (tape.rs)
 VKB_PIPE_THREADS       tune   pipeline workers during play (default 3; all cores but two while waiting or warming, pipejob.rs)
 VKB_PREAPPLY           debug  vk-replay

@@ -28,10 +28,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use umem::switches::{Kind as SwKind, Switch};
 
 /// Runtime switch (`<shot>.toggle`): worker count for parallel list translation (`1` = serial).
-/// Default 1. Contract C9.4: a list whose calls change a slot runs serially at its place
+/// Default 4 (vk288 at the boat: CPU 65 -> 50 ms a frame, 11,507 of about 12,000 lists in
+/// parallel). Contract C9.4: a list whose calls change a slot runs serially at its place
 /// (`prepare_list_spec`), so the lists recorded in parallel change no slot and every slot change
 /// keeps its queue position (until 2026-12-09 the pre-pass wrote them before the chunk's ops).
-pub static LIST_THREADS: Switch = Switch::new("VKB_LIST_THREADS", SwKind::Num, 1);
+pub static LIST_THREADS: Switch = Switch::new("VKB_LIST_THREADS", SwKind::Num, 4);
 const MAX_LIST_THREADS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
