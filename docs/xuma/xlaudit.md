@@ -302,10 +302,10 @@ operations a wave waits on or that lengthen its path:
 | waterfall loops | 55 / 11 | 64 / 14 |
 | SGPR lane reloads and saves (`v_readlane`, `v_writelane`) | 14 / 881 | 190 / 981 |
 | guard branches (`s_cbranch_execz`) | 252 / 361 | 320 / 556 |
-| scratch | 0 / 0 | 0 / 0 |
+| scratch (driver statistics, bytes) | 0 / 0 | 0 / 32 |
 
 The host wave does **not** wait on memory more often than the console's (fewer waits, half the
-descriptor loads, a fifth of the waterfalls, no scratch at 117). What it has more of is register
+descriptor loads, a fifth of the waterfalls, 0 and 32 bytes of scratch at 117). What it has more of is register
 traffic (about 900 lane moves for spilled SGPRs) and guard branches: instructions, not waits.
 So, statically, the path of a wave is the console's times about 1.3, and **the latency of these
 small dispatches is mostly the programs' own length**: 20,000 instructions and several hundred
