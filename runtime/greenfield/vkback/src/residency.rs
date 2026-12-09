@@ -685,7 +685,11 @@ impl VulkanBackend {
         // the limit by requester.
         let rt_pieces: usize = self.arena_buf_pieces.values().sum();
         let rt_b = self.arena_buf_bytes;
-        let alias = self.alias_census();
+        // The census walks every page of the GPU-written images' title ranges under the ledger's lock
+        // (tens of thousands of lookups; the title's threads wait on the lock meanwhile): a
+        // diagnostic, taken with the memory report only (`UMEM_MEMREPORT`), never in play (lead
+        // 2026-12-09: a stutter at each window line).
+        let alias = if umem::memreport::enabled() { self.alias_census() } else { (0, 0, 0, 0) };
         let (inplace, inplace_b) = (self.in_place.len(), self.in_place.values().map(|v| v.1).sum::<u64>());
         let past: Vec<String> = self.arena_past.iter().map(|(w, (n, b))| format!("{w} {n} ({} MB)", b >> 20)).collect();
         // E3 S3: blocks by class (blocks, MB free, the longest free range in MB), then the empty ones.

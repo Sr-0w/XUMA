@@ -82,6 +82,7 @@ impl Live {
         self.frame_started = now;
         if self.frame_ms.len() >= 60 || (now.duration_since(self.last_log).as_secs() >= 5 && !self.frame_ms.is_empty()) {
             self.last_log = now;
+            let mut ck: Vec<(&str, std::time::Instant)> = vec![("start", now)];
             let mut v = std::mem::take(&mut self.frame_ms);
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let med = v[v.len() / 2];
@@ -105,10 +106,12 @@ impl Live {
                 self.be.issues.len(),
                 s.slots_retried, self.be.remade.report()
             );
+            ck.push(("line", std::time::Instant::now()));
             (self.log)(&line);
             if let Some(slots) = self.be.slot_updates_report() {
                 (self.log)(&format!("  {slots}"));
             }
+            ck.push(("slots", std::time::Instant::now()));
             (self.log)(&format!("  {}; slot scopes opened inside submissions {}; clamps put at their op {}; depth-twin slots reached only by index now {}", self.be.c9.report(self.be.slots_rewritten(), self.wait_stats.1), self.be.sync_stats.slot_scopes, self.be.sync_stats.clamp_splits, self.be.twin_indexed.len()));
             // Frame times (present to present), per window and over the run: the tail, not only the
             // median (lead 2026-12-06: P95/P99 at scene cuts and fast moves).
@@ -118,30 +121,36 @@ impl Live {
             all.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let pa = |q: f64| all[((all.len() - 1) as f64 * q).round() as usize];
             let over = |ms: f32| all.iter().filter(|&&x| x > ms).count();
+            ck.push(("c9", std::time::Instant::now()));
             (self.log)(&format!(
                 "  frame times: window p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ms ({} frames); run p50 {:.1} p95 {:.1} p99 {:.1} p99.9 {:.1} max {:.1} ms ({} frames; over 50 ms {}, over 100 ms {}, over 250 ms {})",
                 pct(&v, 0.5), pct(&v, 0.95), pct(&v, 0.99), v[v.len() - 1], v.len(),
                 pa(0.5), pa(0.95), pa(0.99), pa(0.999), all[all.len() - 1], all.len(), over(50.0), over(100.0), over(250.0)
             ));
+            ck.push(("frame times", std::time::Instant::now()));
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
             self.frec.prof_cleared();
             for line in crate::lat::thread_lines() {
                 (self.log)(&line);
             }
+            ck.push(("profile", std::time::Instant::now()));
             (self.log)(&format!("  events since the last line: slot-read {} list-call {} view-table {} other-call {}; replayed slot reads {} (slot cache hits {}, misses not a view {} of them {} index slots) list calls {}", self.ev_counts[0], self.ev_counts[1], self.ev_counts[2], self.ev_counts[3], self.ev_counts[4], self.ev_counts[6], self.ev_counts[7], self.ev_counts[8], self.ev_counts[5]));
             self.ev_counts = [0; 9];
             if let Some(t) = self.be.tm.as_ref() {
                 let u = t.m.stats();
                 (self.log)(&format!("  umem so far: {} mappings entered, {} runs of earlier mappings rewritten (span_of upkeep), {} sparse bind flushes ({} binds queued, {} sent after merging); lookups answered 'not mapped' for a mapping caught in a change {}; unviews left bound (UMEM_LAZY_UNBIND) {}, replaced by a bind {}, unbound later {}; stray-write detector checks {} (failed {}), changed while shown elsewhere {}, changed while shown nowhere {}", u.maps_entered, u.run_updates, u.bind_flushes, u.binds_queued, u.binds_sent, u.lookup_busy, u.unbinds_left, u.unbinds_saved, u.unbinds_late, u.stale_checks, u.stale_checks_failed, u.stale_changed_viewed, u.stale_strays));
             }
+            ck.push(("events/umem", std::time::Instant::now()));
             (self.log)(&format!("  {}", crate::maporder::report()));
             if self.dedupe_check[0] > 0 {
                 (self.log)(&format!("  dedupe check so far: {} reads left out by the PE side, {} would have changed the slot, {} would have touched a depth twin", self.dedupe_check[0], self.dedupe_check[1], self.dedupe_check[2]));
             }
+            ck.push(("maporder", std::time::Instant::now()));
             {
                 let ss = &self.be.sync_stats;
                 (self.log)(&format!("  sync so far: {} ops, {} epochs ({} by descriptor conflicts, {} prologues skipped), {} barriers ({} title, {} title skipped, {} attachment, {} narrow steps, {} around copies; clamps put at their op {}), {} indirect clamps in {} prologues ({} checked in line), {} submits; {}", ss.ops, ss.epochs, ss.conflict_epochs, ss.skipped_prologues, ss.barriers, ss.title_barriers, ss.title_barriers_skipped, ss.attachment_barriers, ss.narrow_barriers, ss.copy_barriers, ss.clamp_splits, ss.clamps, ss.clamp_prologues, ss.clamp_verifies, self.be.submits, self.be.vk.report()));
             }
+            ck.push(("sync", std::time::Instant::now()));
             (self.log)(&format!(
                 "  view table: entries {} shapes {}; events applied {} unparsed {}; textures filled by the GPU {}; submissions held behind waits {}, waits passed unmet at a present {}, wait values unreadable {}, small reads from umem's backing (GPU-only views) {}",
                 self.table.entries.len(),
@@ -167,18 +176,27 @@ impl Live {
                 }
                 (self.log)(&self.be.life_report());
             }
+            ck.push(("textures/life", std::time::Instant::now()));
             (self.log)(&format!("  shaders so far: cache entries unusable and made again {}; {}", crate::shader::cache_remade_report(), crate::xlate::report()));
+            ck.push(("shaders", std::time::Instant::now()));
             (self.log)(&format!("  {}", self.be.cfg.tools.report()));
-            (self.log)(&format!("  memory: {}; {}; {}", self.be.mem_report(), self.be.hold_report(), self.be.store_report()));
+            ck.push(("tools", std::time::Instant::now()));
+            let mem = self.be.mem_report();
+            ck.push(("mem report", std::time::Instant::now()));
+            (self.log)(&format!("  memory: {mem}; {}; {}", self.be.hold_report(), self.be.store_report()));
+            ck.push(("holds+store", std::time::Instant::now()));
             if let Some(line) = self.be.budget_line() {
                 (self.log)(&format!("  {line}"));
                 (self.log)(&self.be.reclaim_report());
             }
+            ck.push(("memory+budget", std::time::Instant::now()));
             (self.log)(&format!("  pipeline state since the last line: {}", self.be.pstate.report()));
             if let Some(h) = self.be.hwrt.as_ref() {
                 (self.log)(&format!("  {}; the title's own builder (hybrid): {} dispatches since the start", h.line(), self.be.hwrt_builder_dispatches));
             }
+            ck.push(("pstate+rt", std::time::Instant::now()));
             self.be.flush_hot_notes();
+            ck.push(("hot notes", std::time::Instant::now()));
             for l in crate::notes::window_lines(&mut self.be.issues) {
                 (self.log)(&l);
             }
@@ -186,6 +204,13 @@ impl Live {
                 (self.log)(&l);
             }
             self.gpu_ms = 0.0;
+            ck.push(("notes", std::time::Instant::now()));
+            // The window line itself must not be the hitch (lead 2026-12-09: a stutter every few seconds).
+            let total = ck[ck.len() - 1].1.duration_since(ck[0].1).as_secs_f64() * 1e3;
+            if total >= 2.0 {
+                let parts: Vec<String> = ck.windows(2).map(|w| format!("{} {:.1}", w[1].0, w[1].1.duration_since(w[0].1).as_secs_f64() * 1e3)).collect();
+                (self.log)(&format!("  window line took {total:.1} ms: {}", parts.join(", ")));
+            }
         }
         if let Some(base) = crate::envc!("VKB_LIVE_SHOT").ok().map(std::ffi::OsStr::new).map(std::path::PathBuf::from) {
             // RenderDoc (ENABLE_VULKAN_RENDERDOC_CAPTURE=1): while `<shot>.rdc` exists, one frame
