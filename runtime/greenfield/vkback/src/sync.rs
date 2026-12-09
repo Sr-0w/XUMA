@@ -2,6 +2,8 @@
 //! buffers that carry an epoch's prologue (descriptor copies and ExecuteIndirect argument clamps).
 //! Moved out of lib.rs (rule 4) with the clamp prologue of direct mode.
 
+pub(crate) mod reach;
+
 use crate::{VulkanBackend, STAGE_SIZE};
 use ash::vk;
 
@@ -545,23 +547,19 @@ impl VulkanBackend {
 
     /// Whether a program since the clamp prologue opened may have stored to the indirect record
     /// `record` (address, bytes) or its count at `count_at` (closure C3, the translator's store
-    /// kinds). Image stores reach title memory only through an image bound in place with unordered
-    /// access: when no such image shares a physical page with the record or its count, a program
-    /// that stores to images alone cannot reach them, and the shared prologue reads them as final
-    /// (vk281: 37 % of the clamps put at their op came from such programs).
+    /// kinds, bounded by `reach`). When none can, the shared prologue reads them as final
+    /// (vk281: 37 % of the clamps put at their op came from image-only programs, 63 % from
+    /// programs with buffer stores).
     pub(crate) fn pro_stores_may_reach(&self, record: (u64, u64), count_at: Option<u64>) -> bool {
-        use boxon_vkshader::emit::stores::IMAGE;
-        match self.pro_stores {
-            0 => false,
-            IMAGE => {
-                let reach = crate::imgmake::uav_in_place_over(record.0, record.1) || count_at.is_some_and(|c| crate::imgmake::uav_in_place_over(c, 4));
-                if !reach {
-                    self.pf_count("sync: clamp kept in the shared prologue: image stores only, no writable image in place over the record (count only)");
-                }
-                reach
-            }
-            _ => true,
+        let m = self.pro_stores;
+        if m == 0 {
+            return false;
         }
+        let reach = reach::may_reach(m, record.0, record.1) || count_at.is_some_and(|c| reach::may_reach(m, c, 4));
+        if !reach {
+            self.pf_count("sync: clamp kept in the shared prologue: no store since it can reach the record (count only)");
+        }
+        reach
     }
 
     /// A clamp put at its own op (closure C3), counted by the kinds of memory the programs since

@@ -2322,7 +2322,7 @@ impl Backend for VulkanBackend {
                     }
                 } else if let Some(a) = r.address.or_else(|| r.heap.and_then(|(h, off)| self.cfg.heap_addrs.get(&h).map(|b| b + off))) {
                     self.buffers.insert(obj.id, (a, r.size));
-                    crate::usage::buffer(a, r.size, r.desc.map_or(0, |d| d.flags));
+                    crate::sync::reach::buffer(obj.id, a, r.size, r.desc.map_or(0, |d| d.flags));
                 } else {
                     let known = r.heap.map(|(h, _)| self.cfg.heap_addrs.contains_key(&h));
                     self.fail("buffer resource without an address", || format!("{:#x} entry {:?} heap {:?} (heap address known {known:?}) size {} noted {:x?}", obj.id, obj.entry, r.heap, r.size, obj.addresses));
@@ -2394,7 +2394,7 @@ impl Backend for VulkanBackend {
         }
         crate::slotwrite::destroyed(id, self.frame_no);
         self.unnamed_drop(id);
-        self.buffers.remove(&id);
+        if self.buffers.remove(&id).is_some() { crate::sync::reach::buffer_gone(id) }
         self.pipelines.remove(&id);
         // A pipeline being made for it is dropped when it comes (`collect_made`).
         self.making.remove(&id);
