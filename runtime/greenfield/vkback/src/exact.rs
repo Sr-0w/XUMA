@@ -58,8 +58,9 @@ struct Home {
     due: bool,
     /// Due because an op reads its slot (a table read), not only because its bytes changed.
     read: bool,
-    /// The sync epoch it was last copied in (`take_due`).
+    /// The sync epoch it was last copied in (`take_due`), and `Homes::generation` then.
     copied: u64,
+    copied_gen: u64,
 }
 
 /// The homes, the slots that show them, and the ones read since the last op.
@@ -74,6 +75,10 @@ pub(crate) struct Homes {
     later: Vec<(u64, u64, u64)>,
     /// Keys whose home went since `take_gone` (their derived registrations end: derived.rs).
     gone: Vec<Key>,
+    /// Bumped at each list start (`stale_all`): a home's copy counts only in the generation it
+    /// was made in, so a list start makes every home due again at its next read in O(1) (it walked
+    /// every home, about 6,400 at the boat, at each of about 213 list starts a frame).
+    generation: u64,
 }
 
 impl Homes {
@@ -94,7 +99,7 @@ impl Homes {
             return None;
         }
         let off = crate::arena::take(&mut self.free, key.span(), 256)?;
-        self.homes.insert(key, Home { off, refs: 1, due: false, read: false, copied: u64::MAX });
+        self.homes.insert(key, Home { off, refs: 1, due: false, read: false, copied: u64::MAX, copied_gen: 0 });
         self.slots.insert(index, key);
         Some(off)
     }
@@ -172,10 +177,11 @@ impl Homes {
                 let h = self.homes.get_mut(&k)?;
                 h.due = false;
                 let read = std::mem::take(&mut h.read);
-                if h.copied == epoch {
+                if h.copied == epoch && h.copied_gen == self.generation {
                     return None;
                 }
                 h.copied = epoch;
+                h.copied_gen = self.generation;
                 Some((k, h.off, read))
             })
             .collect()
@@ -187,9 +193,7 @@ impl Homes {
     pub(crate) fn stale_all(&mut self) {
         // (Copied at its next read: the CPU's and DirectStorage's writes are reported by bytes, C8,
         // `stale`; vk203: due at every list start, 103.7 M copies instead of 0.5 M.)
-        for h in self.homes.values_mut() {
-            h.copied = u64::MAX;
-        }
+        self.generation += 1;
     }
 
     /// The title pages under `key` changed (derived.rs): its home is copied again at its next read,
