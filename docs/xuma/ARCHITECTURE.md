@@ -1,4 +1,8 @@
-# Victory Vulkan: target architecture (2026-12-04)
+# XUMA: target architecture (2026-12-04; memory model revised 2026-12-09, section 13)
+
+> **Section 13 is the current memory and placement model** (lead, 2026-12-09). Where sections 2-4,
+> 7 and 12 describe placement differently, section 13 wins; they stay as the history of the
+> decisions.
 
 > Audit of what exists against this target (component map, inherited assumptions, naming plan):
 > [AUDIT-2026-12-05.md](AUDIT-2026-12-05.md). Contracts between components: [CONTRACTS.md](CONTRACTS.md).
@@ -195,3 +199,125 @@ use it, not keep a second memory beside it. Rules:
   needless migrations or ping-pong.
 * The memory budget is respected in gameplay by this, not by a larger limit, lower fidelity or more
   eviction. Measured by the census of in-place vs derived bytes per category (closure E3-2).
+
+## 13. Logically unified, physically placed (lead, 2026-12-09)
+
+### 13.1 Why a new model
+
+* **The title sees one memory.** One address space, one identity per physical page, aliases,
+  generations: kept whole. That is the console's semantics, and fidelity rests on it.
+* **The host has several memories.** A discrete GPU reads its VRAM up to 45 times faster than RAM
+  over PCIe for dependent reads (`vk-pcie`). An integrated GPU (UMA) has one memory. With ReBAR,
+  the CPU can write VRAM.
+* **The measured gap** (`runs/2026-12-08-common.md`, larp5 and vk279). At the boat our compute
+  dispatches take about 33 ms a frame against under 2 ms for larp-amd. They read title memory that
+  lives in RAM.
+* **What did not work, and why.**
+  * Pass A v1 (homes by migration, closed): synchronisation and CPU faults cost more than the
+    PCIe time saved.
+  * Pass A card copies, first slice (vk290, vk291): copies bound into the title window were
+    correct, but each rebind drained the queue, and the title's remaps destroyed the copies.
+  * Both moved memory without a model of who reads and writes what, where and when.
+* **larp's way** (copies at their own address, written into the views it builds) works for its
+  case. It is an inspiration, not the target. It keeps coherence by comparing and merging after
+  the fact, and it misses writes outside declared views. Our ledger can do better: know the
+  writers before the reads, and keep every derived representation coherent by construction.
+
+### 13.2 The model: one logical memory, several physical representations
+
+* **The ledger stays the only authority.** For every physical page it holds:
+  * identity, owner, views (aliases), generation, leases;
+  * from now on, its **representations**: where its bytes exist on the host;
+  * its **authority**: which representation holds the current bytes at a given queue position.
+
+  No second table of page facts: a representation is a ledger-derived object (the derived
+  registry), with a generation of its own.
+* **Representations** (per physical page or run of pages):
+
+  | Representation | Memory | Who reaches it | Role |
+  |---|---|---|---|
+  | **Home** | where the window binds the page (RAM imported in place today) | every access path: CPU views, by-address GPU accesses, descriptors | the default authority |
+  | **Replica** | VRAM at an address of its own | the GPU accesses that resolve to it (descriptors, selected by-address sites) | a read cache of the home, valid for one content generation |
+  | **Derived form** | VRAM | the consumers of a conversion (detiled textures, RT structures) | as today (C8/C9) |
+
+  A page has one authority. Replicas never hold bytes the authority does not.
+* **Resolution: from title address to device address, as early as possible, cached.**
+  * Every GPU access the renderer builds (buffer descriptors, root views, vertex and index
+    bindings, copy sources, indirect records) asks one **resolver** for `[addr, addr + len)`
+    and gets the device address of the best valid representation, plus a **resolution token**
+    (the ledger generations it depends on).
+  * The resolution is kept where it is used: the slot store, pass B v2's per-entry rows, the bind
+    caches. A cached descriptor is valid while its token is; a generation change re-resolves the
+    descriptors that hold it, in queue order (C9.4 slot scopes), before the next op reads them.
+  * Each access is resolved once, when it is built, never per shader read.
+* **Direct hardware addressing stays the default.** Shaders reach title memory through the window
+  at `BIAS + t` (section 1). By-address accesses keep that path unless a site is selected (13.4).
+
+### 13.3 Coherence by construction
+
+Every writer of a page is known before the reads it affects, and turns into a ledger generation
+change at its queue position:
+
+| Writer | Known by | Effect |
+|---|---|---|
+| CPU (title threads, HLE) | the guards' `WRITTEN` and exact reports (C8) | the replica is refreshed in the setup of the next submission, before its ops; descriptors keep their token (same representation, new content) |
+| GPU through declared views (UAV descriptors, root UAVs, copy and RT-build destinations) | the resolver: a write is resolved against the authority | a replicated page under a declared writer is not replicated (`sync/reach.rs` already bounds which records a writer reaches); a writer that appears later demotes the replica, descriptors re-resolved before the writing op |
+| GPU stores by computed address | the translator's store reflection (C9.5: `GLOBAL`) | programs with by-address stores mark the pages they store to (a GPU page bitmap, `atomicOr` once per wave and page, as the page-usage diagnostics do); a refresh pass at the next barrier point copies the marked replicated pages from the home, in queue order, before any later read |
+
+STRICT keeps its VRAM/RAM samples, but as a proof of the construction, not as its mechanism.
+
+### 13.4 Selective indirection for dynamic accesses
+
+* A table of pages on the card (title page -> replica address or the window) is consulted only
+  by **selected sites**. These are by-address loads in programs that measurement shows are bound by
+  PCIe latency (gpuprof per program, plus the translator's count of dependent by-address loads).
+  * The translator emits the lookup at those sites only: a cached VRAM read before the access.
+  * Every other site keeps `BIAS + t`.
+* Stores by address always go to the home (the window), so the selection never splits an
+  authority; the page marks of 13.3 keep the replicas right.
+
+### 13.5 Placement and residence policy
+
+* **Inputs** (all from the ledger and the renderer, generic):
+  * the page's write regime (CPU-written rate, GPU writers by kind);
+  * its read heat by path (`usage.rs`: descriptor reads, by-address sites);
+  * the stability of its mapping (remaps);
+  * the budget.
+* **Decisions:**
+  * **Replicate**: GPU-hot, GPU-read-mostly pages. The copy follows the physical page (ledger
+    number), so remaps of other addresses leave it alone, and all aliases share it.
+  * **Move the home** (rebind the window): only long-lived, GPU-dominant runs with stable
+    mappings, batched once a present with hysteresis. Never a reactive ping-pong.
+  * **Stay** otherwise.
+* **Residence.** Replicas are a budget class (priority below targets) and the first to go under
+  pressure: dropping one costs a re-resolution, never correctness.
+* **Device topology.** The policy reads the memory heaps once at start:
+  * **discrete GPU**: replicas and selective indirection on; home moves possible;
+  * **UMA**: one memory, so no replicas and no indirection; the resolver returns the home, at no
+    cost;
+  * **ReBAR**: our own writes (DirectStorage, uploads) can land in VRAM directly.
+
+  No mechanism of one topology is imposed on another.
+
+### 13.6 Improving our own system first
+
+What we own and larp has no equivalent for, to exploit before copying anything:
+* **Physical identity and aliases.** One replica per physical page serves every alias, and a
+  remap moves the address, not the copy.
+* **Generations and the derived registry.** Validity is a token comparison, not a compare-and-merge
+  after the fact.
+* **The translator's store reflection.** It knows before recording which programs may write
+  what (`sync/reach.rs` already uses it for clamp prologues: GPU -4 ms).
+* **One resolver for descriptors.** It is shared with pass B v2's per-entry rows: per-entry
+  translation plus address resolution, cached together.
+
+### 13.7 What is kept, changed and retired
+
+* **Kept:** the window and direct addressing, the ledger and its transactions, generations and
+  leases, the derived registry, the guards, C0-C9.
+* **Changed:**
+  * the card-copy code (`umem/cardcopy.rs`, `vkback/derived/card.rs`) becomes the replica
+    store, resolved through descriptors (branch `xuma/cardcopy2`, in progress);
+  * the window-rebinding path stays only for home moves.
+* **Retired:** copies bound into the window as the main mechanism (vk290/vk291 showed why); any
+  coherence that relies on STRICT detection alone.

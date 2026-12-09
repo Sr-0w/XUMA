@@ -10,29 +10,43 @@
   * A structural gain is taken when it is found, whichever pass it belongs to.
   * Work that a planned redesign will replace soon is not polished first.
 
-## Order now (lead, 2026-12-08)
+## Order now (lead, 2026-12-09)
 
-1. **Full hardware RT** (pass E, G2 pragmatic mode): every loop on ray queries (397/397), the
-   shaders' last reads of console structures gone, then the title's Xbox BVH builder off.
-2. **The official development baseline** (`baseline.md`):
-   * every built component and optimisation enabled; crashes and regressions fixed at their
-     source, never by turning a component off;
-   * measured under reproducible conditions: fps, P50/P95/P99, CPU and GPU time, RAM/VRAM,
-     synchronisations, cost per component, real bottlenecks;
-   * made the default; the obsolete paths and transition switches deleted (only diagnostic,
-     A/B and user-profile options kept);
-   * confirmed by a STRICT Native Only run with the default configuration.
-3. **Pass A reopened, before pass H** (below). **No rebase on larp (lead, 2026-12-08)**: XUMA
-   stays Vulkan and STRICT. The best of larp-amd and larp City is ported where it is generic:
-   * candidates: memory placement, descriptor path, copy batching, heap-table caches, list
-     reuse, buffer placement;
-   * never their hash-chosen replacement shaders, title-address hooks, skipped draws or
-     title-specific exceptions;
-   * their per-component costs at the boat are compared with ours to locate the gap. Shaders and the backend are not optimised
-   massively before a possible memory-locality bottleneck is resolved.
-4. Then passes C, D, F, G and H as below.
+Done since 2026-12-08:
+* the official baseline: RT on with the title's builder off, refits;
+* CPU fixes, each measured;
+* parallel list recording (C9.4-conformant);
+* STRICT clean with defaults (vk289).
+
+Boat: about 17.7 fps, CPU about 50 ms, GPU about 56 ms.
+
+1. **Pass A, in the model of ARCHITECTURE.md section 13** ("logically unified, physically
+   placed"). Each step is measured before the next; its net gain is shown in a run.
+   1. **Measure the ceiling.** Descriptor-resolved replicas A/B (branch `xuma/cardcopy2`),
+      with gpuprof per program. The translator's count of by-address loads in the hot programs
+      says how much of the dispatch time descriptors can reach and how much needs 13.4.
+   2. **The resolver**: one resolution of title ranges for every access the renderer builds,
+      with generation tokens, cached in the slot store and in pass B v2's per-entry rows.
+      Pass B v2 and pass A share it.
+   3. **Coherence by construction (13.3)**: CPU writes refresh replicas in setup; declared GPU
+      writers resolve against the authority; by-address stores mark pages, and a refresh pass at
+      the barrier points copies them back from the home.
+   4. **Selective indirection (13.4)** for the by-address load sites that measurement selects.
+   5. **Placement policy (13.5)**: replicate / move the home / stay, by write regime, read heat
+      and mapping stability, under the budget. Topology aware (discrete, UMA, ReBAR).
+2. **CPU:** pass B v2 on the resolver (slot misses about 21 ms a frame at the boat before
+   parallel lists), then run_list's remaining serial work.
+3. **GPU, other:** our own sync (clamp splits of GPU-driven mesh records), then pass H.
+4. Then passes C, D, F and G as below.
+
+larp-amd and larp City stay a source of ideas (no rebase, lead 2026-12-08). XUMA's own
+mechanisms come first: physical identity, generations, the store reflection, the resolver.
 
 ## A. Physical RAM/VRAM placement (reopened after the baseline, lead 2026-12-08)
+
+> **2026-12-09: the target is ARCHITECTURE.md section 13** (one logical memory, homes and replicas,
+> the resolver, coherence by construction, selective indirection, a topology-aware policy). The
+> text below is the earlier direction, kept for its constraints ("never again").
 
 **Direction (lead, 2026-12-08).** Keeping every title page in RAM was justified by the old
 memory architecture. The ledger, generations, leases, ordered transactions and the VRAM budget
