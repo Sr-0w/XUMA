@@ -475,6 +475,8 @@ impl Memory {
 
     /// Queue a sparse bind (or unbind, `memory == NULL`) of a title range, split at window borders.
     pub(crate) fn queue_bind(&self, st: &mut State, start: usize, len: u64, memory: vk::DeviceMemory, moff: u64, overwrite: bool) -> Result<()> {
+        // A copied page's address bound anew: its copy goes back to RAM first (cardcopy.rs).
+        self.card_mapping_change(st, start as u64, start as u64 + len, true);
         if memory != vk::DeviceMemory::null() && !st.stale.is_empty() {
             drop_stale(st, start, start + len as usize);
         }
@@ -679,16 +681,33 @@ impl Memory {
         st.retiring.push(Retiring { after, reader_after, chunk, off, len });
     }
 
+    /// The flush a retiring card copy's piece waits for, and the reader value (`retire_piece`'s
+    /// rule; `binds`: binds of it were queued, which go in the next flush).
+    pub(crate) fn retire_point(&self, st: &mut State, binds: bool) -> (u64, u64) {
+        let o = self.order();
+        let (prepare_now, after) = if binds { bury_action(st.pending.is_empty(), o.sender.get().is_some(), o.taken.load(Ordering::Acquire)) } else { (false, o.taken.load(Ordering::Acquire)) };
+        if prepare_now {
+            self.prepare(st, false);
+        }
+        (after, o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire)))
+    }
+
+    /// The last reader timeline value published (`reader_submitted`): work up to it is submitted.
+    pub fn reader_submitted_value(&self) -> u64 {
+        self.order().reader_submitted.load(Ordering::Acquire)
+    }
+
     /// Frees the buried chunks whose flush ran and whose reader work is done (`reader_reserve`).
     pub(crate) fn reap(&self, st: &mut State) {
         let o = self.order();
-        if st.graveyard.is_empty() && st.retiring.is_empty() { return; }
+        if st.graveyard.is_empty() && st.retiring.is_empty() && !Self::card_retiring(st) { return; }
         let done = unsafe { self.device.get_semaphore_counter_value(o.tl) }.unwrap_or(0);
         // No reader registered: nothing records against umem's memory (tests, teardown).
         let reader = o.reader.load(Ordering::Acquire);
         let read = if reader == 0 { u64::MAX } else {
             unsafe { self.device.get_semaphore_counter_value(<vk::Semaphore as vk::Handle>::from_raw(reader)) }.unwrap_or(0)
         };
+        self.card_reap(st, done, read);
         if !st.retiring.is_empty() {
             let (ready, wait): (Vec<Retiring>, Vec<Retiring>) =
                 std::mem::take(&mut st.retiring).into_iter().partition(|r| r.after <= done && r.reader_after <= read);

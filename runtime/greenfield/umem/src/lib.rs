@@ -27,6 +27,7 @@ mod create;
 mod extents;
 pub(crate) use extents::try_alloc_extents;
 pub mod switches;
+pub mod cardcopy;
 mod mapping;
 mod publish;
 pub use publish::observe_publications;
@@ -424,6 +425,8 @@ struct State {
     /// the title still holds their pages there, so the ledger goes on showing them while the book
     /// does not map them. Empty between the title's mapping calls.
     transit: BTreeMap<usize, usize>,
+    /// Card-side copies of title pages (cardcopy.rs).
+    cards: cardcopy::Cards,
 }
 
 impl State {
@@ -456,7 +459,7 @@ impl State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
             pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
-            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new() }
+            busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), transit: BTreeMap::new(), cards: Default::default() }
     }
 
     /// Books a chunk made by `Memory::make_chunk` (under the state lock).
@@ -982,6 +985,7 @@ impl Memory {
         }
         crate::timeline::mapped(start as u64, len);
         if bind {
+            self.card_new_view(st, start, len, chunk, chunk_off);
             let c = &st.chunks[&chunk];
             // Diagnostic (corruption G, `UMEM_NO_GPU_RANGE=<lo hex>:<hi hex>`): CPU views in that range are
             // not bound for the GPU (unbound: its reads see zeros, its writes are dropped), as the console's
@@ -1055,6 +1059,7 @@ impl Memory {
                     // Left bound on the GPU (`UMEM_LAZY_UNBIND`): unbound when its window ends, before its
                     // chunk range is freed, or replaced by a bind. The CPU view is still mapped here (the
                     // caller unmaps it after the carve): a sampled range's bytes are hashed now.
+                    self.card_mapping_change(st, from as u64, to as u64, false);
                     st.stale_count += 1;
                     // (A GPU-only piece has no CPU view to hash: never sampled.)
                     let sample = (m.cpu && st.stale_count % STALE_SAMPLE == 0).then(|| unsafe { content_hash(from as *const u8, to - from) });
@@ -1390,6 +1395,7 @@ impl Drop for Memory {
             for id in ids { self.destroy_chunk(&mut st, id); }
             self.device.device_wait_idle().ok();
             self.reap_all(&mut st);
+            self.card_teardown(&mut st);
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
             self.order.destroy(&self.device);
             drop(st);
