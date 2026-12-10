@@ -16,6 +16,11 @@ built").**
 * Step C (buffer views named whole), added after milestone B: the buffer job sends one record
   where the card can say the view whole (committed, uncut, on the window); the lookup stays in
   the job. The gain is on the helper threads, not the renderer. E-G open (`pass-b.md`).
+* After the first runs (vk310-vk325): slots of a freed entry keep their view (the blink); an
+  update's staging lives until its own submission; a setup flush inside an Execute carries no
+  slot update while scopes wait; read-only views only on the card; the buffer templates' masks
+  fixed (step C live). E, F, G: designed in `pass-b.md` ("E, F, G: the order and the design"),
+  not built. Branch head 51961dc or later.
 * Needs (main agent): the A/B run (`VKB_SLOT_EXPAND=1` against without), then STRICT with
   `VKB_EXPAND_CHECK=16`, the picture. Then: default, and the deletion of the per-slot path of
   entry records.
