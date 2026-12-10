@@ -48,6 +48,8 @@ void main() {
     if (slot >= q.heap_slots) {
         return;
     }
+    // The row the slot followed, or whose freed view it showed, has a slot less.
+    count_leave(q, slot);
     // (The sweep of this update leaves the slot alone: it is expanded from the rows as they are now.)
     q.src.w[slot * 3u + 2u] = p.epoch;
     if (op == 1u && w1 < q.entries) {
@@ -56,12 +58,17 @@ void main() {
             put_row(q, slot, q.views_at + w1, q.rowinfo.w[w1 * 2u + 1u]);
             q.src.w[slot * 3u] = w1 + 1u;
             q.src.w[slot * 3u + 1u] = w2;
+            atomicAdd(q.rowcnt.w[w1 * 2u], 1u);
         } else {
             // Never routed here by the renderer: null, and said (the counter is read back).
             put_null(q, slot);
-            // (Of the same generation: the sweep expands it when the row is ready.)
-            q.src.w[slot * 3u] = (info & ROW_GEN) == w2 ? w1 + 1u : 0u;
-            q.src.w[slot * 3u + 1u] = w2;
+            // Of the same generation: the sweep expands it when the row is ready. Of another:
+            // the entry was freed since the record was made; the slot counts with those that
+            // show the freed view, as the renderer counts it.
+            bool same = (info & ROW_GEN) == w2;
+            q.src.w[slot * 3u] = w1 + 1u;
+            q.src.w[slot * 3u + 1u] = same ? w2 : GEN_ORPHAN;
+            atomicAdd(q.rowcnt.w[w1 * 2u + (same ? 0u : 1u)], 1u);
             atomicAdd(q.counters.w[COUNT_NOT_READY], 1u);
         }
         return;

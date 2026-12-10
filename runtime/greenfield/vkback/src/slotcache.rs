@@ -181,6 +181,32 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
         }
     }
 
+    /// Forgets every value `gone` says yes to (a scan of the whole cache: for rare events).
+    /// How many went.
+    pub(crate) fn forget_where(&mut self, mut gone: impl FnMut(&T) -> bool) -> u64 {
+        let mut n = 0;
+        for f in self.fast.iter_mut() {
+            if f.set && gone(&f.val) {
+                *f = FastSlot { set: false, val: T::default() };
+                n += 1;
+            }
+        }
+        for p in self.pages.values_mut() {
+            for v in p.iter_mut() {
+                if *v != T::default() && gone(v) {
+                    *v = T::default();
+                    n += 1;
+                }
+            }
+        }
+        self.odd.retain(|_, v| {
+            let g = gone(v);
+            n += u64::from(g);
+            !g
+        });
+        n
+    }
+
     /// Read-only view of the flat view-heap slot cache for parallel Stage 1 pre-scanning.
     #[inline(always)]
     pub(crate) fn fast_view(&self) -> (u64, u64, &[FastSlot<T>]) {

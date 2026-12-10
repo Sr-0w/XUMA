@@ -29,11 +29,17 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer Params {
     uint entries;    // rows
     uint check_words;// words of a check record (slotcheck.comp)
     uint nul[112];   // each binding's null descriptor, 16 words apart
+    Words rowcnt;    // two words per entry: the title slots that follow the row, and the slots
+                     // that still show a freed generation's view (`GEN_ORPHAN`)
 };
 
 const uint ROW_GEN = 0x3fffffffu;
 const uint ROW_CHANGED = 0x40000000u;
 const uint ROW_READY = 0x80000000u;
+// A slot's generation word in `src` once its entry was freed or given another view: the slot keeps
+// the freed view until the title writes it and follows no row (the sweep leaves it alone). No
+// generation has this value (`ROW_GEN`).
+const uint GEN_ORPHAN = 0xffffffffu;
 // Parts of a row: bits 0-6 the bindings, 7 and 8 the raw twins of bindings 4 and 5.
 const uint PART_TWIN4 = 7u;
 const uint PART_TWIN5 = 8u;
@@ -46,6 +52,17 @@ const uint COUNT_SWEPT_NULL = 3u;    // slots nulled because their row is not re
 const uint COUNT_CHECKED = 4u;       // check records compared
 const uint COUNT_MISMATCH = 5u;      // check records that differ (rule 32)
 const uint COUNT_MISMATCH_SLOT = 6u; // one differing slot + 1
+
+// Slot `slot` stops being a slot of the row its source words name, if any: that row's count of
+// followers, or of slots showing its freed view, goes down by one (`rowcnt`; the renderer reads
+// the counts behind a completed submission: naming by row, CONTRACTS.md C4 S3 and S4).
+void count_leave(Params q, uint slot) {
+    uint e1 = q.src.w[slot * 3u];
+    if (e1 != 0u) {
+        uint which = q.src.w[slot * 3u + 1u] == GEN_ORPHAN ? 1u : 0u;
+        atomicAdd(q.rowcnt.w[(e1 - 1u) * 2u + which], 0xffffffffu);
+    }
+}
 
 void row_part(Params q, uint b, uint to, uint from) {
     uint n = q.dsz[b];

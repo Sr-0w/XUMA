@@ -1,5 +1,19 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-10 (pass B v2, steps G and F), branch `xuma/pass-b-v2` (worktree XUMA-passb, not
+merged, not run in the game; `pass-b.md` "Step G built", "Step F built", "What is left").**
+* G: the card keeps each row's slot counts (followers; slots showing a freed generation's view)
+  and an update's last pass writes the counts of named rows into its staging, read at the
+  submission's completion. With `VKB_EXPAND_CHECK` the store derives the same counts from the
+  records and every update is compared (rule 32).
+* F: an Execute's index slots are scanned once (`xp_scan`, `xp_fast`): a record of a ready row
+  costs one class load, the slot's bit and a 12-byte record in a compact run (`Job::Expands`).
+  Naming goes by the card's answers to questions asked at each present (`Job::Ask`, `xp_present`);
+  the per-slot source words and the CPU counts are deleted.
+* Not built: E (title slot ranges owned by the card), the payload read by the card itself, the
+  deletions that wait for the game A/B and STRICT. Still behind `VKB_SLOT_EXPAND=1`.
+* Needs (main agent): the recipes in `pass-b.md` "Step F built".
+
 **2026-12-09 (pass B v2), branch `xuma/pass-b-v2` (worktree XUMA-passb, not merged, not run in
 the game): the card expands the records of view-table entries (`pass-b.md` "Pass B v2: what is
 built").**

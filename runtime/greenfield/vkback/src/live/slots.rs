@@ -381,6 +381,13 @@ impl Live {
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
     #[inline]
     fn forget_slots(&mut self) {
+        if !self.be.xp_left.is_empty() {
+            // Pass B v2: the slots whose record names a row that left the card are read again
+            // through the renderer (a scan of the cache: a rare event, counted).
+            let left = std::mem::take(&mut self.be.xp_left);
+            let n = self.slot_cache.forget_where(|w| w[0] == frame::views::VIEW_TAG && left.iter().any(|&(e, g)| w[1] == e && w[2] == g));
+            self.be.xp_uncached(n);
+        }
         if self.be.superseded.is_empty() && self.be.uncache.is_empty() {
             return;
         }
@@ -499,6 +506,22 @@ impl Live {
             // flat range, leaving every title slot on the paged path.)
             if let Some((s, e)) = self.be.largest_title_view_heap() {
                 self.slot_cache.set_fast_range(s, e);
+            }
+            // Pass B v2 step F: the route scan takes the records of ready rows; the rest goes on.
+            let scanned: Vec<SlotRead>;
+            let slots = if self.be.index_slots && self.be.slot_expand() && self.be.watch.is_none() && self.be.slot_dbg.is_empty() {
+                match self.xp_scan(slots) {
+                    Some(rest) => {
+                        scanned = rest;
+                        &scanned[..]
+                    }
+                    None => slots,
+                }
+            } else {
+                slots
+            };
+            if slots.is_empty() {
+                return;
             }
             // An Execute's slots picked by index are one reading of title memory: a slot read twice
             // there holds the same words, and no hook runs on them (`slot_read_hooks`). Only the
@@ -967,6 +990,57 @@ impl Live {
         self.slot_read_miss(r, fast_idx, seq);
     }
 
+    /// Pass B v2 step F, the route scan of an Execute's index slots (expand.rs `xp_fast`). One
+    /// pass over the records: a record of a view-table entry at a title slot that missed the
+    /// cache, whose row is ready, goes to the card with one load of the row's class word; a
+    /// cache hit with no hook is done. Every other record is returned, in order, for the slot
+    /// loop (counted there by kind and cause). None: the records are not in slot order with
+    /// each slot once (the loop's order between two records of one slot must hold), counted.
+    fn xp_scan(&mut self, slots: &[SlotRead]) -> Option<Vec<SlotRead>> {
+        let t0 = crate::tick::Tick::now();
+        if !slots.windows(2).all(|w| w[0].addr < w[1].addr) {
+            self.be.pf_count_n("live: slot records: route scan left out, records not in slot order (count only)", slots.len() as u64);
+            return None;
+        }
+        // (Slots of rows that left the card are not hits.)
+        if !self.be.xp_left.is_empty() {
+            self.forget_slots();
+        }
+        let heap_slots = self.be.cfg.heap_slots;
+        let stale_empty = self.stale_words.is_empty();
+        let batch = slots.len() >= 256 && self.be.live;
+        if batch {
+            self.be.begin_aside_batch();
+        }
+        let mut rest: Vec<SlotRead> = Vec::new();
+        let mut hits = 0u64;
+        for r in slots {
+            if r.words[0] == frame::views::VIEW_TAG && r.words[2] >> 30 == 0 && r.addr & DEDUPED == 0 {
+                let (hit, fidx) = self.slot_cache.fast_holds(r.addr, r.words);
+                if let Some(idx) = fidx.filter(|&i| i < heap_slots) {
+                    if hit {
+                        if !self.be.read_hooks.contains(idx) {
+                            hits += 1;
+                            continue;
+                        }
+                    } else if (stale_empty || !self.stale_words.contains_key(&r.addr)) && self.be.xp_fast(r.addr, idx, r.words[1], r.words[2]) {
+                        self.slot_cache.insert_at(r.addr, Some(idx), r.words);
+                        continue;
+                    }
+                }
+            }
+            rest.push(*r);
+        }
+        if batch {
+            self.be.flush_aside_batch();
+        }
+        self.ev_counts[6] += hits;
+        self.be.pf_count_n("live: slot records: route scan: cache hits (count only)", hits);
+        self.be.pf_count_n("live: slot records: route scan: to the slot loop (count only)", rest.len() as u64);
+        self.be.pf("live: slot records: route scan (index slots)", t0);
+        Some(rest)
+    }
+
     /// Pass B v2 (expand.rs): a slot read that missed the cache and holds the record of a
     /// view-table entry. A title slot whose entry's row is ready (or can be made ready now) is
     /// expanded on the card: one record, no translation. A row's own virtual slot (a retry of the
@@ -975,7 +1049,7 @@ impl Live {
     fn xp_try(&mut self, r: &SlotRead, fidx: Option<u32>, seq: u64) -> bool {
         let done = self.xp_try_record(r, fidx, seq);
         // (Slots of a row that left the card are read again through the renderer from now on.)
-        if !self.be.uncache.is_empty() {
+        if !self.be.uncache.is_empty() || !self.be.xp_left.is_empty() {
             self.forget_slots();
         }
         done

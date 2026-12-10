@@ -18,12 +18,20 @@
 //!   title memory, the copies on the card under it: C9.5, writers are known per slot). A row
 //!   stands for its slots only where a slot's write has no effect of its own beyond what the row's
 //!   write already did: `xp_expandable`.
-//! * **Naming by row.** The rule stays "an image is named while a slot shows it". The renderer
-//!   keeps, per title slot, the entry it was expanded from, and per row the number of such slots.
-//!   A row no slot is expanded from stops naming and showing its image at the next present (its
-//!   descriptors stay); a record that names it again takes them back if the image is still the
-//!   same one, else the row is written again. So the budget may evict an image whose row no slot
-//!   uses, exactly as before, and an evicted image's row is never expanded from.
+//! * **Naming by row, by the card's counts (step F).** The rule stays "an image is named while a
+//!   slot shows it". Which slots follow a row is known to the card alone (slotstore/rows.rs, the
+//!   rows' slot counts): the renderer keeps one bit a title slot (the card wrote it last) and,
+//!   per row, the round of the last record it sent for it. At each present it asks the card for
+//!   the counts of some rows (`xp_present`); the question is a job in the stream, so its answer
+//!   counts every record sent before it. A row whose followers are gone, with no record sent
+//!   since the question, stops naming and showing its image (its descriptors stay); a record
+//!   that names it again takes them back if the image is still the same one, else the row is
+//!   written again. So the budget may evict an image whose row no slot uses, and an evicted
+//!   image's row is never expanded from.
+//! * **The route scan (step F).** An Execute's index slots are scanned once (`xp_fast`, from
+//!   live/slots.rs `xp_scan`): a record of a row that is ready costs one load of the row's
+//!   class word and one compact record in the job stream; every other record goes to the slot
+//!   loop as before.
 //! * **A slot the renderer writes itself** after the card expanded it is released first
 //!   (`cpu_write`, from the one place every descriptor write passes: `slot_scope_check`).
 //!
@@ -53,8 +61,8 @@ enum State {
 struct Row {
     generation: u32,
     state: State,
-    /// Title slots expanded from it.
-    slots: u32,
+    /// Title slots may follow it: it was ready since the card last said none does.
+    followed: bool,
     /// The view address of its buffer view (0: none), which a slot expanded from it answers.
     va: u64,
     /// The texture it shows (0: none), its image and the image's epoch; whether the budget
@@ -97,38 +105,73 @@ pub struct Xp {
     /// Asked for before the store is made (`slot_expand_wanted`): the check's one-in-N.
     wanted: Option<u32>,
     rows: Vec<Row>,
-    /// Per title slot: the entry it was expanded from, plus one (0: the renderer's), and that
-    /// entry's generation then.
-    src: Vec<u32>,
-    src_gen: Vec<u32>,
+    /// Per entry, for the route scan: the class word (the row's generation with `CLASS_CARD`
+    /// while its records go to the card with nothing else to do, else `CLASS_SLOW`), and the
+    /// round (`round`) of the last record sent to the card for it.
+    fast: Vec<[u32; 2]>,
+    /// One bit a title slot: the card wrote it last (an expansion or a null record), so a write
+    /// of the renderer's releases it first.
+    card: Vec<u64>,
     /// The title heap's address (slot 0), from the first expansion.
     base: u64,
-    /// Slots let go by the card when their entry was freed (key: entry, the generation they
-    /// were expanded at): they keep showing the view of their record until the title writes
-    /// them, as the renderer's own slots do. How many are left, and the index the image is held
-    /// by (`show_image`: an image is retired only once no index shows it; 0: no image).
-    orphans: crate::fx::HashMap<(u32, u32), (u32, u32)>,
+    /// Images held for the slots of freed entries: such a slot keeps showing the view of its
+    /// record until the title writes it, as the renderer's own slots do. Per entry: the round
+    /// the entry was freed in and the index the image is held by (`show_image`: an image is
+    /// retired only once no index shows it), until the card says no slot shows a freed view of
+    /// the entry in an answer to a later question.
+    held: crate::fx::HashMap<u32, Vec<(u32, u32)>>,
     /// Holder indices free again, and the next new one (past every slot and raw twin).
     holders: Vec<u32>,
     next_holder: u32,
-    /// Entries whose last slot went (`unname` at the present).
-    zero: Vec<u32>,
+    /// The questions' round: a record sent or an image held is stamped with it, and a question
+    /// asked later has a higher number.
+    round: u32,
+    /// Entries to ask the card about (their followers, the slots showing their freed views),
+    /// and one bit an entry: it is in the queue.
+    watch: std::collections::VecDeque<u32>,
+    watched: Vec<u64>,
     /// The entry whose row is being written, and whether that write showed a view.
     building: Option<u32>,
     built: bool,
     /// Since the last `xp_counts`: records expanded, rows written, of them not ready, rows named
     /// again, rows that stopped naming, slots given back to the renderer, scans for a row's
     /// slots, slots uncached by them, expanded slots nulled on the card; records to the CPU by
-    /// cause.
-    n: [u64; 10],
+    /// cause; then (step F) records the route scan sent to the card, rows asked about, answers
+    /// that came too late (a record was sent since the question), images of freed entries let go.
+    n: [u64; 14],
     cpu: [u64; 5],
 }
 
-/// The indices that hold the images of freed entries' slots (`Xp::orphans`): past every slot
+/// A class word of a row whose records the scan may send to the card (with its generation), and
+/// the word of every other row (no record's generation has bit 30).
+const CLASS_CARD: u32 = 1 << 31;
+const CLASS_SLOW: u32 = 1 << 30;
+
+/// Rows asked about at a present, at most (48 KiB of staging; the queue goes round).
+const ASK_MAX: usize = 4096;
+
+#[inline(always)]
+fn bit_take(bits: &mut [u64], i: u32) -> bool {
+    let Some(w) = bits.get_mut(i as usize >> 6) else { return false };
+    let had = *w >> (i & 63) & 1 != 0;
+    *w &= !(1 << (i & 63));
+    had
+}
+
+/// Sets bit `i`; whether it was set (true too past the end: nothing to do there).
+#[inline(always)]
+fn bit_put(bits: &mut [u64], i: u32) -> bool {
+    let Some(w) = bits.get_mut(i as usize >> 6) else { return true };
+    let had = *w >> (i & 63) & 1 != 0;
+    *w |= 1 << (i & 63);
+    had
+}
+
+/// The indices that hold the images of freed entries' slots (`Xp::held`): past every slot
 /// index (`SLOT_STRIDES_COUNT`), so no descriptor, hook or per-slot bit is theirs.
 const HOLDERS_AT: u32 = 1 << 21;
 
-const N_LABELS: [&str; 10] = [
+const N_LABELS: [&str; 14] = [
     "live: slot records: expanded on the card: entry rows (count only)",
     "live: slot records: rows written (count only)",
     "live: slot records: rows written that are not ready (count only)",
@@ -138,7 +181,11 @@ const N_LABELS: [&str; 10] = [
     "live: slot records: scans for the slots of a row that left the card (count only)",
     "live: slot records: slots uncached by those scans (count only)",
     "live: slot records: expanded on the card: nulls, records that name no view (count only)",
-    "live: slot records: slots of a freed entry left showing its view until written (count only)",
+    "live: slot records: images held for the slots of a freed entry (count only)",
+    "live: slot records: route scan: sent to the card with one class load (count only)",
+    "live: slot records: rows the card was asked about (count only)",
+    "live: slot records: answers of the card too late, a record was sent since (count only)",
+    "live: slot records: images of freed entries let go, no slot shows them (count only)",
 ];
 
 /// `VKB_SLOT_EXPAND=1` (A/B until the game runs decide; docs/xuma/pass-b.md "Pass B v2"): the
@@ -218,9 +265,8 @@ impl VulkanBackend {
     pub(crate) fn xp_started(&mut self) {
         self.xp.on = self.slots.as_ref().is_some_and(|s| s.expands());
         if self.xp.on {
-            let n = self.cfg.heap_slots as usize;
-            self.xp.src = vec![0; n];
-            self.xp.src_gen = vec![0; n];
+            self.xp.card = vec![0; (self.cfg.heap_slots as usize).div_ceil(64)];
+            self.xp.watched = vec![0; (crate::VIEW_ENTRIES as usize).div_ceil(64)];
             // The rows' virtual slots resolve to their host indices from now on.
             self.rebuild_view_heaps();
         }
@@ -266,7 +312,7 @@ impl VulkanBackend {
                 // Its descriptors are still those of its image if the image is the same one.
                 if row.image != 0 {
                     let Some(image) = self.images.get(&row.id).filter(|i| i.image.as_raw() == row.image && i.epoch == row.epoch).map(|i| i.image) else {
-                        self.xp.rows[e as usize].state = State::Unmade;
+                        self.xp_state(e, State::Unmade);
                         return Route::Row;
                     };
                     self.show_image(index, Some(image));
@@ -275,15 +321,43 @@ impl VulkanBackend {
                     }
                     if self.read_hooks.contains(index) {
                         // (A twin made meanwhile: `slot_set` armed the row's hook.)
-                        self.xp.rows[e as usize].state = State::Cpu;
+                        self.xp_state(e, State::Cpu);
                         self.xp.cpu[CPU_ROW] += 1;
                         return Route::Cpu;
                     }
                 }
-                self.xp.rows[e as usize].state = State::Ready;
+                self.xp_state(e, State::Ready);
                 self.xp.n[3] += 1;
                 Route::Card
             }
+        }
+    }
+
+    /// The row of entry `e` is in `state` from here on: its class word for the route scan
+    /// follows (the scan sends a record to the card only for a ready row whose slots answer no
+    /// view address: a buffer view's slots do, per slot, through `xp_slot`). A ready row may
+    /// have followers from here on and is asked about (`xp_present`).
+    fn xp_state(&mut self, e: u32, state: State) {
+        let row = &mut self.xp.rows[e as usize];
+        row.state = state;
+        if state == State::Ready {
+            row.followed = true;
+        }
+        let class = if state == State::Ready && row.va == 0 { row.generation | CLASS_CARD } else { CLASS_SLOW };
+        let watch = row.followed && !(state == State::Ready && row.image == 0);
+        if self.xp.fast.len() <= e as usize {
+            self.xp.fast.resize(self.xp.rows.len().max(e as usize + 1), [CLASS_SLOW, 0]);
+        }
+        self.xp.fast[e as usize][0] = class;
+        if watch {
+            self.xp_watch(e);
+        }
+    }
+
+    /// The card is asked about entry `e` at a coming present.
+    fn xp_watch(&mut self, e: u32) {
+        if !bit_put(&mut self.xp.watched, e) {
+            self.xp.watch.push_back(e);
         }
     }
 
@@ -335,6 +409,11 @@ impl VulkanBackend {
         out
     }
 
+    /// Live forgot `n` slots of rows that left the card (`xp_left`).
+    pub fn xp_uncached(&mut self, n: u64) {
+        self.xp.n[7] += n;
+    }
+
     /// A record kept the renderer's write for cause `why` (`CPU_*`), found by the caller.
     pub fn xp_to_cpu(&mut self, why: usize) {
         self.xp.cpu[why] += 1;
@@ -348,9 +427,11 @@ impl VulkanBackend {
         }
         let row = &mut self.xp.rows[e as usize];
         if row.generation != generation {
-            // (Slots expanded from another generation are the sweep's: nulled on the card.)
-            *row = Row { generation, ..Row::default() };
+            // (Slots expanded from another generation are the sweep's: `xp_entry_changed`.)
+            *row = Row { generation, followed: row.followed, ..Row::default() };
         }
+        // (Not ready while it is written: its records wait for `xp_row_end`.)
+        self.xp_state(e, State::Unmade);
         self.xp.building = Some(e);
         self.xp.built = false;
         self.desc_job(Job::Row { entry: e, op: RowOp::Reset });
@@ -387,15 +468,13 @@ impl VulkanBackend {
         let row = &mut self.xp.rows[e as usize];
         (row.va, row.id, row.image, row.epoch, row.named) = (va, id, image, epoch, named);
         if ready {
-            row.state = State::Ready;
-            if row.slots == 0 {
-                self.xp.zero.push(e);
-            }
+            self.xp_state(e, State::Ready);
             self.desc_job(Job::Row { entry: e, op: RowOp::Ready(generation) });
         } else {
-            row.state = State::Cpu;
+            let followed = row.followed;
+            self.xp_state(e, State::Cpu);
             self.xp.n[2] += 1;
-            if row.slots > 0 {
+            if followed {
                 self.xp_uncache_slots(e);
             }
         }
@@ -410,12 +489,11 @@ impl VulkanBackend {
         if self.xp.base == 0 {
             self.xp.base = base;
         }
-        if self.xp.base != base || index as usize >= self.xp.src.len() {
+        if self.xp.base != base || index >= self.cfg.heap_slots {
             self.xp.cpu[CPU_HEAP] += 1;
             return false;
         }
-        let old = self.xp.src[index as usize];
-        if old == 0 {
+        if !bit_put(&mut self.xp.card, index) {
             // What the renderer's own write left at the slot goes (its image's naming, its
             // hooks); the stride entries are the expansion's to write.
             if self.slot_holds(index) {
@@ -428,18 +506,14 @@ impl VulkanBackend {
             if self.derived.replicas.tracking() {
                 self.derived.replicas.slots.remove(&index);
             }
-        } else {
-            self.xp_unsource(index, old);
         }
-        self.xp.src[index as usize] = e + 1;
-        self.xp.src_gen[index as usize] = generation;
-        let row = &mut self.xp.rows[e as usize];
-        row.slots += 1;
-        let va = row.va;
+        // (Sent in this round: an answer to a question asked before does not count it.)
+        self.xp.fast[e as usize][1] = self.xp.round;
+        let va = self.xp.rows[e as usize].va;
         if self.view_addr.get(addr) != va {
             self.view_addr.insert_at(addr, Some(index), va);
         }
-        self.desc_job(Job::Expand { slot: index, rec: rows::entry_record(e, generation) });
+        self.desc_expand(index, e, generation);
         self.slot_writes.0 += 1;
         if !self.slot_retry.is_empty() {
             self.slot_retry.done(addr);
@@ -448,14 +522,57 @@ impl VulkanBackend {
         true
     }
 
+    /// The route scan's record (live/slots.rs `xp_scan`): title slot `index` (at `addr`), which
+    /// missed live's slot cache, holds the record of entry `e` at `generation`. True: the row
+    /// is ready with nothing for the renderer to do per slot, and the record went to the card:
+    /// one load of the row's class word, the slot's bit, one compact record in the stream.
+    /// False: the caller hands the record to the slot loop (`xp_route` and the rest), unchanged.
+    #[inline]
+    pub fn xp_fast(&mut self, addr: u64, index: u32, e: u32, generation: u32) -> bool {
+        let Some(f) = self.xp.fast.get_mut(e as usize) else { return false };
+        if f[0] != generation | CLASS_CARD || self.xp.base == 0 || addr.wrapping_sub(self.xp.base) != u64::from(index) * 32 || index >= self.cfg.heap_slots {
+            return false;
+        }
+        // (A hook that came to the row since its making: the slot loop takes the row off the card.)
+        if self.read_hooks.contains(VIEWS_AT + e) {
+            return false;
+        }
+        f[1] = self.xp.round;
+        if !bit_put(&mut self.xp.card, index) {
+            // The renderer wrote the slot last: what it left there goes (as in `xp_slot`).
+            if self.slot_holds(index) {
+                self.slot_reset(index);
+                self.stride_owed = None;
+            }
+            self.non_null_slots.insert(index);
+            self.buffer_slots.insert(index);
+            if self.derived.replicas.tracking() {
+                self.derived.replicas.slots.remove(&index);
+            }
+        }
+        // (The row's slots answer no view address: `CLASS_CARD`.)
+        if self.view_addr.get(addr) != 0 {
+            self.view_addr.insert_at(addr, Some(index), 0);
+        }
+        self.desc_expand(index, e, generation);
+        self.slot_writes.0 += 1;
+        if !self.slot_retry.is_empty() {
+            self.slot_retry.done(addr);
+        }
+        self.xp.n[10] += 1;
+        true
+    }
+
     /// Title slot `index` (at `addr`) comes to hold a record that names no view (not a view's
     /// tag, or a stale entry). If the card expanded the slot, it is nulled there by one record,
     /// in every binding (the renderer's `write_null_slot` with its stride entries): true. False:
     /// the slot is the renderer's, which knows what of it is to be nulled.
     pub(crate) fn xp_null(&mut self, addr: u64, index: u32) -> bool {
-        let Some(&old) = self.xp.src.get(index as usize).filter(|&&s| s != 0) else { return false };
-        self.xp_unsource(index, old);
-        self.xp.src[index as usize] = 0;
+        // (The card writes the null and the slot follows no row from then on: the renderer's
+        // again, with nothing to release.)
+        if index >= self.cfg.heap_slots || !bit_take(&mut self.xp.card, index) {
+            return false;
+        }
         // (As the renderer's books have a slot it nulled.)
         self.non_null_slots.remove(index);
         self.buffer_slots.remove(index);
@@ -467,42 +584,14 @@ impl VulkanBackend {
         true
     }
 
-    /// Slot `index` is no longer expanded from entry `old - 1`: that row has a slot less.
-    fn xp_unsource(&mut self, index: u32, old: u32) {
-        let e = old - 1;
-        let generation = self.xp.src_gen[index as usize];
-        let row = &mut self.xp.rows[e as usize];
-        if row.generation == generation {
-            if row.slots > 0 {
-                row.slots -= 1;
-                if row.slots == 0 {
-                    self.xp.zero.push(e);
-                }
-            }
-        } else if let Some(o) = self.xp.orphans.get_mut(&(e, generation)) {
-            // A slot of a freed entry is written again: one slot less shows the freed view.
-            o.0 -= 1;
-            if o.0 == 0 {
-                let holder = o.1;
-                self.xp.orphans.remove(&(e, generation));
-                if holder != 0 {
-                    self.show_image(holder, None);
-                    self.xp.holders.push(holder);
-                }
-            }
-        }
-    }
-
     /// A descriptor write of the renderer is about to change host index `slot` (every such write
     /// passes here, `slot_scope_check`): a title slot the card expanded is released first, in
     /// stream order; a row written outside `xp_row_begin` .. `xp_row_end` is no longer what its
     /// state says.
     #[inline]
     pub(crate) fn xp_cpu_write(&mut self, slot: u32) {
-        if let Some(&old) = self.xp.src.get(slot as usize) {
-            if old != 0 {
-                self.xp_unsource(slot, old);
-                self.xp.src[slot as usize] = 0;
+        if slot < self.cfg.heap_slots {
+            if bit_take(&mut self.xp.card, slot) {
                 self.xp.n[5] += 1;
                 let job = Job::Expand { slot, rec: [rows::OP_RELEASE, 0, 0, 0] };
                 // (Not through `desc_job`: the write that follows is the slot's scope check.)
@@ -514,41 +603,33 @@ impl VulkanBackend {
             }
         } else if let Some(e) = slot.checked_sub(VIEWS_AT).filter(|_| crate::entry_index(slot))
             && self.xp.building != Some(e)
-            && let Some(row) = self.xp.rows.get_mut(e as usize)
-            && row.state != State::Unmade
+            && self.xp.rows.get(e as usize).is_some_and(|row| row.state != State::Unmade)
         {
             // (Its slots follow by the sweep; its next record writes it again whole.)
-            row.state = State::Unmade;
+            self.xp_state(e, State::Unmade);
         }
     }
 
     /// The row of entry `e` got a read hook (a twin of its depth texture was made): its records
     /// are the renderer's from now on, and so are the slots expanded from it at their next read.
     pub(crate) fn xp_row_hooked(&mut self, e: u32) {
-        let Some(row) = self.xp.rows.get_mut(e as usize) else { return };
+        let Some(&row) = self.xp.rows.get(e as usize) else { return };
         if row.state == State::Ready || row.state == State::Idle {
-            row.state = State::Cpu;
-            if row.slots > 0 {
+            self.xp_state(e, State::Cpu);
+            if row.followed {
                 self.xp_uncache_slots(e);
             }
         }
     }
 
-    /// The slots expanded from entry `e` leave live's slot cache (`uncache`): their next read
-    /// writes them through the renderer. Until then they follow the row on the card.
+    /// The slots expanded from entry `e` leave live's slot cache: their next read writes them
+    /// through the renderer. Until then they follow the row on the card. Which slots those are
+    /// is read from the cache itself, where each holds the entry's record (`xp_left`, taken by
+    /// live/slots.rs `forget_slots`).
     fn xp_uncache_slots(&mut self, e: u32) {
-        let (want, generation) = (e + 1, self.xp.rows[e as usize].generation);
-        let base = self.xp.base;
-        let mut n = 0;
-        let (src, src_gen, uncache) = (&self.xp.src, &self.xp.src_gen, &mut self.uncache);
-        for (i, (&s, &g)) in src.iter().zip(src_gen).enumerate() {
-            if s == want && g == generation {
-                uncache.push(base + i as u64 * 32);
-                n += 1;
-            }
-        }
+        let generation = self.xp.rows[e as usize].generation;
+        self.xp_left.push((e, generation));
         self.xp.n[6] += 1;
-        self.xp.n[7] += n;
     }
 
     /// The view table changed entry `e` (a new view, or freed): to generation `generation`. Its
@@ -562,23 +643,23 @@ impl VulkanBackend {
             return;
         }
         let index = VIEWS_AT + e;
-        if row.slots > 0 {
+        if row.followed {
             // (Before the row lets go of the image: it must never be shown nowhere in between.)
             let image = self.shown.0.get(index as usize).copied().unwrap_or(0);
-            let holder = if image == 0 {
-                0
-            } else {
+            if image != 0 {
                 let h = self.xp.holders.pop().unwrap_or_else(|| {
                     self.xp.next_holder += 1;
                     HOLDERS_AT + self.xp.next_holder
                 });
                 self.show_image(h, Some(ash::vk::Image::from_raw(image)));
-                h
-            };
-            self.xp.orphans.insert((e, row.generation), (row.slots, holder));
-            self.xp.n[9] += u64::from(row.slots);
+                // Held until the card answers a later question with no slot showing a freed
+                // view of the entry.
+                self.xp.held.entry(e).or_default().push((self.xp.round, h));
+                self.xp.n[9] += 1;
+            }
+            self.xp_watch(e);
         }
-        if row.state != State::Unmade || row.slots > 0 || self.slot_holds(index) {
+        if row.state != State::Unmade || row.followed || self.slot_holds(index) {
             self.xp.building = Some(e);
             self.slot_reset(index);
             self.write_null_slot(index);
@@ -586,29 +667,96 @@ impl VulkanBackend {
             self.xp.building = None;
             self.desc_job(Job::Row { entry: e, op: RowOp::Generation(generation) });
         }
+        // (Slots of the freed generation may still follow nothing but show its view: the entry
+        // is asked about until the card says none is left.)
         self.xp.rows[e as usize] = Row { generation, ..Row::default() };
+        self.xp_state(e, State::Unmade);
     }
 
-    /// At a present: the rows whose last slot went stop naming and showing their image (their
-    /// descriptors stay), so the budget sees the image as it sees one no slot shows.
+    /// At a present: the card's answers about rows' slot counts are acted on, and the next
+    /// rows are asked about.
+    /// * A row no slot follows, with no record sent for it since the question, stops naming and
+    ///   showing its image (its descriptors stay), so the budget sees the image as it sees one no
+    ///   slot shows (C4 S3).
+    /// * An image held for the slots of a freed entry is let go when no slot shows a freed view
+    ///   of the entry in an answer to a question asked after the free (S4).
+    ///
+    /// The question is a job in the renderer's stream (`Job::Ask`): the update that answers it
+    /// is gathered behind every record sent before it, and the answer is read when that
+    /// update's submission completed (no predicted serial: slotstore/rows.rs `Asks`).
     pub fn xp_present(&mut self) {
-        if self.xp.zero.is_empty() {
+        if !self.xp.on {
             return;
         }
-        for e in std::mem::take(&mut self.xp.zero) {
-            let row = self.xp.rows[e as usize];
-            // (A buffer view's row names no image: it stays ready.)
-            if row.slots != 0 || row.state != State::Ready || row.image == 0 {
-                continue;
+        let answers = self.slots.as_ref().map_or(vec![], |s| s.answers());
+        for (round, rows) in answers {
+            for [e, followers, freed] in rows {
+                let Some(&row) = self.xp.rows.get(e as usize) else { continue };
+                // (An entry the pass refused keeps the words written at staging.)
+                if followers == u32::MAX && freed == u32::MAX {
+                    continue;
+                }
+                if freed == 0
+                    && let Some(held) = self.xp.held.get_mut(&e)
+                {
+                    // (Held in a round before the question's: the free is in the answer.)
+                    let mut gone = vec![];
+                    held.retain(|&(at, h)| {
+                        if at < round {
+                            gone.push(h);
+                        }
+                        at >= round
+                    });
+                    if held.is_empty() {
+                        self.xp.held.remove(&e);
+                    }
+                    for h in gone {
+                        self.show_image(h, None);
+                        self.xp.holders.push(h);
+                        self.xp.n[13] += 1;
+                    }
+                }
+                let index = VIEWS_AT + e;
+                if followers == 0 && row.followed {
+                    if self.xp.fast[e as usize][1] >= round {
+                        // A record was sent since the question: the answer does not count it.
+                        self.xp.n[12] += 1;
+                    } else if row.state == State::Ready && row.image != 0 {
+                        self.xp.rows[e as usize].followed = false;
+                        if self.image_slots.remove(index) {
+                            self.slot_set(index, None);
+                            self.show_image(index, None);
+                        }
+                        self.xp_state(e, State::Idle);
+                        self.xp.n[4] += 1;
+                    } else if row.state != State::Ready {
+                        // (A ready row stays "may have followers": the scan sends its records
+                        // without telling the row.)
+                        self.xp.rows[e as usize].followed = false;
+                    }
+                }
+                let row = self.xp.rows[e as usize];
+                if row.followed && !(row.state == State::Ready && row.image == 0) || self.xp.held.contains_key(&e) {
+                    self.xp_watch(e);
+                }
             }
-            let index = VIEWS_AT + e;
-            if self.image_slots.remove(index) {
-                self.slot_set(index, None);
-                self.show_image(index, None);
-            }
-            self.xp.rows[e as usize].state = State::Idle;
-            self.xp.n[4] += 1;
         }
+        if self.xp.watch.is_empty() {
+            return;
+        }
+        let n = self.xp.watch.len().min(ASK_MAX);
+        let entries: Vec<u32> = self.xp.watch.drain(..n).collect();
+        for &e in &entries {
+            bit_take(&mut self.xp.watched, e);
+        }
+        self.xp.n[11] += n as u64;
+        // What is sent or held from here on is not in this question's answer.
+        self.xp.round += 1;
+        let round = self.xp.round;
+        if let Some(store) = self.slots.as_ref() {
+            store.ask(round, entries);
+        }
+        self.desc_job(Job::Ask { round });
     }
 
     /// The counts since the last call go to the profile (labels `N_LABELS`, `CPU_LABELS`), with
@@ -627,11 +775,12 @@ impl VulkanBackend {
 
     /// The GPU time of the slot update's passes since the last call, into the profile.
     pub fn xp_pass_times(&mut self) {
-        const PASSES: [&str; 4] = [
+        const PASSES: [&str; 5] = [
             "gpu: slot update: copies (VKB_SLOT_PROF, serialised)",
             "gpu: slot update: expansions (VKB_SLOT_PROF, serialised)",
             "gpu: slot update: sweeps (VKB_SLOT_PROF, serialised)",
             "gpu: slot update: checks (VKB_SLOT_PROF, serialised)",
+            "gpu: slot update: rows' counts read back (VKB_SLOT_PROF, serialised)",
         ];
         if let Some(t) = self.slots.as_ref().and_then(|s| s.pass_times()) {
             for (k, (ns, n)) in t.into_iter().enumerate() {
@@ -640,6 +789,21 @@ impl VulkanBackend {
                 }
             }
         }
+    }
+
+    /// For tests, step G: the card's check of the rows' slot counts against the records sent
+    /// (updates read back, rows compared, rows that differ, updates not compared).
+    #[doc(hidden)]
+    pub fn slot_count_check(&self) -> Option<[u64; 4]> {
+        let c = self.slots.as_ref()?.expand_counts()?;
+        Some([c.count_updates, c.count_rows, c.count_differ, c.count_unstaged])
+    }
+
+    /// For tests: whether the row of entry `e` names and shows its image (false: no slot
+    /// follows it and it let go), and how many images are held for the slots of freed entries.
+    #[doc(hidden)]
+    pub fn xp_row_named(&self, e: u32) -> (bool, usize) {
+        (self.xp.rows.get(e as usize).is_some_and(|r| r.state == State::Ready), self.xp.held.values().map(Vec::len).sum())
     }
 
     /// For tests and the stats line: what the store sent to the card and the card counted.

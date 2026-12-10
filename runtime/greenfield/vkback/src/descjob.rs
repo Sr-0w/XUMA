@@ -90,6 +90,13 @@ pub(crate) enum Job {
     Expand { slot: u32, rec: [u32; 4] },
     /// Pass B v2: the row of view-table entry `entry` changes state.
     Row { entry: u32, op: crate::slotstore::rows::RowOp },
+    /// Pass B v2 step F: `n` entry records, each (slot, entry, generation), of slots of one
+    /// shard, in the order made (`Aside::collect_expand`: the route scan's records, a sixth of
+    /// the jobs and no copy of a job's bytes per record).
+    Expands { n: u8, recs: [[u32; 3]; 6] },
+    /// Pass B v2 step F: the stream reached the renderer's question of `round` about rows' slot
+    /// counts (slotstore/rows.rs `Asks`): the next gather answers it.
+    Ask { round: u32 },
 }
 
 /// What a buffer job found.
@@ -238,6 +245,21 @@ impl Ctx {
                     umem::loud::invariant("slot expansion job without a slot store (not applied)", || format!("vkback: entry {entry} {op:?}"));
                 }
             },
+            Job::Expands { n, recs } => match &self.store {
+                Some(s) => {
+                    for r in &recs[..usize::from(*n)] {
+                        s.expand(r[0], crate::slotstore::rows::entry_record(r[1], r[2]));
+                    }
+                }
+                None => {
+                    umem::loud::invariant("slot expansion job without a slot store (not applied)", || format!("vkback: {n} records"));
+                }
+            },
+            &Job::Ask { round } => {
+                if let Some(s) = &self.store {
+                    s.ask_reached(round);
+                }
+            }
         }
         Located::Yes
     }
@@ -465,6 +487,8 @@ fn job_print(job: &Job) -> u64 {
             if b.replica != 0 { add(add(h, b.replica), b.replica_len) } else { h }
         }
         Job::Expand { slot, rec } => add(add(add(0x5157_0004, u64::from(*slot)), u64::from(rec[0]) << 32 | u64::from(rec[1])), u64::from(rec[2]) << 32 | u64::from(rec[3])),
+        Job::Expands { n, recs } => recs[..usize::from(*n)].iter().fold(0x5157_0006, |h, r| add(add(h, u64::from(r[0])), u64::from(r[1]) << 32 | u64::from(r[2]))),
+        Job::Ask { round } => add(0x5157_0007, u64::from(*round)),
         Job::Row { entry, op } => {
             use crate::slotstore::rows::RowOp;
             let (k, g) = match op {
@@ -611,6 +635,31 @@ impl Aside {
         !self.jobs.is_empty() || (self.sharding && self.sharded.iter().any(|v| !v.is_empty()))
     }
 
+    /// Whether entry records may be collected compactly (`collect_expand`): jobs are collected
+    /// by shard.
+    #[inline]
+    pub(crate) fn compact(&self) -> bool {
+        self.collecting && self.sharding && self.ctx.is_some()
+    }
+
+    /// The entry record `rec` (slot, entry, generation) is collected behind every job of its
+    /// slot's shard made so far: appended to the shard's last job when that is a run of such
+    /// records with room, else a new run. Only while `compact`.
+    #[inline]
+    pub(crate) fn collect_expand(&mut self, rec: [u32; 3]) {
+        let v = &mut self.sharded[(rec[0] as usize) & (DESC_SHARDS - 1)];
+        if let Some(Job::Expands { n, recs }) = v.last_mut()
+            && usize::from(*n) < recs.len()
+        {
+            recs[usize::from(*n)] = rec;
+            *n += 1;
+            return;
+        }
+        let mut recs = [[0u32; 3]; 6];
+        recs[0] = rec;
+        v.push(Job::Expands { n: 1, recs });
+    }
+
     /// `job` is collected (true) or the caller runs it now.
     pub(crate) fn collect(&mut self, job: Job) -> bool {
         if self.collecting {
@@ -672,6 +721,10 @@ fn slot_key(boff: &[u64; 7], dsz: &[u64; 7], job: &Job) -> u32 {
         Job::Null { index, .. } => *index,
         Job::Buf(b) => b.index,
         Job::Expand { slot, .. } => *slot,
+        // (Its records are of one shard: `collect_expand`.)
+        Job::Expands { recs, .. } => recs[0][0],
+        // (A question touches no slot: any thread.)
+        Job::Ask { .. } => 0,
         // (With the row's own descriptor writes: one thread, in order.)
         Job::Row { entry, .. } => crate::VIEWS_AT + *entry,
         Job::Bytes { sel, off, .. } => match sel {
@@ -942,6 +995,22 @@ impl VulkanBackend {
         self.run_job(job, false)
     }
 
+    /// Pass B v2: title slot `slot` takes the row of entry `e` at `generation` on the card. As
+    /// `desc_job(Job::Expand)`, the record collected compactly where jobs are collected by
+    /// shard (the route scan's batch): the same slot scope check, the same place in the stream.
+    #[inline]
+    pub(crate) fn desc_expand(&mut self, slot: u32, e: u32, generation: u32) {
+        let job = Job::Expand { slot, rec: crate::slotstore::rows::entry_record(e, generation) };
+        if !self.aside.get_mut().compact() || self.derived.replicas.tracking() {
+            self.desc_job(job);
+            return;
+        }
+        // (It may open a slot scope, which hands what was collected to the helper: the record
+        // is collected behind it.)
+        self.slot_scope_check(&job);
+        self.aside.get_mut().collect_expand([slot, e, generation]);
+    }
+
     /// C9-10 (contract C9.4): `job` is about to change a slot. If ops of the submission were
     /// recorded since the current slot scope began, they read the slot's earlier content: a new
     /// scope begins here. What was written before goes to the store now and is the earlier scope's
@@ -1021,7 +1090,7 @@ impl VulkanBackend {
         }
         // (A job run here writes through `queue_write`, which checks each write; a record for
         // the card writes no bytes and is checked here either way.)
-        if !now && (self.collecting() || matches!(job, Job::Expand { .. } | Job::Row { .. })) {
+        if !now && (self.collecting() || matches!(job, Job::Expand { .. } | Job::Row { .. })) && !matches!(job, Job::Ask { .. }) {
             self.slot_scope_check(&job);
         }
         if !now && self.aside.get_mut().collect(job) {
@@ -1040,6 +1109,8 @@ impl VulkanBackend {
                     Job::Buf(b) => format!("buffer view slot {}", b.index),
                     Job::Expand { slot, .. } => format!("expansion of slot {slot}"),
                     Job::Row { entry, .. } => format!("row of entry {entry}"),
+                    Job::Expands { n, .. } => format!("{n} expansions"),
+                    Job::Ask { round } => format!("question {round} about rows' slot counts"),
                 };
                 format!("{what}; index slots {index_slots}, in a list {in_list}")
             });
@@ -1119,7 +1190,8 @@ impl VulkanBackend {
 
     /// Begins a caller-local batched descriptor-job pass (`flush_aside_batch` ends it).
     /// When collecting aside, routes jobs straight into pre-sharded per-worker queues.
-    pub(crate) fn begin_aside_batch(&mut self) {
+    #[doc(hidden)]
+    pub fn begin_aside_batch(&mut self) {
         let need_ctx = {
             let a = self.aside.borrow();
             a.collecting && a.ctx.is_none()
@@ -1131,7 +1203,8 @@ impl VulkanBackend {
     }
 
     /// Ends a batched descriptor-job pass and flushes any locally buffered jobs when not aside.
-    pub(crate) fn flush_aside_batch(&mut self) {
+    #[doc(hidden)]
+    pub fn flush_aside_batch(&mut self) {
         let local = {
             let a = self.aside.get_mut();
             a.batch_depth = a.batch_depth.saturating_sub(1);
@@ -1361,6 +1434,31 @@ mod tests {
         let second = a.take_batch(Vec::new).expect("the next submission's batch");
         assert!(matches!(second[..], [Job::Bytes { off: 32, .. }, Job::Bytes { off: 64, .. }]));
         assert!(a.collecting);
+    }
+
+    /// Step F: entry records are collected in compact runs, each behind every job of its
+    /// slot's shard made before it (a slot's records and writes keep one order, S2).
+    #[test]
+    fn entry_records_are_collected_in_runs_behind_the_jobs_of_their_shard() {
+        let mut a = Aside { collecting: true, sharding: true, ..Default::default() };
+        let shard = DESC_SHARDS as u32;
+        for k in 0..3 {
+            a.collect_expand([k * shard, 7, 1]);
+        }
+        a.collect_expand([1, 8, 1]);
+        // A write of the renderer to slot `shard` (the same shard), then that slot's next record.
+        a.sharded[0].push(Job::Null { index: shard, zero_stride: false });
+        a.collect_expand([shard, 9, 2]);
+        for k in 0..7 {
+            a.collect_expand([1 + k * shard, 8, 1]);
+        }
+        let runs = |v: &[Job]| -> Vec<Vec<[u32; 3]>> {
+            v.iter().map(|j| if let Job::Expands { n, recs } = j { recs[..usize::from(*n)].to_vec() } else { vec![] }).collect()
+        };
+        assert_eq!(runs(&a.sharded[0]), vec![vec![[0, 7, 1], [shard, 7, 1], [2 * shard, 7, 1]], vec![], vec![[shard, 9, 2]]], "a record made after a write of its slot was collected before it");
+        let one = runs(&a.sharded[1]);
+        assert_eq!(one.iter().map(Vec::len).collect::<Vec<_>>(), vec![6, 2], "eight records of one shard: a full run and the rest");
+        assert_eq!((one[0][0], one[1][1]), ([1, 8, 1], [1 + 6 * shard, 8, 1]), "the records' order");
     }
 
     #[test]

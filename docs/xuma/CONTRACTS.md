@@ -155,11 +155,15 @@ lands.
     written: a submission made while an Execute's slot scopes wait for the Execute's submission
     (a setup flush) carries no slot update; a slot's and a row's records and writes travel in
     one stream.
-  * **S3. A row shows its image while a slot is expanded from it,** and until the present after
-    its last slot went. An image is evicted only when no slot and no row shows it; a row that
+  * **S3. A row shows its image while a slot is expanded from it,** and until a present after
+    the card answered that none is (the rows' slot counts are the card's; the renderer's
+    question is a job in its stream, answered by an update gathered behind every record sent
+    before it and read when that update's submission completed; an answer older than a record
+    sent for the row is dropped). An image is evicted only when no slot and no row shows it; a row that
     shows nothing is never expanded from without the check of `(image, epoch)`.
   * **S4. A slot of a freed entry shows the freed view until the title writes it;** the image
-    is shown by a holder of the slot side until the last such slot was written.
+    is shown by a holder of the slot side until the card answers, to a question asked after
+    the free, that no slot shows a freed view of the entry.
   * **S5. Read-only views only on the card.** A view a program can store through keeps the
     renderer's slot write: who writes which memory is known per slot (C9.5).
   * **S6. A pass writes only the store's own buffers.** Its records are made by the gather from

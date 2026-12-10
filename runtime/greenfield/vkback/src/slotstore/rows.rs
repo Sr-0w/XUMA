@@ -41,6 +41,14 @@
 //!   with the bytes the renderer's write stores (shaders/slotcheck.comp); a difference is a
 //!   rule-32 error.
 //!
+//! * **The rows' slot counts (step G).** The card keeps, per row, how many title slots follow it
+//!   and how many still show the view of a generation the title freed (shaders/slotrows.glsl
+//!   `rowcnt`): every expansion, release and sweep moves them with the source table. An update's
+//!   last pass (shaders/slotcounts.comp) writes the counts of the rows it names into its staging,
+//!   read when its submission completed. While the renderer sees every record
+//!   (`VKB_EXPAND_CHECK`), the store derives the same counts from the records it stages
+//!   ([`Tally`]) and each update's rows are compared: a difference is a rule-32 error.
+//!
 //! Threads: as the store's. Records and row changes are written by the threads that run the
 //! descriptor jobs (a slot's and a row's jobs stay on one thread, `descjob::slot_key`), never
 //! during a gather.
@@ -66,6 +74,12 @@ const ROW_READY: u32 = 1 << 31;
 
 /// The row table is buffer 3 of the store.
 const INFO: u8 = 3;
+
+/// Bytes of a counts record in staging: an entry and its two counts (shaders/slotcounts.comp).
+pub(crate) const COUNT_RECORD: u64 = 12;
+
+/// A slot's generation word once its entry was freed (shaders/slotrows.glsl `GEN_ORPHAN`).
+const GEN_ORPHAN: u32 = u32::MAX;
 
 /// Words of the card's counters (shaders/slotrows.glsl `COUNT_*`).
 const COUNTERS: usize = 8;
@@ -139,6 +153,57 @@ pub(crate) struct Counts {
     pub swept_null: u64,
     pub checked: u64,
     pub mismatch: u64,
+    /// Step G: updates whose rows' counts were read back, rows compared, rows that differ
+    /// (rule 32), updates whose counts could not be staged.
+    pub count_updates: u64,
+    pub count_rows: u64,
+    pub count_differ: u64,
+    pub count_unstaged: u64,
+}
+
+/// The rows' slot counts as the records staged so far imply them (step G's check, the store's
+/// side): what the card's `rowcnt` must hold behind each update. Per-slot work, so kept only
+/// while the check is on (`Setup::check`).
+struct Tally {
+    /// Per title slot: the entry it was expanded from plus one, and its generation then
+    /// (`GEN_ORPHAN`: of a generation already freed when its record was applied).
+    src: Vec<[u32; 2]>,
+    /// Per entry: its generation in the row table, slots that follow it, slots that show a freed
+    /// generation's view; the update that last touched it (`touched` holds it once an update).
+    rows: Vec<[u32; 4]>,
+    touched: Vec<u32>,
+    /// Counts read back by updates in flight: where the card writes them, what they must be,
+    /// the serial of the submission that carries them (None: gathered, not recorded yet).
+    open: Vec<(u64, *const u32, Vec<[u32; 3]>, Option<u64>)>,
+}
+
+// SAFETY: the pointers are into the store's staging chunks, which live as long as the store and
+// are read only once their submission completed (`Rows::judge_counts`).
+unsafe impl Send for Tally {}
+
+impl Tally {
+    #[inline]
+    fn touch(&mut self, e: u32, epoch: u32) {
+        let r = &mut self.rows[e as usize];
+        if r[3] != epoch {
+            r[3] = epoch;
+            self.touched.push(e);
+        }
+    }
+
+    /// The slot leaves the row its source words name.
+    #[inline]
+    fn leave(&mut self, slot: u32, epoch: u32) {
+        let [e1, generation] = self.src[slot as usize];
+        if e1 != 0 {
+            let r = &mut self.rows[e1 as usize - 1];
+            // (A slot of a generation the row left is counted with the freed ones: the card's
+            // sweep moved it there in the update that carried the change.)
+            let which = if generation == GEN_ORPHAN || generation != r[0] { 2 } else { 1 };
+            r[which] = r[which].wrapping_sub(1);
+            self.touch(e1 - 1, epoch);
+        }
+    }
 }
 
 /// What a gather takes of the rows' state (`Rows::begin`).
@@ -164,7 +229,7 @@ pub(crate) struct Rows {
     params: crate::dev::Buf,
     tab: Option<crate::dev::Buf>,
     /// The passes' pipelines: expansions, sweep, check.
-    pipes: [(vk::Pipeline, vk::PipelineLayout); 3],
+    pipes: [(vk::Pipeline, vk::PipelineLayout); 4],
     /// The latest record of each title slot, and which slots have one since the last gather.
     pend: Box<[std::cell::UnsafeCell<[u32; 4]>]>,
     pend_bits: Bits,
@@ -188,7 +253,40 @@ pub(crate) struct Rows {
     overtaken: AtomicU64,
     /// The card's counts already judged (`judge`): not ready, mismatches.
     judged: [AtomicU64; 2],
+    /// Step G: the rows' slot counts on the card (two words an entry), the counts the records
+    /// imply (with the check only), and what was compared: updates, rows, rows that differ,
+    /// updates left out for want of staging.
+    rowcnt: crate::dev::Buf,
+    tally: Option<Mutex<Tally>>,
+    counted: [AtomicU64; 4],
+    /// The renderer's questions about rows' slot counts (`ask`).
+    asks: Mutex<Asks>,
 }
+
+/// Questions the renderer asks about rows' slot counts (naming by row: a row whose followers
+/// are gone stops naming its image, an image held for a freed entry's slots is let go when none
+/// is left). A question has the renderer's round number and a place in its stream of jobs: it
+/// is answered by the first update gathered behind that place, so the answer counts every
+/// record sent before the question.
+#[derive(Default)]
+struct Asks {
+    /// Asked, their place in the stream not reached yet: (round, entries).
+    parked: Vec<(u32, Vec<u32>)>,
+    /// The stream reached the questions up to this round.
+    reached: u32,
+    /// In an update: (staging address, where the card writes, entries, round, the serial of
+    /// the submission that carries it once recorded).
+    open: Vec<(u64, *const u32, u32, u32, Option<u64>)>,
+    /// Read back from completed submissions: (round, [entry, followers, slots showing a freed
+    /// view]).
+    answers: Vec<(u32, Vec<[u32; 3]>)>,
+    /// Questions answered, and gathers that had no staging for them (asked again by the next).
+    answered: u64,
+    unstaged: u64,
+}
+
+// SAFETY: as `Tally`'s: pointers into the store's staging, read once their submission completed.
+unsafe impl Send for Asks {}
 
 impl Rows {
     pub(super) fn new(d: &crate::dev::Dev, lay: Setup, [desc, strides]: [u64; 2]) -> Result<Rows, String> {
@@ -214,6 +312,7 @@ impl Rows {
             };
             let info = buf(info_bytes, false)?;
             let src = buf(u64::from(lay.heap_slots) * 12, false)?;
+            let rowcnt = buf(u64::from(lay.entries) * 8, false)?;
             let counters = buf(COUNTERS as u64 * 4, true)?;
             let tab_words = lay.templates.as_ref().map(|t| t.words());
             let tab = match &tab_words {
@@ -221,7 +320,7 @@ impl Rows {
                 None => None,
             };
             let check_words = 5 + (0..9).map(|p| lay.dsz[part_binding(p)] / 4).sum::<u64>();
-            let words = params(&lay, [desc, strides, info.addr, src.addr, counters.addr, tab.as_ref().map_or(0, |t| t.addr)], check_words as u32);
+            let words = params(&lay, [desc, strides, info.addr, src.addr, counters.addr, tab.as_ref().map_or(0, |t| t.addr)], check_words as u32, rowcnt.addr);
             let params = buf(words.len() as u64 * 4, true)?;
             // SAFETY: the host buffers are mapped, coherent and as large as written; the device
             // buffers are filled with zeros by a submission waited for.
@@ -231,14 +330,16 @@ impl Rows {
                 if let (Some(t), Some(w)) = (&tab, &tab_words) {
                     std::ptr::copy_nonoverlapping(w.as_ptr(), t.ptr.cast::<u32>(), w.len());
                 }
-                let (a, b) = (info.buf, src.buf);
+                let (a, b, c) = (info.buf, src.buf, rowcnt.buf);
                 d.one_shot(|cb| {
                     d.dev.cmd_fill_buffer(cb, a, 0, vk::WHOLE_SIZE, 0);
                     d.dev.cmd_fill_buffer(cb, b, 0, vk::WHOLE_SIZE, 0);
+                    d.dev.cmd_fill_buffer(cb, c, 0, vk::WHOLE_SIZE, 0);
                 })?;
             }
-            let mut pipes = [(vk::Pipeline::null(), vk::PipelineLayout::null()); 3];
-            let codes: [&[u8]; 3] = [
+            let mut pipes = [(vk::Pipeline::null(), vk::PipelineLayout::null()); 4];
+            let codes: [&[u8]; 4] = [
+                include_bytes!(concat!(env!("OUT_DIR"), "/slotcounts.spv")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/slotexpand.spv")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/slotsweep.spv")),
                 include_bytes!(concat!(env!("OUT_DIR"), "/slotcheck.spv")),
@@ -272,6 +373,12 @@ impl Rows {
                 checks: AtomicU64::new(0),
                 overtaken: AtomicU64::new(0),
                 judged: Default::default(),
+                tally: (lay.check != 0).then(|| {
+                    Mutex::new(Tally { src: vec![[0; 2]; lay.heap_slots as usize], rows: vec![[0; 4]; lay.entries as usize], touched: vec![], open: vec![] })
+                }),
+                counted: Default::default(),
+                asks: Default::default(),
+                rowcnt,
                 lay: lay.clone(),
                 info,
                 src,
@@ -532,7 +639,8 @@ impl Rows {
     /// # Safety
     /// `cb` is being recorded; the piece's staging lives until its submission completed.
     pub(super) unsafe fn dispatch(&self, dev: &ash::Device, cb: vk::CommandBuffer, kind: u8, addr: u64, count: u32, epoch: u32, bind: bool) {
-        let (pipe, layout) = self.pipes[usize::from(kind - super::EXPAND)];
+        // (The passes' pipelines in the order made: counts, expansions, sweep, check.)
+        let (pipe, layout) = self.pipes[if kind == super::COUNTS { 0 } else { usize::from(kind) }];
         let mut pc = [0u8; 24];
         pc[..8].copy_from_slice(&self.params.addr.to_le_bytes());
         pc[8..16].copy_from_slice(&addr.to_le_bytes());
@@ -567,6 +675,197 @@ impl Rows {
             swept_null: u64::from(c[3]),
             checked: u64::from(c[4]),
             mismatch: u64::from(c[5]),
+            count_updates: self.counted[0].load(Relaxed),
+            count_rows: self.counted[1].load(Relaxed),
+            count_differ: self.counted[2].load(Relaxed),
+            count_unstaged: self.counted[3].load(Relaxed),
+        }
+    }
+
+    /// Step G's check, at a gather whose records are staged (`stage` ran): the records and row
+    /// changes of `plan` move the counts the records imply, in the card's order (the expansions,
+    /// then the sweep). The rows the update touched with what the card's counts must be behind
+    /// it: [entry, followers, slots showing a freed view]. Empty: the check is off, or no row's
+    /// count moved.
+    pub(super) fn tally(&self, store: &Store, plan: &Plan) -> Vec<[u32; 3]> {
+        let Some(tally) = &self.tally else { return vec![] };
+        let mut t = super::lock(tally);
+        let t = &mut *t;
+        let epoch = plan.epoch;
+        // A row whose generation changed: the slots that followed it show a freed view from this
+        // update on (the sweep moves them; those this update's records take first leave the
+        // same total).
+        for &e in &plan.rows {
+            let generation = store.word(INFO, u64::from(e) * 2) & ROW_GEN;
+            let r = &mut t.rows[e as usize];
+            if r[0] != generation {
+                r[0] = generation;
+                if r[1] != 0 {
+                    r[2] = r[2].wrapping_add(r[1]);
+                    r[1] = 0;
+                    t.touch(e, epoch);
+                }
+            }
+        }
+        for &slot in &plan.slots {
+            // SAFETY: no writer runs during a gather.
+            let rec = unsafe { *self.pend[slot as usize].get() };
+            t.leave(slot, epoch);
+            t.src[slot as usize] = if rec[0] & 15 == OP_ENTRY && rec[1] < self.lay.entries {
+                let r = &mut t.rows[rec[1] as usize];
+                let same = r[0] == rec[2];
+                let which = if same { 1 } else { 2 };
+                r[which] = r[which].wrapping_add(1);
+                t.touch(rec[1], epoch);
+                [rec[1] + 1, if same { rec[2] } else { GEN_ORPHAN }]
+            } else {
+                [0, 0]
+            };
+        }
+        std::mem::take(&mut t.touched).into_iter().map(|e| [e, t.rows[e as usize][1], t.rows[e as usize][2]]).collect()
+    }
+
+    /// The counts pass of a gather is staged in `pieces`: the entries are written, and what the
+    /// card must write beside them is kept until the submission completed. None of it staged
+    /// (`pieces` empty): that update's rows are not compared, counted.
+    pub(super) fn tally_staged(&self, expect: Vec<[u32; 3]>, pieces: &[super::Piece]) {
+        let Some(tally) = &self.tally else { return };
+        if pieces.is_empty() {
+            self.counted[3].fetch_add(1, Relaxed);
+            return;
+        }
+        let mut t = super::lock(tally);
+        let mut rows = expect.into_iter();
+        for &(ptr, addr, count, _) in pieces {
+            let part: Vec<[u32; 3]> = rows.by_ref().take(count as usize).collect();
+            // SAFETY: the piece has room for `count` records of three words.
+            unsafe {
+                for (i, r) in part.iter().enumerate() {
+                    ptr.add(i * 3).write_unaligned(r[0]);
+                    // (Never a count: an entry the pass refuses stays told apart.)
+                    ptr.add(i * 3 + 1).write_unaligned(u32::MAX);
+                    ptr.add(i * 3 + 2).write_unaligned(u32::MAX);
+                }
+            }
+            t.open.push((addr, ptr.cast_const(), part, None));
+        }
+    }
+
+    /// The renderer asks for the slot counts of `entries`, as round `round` (its own number).
+    /// The question waits until its place in the stream of jobs is reached (`ask_reached`).
+    pub(super) fn ask(&self, round: u32, entries: Vec<u32>) {
+        if !entries.is_empty() {
+            super::lock(&self.asks).parked.push((round, entries));
+        }
+    }
+
+    /// The stream of jobs reached the questions of `round` (a job, so behind every record made
+    /// before the question): the next gather answers them.
+    pub(super) fn ask_reached(&self, round: u32) {
+        let mut a = super::lock(&self.asks);
+        a.reached = a.reached.max(round);
+    }
+
+    /// At a gather: the questions whose place the stream reached, to be staged (`asks_staged`).
+    pub(super) fn asks_due(&self) -> Vec<(u32, Vec<u32>)> {
+        let mut a = super::lock(&self.asks);
+        let reached = a.reached;
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut a.parked).into_iter().partition(|q| q.0 <= reached);
+        a.parked = rest;
+        due
+    }
+
+    /// The questions of one round are staged in `pieces` (empty: no staging; asked again at
+    /// the next gather).
+    pub(super) fn asks_staged(&self, round: u32, entries: Vec<u32>, pieces: &[super::Piece]) {
+        let mut a = super::lock(&self.asks);
+        if pieces.is_empty() {
+            a.unstaged += 1;
+            a.parked.push((round, entries));
+            return;
+        }
+        let mut next = entries.iter();
+        for &(ptr, addr, count, _) in pieces {
+            // SAFETY: the piece has room for `count` records of three words.
+            unsafe {
+                for (i, &e) in next.by_ref().take(count as usize).enumerate() {
+                    ptr.add(i * 3).write_unaligned(e);
+                    ptr.add(i * 3 + 1).write_unaligned(u32::MAX);
+                    ptr.add(i * 3 + 2).write_unaligned(u32::MAX);
+                }
+            }
+            a.open.push((addr, ptr.cast_const(), count, round, None));
+        }
+    }
+
+    /// The answers of the submissions that completed, oldest first: (round, [entry, followers,
+    /// slots showing a freed view]).
+    pub(super) fn answers(&self) -> Vec<(u32, Vec<[u32; 3]>)> {
+        std::mem::take(&mut super::lock(&self.asks).answers)
+    }
+
+    /// The counts piece at `addr` goes with the submission of `serial`.
+    pub(super) fn tally_recorded(&self, addr: u64, serial: u64) {
+        if let Some(o) = super::lock(&self.asks).open.iter_mut().find(|o| o.0 == addr && o.4.is_none()) {
+            o.4 = Some(serial);
+            return;
+        }
+        if let Some(tally) = &self.tally
+            && let Some(o) = super::lock(tally).open.iter_mut().find(|o| o.0 == addr && o.3.is_none())
+        {
+            o.3 = Some(serial);
+        }
+    }
+
+    /// Rule 32, before the staging of the submissions up to `done` is used again: the counts
+    /// the card wrote for their rows are those the records imply.
+    pub(super) fn judge_counts(&self, done: u64) {
+        {
+            let mut a = super::lock(&self.asks);
+            let a = &mut *a;
+            // (In the order staged: a round's pieces, and the rounds, stay in order.)
+            let mut i = 0;
+            while i < a.open.len() {
+                if !a.open[i].4.is_some_and(|s| s <= done) {
+                    i += 1;
+                    continue;
+                }
+                let (_, ptr, count, round, _) = a.open.remove(i);
+                // SAFETY: the piece's mapping, written by a submission that completed; its
+                // chunk is not handed out again before `Store::retire` moves the stage's `done`.
+                let rows: Vec<[u32; 3]> = (0..count as usize).map(|k| unsafe { [ptr.add(k * 3).read_volatile(), ptr.add(k * 3 + 1).read_volatile(), ptr.add(k * 3 + 2).read_volatile()] }).collect();
+                a.answered += rows.len() as u64;
+                a.answers.push((round, rows));
+            }
+        }
+        let Some(tally) = &self.tally else { return };
+        let mut t = super::lock(tally);
+        let mut i = 0;
+        while i < t.open.len() {
+            if !t.open[i].3.is_some_and(|s| s <= done) {
+                i += 1;
+                continue;
+            }
+            let (_, ptr, expect, serial) = t.open.swap_remove(i);
+            let mut differ = 0u64;
+            let mut one = None;
+            for (k, want) in expect.iter().enumerate() {
+                // SAFETY: the piece's mapping, written by a submission that completed; its chunk
+                // is not handed out again before `Store::retire` moves the stage's `done`.
+                let got = unsafe { [ptr.add(k * 3 + 1).read_volatile(), ptr.add(k * 3 + 2).read_volatile()] };
+                if got != [want[1], want[2]] {
+                    differ += 1;
+                    one.get_or_insert((*want, got));
+                }
+            }
+            self.counted[0].fetch_add(1, Relaxed);
+            self.counted[1].fetch_add(expect.len() as u64, Relaxed);
+            if let Some((want, got)) = one {
+                self.counted[2].fetch_add(differ, Relaxed);
+                umem::loud::invariant("slot expansion: a row's slot counts on the card differ from what the records sent imply (naming by row would go by a wrong count)", || {
+                    format!("vkback: serial {serial:?}: {differ} of {} rows, one of them entry {} with {} followers and {} slots showing a freed view on the card, {} and {} by the records", expect.len(), want[0], got[0], got[1], want[1], want[2])
+                });
+            }
         }
     }
 
@@ -585,9 +884,12 @@ impl Rows {
     pub(super) fn report(&self) -> String {
         let c = self.counts();
         format!(
-            "expanded on the card: {} entry records, {} buffer views, {} nulls, {} slots given back to the renderer ({} of them records a later write overtook); {} rows made ready, {} sweeps ({} slots expanded again, {} let go as they are for a freed entry, {} nulled for a row not ready); rows not ready at an expansion {} (rule 32); checks {} sent, {} compared, {} differ (rule 32)",
-            c.sent[OP_ENTRY as usize], c.sent[OP_BUFFER as usize], c.sent[OP_NULL as usize], c.sent[OP_RELEASE as usize], self.overtaken.load(Relaxed), c.rows_ready, c.sweeps, c.swept, c.swept_stale, c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch
-        )
+            "expanded on the card: {} entry records, {} buffer views, {} nulls, {} slots given back to the renderer ({} of them records a later write overtook); {} rows made ready, {} sweeps ({} slots expanded again, {} let go as they are for a freed entry, {} nulled for a row not ready); rows not ready at an expansion {} (rule 32); checks {} sent, {} compared, {} differ (rule 32); rows' slot counts read back in {} updates, {} rows compared, {} differ (rule 32), {} updates not compared for want of staging",
+            c.sent[OP_ENTRY as usize], c.sent[OP_BUFFER as usize], c.sent[OP_NULL as usize], c.sent[OP_RELEASE as usize], self.overtaken.load(Relaxed), c.rows_ready, c.sweeps, c.swept, c.swept_stale, c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch, c.count_updates, c.count_rows, c.count_differ, c.count_unstaged
+        ) + &{
+            let a = super::lock(&self.asks);
+            format!("; rows' slot counts asked by the renderer: {} answered, {} gathers without staging for them", a.answered, a.unstaged)
+        }
     }
 
     pub(super) fn destroy(&self, dev: &ash::Device) {
@@ -597,7 +899,7 @@ impl Rows {
                 dev.destroy_pipeline(p, None);
                 dev.destroy_pipeline_layout(l, None);
             }
-            for b in [Some(&self.info), Some(&self.src), Some(&self.counters), Some(&self.params), self.tab.as_ref()].into_iter().flatten() {
+            for b in [Some(&self.info), Some(&self.src), Some(&self.rowcnt), Some(&self.counters), Some(&self.params), self.tab.as_ref()].into_iter().flatten() {
                 dev.destroy_buffer(b.buf, None);
                 umem::budget::free_memory(dev, b.mem);
             }
@@ -613,9 +915,9 @@ fn part_binding(part: usize) -> usize {
 
 /// The parameters' words, as shaders/slotrows.glsl `Params` lays them out. `addrs`: the
 /// descriptor buffer, the stride table, the row table, the source table, the counters, the
-/// templates.
-fn params(lay: &Setup, addrs: [u64; 6], check_words: u32) -> Vec<u32> {
-    let mut w = Vec::with_capacity(146);
+/// templates; `rowcnt`: the rows' slot counts, after everything else.
+fn params(lay: &Setup, addrs: [u64; 6], check_words: u32, rowcnt: u64) -> Vec<u32> {
+    let mut w = Vec::with_capacity(148);
     for a in addrs {
         w.extend([a as u32, (a >> 32) as u32]);
     }
@@ -626,6 +928,7 @@ fn params(lay: &Setup, addrs: [u64; 6], check_words: u32) -> Vec<u32> {
     for b in 0..7 {
         w.extend(lay.null[b].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())));
     }
+    w.extend([rowcnt as u32, (rowcnt >> 32) as u32]);
     w
 }
 
@@ -956,6 +1259,10 @@ mod tests {
         assert!(expanded_ready > 500 && not_ready > 20, "the stream is too thin to show anything: {expanded_ready} expansions, {not_ready} from rows not ready");
         assert_eq!(c.not_ready, not_ready, "expansions from rows that were not ready, as the card counted them");
         assert!(c.swept > 0 && c.swept_stale > 0 && c.sweeps > 0, "the sweep never ran: {c:?}");
+        // Step G: behind every update the card's counts of the rows it moved are those the
+        // records imply (followers; slots showing a freed generation's view).
+        assert!(c.count_updates > 100 && c.count_rows > 500, "the rows' slot counts were not read back: {c:?}");
+        assert_eq!((c.count_differ, c.count_unstaged), (0, 0), "the card's counts of a row's slots differ from the records sent: {c:?}");
         // The check compared every expansion from a ready row with the renderer's bytes.
         assert_eq!((c.checks, c.checked, c.mismatch), (expanded_ready, expanded_ready, 0), "the check of expanded slots: {c:?}");
     }
@@ -1089,11 +1396,64 @@ mod tests {
         assert_eq!(got, (0x5c0b_e001, 0x5e70_0001, 0x1a7e_0000, 0x1a7e_0003), "the scope's update read other records than its own (its staging was used again before its submission), or a later update was lost");
     }
 
+    /// Naming by row goes by the card's counts: a question is answered by the first update
+    /// behind its place in the stream, with the followers of each row and the slots that still
+    /// show a freed generation's view, as the records before the question leave them.
+    #[test]
+    fn the_card_answers_a_rows_slot_counts_behind_the_records_before_the_question() {
+        let d = Dev::new().expect("device");
+        let mut a = Side::new(&d, Some(setup(1)));
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let v = rng.view();
+        let ready = |a: &Side, e: u32, generation: u32, v: &View| {
+            a.store.row(e, RowOp::Reset);
+            write_view(&a.store, VIEWS + e, v);
+            a.store.row(e, RowOp::Ready(generation));
+        };
+        ready(&a, 3, 1, &v);
+        ready(&a, 4, 1, &v);
+        for slot in [10, 11, 12] {
+            a.store.expand(slot, entry_record(3, 1));
+        }
+        a.store.expand(20, entry_record(4, 1));
+        // A question asked and not reached by the stream yet is not answered.
+        a.store.ask(1, vec![3, 4, 5]);
+        a.flush(&d);
+        let early = a.store.answers();
+        a.store.ask_reached(1);
+        a.flush(&d);
+        let first = a.store.answers();
+        // Slot 11 takes the other row, slot 12 is the renderer's again; entry 3 is freed
+        // (generation 2): slot 10 keeps showing the freed view; then it is written too.
+        a.store.expand(11, entry_record(4, 1));
+        a.store.expand(12, [OP_RELEASE, 0, 0, 0]);
+        a.store.row(3, RowOp::Generation(2));
+        write_null(&a.store, VIEWS + 3);
+        a.store.ask(2, vec![3, 4]);
+        a.store.ask_reached(2);
+        a.flush(&d);
+        let second = a.store.answers();
+        a.store.expand(10, [OP_NULL, 0, 0, 0]);
+        a.store.ask(3, vec![3]);
+        a.store.ask_reached(3);
+        a.flush(&d);
+        let third = a.store.answers();
+        let c = a.store.expand_counts().unwrap();
+        a.end(&d);
+        assert_eq!(early, vec![], "a question was answered before the stream reached its place");
+        assert_eq!(first, vec![(1, vec![[3, 3, 0], [4, 1, 0], [5, 0, 0]])], "three slots follow entry 3, one entry 4, none entry 5");
+        assert_eq!(second, vec![(2, vec![[3, 0, 1], [4, 2, 0]])], "after the free: one slot shows entry 3's freed view, two follow entry 4");
+        assert_eq!(third, vec![(3, vec![[3, 0, 0]])], "the last slot of the freed entry was written");
+        assert_eq!((c.count_differ, c.not_ready), (0, 0), "rule 32: {c:?}");
+    }
+
     #[test]
     fn the_parameters_are_laid_out_as_the_shaders_read_them() {
-        let w = params(&setup(0), [1, 2, 3, 4, 5, 6], 31);
-        // Six references, the window, seven offsets and seven sizes in words, six numbers, the nulls.
-        assert_eq!(w.len(), 12 + 2 + 7 + 7 + 6 + 112);
+        let w = params(&setup(0), [1, 2, 3, 4, 5, 6], 31, 7 << 32 | 9);
+        // Six references, the window, seven offsets and seven sizes in words, six numbers, the
+        // nulls, the counts' reference (at a multiple of eight bytes).
+        assert_eq!(w.len(), 12 + 2 + 7 + 7 + 6 + 112 + 2);
+        assert_eq!(w[146..], [9, 7]);
         assert_eq!(w[14 + 1], (boff()[1] / 4) as u32);
         assert_eq!(w[21..28], [8, 8, 4, 4, 4, 4, 4]);
         assert_eq!(w[28..34], [HEAP, VIEWS, TWIN, (ADDR_AT / 4) as u32, ENTRIES, 31]);

@@ -11,7 +11,9 @@
 // A row of another generation (the title freed the entry) is no longer the slot's: the slot is
 // let go as it is. It keeps the descriptors of its record until the title writes it, as on the
 // console, where a record's bytes stay in the heap; the renderer holds the image behind those
-// slots until each was written again (expand.rs, the orphans).
+// slots until each was written again (expand.rs, the orphans): the slot moves from the row's count
+// of followers to its count of slots showing a freed view (`rowcnt`), which the next record or
+// release of the slot takes it out of.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
 #include "slotrows.glsl"
 layout(push_constant) uniform P { Params q; Words recs; uint count; uint epoch; } p;
@@ -27,13 +29,19 @@ void main() {
     if (e1 == 0u || q.src.w[slot * 3u + 2u] == p.epoch) {
         return;
     }
+    uint gen = q.src.w[slot * 3u + 1u];
+    if (gen == GEN_ORPHAN) {
+        return;
+    }
     uint e = e1 - 1u;
     uint info = q.rowinfo.w[e * 2u];
     if ((info & ROW_CHANGED) == 0u) {
         return;
     }
-    if ((info & ROW_GEN) != q.src.w[slot * 3u + 1u]) {
-        q.src.w[slot * 3u] = 0u;
+    if ((info & ROW_GEN) != gen) {
+        q.src.w[slot * 3u + 1u] = GEN_ORPHAN;
+        atomicAdd(q.rowcnt.w[e * 2u], 0xffffffffu);
+        atomicAdd(q.rowcnt.w[e * 2u + 1u], 1u);
         atomicAdd(q.counters.w[COUNT_SWEPT_STALE], 1u);
     } else if ((info & ROW_READY) != 0u) {
         put_row(q, slot, q.views_at + e, q.rowinfo.w[e * 2u + 1u]);

@@ -2188,9 +2188,12 @@ impl Rig {
         let be = self.be();
         be.derived_reach();
         be.index_slots_begin();
+        // (As live's route scan: the records are collected by shard, in compact runs.)
+        be.begin_aside_batch();
         for &(addr, e, generation, texture) in slots {
             record_slot(be, addr, e, generation, texture);
         }
+        be.flush_aside_batch();
         be.index_slots_end();
         be.refresh_dirty();
         be.begin_list(LIST, ALLOCATOR, 0);
@@ -2220,6 +2223,10 @@ fn make_row(be: &mut VulkanBackend, e: u32, generation: u32, texture: u64) -> bo
 fn record_slot(be: &mut VulkanBackend, addr: usize, e: u32, generation: u32, texture: u64) {
     use vkback::expand::Route;
     let index = ((addr - SLOT_HEAP_AT.with(|h| h.get())) / 32) as u32;
+    // (Step F: the route scan's one-load path first, as live's `xp_scan` takes it.)
+    if be.xp_fast(addr as u64, index, e, generation) {
+        return;
+    }
     let card = match be.xp_route(e, generation) {
         Route::Card => true,
         Route::Row => make_row(be, e, generation, texture),
@@ -2352,7 +2359,38 @@ fn b2_a_row_that_changes_takes_its_slots_along() {
     r.wait(v);
     let freed = (s.probe(6), s.probe(7));
     let c2 = r.expanded();
+    // Step G: the card's counts of the rows' slots are those the records imply, at every update
+    // read back (one follower of generation 2 and one slot still showing generation 1's view).
+    // Step F, S4: the image of the freed generation is held while slot j shows its view, and
+    // let go once the card answers that no slot shows a freed view of the entry: after slot j
+    // took another record, not before.
+    let round = |r: &mut Rig, slots: &[(usize, u32, u32, u64)]| {
+        r.be().xp_present();
+        r.present();
+        let v = r.execute_with_records(slots, |be| {
+            be.probe_slot(i, out + 64);
+        });
+        r.wait(v);
+        r.be().retire_now();
+        r.be().xp_present();
+        r.be().xp_row_named(5).1
+    };
+    let held_before = r.be().xp_row_named(5).1;
+    let held_shown = [round(&mut r, &[]), round(&mut r, &[])];
+    let mut held_after = round(&mut r, &[(s.slot(j), 5, 2, A)]);
+    for _ in 0..3 {
+        if held_after != 0 {
+            held_after = round(&mut r, &[]);
+        }
+    }
+    let c3 = r.expanded();
+    let counted = r.be().slot_count_check().expect("a store with rows and the check");
     s.end(r);
+    assert_eq!((held_before, held_shown), (1, [1, 1]), "the image of the freed generation is to be held while a slot still shows its view");
+    assert_eq!(held_after, 0, "the image of the freed generation was still held after its last slot took another record and the card answered");
+    assert_eq!((c3.not_ready, c3.mismatch), (0, 0), "rule 32: {c3:?}");
+    assert!(counted[0] >= 2 && counted[1] >= 2, "the rows' counts were not read back from the card: {counted:?}");
+    assert_eq!((counted[2], counted[3]), (0, 0), "rule 32: the card's counts of a row's slots differ from the records sent: {counted:?}");
     assert_eq!(first, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "the slots do not show their entry's texture: the test's setup is wrong");
     assert_eq!(unchanged, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "expanded slots changed although neither they nor their row did");
     assert_eq!(swept, ((tb, PROBE_RAN), (tb, PROBE_RAN)), "the slots expanded from a row written again do not show what the row shows now (B {tb:#x}; A {ta:#x}; 0: null)");

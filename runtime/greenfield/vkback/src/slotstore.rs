@@ -66,6 +66,8 @@ pub(crate) const COPY: u8 = 0;
 pub(crate) const EXPAND: u8 = 1;
 pub(crate) const SWEEP: u8 = 2;
 pub(crate) const CHECK: u8 = 3;
+/// The rows' slot counts written back into staging (step G; after every other pass).
+pub(crate) const COUNTS: u8 = 4;
 
 // The stride table's third part (the top-level table's keys, hwrt.rs `hwrt_publish_tops`) is written
 // by the GPU in command order, not through the store: it shares no block with the entries the
@@ -240,8 +242,8 @@ struct Prof {
     /// Recorded and not read: (serial, first query, the passes' kinds; `kinds.len() + 1` queries).
     open: Vec<(u64, u32, Vec<u8>)>,
     /// Per kind of pass: nanoseconds and passes, since the start and since `Store::pass_times`.
-    sums: [(f64, u64); 4],
-    taken: [(f64, u64); 4],
+    sums: [(f64, u64); 5],
+    taken: [(f64, u64); 5],
 }
 
 /// Queries of the profile's ring.
@@ -542,6 +544,25 @@ impl Store {
         self.rows.as_ref().map(|r| r.counts())
     }
 
+    /// Pass B v2, naming by row: the renderer asks for the slot counts of `entries` (round
+    /// `round`); `ask_reached` is the question's place in the stream of jobs; `answers` are
+    /// those of the submissions that completed (`rows::Asks`).
+    pub(crate) fn ask(&self, round: u32, entries: Vec<u32>) {
+        if let Some(r) = &self.rows {
+            r.ask(round, entries);
+        }
+    }
+
+    pub(crate) fn ask_reached(&self, round: u32) {
+        if let Some(r) = &self.rows {
+            r.ask_reached(round);
+        }
+    }
+
+    pub(crate) fn answers(&self) -> Vec<(u32, Vec<[u32; 3]>)> {
+        self.rows.as_ref().map_or(vec![], |r| r.answers())
+    }
+
     /// The staging pieces for `total` records of `record` bytes: (where, device address,
     /// records, chunk), each open until recorded. None: no staging memory (none is left open).
     fn pieces(&self, total: u64, record: u64) -> Option<Vec<Piece>> {
@@ -589,7 +610,10 @@ impl Store {
         let expansions = plan.as_ref().map_or(0, |p| p.slots.len() as u64);
         let checks = plan.as_ref().map_or(0, |p| p.checks.len() as u64);
         let sweep = plan.as_ref().is_some_and(|p| p.sweep);
-        if total == 0 && expansions == 0 && !sweep {
+        // (The renderer's questions about rows' counts whose place in the stream this gather is
+        // behind: an update of their own when nothing else changed.)
+        let asks = self.rows.as_ref().map_or(vec![], |r| r.asks_due());
+        if total == 0 && expansions == 0 && !sweep && asks.is_empty() {
             return vec![];
         }
         // The staging pieces first (all of them, or everything stays dirty), then the records.
@@ -618,6 +642,9 @@ impl Store {
             }
             if let (Some(r), Some(p)) = (&self.rows, plan) {
                 r.put_back(p);
+                for (round, entries) in asks {
+                    r.asks_staged(round, entries, &[]);
+                }
             }
             return vec![];
         };
@@ -652,6 +679,19 @@ impl Store {
                 out.push(Update { addr: 0, count: r.heap_slots(), epoch, chunk: NO_CHUNK, kind: SWEEP, first: false });
             }
             out.extend(check.iter().map(|&(_, addr, count, chunk)| Update { addr, count, epoch, chunk, kind: CHECK, first: false }));
+            // Step G: the counts of the rows this update moved, read back behind its passes.
+            let expect = r.tally(self, &p);
+            if !expect.is_empty() {
+                let counts = self.pieces(expect.len() as u64, rows::COUNT_RECORD).unwrap_or_default();
+                r.tally_staged(expect, &counts);
+                out.extend(counts.iter().map(|&(_, addr, count, chunk)| Update { addr, count, epoch, chunk, kind: COUNTS, first: false }));
+            }
+            // The renderer's questions whose place in the stream this gather is behind.
+            for (round, entries) in asks {
+                let counts = self.pieces(entries.len() as u64, rows::COUNT_RECORD).unwrap_or_default();
+                out.extend(counts.iter().map(|&(_, addr, count, chunk)| Update { addr, count, epoch, chunk, kind: COUNTS, first: false }));
+                r.asks_staged(round, entries, &counts);
+            }
         }
         if let Some(u) = out.first_mut() {
             u.first = true;
@@ -749,6 +789,9 @@ impl Store {
                     self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                     self.dev.cmd_dispatch(cb, u.count.div_ceil(64), 1, 1);
                 } else if let Some(r) = &self.rows {
+                    if u.kind == COUNTS {
+                        r.tally_recorded(u.addr, serial);
+                    }
                     r.dispatch(&self.dev, cb, u.kind, u.addr, u.count, u.epoch, pass.is_none());
                 } else {
                     umem::loud::invariant("slot update: an expansion pass without the rows (left out)", || format!("vkback: kind {}, serial {serial}", u.kind));
@@ -781,6 +824,10 @@ impl Store {
     /// The timeline passed `done`: the staging and the command buffers of the submissions up to
     /// it are free again; what the card counted in them is judged (rule 32, `rows.rs`).
     pub(crate) fn retire(&self, done: u64) {
+        // (Before the staging they are in may be handed out again.)
+        if let Some(r) = &self.rows {
+            r.judge_counts(done);
+        }
         lock(&self.stage).done = done;
         {
             let mut cbs = lock(&self.cbs);
@@ -833,14 +880,15 @@ impl Store {
         }
         if let Some(p) = &lock(&self.cbs).prof {
             let ms = |k: u8| format!("{:.2} ms in {}", p.sums[k as usize].0 / 1e6, p.sums[k as usize].1);
-            line.push_str(&format!("; GPU time of the passes (serialised by their timestamps): copies {}, expansions {}, sweeps {}, checks {}", ms(COPY), ms(EXPAND), ms(SWEEP), ms(CHECK)));
+            line.push_str(&format!("; GPU time of the passes (serialised by their timestamps): copies {}, expansions {}, sweeps {}, checks {}, counts read back {}", ms(COPY), ms(EXPAND), ms(SWEEP), ms(CHECK), ms(COUNTS)));
         }
         line
     }
 
     /// The GPU time of the passes since the last call (`VKB_SLOT_PROF=1`), per kind of pass
-    /// (copies, expansions, sweeps, checks): (nanoseconds, passes). None: not measured.
-    pub(crate) fn pass_times(&self) -> Option<[(f64, u64); 4]> {
+    /// (copies, expansions, sweeps, checks, counts read back): (nanoseconds, passes). None: not
+    /// measured.
+    pub(crate) fn pass_times(&self) -> Option<[(f64, u64); 5]> {
         lock(&self.cbs).prof.as_mut().map(|p| std::mem::take(&mut p.taken))
     }
 
@@ -886,7 +934,7 @@ impl Prof {
             let pool = d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PROF_QUERIES), None).ok()?;
             d.dev.reset_query_pool(pool, 0, PROF_QUERIES);
             let period = f64::from(d.instance.get_physical_device_properties(d.phys).limits.timestamp_period);
-            Some(Prof { pool, period, next: 0, open: vec![], sums: [(0.0, 0); 4], taken: [(0.0, 0); 4] })
+            Some(Prof { pool, period, next: 0, open: vec![], sums: [(0.0, 0); 5], taken: [(0.0, 0); 5] })
         }
     }
 
