@@ -15,8 +15,15 @@
 //! by page, lossy only where two pages share a place), so the crash note of an address says
 //! what last wrote its page even when the ring has turned ([`crash_note`]).
 //!
-//! Not seen here: what a shader stores through a view or a render target (only that the view
-//! was written into a slot), CPU writes made outside the device (the PE side's DirectStorage
+//! * **every image and buffer bound on memory a title window shows** (an image in place, a
+//!   twin, a buffer of an acceleration structure): its bind, its end, and each command recorded
+//!   that writes such an image (a render pass's attachments, clears, copies, blits, resolves),
+//!   noted at the title addresses the memory shows at. The live objects are kept in a table, so
+//!   the crash note of an address names what is bound on its memory now, and whether it was
+//!   bound there before the address was (an object left on memory the title uses again).
+//!
+//! Not seen here: what a shader stores through a view or a storage image (only that the view
+//! was written into a slot, or that a writable object is bound there), CPU writes made outside the device (the PE side's DirectStorage
 //! and page mappings have their own records), and a device object loaded elsewhere from the
 //! same handle.
 
@@ -41,6 +48,11 @@ pub const CPU: u8 = 8;
 /// addresses: a view on the card of a page whose CPU identity is another's.
 pub const ALIAS: u8 = 9;
 pub const ALIAS_OTHER_PAGE: u8 = 10;
+/// An image or buffer bound on memory a title window shows, its end, and a command recorded
+/// that writes such an image.
+pub const OBJECT: u8 = 11;
+pub const OBJECT_GONE: u8 = 12;
+pub const OBJECT_WRITE: u8 = 13;
 pub const STORE_VIEW: u8 = 32;
 pub const ROW: u8 = 33;
 pub const SLOT_UPDATE: u8 = 34;
@@ -55,6 +67,9 @@ fn label(kind: u8) -> &'static str {
         BIND => "sparse bind (a: memory, b: its offset)",
         UNBIND => "sparse unbind",
         CPU => "host write (a, b: the caller's)",
+        OBJECT => "object bound on this memory (a: handle, b: usage flags, bit 63 a buffer)",
+        OBJECT_GONE => "object on this memory destroyed (a: handle)",
+        OBJECT_WRITE => "command writes the image on this memory (a: image, b: 1 attachment, 2 clear, 3 copy, 4 blit, 5 resolve)",
         ALIAS => "bind of memory also bound at title address a (b: memory offset)",
         ALIAS_OTHER_PAGE => "BIND OF MEMORY ALSO BOUND AT a, WHERE THE LEDGER HAS ANOTHER PAGE (b: this address's page number)",
         STORE_VIEW => "view a program can store through (a: slot)",
@@ -94,6 +109,8 @@ struct State {
     /// The windows' binds as they stand: by title address (length, memory, its offset), and
     /// by memory (offset, length, title address).
     binds: std::sync::Mutex<Binds>,
+    objects: std::sync::Mutex<Objects>,
+    device: OnceLock<vk::Device>,
     orig: OnceLock<(ash::DeviceFnV1_0, ash::DeviceFnV1_3)>,
 }
 
@@ -104,9 +121,32 @@ unsafe impl Send for State {}
 
 #[derive(Default)]
 struct Binds {
-    by_addr: std::collections::BTreeMap<u64, (u64, u64, u64)>,
+    /// By title address: length, memory, its offset, when bound (ns).
+    by_addr: std::collections::BTreeMap<u64, (u64, u64, u64, u64)>,
     by_mem: std::collections::HashMap<u64, Vec<(u64, u64, u64)>>,
 }
+
+/// An image or buffer the device made: its usage flags (bit 63: a buffer), and once bound its
+/// memory, offset there, bytes, and when (ns).
+#[derive(Clone, Copy, Default)]
+struct Object {
+    usage: u64,
+    memory: u64,
+    off: u64,
+    len: u64,
+    ns: u64,
+    /// The last command recorded that writes it: when, and which kind.
+    wrote: (u64, u64),
+}
+
+#[derive(Default)]
+struct Objects {
+    live: std::collections::HashMap<u64, Object>,
+    /// An image view's image.
+    views: std::collections::HashMap<u64, u64>,
+}
+
+const BUFFER_BIT: u64 = 1 << 63;
 
 static STATE: OnceLock<Option<State>> = OnceLock::new();
 
@@ -133,6 +173,8 @@ impl State {
             dumped: AtomicBool::new(false),
             dump_done: AtomicBool::new(false),
             binds: Default::default(),
+            objects: Default::default(),
+            device: OnceLock::new(),
             orig: OnceLock::new(),
         }
     }
@@ -151,7 +193,7 @@ impl State {
             // is then missing from the table until it is bound again).
             let over: Vec<u64> = t.by_addr.range(..addr + len).rev().take_while(|(a, v)| **a + v.0 > addr).map(|(a, _)| *a).collect();
             for a in over {
-                if let Some(v) = t.by_addr.remove(&a).and_then(|(_, m, _)| t.by_mem.get_mut(&m)) {
+                if let Some(v) = t.by_addr.remove(&a).and_then(|(_, m, _, _)| t.by_mem.get_mut(&m)) {
                     v.retain(|e| e.2 != a);
                 }
             }
@@ -159,7 +201,7 @@ impl State {
                 let v = t.by_mem.entry(memory).or_default();
                 aliases.extend(v.iter().filter(|e| e.0 < off + len && off < e.0 + e.1).map(|e| (e.2 + off.max(e.0) - e.0, addr + off.max(e.0) - off)));
                 v.push((off, len, addr));
-                t.by_addr.insert(addr, (len, memory, off));
+                t.by_addr.insert(addr, (len, memory, off, self.start.elapsed().as_nanos() as u64));
             }
         }
         for (other, here) in aliases {
@@ -171,11 +213,88 @@ impl State {
         }
     }
 
+    /// The title addresses (at most four) that show bytes `off..off + len` of `memory`, each
+    /// with the bytes it shows of them.
+    fn shown(&self, memory: u64, off: u64, len: u64) -> Vec<(u64, u64)> {
+        // (Waited for: the table is held for a few lookups at a time, never across a call
+        // that can fault, and a note missed for a busy lock would be a silent gap.)
+        let t = self.binds.lock().unwrap_or_else(|e| e.into_inner());
+        t.by_mem.get(&memory).into_iter().flatten().filter(|e| e.0 < off + len && off < e.0 + e.1).take(4).map(|e| {
+            let from = off.max(e.0);
+            (e.2 + (from - e.0), (off + len).min(e.0 + e.1) - from)
+        }).collect()
+    }
+
+    /// An object was made: `usage` its flags (`BUFFER_BIT` for a buffer).
+    fn object_made(&self, handle: u64, usage: u64) {
+        self.objects.lock().unwrap_or_else(|e| e.into_inner()).live.insert(handle, Object { usage, ..Object::default() });
+    }
+
+    /// The object is bound to `len` bytes of `memory` at `off`: noted at every title address
+    /// that memory shows at.
+    fn object_bound(&self, handle: u64, memory: u64, off: u64, len: u64) {
+        let ns = self.start.elapsed().as_nanos() as u64;
+        let usage = {
+            let mut o = self.objects.lock().unwrap_or_else(|e| e.into_inner());
+            let obj = o.live.entry(handle).or_default();
+            (obj.memory, obj.off, obj.len, obj.ns) = (memory, off, len, ns);
+            obj.usage
+        };
+        for (addr, n) in self.shown(memory, off, len) {
+            self.note(OBJECT, addr, n, handle, usage);
+        }
+    }
+
+    fn object_gone(&self, handle: u64) {
+        let gone = self.objects.lock().unwrap_or_else(|e| e.into_inner()).live.remove(&handle);
+        if let Some(obj) = gone.filter(|o| o.memory != 0) {
+            for (addr, n) in self.shown(obj.memory, obj.off, obj.len) {
+                self.note(OBJECT_GONE, addr, n, handle, obj.usage);
+            }
+        }
+    }
+
+    /// A command recorded writes image `image` (`how`: the label's numbers).
+    fn image_written(&self, image: u64, how: u64) {
+        let ns = self.start.elapsed().as_nanos() as u64;
+        let obj = {
+            let mut o = self.objects.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(obj) = o.live.get_mut(&image) else { return };
+            obj.wrote = (ns, how);
+            *obj
+        };
+        if obj.memory != 0 {
+            for (addr, n) in self.shown(obj.memory, obj.off, obj.len) {
+                self.note(OBJECT_WRITE, addr, n, image, how);
+            }
+        }
+    }
+
+    /// For the crash note of title address `at`: the objects bound now on the memory it shows
+    /// (its 64 KiB page), each with whether it was bound there before the address was.
+    fn objects_at(&self, at: u64) -> String {
+        let Ok(t) = self.binds.try_lock() else { return String::new() };
+        let Some((a, &(len, m, off, bound_ns))) = t.by_addr.range(..=at).next_back().filter(|(a, v)| at < **a + v.0) else { return String::new() };
+        let page = at & !((1 << PAGE_SHIFT) - 1);
+        let (from, to) = (off + page.max(*a) - a, off + (page + (1 << PAGE_SHIFT)).min(a + len) - a);
+        drop(t);
+        let Ok(o) = self.objects.try_lock() else { return "; objects: their table is locked".into() };
+        let mut out = String::new();
+        for (h, obj) in o.live.iter().filter(|(_, obj)| obj.memory == m && obj.off < to && from < obj.off + obj.len) {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let kind = if obj.usage & BUFFER_BIT != 0 { "buffer" } else { "image" };
+            let before = if obj.ns < bound_ns { " BOUND THERE BEFORE THIS ADDRESS WAS" } else { "" };
+            let wrote = if obj.wrote.0 != 0 { format!(", last write command {:.3} ms (kind {})", ms(obj.wrote.0), obj.wrote.1) } else { String::new() };
+            out += &format!("; on the memory of {at:#x} (bound {:.3} ms): {kind} {h:#x} usage {:#x} at memory +{:#x}+{:#x} since {:.3} ms{before}{wrote}", ms(bound_ns), obj.usage & !BUFFER_BIT, obj.off, obj.len, ms(obj.ns));
+        }
+        out
+    }
+
     /// Every title address the table of binds says shows the bytes at `at` (with `at`).
     fn aliases(&self, at: u64) -> Vec<u64> {
         let mut out = vec![at];
         let Ok(t) = self.binds.try_lock() else { return out };
-        if let Some((a, &(len, m, off))) = t.by_addr.range(..=at).next_back().filter(|(a, v)| at < **a + v.0) {
+        if let Some((a, &(len, m, off, _))) = t.by_addr.range(..=at).next_back().filter(|(a, v)| at < **a + v.0) {
             let moff = off + (at - a);
             out.extend(t.by_mem.get(&m).into_iter().flatten().filter(|e| e.0 <= moff && moff < e.0 + e.1).map(|e| e.2 + (moff - e.0)));
         }
@@ -255,6 +374,7 @@ impl State {
             for r in s.over(1, a, 2, |r| r.kind == STORE_VIEW) {
                 out += &format!("; a program could store at {a:#x} through [{}]", line(&r));
             }
+            out += &s.objects_at(a);
         }
         if !out.contains("; ") {
             out += "; no write of ours on these pages, no view to store through over them";
@@ -324,6 +444,20 @@ fn dump(s: &State) {
         // (Each ring reaches the file before the next is begun.)
         let _ = f.flush();
     }
+    // The objects bound now on memory a title window shows.
+    if let Ok(o) = s.objects.try_lock() {
+        let _ = writeln!(f, "# objects bound on memory the title windows show: handle, usage, memory+offset+length, bound at, last write command, title addresses");
+        for (h, obj) in o.live.iter().filter(|(_, obj)| obj.memory != 0) {
+            let shown = s.shown(obj.memory, obj.off, obj.len);
+            if shown.is_empty() {
+                continue;
+            }
+            let at: Vec<String> = shown.iter().map(|(a, n)| format!("{a:#x}+{n:#x}")).collect();
+            let _ = writeln!(f, "{} {h:#x} usage {:#x} {:#x}+{:#x}+{:#x} bound {:.3} ms wrote {:.3} ms kind {} at {}", if obj.usage & BUFFER_BIT != 0 { "buffer" } else { "image" }, obj.usage & !BUFFER_BIT, obj.memory, obj.off, obj.len, obj.ns as f64 / 1e6, obj.wrote.0 as f64 / 1e6, obj.wrote.1, at.join(" "));
+        }
+        let _ = writeln!(f, "# end of objects");
+        let _ = f.flush();
+    }
 }
 
 /// The device with the functions that write buffers, and the sparse binds, wrapped: each call
@@ -335,7 +469,23 @@ pub fn hook(device: ash::Device) -> ash::Device {
         eprintln!("umem: write ring: a second device is not wrapped");
         return device;
     }
+    let _ = s.device.set(device.handle());
     let (mut f0, mut f3) = (device.fp_v1_0().clone(), device.fp_v1_3().clone());
+    f0.create_image = h_create_image;
+    f0.destroy_image = h_destroy_image;
+    f0.bind_image_memory = h_bind_image_memory;
+    f0.create_buffer = h_create_buffer;
+    f0.destroy_buffer = h_destroy_buffer;
+    f0.bind_buffer_memory = h_bind_buffer_memory;
+    f0.create_image_view = h_create_image_view;
+    f0.destroy_image_view = h_destroy_image_view;
+    f0.cmd_copy_buffer_to_image = h_copy_buffer_to_image;
+    f0.cmd_copy_image = h_copy_image;
+    f0.cmd_clear_color_image = h_clear_color_image;
+    f0.cmd_clear_depth_stencil_image = h_clear_depth_stencil_image;
+    f0.cmd_blit_image = h_blit_image;
+    f0.cmd_resolve_image = h_resolve_image;
+    f3.cmd_begin_rendering = h_begin_rendering;
     f0.cmd_copy_buffer = h_copy_buffer;
     f0.cmd_fill_buffer = h_fill_buffer;
     f0.cmd_update_buffer = h_update_buffer;
@@ -414,6 +564,135 @@ unsafe extern "system" fn h_copy_query_pool_results(cb: vk::CommandBuffer, pool:
     unsafe { (orig().0.cmd_copy_query_pool_results)(cb, pool, first, count, dst, offset, stride, flags) }
 }
 
+unsafe extern "system" fn h_create_image(device: vk::Device, info: *const vk::ImageCreateInfo<'_>, alloc: *const vk::AllocationCallbacks<'_>, image: *mut vk::Image) -> vk::Result {
+    let r = unsafe { (orig().0.create_image)(device, info, alloc, image) };
+    if r == vk::Result::SUCCESS {
+        if let (Some(s), Some(i)) = (state(), unsafe { info.as_ref() }) {
+            s.object_made(unsafe { *image }.as_raw(), u64::from(i.usage.as_raw()));
+        }
+    }
+    r
+}
+
+unsafe extern "system" fn h_destroy_image(device: vk::Device, image: vk::Image, alloc: *const vk::AllocationCallbacks<'_>) {
+    if let Some(s) = state() {
+        s.object_gone(image.as_raw());
+    }
+    unsafe { (orig().0.destroy_image)(device, image, alloc) }
+}
+
+unsafe extern "system" fn h_bind_image_memory(device: vk::Device, image: vk::Image, memory: vk::DeviceMemory, offset: vk::DeviceSize) -> vk::Result {
+    if let Some(s) = state() {
+        let mut req = vk::MemoryRequirements::default();
+        unsafe { (orig().0.get_image_memory_requirements)(device, image, &mut req) };
+        s.object_bound(image.as_raw(), memory.as_raw(), offset, req.size);
+    }
+    unsafe { (orig().0.bind_image_memory)(device, image, memory, offset) }
+}
+
+unsafe extern "system" fn h_create_buffer(device: vk::Device, info: *const vk::BufferCreateInfo<'_>, alloc: *const vk::AllocationCallbacks<'_>, buffer: *mut vk::Buffer) -> vk::Result {
+    let r = unsafe { (orig().0.create_buffer)(device, info, alloc, buffer) };
+    if r == vk::Result::SUCCESS {
+        // (A sparse buffer is a window or binds by `queue_bind_sparse`: not an object on memory.)
+        if let (Some(s), Some(i)) = (state(), unsafe { info.as_ref() }) {
+            if !i.flags.contains(vk::BufferCreateFlags::SPARSE_BINDING) {
+                let mut o = s.objects.lock().unwrap_or_else(|e| e.into_inner());
+                o.live.insert(unsafe { *buffer }.as_raw(), Object { usage: u64::from(i.usage.as_raw()) | BUFFER_BIT, len: i.size, ..Object::default() });
+            }
+        }
+    }
+    r
+}
+
+unsafe extern "system" fn h_destroy_buffer(device: vk::Device, buffer: vk::Buffer, alloc: *const vk::AllocationCallbacks<'_>) {
+    if let Some(s) = state() {
+        s.object_gone(buffer.as_raw());
+    }
+    unsafe { (orig().0.destroy_buffer)(device, buffer, alloc) }
+}
+
+unsafe extern "system" fn h_bind_buffer_memory(device: vk::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, offset: vk::DeviceSize) -> vk::Result {
+    if let Some(s) = state() {
+        let len = s.objects.lock().unwrap_or_else(|e| e.into_inner()).live.get(&buffer.as_raw()).map_or(0, |o| o.len);
+        s.object_bound(buffer.as_raw(), memory.as_raw(), offset, len.max(1));
+    }
+    unsafe { (orig().0.bind_buffer_memory)(device, buffer, memory, offset) }
+}
+
+unsafe extern "system" fn h_create_image_view(device: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, alloc: *const vk::AllocationCallbacks<'_>, view: *mut vk::ImageView) -> vk::Result {
+    let r = unsafe { (orig().0.create_image_view)(device, info, alloc, view) };
+    if r == vk::Result::SUCCESS {
+        if let (Some(s), Some(i)) = (state(), unsafe { info.as_ref() }) {
+            s.objects.lock().unwrap_or_else(|e| e.into_inner()).views.insert(unsafe { *view }.as_raw(), i.image.as_raw());
+        }
+    }
+    r
+}
+
+unsafe extern "system" fn h_destroy_image_view(device: vk::Device, view: vk::ImageView, alloc: *const vk::AllocationCallbacks<'_>) {
+    if let Some(s) = state() {
+        s.objects.lock().unwrap_or_else(|e| e.into_inner()).views.remove(&view.as_raw());
+    }
+    unsafe { (orig().0.destroy_image_view)(device, view, alloc) }
+}
+
+unsafe extern "system" fn h_begin_rendering(cb: vk::CommandBuffer, info: *const vk::RenderingInfo<'_>) {
+    if let (Some(s), Some(i)) = (state(), unsafe { info.as_ref() }) {
+        let mut views: Vec<u64> = unsafe { slice(i.p_color_attachments, i.color_attachment_count) }.iter().map(|a| a.image_view.as_raw()).collect();
+        views.extend([i.p_depth_attachment, i.p_stencil_attachment].iter().filter_map(|p| unsafe { p.as_ref() }).map(|a| a.image_view.as_raw()));
+        let images: Vec<u64> = {
+            let o = s.objects.lock().unwrap_or_else(|e| e.into_inner());
+            views.iter().filter_map(|v| o.views.get(v).copied()).collect()
+        };
+        for image in images {
+            s.image_written(image, 1);
+        }
+    }
+    unsafe { (orig().1.cmd_begin_rendering)(cb, info) }
+}
+
+unsafe extern "system" fn h_copy_buffer_to_image(cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Image, layout: vk::ImageLayout, n: u32, regions: *const vk::BufferImageCopy) {
+    if let Some(s) = state() {
+        s.image_written(dst.as_raw(), 3);
+    }
+    unsafe { (orig().0.cmd_copy_buffer_to_image)(cb, src, dst, layout, n, regions) }
+}
+
+unsafe extern "system" fn h_copy_image(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::ImageCopy) {
+    if let Some(s) = state() {
+        s.image_written(dst.as_raw(), 3);
+    }
+    unsafe { (orig().0.cmd_copy_image)(cb, src, sl, dst, dl, n, regions) }
+}
+
+unsafe extern "system" fn h_clear_color_image(cb: vk::CommandBuffer, image: vk::Image, layout: vk::ImageLayout, color: *const vk::ClearColorValue, n: u32, ranges: *const vk::ImageSubresourceRange) {
+    if let Some(s) = state() {
+        s.image_written(image.as_raw(), 2);
+    }
+    unsafe { (orig().0.cmd_clear_color_image)(cb, image, layout, color, n, ranges) }
+}
+
+unsafe extern "system" fn h_clear_depth_stencil_image(cb: vk::CommandBuffer, image: vk::Image, layout: vk::ImageLayout, value: *const vk::ClearDepthStencilValue, n: u32, ranges: *const vk::ImageSubresourceRange) {
+    if let Some(s) = state() {
+        s.image_written(image.as_raw(), 2);
+    }
+    unsafe { (orig().0.cmd_clear_depth_stencil_image)(cb, image, layout, value, n, ranges) }
+}
+
+unsafe extern "system" fn h_blit_image(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::ImageBlit, filter: vk::Filter) {
+    if let Some(s) = state() {
+        s.image_written(dst.as_raw(), 4);
+    }
+    unsafe { (orig().0.cmd_blit_image)(cb, src, sl, dst, dl, n, regions, filter) }
+}
+
+unsafe extern "system" fn h_resolve_image(cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::ImageResolve) {
+    if let Some(s) = state() {
+        s.image_written(dst.as_raw(), 5);
+    }
+    unsafe { (orig().0.cmd_resolve_image)(cb, src, sl, dst, dl, n, regions) }
+}
+
 unsafe extern "system" fn h_queue_bind_sparse(queue: vk::Queue, n: u32, infos: *const vk::BindSparseInfo<'_>, fence: vk::Fence) -> vk::Result {
     if let Some(s) = state() {
         for info in unsafe { slice(infos, n) } {
@@ -421,6 +700,14 @@ unsafe extern "system" fn h_queue_bind_sparse(queue: vk::Queue, n: u32, infos: *
                 let Some(base) = base_of(s, bb.buffer) else { continue };
                 for b in unsafe { slice(bb.p_binds, bb.bind_count) } {
                     s.bind(base + b.resource_offset, b.size, b.memory.as_raw(), b.memory_offset);
+                }
+            }
+            // (An image bound sparsely: an object on that memory, as one bound whole.)
+            for ib in unsafe { slice(info.p_image_opaque_binds, info.image_opaque_bind_count) } {
+                for b in unsafe { slice(ib.p_binds, ib.bind_count) } {
+                    if b.memory != vk::DeviceMemory::null() {
+                        s.object_bound(ib.image.as_raw(), b.memory.as_raw(), b.memory_offset, b.size);
+                    }
                 }
             }
         }
@@ -451,6 +738,16 @@ mod tests {
         s.bind(0x9_8000_0000, 0x3_0000, 0xbeef, 0);
         s.note(COPY, 0x8_0002_0000, 0x40, 0xb1, 0);
         s.note(STORE_VIEW, 0x8_0002_0000, 0x1000, 77, 0);
+        // An image bound on that memory before a title address is bound to it again, and a
+        // command that writes it: the address's note names it, with its age.
+        s.object_made(0x1111, 0x10);
+        s.object_bound(0x1111, 0xdead, 0x2_0000, 0x1_0000);
+        s.image_written(0x1111, 1);
+        s.bind(0xa_0000_0000, 0x3_0000, 0xdead, 0);
+        s.object_made(0x2222, 0x4);
+        s.object_bound(0x2222, 0xdead, 0x2_8000, 0x100);
+        s.object_gone(0x2222);
+        let reused = s.crash_note(0xa_0002_0040, &[]);
         let old = s.crash_note(0x7_1234_5600, &[]);
         let bound = s.crash_note(0x5_0002_0010, &[]);
         let none = s.crash_note(0x3_0000_0000, &[0x3_1000_0000]);
@@ -458,6 +755,9 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         assert!(old.contains("last on the page of 0x712345600") && old.contains("copy") && !old.contains("over 0x7"), "{old}");
         assert!(bound.contains("0x800020010") && bound.contains("over 0x800020010") && bound.contains("a 0xb1") && bound.contains("could store at 0x800020010"), "{bound}");
+        assert!(reused.contains("image 0x1111") && reused.contains("BOUND THERE BEFORE THIS ADDRESS WAS") && reused.contains("last write command") && !reused.contains("image 0x2222 usage"), "{reused}");
+        assert!(reused.contains("object on this memory destroyed") && reused.contains("command writes the image"), "{reused}");
+        assert!(text.contains("# end of objects") && text.contains("image 0x1111"), "the objects are missing from the dump");
         assert!(!bound.contains("0x980020010"), "an address bound again to other memory is still said to show the bytes: {bound}");
         assert!(text.contains("also bound at title address a") && text.contains("# end of ring 1"), "the alias record or the second ring is missing from the dump");
         assert!(none.contains("no write of ours") && none.contains("0x310000000"), "{none}");
