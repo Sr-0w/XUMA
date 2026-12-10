@@ -166,8 +166,20 @@ fn read_self_plain(addr: u64, out: &mut [u8]) -> bool {
 /// through a pipe, whose write copies from our own address space with the kernel's fault-safe
 /// copy (EFAULT, never a signal) and, unlike `process_vm_readv`, works on umem's PFN mappings. For
 /// small reads only: from VRAM it is slow per byte, which does not matter for 8.
+///
+/// umem's own host view of the memory is read first: a plain copy under umem's state lock.
+/// `ReadProcessMemory` on this process takes the kernel's address-space lock, the one the title's
+/// mapping calls and the watch guards' protection changes hold: vk389 (ETW, WPR CPU profile) had
+/// the renderer 26.4 s in WrPushLock waits under this read (`Live::value_met`, at each wait and
+/// signal), the bulk of Execute's and Signal's time off the CPU. The kernel read stays for
+/// addresses umem does not map.
 pub fn peek_small(addr: u64, out: &mut [u8]) -> bool {
-    measured(&PEEK_SMALL, || peek_small_inner(addr, out) || peek_backing(addr, out))
+    measured(&PEEK_SMALL, || peek_host_view(addr, out) || peek_small_inner(addr, out) || peek_backing(addr, out))
+}
+
+/// [`peek_small`]'s first try: umem's host view of `addr`'s memory, when it has one.
+fn peek_host_view(addr: u64, out: &mut [u8]) -> bool {
+    addr != 0 && UMEM.get().is_some_and(|m| m.read_backing(addr as usize, out).is_ok())
 }
 
 /// Reads through umem's backing ([`peek_small`] after the plain read failed): a GPU-only view (umem

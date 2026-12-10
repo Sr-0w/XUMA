@@ -1721,6 +1721,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let source = if bc != 0 && options & ZLIB != 0 {
             let packed = Scratch::sized(&mut scratch.packed, request.intermediate_size as usize);
             let n = timed(Stage::Decode, || inflate(source, packed)).map_err(|hr| fail(hr, "zlib"))?;
+            stream_dump("z", source, &packed[..n]);
             &packed[..n]
         } else {
             source
@@ -1736,6 +1737,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                     .map_err(|e| fail(INVALID_DATA, &e.to_string())),
                 None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
             })?;
+            if tables.is_some() {
+                stream_dump(&format!("bc{bc}"), source, &plain[..n]);
+            } else {
+                stream_dump("z", source, &plain[..n]);
+            }
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
             if n < size {
                 crate::loud::fail("dstorage: a request wrote fewer bytes than its destination", || {
@@ -3706,3 +3712,21 @@ pub(crate) mod kept {
     }
 }
 #[cfg(test)] mod contract_tests;
+
+/// `XUMA_BCPACK_DUMP=<dir>` (diagnostic, decoder benchmarks): every 16th decode's input and
+/// output (BCPack `bc<k>`, zlib `z`), up to 2,000 pairs in all, as `<n>-<kind>.in` /
+/// `.out` in `<dir>`, for boxon-formats' `bcpack_bench` (throughput, bit-exactness of a faster
+/// decoder). The files are the title's data: a local directory, never the repository.
+fn stream_dump(kind: &str, input: &[u8], output: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("XUMA_BCPACK_DUMP").map(std::path::PathBuf::from).filter(|d| std::fs::create_dir_all(d).is_ok())) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n % 16 != 0 || n / 16 >= 2000 {
+        return;
+    }
+    let base = dir.join(format!("{:05}-{kind}", n / 16));
+    let _ = std::fs::write(base.with_extension("in"), input);
+    let _ = std::fs::write(base.with_extension("out"), output);
+}
