@@ -155,11 +155,17 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             }
         }
         self.epoch_clamps.clear();
+        // The prologue runs between the work recorded before it (earlier command buffers) and the
+        // epoch's body: its barrier also orders the attachment writes made before it ahead of
+        // the body's, so the body's first draw on an attachment written before needs no barrier
+        // of its own (`execute_indirect` empties the attachment set when it opens a prologue).
+        // vk366/vk367: 1.33 M attachment barriers, one per prologue that ended a pass.
+        let att = crate::sync::attachment_scope();
         let b = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | att.0)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE | att.1)
+            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT | att.0)
+            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ | att.2);
         self.out.cbs[pro_idx].mem_barrier2(b);
         self.out.sync.barriers += 1;
     }

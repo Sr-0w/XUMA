@@ -733,6 +733,16 @@ mod tests {
     }
 }
 
+/// The stages and accesses of attachment writes and of the next draw's attachment accesses (the
+/// clamp prologue's barrier, live/execworker.rs `close_clamps`): (stages, source writes,
+/// destination reads and writes). Clears count: they are transfers or attachment writes.
+pub(crate) fn attachment_scope() -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::AccessFlags2) {
+    let st = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags2::ALL_TRANSFER;
+    let src = vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE;
+    let dst = vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::TRANSFER_READ;
+    (st, src, dst)
+}
+
 /// Why an attachment barrier was needed (diagnostics; GPU overlap work, 2026-12-10): a draw on an
 /// attachment written since the last barrier whose pass is not the open one, by what came between
 /// it and the draw that wrote the attachment: another pass open (its targets changed and came
