@@ -377,6 +377,28 @@ thread_local! {
     /// close). Within one list vkback replays the calls in this order, so a repeat changes
     /// nothing there.
     static SENT: std::cell::RefCell<(u64, FastMap<u64, [u32; 3]>)> = std::cell::RefCell::new((0, FastMap::default()));
+    /// Bumped at every slot read this thread sends (and when its dedupe starts another list):
+    /// unchanged between two draws, nothing changed what [`SENT`] holds ([`draw_unchanged`]).
+    static SENT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Draws whose slot reads were all left out at once ([`draw_unchanged`]), and their reads.
+pub(crate) static DRAWS_LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The state a draw's slot reads may be left out against (`draw::State::bind`): the list this
+/// thread records and the number of reads it has sent, when the slot-read dedupe is on and no
+/// mode wants every read (`BOXON_VKBACK_DEDUPE=check`, `XUMA_C9_EVIDENCE`). Two draws of one
+/// list with the same reads (handles and words), all of them dedupable, and the same number
+/// between them: every read of the second is a repeat the dedupe drops one by one.
+pub(crate) fn draw_unchanged() -> Option<(u64, u64)> {
+    if dedupe_mode() == 2 || c9_on() {
+        return None;
+    }
+    let list = OPEN.with(|o| {
+        let o = o.borrow();
+        (o.depth > 0).then(|| o.calls.first().map_or(0, |c| c.1))
+    })?;
+    Some((list, SENT_SEQ.with(std::cell::Cell::get)))
 }
 
 /// `BOXON_VKBACK_DEDUPE=check`: the left-out reads are sent marked (bit 63 of the address) for
@@ -755,6 +777,7 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
                 if m.0 != list {
                     m.0 = list;
                     m.1.clear();
+                    SENT_SEQ.with(|c| c.set(c.get() + 1));
                 }
                 let is_view = words[0] == crate::descriptor::VIEW_TAG;
                 let key = if is_view { words } else { NON_VIEW_SENT };
@@ -768,6 +791,9 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
                 }
                 false
             });
+            if !repeat {
+                SENT_SEQ.with(|c| c.set(c.get() + 1));
+            }
             if repeat {
                 DEDUPED_READS.fetch_add(1, Relaxed);
                 if dedupe_mode() == 2 {
@@ -791,6 +817,7 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     if held {
         return;
     }
+    SENT_SEQ.with(|c| c.set(c.get() + 1));
     // Slots read outside a list call (made by index: creations, the heaps' resync before a
     // submission) go with the next Execute, the latest words of each.
     // A thread that gathers its own (`loose_together`) keeps them until its work is done.
