@@ -665,6 +665,11 @@ impl TexWatch {
         if self.outbox.is_empty() {
             return;
         }
+        // A/B (page states study): no guard at all.
+        if guards_mode() != GuardsMode::On {
+            self.outbox.clear();
+            return;
+        }
         let Some(arm) = ARM_NOW.get() else {
             umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()).append(&mut self.outbox);
             return;
@@ -675,6 +680,27 @@ impl TexWatch {
         let flat: Vec<u64> = all.iter().flat_map(|&(a, n)| [a, n]).collect();
         arm(flat.as_ptr(), all.len());
     }
+}
+
+/// `XUMA_GUARDS` (A/B, page states study, lead 2026-12-10): `off` asks for no guard at all, so no
+/// fault, no protection change and no fill from a guard (the raw ceiling; copies may be stale);
+/// `refresh` asks for none either and fills every copy a slot shows before each refresh's lists
+/// (`refresh.rs`): the gain without exceptions, at the cost of the fills. Unset or anything else:
+/// the guards (the reference).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuardsMode {
+    On,
+    Off,
+    Refresh,
+}
+
+pub fn guards_mode() -> GuardsMode {
+    static M: std::sync::OnceLock<GuardsMode> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("XUMA_GUARDS").as_deref().map(str::trim) {
+        Ok("off") => GuardsMode::Off,
+        Ok("refresh") => GuardsMode::Refresh,
+        _ => GuardsMode::On,
+    })
 }
 
 /// Parses a `WRITTEN` event's payload: (address u64, length u64) pairs, each a range in which the

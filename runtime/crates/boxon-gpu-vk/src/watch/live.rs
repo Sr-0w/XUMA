@@ -797,6 +797,47 @@ pub(crate) extern "C" fn live_arm_now(pairs: *const u64, n: usize) {
     live_guard(&ranges);
 }
 
+/// `XUMA_WRITTEN_LOG=<file>` (diagnostic, page states): one line a batch, the blocks of vkback's
+/// copies told written in it, by their physical page (the ledger's number, the same through every
+/// alias) with `g` when the page is marked GPU-written (`umem::pagesync`) and its view count:
+/// `<batch> <us> <number>[g]/<views> ...`. Read offline (scratch `pagestate.py`) to simulate
+/// watched / CPU-active / GPU-owned states: the faults a CPU-active state removes and the fills
+/// it adds.
+fn written_log(merged: &[(usize, usize, u16)], blocks: &std::collections::BTreeMap<usize, u32>) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<Mutex<(std::io::BufWriter<std::fs::File>, u64, std::time::Instant)>>> = OnceLock::new();
+    let Some(m) = LOG
+        .get_or_init(|| {
+            let path = std::env::var("XUMA_WRITTEN_LOG").ok().filter(|p| !p.is_empty())?;
+            let f = std::fs::File::create(path).ok()?;
+            Some(Mutex::new((std::io::BufWriter::new(f), 0, std::time::Instant::now())))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let mut line = String::new();
+    {
+        let ledger = umem::ledger::lock();
+        let mut seen = std::collections::BTreeSet::new();
+        for &(s, e, _) in merged {
+            for b in s / BLOCK..e.div_ceil(BLOCK) {
+                if !blocks.contains_key(&b) || !seen.insert(b) {
+                    continue;
+                }
+                let st = ledger.sync_state((b * BLOCK) as u64);
+                let _ = write!(line, " {}{}/{}", st.number, if st.written { "g" } else { "" }, st.views);
+            }
+        }
+    }
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 += 1;
+    let (n, us) = (g.1, g.2.elapsed().as_micros());
+    let _ = writeln!(g.0, "{n} {us}{line}");
+}
+
 /// Diagnostics: how the blocks guarded again spread (every 5 s, then reset): distinct blocks,
 /// guardings in all, and the hottest blocks with their counts. A block guarded again at nearly
 /// every batch is written between nearly every two: its guard tells nothing new each time and
@@ -928,6 +969,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;
     }
+    written_log(&merged, &l.blocks);
     merged
 }
 

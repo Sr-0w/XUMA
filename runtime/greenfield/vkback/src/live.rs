@@ -751,6 +751,7 @@ impl Live {
                 }
                 // Textures whose memory was written since: filled again ahead of these lists.
                 if !drop {
+                    self.be.refresh_all_shown();
                     self.be.refresh_dirty();
                     // Contract C8.4 (never silent): no copy a slot shows is behind a reported write.
                     self.be.derived_check_stale_uses(None);

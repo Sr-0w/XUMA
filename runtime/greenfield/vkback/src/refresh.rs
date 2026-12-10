@@ -142,6 +142,19 @@ impl VulkanBackend {
         self.pf_cpu("cpu: tex: refresh dirty", c0);
     }
 
+    /// A/B `XUMA_GUARDS=refresh` (texwatch.rs `guards_mode`): with no guard, every watched copy a
+    /// slot shows is due and forced (outside the budget), at each Execute before its lists.
+    pub(crate) fn refresh_all_shown(&mut self) {
+        if crate::texwatch::guards_mode() != crate::texwatch::GuardsMode::Refresh {
+            return;
+        }
+        let shown: Vec<u64> = self.naming.keys().copied().filter(|&id| self.texw.watched(id)).collect();
+        for id in shown {
+            self.texw.dirty.insert(id);
+            self.texw.forced.insert(id);
+        }
+    }
+
     fn refresh_dirty_inner(&mut self, byte_limit: u64, limit_us: u64) {
         self.texw.refresh_begin_frame(self.frame_no);
         // The refused refills whose next try is due (`backoff`) are dirty again.

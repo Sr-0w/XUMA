@@ -1875,15 +1875,7 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let tried = RETRIES[0].load(std::sync::atomic::Ordering::Relaxed);
-    if tried != 0 {
-        static SAID_TRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if tried >= 2 * SAID_TRIED.load(std::sync::atomic::Ordering::Relaxed) {
-            SAID_TRIED.store(tried, std::sync::atomic::Ordering::Relaxed);
-            let again = RETRIES[1].load(std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(tried, again, "write faults on blocks the guards no longer hold: tried again with no query, faulted again");
-        }
-    }
+    retry::report();
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
@@ -2061,6 +2053,8 @@ fn live_serial() -> std::sync::MutexGuard<'static, ()> {
     LIVE_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod retry;
+use retry::writable;
 mod umemranges;
 pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
@@ -2136,18 +2130,8 @@ pub(crate) fn install() {
             c8trace::note(c8trace::Path::Beside, at, rip, state, synced);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        // A block our guards no longer hold was most often opened by another thread since this
-        // one faulted: the store is tried again first, with no question to Windows. Only the same
-        // thread faulting at the same address again takes the full path below (`writable`: a
-        // VirtualQuery, which takes the address-space lock and walks the region). vk389 (ETW, CPU
-        // samples): 127 s of the title threads' time in that query, under this handler.
-        if ours.is_none() && !PROTECTED.any(block, block + 1) && retry_first(at) {
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        // Faulted again: a block vkback guards (`live`) that the guards no longer hold is
-        // reopened from what we know of it, before any query (vk391: a tenth of the retried
-        // faults came back, each then paying up to three queries before this reopen).
-        if !PROTECTED.any(block, block + 1) && live_reopen(at, ours.is_some()) {
+        // Before Windows is asked (`retry::before_query`).
+        if !PROTECTED.any(block, block + 1) && retry::before_query(at, ours.is_some()) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -2189,40 +2173,6 @@ pub(crate) fn install() {
     });
 }
 
-thread_local! {
-    /// The address of this thread's last write fault that was only tried again ([`retry_first`]).
-    static RETRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Retries counted ([`retry_first`]): tried again, and faulted again at the same address.
-pub(crate) static RETRIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// Whether a write fault at `at` on a block the guards do not hold is only tried again: true the
-/// first time; false when this thread's previous fault was at `at` and was tried again already
-/// (that store fails for a cause the guards know nothing of: the full path asks Windows).
-fn retry_first(at: usize) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let again = RETRIED.with(|r| r.replace(at)) == at;
-    if again {
-        RETRIED.with(|r| r.set(0));
-        RETRIES[1].fetch_add(1, Relaxed);
-        return false;
-    }
-    RETRIES[0].fetch_add(1, Relaxed);
-    true
-}
-
-/// Whether `at` is committed read-write memory now.
-fn writable(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
-    };
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
-}
 
 #[cfg(test)]
 mod parts_tests {
