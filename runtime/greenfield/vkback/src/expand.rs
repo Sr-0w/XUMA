@@ -322,6 +322,19 @@ impl VulkanBackend {
         (words, self.view_addr.get_shared(addr))
     }
 
+    /// For the study of the driver's buffer descriptors on this device: the storage-buffer
+    /// descriptor of each (address, range), as hex.
+    #[doc(hidden)]
+    pub fn bufdesc_diag(&self, cases: &[(u64, u64)]) -> Vec<String> {
+        let bias = self.tm.as_ref().map_or(0, |t| t.m.device_bias());
+        let mut out = vec![format!("bias {bias:#x}")];
+        for &(a, r) in cases {
+            let d = crate::slotstore::bufdesc::driver_desc(&self.dbx, ash::vk::DescriptorType::STORAGE_BUFFER, self.dsz[4] as usize, a, r);
+            out.push(format!("{a:#x}+{r:#x}: {}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        }
+        out
+    }
+
     /// A record kept the renderer's write for cause `why` (`CPU_*`), found by the caller.
     pub fn xp_to_cpu(&mut self, why: usize) {
         self.xp.cpu[why] += 1;

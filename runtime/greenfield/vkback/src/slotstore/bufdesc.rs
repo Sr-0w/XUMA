@@ -103,14 +103,17 @@ impl Templates {
         for ty in TYPES {
             let base = driver_desc(dbx, ty, size, A0, R0);
             let xor = |a: Vec<u8>| a.iter().zip(&base).map(|(x, y)| x ^ y).collect::<Vec<u8>>();
-            let addr = ADDR_BITS.map(|b| xor(driver_desc(dbx, ty, size, A0 | 1 << b, R0))).collect();
-            let size_m = SIZE_BITS.map(|b| xor(driver_desc(dbx, ty, size, A0, R0 | 1 << b))).collect();
+            // (Each bit flipped, also those the base has set: a mask is what the bit's change changes.)
+            let addr = ADDR_BITS.map(|b| xor(driver_desc(dbx, ty, size, A0 ^ 1 << b, R0))).collect();
+            let size_m = SIZE_BITS.map(|b| xor(driver_desc(dbx, ty, size, A0, R0 ^ 1 << b))).collect();
             let t = Template { base, addr, size: size_m };
             for _ in 0..samples {
                 let a = (next() & ((1u64 << ADDR_BITS.end) - 1) & !((1 << ADDR_BITS.start) - 1)).max(1 << 8);
                 let r = ((next() as u32 as u64) & ((1u64 << SIZE_BITS.end) - 1) & !((1 << SIZE_BITS.start) - 1)).max(4);
-                if t.build(a, r) != driver_desc(dbx, ty, size, a, r) {
-                    return Err(format!("{ty:?}: the template model differs from the driver at address {a:#x} size {r:#x}"));
+                let (model, driver) = (t.build(a, r), driver_desc(dbx, ty, size, a, r));
+                if model != driver {
+                    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                    return Err(format!("{ty:?}: the template model differs from the driver at address {a:#x} size {r:#x}: model {} driver {}", hex(&model), hex(&driver)));
                 }
             }
             types.push(t);

@@ -2469,7 +2469,11 @@ fn b2_every_category_of_view_is_in_a_row_what_the_slot_write_stores() {
         let (row, _) = be.slot_contract(vkback::VIEWS_AT + e, 0);
         let (slot, address) = be.slot_contract(a, (heap + a as usize * 32) as u64);
         let (_, expanded) = be.slot_contract(b, (heap + b as usize * 32) as u64);
-        if row != slot && c.buffers == 0 {
+        // (A buffer view the card built from one record at the renderer's slot, step C: the
+        // store holds no descriptor of it to compare; its bytes are checked against the
+        // driver's by the store's own test.)
+        let on_card = c.buffers > 0 && slot[..slot.len() - 3].iter().all(|w| *w == 0);
+        if row != slot && !on_card {
             let at = row.iter().zip(&slot).position(|(x, y)| x != y);
             wrong.push(format!("{name}: the row's words are not the slot write's (first at word {at:?})"));
         }
@@ -2489,6 +2493,41 @@ fn b2_every_category_of_view_is_in_a_row_what_the_slot_write_stores() {
     }
     assert_eq!(probe, (ta, PROBE_RAN), "the expanded texture slot does not show its texture");
     assert_eq!((c.checked, c.mismatch, c.not_ready), (rows.len() as u64, 0, 0), "every expansion compared on the card with its row: {c:?}");
+}
+
+#[test]
+#[ignore = "study: prints the driver's buffer descriptors on umem's device"]
+fn b2_study_buffer_descriptors() {
+    let mut r = expand_rig();
+    let s = slot_scene(&mut r, [1, 2, 3]);
+    let b = 0x2000_0000_0000u64;
+    let cases = [(b + 0x1000, 0x100), (b + 0x1004, 0x100), (b + 0x2000, 0x100), (b + 0x1000, 0x104), (b + 0x1000, 0x1cf9abe0), (b + (1 << 30), 0x100), (b + (1 << 34), 0x100), (b + (1 << 36) + 0x1000, 0x100), (0x280beaa8e3e4, 0x1cf9abe0), (0x280beaa8e3e4, 0x100), (0x80beaa8e3e4, 0x100), (0x80beaa8e3e4, 0x1cf9abe0), (0x1000, 0x100), (s.tex[0] as u64 + b, 0x100)];
+    for l in r.be().bufdesc_diag(&cases) {
+        println!("  {l}");
+    }
+    // The same view many times, and random ones: which words ever differ from the plain form.
+    let same = r.be().bufdesc_diag(&vec![(0x280beaa8e3e4, 0x1cf9abe0); 4000]);
+    let mut kinds = std::collections::BTreeMap::new();
+    for l in &same[1..] {
+        *kinds.entry(l.clone()).or_insert(0u32) += 1;
+    }
+    println!("  the same view 4000 times: {kinds:?}");
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let random: Vec<(u64, u64)> = (0..4000).map(|_| ((next() & 0x7fff_ffff_fffc).max(256), ((next() as u32 as u64) & 0x7fff_fffc).max(4))).collect();
+    let mut tails = std::collections::BTreeMap::new();
+    for (l, &(a, r)) in r.be().bufdesc_diag(&random)[1..].iter().zip(&random) {
+        let hex = l.split(": ").nth(1).unwrap();
+        let plain = format!("{}{}", a.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>(), (r as u32).to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>());
+        *tails.entry((hex[..24] == plain[..24], hex[24..].to_string())).or_insert(0u32) += 1;
+    }
+    println!("  4000 random views: (address and range plain, last word) -> count: {tails:?}");
+    s.end(r);
 }
 
 /// Pass B v2 step C: a constant buffer view its record names whole is built on the card from
