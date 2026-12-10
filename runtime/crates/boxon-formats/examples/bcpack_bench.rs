@@ -10,6 +10,7 @@ fn main() {
     let dir = args.next().expect("usage: bcpack_bench <dir> [rounds]");
     let rounds: u32 = args.next().and_then(|r| r.parse().ok()).unwrap_or(5);
     let tables = Tables::builtin().expect("tables");
+    boxon_formats::bcpack::PHASES_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut pairs = vec![];
     for e in std::fs::read_dir(&dir).expect("dir").flatten() {
         let p = e.path();
@@ -47,6 +48,8 @@ fn main() {
         secs += s;
     }
     println!("all: {} streams, {:.1} MB, {:.1} MB/s; outputs differing from the recorded ones: {wrong}", pairs.len(), bytes as f64 / 1e6, bytes as f64 / 1e6 / secs);
+    let ph = |i: usize| boxon_formats::bcpack::PHASES[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+    println!("time in the lanes (rANS) {:.3} s, in the blocks {:.3} s", ph(0), ph(1));
     if wrong != 0 {
         std::process::exit(1);
     }

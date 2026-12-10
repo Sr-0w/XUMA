@@ -286,6 +286,8 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     RECORDS.with_borrow_mut(|records| {
         records.resize(blocks * stride, 0);
         let mut next = src.iter().copied();
+        let timing = PHASES_ON.load(std::sync::atomic::Ordering::Relaxed);
+        let t0 = timing.then(std::time::Instant::now);
         let res = match bc {
             1 => lanes_const::<12, 1>(tables, &W1, blocks, |_| next.next(), records),
             3 => lanes_const::<12, 2>(tables, &W3, blocks, |_| next.next(), records),
@@ -294,6 +296,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
             6 => lanes_const::<16, 2>(tables, &W6, blocks, |_| next.next(), records),
             _ => lanes_const::<16, 2>(tables, &W7, blocks, |_| next.next(), records),
         };
+        let t1 = timing.then(std::time::Instant::now);
         let out_res = match res {
             Ok(()) => {
                 let recs = records.chunks_exact(stride);
@@ -310,6 +313,10 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
             }
             Err(e) => Err(e),
         };
+        if let (Some(t0), Some(t1)) = (t0, t1) {
+            PHASES[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            PHASES[1].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         if records.capacity() > (16 << 20) {
             records.clear();
             records.shrink_to(0);
@@ -317,6 +324,11 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         out_res
     })
 }
+
+/// Benchmarks: the time [`decode`] spent in the lanes (rANS) and in the blocks, in ns, while
+/// [`PHASES_ON`] is set (`examples/bcpack_bench.rs`).
+pub static PHASES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub static PHASES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Lanes.
 
