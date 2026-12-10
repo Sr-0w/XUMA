@@ -137,7 +137,7 @@ pub struct TexWatch {
     /// Guard requests not yet published ([`TexWatch::publish`]).
     pub outbox: Vec<(u64, u64)>,
     /// `XUMA_TEXSTREAM` (texstream.rs): the requests leave in one call per submission, and a copy
-    /// watched again over the same memory asks for nothing (its guard stays as it is).
+    /// watched again over the same memory asks only for its guard again (no release first).
     pub batched: bool,
     /// Textures shown without what their memory holds now, since when and how ([`Stale`]): the
     /// measure of row 5's garbage while pages arrive (texture-seconds, [`TexWatch::stale_report`]).
@@ -236,11 +236,16 @@ impl TexWatch {
         let (ahead, batch) = (same && self.gpu_ahead.contains(&id), same && self.gpu_wrote_batch.contains(&id));
         self.remove(id);
         if same && self.batched {
-            // The same guard over the same memory: the release `remove` just asked for and a new
-            // request would be one more call's worth of work for nothing (vk309: every texture
-            // whose first fill was put off was watched twice).
+            // The same memory watched again: the release `remove` just asked for goes (vk309: every
+            // texture whose first fill was put off was watched twice), but the guard is asked
+            // again. Guarding again also covers again the other views of its pages, which a
+            // fault or a mapping change may have opened since. Without it, a store through such a
+            // view was found only later, by a fingerprint, out of its order (vk335 under STRICT,
+            // C8 "noted by: other view+unwatched"). It rides the same batched call.
             self.outbox.pop();
-        } else {
+        }
+        // (A request for the same guard still waiting in the batch is that guard: not twice.)
+        if !(self.batched && self.outbox.contains(&title)) {
             self.outbox.push(title);
         }
         self.of.insert(id, title);
