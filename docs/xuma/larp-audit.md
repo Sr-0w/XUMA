@@ -76,6 +76,40 @@ The structural ones, and what they mean here:
 * Skipped pipelines and draws: AMD workarounds, `pipeline_wait` budgets.
 * The title's TAA turned off under FSR, and per-card shader exclusions.
 
+## LarpCity 1.3.1-amd-rc.3 on this PC (2026-12-10)
+
+Build: the latest AMD build of git.larpcity.xyz/larpcity/larp, its SHA-256 checked, run
+unmodified. The newest stable, v1.3.0, has no newer AMD build. Settings: 2560x1440, the title's
+render scale 1/1 (with the upscaler off, the title renders at 2/3 and scales up itself),
+upscaler off, frame generation off, full textures, Series X, the same bench save, borderless
+fullscreen. Frame times by PresentMon; A pressed at the title screen by a scan-code key.
+
+| Segment, no cap | LarpCity | XUMA vk413 |
+|---|---|---|
+| cut scenes before the boat | 40.2 fps average, median 46.7, P95 39 ms, P99 62 ms | 18.6 fps average, median 29.7 (the title's cap of 30), P95 110 ms, P99 169 ms |
+| the boat | 37.7 fps average, median 38.8, P95 31 ms, P99 51 ms | 14.7 fps average, median 17.3, P95 134 ms, P99 196 ms |
+
+* Screenshots at 120, 240, 330 and 420 s follow the same path as XUMA (prison, boat cut scene,
+  packages, the boat in play); the caps are drawn.
+* An earlier reference was stuck at the title screen: discarded.
+* Their first start builds the shader cache: about 35 minutes, about 7 cores busy, 2.5 GB.
+* The ETW capture (larp-etw) came out with context switches only (23 MB): to take again.
+
+**#2811 (black and flickering objects).** A D3D12 driver defect on NVIDIA: pixel programs of
+mesh-shader pipelines get stale user data when the cbuffer row is a constant. The fix adds a
+host-set zero dword to every user-data row on NVIDIA hosts. It does not apply to XUMA (AMD,
+Vulkan, our own translator), and our flicker differs: every colour texture black in one frame,
+with a long frame.
+
+**The difference that matters most** (named on 2026-12-08, measured today). LarpCity never
+mirrors descriptors per draw. Its heaps are in the console's format, and a record copied into a
+draw's table is pointed at a view made once. XUMA mirrors every read slot: vk419 counted 1.647
+billion slot reads a run, record::slot about 19 s of the title's threads (vk409), and about 20 s
+of renderer CPU in slow frames. XUMA's pass B direct mode (BOXON_DIRECT_DESC/SKIP) is the
+equivalent; it was set aside on 2026-12-08 (driver compiles x6.6, about 50x more by-address
+operations). Reconsidered now (lead): a bake and a discovery run in direct mode measure what
+disappears on the CPU, what the shaders' resolution costs on the GPU, and how C9.4 holds.
+
 ## Next
 
 * Measure larp-amd's per-phase GPU time (`LARP_CARD_TIMES`) at the boat, to compare GPU
