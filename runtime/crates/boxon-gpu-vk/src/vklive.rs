@@ -204,8 +204,8 @@ pub(crate) fn frame_presented() {
     );
     let w = |i: usize| crate::fence::WAITS[i].load(Relaxed);
     tracing::info!(
-        "vkback standalone fences: queue signals {} reached {} (pending {}), submits pending {}, done serial {}; blocking waits {} ({} ms total), event waits {}; timestamps written at completion {}; repeated slot reads left out {} (by whole runs {} runs, {} reads), reads of directly read views not sent {}; range study (XUMA_RANGE_STUDY): ranges {} slots {}, left out by range {} ranges {} slots, bytes to copy {} MB; C9 table-slot reads compared at their Execute {}, words changed since the call was recorded {}, unreadable {}",
-        call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed), crate::record::RUNS_LEFT_OUT[0].load(Relaxed), crate::record::RUNS_LEFT_OUT[1].load(Relaxed), crate::draw::READS_NOT_SENT.load(Relaxed),
+        "vkback standalone fences: queue signals {} reached {} (pending {}), submits pending {}, done serial {}; blocking waits {} ({} ms total), event waits {}; timestamps written at completion {}; repeated slot reads left out {} (by whole draws {} draws, {} reads), reads of directly read views not sent {}; range study (XUMA_RANGE_STUDY): ranges {} slots {}, left out by range {} ranges {} slots, bytes to copy {} MB; C9 table-slot reads compared at their Execute {}, words changed since the call was recorded {}, unreadable {}",
+        call.o[0], call.o[1], call.o[4], call.o[2], call.o[3], w(0), w(1) / 1000, w(2), STAMPS.load(Relaxed), crate::record::DEDUPED_READS.load(Relaxed), crate::record::DRAWS_LEFT_OUT[0].load(Relaxed), crate::record::DRAWS_LEFT_OUT[1].load(Relaxed), crate::draw::READS_NOT_SENT.load(Relaxed),
         crate::draw::RANGE_STUDY[0].load(Relaxed), crate::draw::RANGE_STUDY[1].load(Relaxed), crate::draw::RANGE_STUDY[2].load(Relaxed), crate::draw::RANGE_STUDY[3].load(Relaxed), crate::draw::RANGE_STUDY[4].load(Relaxed) >> 20,
         crate::record::C9_SLOTS[0].load(Relaxed), crate::record::C9_SLOTS[1].load(Relaxed), crate::record::C9_SLOTS[2].load(Relaxed)
     );
