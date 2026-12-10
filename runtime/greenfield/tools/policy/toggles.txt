@@ -225,3 +225,4 @@ XUMA_CLAMP_BUFFER_REACH  ab     1 = buffer stores since the shared clamp prologu
 XUMA_RUN_KIND          option   the run's kind shown on the mini HUD (PERF TEST, DISCOVERY...; run.sh sets PERF TEST; STRICT shows by itself; vkback present/menu.rs)
 XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)
 XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above normal (default normal: no measured gain, vk380-vk383; issue #1; vkback prio.rs)
+XUMA_SERIES            option   the run's place in a series shown on the mini HUD, "3/4" (vkback present/menu.rs)

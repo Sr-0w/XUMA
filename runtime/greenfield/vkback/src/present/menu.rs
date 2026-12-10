@@ -16,7 +16,8 @@ pub struct HudStats {
 }
 
 /// The run's kind on one short line under the frame rate (read once): `STRICT` under
-/// `VKB_STRICT`, else `XUMA_RUN_KIND` (DISCOVERY, PERF TEST...); with `XUMA_AB`, the A/B's few
+/// `VKB_STRICT`, else `XUMA_RUN_KIND` (DISCOVERY, PERF TEST...), then `XUMA_SERIES` ("3/4": the run's
+/// place in a series); with `XUMA_AB`, the A/B's few
 /// words (what is tested, and WITH or WITHOUT the change). None when nothing says what the run is.
 fn run_label() -> Option<&'static str> {
     static L: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -25,6 +26,12 @@ fn run_label() -> Option<&'static str> {
         let strict = some(std::env::var("VKB_STRICT")).is_some_and(|v| v != "0");
         let kind = if strict { Some("STRICT".to_string()) } else { some(std::env::var("XUMA_RUN_KIND")).map(|k| k.to_uppercase()) };
         let ab = some(std::env::var("XUMA_AB")).map(|a| format!("A/B {a}"));
+        // Its place in a series ("3/4"), after the kind.
+        let kind = match (kind, some(std::env::var("XUMA_SERIES"))) {
+            (Some(k), Some(n)) => Some(format!("{k} {n}")),
+            (None, Some(n)) => Some(format!("RUN {n}")),
+            (k, None) => k,
+        };
         let mut l = match (kind, ab) {
             (Some(k), Some(a)) => format!("{k} | {a}"),
             (Some(k), None) => k,
