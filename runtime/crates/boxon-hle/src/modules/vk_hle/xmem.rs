@@ -2836,6 +2836,15 @@ pub(crate) fn gpu_only_touched(at: usize, len: usize) -> bool {
 /// window where the address shows a GPU-only pool view ([`gpu_only_space`], nothing mapped for the
 /// CPU), in place elsewhere. False if a GPU-only address shows no page (nothing written there).
 pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
+    // The write ring (`XUMA_WRING`): our CPU's emulated GPU/DMA writes into title memory (stamps
+    // at completion, DirectStorage address destinations) are writers of title bytes too; a crash
+    // note names them as it names the device's (crash G: vk345's page had no device write).
+    if umem::wring::on() {
+        let mut first = [0u8; 8];
+        let n = data.len().min(8);
+        first[..n].copy_from_slice(&data[..n]);
+        umem::wring::note(umem::wring::CPU, at as u64, data.len() as u64, u64::from_le_bytes(first), 0);
+    }
     // C8 step 5: the one pre-write entry first (synchronised by page, guards opened), before the
     // bytes change, whatever the path they take below; published when they are there (the bytes
     // reported to the derived registry: an emulated GPU write is a write like any other, C8.2).
