@@ -1082,9 +1082,11 @@ mod loose_tests {
         assert_eq!(*b.entry(0x7000_0000_0020), (n, [9, 9, 9]), "a page far away keeps its own");
         assert!(!b.for_list(1), "the same list goes on");
         assert!(b.for_list(2));
-        assert_ne!(b.entry(0x1000_0020).0, b.number, "another list sees none of the first's words");
+        let now = b.number;
+        assert_ne!(b.entry(0x1000_0020).0, now, "another list sees none of the first's words");
         assert!(b.for_list(0) && b.for_list(1));
-        assert_ne!(b.entry(0x1000_0020).0, b.number, "the first list again after a reset starts empty");
+        let now = b.number;
+        assert_ne!(b.entry(0x1000_0020).0, now, "the first list again after a reset starts empty");
     }
 
     use super::{coalesce_slot_bytes, latest_by_handle, pack_loose};
