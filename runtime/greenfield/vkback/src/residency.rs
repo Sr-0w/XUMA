@@ -637,9 +637,13 @@ impl VulkanBackend {
                 // (`evacuate`), at most every `EVACUATE_EVERY` presents. Here, after the frame's
                 // last lists, no draw reads the slots it releases: the next Execute reads their
                 // records again before its lists.
+                // The search walks every image (vk333/vk334: ~7 ms a present when it ran at each
+                // present and found no block): each attempt, made or not, waits its turn.
+                let t0 = crate::tick::Tick::now();
                 n = self.evacuate(kind, crate::arena::block() / 2, false);
+                self.pf("tex: reserve: evacuation search at a present", t0);
+                self.reclaimed.evacuate_from = self.frame_no + EVACUATE_EVERY;
                 if n > 0 {
-                    self.reclaimed.evacuate_from = self.frame_no + EVACUATE_EVERY;
                     cands = None;
                 }
             }
