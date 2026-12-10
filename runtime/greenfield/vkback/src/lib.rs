@@ -384,6 +384,10 @@ pub struct VulkanBackend {
     img_blobs: HashMap<(u32, u64), Blob>,
     /// Texture views' translations by view-table entry (`TexEntryHit`), SRV and UAV apart.
     pub(crate) tex_entry_cache: [Vec<Option<crate::imgview::TexEntryHit>>; 2],
+    /// A placed texture view's translation, by texture, kind (SRV/UAV) and view words: as
+    /// `tex_entry_cache` for the views that have no table entry (vk385: 10 us a placed texture
+    /// slot, its translation redone at each write, against 1.5 us for a table entry's).
+    pub(crate) tex_placed_cache: std::collections::HashMap<(u64, bool, [u32; 10]), crate::imgview::TexEntryHit>,
     views: HashMap<ViewKey, vk::ImageView>,
     /// The keys of `views` by image: an image's views go with it without a scan of every view
     /// (the scan per destroyed or let-go image was 2.5 % of the renderer in the world, p28).
@@ -925,6 +929,7 @@ impl VulkanBackend {
                 sampler_epoch: 0,
                 img_blobs: HashMap::new(),
                 tex_entry_cache: [Vec::new(), Vec::new()],
+                tex_placed_cache: std::collections::HashMap::new(),
                 views: HashMap::new(),
                 views_of: HashMap::new(),
                 nulls: HashMap::new(),
