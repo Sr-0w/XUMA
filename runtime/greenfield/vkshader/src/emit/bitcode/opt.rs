@@ -215,7 +215,7 @@ pub(super) fn effect(f: &Func) -> Effect {
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name.starts_with("cbufferLoad") || name.starts_with("getDimensions") =>
         {
             Effect::Pure
         }
@@ -431,6 +431,102 @@ impl Module {
                 (bits == 32).then_some(f32::from_bits(x as u32))
             }
             _ => None,
+        }
+    }
+
+    /// A float that is an integer converted (`uitofp`, `sitofp`): a number, never an infinity
+    /// and never -0.
+    pub(crate) fn int_to_float(&self, v: V) -> bool {
+        matches!(v, V::Inst(i) if matches!(self.insts[i as usize].op, Op::Cast(Cast::UiToFp | Cast::SiToFp, _)))
+    }
+
+    /// A 32-bit integer that is a constant, given as one or as a mask, sum or difference of
+    /// constants not yet folded (a shift's amount as the lowering writes it).
+    fn folded(&self, v: V, depth: u32) -> Option<u32> {
+        if let Some((bits, k)) = self.int_k(v) {
+            return (bits == 32).then_some(k as u32);
+        }
+        let (V::Inst(i), Some(depth)) = (v, depth.checked_sub(1)) else { return None };
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else { return None };
+        let (a, b) = (self.folded(a, depth)?, self.folded(b, depth)?);
+        match op {
+            Bin::And => Some(a & b),
+            Bin::Or => Some(a | b),
+            Bin::Add => Some(a.wrapping_add(b)),
+            Bin::Sub => Some(a.wrapping_sub(b)),
+            _ => None,
+        }
+    }
+
+    /// `v` as a value plus a 32-bit constant (sums with constants taken apart; `(v, 0)` when it
+    /// is none).
+    pub(crate) fn plus_k(&self, mut v: V) -> (V, u32) {
+        let mut k = 0u32;
+        while let V::Inst(i) = v {
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { break };
+            let Some(c) = self.folded(b, 2) else { break };
+            (v, k) = (a, k.wrapping_add(c));
+        }
+        (v, k)
+    }
+
+    /// How many low bits of integer `v` are known whatever the program reads (at most 4), and
+    /// those bits: `(n, bits)`. From constants, shifts, products by constants, sums, masks and
+    /// selects; anything else is not known.
+    pub(crate) fn low_bits(&self, v: V, depth: u32) -> (u32, u32) {
+        const MOST: u32 = 4;
+        let low = |n: u32, x: u64| (n.min(MOST), (x & ((1u64 << n.min(MOST)) - 1)) as u32);
+        if let Some((_, k)) = self.int_k(v) {
+            return low(MOST, k);
+        }
+        if let Some(k) = self.folded(v, 2) {
+            return low(MOST, k as u64);
+        }
+        let (V::Inst(i), Some(depth)) = (v, depth.checked_sub(1)) else { return (0, 0) };
+        let of = |v: V| self.low_bits(v, depth);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt, x) => of(*x),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
+                let ((na, xa), (nb, xb)) = (of(*a), of(*b));
+                let (xa, xb) = (xa as u64, xb as u64);
+                match self.insts[i as usize].op {
+                    Op::Bin(Bin::Add, ..) => low(na.min(nb), xa + xb),
+                    Op::Bin(Bin::Sub, ..) => low(na.min(nb), xa.wrapping_sub(xb)),
+                    // A factor's known zeros are the product's, under the other's known bits.
+                    _ => {
+                        let zeros = |n: u32, x: u64| if x == 0 { n } else { x.trailing_zeros() };
+                        let (za, zb) = (zeros(na, xa), zeros(nb, xb));
+                        low((na + zb).min(nb + za), xa * xb)
+                    }
+                }
+            }
+            Op::Bin(Bin::Shl, a, k) => match self.folded(*k, 2) {
+                Some(k) if k < 32 => {
+                    let (n, x) = of(*a);
+                    low(n + k, (x as u64) << k)
+                }
+                _ => (0, 0),
+            },
+            Op::Bin(Bin::And, a, b) => {
+                // A known zero of either is a zero of the result: only the run of low bits
+                // known in both, or zero in one, is kept.
+                let ((na, xa), (nb, xb)) = (of(*a), of(*b));
+                let known = |n: u32, x: u32, bit: u32| if bit < n { Some(x >> bit & 1) } else { None };
+                let mut n = 0;
+                while n < MOST {
+                    match (known(na, xa, n), known(nb, xb, n)) {
+                        (Some(0), _) | (_, Some(0)) | (Some(1), Some(1)) => n += 1,
+                        _ => break,
+                    }
+                }
+                low(n, (xa & xb) as u64)
+            }
+            Op::Select(_, a, b) => {
+                let ((na, xa), (nb, xb)) = (of(*a), of(*b));
+                let n = na.min(nb).min((xa ^ xb).trailing_zeros());
+                low(n, xa as u64)
+            }
+            _ => (0, 0),
         }
     }
 

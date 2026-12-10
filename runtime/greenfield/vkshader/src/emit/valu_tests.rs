@@ -2896,6 +2896,46 @@ fn legacy_multiply_zero_times_anything_is_plus_zero() {
     });
 }
 
+/// `v_mul_legacy_f32` where a factor is an integer converted to float (`v_cvt_f32_i32`,
+/// `v_cvt_f32_u32`): the same rule, +0 for a zero factor of either sign. The Vulkan driver's
+/// optimiser rewrites such a factor's zero test as an integer compare and then does not know the
+/// idiom of the hardware's instruction any more: the selects run as written and a -0 factor
+/// gives -0 (`XUMA_LOWER` DX9_SEEN keeps the factor's test a float compare; `vk-idiomprobe
+/// --derived`). Without the switch the product's zero may have either sign, as documented for
+/// the RDNA forms; with it, the rule bit for bit.
+#[test]
+fn legacy_multiply_by_a_converted_integer_is_plus_zero_for_a_zero_factor() {
+    let f = f32::to_bits;
+    let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+    let floats = [0.0f32, -0.0, 1.0, -1.0, 2.5, -0.75, 3e38, -3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let ints = [0u32, 1, 7, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 1000];
+    let mut cases = Vec::new();
+    for &a in &floats {
+        for &b in &ints {
+            cases.push([f(a), b, 0, 0]);
+        }
+    }
+    for bits in [super::lowering::DEFAULT, super::lowering::DEFAULT & !super::lowering::DX9_SEEN] {
+        let exact = bits & super::lowering::DX9_SEEN != 0;
+        for (name, cvt, signed) in [("v_cvt_f32_i32", 0x005u16, true), ("v_cvt_f32_u32", 0x006, false)] {
+            // v2 = float(v2); v0 = v1 * v2 (legacy)
+            let body = [vop1(cvt, 2, vgpr(2)), vop2(0x07, 0, vgpr(1), 2)];
+            let shader = super::with_lowering(bits, || build_valu_cs(&body));
+            run_cases(&shader, &cases, |backend, _, inp, got| {
+                let a = f32::from_bits(inp[0]);
+                let b = if signed { inp[1] as i32 as f32 } else { inp[1] as f32 };
+                let want = f(legacy(a, b));
+                let either_zero = want == 0 && got == 0x8000_0000;
+                // (The D3D12 hosts' compilers are their own: a zero of the other sign is theirs.)
+                assert!(
+                    same_float(got, want) || either_zero && (!exact || backend != "vulkan"),
+                    "{backend}: {name} then v_mul_legacy_f32 of {a:?}, {b:?} (lowering {bits}): {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
+}
+
 /// 32 lanes, nested EXEC regions (`s_and_saveexec` / `s_cbranch_execz` / EXEC restore), empty
 /// ones included: `v = t + 1000; if (t < s0) { v += 100; if (t odd) v <<= 1; v += s1 }`; then a
 /// loop each lane leaves on its own (`s_and_b32 exec` / `s_cbranch_execnz`), `(t & 7) + 1` rounds

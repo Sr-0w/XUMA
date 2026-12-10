@@ -502,3 +502,157 @@ A translator change: the first run re-translates and re-bakes (never measure tha
 * **For the frame time** the order of levers stays: overlap between dispatches (renderer), then
   the RT program's traversal, then this 1.27x.
 
+
+## 11. After CARE: the idiom the driver stops seeing, constant-buffer dwords, the order of lane booleans (2026-12-09, branch `xuma/xlaudit2`)
+
+Section 10's open items re-checked with the driver's code in hand, and larp's translator read for
+what it does differently on the heavy family. Three changes built (`XUMA_LOWER` bits 256, 512,
+1024); numbers in 11.5.
+
+### 11.1 Legacy products: finding 4 answered, and what the missed idiom really gives
+
+`vk-idiomprobe --derived` (new mode; RX 7800 XT, Windows driver; reference computed on the CPU)
+tries the idiom with a second factor the driver's optimiser knows something about.
+
+* **The reference (shader-harness finding 4).** The hardware's instruction
+  (`v_mul_dx9_zero_f32`, gfx11's name for the console's `v_mul_legacy_f32`) gives **+0 for a zero
+  factor of either sign whatever the other factor's sign**: every form the driver makes the
+  instruction of is bit-exact against the rule with +0, over signed zeros, negative finite
+  factors, infinities and NaN (the earlier probe's grid and this one's). That is the console's
+  answer as far as it can be had without a console: the same instruction, renamed. So
+  `rdna::LEGACY`'s "a zero may have the other sign" is a looseness, not an open question.
+* **A missed idiom is not only slower, it is inexact.** `(b == 0 ? 0 : a) * (a == 0 ? 0 : b)`
+  run as written is IEEE's product of the two selects: -0 where exactly one factor is -0
+  (`-0 * 5`: the first select keeps -0, the second gives +0, the product is -0; the instruction
+  gives +0). The form is exact only where the driver recognises it.
+* **Integer converted to float** (`v_cvt_f32_i32/u32` then the product; also `float(x & 1)`): the
+  driver rewrites the factor's zero test as an integer compare (`v_cmp_ne_u32`), the matcher
+  misses, 5 instructions for 1 and the -0 above. Negating both factors on the sign bit, or
+  clearing the sign bit of an unsigned conversion, does not help (the optimiser sees through
+  both). **A minimum with the largest finite float does**: `min(float(i), FLT_MAX)` is the same
+  value (a converted integer is a number, at most 2^32, never -0), its zero test stays a float
+  compare, and the driver emits `v_min_f32` and the hardware instruction: 2 instructions for 5,
+  exact (mul and fma, signed, unsigned and masked conversions).
+* **A select between constants** (`c ? 1.0 : 0.0`, `c ? 2.5 : 0.0`): recognised as written, one
+  instruction, exact. No change needed.
+* **Not solved: a negated product.** Where the console negates a legacy product at its consumer
+  (a VOP3 `neg` on the next instruction's source), the driver moves the negation into the
+  product's first select (`b == 0 ? -0 : -a`) and the matcher misses it (seen in a5dcdb5a's code:
+  about 70 places by a 10-instruction window heuristic). No exact opaque form of a negation was
+  found that costs nothing; left as is.
+* **Not changed: a constant factor.** `a * k` with `k` a finite non-zero constant is a plain
+  product (448 of a5dcdb5a's 2,752 legacy multiplies): -0 for `a = -0, k > 0` and for
+  `a = +0, k < 0` where the console gives +0. The idiom with a constant folds to
+  `a * (a == 0 ? 0 : k)`, which the driver does not recognise, so the exact form is a compare
+  and a select more per product (+2 instructions each, about +3 % of a5dcdb5a). The sign of a
+  zero product by a constant only shows through a division by it, `atan2`, a sign-bit test or a
+  bit cast. **A fidelity/cost trade-off the principles do not settle: the lead's call** (the
+  exact form is a three-line change in `legacy_mul`).
+
+`XUMA_LOWER` bit 256, `DX9_SEEN` (`lower.rs` `dx9_factor`): a factor that is a converted integer
+goes through the minimum; two bounded factors (a saturate, a fraction, a converted integer) take
+the idiom instead of the plain product they had (one instruction either way, the zero's sign now
+the console's). a5dcdb5a's legacy multiplies by how they are lowered (245): idiom 2,105 (68 with
+a converted factor, 231 with one bounded factor), plain 658 (448 a constant factor, 181 a value
+with itself, which is exact, 29 two bounded factors).
+
+### 11.2 A dword of a constant buffer at a computed address
+
+`cbuffer_dword` loaded the dword's row (`cbufferLoadLegacy`, four dwords) and picked the dword
+with three compares and selects: 9 instructions where the console has one
+`s_buffer_load_dword` with an offset register (41 places in a5dcdb5a, 16 in 87bf9e3f). DXIL has
+a scalar load by byte offset (`cbufferLoad`, opcode 58; DXC does not emit it, dxil-spirv
+implements it: an access into the same buffer declared a second time as an array of dwords).
+`XUMA_LOWER` bit 512, `CBUF_DWORD`: `cbuffer_dword` is that one call where the address's place in
+its row is not known. No change of dxil-spirv.
+
+The scalar load everywhere was a loss (first try: +0.4 % on the 37 hot programs, +0.5 % on the
+200): most computed addresses are a multiple of 16 plus a constant (an index shifted by 4), and
+there the driver already folded the row and selects to one `s_buffer_load_b128` for four dwords,
+where four scalar loads are four loads and three additions. So the lowering now decides it
+itself: `Module::low_bits` (the low four bits of an address, from constants, shifts, products by
+constants, sums, masks and selects); known place: the row's legacy load and a constant component,
+the dwords of a row sharing the load; unknown: the scalar load.
+
+D3D12 hosts do not take opcode 58 (this machine's hardware driver loses its device compiling it,
+WARP faults): the scalar lowering is tested on the Vulkan host only, the legacy one on all three.
+The buffer is the same descriptor with the same range; an address inside the view reads the same
+dword (`constant_buffer_dwords_at_computed_addresses_are_the_views_dwords`, D3D12 and Vulkan
+hosts, both lowerings). The optimiser's rule "a constant buffer cannot change" covers the scalar
+load as it did the legacy one (`bitcode/opt.rs` `effect`).
+
+### 11.3 Lane booleans written from the latest atom down (what larp does differently)
+
+larp's translator shares our ancestry (ISA, per-lane IR, decision diagrams for lane booleans).
+Read for the heavy family, without its per-hash rules and replacements, it differs from ours in
+the lowering of lane booleans: it writes them from a second diagram table with **the opposite
+order of atoms** (the latest atom at the root). The structurisation tests an earlier atom
+nearer the root, so a nested condition (its parent's and one test more) carries the new test at
+the end of every path of the parent and shares no node with it; code written node by node then
+writes the parent's tests again for each nested condition. With the latest atom at the root the
+nested condition is one node over its parent's node: the parent's code and one instruction.
+A reduced ordered diagram is its function under any order: same lanes, different code.
+(Its legacy multiply is the rule spelled out, four operations, and its constant-buffer dword is
+ours: nothing there.)
+
+`XUMA_LOWER` bit 1024, `REORDER` (`structure.rs` `Reordered`, our own table; `Lower::boolean`):
+each boolean, after CARE, is imported into the reordered table and written from there when that
+form has no more nodes than the structurisation's (an order can be exponentially worse than
+another; the table is capped at four times the structurisation's). Exactness:
+`a_reordered_function_is_the_function` (random functions of six atoms on every valuation; the
+root tests the function's latest atom; a nested condition is one node over its parent's).
+
+### 11.4 Buffer descriptors (4 scalar instructions each): the cause, and why it stays
+
+In the SPIR-V both kinds of descriptor are indexed alike (`UMin(slot, K) + place`, an unsigned
+32-bit index into a runtime array). In the driver's code an image descriptor is
+`s_lshl_b32 s, slot, 5` (shared by the table's images) and one `s_load_b256 s[base], s offset:imm`
+(SMEM's register-plus-immediate form); a buffer descriptor is `s_lshl4_add_u32` (slot x 16 +
+place), `s_ashr_i32 .., 31`, `s_add_u32`, `s_addc_u32`, `s_load_b128 .., null`: the driver
+sign-extends the 32-bit byte offset of buffer descriptors and adds in 64 bits, where it
+zero-extends the image's (the register-offset form). The clamp makes the offset provably
+non-negative and the driver still sign-extends: its own lowering of buffer-block descriptors.
+
+Tried: the same access chain with the index zero-extended to 64 bits (`OpUConvert` to a 64-bit
+unsigned, the SPIR-V rewritten after dxil-spirv, a5dcdb5a): the driver's code is byte for byte
+the same, sign extension included. The descriptor's kind decides, not the index's type: it
+stays, short of reading constant buffers through another kind of descriptor (a texel buffer has
+the cheap form, but no 16-byte row and a view per buffer: a renderer change, not weighed here).
+These are scalar instructions once per wave, not memory waits: small in time whatever the count.
+
+### 11.5 Results and validation (2026-12-10)
+
+Driver code (`vk-xlcost --isa`, RX 7800 XT), instructions against 245:
+
+| lowering | 37 hot | 200 random | notes |
+|---|---|---|---|
+| 501 (`DX9_SEEN`) | -0.7 % | -0.5 % | hardware multiply +3.6 %, selects -3.8 %, compares -2.6 %; 28 hot fewer, 2 more |
+| 757 (`CBUF_DWORD`, hybrid) | -0.1 % | -0.0 % | 87bf9e3f -8.2 %, a73284b6 -2.0 %, 98fef92f -4.6 %; 13 fewer, 4 more (at most +2 instructions) |
+| **1013 (default)** | **-0.9 %** | **-0.5 %** | 440,444 -> 436,566 and 1,176,531 -> 1,170,580; hot 29 fewer, 2 more; random 83 fewer, 24 more |
+| 1269 (`REORDER` alone) | -0.2 % | -0.2 % | 16-bit selects -38 %, mask logic +2 %; as many programs larger as smaller |
+
+`REORDER` is built and exact but not in the default: its gain is within what the driver's own
+choices move, program by program. (`XUMA_LOWER=2037` is the default with it: -0.4 % and -0.1 %.)
+
+* Identity: `XUMA_LOWER=245` writes the DXIL of the translator before this section byte for byte
+  on the 237 programs.
+* The whole store (25,945 containers) at 245 and at 1013: 25,750 translated and the same 195
+  refused on both sides. DXIL bytes: compute -1.72 % (1,863 of 2,734 changed), vertex -1.22 %
+  (413 of 2,192), mesh +0.08 % (1,333 of 8,765), pixel +0.34 % (6,873 of 12,059): the idiom and
+  the minimum are more DXIL than a plain product for one instruction of the card either way.
+* Tests: `cargo test --release -p boxon-vkshader` 386 passed, 0 failed, 8 ignored (new: `legacy_multiply_by_a_converted_integer_is_plus_zero_for_a_zero_factor`,
+  `constant_buffer_dwords_at_computed_addresses_are_the_views_dwords`,
+  `a_reordered_function_is_the_function`).
+* Not checked: the title's programs on the GPU, the picture, pixel programs' driver code.
+
+The run this needs: A = defaults (1013), B = `XUMA_LOWER=245`, same binaries (`translate-dir`,
+`dxil-probe`, `boxon` from this branch; each re-translates and re-bakes: never measure that
+run's loading); gpuprof at the boat, the dispatch class, fps, P95/P99, the picture sheets, then
+STRICT. Expected: under 1 % of compute code, so a few hundredths to a tenth of a millisecond of
+the dispatch class; the value of DX9_SEEN is first fidelity (the console's +0 where the missed
+idiom gave -0). Optional C = `XUMA_LOWER=2037` (REORDER).
+
+What is left, in order of size, is unchanged from section 10: none of the translation's causes
+is above 3 % of a heavy program, and three are the driver's. The chain (DXIL, dxil-spirv,
+SPIR-V) loses nothing a direct writer would give back in the card's code; the dispatch class's
+lever is the overlap between dispatches.
