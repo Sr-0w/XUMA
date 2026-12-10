@@ -15,7 +15,8 @@ fn main() {
         let p = e.path();
         if p.extension().is_some_and(|x| x == "in") {
             let name = p.file_stem().unwrap().to_string_lossy().to_string();
-            let bc: u8 = name.rsplit("bc").next().and_then(|b| b.parse().ok()).expect("bc in the name");
+            // (zlib pairs, `<n>-z`, are for a zlib decoder's comparison: skipped here.)
+            let Some(bc) = name.rsplit("-bc").next().filter(|_| name.contains("-bc")).and_then(|b| b.parse::<u8>().ok()) else { continue };
             let input = std::fs::read(&p).unwrap();
             let output = std::fs::read(p.with_extension("out")).unwrap();
             pairs.push((bc, input, output));

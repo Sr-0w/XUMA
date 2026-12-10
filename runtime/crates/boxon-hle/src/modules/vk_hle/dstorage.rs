@@ -1721,6 +1721,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let source = if bc != 0 && options & ZLIB != 0 {
             let packed = Scratch::sized(&mut scratch.packed, request.intermediate_size as usize);
             let n = timed(Stage::Decode, || inflate(source, packed)).map_err(|hr| fail(hr, "zlib"))?;
+            stream_dump("z", source, &packed[..n]);
             &packed[..n]
         } else {
             source
@@ -1737,7 +1738,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                 None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
             })?;
             if tables.is_some() {
-                bcpack_dump(bc, source, &plain[..n]);
+                stream_dump(&format!("bc{bc}"), source, &plain[..n]);
+            } else {
+                stream_dump("z", source, &plain[..n]);
             }
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
             if n < size {
@@ -3710,11 +3713,11 @@ pub(crate) mod kept {
 }
 #[cfg(test)] mod contract_tests;
 
-/// `XUMA_BCPACK_DUMP=<dir>` (diagnostic, BCPack benchmark): every 16th BCPack request's packed
-/// input and decoded output, up to 2,000 pairs, as `<n>-bc<k>.in` / `.out` in `<dir>`, for
-/// boxon-formats' `bcpack_bench` (throughput, bit-exactness of a faster decoder). The files are
-/// the title's data: a local directory, never the repository.
-fn bcpack_dump(bc: u8, input: &[u8], output: &[u8]) {
+/// `XUMA_BCPACK_DUMP=<dir>` (diagnostic, decoder benchmarks): every 16th decode's input and
+/// output (BCPack `bc<k>`, zlib `z`), up to 2,000 pairs in all, as `<n>-<kind>.in` /
+/// `.out` in `<dir>`, for boxon-formats' `bcpack_bench` (throughput, bit-exactness of a faster
+/// decoder). The files are the title's data: a local directory, never the repository.
+fn stream_dump(kind: &str, input: &[u8], output: &[u8]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -3723,7 +3726,7 @@ fn bcpack_dump(bc: u8, input: &[u8], output: &[u8]) {
     if n % 16 != 0 || n / 16 >= 2000 {
         return;
     }
-    let base = dir.join(format!("{:05}-bc{bc}", n / 16));
+    let base = dir.join(format!("{:05}-{kind}", n / 16));
     let _ = std::fs::write(base.with_extension("in"), input);
     let _ = std::fs::write(base.with_extension("out"), output);
 }
