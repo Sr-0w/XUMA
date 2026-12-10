@@ -13,7 +13,12 @@
 // update name the same block (the store keeps one mask per block), so the invocations write
 // disjoint memory.
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
-layout(push_constant) uniform P { Words src; Words dst0; Words dst1; Words dst2; Words dst3; uint count; } p;
+// A record that names a block past its buffer is not the store's (the gather makes records from
+// its own block numbers): it is not written, and counted in `faults` (word 0 the count, word 1
+// one such destination word), a rule-32 error read when the submission completed. Without the
+// bound such a record wrote up to 32 GiB past the buffer's device address, where the title's
+// windows are (CONTRACTS.md C4 S6).
+layout(push_constant) uniform P { Words src; Words dst0; Words dst1; Words dst2; Words dst3; Words faults; uint count; uint blocks[4]; } p;
 layout(local_size_x = 64) in;
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -24,6 +29,11 @@ void main() {
     uint to = p.src.w[at];
     uint mask = p.src.w[at + 1u];
     uint sel = to >> 30;
+    if ((to & 0x3fffffffu) >= p.blocks[sel]) {
+        atomicAdd(p.faults.w[0], 1u);
+        p.faults.w[1] = to;
+        return;
+    }
     uint block = (to & 0x3fffffffu) * 8u;
     Words dst = sel == 0u ? p.dst0 : sel == 1u ? p.dst1 : sel == 2u ? p.dst2 : p.dst3;
     for (uint k = 0u; k < 8u; k++) {

@@ -281,6 +281,10 @@ pub(crate) struct Store {
     written: Option<Mutex<std::collections::HashMap<(u8, u64), (u64, u64)>>>,
     /// The title's Execute being handled (its event number), set by the renderer (`set_exec`).
     exec: AtomicU64,
+    /// Host memory the copy pass counts in: records that named a block past their buffer and
+    /// were not written (word 0), one such destination word (word 1); and the count judged.
+    faults: Chunk,
+    faults_judged: AtomicU64,
 }
 
 // SAFETY: the shadows are plain memory written at disjoint bytes by the writers (each slot's jobs
@@ -329,7 +333,7 @@ impl Store {
         if let Some(b) = bufs.iter().find(|b| b.size % BLOCK != 0 || b.size / BLOCK >= 1 << 30) {
             return Err(format!("a descriptor buffer of {} bytes is not a whole number of {BLOCK}-byte blocks below 2^30", b.size));
         }
-        let (pipeline, layout) = compute_pipeline(&d.dev, include_bytes!(concat!(env!("OUT_DIR"), "/slotupdate.spv")), 44)?;
+        let (pipeline, layout) = compute_pipeline(&d.dev, include_bytes!(concat!(env!("OUT_DIR"), "/slotupdate.spv")), 68)?;
         let undo = |x: String| {
             // SAFETY: made just above, used by nothing yet.
             unsafe {
@@ -380,7 +384,17 @@ impl Store {
                 return Err(free_rows("no memory for the slot updates' staging".into()));
             };
             let prof = prof_on().then(|| Prof::new(d)).flatten();
+            // Where the copy pass counts records that name a block past their buffer.
+            let Some(faults) = Chunk::new(&d.dev, ty) else {
+                d.dev.destroy_command_pool(pool, None);
+                d.dev.destroy_buffer(first.buf, None);
+                umem::budget::free_memory(&d.dev, first.mem);
+                return Err(free_rows("no memory for the slot updates' fault counter".into()));
+            };
+            std::ptr::write_bytes(faults.ptr, 0, 16);
             Ok(Store {
+                faults,
+                faults_judged: AtomicU64::new(0),
                 dev: d.dev.clone(),
                 shadow,
                 bits,
@@ -763,10 +777,13 @@ impl Store {
                 .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
-            let mut pc = [0u8; 44];
+            let mut pc = [0u8; 68];
             for (i, a) in self.gpu.iter().enumerate() {
                 pc[8 + i * 8..16 + i * 8].copy_from_slice(&a.to_le_bytes());
+                // (A buffer's blocks: a record past them is not written, and counted.)
+                pc[52 + i * 4..56 + i * 4].copy_from_slice(&((self.shadow[i].len as u64 / BLOCK) as u32).to_le_bytes());
             }
+            pc[40..48].copy_from_slice(&self.faults.addr.to_le_bytes());
             // The passes' times (`VKB_SLOT_PROF`): a timestamp before the first pass and after each.
             let passes = 1 + updates.windows(2).filter(|w| w[1].first || w[1].kind != w[0].kind).count() as u32;
             let mut prof = cbs.prof.as_mut().and_then(|p| p.begin(&self.dev, cb, passes).map(|q| (p, q, Vec::with_capacity(passes as usize))));
@@ -785,7 +802,7 @@ impl Store {
                         self.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
                     }
                     pc[..8].copy_from_slice(&u.addr.to_le_bytes());
-                    pc[40..].copy_from_slice(&u.count.to_le_bytes());
+                    pc[48..52].copy_from_slice(&u.count.to_le_bytes());
                     self.dev.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                     self.dev.cmd_dispatch(cb, u.count.div_ceil(64), 1, 1);
                 } else if let Some(r) = &self.rows {
@@ -847,6 +864,28 @@ impl Store {
         if let Some(r) = &self.rows {
             r.judge();
         }
+        // Rule 32: a copy record that named a block past its buffer (not written).
+        let (n, one) = self.copy_faults();
+        if self.faults_judged.swap(n, Relaxed) < n {
+            umem::loud::invariant("slot update: a copy record names a block past its buffer (not written; the pass read records that are not the store's)", || format!("vkback: {n} so far, one of them destination {one:#x}, up to serial {done}"));
+        }
+    }
+
+    /// What the copy pass counted: records that named a block past their buffer, and one such
+    /// destination word.
+    pub(crate) fn copy_faults(&self) -> (u64, u32) {
+        // SAFETY: the mapping of the fault counter's memory, two words; the card adds to it
+        // while this reads (each word is read whole).
+        unsafe { (u64::from(self.faults.ptr.cast::<u32>().read_volatile()), self.faults.ptr.cast::<u32>().add(1).read_volatile()) }
+    }
+
+    /// For tests: a copy record of `words` as it is, staged as an update of its own.
+    #[cfg(test)]
+    pub(crate) fn raw_copy_record(&self, words: [u32; RECORD_WORDS]) -> Vec<Update> {
+        let pieces = self.pieces(1, RECORD).expect("staging");
+        // SAFETY: the piece has room for one record.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), pieces[0].0, RECORD_WORDS) };
+        vec![Update { addr: pieces[0].1, count: 1, epoch: 0, chunk: pieces[0].3, kind: COPY, first: true }]
     }
 
     /// For the stats line: updates, blocks, staging held.
@@ -875,6 +914,7 @@ impl Store {
             shadow >> 20,
             self.stats.loaded.load(Relaxed) >> 20
         );
+        line.push_str(&format!("; copy records past their buffer {} (rule 32)", self.copy_faults().0));
         if let Some(r) = &self.rows {
             line.push_str(&format!("; {}", r.report()));
         }
@@ -902,6 +942,8 @@ impl Store {
                 self.dev.destroy_buffer(c.buf, None);
                 umem::budget::free_memory(&self.dev, c.mem);
             }
+            self.dev.destroy_buffer(self.faults.buf, None);
+            umem::budget::free_memory(&self.dev, self.faults.mem);
             if let Some(p) = &cbs.prof {
                 self.dev.destroy_query_pool(p.pool, None);
             }

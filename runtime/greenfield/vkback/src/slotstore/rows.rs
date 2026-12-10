@@ -1531,6 +1531,50 @@ mod tests {
         assert_eq!(after, pending, "a slot whose pending record the write overtook is the renderer's");
     }
 
+    /// S6: the copy pass writes only the store's buffers. A record that names a block past its
+    /// buffer (what a pass reading records that are not its own would see) is not written and
+    /// is counted; before the bound it wrote up to 32 GiB past the buffer's device address.
+    #[test]
+    fn a_copy_record_past_its_buffer_is_not_written_and_counted() {
+        let d = Dev::new().expect("device");
+        let mut a = Side::new(&d, Some(setup(0)));
+        let before: Vec<Vec<u8>> = (0..3).map(|s| a.bytes(s).to_vec()).collect();
+        // The first block past the stride table, the last block number of the samplers' buffer,
+        // and a record of ones (a counts record's placeholder read as a copy record).
+        let past = ((ADDR_AT + STRIDE_SLOTS * 8) / super::super::BLOCK) as u32;
+        for words in [[2 << 30 | past, 0xff, 1, 2, 3, 4, 5, 6, 7, 8], [1 << 30 | 0x3fff_ffff, 0xff, 9, 9, 9, 9, 9, 9, 9, 9], [u32::MAX; 10]] {
+            let updates = a.store.raw_copy_record(words);
+            a.serial += 1;
+            let cb = a.store.record(&updates, a.serial).expect("a command buffer");
+            d.submit(&[cb], None, vk::Fence::null()).unwrap();
+            {
+                let _q = crate::dev::queue_lock();
+                // SAFETY: the device's queue, under its lock.
+                unsafe { d.dev.queue_wait_idle(d.queue).unwrap() };
+            }
+            a.store.retire(a.serial);
+        }
+        // A record inside its buffer is written as before.
+        let inside = a.store.raw_copy_record([2 << 30 | (past - 1), 0x1, 0xabcd_ef01, 0, 0, 0, 0, 0, 0, 0]);
+        a.serial += 1;
+        let cb = a.store.record(&inside, a.serial).expect("a command buffer");
+        d.submit(&[cb], None, vk::Fence::null()).unwrap();
+        {
+            let _q = crate::dev::queue_lock();
+            // SAFETY: the device's queue, under its lock.
+            unsafe { d.dev.queue_wait_idle(d.queue).unwrap() };
+        }
+        a.store.retire(a.serial);
+        let faults = a.store.copy_faults();
+        let after: Vec<Vec<u8>> = (0..3).map(|s| a.bytes(s).to_vec()).collect();
+        let last = (past as usize - 1) * 32;
+        let written = u32::from_le_bytes(after[2][last..last + 4].try_into().unwrap());
+        a.end(&d);
+        assert_eq!(faults.0, 3, "three records named a block past their buffer");
+        assert_eq!(written, 0xabcd_ef01, "a record inside its buffer was not written");
+        assert!(before[0] == after[0] && before[1] == after[1] && before[2][..last] == after[2][..last] && before[2][last + 4..] == after[2][last + 4..], "a record past its buffer changed a buffer");
+    }
+
     #[test]
     fn the_parameters_are_laid_out_as_the_shaders_read_them() {
         let w = params(&setup(0), [1, 2, 3, 4, 5, 6], 31, 7 << 32 | 9);

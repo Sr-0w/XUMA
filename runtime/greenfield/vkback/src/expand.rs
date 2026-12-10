@@ -231,7 +231,13 @@ impl VulkanBackend {
         // device. A driver the model refuses keeps buffer views on the renderer's job, said here.
         let window = self.tm.as_ref().map_or(0, |t| t.m.device_bias());
         let sizes = [self.dsz[4], self.dsz[6], self.dsz[2], self.dsz[3]].map(|s| s as usize);
+        // `VKB_EXPAND_BUFFERS=0` (a bisection switch while the crashes of vk331-vk338 are open,
+        // pass-b.md): buffer views are not built on the card; entry rows still are.
         let templates = match crate::slotstore::bufdesc::Templates::probe(&self.dbx, sizes, 200) {
+            Ok(_) if std::env::var("VKB_EXPAND_BUFFERS").is_ok_and(|v| v == "0") => {
+                eprintln!("vkback: slot expansion: buffer views stay on the renderer's job (VKB_EXPAND_BUFFERS=0)");
+                None
+            }
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("vkback: slot expansion: buffer views stay on the renderer's job ({e})");
