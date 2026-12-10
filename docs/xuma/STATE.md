@@ -736,6 +736,39 @@ Lead 2026-12-04: priority = this branch; target architecture in `ARCHITECTURE.md
 Vulkan direct, AMD driver, 8 x 16 GiB windows, by-address shaders, hardware page mapping,
 place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/custom driver.
 
+
+## 2026-12-10 (main agent): where things stand
+
+- **On main:**
+  - No predicted serials (ea59f5d, ddd84ba): lifetime.rs, umem reader_open/reader_seal, with
+    tests that fail without it.
+  - Texture streaming per batch, by default (830da80; XUMA_TEXSTREAM=0 kept for the picture A/B).
+    Slow frames 122.6 -> 67.0 s. vk340 STRICT clean to the boat.
+  - Boat about 17.3-18.0 fps, CPU about 51 ms, GPU about 55-56 ms. The GPU bounds the frame.
+- **Pass B v2** (branch xuma/pass-b-v2, Fable):
+  - Steps A-G built and checked on the card: 0 differ, in rows and in records.
+  - Small CPU gain so far: 3.1 M records still go to the slot loop (buffer views, non-views).
+  - Not the default: with VKB_SLOT_EXPAND=1 the title crashes far more often (vk310-vk360:
+    about 6 crashes in 8 runs, against about 1 in 6 on main).
+- **Crash G investigation** (write ring `XUMA_WRING`, branches xuma/pass-b-v2, xuma/wring-cpu,
+  xuma/wring-bytes):
+  - No write of ours covers the faulting objects: no device copy, fill, update or query; no CPU
+    emulated write; no writable object bound there; no slot or root store view near them.
+  - Remap order is clean.
+  - Two crashes (vk351, vk357) fault on pool pages the title had unbound and rebound about 0.1 s
+    apart, 9-15 s earlier, and the objects read zeros.
+  - vk360's crash had another shape (a write to 0 in a thread-start routine; registers hold
+    unmapped values).
+  - The crash note now prints what the CPU reads at each alias (xuma/wring-bytes); the
+    next pool-shaped crash will say whether the CPU view of a remapped address differs from the
+    pool's home view.
+  - Unseen writers left: a shader's own address computations (addresses read from memory),
+    storage-image stores, acceleration-structure builds.
+- **C8 limit:** a CPU store through an alias over a copy the GPU wrote (vk335, vk344). The
+  design that removes it is synchronisation on access (one-write-path.md 4.3), not built.
+- **Next levers for 30 fps (GPU):** the translator (Fable after pass B is finished), dispatch
+  overlap (barriers 0.21 per op against the title's 0.09), RT traversal.
+
 ## Layout
 * `greenfield/vk-poc`: the feasibility probe (all PASS, `feasibility.md`).
 * `runtime/`: Boxon (GPL-3, CaullenOmdahl/Boxon ff58dcd, VKtory greenfield) imported by
