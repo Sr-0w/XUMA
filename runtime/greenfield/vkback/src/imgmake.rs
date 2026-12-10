@@ -278,9 +278,10 @@ impl VulkanBackend {
                         pending(self);
                         return out(10);
                     }
-                    _ => return out(11),
+                    _ => return out(15),
                 }
             }
+            Some(umem::InPlace::No) if address % 0x10000 != 0 => return out(14),
             Some(umem::InPlace::No) | None => return out(11),
         };
         let sparse = matches!(over, Over::Pages(_));
@@ -521,8 +522,8 @@ impl VulkanBackend {
 
 /// Causes of [`VulkanBackend::make_linear_in_place`] declining a linear console texture
 /// (`XUMA_INPLACE_WHY=1`), in the order of its checks.
-pub(crate) const INPLACE_WHY_NAMES: [&str; 14] = ["not 1D, 2D or 3D", "render target", "multisampled", "format unknown", "depth", "block compressed", "not from title memory", "levels or layers held apart", "no linear layout", "title memory shorter", "pages change after the event", "memory not umem's", "format not sampled with LINEAR tiling", "shape or layout the driver gives differs"];
-pub(crate) static INPLACE_WHY: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+pub(crate) const INPLACE_WHY_NAMES: [&str; 16] = ["not 1D, 2D or 3D", "render target", "multisampled", "format unknown", "depth", "block compressed", "not from title memory", "levels or layers held apart", "no linear layout", "title memory shorter", "pages change after the event", "memory not umem's", "format not sampled with LINEAR tiling", "shape or layout the driver gives differs", "scattered pages, not on a 64 KiB page", "scattered pages, refused page by page"];
+pub(crate) static INPLACE_WHY: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 pub(crate) fn inplace_why_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
