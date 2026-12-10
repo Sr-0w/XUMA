@@ -1,5 +1,20 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-10, branch `xuma/xlaudit2`: translation after CARE (`xlaudit.md` section 11; built and
+tested offline, no run yet).**
+* `XUMA_LOWER` default 1013 (`XUMA_LOWER=245` is the translation before it, byte for byte):
+  `DX9_SEEN` (256: the legacy multiply's idiom kept recognisable for converted integers and
+  taken for two bounded factors: the console's +0, 2 instructions for 5) and `CBUF_DWORD` (512:
+  a constant-buffer dword at an address of unknown place in its row is DXIL's scalar load; of
+  known place, the row). `REORDER` (1024) built, exact, not default (-0.2 %).
+* Driver code against 245: 37 hot compute programs -0.9 %, 200 random -0.5 %; the whole store
+  translates with the same 195 refusals; vkshader 386 passed, vkback 287 passed.
+* Finding 4 answered (the hardware's instruction gives +0 for a zero factor); open for the lead:
+  a product by a constant factor keeps IEEE's zero sign (exact form: +2 instructions each, about
+  +3 % of a5dcdb5a). Buffer descriptors' four scalar instructions are the driver's (a 64-bit
+  index changes nothing).
+* Needs: the A/B run (defaults against `XUMA_LOWER=245`), the picture, STRICT.
+
 **2026-12-09 (later), branch `xuma/xlaudit` of this repository: lane booleans by what the lanes
 there need (`xlaudit.md` section 9; built and tested offline, no run yet).**
 * `XUMA_LOWER` bit 128 `CARE`, default (245; `XUMA_LOWER=117` is the translation before it, byte

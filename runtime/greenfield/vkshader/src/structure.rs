@@ -64,6 +64,8 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// The most nodes the table takes ([`MAX_NODES`]; fewer for [`Reordered`]).
+    cap: usize,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -104,6 +106,70 @@ const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
 const MAX_MEETS: usize = 1 << 18;
 
+/// The lane booleans of a [`Bools`] with the atoms in the opposite order, the latest atom at
+/// the root: the form the lowering writes them from (`XUMA_LOWER` REORDER).
+///
+/// The structurisation makes a branch's condition after the conditions it is nested in, and its
+/// table tests an earlier atom nearer the root. A nested condition (its parent's and one test
+/// more) then has the new test at the end of every path of its parent: it shares no node with
+/// the parent, and code written node by node writes the parent again for each nested condition.
+/// With the latest atom at the root the nested condition is one node on the new atom over the
+/// parent's own node: the parent's code and one instruction. A reduced ordered decision diagram
+/// is its function under any order of the atoms, so the reordered form holds in the same lanes
+/// (`a_reordered_function_is_the_function`). (The idea of an opposite order for the code is
+/// larp's; this is our own table, used after [`Bools::care`].)
+pub(crate) struct Reordered {
+    b: Bools,
+    /// The nodes of the structurisation's table imported so far, and theirs here.
+    from: Map<Bool, Bool>,
+}
+
+impl Reordered {
+    /// An empty table over the atoms of `of` (complete: the structurisation is over).
+    pub(crate) fn new(of: &Bools) -> Self {
+        let mut b = Bools::new();
+        b.atoms = of.atoms.iter().rev().copied().collect();
+        b.born = of.born.iter().rev().copied().collect();
+        // An order can be exponentially worse than another: past a few times the table it
+        // comes from, the structurisation's own form is lowered.
+        b.cap = (4 * of.nodes.len()).max(1 << 12);
+        Reordered { b, from: Map::default() }
+    }
+
+    /// `f` of `of` in this table; `None` once the table is full.
+    pub(crate) fn import(&mut self, of: &Bools, f: Bool) -> Option<Bool> {
+        if self.b.overflow {
+            return None;
+        }
+        let r = self.import_in(of, f);
+        (!self.b.overflow).then_some(r)
+    }
+
+    fn import_in(&mut self, of: &Bools, f: Bool) -> Bool {
+        if f == Bool::TRUE || f == Bool::FALSE {
+            return f;
+        }
+        if let Some(&r) = self.from.get(&f) {
+            return r;
+        }
+        let (v, lo, hi) = of.nodes[f.0 as usize];
+        let (lo, hi) = (self.import_in(of, lo), self.import_in(of, hi));
+        let x = self.b.mk(of.atoms.len() as u32 - 1 - v, Bool::FALSE, Bool::TRUE);
+        let r = self.b.ite(x, hi, lo);
+        self.from.insert(f, r);
+        r
+    }
+
+    pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
+        self.b.node(b)
+    }
+
+    /// The nodes of `b` (of this table).
+    pub(crate) fn size(&self, b: Bool) -> usize {
+        self.b.size(b)
+    }
+}
+
 /// What [`Bools::meet`] found out about one [`Bools`], for its later calls:
 /// the conditions no lane satisfies, and the case splits it took to find
 /// that out of each.
@@ -125,6 +191,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            cap: MAX_NODES,
         }
     }
 
@@ -197,7 +264,7 @@ impl Bools {
         if let Some(&b) = self.unique.get(&(v, lo, hi)) {
             return b;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.cap {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -482,6 +549,11 @@ impl Bools {
         };
         memo.insert((f, c), r);
         r
+    }
+
+    /// The nodes of `b`.
+    pub(crate) fn size_of(&self, b: Bool) -> usize {
+        self.size(b)
     }
 
     /// The nodes of `b`.
@@ -1749,6 +1821,53 @@ mod tests {
         assert_eq!(b.care(xy, Bool::FALSE), xy);
         let nx = b.not(x);
         assert_eq!(b.care(xy, nx), Bool::FALSE);
+    }
+
+    /// [`Reordered`] on random functions of six atoms: the same function on every valuation.
+    #[test]
+    fn a_reordered_function_is_the_function() {
+        let mut b = Bools::new();
+        let atoms: Vec<Bool> = (0..6u32).map(|n| b.atom(Atom::Constant(u64::from(n) + 2), 0)).collect();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut pool = atoms.clone();
+        for _ in 0..400 {
+            let (x, y) = (pool[next(pool.len())], pool[next(pool.len())]);
+            let f = match next(4) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            };
+            pool.push(f);
+        }
+        let eval = |node: &dyn Fn(Bool) -> Option<(Atom, Bool, Bool)>, mut f: Bool, bits: u32| {
+            while let Some((Atom::Constant(k), lo, hi)) = node(f) {
+                f = if bits >> (k - 2) & 1 != 0 { hi } else { lo };
+            }
+            f == Bool::TRUE
+        };
+        let mut r = Reordered::new(&b);
+        for &f in &pool {
+            let g = r.import(&b, f).expect("a small table");
+            for bits in 0..64 {
+                assert_eq!(eval(&|x| r.node(x), g, bits), eval(&|x| b.node(x), f, bits), "{f:?} at {bits:#b}");
+            }
+            // The root tests the latest atom of the function.
+            if let (Some((top, ..)), Some(&last)) = (r.node(g), b.support(f).last()) {
+                assert_eq!(top, last);
+            }
+        }
+        // A nested condition is one node over its parent's.
+        let ab = b.and(atoms[0], atoms[1]);
+        let abc = b.and(ab, atoms[2]);
+        let (p, n) = (r.import(&b, ab).unwrap(), r.import(&b, abc).unwrap());
+        assert_eq!(r.node(n).map(|(_, lo, hi)| (lo, hi)), Some((Bool::FALSE, p)));
     }
 
     /// The search of [`Bools::meet`] with every case split made anew, as it
