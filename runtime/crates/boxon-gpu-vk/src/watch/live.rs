@@ -251,6 +251,11 @@ impl Unwatched {
 /// without [`LIVE`] for `unguard`, which holds the guards' lock.
 static LIVE_BLOCKS: Bits = Bits::new();
 
+/// Whether vkback guards `block` (or a view of its pages).
+pub(super) fn is_live_block(block: usize) -> bool {
+    LIVE_BLOCKS.any(block, block + 1)
+}
+
 /// The blocks watched by their bytes ([`Unwatched`]; C8 step 6: a mapping fact is no write note,
 /// our own write is reported by its writer, a view that cannot be guarded is no store). Its own
 /// lock, as `LIVE_WRITTEN`'s: taken under the guards' lock, never with [`LIVE`]; the ledger's is
@@ -703,6 +708,7 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     for &(a, n) in ranges {
         let unguard = n & UNGUARD != 0;
         let (a, n) = (a as usize, (n & !UNGUARD) as usize);
+        fault4k::ranged(a, n, unguard);
         for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
             if unguard {
                 if let Some(c) = l.blocks.get_mut(&b) {
@@ -973,3 +979,66 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
     merged
 }
 
+
+/// `XUMA_FAULT_4K=1` (diagnostic, guard granularity, lead 2026-12-10): which write faults on
+/// vkback's 64 KiB blocks land on a 4 KiB page that holds bytes of a watched range, and which land
+/// on a 4 KiB page beside them (the 64 KiB block shared with other data). The second kind is what
+/// guards of 4 KiB pages (`VirtualProtect`'s unit) would not take. Logged every 5 s.
+pub(crate) mod fault4k {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    const P4: usize = 4096;
+    static PAGES: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+    /// Write faults on vkback blocks: on a watched 4 KiB page, beside one; faults elsewhere.
+    static FAULTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("XUMA_FAULT_4K").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// A range vkback asks to guard (or no longer: `unguard`), counted by its 4 KiB pages.
+    pub(crate) fn ranged(a: usize, n: usize, unguard: bool) {
+        if !on() || n == 0 {
+            return;
+        }
+        let mut g = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        for p in a / P4..(a + n).div_ceil(P4) {
+            if unguard {
+                if let Some(c) = m.get_mut(&p) {
+                    *c -= 1;
+                    if *c == 0 {
+                        m.remove(&p);
+                    }
+                }
+            } else {
+                *m.entry(p).or_default() += 1;
+            }
+        }
+    }
+
+    /// A write fault at `at`; `live`: on a block vkback guards.
+    pub(crate) fn fault(at: usize, live: bool) {
+        if !on() {
+            return;
+        }
+        let k = if !live {
+            2
+        } else if PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&(at / P4))) {
+            0
+        } else {
+            1
+        };
+        FAULTS[k].fetch_add(1, Relaxed);
+        static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut s = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *s = Some(std::time::Instant::now());
+            let f: Vec<u64> = FAULTS.iter().map(|c| c.load(Relaxed)).collect();
+            tracing::info!("write faults since the start (XUMA_FAULT_4K): on a watched 4 KiB page {}, beside one in a vkback block {}, outside vkback blocks {}", f[0], f[1], f[2]);
+        }
+    }
+}

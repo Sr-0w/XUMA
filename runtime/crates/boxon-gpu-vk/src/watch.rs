@@ -2113,6 +2113,7 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        live::fault4k::fault(at, live::is_live_block(block));
         // Before the block is opened (or the store made beside it): memory of a texture copy the
         // GPU writes is brought up to date first (docs/xuma/cpu-access-sync.md).
         let state = c8trace::block_state(block);
