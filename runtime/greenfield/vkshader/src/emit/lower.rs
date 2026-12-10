@@ -438,7 +438,12 @@ struct Lower<'a> {
     /// exchange: memory accesses, ballots and wave reductions leave the
     /// others out ([`Self::dispatch_threads_prologue`]).
     partial_active: Option<V>,
-    bools: HashMap<(usize, Bool), V>,
+    bools: HashMap<(usize, bool, Bool), V>,
+    /// `XUMA_LOWER` REORDER: the lane booleans with the latest atom at the root, as they are
+    /// written.
+    reordered: Option<crate::structure::Reordered>,
+    /// Each boolean's reordered form, where it is the one written.
+    reorder_of: HashMap<Bool, Option<Bool>>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -2292,6 +2297,8 @@ impl<'a> Lower<'a> {
             body_entry: entry,
             partial_active: None,
             bools: HashMap::new(),
+            reordered: None,
+            reorder_of: HashMap::new(),
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -5098,7 +5105,11 @@ impl<'a> Lower<'a> {
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            // (DX9_SEEN: two bounded factors take the hardware's instruction too, one
+            // instruction either way, whose zero is +0 as the console's; their plain product's
+            // zero has the sign of its factors.)
+            let both = fa && fb && !(super::lowering() & super::lowering::DX9_SEEN != 0 && host_rdna() & super::rdna::DX9_MUL != 0);
+            if a == b || both || not_zero(self, a) || not_zero(self, b) {
                 return m;
             }
             if host_rdna() & super::rdna::DX9_MUL != 0 {
@@ -5138,12 +5149,29 @@ impl<'a> Lower<'a> {
     /// (`vk-idiomprobe`, RX 7800 XT, 2026-12-07).
     fn dx9_operands(&mut self, a: V, b: V, op: impl FnOnce(&mut Self, V, V) -> V) -> V {
         let c = self.cur;
+        let (a, b) = (self.dx9_factor(a), self.dx9_factor(b));
         let zero = self.s.m.f32(0);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let sa = self.s.m.select(c, bz, zero, a);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let sb = self.s.m.select(c, az, zero, b);
         op(self, sa, sb)
+    }
+
+    /// [`super::lowering::DX9_SEEN`]: a factor of the idiom as the driver's matcher must see it.
+    /// An integer converted to float is a value the driver's optimiser knows: it rewrites the
+    /// factor's zero test as a compare of the integer, and the selects are then no longer the
+    /// idiom (`vk-idiomprobe --derived`): they and the product run as written, five instructions,
+    /// with -0 where one factor is -0 and the hardware's instruction gives +0. Through a minimum
+    /// with the largest finite float the factor is the same value (a converted integer is a
+    /// number, at most 2^32 in magnitude, and never -0) and its zero test stays a float compare:
+    /// the hardware's instruction again, exact, two instructions for five.
+    fn dx9_factor(&mut self, x: V) -> V {
+        if super::lowering() & super::lowering::DX9_SEEN == 0 || !self.s.m.int_to_float(x) {
+            return x;
+        }
+        let most = self.s.m.f32(f32::MAX.to_bits());
+        self.binary(36, x, most)
     }
 
     /// With `XUMA_LOWER` FINITE: a legacy product's zero test, for the finiteness pass over
@@ -5446,14 +5474,35 @@ impl<'a> Lower<'a> {
         self.site.and_then(|(b, i)| st.uses.get(&(b, i, m))).or(st.masks.get(&m)).copied()
     }
 
+    /// The code of lane boolean `b` in DXIL block `at`. With `XUMA_LOWER` REORDER it is written
+    /// from its form in [`crate::structure::Reordered`] (a nested condition is its parent's code
+    /// and one instruction) where that form has no more nodes than the structurisation's.
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
+        if super::lowering() & super::lowering::REORDER != 0 {
+            let st = self.x.st;
+            let table = self.reordered.get_or_insert_with(|| crate::structure::Reordered::new(&st.bools));
+            let choice = *self.reorder_of.entry(b).or_insert_with(|| table.import(&st.bools, b).filter(|&r| table.size(r) <= st.bools.size_of(b)));
+            if let Some(r) = choice {
+                return self.lowered(r, true, at);
+            }
+        }
+        self.lowered(b, false, at)
+    }
+
+    /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the structurisation's
+    /// table, node by node: a node's code is made once per block.
+    fn lowered(&mut self, b: Bool, reordered: bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
-        if let Some(&v) = self.bools.get(&(at, b)) {
+        if let Some(&v) = self.bools.get(&(at, reordered, b)) {
             return Ok(v);
         }
-        let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
+        let node = match (&self.reordered, reordered) {
+            (Some(r), true) => r.node(b),
+            _ => self.x.st.bools.node(b),
+        };
+        let (atom, lo, hi) = node.expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
         let v = match (lo, hi) {
@@ -5463,20 +5512,20 @@ impl<'a> Lower<'a> {
                 m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
-                let h = self.boolean(h, at)?;
+                let h = self.lowered(h, reordered, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
             (l, Bool::TRUE) => {
-                let l = self.boolean(l, at)?;
+                let l = self.lowered(l, reordered, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, h) => {
-                let l = self.boolean(l, at)?;
-                let h = self.boolean(h, at)?;
+                let l = self.lowered(l, reordered, at)?;
+                let h = self.lowered(h, reordered, at)?;
                 self.s.m.select(at, a, h, l)
             }
         };
-        self.bools.insert((at, b), v);
+        self.bools.insert((at, reordered, b), v);
         Ok(v)
     }
 
@@ -8782,8 +8831,34 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword at a computed byte address of a constant buffer.
+    ///
+    /// [`super::lowering::CBUF_DWORD`]: DXIL's scalar load (`cbufferLoad`, by byte offset),
+    /// which dxil-spirv makes one access into the buffer seen as dwords: one buffer load at a
+    /// computed offset in the driver's code, as the console's `s_buffer_load_dword` with an
+    /// offset register. Without it: the row of the dword (the legacy load, four dwords) and
+    /// three compares and selects to pick the dword, nine instructions for one.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
+        if super::lowering() & super::lowering::CBUF_DWORD != 0 {
+            // Where the address's place in its row is known (a multiple of 16 plus a
+            // constant), the row itself: the dwords of one row are then one load of four (the
+            // driver's `s_buffer_load_b128` at a computed offset), where scalar loads would be
+            // a load and an addition each.
+            let (base, k) = self.s.m.plus_k(a);
+            if let (4, low) = self.s.m.low_bits(base, 8) {
+                let place = low.wrapping_add(k) & 15;
+                if place & 3 == 0 {
+                    let row = self.s.m.i32(k.wrapping_sub(place));
+                    let row = self.s.m.bin(c, Bin::Add, base, row);
+                    let four = self.s.m.i32(4);
+                    let ri = self.s.m.bin(c, Bin::LShr, row, four);
+                    let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, ri]);
+                    return self.s.m.extract(c, r, place >> 2);
+                }
+            }
+            let align = self.s.m.i32(4);
+            return self.s.op(c, "cbufferLoad.i32", Attr::ReadOnly, self.s.t.i32, 58, &[h, a, align]);
+        }
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
         let r = self.s.op(

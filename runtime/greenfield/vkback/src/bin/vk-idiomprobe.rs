@@ -16,6 +16,12 @@
 //! ones, overflowing and underflowing factors, infinities, NaN, subnormals) and compares every
 //! result with the spelled-out rule run on the same GPU (NaN with any NaN; every other result bit
 //! for bit). No game, no store. Usage: `GLSLC=<glslc> vk-idiomprobe [<dir for the .s files>]`.
+//!
+//! `vk-idiomprobe --derived`: the same question for a factor the driver's own optimiser knows
+//! something about (an integer converted to float, a select between constants): it rewrites that
+//! factor's zero test (an integer compare, the select's condition) and its matcher then misses
+//! the idiom (`docs/xuma/xlaudit.md` section 9). Each kind of factor is tried with the idiom as
+//! written and with the factor made opaque in several ways; the reference is computed on the CPU.
 
 use ash::vk;
 use vkback::dev::Dev;
@@ -100,6 +106,107 @@ fn grid() -> Vec<[f32; 3]> {
     v
 }
 
+/// `--derived`: the kinds of second factor (GLSL of `B` from the raw `b`, the same on the CPU).
+const KINDS: [(&str, &str); 5] = [
+    ("float(int)", "float(floatBitsToInt(b) >> 20)"),
+    ("float(uint)", "float(floatBitsToUint(b) >> 20)"),
+    ("float(int&1)", "float(floatBitsToInt(b) & 1)"),
+    ("b>.5?1:0", "(b > 0.5 ? 1.0 : 0.0)"),
+    ("b>.5?2.5:0", "(b > 0.5 ? 2.5 : 0.0)"),
+];
+
+fn kind_cpu(k: usize, b: f32) -> f32 {
+    match k {
+        0 => ((b.to_bits() as i32) >> 20) as f32,
+        1 => (b.to_bits() >> 20) as f32,
+        2 => (b.to_bits() & 1) as f32,
+        3 => {
+            if b > 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => {
+            if b > 0.5 {
+                2.5
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// `--derived`: the ways of writing the product of `A` and the derived `B`.
+/// * `idiom`: as the translator writes it;
+/// * `negneg`: both factors negated on the sign bit (the product of two negations is the product,
+///   and a zero factor gives +0 either way);
+/// * `min`: `B` through a minimum with the largest finite float (the same value: `B` is finite);
+/// * `absbits`: `B`'s sign bit cleared (kinds that are never negative);
+/// * `spelled`: the rule with a minimum of magnitudes (no hardware instruction; for the count).
+const FORMS: [&str; 5] = ["idiom", "negneg", "min", "absbits", "spelled"];
+
+fn derived(fma: bool, k: usize, form: &str) -> Option<String> {
+    let neg = |x: &str| format!("uintBitsToFloat(floatBitsToUint({x}) ^ 0x80000000u)");
+    let (a, b) = match form {
+        "idiom" | "spelled" => ("a".to_string(), "B0".to_string()),
+        "negneg" => (neg("a"), neg("B0")),
+        "min" => ("a".to_string(), "min(B0, 3.4028234663852886e38)".to_string()),
+        // (a signed conversion can be negative)
+        "absbits" if k != 0 => ("a".to_string(), "uintBitsToFloat(floatBitsToUint(B0) & 0x7fffffffu)".to_string()),
+        _ => return None,
+    };
+    let body = match (form, fma) {
+        ("spelled", false) => "r = min(abs(A), abs(B)) == 0.0 ? 0.0 : A * B;",
+        ("spelled", true) => "uint cu = floatBitsToUint(c); r = min(abs(A), abs(B)) == 0.0 ? uintBitsToFloat(cu == 0x80000000u ? 0u : cu) : fma(A, B, c);",
+        (_, false) => "r = (B == 0.0 ? 0.0 : A) * (A == 0.0 ? 0.0 : B);",
+        (_, true) => "r = fma((B == 0.0 ? 0.0 : A), (A == 0.0 ? 0.0 : B), c);",
+    };
+    Some(format!("float B0 = {}; float A = {a}; float B = {b}; {body}", KINDS[k].1))
+}
+
+/// The rule on the CPU (IEEE products; a fused multiply-add).
+fn rule_cpu(fma: bool, a: f32, b: f32, c: f32) -> u32 {
+    let zero = a == 0.0 || b == 0.0;
+    let r = match (fma, zero) {
+        (false, true) => 0.0,
+        (false, false) => a * b,
+        (true, true) => 0.0 + c,
+        (true, false) => a.mul_add(b, c),
+    };
+    r.to_bits()
+}
+
+fn derived_main(gpu: &Gpu, glslc: &str, tmp: &std::path::Path, grid: &[[f32; 3]]) -> Result<(), String> {
+    for fma in [false, true] {
+        let op = if fma { "fma" } else { "mul" };
+        for (k, kind) in KINDS.iter().enumerate() {
+            let want: Vec<u32> = grid.iter().map(|g| rule_cpu(fma, g[0], kind_cpu(k, g[1]), g[2])).collect();
+            for form in FORMS {
+                let Some(src) = derived(fma, k, form) else { continue };
+                let (arith, got) = gpu.run(glslc, tmp, &format!("d_{op}_{k}_{form}"), &glsl(&src), grid)?;
+                let hw = arith.iter().any(|l| l.contains("dx9"));
+                let bad: Vec<String> = grid
+                    .iter()
+                    .zip(got.iter().zip(want.iter()))
+                    .filter(|(_, (g, w))| !(g == w || f32::from_bits(**g).is_nan() && f32::from_bits(**w).is_nan()))
+                    .take(3)
+                    .map(|(x, (g, w))| format!("({:e},{:e},{:e})->{g:#x} want {w:#x}", x[0], x[1], x[2]))
+                    .collect();
+                println!(
+                    "{op} B={:12} {form:8}: {} instr, {}, {} | {}",
+                    kind.0,
+                    arith.len(),
+                    if hw { "HW" } else { "no hw" },
+                    if bad.is_empty() { "EXACT".to_string() } else { format!("DIFFERS {}", bad.join(" ")) },
+                    arith.join(" ; ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Gpu<'a> {
     d: &'a Dev,
     pl: vk::PipelineLayout,
@@ -125,7 +232,7 @@ impl Gpu<'_> {
             let arith: Vec<String> = asm
                 .lines()
                 .map(str::trim)
-                .filter(|l| ["v_mul", "v_fma", "v_mad", "v_cndmask", "v_cmp", "v_min", "v_max", "v_xor", "v_and", "v_or", "v_sub", "v_add", "v_bfi", "v_med3"].iter().any(|p| l.starts_with(p)))
+                .filter(|l| ["v_mul", "v_fma", "v_mad", "v_cndmask", "v_cmp", "v_min", "v_max", "v_xor", "v_and", "v_or", "v_sub", "v_add", "v_bfi", "v_med3", "v_cvt", "v_ashr", "v_lshr"].iter().any(|p| l.starts_with(p)))
                 .map(|l| l.split("  ").next().unwrap_or(l).to_string())
                 .collect();
             for (i, g) in grid.iter().enumerate() {
@@ -158,7 +265,8 @@ impl Gpu<'_> {
 
 fn main() -> Result<(), String> {
     let glslc = std::env::var("GLSLC").map_err(|_| "set GLSLC to glslc.exe".to_string())?;
-    let keep = std::env::args().nth(1).map(std::path::PathBuf::from);
+    let derived = std::env::args().nth(1).as_deref() == Some("--derived");
+    let keep = std::env::args().nth(1).filter(|_| !derived).map(std::path::PathBuf::from);
     // VK_AMD_shader_info on the tool's device.
     // SAFETY: before any thread starts.
     unsafe { std::env::set_var("XUMA_SHADER_INFO", "1") };
@@ -186,7 +294,10 @@ fn main() -> Result<(), String> {
     };
     let gpu = Gpu { d: &d, pl, set, buf, ptr, lanes };
     let mut found = Vec::new();
-    for fma in [false, true] {
+    if derived {
+        derived_main(&gpu, &glslc, &tmp, &grid)?;
+    }
+    for fma in [false, true].into_iter().filter(|_| !derived) {
         let op = if fma { "fma" } else { "mul" };
         for ma in 0..4 {
             for mb in 0..4 {

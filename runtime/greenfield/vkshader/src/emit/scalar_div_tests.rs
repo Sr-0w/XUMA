@@ -155,6 +155,95 @@ fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
     }
 }
 
+/// Dwords of a constant buffer view at computed addresses (`s_buffer_load_dwordx8` at `s0`,
+/// `s_buffer_load_dwordx4` at `s1 + 4`, and `s_buffer_load_dwordx8` at `16 * s2 + 8`, an address
+/// whose place in its row is known): each is the view's dword at that byte, with the row and
+/// selects of the legacy load and with `XUMA_LOWER` CBUF_DWORD (DXIL's scalar load, or the row
+/// where the place in it is known), on the hosts that take the program (D3D12 hosts do not take the
+/// scalar load). Addresses inside the view only (what a host reads past a constant buffer is its own).
+#[test]
+fn constant_buffer_dwords_at_computed_addresses_are_the_views_dwords() {
+    const LOADS: [(u32, u32); 3] = [(16, 8), (24, 4), (28, 8)];
+    let mut words: Vec<u32> = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the constant buffer view)
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+        0xF42C_0404,
+        0x0000_0000, // s_buffer_load_dwordx8 s[16:23], s[8:11], s0
+        0xF428_0604,
+        0x0200_0004, // s_buffer_load_dwordx4 s[24:27], s[8:11], s1, 0x4
+        0x8F02_8402, // s_lshl_b32 s2, s2, 4
+        0xF42C_0704,
+        0x0400_0008, // s_buffer_load_dwordx8 s[28:35], s[8:11], s2, 0x8
+    ];
+    let mut out_dword = 0u32;
+    for (first, n) in LOADS {
+        for k in 0..n {
+            words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | (first + k)); // v_mov_b32 v1, s<first + k>
+            words.push(0x38 << 26 | 0x1C << 18 | (4 * out_dword)); // buffer_store_dword v1, s[12:15], 4 * out_dword
+            words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+            out_dword += 1;
+        }
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let table = |kind, at| crate::UsedResource { kind, root: crate::RootType::Table, table_offset_dwords: at, lower_bound: 0, stride: 4, dwords: 4, user_data: 4, slot: 1 };
+    let native = super::NativeProgram {
+        stage: super::HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![table(crate::ResourceType::Cbv, 0), table(crate::ResourceType::Uav, 8)],
+        io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let make = || {
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts { native: &native, p: &p, st: &st, io: &io, res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
+        let mut cs = host_shader(l);
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut cs.dxil).unwrap();
+        }
+        cs
+    };
+    // 32 dwords: every address below is inside the view.
+    let data: Vec<u32> = (0..32u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
+    for bits in [super::lowering::DEFAULT, super::lowering::DEFAULT & !super::lowering::CBUF_DWORD] {
+        let cs = super::with_lowering(bits, || both(make));
+        // (The scalar load is an operation DXC never writes and D3D12 hosts do not take: this
+        // machine's hardware driver loses its device compiling it and WARP faults, 2026-12-10.
+        // That lowering runs on the Vulkan host, the path the title's programs take; the legacy
+        // one on every host.)
+        let scalar = bits & super::lowering::CBUF_DWORD != 0;
+        let devices: &[(&'static str, bool)] = if scalar { &[] } else { &[("hardware", false), ("warp", true)] };
+        let backends = Backends::and_vulkan(&cs, devices, Refused::Fails);
+        if !backends.any() {
+            eprintln!("no host; the dispatch is skipped");
+            return;
+        }
+        for (s0, s1, s2) in [(0u32, 0u32, 0u32), (16, 0, 1), (24, 4, 5), (40, 28, 3), (96, 108, 2), (8, 12, 4), (4, 52, 5)] {
+            let ran = backends.each(&Dispatch {
+                roots: vec![(0, Root::Constants(vec![s0, s1, s2, 0, 0]))],
+                views: &[View::Cbv(&data), View::RawUav(32)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            });
+            let want: Vec<u32> = (0..8).map(|k| data[(s0 / 4 + k) as usize]).chain((0..4).map(|k| data[((s1 + 4) / 4 + k) as usize])).chain((0..8).map(|k| data[(4 * s2 + 2 + k) as usize])).collect();
+            assert!(!ran.is_empty(), "no host ran lowering {bits}");
+            for (label, out) in ran {
+                assert_eq!(out[0][..20], want[..], "{label}: offsets {s0} and {s1}, lowering {bits}");
+            }
+        }
+    }
+}
+
 /// Pass B item 1 (direct descriptors): a constant buffer view read through a table. Where the
 /// slot's record names the view whole (tag, kind 1: address and size inline), its dwords come
 /// from title memory at the record's address, bounded by the record's size, and the host's
