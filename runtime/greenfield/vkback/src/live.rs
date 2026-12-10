@@ -681,9 +681,17 @@ impl Live {
             self.call_inner(seq, this, &rec.call, slots, lists);
             self.be.hot_counts.inc_call_other();
         } else {
-            let t0 = crate::tick::Tick::now();
+            let (t0, c0) = (crate::tick::Tick::now(), crate::lat::cpu_start());
             self.call_inner(seq, this, &rec.call, slots, lists);
             self.be.pf(label, t0);
+            if c0 != 0 {
+                self.be.pf_cpu(match &rec.call {
+                    Call::Execute { .. } => "cpu: live: call Execute",
+                    Call::Signal { .. } => "cpu: live: call Signal",
+                    Call::Present { .. } => "cpu: live: call Present",
+                    _ => "cpu: live: call Wait or FenceSignal",
+                }, c0);
+            }
         }
         // Every serial the timeline will reach goes to the fence watcher, whoever submitted it:
         // an Execute, the setup work a present flushes (`flush_setup`), anything else. A queue
@@ -1065,8 +1073,9 @@ impl Live {
     /// Runs `calls` in the order of `picks` (index, with its slot reads): a whole list, or a part
     /// of a cut one (`Cut::picks`).
     fn run_list(&mut self, list: u64, calls: &[Rec], picks: impl Iterator<Item = (usize, bool)>) {
-        let t0 = crate::tick::Tick::now();
+        let (t0, c0) = (crate::tick::Tick::now(), crate::lat::cpu_start());
         self.run_list_inner(list, calls, picks);
+        self.be.pf_cpu("cpu: live: run_list", c0);
         for (k, ns, n) in fastlist::CallTimer::take() {
             self.be.pf_add_n(k, std::time::Duration::from_nanos(ns), n);
         }

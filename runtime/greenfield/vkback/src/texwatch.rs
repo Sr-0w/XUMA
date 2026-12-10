@@ -136,6 +136,9 @@ pub struct TexWatch {
     pub put_off: (u64, u64, u64),
     /// Guard requests not yet published ([`TexWatch::publish`]).
     pub outbox: Vec<(u64, u64)>,
+    /// `XUMA_TEXSTREAM` (texstream.rs): the requests leave in one call per submission, and a copy
+    /// watched again over the same memory asks only for its guard again (no release first).
+    pub batched: bool,
     /// Textures shown without what their memory holds now, since when and how ([`Stale`]): the
     /// measure of row 5's garbage while pages arrive (texture-seconds, [`TexWatch::stale_report`]).
     stale: HashMap<u64, (std::time::Instant, Stale)>,
@@ -232,7 +235,19 @@ impl TexWatch {
         let same = self.of.get(&id) == Some(&title);
         let (ahead, batch) = (same && self.gpu_ahead.contains(&id), same && self.gpu_wrote_batch.contains(&id));
         self.remove(id);
-        self.outbox.push(title);
+        if same && self.batched {
+            // The same memory watched again: the release `remove` just asked for goes (vk309: every
+            // texture whose first fill was put off was watched twice), but the guard is asked
+            // again. Guarding again also covers again the other views of its pages, which a
+            // fault or a mapping change may have opened since. Without it, a store through such a
+            // view was found only later, by a fingerprint, out of its order (vk335 under STRICT,
+            // C8 "noted by: other view+unwatched"). It rides the same batched call.
+            self.outbox.pop();
+        }
+        // (A request for the same guard still waiting in the batch is that guard: not twice.)
+        if !(self.batched && self.outbox.contains(&title)) {
+            self.outbox.push(title);
+        }
         self.of.insert(id, title);
         if ahead {
             self.ahead_set(id);
@@ -638,6 +653,11 @@ impl TexWatch {
     /// Takes all queued setup image layout transitions and clears.
     pub fn take_pending_img_setup(&mut self) -> (Vec<(vk::Image, vk::ImageSubresourceRange)>, Vec<(vk::Image, vk::ImageSubresourceRange, bool)>) {
         (std::mem::take(&mut self.pending_img_barriers), std::mem::take(&mut self.pending_img_clears))
+    }
+
+    /// Whether guard requests wait for [`TexWatch::publish`].
+    pub fn has_requests(&self) -> bool {
+        !self.outbox.is_empty()
     }
 
     /// Hands the guard requests to the PE side.

@@ -464,8 +464,14 @@ fn rig() -> Rig {
     let cpu_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cpu = cpu_reads.clone();
     be.set_texture_provider(Box::new(move |k| {
-        let frame::texture::TexKey::Object(id) = k else { return None };
-        let (desc, address) = *known.lock().unwrap().get(id)?;
+        // (A placed texture is its own description, as the live provider reads it: `live.rs` `provide`.)
+        let (desc, address) = match k {
+            frame::texture::TexKey::Object(id) => *known.lock().unwrap().get(id)?,
+            frame::texture::TexKey::Placed { address, desc } => {
+                let bytes: Vec<u8> = desc.iter().flat_map(|w| w.to_le_bytes()).collect();
+                (ResourceDesc::parse(&bytes)?, *address)
+            }
+        };
         let info = frame::texture::TextureInfo::build(*k, desc, Some(address), None, 0)?;
         if !cpu.load(std::sync::atomic::Ordering::Acquire) {
             return Some((info, None));
@@ -2178,6 +2184,261 @@ fn p1_11_allocations_past_the_budget_evict_idle_copies_and_succeed() {
     assert!(after.reclaimed.1 > before.reclaimed.1, "P1-11: nothing was evicted although {} MiB of copies were made within {} MiB: the limit did not bind (the test shows nothing)", textures as u64 * TEX_BYTES >> 20, 12);
 }
 
+/// docs/xuma/streaming.md section 10 (vk312): the card at its limit with two blocks of texture
+/// copies in which every other copy is shown by a slot. A texture twice a copy's size then needs
+/// a contiguous range no window of idle copies gives, and no block is idle copies alone: until
+/// 2026-12-09 the allocation passed the limit (rule 32). A block of copies is emptied whole
+/// instead: its idle copies evicted, the ones slots show released and made again when their
+/// records are read again. No overrun, the large texture reads right, and so does every texture
+/// the slots show at the next Execute.
+/// The copies made again are objects' textures made at a slot write with this present's refresh
+/// budget spent: their first fill is owed ahead of the lists all the same (a texture a slot
+/// shows is never left unfilled behind it), with the per-texture path and with the stream's.
+#[test]
+fn a_block_of_copies_is_evacuated_before_an_allocation_passes_the_limit() {
+    for level in [0u32, 1] {
+        let mut r = live_rig();
+        r.be().set_texstream(level);
+        const SIDE_B: u32 = 256;
+        const SMALL: u64 = (SIDE_B * SIDE_B * 4) as u64 * 2;
+        const LARGE: u64 = (SIDE_B * SIDE_B * 4) as u64 * 4;
+        const N: usize = 16;
+        let pages = (N as u64 * SMALL + LARGE) / PAGE;
+        let w = window_low(256 * MIB);
+        let mut title = Title::new(&r.mem, pages + 1);
+        let (tex0, out, heap) = (w, w + 128 * MIB as usize, w + 160 * MIB as usize);
+        let at = |n: usize| tex0 + n * SMALL as usize;
+        let tag = |n: usize| 0x3300_0000u32 + ((n as u32) << 16);
+        for p in 0..pages {
+            title.map(tex0 + (p * PAGE) as usize, p);
+        }
+        for n in 0..N {
+            fill_words(at(n), (SMALL / 4) as usize, tag(n));
+        }
+        fill_words(at(N), (LARGE / 4) as usize, tag(N));
+        title.map(out, pages);
+        unsafe { std::ptr::write_bytes(out as *mut u8, 0, PG) };
+        r.view_heap(heap);
+        let slot = |i: u32| heap + i as usize * 32;
+        let id = |n: usize| 0x7000 + n as u64;
+        let books = umem::budget::for_device(r.mem.device().handle()).expect("the device's books");
+        let outp = out as u64;
+        // One texture made and read: the renderer holds what it holds without the copies.
+        r.texture_sized(id(0), at(0), SIDE_B, 2);
+        let v = r.execute_with_slots(&[(slot(0), id(0))], |be| {
+            assert!(be.probe_slot(0, outp), "the slot probe was not recorded");
+        });
+        r.wait(v);
+        // The other fifteen, each shown at its slot: two blocks of copies.
+        let mut shown = vec![(slot(0), id(0))];
+        for n in 1..N {
+            r.texture_sized(id(n), at(n), SIDE_B, 2);
+            shown.push((slot(n as u32), id(n)));
+        }
+        let v = r.execute_with_slots(&shown, |_| {});
+        r.wait(v);
+        // Every other slot shows texture 0 instead: the odd textures are idle, between shown ones.
+        let odd: Vec<(usize, u64)> = (1..N).step_by(2).map(|n| (slot(n as u32), id(0))).collect();
+        let v = r.execute_with_slots(&odd, |_| {});
+        r.wait(v);
+        // The limit: what is held once the spare blocks went back. With presents at the limit
+        // (level 1) the reserve evacuates a block ahead of the allocation; without (level 0) the
+        // reclaimer does at the allocation.
+        books.set_cap(Kind::Vram, Some(books.held_on(Kind::Vram)));
+        if level == 0 {
+            // (The arena's maker may still hand over a block asked for ahead.)
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            r.be().arena_give_back_empty();
+        } else {
+            r.present();
+            r.present();
+        }
+        let limit = books.held_on(Kind::Vram);
+        books.set_cap(Kind::Vram, Some(limit));
+        let before = books.report();
+        let counts = r.be().reclaim_report();
+        // An Execute as the live loop makes it: the slots written, then the records of the slots
+        // released meanwhile read again (`Live::retry_slot_reads`: here, what each slot shows).
+        let mut showing: std::collections::HashMap<usize, u64> = (0..N).map(|n| (slot(n as u32), if n % 2 == 0 { id(n) } else { id(0) })).collect();
+        let mut execute = |r: &mut Rig, slots: &[(usize, u64)], record: &dyn Fn(&mut VulkanBackend)| {
+            let seq = r.event();
+            let be = r.be();
+            be.derived_reach();
+            be.index_slots_begin();
+            let write = |be: &mut VulkanBackend, addr: usize, texture: u64, pass: u32| {
+                let view = frame::views::View::Shader { resource: texture, desc: Some(SRV_2D) };
+                be.write_view(&frame::backend::SlotView { addr: addr as u64, words: [seq as u32, texture as u32, pass], resolved: frame::views::Resolved::View(view) });
+            };
+            for &(addr, texture) in slots {
+                showing.insert(addr, texture);
+                write(be, addr, texture, 1);
+            }
+            for addr in be.retry_slots_now() {
+                if let Some(&texture) = showing.get(&(addr as usize)) {
+                    write(be, addr as usize, texture, 2);
+                }
+            }
+            be.index_slots_end();
+            be.refresh_dirty();
+            be.begin_list(LIST, ALLOCATOR, 0);
+            record(be);
+            be.end_list(LIST);
+            be.submit(QUEUE, &[LIST]);
+            be.submitted_serial()
+        };
+        let (errors, said) = (umem::loud::total(), umem::loud::count("budget: slots released by an evacuation at the limit read null in this submission (their records are read again at the next Execute)"));
+        // The large texture, shown at slot 20 and read.
+        r.texture_sized(id(N), at(N), SIDE_B, 4);
+        let v = execute(&mut r, &[(slot(20), id(N))], &|be| {
+            be.probe_slot(20, outp);
+        });
+        r.wait(v);
+        let large = unsafe { (rd(out), rd(out + 4)) };
+        // The next Execute reads the records of the even slots again (the live loop's retries do;
+        // here the test writes them), with the refresh budget of the present spent.
+        r.be().refresh_budget_spent();
+        let even: Vec<(usize, u64)> = (0..N).step_by(2).map(|n| (slot(n as u32), id(n))).collect();
+        let v = execute(&mut r, &even, &|be| {
+            for n in (0..N).step_by(2) {
+                be.probe_slot(n as u32, outp + 8 + n as u64 * 4);
+            }
+        });
+        r.wait(v);
+        // (At the limit, level 0, the block freed went to the large texture's own memory: making
+        // the released copies again evacuates a second block during the retries, whose slots are
+        // read again only at the next Execute. That is the error the reclaimer says then; the
+        // present's evacuation, level 1, is what keeps a run out of this case.)
+        const NULL_AT_SUBMIT: &str = "budget: slots released by an evacuation at the limit read null in this submission (their records are read again at the next Execute)";
+        let errors = umem::loud::total() - errors - if level == 0 { umem::loud::count(NULL_AT_SUBMIT) - said } else { 0 };
+        let mut wrong = vec![];
+        for n in (0..N).step_by(2) {
+            let got = unsafe { (rd(out + 8 + n * 4), rd(out + 12 + n * 4)) };
+            if got != (tag(n), PROBE_RAN) {
+                wrong.push(format!("slot {n}: read {:#x} (mark {:#x}), its texture is {:#x}", got.0, got.1, tag(n)));
+            }
+        }
+        let after = books.report();
+        let held = books.held_on(Kind::Vram);
+        let reclaim = r.be().reclaim_report();
+        books.set_cap(Kind::Vram, None);
+        title.end();
+        r.end();
+        println!("level {level}:\n{counts}\n{reclaim}");
+        assert_eq!(large, (tag(N), PROBE_RAN), "level {level}: the large texture does not read right");
+        assert_eq!(after.overruns, before.overruns, "level {level}: the allocation passed the memory limit although a block of copies could be emptied\n{reclaim}");
+        assert!(held <= limit, "level {level}: VRAM held {held} past the limit {limit}");
+        let not = if level == 0 { "blocks of copies evacuated 0 at the limit" } else { ", 0 at presents" };
+        assert!(!reclaim.contains(not), "level {level}: no block was evacuated where expected (the test shows nothing): {reclaim}");
+        assert!(wrong.is_empty(), "level {level}: a texture a slot shows does not read right after the evacuation:\n  {}", wrong.join("\n  "));
+        assert_eq!(errors, 0, "level {level}: rule-32 errors under the limit: {:?}\n{reclaim}", umem::loud::summary());
+    }
+}
+
+/// CONTRACTS.md C11 L1: an image let go between two lists of one Execute is read by the first
+/// list, recorded and not submitted. A setup flush made before the Execute's submission takes
+/// the next serial and completes first: the image must outlive it (stamped with the Execute's
+/// own submission, `hold_serial`). Until 2026-12-09 only an open command buffer counted as
+/// recorded work: between two lists the image was stamped with the next serial and destroyed
+/// when the flush completed, before the list that reads it ran.
+#[test]
+fn c11_l1_an_image_let_go_between_two_lists_outlives_a_setup_flush_before_their_submission() {
+    let mut r = live_rig();
+    let (ta, tb, tc) = (0xa600_0000u32, 0xb600_0000u32, 0xc600_0000u32);
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    for (at, tag) in s.tex.iter().zip([ta, tb, tc]) {
+        fill_words_swizzled(*at, 2, tag);
+    }
+    const A: u64 = 0x1031;
+    const B: u64 = 0x1032;
+    const C: u64 = 0x1033;
+    r.texture_layers(A, s.tex[0], 0, 2);
+    r.texture_layers(B, s.tex[1], 0, 2);
+    let i = 5u32;
+    let out = s.out as u64;
+    let v = r.execute_with_slots(&[(s.slot(i), A)], |be| {
+        assert!(be.probe_slot(i, out), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = s.probe(0);
+    // The Execute: its first list reads slot i (A).
+    let seq = r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.index_slots_begin();
+    be.index_slots_end();
+    be.refresh_dirty();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_slot(i, out + 8);
+    be.end_list(LIST);
+    // Between its lists: slot i shows B from here on, and the title lets A go.
+    let view = frame::views::View::Shader { resource: B, desc: Some(SRV_2D) };
+    be.write_view(&frame::backend::SlotView { addr: s.slot(i) as u64, words: [seq as u32, B as u32, 1], resolved: frame::views::Resolved::View(view) });
+    be.destroy_object(A);
+    let held = be.mem_report();
+    // Setup work of its own (a texture made now), flushed and completed before the submission.
+    r.texture_layers(C, s.tex[2], 0, 2);
+    let be = r.be();
+    be.flush_setup();
+    let flushed = be.submitted_serial();
+    r.wait(flushed);
+    let be = r.be();
+    be.retire_now();
+    let after_flush = be.mem_report();
+    // The second list, and the submission of both.
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_slot(i, out + 16);
+    be.end_list(LIST);
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    r.wait(v);
+    let (in_first, in_second) = (s.probe(1), s.probe(2));
+    s.end(r);
+    assert_eq!(first, (ta, PROBE_RAN), "the slot does not show its texture: the test's setup is wrong");
+    assert!(held.contains("retired, not freed yet 1 "), "the image let go is not in the retire queue (the test shows nothing): {held}");
+    assert!(after_flush.contains("retired, not freed yet 1 "), "C11 L1: the image a recorded list reads was destroyed when a setup flush completed, before the list's submission: {after_flush}");
+    // The GPU reads a slot's descriptor when the list executes, as the console reads its heap:
+    // the first list sees B, written before the submission. What L1 guards is that A, which it
+    // could still reference, was not freed under it: the probe reads a live texture's bytes.
+    assert!(in_first == (ta, PROBE_RAN) || in_first == (tb, PROBE_RAN), "C11 L1: the first list read no live texture (freed memory?): {in_first:x?}");
+    assert_eq!(in_second, (tb, PROBE_RAN), "the second list did not read the texture the slot shows since");
+}
+
+/// CONTRACTS.md C11 L3: a block of copies slots show is not evacuated while a list is recorded
+/// and not submitted (open, or closed and waiting for the Execute's submission): the list may
+/// read the copies through their slots, so their images could not be freed before its
+/// submission. Once the lists are submitted the same call empties the block.
+#[test]
+fn c11_l3_no_evacuation_under_recorded_lists() {
+    let mut r = live_rig();
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    fill_words_swizzled(s.tex[0], 2, 0xa200_0000);
+    const A: u64 = 0x1041;
+    r.texture_layers(A, s.tex[0], 0, 2);
+    let i = 6u32;
+    let out = s.out as u64;
+    let v = r.execute_with_slots(&[(s.slot(i), A)], |_| {});
+    r.wait(v);
+    r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_slot(i, out);
+    let open = be.evacuate_now();
+    be.end_list(LIST);
+    let closed = be.evacuate_now();
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    let submitted = be.evacuate_now();
+    let line = be.reclaim_report();
+    r.wait(v);
+    let got = s.probe(0);
+    s.end(r);
+    assert_eq!((open, closed), (0, 0), "C11 L3: a block of copies was evacuated under a recorded list ({open} copies with the list open, {closed} with it closed)");
+    assert!(line.contains("2 not made inside recorded lists"), "the refusals are not counted: {line}");
+    assert!(submitted >= 1, "the block was not evacuated once its readers were submitted (the test shows nothing)");
+    assert_eq!(got, (0xa200_0000, PROBE_RAN), "the list did not read the texture its slot showed");
+}
+
 /// Audit C3 (performance-architecture-audit.md): with the card at its limit the reserve is short
 /// at every present. The search for copies to evict (every image no slot names, every block) runs
 /// when a copy may have become evictable since a search that took all there was, not at every
@@ -3010,6 +3271,176 @@ fn card_copies_are_reached_by_written_wrote_pages_and_evicted_by_gpu_writes() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The texture stream (vkback texstream.rs; docs/xuma/streaming.md; `XUMA_TEXSTREAM`)
+// ---------------------------------------------------------------------------------------------
+
+/// The title's record of a shader view placed over a swizzled texture of `layers` layers at
+/// `address` (no resource object: the description words, then the view's with the address in
+/// words 10 and 11). Swizzled, so always a copy filled from title memory.
+fn placed_texture(address: usize, layers: u16) -> frame::views::View {
+    let mut resource = [0u32; 14];
+    resource[0] = 3;
+    resource[4] = SIDE;
+    resource[6] = SIDE;
+    resource[7] = u32::from(layers) | 1 << 16;
+    resource[8] = RGBA8;
+    resource[9] = 1;
+    resource[11] = copy_layout(layers);
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&SRV_2D);
+    desc[10] = address as u32;
+    desc[11] = (address as u64 >> 32) as u32;
+    frame::views::View::Placed { unordered: false, resource, desc }
+}
+
+const STREAM_NOT_DRAINED: &str = "texture stream: a submission while textures its slots show were noticed and not drained (no fill ordered ahead of it)";
+
+/// The stream's batch (streaming.md sections 3 and 5), on the production path of placed textures
+/// named by an Execute's index slots:
+/// * the textures are noticed at their slot writes and nothing is asked of the guard layer then;
+/// * the drain ahead of the lists registers them and orders their first fills: the lists read
+///   their contents, never an empty texture;
+/// * a store made after the notice and before the submission is in what the fill reads (the fill
+///   runs on the GPU behind the submission);
+/// * the guards of the whole batch are asked for before the submission that holds the fills is
+///   handed to the queue, in one call: none waits past it;
+/// * there is no final state: a write reported after the fill (an exact writer, then the guards)
+///   reaches the copy before the next lists.
+/// The same reads with the per-texture path (`XUMA_TEXSTREAM=0`) as the control.
+#[test]
+fn stream_placed_textures_are_registered_guarded_and_filled_with_their_batch() {
+    for level in [0u32, 1] {
+        let mut r = live_rig();
+        r.be().set_texstream(level);
+        let (ta, tb) = (0xa700_0000u32, 0xb700_0000u32);
+        let s = slot_scene(&mut r, [0, 0, 0]);
+        fill_words_swizzled(s.tex[0], 2, ta);
+        fill_words_swizzled(s.tex[1], 2, tb);
+        let (i, j) = (11u32, 12u32);
+        let out = s.out as u64;
+        let errors = umem::loud::count(STREAM_NOT_DRAINED);
+        let _ = vkback::texwatch::take_requests(usize::MAX);
+        // The Execute, step by step as `live.rs` makes it.
+        r.event();
+        let be = r.be();
+        be.derived_reach();
+        be.index_slots_begin();
+        for (slot, at) in [(i, s.tex[0]), (j, s.tex[1])] {
+            be.write_view(&frame::backend::SlotView { addr: s.slot(slot) as u64, words: [1, slot, 2], resolved: frame::views::Resolved::View(placed_texture(at, 2)) });
+        }
+        be.index_slots_end();
+        let asked_at_the_notice = vkback::texwatch::take_requests(usize::MAX).len();
+        // A store of the title between the notice and the submission.
+        let tb2 = 0xb800_0000u32;
+        fill_words_swizzled(s.tex[1], 2, tb2);
+        be.refresh_dirty();
+        let asked_at_the_drain = vkback::texwatch::take_requests(usize::MAX).len();
+        be.begin_list(LIST, ALLOCATOR, 0);
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+        be.end_list(LIST);
+        be.submit(QUEUE, &[LIST]);
+        let asked_at_the_submission = vkback::texwatch::take_requests(usize::MAX);
+        let waiting = be.texw.has_requests();
+        let v = be.submitted_serial();
+        r.wait(v);
+        let first = (s.probe(0), s.probe(1));
+        // No final state: an exact write, then a store the guards report.
+        let ta2 = 0xa900_0000u32;
+        fill_words_swizzled(s.tex[0], 2, ta2);
+        r.title_wrote(s.tex[0], PAGE);
+        let tb3 = 0xba00_0000u32;
+        fill_words_swizzled(s.tex[1], 2, tb3);
+        r.guard_reported(s.tex[1]);
+        // (A report by page is filled within the refresh's budget of the present: a new one.)
+        r.present();
+        let v = r.execute_with_slots(&[], |be| {
+            be.probe_slot(i, out + 16);
+            be.probe_slot(j, out + 24);
+        });
+        r.wait(v);
+        let later = (s.probe(2), s.probe(3));
+        let errors = umem::loud::count(STREAM_NOT_DRAINED) - errors;
+        s.end(r);
+        assert_eq!(first, ((ta, PROBE_RAN), (tb2, PROBE_RAN)), "level {level}: the lists did not read the textures' contents at their first use (texel, mark of slots i and j); the second holds the store made before its submission");
+        assert_eq!(later, ((ta2, PROBE_RAN), (tb3, PROBE_RAN)), "level {level}: a write reported after the first fill did not reach the copy");
+        assert_eq!(errors, 0, "level {level}: a submission left with noticed textures");
+        let guards = |v: &[(u64, u64)]| v.iter().filter(|r| r.1 & vkback::texwatch::UNGUARD == 0).count();
+        if level >= 1 {
+            assert_eq!((asked_at_the_notice, asked_at_the_drain), (0, 0), "guards were asked for per texture, before the batch's submission");
+            assert_eq!(guards(&asked_at_the_submission), 2, "the batch's guards were not asked for with its submission: {asked_at_the_submission:x?}");
+            assert!(!waiting, "guard requests waited past the submission that holds their fills");
+        } else {
+            assert!(asked_at_the_notice + asked_at_the_drain >= 2, "the control arm did not take the per-texture path");
+        }
+    }
+}
+
+/// A texture noticed by an Execute whose lists are left out (dropped under lag: no drain, no
+/// submission) is drained by the next Execute: its guard goes up with the submission that holds
+/// its first fill, and that fill holds a store made in between.
+#[test]
+fn stream_a_texture_noticed_by_one_execute_and_drained_by_a_later_one_is_guarded_with_its_fill() {
+    let mut r = live_rig();
+    r.be().set_texstream(1);
+    let ta = 0xa300_0000u32;
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    fill_words_swizzled(s.tex[0], 2, ta);
+    let i = 21u32;
+    let out = s.out as u64;
+    let _ = vkback::texwatch::take_requests(usize::MAX);
+    r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.index_slots_begin();
+    be.write_view(&frame::backend::SlotView { addr: s.slot(i) as u64, words: [1, i, 2], resolved: frame::views::Resolved::View(placed_texture(s.tex[0], 2)) });
+    be.index_slots_end();
+    // (No refresh, no lists, no submission: the Execute's lists were dropped.)
+    let asked_early = vkback::texwatch::take_requests(usize::MAX).len();
+    let ta2 = 0xa400_0000u32;
+    fill_words_swizzled(s.tex[0], 2, ta2);
+    let v = r.execute_with_slots(&[], |be| {
+        be.probe_slot(i, out);
+    });
+    let asked = vkback::texwatch::take_requests(usize::MAX);
+    let waiting = r.be().texw.has_requests();
+    r.wait(v);
+    let got = s.probe(0);
+    s.end(r);
+    assert_eq!(asked_early, 0, "a guard was asked for at the notice");
+    assert_eq!(asked.iter().filter(|r| r.1 & vkback::texwatch::UNGUARD == 0).count(), 1, "the guard did not go up with the submission of the fill: {asked:x?}");
+    assert!(!waiting);
+    assert_eq!(got, (ta2, PROBE_RAN), "the first fill, made by a later drain, does not hold the bytes there at its submission");
+}
+
+/// A texture noticed and ended within one batch of slot reads (another description placed at its
+/// address before the drain) is not registered, filled or guarded; the one that replaced it is.
+#[test]
+fn stream_a_texture_superseded_before_its_drain_leaves_nothing_behind() {
+    let mut r = live_rig();
+    r.be().set_texstream(1);
+    let ta = 0xa500_0000u32;
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    fill_words_swizzled(s.tex[0], 3, ta);
+    let (i, j) = (31u32, 32u32);
+    let out = s.out as u64;
+    let _ = vkback::texwatch::take_requests(usize::MAX);
+    let before = umem::loud::total();
+    let v = r.execute_views(&[(s.slot(i), placed_texture(s.tex[0], 2)), (s.slot(j), placed_texture(s.tex[0], 3))], |be| {
+        be.probe_slot(j, out);
+    });
+    let asked = vkback::texwatch::take_requests(usize::MAX);
+    r.wait(v);
+    let got = s.probe(0);
+    let line = r.be().stream_report();
+    let errors = umem::loud::total() - before;
+    s.end(r);
+    assert_eq!(got, (ta, PROBE_RAN), "the texture placed last does not hold its memory's bytes");
+    assert_eq!(asked.len(), 1, "one guard request, for the texture that stayed: {asked:x?}");
+    assert!(line.contains("noticed 2, registered by drains 1 in 1 drains, gone before their drain 1"), "the stream's line: {line}");
+    assert_eq!(errors, 0, "rule-32 errors in the batch");
+}
+
+// ---------------------------------------------------------------------------------------------
 // Replicas (umem replica.rs, vkback derived/replica.rs and derived/resolve.rs; ARCHITECTURE.md
 // 13.2; docs/xuma/pass-a.md "Card-side copies, second design")
 // ---------------------------------------------------------------------------------------------
@@ -3201,73 +3632,4 @@ fn an_unordered_view_over_a_replica_sends_its_readers_back_to_the_window() {
     assert_eq!(on_window, 0x7700_0000, "after an unordered view over the range the shader view still read the replica");
     assert_eq!(after.views, 0, "{after:?}");
     assert!(after.evicted[umem::replica::Evict::Unordered as usize] >= 1, "{after:?}");
-}
-
-/// CONTRACTS.md C11 L1: an image let go between two lists of one Execute is read by the first
-/// list, recorded and not submitted. A setup flush made before the Execute's submission takes
-/// the next serial and completes first: the image must outlive it (stamped with the Execute's
-/// own submission, `hold_serial`). Until 2026-12-09 only an open command buffer counted as
-/// recorded work: between two lists the image was stamped with the next serial and destroyed
-/// when the flush completed, before the list that reads it ran.
-#[test]
-fn c11_l1_an_image_let_go_between_two_lists_outlives_a_setup_flush_before_their_submission() {
-    let mut r = live_rig();
-    let (ta, tb, tc) = (0xa600_0000u32, 0xb600_0000u32, 0xc600_0000u32);
-    let s = slot_scene(&mut r, [0, 0, 0]);
-    for (at, tag) in s.tex.iter().zip([ta, tb, tc]) {
-        fill_words_swizzled(*at, 2, tag);
-    }
-    const A: u64 = 0x1031;
-    const B: u64 = 0x1032;
-    const C: u64 = 0x1033;
-    r.texture_layers(A, s.tex[0], 0, 2);
-    r.texture_layers(B, s.tex[1], 0, 2);
-    let i = 5u32;
-    let out = s.out as u64;
-    let v = r.execute_with_slots(&[(s.slot(i), A)], |be| {
-        assert!(be.probe_slot(i, out), "the slot probe was not recorded");
-    });
-    r.wait(v);
-    let first = s.probe(0);
-    // The Execute: its first list reads slot i (A).
-    let seq = r.event();
-    let be = r.be();
-    be.derived_reach();
-    be.index_slots_begin();
-    be.index_slots_end();
-    be.refresh_dirty();
-    be.begin_list(LIST, ALLOCATOR, 0);
-    be.probe_slot(i, out + 8);
-    be.end_list(LIST);
-    // Between its lists: slot i shows B from here on, and the title lets A go.
-    let view = frame::views::View::Shader { resource: B, desc: Some(SRV_2D) };
-    be.write_view(&frame::backend::SlotView { addr: s.slot(i) as u64, words: [seq as u32, B as u32, 1], resolved: frame::views::Resolved::View(view) });
-    be.destroy_object(A);
-    let held = be.mem_report();
-    // Setup work of its own (a texture made now), flushed and completed before the submission.
-    r.texture_layers(C, s.tex[2], 0, 2);
-    let be = r.be();
-    be.flush_setup();
-    let flushed = be.submitted_serial();
-    r.wait(flushed);
-    let be = r.be();
-    be.retire_now();
-    let after_flush = be.mem_report();
-    // The second list, and the submission of both.
-    be.begin_list(LIST, ALLOCATOR, 0);
-    be.probe_slot(i, out + 16);
-    be.end_list(LIST);
-    be.submit(QUEUE, &[LIST]);
-    let v = be.submitted_serial();
-    r.wait(v);
-    let (in_first, in_second) = (s.probe(1), s.probe(2));
-    s.end(r);
-    assert_eq!(first, (ta, PROBE_RAN), "the slot does not show its texture: the test's setup is wrong");
-    assert!(held.contains("retired, not freed yet 1 "), "the image let go is not in the retire queue (the test shows nothing): {held}");
-    assert!(after_flush.contains("retired, not freed yet 1 "), "C11 L1: the image a recorded list reads was destroyed when a setup flush completed, before the list's submission: {after_flush}");
-    // The GPU reads a slot's descriptor when the list executes, as the console reads its heap:
-    // the first list sees B, written before the submission. What L1 guards is that A, which it
-    // could still reference, was not freed under it: the probe reads a live texture's bytes.
-    assert!(in_first == (ta, PROBE_RAN) || in_first == (tb, PROBE_RAN), "C11 L1: the first list read no live texture (freed memory?): {in_first:x?}");
-    assert_eq!(in_second, (tb, PROBE_RAN), "the second list did not read the texture the slot shows since");
 }

@@ -29,6 +29,54 @@ pub fn on() -> bool {
     ON.load(Relaxed)
 }
 
+/// `XUMA_LAT_CPU=1` (debug, with `VKB_LAT`; owner: branch xuma/streaming): the calling thread's
+/// CPU time over a few coarse labels of the renderer, beside their wall time, as labels of their
+/// own (`cpu: <label>`). vk314: in the frames of 150 ms or more the renderer is busy 51 s and on
+/// the CPU 31 s; no instrument says under which label the other 20 s are spent off it (a lock, a
+/// wait, a system call that blocks). Off: one relaxed load a site. Removal: when those seconds
+/// have a name.
+pub fn cpu_on() -> bool {
+    static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *CPU.get_or_init(|| crate::envc!("XUMA_LAT_CPU").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The calling thread's cycle count now (0 with `cpu_on` off): the start of a `cpu:` span.
+#[inline]
+pub fn cpu_start() -> u64 {
+    if !cpu_on() {
+        return 0;
+    }
+    thread_cycles()
+}
+
+fn thread_cycles() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut c = 0u64;
+    // SAFETY: the pseudo handle of the calling thread and a local to write to.
+    if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) } == 0 {
+        return 0;
+    }
+    c
+}
+
+/// The CPU time of the calling thread since `start` (`cpu_start`); None with the measure off.
+/// Cycles are turned into time by the cycle rate measured once (10 ms of this thread spinning).
+pub fn cpu_since(start: u64) -> Option<std::time::Duration> {
+    if start == 0 {
+        return None;
+    }
+    static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let hz = *HZ.get_or_init(|| {
+        let (c0, t0) = (thread_cycles(), std::time::Instant::now());
+        while t0.elapsed() < std::time::Duration::from_millis(10) {
+            std::hint::spin_loop();
+        }
+        ((thread_cycles().saturating_sub(c0)) as f64 / t0.elapsed().as_secs_f64()).max(1.0)
+    });
+    Some(std::time::Duration::from_secs_f64(thread_cycles().saturating_sub(start) as f64 / hz))
+}
+
 pub fn now_ns() -> u64 {
     {
         use std::sync::OnceLock;

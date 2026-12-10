@@ -404,24 +404,16 @@ impl VulkanBackend {
             return;
         }
         let heap = self.view_heaps.first().map_or(0, |&(s, _)| s);
-        let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
-        self.count_remade(crate::remade::Why::Supersede, slots.len());
-        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StaleNulled, slots.len() as u64);
+        // Read again from title memory at the next Execute and written again (`Release::Reread`,
+        // as when an image is replaced by one with more levels): the title's descriptor did not
+        // change, only the pages under its texture did. Until 2026-12-06 these went to
+        // `superseded`, which waits for the title to write the slot again: it never does, and
+        // the slot read null from then on (docs/xuma/texture-latency.md 6, vk151: 6,225 of
+        // 6,235 dropped in-place textures never shown again).
+        let released = self.slots_release(id, crate::slotrelease::Release::Reread, heap, None);
+        self.count_remade(crate::remade::Why::Supersede, released);
+        crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StaleNulled, released as u64);
         self.texp_life(id, crate::mattrack::texpresence::Life::LetGo);
-        for s in slots {
-            self.slot_set(s, None);
-            self.write_null_slot(s);
-            self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
-            // Read again from title memory at the next Execute and written again (`retry_slots`, as
-            // when an image is replaced by one with more levels): the title's descriptor did not
-            // change, only the pages under its texture did. Until 2026-12-06 these went to
-            // `superseded`, which waits for the title to write the slot again: it never does, and
-            // the slot read null from then on (docs/xuma/texture-latency.md 6, vk151: 6,225 of
-            // 6,235 dropped in-place textures never shown again).
-            let at = heap + u64::from(s) * 32;
-            self.uncache.push(at);
-            self.retry_slots.push(at);
-        }
         self.note(why, || format!("id {id:#x}"));
         umem::texpath::gone_as(id, umem::texpath::Gone::Stale);
         if let Some(key) = self.placed_keys.remove(&id) {

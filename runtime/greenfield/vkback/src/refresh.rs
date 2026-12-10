@@ -39,9 +39,12 @@ impl VulkanBackend {
         if self.texw.unordered_unhooked.contains(&id) && self.texback.unordered_shows(id) {
             self.texw.unordered_named.insert(id);
         }
-        let t0 = crate::tick::Tick::now();
-        self.texw.publish();
-        self.pf("tex:   watch: page guards armed (publish)", t0);
+        // (`XUMA_TEXSTREAM`: with the batch, `stream_arm`, before the fills are submitted.)
+        if !self.stream_batched() {
+            let t0 = crate::tick::Tick::now();
+            self.texw.publish();
+            self.pf("tex:   watch: page guards armed (publish)", t0);
+        }
     }
 
     /// Live: the GPU writes copy `id` in the list being recorded (the destination of a copy or a
@@ -53,6 +56,16 @@ impl VulkanBackend {
     pub(crate) fn gpu_wrote(&mut self, id: u64) {
         if !self.texw.watched(id) {
             return;
+        }
+        // (`XUMA_TEXSTREAM`: guards batched to the submission, `stream_arm`.) The copy's guard
+        // must be up before a GPU write to it is recorded: a store that lands between the two is
+        // then seen in its order (before: in title memory, under the GPU write, as on the
+        // console; after: a fault reported after the write). Armed later, the store was only
+        // found by a fingerprint at the batch and its order to the GPU write was lost (vk329:
+        // C8 "a missed synchronisation" under STRICT).
+        if self.stream_batched() && self.texw.has_requests() {
+            self.texw.publish();
+            self.stream.counts[5] += 1;
         }
         // (An owed fill goes first whatever the copy's authority: an exact title write or a page
         // change made title memory its truth, and this GPU write lands over it. A fill that is only
@@ -89,9 +102,9 @@ impl VulkanBackend {
             (a, l)
         }).collect();
         self.gap_reports(&ranges);
-        for &(addr, len) in &ranges {
-            umem::derived::wrote_at(addr, len, self.cur_seq, None, umem::derived::Writer::TitlePage);
-        }
+        let t0 = crate::tick::Tick::now();
+        umem::derived::wrote_all_at(&ranges, self.cur_seq, umem::derived::Writer::TitlePage);
+        self.pf_batch("tex:  guard reports told to the registry (one lock round an event)", t0, ranges.len() as u64);
     }
 
     /// A copy read `id`: idle from now on, not since its last slot went, and wakes any
@@ -122,6 +135,14 @@ impl VulkanBackend {
         if self.tex_poll {
             return self.refresh_textures(byte_limit);
         }
+        // The textures the slot reads noticed: registered now, filled first below.
+        self.stream_drain();
+        let c0 = crate::lat::cpu_start();
+        self.refresh_dirty_inner(byte_limit, limit_us);
+        self.pf_cpu("cpu: tex: refresh dirty", c0);
+    }
+
+    fn refresh_dirty_inner(&mut self, byte_limit: u64, limit_us: u64) {
         self.texw.refresh_begin_frame(self.frame_no);
         // The refused refills whose next try is due (`backoff`) are dirty again.
         self.texw.tick(self.frame_no);
@@ -397,7 +418,10 @@ impl VulkanBackend {
             self.release_temp(t);
         }
         self.texw.refresh_us = self.texw.refresh_us.saturating_add(t0.elapsed().as_micros() as u64);
-        self.texw.publish();
+        // (`XUMA_TEXSTREAM`: one place arms, `stream_arm`, ahead of the submission of these fills.)
+        if !self.stream_batched() {
+            self.texw.publish();
+        }
         self.pf("tex: refresh dirty (recorded, no wait)", t0);
     }
 
