@@ -36,6 +36,11 @@ pub const BIND: u8 = 6;
 pub const UNBIND: u8 = 7;
 /// A CPU write of title memory by our side (for callers outside the device).
 pub const CPU: u8 = 8;
+/// A sparse bind of memory that another title address is bound to as well (the same bytes at
+/// both on the card), and such a bind where the ledger has two different pages at the two
+/// addresses: a view on the card of a page whose CPU identity is another's.
+pub const ALIAS: u8 = 9;
+pub const ALIAS_OTHER_PAGE: u8 = 10;
 pub const STORE_VIEW: u8 = 32;
 pub const ROW: u8 = 33;
 pub const SLOT_UPDATE: u8 = 34;
@@ -50,6 +55,8 @@ fn label(kind: u8) -> &'static str {
         BIND => "sparse bind (a: memory, b: its offset)",
         UNBIND => "sparse unbind",
         CPU => "host write (a, b: the caller's)",
+        ALIAS => "bind of memory also bound at title address a (b: memory offset)",
+        ALIAS_OTHER_PAGE => "BIND OF MEMORY ALSO BOUND AT a, WHERE THE LEDGER HAS ANOTHER PAGE (b: this address's page number)",
         STORE_VIEW => "view a program can store through (a: slot)",
         ROW => "row state (addr: entry, a: generation, b: 0 reset, 1 ready, 2 generation)",
         SLOT_UPDATE => "slot update recorded (addr: serial, len: pieces, a: records, b: copy faults)",
@@ -82,6 +89,11 @@ struct State {
     /// The title windows' buffers and the title address of their first byte.
     windows: RwLock<Vec<(u64, u64)>>,
     dumped: AtomicBool,
+    /// The dump is written whole (other crashing threads wait for it before their notes).
+    dump_done: AtomicBool,
+    /// The windows' binds as they stand: by title address (length, memory, its offset), and
+    /// by memory (offset, length, title address).
+    binds: std::sync::Mutex<Binds>,
     orig: OnceLock<(ash::DeviceFnV1_0, ash::DeviceFnV1_3)>,
 }
 
@@ -89,6 +101,12 @@ struct State {
 // torn one shows as a record whose `seq` is out of order and is said so at the dump.
 unsafe impl Sync for State {}
 unsafe impl Send for State {}
+
+#[derive(Default)]
+struct Binds {
+    by_addr: std::collections::BTreeMap<u64, (u64, u64, u64)>,
+    by_mem: std::collections::HashMap<u64, Vec<(u64, u64, u64)>>,
+}
 
 static STATE: OnceLock<Option<State>> = OnceLock::new();
 
@@ -113,8 +131,55 @@ impl State {
             last: (0..PAGES).map(|_| UnsafeCell::new((u64::MAX, Rec::default()))).collect(),
             windows: RwLock::new(vec![]),
             dumped: AtomicBool::new(false),
+            dump_done: AtomicBool::new(false),
+            binds: Default::default(),
             orig: OnceLock::new(),
         }
+    }
+
+    /// A window's bind at title address `addr` (unbound: `memory` 0): the binds' table follows,
+    /// and memory that is bound at another address too is noted (`ALIAS`), loudly where the
+    /// ledger has another page there (`ALIAS_OTHER_PAGE`; the ledger is only tried: a bind made
+    /// under its lock is not compared).
+    fn bind(&self, addr: u64, len: u64, memory: u64, off: u64) {
+        self.note(if memory != 0 { BIND } else { UNBIND }, addr, len, memory, off);
+        let mut aliases = vec![];
+        {
+            let mut t = self.binds.lock().unwrap_or_else(|e| e.into_inner());
+            let t = &mut *t;
+            // What was bound over the range goes (whole entries: a bind cut in part is rare and
+            // is then missing from the table until it is bound again).
+            let over: Vec<u64> = t.by_addr.range(..addr + len).rev().take_while(|(a, v)| **a + v.0 > addr).map(|(a, _)| *a).collect();
+            for a in over {
+                if let Some(v) = t.by_addr.remove(&a).and_then(|(_, m, _)| t.by_mem.get_mut(&m)) {
+                    v.retain(|e| e.2 != a);
+                }
+            }
+            if memory != 0 {
+                let v = t.by_mem.entry(memory).or_default();
+                aliases.extend(v.iter().filter(|e| e.0 < off + len && off < e.0 + e.1).map(|e| (e.2 + off.max(e.0) - e.0, addr + off.max(e.0) - off)));
+                v.push((off, len, addr));
+                t.by_addr.insert(addr, (len, memory, off));
+            }
+        }
+        for (other, here) in aliases {
+            let pages = crate::ledger::global().try_lock().ok().map(|l| (l.shown_at(here).map(|p| p.0), l.shown_at(other).map(|p| p.0)));
+            match pages {
+                Some((Some(a), Some(b))) if a != b => self.note(ALIAS_OTHER_PAGE, here, len, other, a),
+                _ => self.note(ALIAS, here, len, other, off),
+            }
+        }
+    }
+
+    /// Every title address the table of binds says shows the bytes at `at` (with `at`).
+    fn aliases(&self, at: u64) -> Vec<u64> {
+        let mut out = vec![at];
+        let Ok(t) = self.binds.try_lock() else { return out };
+        if let Some((a, &(len, m, off))) = t.by_addr.range(..=at).next_back().filter(|(a, v)| at < **a + v.0) {
+            let moff = off + (at - a);
+            out.extend(t.by_mem.get(&m).into_iter().flatten().filter(|e| e.0 <= moff && moff < e.0 + e.1).map(|e| e.2 + (moff - e.0)));
+        }
+        out
     }
 
     fn note(&self, kind: u8, addr: u64, len: u64, a: u64, b: u64) {
@@ -159,22 +224,20 @@ impl State {
         let s = self;
         if !s.dumped.swap(true, Relaxed) {
             dump(s);
+            s.dump_done.store(true, Relaxed);
+        }
+        // (Another crashing thread is writing the rings: its file first, whole. vk347: three
+        // threads at once, the process gone before the second ring was written.)
+        let waited = std::time::Instant::now();
+        while !s.dump_done.load(Relaxed) && waited.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let within = at & ((1 << PAGE_SHIFT) - 1);
         let mut same: Vec<u64> = vec![at];
         same.extend(views.iter().map(|v| (v & !((1 << PAGE_SHIFT) - 1)) + within));
-        // The memory bound at any of them, and where else the ring saw it bound.
-        let bound: Vec<(u64, u64)> = same.iter().filter_map(|&a| s.over(0, a, 1, |r| r.kind == BIND).first().map(|r| (r.a, r.b + (a - r.addr)))).collect();
-        let head = s.heads[0].load(Relaxed);
-        for k in head.saturating_sub(RING as u64)..head {
-            // SAFETY: see `State`'s `Sync`.
-            let r = unsafe { *s.rings[0][k as usize % RING].get() };
-            if r.kind != BIND {
-                continue;
-            }
-            if let Some(&(_, off)) = bound.iter().find(|m| m.0 == r.a && r.b <= m.1 && m.1 < r.b + r.len) {
-                same.push(r.addr + (off - r.b));
-            }
+        // The other addresses the same memory is bound at (the binds' table, kept whole).
+        for a in same.clone() {
+            same.extend(s.aliases(a));
         }
         same.sort_unstable();
         same.dedup();
@@ -237,23 +300,30 @@ pub fn crash_note(at: u64, views: &[u64]) -> String {
     state().map_or(String::new(), |s| s.crash_note(at, views))
 }
 
+/// Records of the second ring written at a crash (the latest): its text is written while the
+/// process is dying, and the first ring comes first.
+const DUMP_SECOND: u64 = 1 << 18;
+
 fn dump(s: &State) {
     use std::io::Write;
     let Ok(f) = std::fs::File::create(&s.path) else { return };
-    let mut f = std::io::BufWriter::new(f);
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, f);
     let now = s.start.elapsed().as_nanos() as f64 / 1e6;
-    for (which, name) in ["writes of title memory through the device, and binds", "views to store through, rows, slot updates"].iter().enumerate() {
+    for (which, name) in ["writes of title memory through the device and by our CPU, binds", "views to store through, rows, slot updates"].iter().enumerate() {
         let head = s.heads[which].load(Relaxed);
-        let _ = writeln!(f, "# ring {which}: {name}; {head} records in all, the last {} kept; dumped at {now:.3} ms", head.min(RING as u64));
+        let kept = head.min(if which == 0 { RING as u64 } else { DUMP_SECOND });
+        let _ = writeln!(f, "# ring {which}: {name}; {head} records in all, the last {kept} written; dumped at {now:.3} ms");
         let _ = writeln!(f, "# seq, time, title address+length, a, b, kind");
-        for k in head.saturating_sub(RING as u64)..head {
+        for k in head - kept..head {
             // SAFETY: see `State`'s `Sync`.
             let r = unsafe { *s.rings[which][k as usize % RING].get() };
             let torn = if r.seq != k { " (torn or overtaken)" } else { "" };
             let _ = writeln!(f, "{}{torn}", line(&r));
         }
+        let _ = writeln!(f, "# end of ring {which}");
+        // (Each ring reaches the file before the next is begun.)
+        let _ = f.flush();
     }
-    let _ = f.flush();
 }
 
 /// The device with the functions that write buffers, and the sparse binds, wrapped: each call
@@ -350,8 +420,7 @@ unsafe extern "system" fn h_queue_bind_sparse(queue: vk::Queue, n: u32, infos: *
             for bb in unsafe { slice(info.p_buffer_binds, info.buffer_bind_count) } {
                 let Some(base) = base_of(s, bb.buffer) else { continue };
                 for b in unsafe { slice(bb.p_binds, bb.bind_count) } {
-                    let bound = b.memory != vk::DeviceMemory::null();
-                    note(if bound { BIND } else { UNBIND }, base + b.resource_offset, b.size, b.memory.as_raw(), b.memory_offset);
+                    s.bind(base + b.resource_offset, b.size, b.memory.as_raw(), b.memory_offset);
                 }
             }
         }
@@ -373,10 +442,13 @@ mod tests {
         for k in 0..(RING as u64 + 10) {
             s.note(FILL, 0x9_0000_0000 + (k % 16) * 0x10_0000, 16, k, 0);
         }
-        s.note(BIND, 0x5_0000_0000, 0x3_0000, 0xdead, 0);
+        s.bind(0x5_0000_0000, 0x3_0000, 0xdead, 0);
         s.note(ROW, 7, 0, 3, 1);
         // The same memory bound at a second address: a write through one is found from the other.
-        s.note(BIND, 0x8_0000_0000, 0x3_0000, 0xdead, 0);
+        s.bind(0x8_0000_0000, 0x3_0000, 0xdead, 0);
+        // (A third address, bound and bound again to other memory: no longer one of them.)
+        s.bind(0x9_8000_0000, 0x3_0000, 0xdead, 0);
+        s.bind(0x9_8000_0000, 0x3_0000, 0xbeef, 0);
         s.note(COPY, 0x8_0002_0000, 0x40, 0xb1, 0);
         s.note(STORE_VIEW, 0x8_0002_0000, 0x1000, 77, 0);
         let old = s.crash_note(0x7_1234_5600, &[]);
@@ -386,7 +458,11 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         assert!(old.contains("last on the page of 0x712345600") && old.contains("copy") && !old.contains("over 0x7"), "{old}");
         assert!(bound.contains("0x800020010") && bound.contains("over 0x800020010") && bound.contains("a 0xb1") && bound.contains("could store at 0x800020010"), "{bound}");
+        assert!(!bound.contains("0x980020010"), "an address bound again to other memory is still said to show the bytes: {bound}");
+        assert!(text.contains("also bound at title address a") && text.contains("# end of ring 1"), "the alias record or the second ring is missing from the dump");
         assert!(none.contains("no write of ours") && none.contains("0x310000000"), "{none}");
         assert!(text.lines().count() > RING && text.contains("# ring 1"), "the dump is short: {} lines", text.lines().count());
+        // A second crashing thread's note comes after the dump, not instead of it.
+        assert!(s.dump_done.load(Relaxed));
     }
 }

@@ -1450,7 +1450,24 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
     // Diagnostic for corruption G: a page-mapping copy still queued over this page, checked first so an
     // address with no page mapped yet (the copy not applied) is reported too.
     let pending_seq = boxon_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
-    let physical = PHYSICAL.try_lock().ok()?;
+    // Several threads crashing at once write their notes at once (vk347: three threads, no
+    // note): the lock is asked for again for a short while (another thread's note holds it for
+    // microseconds), once per process; a crash under the lock itself still gets what needs no
+    // lock: the ledger's page and the write ring.
+    static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut physical = PHYSICAL.try_lock().ok();
+    let waited = std::time::Instant::now();
+    while physical.is_none() && !GAVE_UP.load(std::sync::atomic::Ordering::Relaxed) {
+        if waited.elapsed() > std::time::Duration::from_millis(500) {
+            GAVE_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+            break;
+        }
+        std::thread::yield_now();
+        physical = PHYSICAL.try_lock().ok();
+    }
+    let Some(physical) = physical else {
+        return Some(format!("xmem: its pages' lock is held (a crash under it, or another thread's note){}", umem::ledger::crash_note(at as u64)));
+    };
     let Some(slice) = physical.slice_at_try(at) else {
         // No physical page of the title's (no xmem view): committed memory, umem's, or nothing.
         // DirectStorage destinations are often there (vk184: G on a resource in committed memory
