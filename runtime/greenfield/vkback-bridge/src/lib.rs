@@ -581,7 +581,10 @@ extern "C" fn live_events(args: *mut c_void) -> i32 {
         let mut tx = LIVE_TX.lock().unwrap_or_else(|p| p.into_inner());
         if tx.is_none() {
             let (t, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new().name("vkback-live".into()).spawn(move || renderer(rx)).ok();
+            std::thread::Builder::new().name("vkback-live".into()).spawn(move || {
+                vkback::prio::raise();
+                renderer(rx)
+            }).ok();
             *tx = Some(t);
         }
         QUEUED.fetch_add(data.len() as u64, Relaxed);

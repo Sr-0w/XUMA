@@ -667,6 +667,7 @@ fn start_helper() -> Option<Helper> {
                 let _ = std::thread::Builder::new()
                     .name(format!("vkback-desc{}", worker + 1))
                     .spawn(move || {
+                        crate::prio::raise();
                         let mut seen = 0u64;
                         loop {
                             let (ctx, mem, mut jobs) = {

@@ -104,6 +104,7 @@ pub(crate) mod gpuprof;
 pub mod notes;
 pub mod landing;
 mod lifetime;
+pub mod prio;
 mod pipewait;
 mod imgmake;
 mod xlate;

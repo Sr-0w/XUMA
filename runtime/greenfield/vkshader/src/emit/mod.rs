@@ -600,7 +600,10 @@ pub mod lowering {
     /// before it.
     /// DX9_SEEN and CBUF_DWORD since 2026-12-09 (`xlaudit.md` section 11): `XUMA_LOWER=245` is
     /// the translation before them.
-    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS | COUNTED_LOOPS | CARE | DX9_SEEN | CBUF_DWORD;
+    // DX9_SEEN and CBUF_DWORD are off by default since 2026-12-10: no measurable frame-time gain
+    // (boat A/B vk373/vk375) and a fidelity regression with them on (main characters' faces
+    // missing in cutscenes, vk377), not bisected (lead: translator micro-gains are not pursued).
+    pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS | COUNTED_LOOPS | CARE;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

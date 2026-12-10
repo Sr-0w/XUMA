@@ -459,6 +459,7 @@ impl Tape {
             let k = w.len();
             match std::thread::Builder::new().name(format!("vkback-rec{k}")).spawn(move || {
                 umem::runtime_thread::mark();
+                crate::prio::raise();
                 worker(&f, family, timeline, &rx, &failed)
             }) {
                 Ok(h) => w.push((tx, h)),

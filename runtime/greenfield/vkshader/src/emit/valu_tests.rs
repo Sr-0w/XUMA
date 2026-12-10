@@ -2915,7 +2915,7 @@ fn legacy_multiply_by_a_converted_integer_is_plus_zero_for_a_zero_factor() {
             cases.push([f(a), b, 0, 0]);
         }
     }
-    for bits in [super::lowering::DEFAULT, super::lowering::DEFAULT & !super::lowering::DX9_SEEN] {
+    for bits in [super::lowering::DEFAULT | super::lowering::DX9_SEEN, super::lowering::DEFAULT & !super::lowering::DX9_SEEN] {
         let exact = bits & super::lowering::DX9_SEEN != 0;
         for (name, cvt, signed) in [("v_cvt_f32_i32", 0x005u16, true), ("v_cvt_f32_u32", 0x006, false)] {
             // v2 = float(v2); v0 = v1 * v2 (legacy)
