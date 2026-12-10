@@ -1875,6 +1875,7 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    retry::report();
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
@@ -2052,6 +2053,8 @@ fn live_serial() -> std::sync::MutexGuard<'static, ()> {
     LIVE_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod retry;
+use retry::writable;
 mod umemranges;
 pub use umemranges::{title_gpu_only_mapped, title_umem_mapped};
 pub(crate) use umemranges::gpu_only_blocks;
@@ -2110,9 +2113,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        live::fault4k::fault(at, live::is_live_block(block));
         // Before the block is opened (or the store made beside it): memory of a texture copy the
         // GPU writes is brought up to date first (docs/xuma/cpu-access-sync.md).
-        let state = live::block_state(block);
+        let state = c8trace::block_state(block);
         let rip = r.ExceptionAddress as usize;
         let mut synced = c8trace::SYNC_NONE;
         if ours.is_none() && PROTECTED.any(block, block + 1) {
@@ -2125,6 +2129,10 @@ pub(crate) fn install() {
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
             c8trace::note(c8trace::Path::Beside, at, rip, state, synced);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Before Windows is asked (`retry::before_query`).
+        if !PROTECTED.any(block, block + 1) && retry::before_query(at, ours.is_some()) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         // Another thread may have opened the block since this one faulted
@@ -2166,17 +2174,6 @@ pub(crate) fn install() {
     });
 }
 
-/// Whether `at` is committed read-write memory now.
-fn writable(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
-    };
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
-}
 
 #[cfg(test)]
 mod parts_tests {

@@ -100,6 +100,9 @@ const CPU_LABELS: [&str; 5] = [
 
 #[derive(Default)]
 pub struct Xp {
+    /// Rows that left the card (entry, generation): the slots whose record names them leave
+    /// live's slot cache (`xp_uncache_slots`, live/slots.rs `forget_slots`).
+    pub(crate) left: Vec<(u32, u32)>,
     /// The card expands slots (the store has rows).
     pub(crate) on: bool,
     /// Asked for before the store is made (`slot_expand_wanted`): the check's one-in-N.
@@ -634,7 +637,7 @@ impl VulkanBackend {
     /// live/slots.rs `forget_slots`).
     fn xp_uncache_slots(&mut self, e: u32) {
         let generation = self.xp.rows[e as usize].generation;
-        self.xp_left.push((e, generation));
+        self.xp.left.push((e, generation));
         self.xp.n[6] += 1;
     }
 

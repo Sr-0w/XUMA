@@ -114,11 +114,27 @@ pub(crate) struct State {
     /// depends on (a barrier, a copy, a pipeline sync: [`State::changed`]); the dedupe in
     /// [`State::reads`] leaves out a table only when it was read at the same epoch.
     epoch: u64,
+    /// Buffers of [`State::reads`], kept from draw to draw and list to list (vk409, ETW: their
+    /// allocation, growth and the roots' deep copy were a quarter of `bind` on the title's
+    /// threads): the bound tables' addresses, the reads, the reads left out.
+    table_buf: Vec<Option<u64>>,
+    out_buf: Vec<u64>,
+    left_buf: Vec<u64>,
+    /// The last draw's sent reads: (list, sends counted after it), when all of them were
+    /// dedupable (`record::draw_unchanged`), with their handles and words, compared exactly.
+    last_reads: Option<(u64, u64)>,
+    last_words: Vec<(u64, [u32; 3])>,
+    now_words: Vec<(u64, [u32; 3])>,
 }
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        // A new recording: its state, with the allocations of the last kept.
+        let mut fresh = std::mem::take(&mut self.fresh_tables);
+        fresh.clear();
+        let (t, o, l) = (std::mem::take(&mut self.table_buf), std::mem::take(&mut self.out_buf), std::mem::take(&mut self.left_buf));
         *self = State::default();
+        (self.fresh_tables, self.table_buf, self.out_buf, self.left_buf) = (fresh, t, o, l);
         self.pipeline = pipeline as usize;
     }
 
@@ -235,8 +251,42 @@ impl State {
     /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
     /// the title's words now; repeated tables are left out (`record::slot_left_out`).
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
-        let (reads, left_out) = self.reads(p, compute);
-        for handle in reads {
+        self.reads(p, compute);
+        let (reads, left_out) = (std::mem::take(&mut self.out_buf), std::mem::take(&mut self.left_buf));
+        // The same reads as the last draw's, with nothing sent since: all repeats (vk409: 1.36
+        // billion reads a run left out one by one by the dedupe, 82 % of them).
+        #[cfg(all(windows, feature = "vklive"))]
+        let at = crate::record::draw_unchanged();
+        #[cfg(all(windows, feature = "vklive"))]
+        if let Some((list, sent)) = at {
+            let mut now = std::mem::take(&mut self.now_words);
+            now.clear();
+            let mut dedupable = true;
+            for &handle in &reads {
+                // SAFETY: a descriptor slot in a title heap (`reads` checks).
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                dedupable &= words[0] != crate::descriptor::view_tag() || crate::descriptor::slot_dedupable(words);
+                now.push((handle, words));
+            }
+            let same = dedupable && !reads.is_empty() && self.last_reads == Some((list, sent)) && now == self.last_words;
+            if same {
+                self.now_words = now;
+                crate::record::DRAWS_LEFT_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::record::DRAWS_LEFT_OUT[1].fetch_add(reads.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                crate::record::DEDUPED_READS.fetch_add(reads.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                for &handle in &left_out {
+                    // SAFETY: as above.
+                    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    crate::record::slot_left_out(handle, words);
+                }
+                (self.out_buf, self.left_buf) = (reads, left_out);
+                return;
+            }
+            self.last_reads = dedupable.then_some((list, 0));
+            // (The words compared next time: these.)
+            self.now_words = std::mem::replace(&mut self.last_words, now);
+        }
+        for &handle in &reads {
             // SAFETY: a descriptor slot in a title heap (`reads` checks).
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             // Pass B item 4: a view the shaders read from the record alone, at whose read the
@@ -248,11 +298,17 @@ impl State {
             }
             crate::record::slot(handle, words);
         }
-        for handle in left_out {
+        for &handle in &left_out {
             // SAFETY: as above.
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             crate::record::slot_left_out(handle, words);
         }
+        // What a next draw with the same reads compares against: the sends after these.
+        #[cfg(all(windows, feature = "vklive"))]
+        if let (Some(last), Some((_, sent))) = (self.last_reads.as_mut(), crate::record::draw_unchanged()) {
+            last.1 = sent;
+        }
+        (self.out_buf, self.left_buf) = (reads, left_out);
     }
 
     /// Standalone: the slot handles a draw's shaders read through tables, as `tables` reads them:
@@ -262,91 +318,79 @@ impl State {
     /// `seen`: the list's epoch; a constant-buffer table this list read before with the same
     /// contents since its last change is left out (as `tables` makes it once, `fresh_tables`).
     #[cfg(feature = "vklive")]
-    fn reads(&mut self, p: &HostPipeline, compute: bool) -> (Vec<u64>, Vec<u64>) {
+    fn reads(&mut self, p: &HostPipeline, compute: bool) {
         let seen = Some(self.epoch);
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.out_buf);
+        out.clear();
         // The entries of repeated tables left out (`seen`): counted, and checked in the dedupe's
         // check mode (`record::slot_left_out`).
-        let mut left_out = Vec::new();
-        let roots = self.roots_ref(compute).clone();
-        let table_of = |slot: u8| match roots.get(usize::from(slot)) {
-            Some(&Root::Table(table)) => Some(table),
+        let mut left_out = std::mem::take(&mut self.left_buf);
+        left_out.clear();
+        // The bound tables' addresses only (before: the roots cloned whole, root constants
+        // included, at every draw).
+        let mut tables_at = std::mem::take(&mut self.table_buf);
+        tables_at.clear();
+        tables_at.extend(self.roots_ref(compute).iter().map(|r| match r {
+            Root::Table(table) => Some(*table),
             _ => None,
-        };
-        for stage in &p.stages {
-            let t = stage.translated();
-            let tables = |u: &&UsedResource| u.root == RootType::Table;
-            let mut fresh: Few<u8, 16> = Few::default();
-            for u in t.used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
-                if !fresh.contains(&u.slot) {
-                    fresh.push(u.slot);
-                }
-            }
-            for u in t.used.iter().filter(tables).filter(|u| !fresh.contains(&u.slot)) {
-                if let Some(table) = table_of(u.slot) {
-                    out.push(table + u64::from(u.table_offset_dwords) * 4);
-                }
-            }
-            for &slot in fresh.iter() {
-                let Some(table) = table_of(slot) else { continue };
-                let mut selected: Vec<u32> = t
-                    .host
-                    .root_indexed_views
-                    .iter()
-                    .filter(|index| index.table_slot == slot)
-                    .map(|index| {
-                        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
-                        index.byte_offset.wrapping_add(constant << index.shift) / 32
-                    })
-                    .collect();
-                selected.sort_unstable();
-                let n = t
-                    .used
-                    .iter()
-                    .filter(|u| tables(u) && u.slot == slot)
-                    .map(|u| u.table_offset_dwords / 8)
-                    .chain(selected.last().copied())
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                if n > TABLE_MOST {
-                    continue;
-                }
-                if let Some(epoch) = seen {
-                    let mut h = RecordHash::default();
-                    for k in 0..n {
-                        // SAFETY: a descriptor slot in title memory.
-                        h.add(unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
+        }));
+        let table_of = |slot: u8| tables_at.get(usize::from(slot)).copied().flatten();
+        // What the pipeline's stages read, worked out once per pipeline (`ReadPlan`; vk409: the
+        // walk of every stage's resources at every draw was most of `bind`'s own time).
+        let plan = p.read_plan.get_or_init(|| ReadPlan::of(p));
+        for item in &plan.0 {
+            match item {
+                &PlanItem::Direct { slot, offset } => {
+                    if let Some(table) = table_of(slot) {
+                        out.push(table + u64::from(offset));
                     }
-                    let key = (table, n, h.0);
-                    // (`twin_free`: no entry acts on a depth twin, so a repeat may be left out, as
-                    // the slot-read dedupe does, `record::slot`.)
-                    if self.fresh_tables.get(&key).is_some_and(|f| f.epoch == epoch && f.twin_free) {
-                        left_out.extend((0..n).map(|k| table + u64::from(k) * 32));
+                }
+                PlanItem::Constants { slot, used, indexed } => {
+                    let Some(table) = table_of(*slot) else { continue };
+                    let selected = indexed
+                        .iter()
+                        .map(|index| {
+                            let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                            index.byte_offset.wrapping_add(constant << index.shift) / 32
+                        })
+                        .max();
+                    let n = used.iter().copied().chain(selected).max().unwrap_or(0) + 1;
+                    if n > TABLE_MOST {
                         continue;
                     }
-                    let twin_free = (0..n).all(|k| {
-                        // SAFETY: as above.
-                        let w = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
-                        w[0] != crate::descriptor::view_tag() || crate::descriptor::slot_dedupable(w)
-                    });
-                    self.fresh_tables.insert(key, FreshTable { twin_free, epoch });
+                    if let Some(epoch) = seen {
+                        let mut h = RecordHash::default();
+                        for k in 0..n {
+                            // SAFETY: a descriptor slot in title memory.
+                            h.add(unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() });
+                        }
+                        let key = (table, n, h.0);
+                        // (`twin_free`: no entry acts on a depth twin, so a repeat may be left out, as
+                        // the slot-read dedupe does, `record::slot`.)
+                        if self.fresh_tables.get(&key).is_some_and(|f| f.epoch == epoch && f.twin_free) {
+                            left_out.extend((0..n).map(|k| table + u64::from(k) * 32));
+                            continue;
+                        }
+                        let twin_free = (0..n).all(|k| {
+                            // SAFETY: as above.
+                            let w = unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() };
+                            w[0] != crate::descriptor::view_tag() || crate::descriptor::slot_dedupable(w)
+                        });
+                        self.fresh_tables.insert(key, FreshTable { twin_free, epoch });
+                    }
+                    out.extend((0..n).map(|k| table + u64::from(k) * 32));
                 }
-                out.extend((0..n).map(|k| table + u64::from(k) * 32));
-            }
-            for u in &t.host.user_data {
-                if let RootType::Other(kind) = u.root
-                    && (kind == boxon_vkshader::emit::USER_VIEW_ADDRESS || kind == boxon_vkshader::emit::USER_VIEW_ADDRESS + 1)
-                    && let Some(table) = table_of(u.slot)
-                {
-                    out.push(table + u64::from(u.dword) * 4);
+                &PlanItem::User { slot, dword } => {
+                    if let Some(table) = table_of(slot) {
+                        out.push(table + u64::from(dword) * 4);
+                    }
                 }
             }
         }
         // Only slots of the title's heaps.
         out.retain(|&h| self.heap_of(h).is_some());
         left_out.retain(|&h| self.heap_of(h).is_some());
-        (out, left_out)
+        (self.out_buf, self.left_buf, self.table_buf) = (out, left_out, tables_at);
     }
 
     /// A draw (`mesh` false) or mesh dispatch: its slot reads, if the bound pipeline is one of
@@ -561,5 +605,55 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// What a pipeline's stages read through tables, in the order [`State::reads`] reads it, worked
+/// out once per pipeline (`HostPipeline::read_plan`): per stage, the table entries its views
+/// read (constant-buffer tables apart), then its constant-buffer tables (read whole up to the
+/// last entry used or picked by a root constant: those picks are worked out per draw), then the
+/// entries host words take the address of (`USER_VIEW_ADDRESS`).
+#[derive(Default)]
+pub(crate) struct ReadPlan(Vec<PlanItem>);
+
+pub(crate) enum PlanItem {
+    /// The entry at `offset` bytes into table `slot`.
+    Direct { slot: u8, offset: u32 },
+    /// Constant-buffer table `slot`: the last entry the stage uses, and its entries picked by
+    /// root constants.
+    Constants { slot: u8, used: Option<u32>, indexed: Vec<boxon_vkshader::resource::RootIndexedView> },
+    /// The entry at `dword` of table `slot`, whose address a host word takes.
+    User { slot: u8, dword: u32 },
+}
+
+impl ReadPlan {
+    pub(crate) fn of(p: &HostPipeline) -> ReadPlan {
+        let mut items = Vec::new();
+        for stage in &p.stages {
+            let t = stage.translated();
+            let tables = |u: &&UsedResource| u.root == RootType::Table;
+            let mut fresh: Few<u8, 16> = Few::default();
+            for u in t.used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
+                if !fresh.contains(&u.slot) {
+                    fresh.push(u.slot);
+                }
+            }
+            for u in t.used.iter().filter(tables).filter(|u| !fresh.contains(&u.slot)) {
+                items.push(PlanItem::Direct { slot: u.slot, offset: u.table_offset_dwords * 4 });
+            }
+            for &slot in fresh.iter() {
+                let used = t.used.iter().filter(|u| tables(u) && u.slot == slot).map(|u| u.table_offset_dwords / 8).max();
+                let indexed = t.host.root_indexed_views.iter().filter(|index| index.table_slot == slot).cloned().collect();
+                items.push(PlanItem::Constants { slot, used, indexed });
+            }
+            for u in &t.host.user_data {
+                if let RootType::Other(kind) = u.root
+                    && (kind == boxon_vkshader::emit::USER_VIEW_ADDRESS || kind == boxon_vkshader::emit::USER_VIEW_ADDRESS + 1)
+                {
+                    items.push(PlanItem::User { slot: u.slot, dword: u.dword });
+                }
+            }
+        }
+        ReadPlan(items)
     }
 }

@@ -306,6 +306,7 @@ impl VulkanBackend {
         let (dev, queue, timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, state.clone(), self.d.keep.clone());
         let spawned = std::thread::Builder::new().name("vkback-submit".into()).spawn(move || {
             umem::runtime_thread::mark();
+            crate::prio::raise();
             while let Ok(first) = rx.recv() {
                 let mut jobs = vec![first];
                 while let Ok(j) = rx.try_recv() {

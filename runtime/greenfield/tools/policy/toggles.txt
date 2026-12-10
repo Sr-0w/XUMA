@@ -228,3 +228,13 @@ VKB_SLOT_PROF          debug  1 = GPU time of the slot update's passes, by times
 XUMA_WRING             debug  <file> = the ring of what our side does to title memory through the device (buffer copies, fills, query results, sparse binds of the windows; views a program can store through, rows, slot updates), written to the file at a crash, with a note per register in the crash report (umem wring.rs): the crashes of vk310-vk342
 VKB_EXPAND_BUFFERS     debug  0 = with VKB_SLOT_EXPAND, buffer views named whole stay on the renderer's job, not built on the card (vkback expand.rs `xp_setup`): bisection of the vk331-vk338 crashes; to be removed when they are explained
 VKB_SLOT_BLOCKS        debug  1 = without VKB_SLOT_EXPAND, slot update copies carry their 32-byte block whole, as before the word masks (vkback slotstore.rs): bisection of the vk310-vk315 crashes; removed when it is answered
+XUMA_CLAMP_BUFFER_REACH  ab     1 = buffer stores since the shared clamp prologue split it again (the rule before 2026-12-10; vkback sync.rs pro_stores_may_reach)
+XUMA_RUN_KIND          option   the run's kind shown on the mini HUD (PERF TEST, DISCOVERY...; run.sh sets PERF TEST; STRICT shows by itself; vkback present/menu.rs)
+XUMA_RUN_TAG           option   the run's tag (run.sh: its first argument, "vk395"), a line of its own on the mini HUD (vkback present/menu.rs)
+XUMA_WRITTEN_LOG       debug    file: one line a batch, the physical pages of vkback copies told written (page states study; boxon-gpu-vk watch/live.rs)
+XUMA_INPLACE_WHY       debug    1: count why linear console textures are not made in place, by cause (vkback imgmake.rs)
+XUMA_INPLACE_PAGES     ab       0: no linear texture made in place page by page (sparse images over scattered title pages; vkback imgmake.rs)
+XUMA_FAULT_4K          debug    1: write faults on vkback blocks counted by whether their 4 KiB page holds watched bytes (guard granularity study; boxon-gpu-vk watch/live.rs)
+XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)
+XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above normal (default normal: no measured gain, vk380-vk383; issue #1; vkback prio.rs)
+XUMA_SERIES            option   the run's place in a series shown on the mini HUD, "3/4" (vkback present/menu.rs)

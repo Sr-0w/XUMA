@@ -381,10 +381,10 @@ impl Live {
     /// nulled by a supersede leave it too and their words are remembered (`stale_words`).
     #[inline]
     fn forget_slots(&mut self) {
-        if !self.be.xp_left.is_empty() {
+        if !self.be.xp.left.is_empty() {
             // Pass B v2: the slots whose record names a row that left the card are read again
             // through the renderer (a scan of the cache: a rare event, counted).
-            let left = std::mem::take(&mut self.be.xp_left);
+            let left = std::mem::take(&mut self.be.xp.left);
             let n = self.slot_cache.forget_where(|w| w[0] == frame::views::VIEW_TAG && left.iter().any(|&(e, g)| w[1] == e && w[2] == g));
             self.be.xp_uncached(n);
         }
@@ -1004,7 +1004,7 @@ impl Live {
             return None;
         }
         // (Slots of rows that left the card are not hits.)
-        if !self.be.xp_left.is_empty() {
+        if !self.be.xp.left.is_empty() {
             self.forget_slots();
         }
         let heap_slots = self.be.cfg.heap_slots;
@@ -1050,7 +1050,7 @@ impl Live {
     fn xp_try(&mut self, r: &SlotRead, fidx: Option<u32>, seq: u64) -> bool {
         let done = self.xp_try_record(r, fidx, seq);
         // (Slots of a row that left the card are read again through the renderer from now on.)
-        if !self.be.uncache.is_empty() || !self.be.xp_left.is_empty() {
+        if !self.be.uncache.is_empty() || !self.be.xp.left.is_empty() {
             self.forget_slots();
         }
         done

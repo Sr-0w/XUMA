@@ -84,6 +84,10 @@ pub(crate) struct Owners {
     why: HashMap<u64, Why>,
     pub(crate) refills: [[u64; 4]; WHYS],
     pub(crate) refills_before_gpu_write: [u64; 2],
+    /// Refills from guard reports (`PageOwn`, `PageShared`) by the copy's layout in title memory:
+    /// swizzled, then linear (not in place: an in-place image is never filled); count and bytes.
+    /// Which of them an image over the title's pages could take (lead 2026-12-10).
+    guard_by_layout: [[u64; 2]; 2],
     before_gpu_write: HashSet<u64>,
     refill_textures: HashMap<u64, (u64, u64, [u32; WHYS])>,
     /// Per copy told of a write of our GPU work into its title memory: how often, the last range
@@ -650,6 +654,12 @@ impl crate::VulkanBackend {
             self.derived.refills_before_gpu_write[0] += 1;
             self.derived.refills_before_gpu_write[1] += bytes;
         }
+        if why == Why::PageOwn as usize || why == Why::PageShared as usize {
+            let swizzled = self.fill_info.get(&id).is_some_and(|i| !matches!(i.tiling, frame::texture::Tiling::Linear));
+            let g = &mut self.derived.guard_by_layout[usize::from(!swizzled)];
+            g[0] += 1;
+            g[1] += bytes;
+        }
         let t = self.derived.refill_textures.entry(id).or_default();
         t.0 += 1;
         t.1 += bytes;
@@ -712,7 +722,8 @@ impl crate::VulkanBackend {
         let mut top: Vec<(u64, u64, u64, [u32; WHYS])> = self.derived.refill_textures.iter().map(|(id, t)| (t.1, t.0, *id, t.2)).collect();
         top.sort_unstable_by(|a, b| b.cmp(a));
         let once = self.derived.refill_textures.values().filter(|t| t.0 == 1).count();
-        let mut lines = vec![format!("  refills by cause (since the start): {}; {} ({} MB) of them recorded just before a GPU write of the copy; {} textures refilled, {} of them once", if by.is_empty() { "none".to_owned() } else { by.join("; ") }, self.derived.refills_before_gpu_write[0], mb(self.derived.refills_before_gpu_write[1]), self.derived.refill_textures.len(), once)];
+        let mut lines = vec![format!("  refills by cause (since the start): {}; {} ({} MB) of them recorded just before a GPU write of the copy; {} textures refilled, {} of them once; refills from guard reports by layout: swizzled {} ({} MB), linear {} ({} MB)", if by.is_empty() { "none".to_owned() } else { by.join("; ") }, self.derived.refills_before_gpu_write[0], mb(self.derived.refills_before_gpu_write[1]), self.derived.refill_textures.len(), once, self.derived.guard_by_layout[0][0], mb(self.derived.guard_by_layout[0][1]), self.derived.guard_by_layout[1][0], mb(self.derived.guard_by_layout[1][1]))];
+        lines.extend(crate::imgmake::inplace_why_line());
         for (bytes, fills, id, why) in top.into_iter().take(8) {
             let what = self.images.get(&id).map_or_else(|| "gone".to_string(), |i| format!("{}x{}x{} fmt {} flags {:#x} mips {}", i.desc.width, i.desc.height, i.desc.depth_or_array, i.desc.format, i.desc.flags, i.desc.mips));
             let title = self.texw.title_of(id).unwrap_or_default();

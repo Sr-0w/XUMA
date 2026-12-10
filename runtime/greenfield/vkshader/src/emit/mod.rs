@@ -569,7 +569,27 @@ pub mod lowering {
     /// compare ANDed with every condition of the path; guards, branch conditions and joined
     /// masks likewise for the lanes that reach their block or edge (`xlaudit.md` section 9).
     pub const CARE: u32 = 128;
-    pub const ALL: u32 = 255;
+    /// The legacy multiply's idiom ([`super::rdna::DX9_MUL`]) kept in the shape the driver's
+    /// matcher knows where the driver's own optimiser would rewrite it: a factor that is an
+    /// integer converted to float goes through a minimum with the largest finite float (the
+    /// same value), and two bounded factors take the idiom instead of a plain product. Both
+    /// give the hardware's instruction and its +0 for a zero factor, where the rewritten selects
+    /// and the plain product gave the zero the sign of the factors (`lower.rs` `dx9_factor`,
+    /// `xlaudit.md` section 11).
+    pub const DX9_SEEN: u32 = 256;
+    /// A dword of a constant buffer at a computed address is DXIL's scalar load by byte offset
+    /// (one buffer load at a computed offset in the driver's code, the console's
+    /// `s_buffer_load_dword` with an offset register) instead of the dword's row and three
+    /// compares and selects, where the address's place in its row is not known; where it is
+    /// (a multiple of 16 plus a constant), the row and a constant component (`lower.rs`
+    /// `cbuffer_dword`, `xlaudit.md` section 11).
+    pub const CBUF_DWORD: u32 = 512;
+    /// Lane booleans are written from their decision diagram with the latest atom at the root
+    /// ([`crate::structure::Reordered`]): a nested condition is its parent's code and one
+    /// instruction, instead of the parent's tests written again in front of the new one. The
+    /// same function of the same atoms (`xlaudit.md` section 11).
+    pub const REORDER: u32 = 1024;
+    pub const ALL: u32 = 2047;
     /// The baseline's lowering (2026-12-08, `lowering-poc.md`): REGIONS and NO_DIAG. Not FINITE
     /// (waits for the console's answer to finding 4), not WAVE (a regression). `XUMA_LOWER=0`
     /// gives the lowering before them. Under `VKB_STRICT=1` the past-the-window diagnostic stays
@@ -578,6 +598,11 @@ pub mod lowering {
     /// baseline's translation. COUNTED_LOOPS since 2026-12-09 (`xlaudit.md`).
     /// CARE since 2026-12-09 (`xlaudit.md` section 9): `XUMA_LOWER=117` is the translation
     /// before it.
+    /// DX9_SEEN and CBUF_DWORD since 2026-12-09 (`xlaudit.md` section 11): `XUMA_LOWER=245` is
+    /// the translation before them.
+    // DX9_SEEN and CBUF_DWORD are off by default since 2026-12-10: no measurable frame-time gain
+    // (boat A/B vk373/vk375) and a fidelity regression with them on (main characters' faces
+    // missing in cutscenes, vk377), not bisected (lead: translator micro-gains are not pursued).
     pub const DEFAULT: u32 = REGIONS | NO_DIAG | UNIFORM_READS | TABLE_SLOTS | COUNTED_LOOPS | CARE;
 }
 

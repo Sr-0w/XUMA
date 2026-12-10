@@ -1294,7 +1294,7 @@ impl Live {
                     len: n,
                     next: AtomicUsize::new(0),
                 });
-                let _wait = PoolWait(pool);
+                let wait = PoolWait(pool);
                 {
                     let mut g = umem::lockwait::lock(&pool.mu).unwrap_or_else(|e| e.into_inner());
                     g.job = Some(job.clone());
@@ -1316,6 +1316,11 @@ impl Live {
                     let (rec, att) = &mut *cell.borrow_mut();
                     drain_job(&job, rec, att);
                 });
+                // The renderer's own share is done: what is left is waiting for the workers
+                // (vk384: 13.7 s of run_list off the CPU in slow frames, not lock waits).
+                let t = crate::tick::Tick::now();
+                drop(wait);
+                self.be.pf("execpar: wait for the recording workers (after the caller's share)", t);
             }
         }
 

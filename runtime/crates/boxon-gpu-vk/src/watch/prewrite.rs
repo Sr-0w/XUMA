@@ -124,7 +124,7 @@ pub struct TitleWrite {
 /// the writer's bound (`fread`'s size times count, saturated).
 pub fn title_write(at: usize, len: usize, by: By) -> TitleWrite {
     seen(at, len);
-    let state = live::block_state(at / BLOCK);
+    let state = c8trace::block_state(at / BLOCK);
     let (synced, token) = synchronise(&Dest::At(at, len), true);
     // Its bytes are ours from here to the publication: a block watched by its bytes leaves them
     // out (the blocks opened just below among them).

@@ -331,6 +331,8 @@ pub(crate) struct HostPipeline {
     pub(crate) rects: bool,
     /// Its shaders, for reports.
     pub(crate) name: String,
+    /// What its stages read through tables, worked out at the first draw (`draw::ReadPlan`).
+    pub(crate) read_plan: std::sync::OnceLock<crate::draw::ReadPlan>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -375,7 +377,7 @@ impl HostPipeline {
         let bound: Vec<Stage> = stages.iter().map(|&s| Stage { shader: s.clone() }).collect();
         let name = format!("{shaders:?}");
         if compute.is_some() || mesh.is_some() {
-            return Some(HostPipeline { compute: compute.is_some(), mesh: mesh.is_some(), stages: bound, inputs: Vec::new(), rects: false, name });
+            return Some(HostPipeline { compute: compute.is_some(), mesh: mesh.is_some(), stages: bound, inputs: Vec::new(), rects: false, name, read_plan: Default::default() });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -392,7 +394,7 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
-        Some(HostPipeline { compute: false, mesh: false, stages: bound, inputs: g.elements(), rects, name })
+        Some(HostPipeline { compute: false, mesh: false, stages: bound, inputs: g.elements(), rects, name, read_plan: Default::default() })
     }
 }
 

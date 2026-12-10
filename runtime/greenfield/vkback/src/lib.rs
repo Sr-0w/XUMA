@@ -105,6 +105,7 @@ pub(crate) mod gpuprof;
 pub mod notes;
 pub mod landing;
 mod lifetime;
+pub mod prio;
 mod pipewait;
 mod imgmake;
 mod xlate;
@@ -483,9 +484,6 @@ pub struct VulkanBackend {
     /// slot whose image went): Live forgets their words, so the next write of the same words is
     /// not skipped.
     pub uncache: Vec<u64>,
-    /// Pass B v2: rows that left the card (entry, generation): the slots whose record names
-    /// them leave live's slot cache (expand.rs `xp_uncache_slots`, live/slots.rs `forget_slots`).
-    pub xp_left: Vec<(u32, u32)>,
     /// Slots to be written again from title memory at the next Execute (`Live`): the slots of an
     /// image that went under them (its pages changed, an image with more levels replaced it) and
     /// retries come due. boxon-gpu-vk sends a slot only when the title writes it
@@ -976,7 +974,6 @@ impl VulkanBackend {
                 twin_copies: 0,
                 index_slots: false,
                 uncache: vec![],
-                xp_left: vec![],
                 retry_slots: vec![],
                 slot_retry: Default::default(),
                 superseded: vec![],

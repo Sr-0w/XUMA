@@ -139,6 +139,11 @@ impl VulkanBackend {
         let arr = [b];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&arr)) };
         self.sync_stats.barriers += 1;
+        // Its source is every write since the last barrier (`step_all`: `since` and every pending
+        // scope), its destination every stage's reads and writes: the attachments written since
+        // are ordered by it. Kept, the next draw on one of them added an attachment barrier of
+        // its own (vk364: 1.28 M after an indirect op, whose `pre_op` takes this path).
+        self.att_written.clear();
     }
 
     /// Precise sync. Descriptor writes are hoisted to the start of the current epoch (one copy batch,
@@ -243,6 +248,7 @@ impl VulkanBackend {
             self.sync_stats.merged_draws += 1;
         } else if atts.iter().any(|a| self.att_written.contains(a)) {
             self.sync_stats.attachment_barriers += 1;
+            attwhy::count(self.pass_open.is_some());
             self.att_written.clear();
             self.end_pass(cb);
             if self.narrow {
@@ -261,6 +267,7 @@ impl VulkanBackend {
             }
         }
         self.att_written.extend(atts.iter().copied());
+        attwhy::op(class);
         let (st, acc) = Self::class_scope(class);
         self.since.0 |= st;
         self.since.1 |= acc;
@@ -557,8 +564,22 @@ impl VulkanBackend {
     /// (vk281: 37 % of the clamps put at their op came from image-only programs, 63 % from
     /// programs with buffer stores).
     pub(crate) fn pro_stores_may_reach(&self, record: (u64, u64), count_at: Option<u64>) -> bool {
-        let m = self.pro_stores;
+        // Buffer stores through descriptors (BUFFER, SCALAR) cannot reach the record unordered
+        // with this op: D3D12 reads indirect arguments only in INDIRECT_ARGUMENT state, which a
+        // buffer written for unordered access reaches through a transition barrier, and a barrier
+        // starts a new epoch (and prologue). A buffer store in this epoch over the record would
+        // be a race of the title's, undefined on the console too. So they do not split the
+        // prologue (vk363: 931,140 clamps put at their op for buffer stores alone, each ending the
+        // render pass: 1.32 M attachment barriers). Stores by address and of unknown kind still
+        // do. `XUMA_CLAMP_BUFFER_REACH=1`: the old rule (A/B).
+        use boxon_vkshader::emit::stores::{BUFFER, SCALAR};
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let old = *OLD.get_or_init(|| crate::envc!("XUMA_CLAMP_BUFFER_REACH").is_ok_and(|v| v == "1"));
+        let m = if old { self.pro_stores } else { self.pro_stores & !(BUFFER | SCALAR) };
         if m == 0 {
+            if self.pro_stores != 0 {
+                self.pf_count("sync: clamp kept in the shared prologue: only buffer stores since (the D3D12 state rule) (count only)");
+            }
             return false;
         }
         let reach = reach::may_reach(m, record.0, record.1) || count_at.is_some_and(|c| reach::may_reach(m, c, 4));
@@ -600,6 +621,35 @@ impl VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What lets `barrier_since` drop the attachment set: `step_all`'s barrier has every attachment
+    /// write since the last barrier as its source (also those a step moved to a pending scope) and
+    /// every stage's reads and writes as its destination.
+    #[test]
+    fn a_barrier_since_orders_every_attachment_write_since_the_last_barrier() {
+        let att = vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        for first in [VulkanBackend::class_scope("op: draw"), VulkanBackend::class_scope("op: clear")] {
+            for step in [0, 1, 2] {
+                let mut since = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
+                let mut pending = SyncScopes::default();
+                since = or_scope(since, first);
+                match step {
+                    1 => {
+                        let _ = pending.step_to_cs(&mut since);
+                    }
+                    2 => {
+                        let _ = pending.step_to_gfx(&mut since);
+                    }
+                    _ => {}
+                }
+                let (b, _) = pending.step_all(&mut since, true);
+                assert!(b.src_stage_mask.contains(first.0 & vk::PipelineStageFlags2::ALL_GRAPHICS), "step {step}");
+                assert!(b.src_access_mask.contains(first.1 & att), "step {step}");
+                assert!(b.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+                assert!(b.dst_access_mask.contains(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE));
+            }
+        }
+    }
 
     /// What lets `pre_op_precise` drop its attachment set after a step to the graphics stages: the
     /// step's barrier orders every attachment write since the last barrier (draws, clears, and
@@ -680,5 +730,54 @@ mod tests {
 
         // Second compute dispatch with no writes since and empty `to_cs` emits no redundant barrier.
         assert!(pending.step_to_cs(&mut since).is_none());
+    }
+}
+
+/// The stages and accesses of attachment writes and of the next draw's attachment accesses (the
+/// clamp prologue's barrier, live/execworker.rs `close_clamps`): (stages, source writes,
+/// destination reads and writes). Clears count: they are transfers or attachment writes.
+pub(crate) fn attachment_scope() -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::AccessFlags2) {
+    let st = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags2::ALL_TRANSFER;
+    let src = vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE;
+    let dst = vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::TRANSFER_READ;
+    (st, src, dst)
+}
+
+/// Why an attachment barrier was needed (diagnostics; GPU overlap work, 2026-12-10): a draw on an
+/// attachment written since the last barrier whose pass is not the open one, by what came between
+/// it and the draw that wrote the attachment: another pass open (its targets changed and came
+/// back), or the last op recorded on this thread (a dispatch, a copy or clear, a draw of other
+/// targets that ended the pass).
+pub(crate) mod attwhy {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const NAMES: [&str; 6] = ["targets changed and came back", "after a dispatch", "after a copy", "after a clear", "after a draw (pass ended between)", "after something else"];
+    static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    thread_local!(static LAST: Cell<&'static str> = const { Cell::new("") });
+
+    /// The op recorded last on this thread.
+    pub(crate) fn op(class: &'static str) {
+        LAST.with(|l| l.set(class));
+    }
+
+    /// An attachment barrier: `other_pass`, another pass is open.
+    pub(crate) fn count(other_pass: bool) {
+        let k = if other_pass {
+            0
+        } else {
+            match LAST.with(Cell::get) {
+                "op: dispatch" => 1,
+                "op: copy" => 2,
+                "op: clear" => 3,
+                "op: draw" => 4,
+                _ => 5,
+            }
+        };
+        COUNTS[k].fetch_add(1, Relaxed);
+    }
+
+    /// The counts since the start, named.
+    pub(crate) fn report() -> String {
+        NAMES.iter().zip(&COUNTS).map(|(n, c)| format!("{n} {}", c.load(Relaxed))).collect::<Vec<_>>().join(", ")
     }
 }

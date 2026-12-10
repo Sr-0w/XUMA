@@ -84,6 +84,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         if self.clamp_pro_idx.is_none() {
             self.end_pass();
+            // The prologue's barrier orders the attachments written so far (`close_clamps`).
+            self.att_written.clear();
             let (pro_idx, _) = self.open_local_cb();
             let clamp_pipe = self.snap.clamp.0;
             self.out.cbs[pro_idx].push(Op::BindPipeline(vk::PipelineBindPoint::COMPUTE, clamp_pipe));

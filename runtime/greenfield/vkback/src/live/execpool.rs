@@ -55,6 +55,7 @@ pub(super) fn ensure_workers(pool: &Arc<ListPool>, want_helpers: usize) -> usize
             .name(format!("vkback-list{idx}"))
             .spawn(move || {
                 umem::runtime_thread::mark();
+                crate::prio::raise();
                 worker_main(p, idx)
             })
         {

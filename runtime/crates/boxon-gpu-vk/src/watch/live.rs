@@ -251,6 +251,11 @@ impl Unwatched {
 /// without [`LIVE`] for `unguard`, which holds the guards' lock.
 static LIVE_BLOCKS: Bits = Bits::new();
 
+/// Whether vkback guards `block` (or a view of its pages).
+pub(super) fn is_live_block(block: usize) -> bool {
+    LIVE_BLOCKS.any(block, block + 1)
+}
+
 /// The blocks watched by their bytes ([`Unwatched`]; C8 step 6: a mapping fact is no write note,
 /// our own write is reported by its writer, a view that cannot be guarded is no store). Its own
 /// lock, as `LIVE_WRITTEN`'s: taken under the guards' lock, never with [`LIVE`]; the ledger's is
@@ -513,7 +518,7 @@ pub(super) fn live_reopen(at: usize, ours: bool) -> bool {
     if !live().blocks.contains_key(&block) {
         return false;
     }
-    let state = block_state(block);
+    let state = super::c8trace::block_state(block);
     let synced = if ours { super::c8trace::SYNC_NONE } else { super::prewrite::store(at) };
     super::c8trace::note(super::c8trace::Path::Reopen, at, 0, state, synced);
     let mut old = 0;
@@ -703,6 +708,7 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     for &(a, n) in ranges {
         let unguard = n & UNGUARD != 0;
         let (a, n) = (a as usize, (n & !UNGUARD) as usize);
+        fault4k::ranged(a, n, unguard);
         for b in a / BLOCK..a.saturating_add(n).div_ceil(BLOCK) {
             if unguard {
                 if let Some(c) = l.blocks.get_mut(&b) {
@@ -797,6 +803,77 @@ pub(crate) extern "C" fn live_arm_now(pairs: *const u64, n: usize) {
     live_guard(&ranges);
 }
 
+/// `XUMA_WRITTEN_LOG=<file>` (diagnostic, page states): one line a batch, the blocks of vkback's
+/// copies told written in it, by their physical page (the ledger's number, the same through every
+/// alias) with `g` when the page is marked GPU-written (`umem::pagesync`) and its view count:
+/// `<batch> <us> <number>[g]/<views> ...`. Read offline (scratch `pagestate.py`) to simulate
+/// watched / CPU-active / GPU-owned states: the faults a CPU-active state removes and the fills
+/// it adds.
+fn written_log(merged: &[(usize, usize, u16)], blocks: &std::collections::BTreeMap<usize, u32>) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static LOG: OnceLock<Option<Mutex<(std::io::BufWriter<std::fs::File>, u64, std::time::Instant)>>> = OnceLock::new();
+    let Some(m) = LOG
+        .get_or_init(|| {
+            let path = std::env::var("XUMA_WRITTEN_LOG").ok().filter(|p| !p.is_empty())?;
+            let f = std::fs::File::create(path).ok()?;
+            Some(Mutex::new((std::io::BufWriter::new(f), 0, std::time::Instant::now())))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let mut line = String::new();
+    {
+        let ledger = umem::ledger::lock();
+        let mut seen = std::collections::BTreeSet::new();
+        for &(s, e, _) in merged {
+            for b in s / BLOCK..e.div_ceil(BLOCK) {
+                if !blocks.contains_key(&b) || !seen.insert(b) {
+                    continue;
+                }
+                let st = ledger.sync_state((b * BLOCK) as u64);
+                let _ = write!(line, " {}{}/{}", st.number, if st.written { "g" } else { "" }, st.views);
+            }
+        }
+    }
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.1 += 1;
+    let (n, us) = (g.1, g.2.elapsed().as_micros());
+    let _ = writeln!(g.0, "{n} {us}{line}");
+}
+
+/// Diagnostics: how the blocks guarded again spread (every 5 s, then reset): distinct blocks,
+/// guardings in all, and the hottest blocks with their counts. A block guarded again at nearly
+/// every batch is written between nearly every two: its guard tells nothing new each time and
+/// costs a fault and two protection changes.
+fn hot_blocks_note(want: &BTreeSet<usize>) {
+    use std::sync::{Mutex, OnceLock};
+    static HOT: OnceLock<Mutex<(std::time::Instant, std::collections::HashMap<usize, u32>, u64)>> = OnceLock::new();
+    let m = HOT.get_or_init(|| Mutex::new((std::time::Instant::now(), std::collections::HashMap::new(), 0)));
+    let mut h = m.lock().unwrap_or_else(|e| e.into_inner());
+    h.2 += 1;
+    for &b in want {
+        *h.1.entry(b).or_default() += 1;
+    }
+    if h.0.elapsed().as_secs() >= 5 && !h.1.is_empty() {
+        let total: u64 = h.1.values().map(|&n| u64::from(n)).sum();
+        let mut top: Vec<(usize, u32)> = h.1.iter().map(|(&b, &n)| (b, n)).collect();
+        top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let batches = h.2;
+        let hot = top.iter().filter(|&&(_, n)| u64::from(n) * 2 >= batches).count();
+        let hot_share: u64 = top.iter().filter(|&&(_, n)| u64::from(n) * 2 >= batches).map(|&(_, n)| u64::from(n)).sum();
+        let list: Vec<String> = top.iter().take(12).map(|&(b, n)| format!("{:#x} {n}", b * BLOCK)).collect();
+        tracing::info!(
+            "blocks guarded again in 5 s: {} distinct, {total} guardings over {batches} batches; {hot} blocks at half the batches or more ({hot_share} guardings); hottest: {}",
+            top.len(),
+            list.join(", ")
+        );
+        *h = (std::time::Instant::now(), std::collections::HashMap::new(), 0);
+    }
+}
+
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
 /// again first: a write after this faults anew and goes with a later batch.
 pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
@@ -865,6 +942,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         // and they are guarded again then.
         #[cfg(feature = "vklive")]
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        hot_blocks_note(&want);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
         let changed: Vec<(usize, bool)> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != page_print(*b))).map(|(b, before)| (b, before.is_none())).collect();
         PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -897,6 +975,70 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         // A remapping is under way: protecting now could outlive its note; next batch.
         l.rearm = want;
     }
+    written_log(&merged, &l.blocks);
     merged
 }
 
+
+/// `XUMA_FAULT_4K=1` (diagnostic, guard granularity, lead 2026-12-10): which write faults on
+/// vkback's 64 KiB blocks land on a 4 KiB page that holds bytes of a watched range, and which land
+/// on a 4 KiB page beside them (the 64 KiB block shared with other data). The second kind is what
+/// guards of 4 KiB pages (`VirtualProtect`'s unit) would not take. Logged every 5 s.
+pub(crate) mod fault4k {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+
+    const P4: usize = 4096;
+    static PAGES: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+    /// Write faults on vkback blocks: on a watched 4 KiB page, beside one; faults elsewhere.
+    static FAULTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("XUMA_FAULT_4K").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// A range vkback asks to guard (or no longer: `unguard`), counted by its 4 KiB pages.
+    pub(crate) fn ranged(a: usize, n: usize, unguard: bool) {
+        if !on() || n == 0 {
+            return;
+        }
+        let mut g = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(HashMap::new);
+        for p in a / P4..(a + n).div_ceil(P4) {
+            if unguard {
+                if let Some(c) = m.get_mut(&p) {
+                    *c -= 1;
+                    if *c == 0 {
+                        m.remove(&p);
+                    }
+                }
+            } else {
+                *m.entry(p).or_default() += 1;
+            }
+        }
+    }
+
+    /// A write fault at `at`; `live`: on a block vkback guards.
+    pub(crate) fn fault(at: usize, live: bool) {
+        if !on() {
+            return;
+        }
+        let k = if !live {
+            2
+        } else if PAGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&(at / P4))) {
+            0
+        } else {
+            1
+        };
+        FAULTS[k].fetch_add(1, Relaxed);
+        static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut s = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *s = Some(std::time::Instant::now());
+            let f: Vec<u64> = FAULTS.iter().map(|c| c.load(Relaxed)).collect();
+            tracing::info!("write faults since the start (XUMA_FAULT_4K): on a watched 4 KiB page {}, beside one in a vkback block {}, outside vkback blocks {}", f[0], f[1], f[2]);
+        }
+    }
+}
