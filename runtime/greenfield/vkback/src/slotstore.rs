@@ -81,9 +81,16 @@ pub(crate) struct Update {
     addr: u64,
     count: u32,
     epoch: u32,
+    /// The staging chunk its records are in (`NO_CHUNK`: none), open until it is recorded.
+    chunk: u32,
     kind: u8,
     first: bool,
 }
+
+const NO_CHUNK: u32 = u32::MAX;
+
+/// A staging piece: where its records are written, their device address, how many, its chunk.
+pub(super) type Piece = (*mut u32, u64, u32, u32);
 
 /// A host copy of one of the device's buffers, zeroed at the start (pages never written stay
 /// untouched: the null descriptor of AMD's driver is zeros).
@@ -184,8 +191,13 @@ struct Chunk {
     addr: u64,
     /// Bytes handed out.
     head: u64,
-    /// The serial of the last submission that reads a piece of it.
+    /// The serial of the last submission that reads a piece of it, among the pieces recorded.
     last: u64,
+    /// Pieces gathered and not recorded yet (`Update::chunk`): which submission reads them is
+    /// not known until `Store::record` (a scope's update is gathered when the scope ends and
+    /// recorded with the Execute's submission, and a setup flush may take a serial in between).
+    /// The chunk is not used again while one is open.
+    open: u32,
 }
 
 struct Stage {
@@ -530,21 +542,35 @@ impl Store {
         self.rows.as_ref().map(|r| r.counts())
     }
 
-    /// The staging pieces for `total` records of `record` bytes read by the submission of
-    /// `serial`: (where, device address, records). None: no staging memory.
-    fn pieces(&self, total: u64, record: u64, serial: u64) -> Option<Vec<(*mut u32, u64, u32)>> {
-        let mut out = Vec::with_capacity(1);
+    /// The staging pieces for `total` records of `record` bytes: (where, device address,
+    /// records, chunk), each open until recorded. None: no staging memory (none is left open).
+    fn pieces(&self, total: u64, record: u64) -> Option<Vec<Piece>> {
+        let mut out: Vec<Piece> = Vec::with_capacity(1);
         let mut stage = lock(&self.stage);
         let mut left = total;
         while left > 0 {
-            let (ptr, addr, count) = stage.take(&self.dev, left, serial, record)?;
-            out.push((ptr.cast(), addr, count));
+            let Some((ptr, addr, count, chunk)) = stage.take(&self.dev, left, record) else {
+                for p in &out {
+                    stage.chunks[p.3 as usize].open -= 1;
+                }
+                return None;
+            };
+            out.push((ptr.cast(), addr, count, chunk));
             left -= u64::from(count);
         }
         Some(out)
     }
 
-    /// The slot update of the submission with serial `serial`: every word changed since the last
+    /// Pieces taken for a gather that is given up: not open any more.
+    fn close(&self, pieces: &[Piece]) {
+        let mut stage = lock(&self.stage);
+        for p in pieces {
+            stage.chunks[p.3 as usize].open -= 1;
+        }
+    }
+
+    /// The slot update of a submission to come (`serial`: the one expected, for the log only; the
+    /// staging belongs to the submission that records it): every word changed since the last
     /// gather goes to staging (clean afterwards), with the expansions pending and, when a row
     /// changed, the sweep. The pieces, in the order to apply them. Empty: nothing changed.
     pub(crate) fn gather(&self, serial: u64) -> Vec<Update> {
@@ -568,7 +594,19 @@ impl Store {
         }
         // The staging pieces first (all of them, or everything stays dirty), then the records.
         let check_record = self.rows.as_ref().map_or(4, |r| r.check_record());
-        let staged = (|| Some((self.pieces(total, RECORD, serial)?, self.pieces(expansions, rows::RECORD, serial)?, self.pieces(checks, check_record, serial)?)))();
+        let staged = (|| {
+            let copies = self.pieces(total, RECORD)?;
+            let Some(expand) = self.pieces(expansions, rows::RECORD) else {
+                self.close(&copies);
+                return None;
+            };
+            let Some(check) = self.pieces(checks, check_record) else {
+                self.close(&copies);
+                self.close(&expand);
+                return None;
+            };
+            Some((copies, expand, check))
+        })();
         let Some((copies, expand, check)) = staged else {
             // No staging memory: everything stays dirty for the next update, said aloud.
             crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::StoreNoStaging, 1);
@@ -589,7 +627,7 @@ impl Store {
             let s = &self.shadow[sel];
             for block in indices(d) {
                 if room == 0 {
-                    let &(ptr, _, count) = next.next().expect("pieces for every dirty block");
+                    let &(ptr, _, count, _) = next.next().expect("pieces for every dirty block");
                     (at, room) = (ptr, count);
                 }
                 let mask = self.masks[sel][block as usize].swap(0, Relaxed);
@@ -605,15 +643,15 @@ impl Store {
                 room -= 1;
             }
         }
-        let mut out: Vec<Update> = copies.iter().map(|&(_, addr, count)| Update { addr, count, epoch: 0, kind: COPY, first: false }).collect();
+        let mut out: Vec<Update> = copies.iter().map(|&(_, addr, count, chunk)| Update { addr, count, epoch: 0, chunk, kind: COPY, first: false }).collect();
         if let (Some(r), Some(p)) = (&self.rows, plan) {
             r.stage(self, &p, &expand, &check);
             let epoch = p.epoch;
-            out.extend(expand.iter().map(|&(_, addr, count)| Update { addr, count, epoch, kind: EXPAND, first: false }));
+            out.extend(expand.iter().map(|&(_, addr, count, chunk)| Update { addr, count, epoch, chunk, kind: EXPAND, first: false }));
             if p.sweep {
-                out.push(Update { addr: 0, count: r.heap_slots(), epoch, kind: SWEEP, first: false });
+                out.push(Update { addr: 0, count: r.heap_slots(), epoch, chunk: NO_CHUNK, kind: SWEEP, first: false });
             }
-            out.extend(check.iter().map(|&(_, addr, count)| Update { addr, count, epoch, kind: CHECK, first: false }));
+            out.extend(check.iter().map(|&(_, addr, count, chunk)| Update { addr, count, epoch, chunk, kind: CHECK, first: false }));
         }
         if let Some(u) = out.first_mut() {
             u.first = true;
@@ -637,6 +675,18 @@ impl Store {
     pub(crate) fn record(&self, updates: &[Update], serial: u64) -> Option<vk::CommandBuffer> {
         if updates.is_empty() {
             return None;
+        }
+        // The pieces are this submission's from here on, whatever becomes of the recording: their
+        // chunks are used again once the timeline passed `serial` (never by the serial the
+        // gather expected: a setup flush may have taken it, and completed, before this one).
+        {
+            let mut stage = lock(&self.stage);
+            for u in updates.iter().filter(|u| u.chunk != NO_CHUNK) {
+                if let Some(c) = stage.chunks.get_mut(u.chunk as usize) {
+                    c.open = c.open.saturating_sub(1);
+                    c.last = c.last.max(serial);
+                }
+            }
         }
         let mut cbs = lock(&self.cbs);
         let cbs = &mut *cbs;
@@ -893,14 +943,16 @@ fn chunk_info() -> vk::BufferCreateInfo<'static> {
 }
 
 impl Stage {
-    /// Room for up to `want` records of `record` bytes read by the submission of `serial`:
-    /// (where, its device address, records). A chunk whose every piece the GPU is past is used
-    /// again; else a new chunk is made. None: no memory for a new chunk.
-    fn take(&mut self, dev: &ash::Device, want: u64, serial: u64, record: u64) -> Option<(*mut u8, u64, u32)> {
+    /// Room for up to `want` records of `record` bytes: (where, its device address, records,
+    /// its chunk). The piece is open until `Store::record` says which submission reads it. A
+    /// chunk with no open piece whose every recorded piece the GPU is past is used again; else a
+    /// new chunk is made. None: no memory for a new chunk.
+    fn take(&mut self, dev: &ash::Device, want: u64, record: u64) -> Option<(*mut u8, u64, u32, u32)> {
         let done = self.done;
         let fits = |c: &Chunk| c.head + record <= CHUNK;
+        let free = |c: &Chunk| c.open == 0 && c.last <= done;
         if !self.chunks.get(self.cur).is_some_and(fits) {
-            match self.chunks.iter().position(|c| c.last <= done) {
+            match self.chunks.iter().position(free) {
                 Some(i) => {
                     self.chunks[i].head = 0;
                     self.cur = i;
@@ -910,17 +962,17 @@ impl Stage {
                     self.cur = self.chunks.len() - 1;
                 }
             }
-        } else if self.chunks[self.cur].last <= done {
-            // Nothing in flight reads it: from its start again.
+        } else if free(&self.chunks[self.cur]) {
+            // Nothing in flight or still to be submitted reads it: from its start again.
             self.chunks[self.cur].head = 0;
         }
         let c = &mut self.chunks[self.cur];
         let count = want.min((CHUNK - c.head) / record);
         let at = c.head;
         c.head += count * record;
-        c.last = serial;
+        c.open += 1;
         // SAFETY: inside the chunk's mapping.
-        Some((unsafe { c.ptr.add(at as usize) }, c.addr + at, count as u32))
+        Some((unsafe { c.ptr.add(at as usize) }, c.addr + at, count as u32, self.cur as u32))
     }
 }
 
@@ -944,7 +996,7 @@ impl Chunk {
                 return None;
             };
             let addr = dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            Some(Chunk { buf, mem, ptr: ptr.cast(), addr, head: 0, last: 0 })
+            Some(Chunk { buf, mem, ptr: ptr.cast(), addr, head: 0, last: 0, open: 0 })
         }
     }
 }

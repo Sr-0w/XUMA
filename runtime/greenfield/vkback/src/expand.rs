@@ -12,6 +12,12 @@
 //!   made for this generation, showing a view, with nothing the renderer must do at a read (no
 //!   read hook: depth twins, exact copies, write-back). Every other record keeps the renderer's
 //!   slot write, counted by cause.
+//! * **Read-only views only.** A view a program can store through (an unordered view of a
+//!   texture or a buffer) is never expanded: the renderer's slot write of such a view acts at
+//!   every write and read of the slot (which copy holds the newest bytes, the write-back into
+//!   title memory, the copies on the card under it: C9.5, writers are known per slot). A row
+//!   stands for its slots only where a slot's write has no effect of its own beyond what the row's
+//!   write already did: `xp_expandable`.
 //! * **Naming by row.** The rule stays "an image is named while a slot shows it". The renderer
 //!   keeps, per title slot, the entry it was expanded from, and per row the number of such slots.
 //!   A row no slot is expanded from stops naming and showing its image at the next present (its
@@ -75,11 +81,13 @@ pub const CPU_ROW: usize = 0;
 pub const CPU_KIND: usize = 1;
 pub const CPU_STALE: usize = 2;
 pub const CPU_HEAP: usize = 3;
-const CPU_LABELS: [&str; 4] = [
+pub const CPU_WRITES: usize = 4;
+const CPU_LABELS: [&str; 5] = [
     "live: slot records: to the CPU: the row needs the renderer at reads or shows no view (count only)",
     "live: slot records: to the CPU: the entry is no view the card expands (sampler, structure) (count only)",
     "live: slot records: to the CPU: a stale or unknown entry (count only)",
     "live: slot records: to the CPU: a slot of another heap (count only)",
+    "live: slot records: to the CPU: an unordered view, a program can store through it (count only)",
 ];
 
 #[derive(Default)]
@@ -113,7 +121,7 @@ pub struct Xp {
     /// slots, slots uncached by them, expanded slots nulled on the card; records to the CPU by
     /// cause.
     n: [u64; 10],
-    cpu: [u64; 4],
+    cpu: [u64; 5],
 }
 
 /// The indices that hold the images of freed entries' slots (`Xp::orphans`): past every slot
@@ -277,6 +285,41 @@ impl VulkanBackend {
                 Route::Card
             }
         }
+    }
+
+    /// Whether the card may expand records of a view-table entry holding `view`: the resource
+    /// its view names (0: none). Only a view a program reads and never stores through, of a kind
+    /// whose slot write has a row's form: a shader view of a texture or a buffer with its
+    /// description, a constant buffer view. `Err`: the cause it keeps the renderer's slot write
+    /// (`CPU_*`): an unordered view (the module's text), a sampler, a ray-tracing structure's
+    /// view, a view of placed memory, a view without description.
+    pub fn xp_expandable(view: &frame::views::View) -> Result<u64, usize> {
+        use frame::views::View;
+        match view {
+            View::Shader { resource, desc: Some(d) } if d[1] != crate::viewdesc::SRV_STRUCTURE => Ok(*resource),
+            View::Constant { .. } => Ok(0),
+            View::Unordered { .. } | View::Placed { unordered: true, .. } => Err(CPU_WRITES),
+            _ => Err(CPU_KIND),
+        }
+    }
+
+    /// For tests: what the store holds for host index `index` (every part's words, the stride
+    /// word, the view address words) and the address the renderer answers for the slot at
+    /// `addr` (`view_addr`). A row and a slot the renderer wrote with the same view hold the same.
+    #[doc(hidden)]
+    pub fn slot_contract(&self, index: u32, addr: u64) -> (Vec<u32>, u64) {
+        let mut words = vec![];
+        if let Some(store) = self.slots.as_ref() {
+            for part in 0..9usize {
+                let (b, i) = if part < 7 { (part, index) } else { (part - 3, index + crate::RAW_TWIN) };
+                let at = (self.boff[b] + u64::from(i) * self.dsz[b]) / 4;
+                words.extend((0..self.dsz[b] / 4).map(|k| store.word(0, at + k)));
+            }
+            words.push(store.word(2, u64::from(index)));
+            words.push(store.word(2, crate::VIEW_ADDRESSES / 4 + u64::from(index) * 2));
+            words.push(store.word(2, crate::VIEW_ADDRESSES / 4 + u64::from(index) * 2 + 1));
+        }
+        (words, self.view_addr.get_shared(addr))
     }
 
     /// A record kept the renderer's write for cause `why` (`CPU_*`), found by the caller.

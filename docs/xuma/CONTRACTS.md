@@ -139,7 +139,35 @@ lands.
     shows it (the row's slot count is not zero);
   * retirement: C11.5. A row shows its image (the shown count) while a slot is expanded from
     it or until the present after its last slot went.
-  Check: `rows::tests::the_card_expands_records_as_the_cpu_writes_them`, `memory_contracts`
+  Lifetime rules the slot side relies on and keeps (2026-12-09, after the crashes of vk310-vk315;
+  to hold with C11's lifetime rules of the texture side):
+  * **S1. Nothing is stamped with a serial it does not have yet.** Whatever a submission reads
+    (an update's staging and command buffer, an image a slot or row shows, an exact home) is
+    owned by the submission that records it, and is let go by that submission's serial. A serial
+    expected in advance (`serial + 1`) is not a lifetime: a setup flush in the middle of an
+    Execute takes it and completes first. The store's staging is open from its gather to
+    `Store::record` and belongs to the serial recorded there. An image is retired by
+    `hold_serial` (the open submission while lists are recorded and not submitted, the closed
+    and the parallel-recorded ones included) and once shown nowhere.
+  * **S2. One order for a slot's content.** Slot content reaches the device in the order it was
+    written: a submission made while an Execute's slot scopes wait for the Execute's submission
+    (a setup flush) carries no slot update; a slot's and a row's records and writes travel in
+    one stream.
+  * **S3. A row shows its image while a slot is expanded from it,** and until the present after
+    its last slot went. An image is evicted only when no slot and no row shows it; a row that
+    shows nothing is never expanded from without the check of `(image, epoch)`.
+  * **S4. A slot of a freed entry shows the freed view until the title writes it;** the image
+    is shown by a holder of the slot side until the last such slot was written.
+  * **S5. Read-only views only on the card.** A view a program can store through keeps the
+    renderer's slot write: who writes which memory is known per slot (C9.5).
+  * **S6. A pass writes only the store's own buffers.** Its records are made by the gather from
+    the store's own block, slot and row numbers, and are not written again before the
+    submission that reads them completed (S1); the expansions refuse a slot past the title's
+    count.
+  Check: `rows::tests::an_updates_staging_lives_until_the_submission_that_records_it`,
+  `memory_contracts` `c9_a_setup_flush_inside_an_execute_does_not_put_newer_slot_content_under_an_older_scope`,
+  `b2_every_category_of_view_is_in_a_row_what_the_slot_write_stores`,
+  `rows::tests::the_card_expands_records_as_the_cpu_writes_them`, `memory_contracts`
   `b2_*`; in runs, the card's count of expansions from a row not ready and `VKB_EXPAND_CHECK`
   (rule 32).
 * **Gaps**: view-table entries cooled by 8 presents (`COOL_FRAMES`), virtual slot nulled at once,

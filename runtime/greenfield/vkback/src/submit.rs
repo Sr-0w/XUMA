@@ -180,7 +180,10 @@ impl VulkanBackend {
         // (Never taped here: `take_setup` tapes only with the submission thread.)
         let t0 = crate::tick::Tick::now();
         let mut with_slots = cbs.clone();
-        if let Some(cb) = self.slot_update_cb(self.serial) {
+        // (Not while an Execute's slot scopes wait for its submission: `flush_held`.)
+        if self.slot_cuts.is_empty()
+            && let Some(cb) = self.slot_update_cb(self.serial)
+        {
             with_slots.insert(0, cb);
         }
         let r = self.d.submit(&with_slots, Some((self.timeline, self.serial)), vk::Fence::null());
@@ -214,9 +217,15 @@ impl VulkanBackend {
         // this are collected behind them, whether or not an Execute is under way (a setup flush
         // comes in the middle of one: descjob's order rule). With a submission to hand over, its
         // slot update is gathered once those bytes are in the store (slotstore.rs).
+        // C9.4: while an Execute has slot scopes waiting for its submission (`slot_cuts`), a
+        // submission made in its middle (a setup flush) carries no slot update. What the store
+        // holds then was written after those scopes ended: applied by the flush it would reach
+        // the device before them, and the Execute's submission would then put the older scopes'
+        // content over it for good. It stays in the store for the Execute's last scope. (Setup
+        // work reads no descriptor.)
         let submission = {
             let h = self.held.borrow();
-            (!h.0.is_empty()).then_some(h.1)
+            (!h.0.is_empty() && self.slot_cuts.is_empty()).then_some(h.1)
         };
         let (ticket, ready) = if self.submitter.is_some() { self.aside_send(submission) } else {
             self.aside_join();

@@ -2003,6 +2003,63 @@ fn c9_a_slot_changed_inside_an_execute_shows_each_op_its_content_at_that_op() {
     assert_eq!(after, (tb, PROBE_RAN), "C9.4: the op recorded after the slot changed did not read the new content (B {tb:#x}; A {ta:#x}; 0: null)");
 }
 
+/// C9.4 with a setup flush in the middle of an Execute. A slot changes inside a list after an op
+/// read it (a slot scope opens: the earlier content waits for the Execute's submission); then a
+/// texture is made and the setup work is flushed before the list ends. The flush is a submission
+/// of its own, ahead of the Execute's. If it carried the store's newer content, the Execute's
+/// submission would then apply the older scope over it: the op after the change, and every later
+/// one, would read the slot's old texture. Each op must read the content of its own place.
+#[test]
+fn c9_a_setup_flush_inside_an_execute_does_not_put_newer_slot_content_under_an_older_scope() {
+    let mut r = live_rig();
+    let (ta, tb, tc) = (0xaa00_0000u32, 0xba00_0000u32, 0xca00_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, tc]);
+    const A: u64 = 0x1091;
+    const B: u64 = 0x1092;
+    const C: u64 = 0x1093;
+    r.texture_with(A, s.tex[0], 0);
+    r.texture_with(B, s.tex[1], 0);
+    let (i, j) = (51u32, 53u32);
+    let out = s.out as u64;
+    let v = r.execute_with_slots(&[(s.slot(i), A), (s.slot(j), B)], |be| {
+        assert!(be.probe_slot(i, out) && be.probe_slot(j, out + 8), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = (s.probe(0), s.probe(1));
+    // The texture made in the middle of E2 (its creation is the setup work the flush carries).
+    r.texture_with(C, s.tex[2], 0);
+    let seq = r.event();
+    let (addr_i, addr_j) = (s.slot(i) as u64, s.slot(j) as u64);
+    let show = move |be: &mut VulkanBackend, addr: u64, texture: u64, n: u32| {
+        let view = frame::views::View::Shader { resource: texture, desc: Some(SRV_2D) };
+        be.write_view(&frame::backend::SlotView { addr, words: [seq as u32 + n, texture as u32, 1], resolved: frame::views::Resolved::View(view) });
+    };
+    let e2 = r.execute_with_slots(&[], |be| {
+        be.probe_slot(i, out + 16);
+        // Slot i comes to show B: a scope opens, the slot's earlier content (A) waits.
+        show(be, addr_i, B, 1);
+        // Slot j comes to show the new texture; its setup work is flushed now.
+        show(be, addr_j, C, 2);
+        be.flush_setup();
+        be.probe_slot(i, out + 24);
+        be.probe_slot(j, out + 32);
+    });
+    r.wait(e2);
+    let (before, after_i, after_j) = (s.probe(2), s.probe(3), s.probe(4));
+    // E3 reads them again: what the slots hold for good.
+    let e3 = r.execute_with_slots(&[], |be| {
+        be.probe_slot(i, out + 40);
+        be.probe_slot(j, out + 48);
+    });
+    r.wait(e3);
+    let kept = (s.probe(5), s.probe(6));
+    s.end(r);
+    assert_eq!(first, ((ta, PROBE_RAN), (tb, PROBE_RAN)), "the slots do not show their textures: the test's setup is wrong");
+    assert_eq!(before, (ta, PROBE_RAN), "C9.4: the op recorded before the slot changed read its later content");
+    assert_eq!((after_i, after_j), ((tb, PROBE_RAN), (tc, PROBE_RAN)), "C9.4: the ops recorded after the slots changed did not read the new content (a setup flush in between; A {ta:#x} B {tb:#x} C {tc:#x})");
+    assert_eq!(kept, ((tb, PROBE_RAN), (tc, PROBE_RAN)), "the slots hold older content for good: an older scope's update was applied over a newer one");
+}
+
 /// C4 / audit P1-10, the image made while earlier batches run: its slot shows it in the Execute
 /// that brings the slot, with no null frame, and the batch in flight still reads the slot's
 /// earlier texture. (`hold_new` showed null in both until the GPU had passed the earlier batches.)
@@ -2339,6 +2396,99 @@ fn b2_a_slot_expanded_inside_an_execute_shows_each_op_its_content_at_that_op() {
     assert_eq!(before, (ta, PROBE_RAN), "C9.4: the op recorded before the slot's expansion read its later content (A {ta:#x}; B {tb:#x}; 0: null)");
     assert_eq!(after, (tb, PROBE_RAN), "C9.4: the op recorded after the slot's expansion did not read the new content (B {tb:#x}; A {ta:#x}; 0: null)");
     assert_eq!((c.entries, c.rows_ready, c.not_ready, c.mismatch), (3, 2, 0, 0), "{c:?}");
+}
+
+/// One contract for every category of view (identity, the address and stride words a shader
+/// reads, the descriptors of every binding): a view-table entry's row holds exactly what the
+/// renderer's slot write of the same view stores at a title slot, a slot expanded from the row
+/// answers the same view address, and the card's copy of the row is the row (the check). The
+/// categories a program can store through, and those with no row's form, are refused by the one
+/// place that decides (`xp_expandable`) and keep the renderer's slot write.
+#[test]
+fn b2_every_category_of_view_is_in_a_row_what_the_slot_write_stores() {
+    use frame::views::View;
+    let mut r = expand_rig();
+    let (ta, tb) = (0xa900_0000u32, 0xb900_0000u32);
+    let s = slot_scene(&mut r, [ta, tb, 0]);
+    SLOT_HEAP_AT.with(|h| h.set(s.heap));
+    const A: u64 = 0x1081;
+    const BUF: u64 = 0x1082;
+    r.texture_with(A, s.tex[0], 0);
+    r.buffer(BUF, s.tex[1], 4096);
+    // D3D12 buffer views of BUF: (format, dimension 1, ..) with FirstElement, NumElements,
+    // StructureByteStride, Flags at words 4-8 (shader views) or 2-8 (unordered views).
+    let categories: Vec<(&str, View)> = vec![
+        ("texture, shader view", View::Shader { resource: A, desc: Some(SRV_2D) }),
+        ("buffer, raw shader view", View::Shader { resource: BUF, desc: Some([39, 1, 0, 0, 2, 0, 64, 0, 1, 0]) }),
+        ("buffer, structured shader view", View::Shader { resource: BUF, desc: Some([0, 1, 0, 0, 1, 0, 32, 16, 0, 0]) }),
+        ("buffer, typed shader view", View::Shader { resource: BUF, desc: Some([42, 1, 0, 0, 0, 0, 128, 0, 0, 0]) }),
+        ("constant buffer view", View::Constant { address: s.tex[1] as u64 + 256, size: 256 }),
+        ("buffer, unordered view", View::Unordered { resource: BUF, counter: 0, desc: Some([39, 1, 0, 0, 64, 0, 0, 0, 1, 0]) }),
+        ("texture, unordered view", View::Unordered { resource: A, counter: 0, desc: Some(SRV_2D) }),
+        ("sampler", View::Sampler([0; 13])),
+        ("ray-tracing structure's view", View::Shader { resource: 0, desc: Some([0, 11, 0, 0, 0, 0, 0, 0, 0, 0]) }),
+        ("shader view without description", View::Shader { resource: A, desc: None }),
+    ];
+    let seq = r.event();
+    let heap = s.heap;
+    let be = r.be();
+    be.derived_reach();
+    be.index_slots_begin();
+    // Category n: entry 40 + n, its row; slot 100 + n written by the renderer, slot 200 + n expanded.
+    let (mut rows, mut refused, mut hooked) = (vec![], vec![], vec![]);
+    for (n, (name, view)) in categories.iter().enumerate() {
+        let (e, a, b) = (40 + n as u32, 100 + n as u32, 200 + n as u32);
+        let write = |be: &mut VulkanBackend, addr: u64, words: [u32; 3]| be.write_view(&frame::backend::SlotView { addr, words, resolved: frame::views::Resolved::View(view.clone()) });
+        match VulkanBackend::xp_expandable(view) {
+            Ok(resource) => {
+                be.xp_row_begin(e, 1);
+                write(be, vkback::VIRT_SLOTS + u64::from(e) * 32, [frame::views::VIEW_TAG, e, 1]);
+                if !be.xp_row_end(e, 1, resource) {
+                    hooked.push(*name);
+                    continue;
+                }
+                assert!(be.xp_slot((heap + b as usize * 32) as u64, b, e, 1), "{name}: not expanded");
+                write(be, (heap + a as usize * 32) as u64, [seq as u32, n as u32, 1]);
+                rows.push((*name, e, a, b));
+            }
+            Err(_) => refused.push(*name),
+        }
+    }
+    be.index_slots_end();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    assert!(be.probe_slot(200, s.out as u64), "the slot probe was not recorded");
+    be.end_list(LIST);
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    r.wait(v);
+    let probe = s.probe(0);
+    let c = r.expanded();
+    let mut wrong = vec![];
+    for &(name, e, a, b) in &rows {
+        let be = r.be();
+        let (row, _) = be.slot_contract(vkback::VIEWS_AT + e, 0);
+        let (slot, address) = be.slot_contract(a, (heap + a as usize * 32) as u64);
+        let (_, expanded) = be.slot_contract(b, (heap + b as usize * 32) as u64);
+        if row != slot && c.buffers == 0 {
+            let at = row.iter().zip(&slot).position(|(x, y)| x != y);
+            wrong.push(format!("{name}: the row's words are not the slot write's (first at word {at:?})"));
+        }
+        if address != expanded {
+            wrong.push(format!("{name}: the slot write answers view address {address:#x}, the expanded slot {expanded:#x}"));
+        }
+    }
+    s.end(r);
+    println!("  in rows: {:?}; rows that need the renderer: {hooked:?}; refused: {refused:?}", rows.iter().map(|x| x.0).collect::<Vec<_>>());
+    assert!(wrong.is_empty(), "a category's row is not what the renderer's slot write stores:
+  {}", wrong.join("
+  "));
+    assert_eq!(refused, ["buffer, unordered view", "texture, unordered view", "sampler", "ray-tracing structure's view", "shader view without description"], "the categories the card must not expand");
+    // (The raw view of this scene keeps the renderer on this device: listed, not required.)
+    for must in ["texture, shader view", "buffer, structured shader view", "constant buffer view"] {
+        assert!(rows.iter().any(|x| x.0 == must), "{must}: no row was made ready (the test shows nothing of it)");
+    }
+    assert_eq!(probe, (ta, PROBE_RAN), "the expanded texture slot does not show its texture");
+    assert_eq!((c.checked, c.mismatch, c.not_ready), (rows.len() as u64, 0, 0), "every expansion compared on the card with its row: {c:?}");
 }
 
 /// Pass B v2 step C: a constant buffer view its record names whole is built on the card from

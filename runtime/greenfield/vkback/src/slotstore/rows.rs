@@ -456,12 +456,12 @@ impl Rows {
     }
 
     /// Writes the gather's expansion and check records into their staging pieces.
-    pub(super) fn stage(&self, store: &Store, plan: &Plan, expand: &[(*mut u32, u64, u32)], check: &[(*mut u32, u64, u32)]) {
+    pub(super) fn stage(&self, store: &Store, plan: &Plan, expand: &[super::Piece], check: &[super::Piece]) {
         let mut pieces = expand.iter();
         let (mut at, mut room) = (std::ptr::null_mut::<u32>(), 0u32);
         for &slot in &plan.slots {
             if room == 0 {
-                let &(ptr, _, count) = pieces.next().expect("pieces for every record");
+                let &(ptr, _, count, _) = pieces.next().expect("pieces for every record");
                 (at, room) = (ptr, count);
             }
             // SAFETY: no writer runs during a gather; `at` has room for one record.
@@ -489,7 +489,7 @@ impl Rows {
         let mut rec = vec![0u32; words];
         for &slot in &plan.checks {
             if room == 0 {
-                let &(ptr, _, count) = pieces.next().expect("pieces for every check");
+                let &(ptr, _, count, _) = pieces.next().expect("pieces for every check");
                 (at, room) = (ptr, count);
             }
             // SAFETY: no writer runs during a gather.
@@ -1046,6 +1046,47 @@ mod tests {
         a.end(&d);
         assert!(bad.is_empty(), "{} of {} buffer views the card built differ from the driver's descriptors: {:?}", bad.len(), cases.len(), &bad[..bad.len().min(4)]);
         assert_eq!(c.sent[OP_BUFFER as usize], cases.len() as u64);
+    }
+
+    /// The staging of an update lives until the submission that records it completed, whatever
+    /// serial its gather expected. A slot scope's update is gathered when the scope ends, with
+    /// the serial the Execute is expected to take; a setup flush in the middle of the Execute
+    /// takes that serial and completes first. The scope's records must still be there when the
+    /// Execute's submission, with a later serial, applies them. (Until 2026-12-09 the chunk was
+    /// stamped with the expected serial and used again once the timeline passed it: the update
+    /// then read the records of later gathers; with records of several sizes in one chunk it
+    /// read words that are no record at all, and wrote wherever they said.)
+    #[test]
+    fn an_updates_staging_lives_until_the_submission_that_records_it() {
+        let d = Dev::new().expect("device");
+        let mut a = Side::new(&d, None);
+        let word = |side: &Side, at: u64| u32::from_le_bytes(side.bytes(0)[at as usize..at as usize + 4].try_into().unwrap());
+        // The scope's update: gathered for the serial expected (1), not recorded yet.
+        a.store.write(0, 64, &0x5c0b_e001u32.to_le_bytes());
+        let scope = a.store.gather(1);
+        // The setup flush takes serial 1 and completes.
+        a.store.write(0, 128, &0x5e70_0001u32.to_le_bytes());
+        a.flush(&d);
+        assert_eq!(a.serial, 1);
+        // Later gathers, each recorded and completed: they must not take the scope's staging.
+        for k in 0..4u32 {
+            a.store.write(0, 256 + u64::from(k) * 32, &(0x1a7e_0000 | k).to_le_bytes());
+            a.flush(&d);
+        }
+        assert_eq!(word(&a, 64), 0, "the scope's update is not applied yet: the test's setup is wrong");
+        // The Execute's submission applies the scope's update, with the serial it really has.
+        a.serial += 1;
+        let cb = a.store.record(&scope, a.serial).expect("the scope's update recorded");
+        d.submit(&[cb], None, vk::Fence::null()).unwrap();
+        {
+            let _q = crate::dev::queue_lock();
+            // SAFETY: the device's queue, under its lock.
+            unsafe { d.dev.queue_wait_idle(d.queue).unwrap() };
+        }
+        a.store.retire(a.serial);
+        let got = (word(&a, 64), word(&a, 128), word(&a, 256), word(&a, 352));
+        a.end(&d);
+        assert_eq!(got, (0x5c0b_e001, 0x5e70_0001, 0x1a7e_0000, 0x1a7e_0003), "the scope's update read other records than its own (its staging was used again before its submission), or a later update was lost");
     }
 
     #[test]

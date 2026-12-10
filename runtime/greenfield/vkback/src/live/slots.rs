@@ -1017,13 +1017,11 @@ impl Live {
     /// Writes the row of view-table entry `e` at `generation`: the entry's virtual slot, through
     /// the ordinary slot write. True: the row is ready, its records may be expanded.
     fn xp_row(&mut self, e: u32, generation: u32, seq: u64) -> bool {
-        use frame::views::View;
         let resource = match self.table.entries.get(e as usize) {
-            Some((view, current)) if *current == generation => match view {
-                View::Shader { resource, desc: Some(d) } | View::Unordered { resource, desc: Some(d), .. } if d[1] != crate::viewdesc::SRV_STRUCTURE => *resource,
-                View::Constant { .. } => 0,
-                _ => {
-                    self.be.xp_to_cpu(crate::expand::CPU_KIND);
+            Some((view, current)) if *current == generation => match VulkanBackend::xp_expandable(view) {
+                Ok(resource) => resource,
+                Err(why) => {
+                    self.be.xp_to_cpu(why);
                     return false;
                 }
             },
