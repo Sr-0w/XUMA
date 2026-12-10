@@ -25,7 +25,13 @@ fn run_label() -> Option<&'static str> {
         let some = |v: Result<String, std::env::VarError>| v.ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let strict = some(std::env::var("VKB_STRICT")).is_some_and(|v| v != "0");
         let kind = if strict { Some("STRICT".to_string()) } else { some(std::env::var("XUMA_RUN_KIND")).map(|k| k.to_uppercase()) };
-        let ab = some(std::env::var("XUMA_AB")).map(|a| format!("A/B {a}"));
+        // The arm (a last word WITH or WITHOUT) right after "A/B", where the cut never reaches it.
+        let ab = some(std::env::var("XUMA_AB")).map(|a| match a.rsplit_once(' ') {
+            Some((what, arm)) if arm.eq_ignore_ascii_case("with") || arm.eq_ignore_ascii_case("without") => {
+                format!("A/B {}: {}", arm.to_uppercase(), what.trim())
+            }
+            _ => format!("A/B {a}"),
+        });
         // Its place in a series ("3/4"), after the kind.
         let kind = match (kind, some(std::env::var("XUMA_SERIES"))) {
             (Some(k), Some(n)) => Some(format!("{k} {n}")),
@@ -39,8 +45,8 @@ fn run_label() -> Option<&'static str> {
             (None, None) => return None,
         };
         // Short: it shares the corner with the frame rate.
-        if l.chars().count() > 44 {
-            l = l.chars().take(43).collect::<String>() + "~";
+        if l.chars().count() > 64 {
+            l = l.chars().take(63).collect::<String>() + "~";
         }
         Some(l)
     })
