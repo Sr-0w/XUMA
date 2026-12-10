@@ -901,16 +901,9 @@ impl VulkanBackend {
         let &img = self.images.get(&resource)?;
         // The entry's translation, when this record was translated before (into another slot):
         // only the slot's own writes remain.
-        // `entry` (u32::MAX, _): a placed view, its translation kept by its words.
-        let placed = entry.is_some_and(|(e, _)| e == u32::MAX);
-        let cached = if placed {
-            self.tex_entry_cache.placed.get(&(resource, srv, *desc))
-        } else if let Some((e, generation)) = entry {
-            self.tex_entry_cache[usize::from(!srv)].get(e as usize).and_then(Option::as_ref).filter(|h| h.generation == generation)
-        } else {
-            None
-        };
-        if let Some(hit) = cached
+        if let Some((e, generation)) = entry
+            && let Some(Some(hit)) = self.tex_entry_cache[usize::from(!srv)].get(e as usize)
+            && hit.generation == generation
             && hit.resource == resource
             && hit.epoch == img.epoch
         {
@@ -947,14 +940,7 @@ impl VulkanBackend {
         let binding = if srv { 0 } else { 1 };
         let blob = self.img_blob(binding, view);
         let min_lod = clamp > orig_mip as f32;
-        if placed {
-            // Bounded: a texture's views are few; a full map is dropped (it refills at the
-            // next writes).
-            if self.tex_entry_cache.placed.len() >= 1 << 16 {
-                self.tex_entry_cache.placed.clear();
-            }
-            self.tex_entry_cache.placed.insert((resource, srv, *desc), crate::imgview::TexEntryHit { generation: 0, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
-        } else if let Some((e, generation)) = entry {
+        if let Some((e, generation)) = entry {
             let cache = &mut self.tex_entry_cache[usize::from(!srv)];
             if cache.len() <= e as usize {
                 cache.resize(e as usize + 1, None);
@@ -1028,7 +1014,7 @@ impl VulkanBackend {
             }
         };
         let desc: &[u32; 10] = rest[..10].try_into().unwrap();
-        self.write_existing_texture_slot(addr, fast_idx, !unordered, id, desc, alias.is_none(), Some((u32::MAX, 0)))
+        self.write_existing_texture_slot(addr, fast_idx, !unordered, id, desc, alias.is_none(), None)
     }
 
     /// What a slot write's exit asks for (`Exit::after`): the retry of a failure that can pass, the
