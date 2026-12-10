@@ -221,3 +221,4 @@ XUMA_TEXSTREAM         ab     0 = the per-texture path (default 1 since 2026-12-
 XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)
 XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk descriptor/placedcallers.rs): pass B item 3
+XUMA_CLAMP_BUFFER_REACH  ab     1 = buffer stores since the shared clamp prologue split it again (the rule before 2026-12-10; vkback sync.rs pro_stores_may_reach)

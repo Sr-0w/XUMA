@@ -559,8 +559,22 @@ impl VulkanBackend {
     /// (vk281: 37 % of the clamps put at their op came from image-only programs, 63 % from
     /// programs with buffer stores).
     pub(crate) fn pro_stores_may_reach(&self, record: (u64, u64), count_at: Option<u64>) -> bool {
-        let m = self.pro_stores;
+        // Buffer stores through descriptors (BUFFER, SCALAR) cannot reach the record unordered
+        // with this op: D3D12 reads indirect arguments only in INDIRECT_ARGUMENT state, which a
+        // buffer written for unordered access reaches through a transition barrier, and a barrier
+        // starts a new epoch (and prologue). A buffer store in this epoch over the record would
+        // be a race of the title's, undefined on the console too. So they do not split the
+        // prologue (vk363: 931,140 clamps put at their op for buffer stores alone, each ending the
+        // render pass: 1.32 M attachment barriers). Stores by address and of unknown kind still
+        // do. `XUMA_CLAMP_BUFFER_REACH=1`: the old rule (A/B).
+        use boxon_vkshader::emit::stores::{BUFFER, SCALAR};
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let old = *OLD.get_or_init(|| crate::envc!("XUMA_CLAMP_BUFFER_REACH").is_ok_and(|v| v == "1"));
+        let m = if old { self.pro_stores } else { self.pro_stores & !(BUFFER | SCALAR) };
         if m == 0 {
+            if self.pro_stores != 0 {
+                self.pf_count("sync: clamp kept in the shared prologue: only buffer stores since (the D3D12 state rule) (count only)");
+            }
             return false;
         }
         let reach = reach::may_reach(m, record.0, record.1) || count_at.is_some_and(|c| reach::may_reach(m, c, 4));
