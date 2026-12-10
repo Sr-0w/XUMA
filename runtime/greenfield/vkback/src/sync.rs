@@ -243,6 +243,7 @@ impl VulkanBackend {
             self.sync_stats.merged_draws += 1;
         } else if atts.iter().any(|a| self.att_written.contains(a)) {
             self.sync_stats.attachment_barriers += 1;
+            attwhy::count(self.pass_open.is_some());
             self.att_written.clear();
             self.end_pass(cb);
             if self.narrow {
@@ -261,6 +262,7 @@ impl VulkanBackend {
             }
         }
         self.att_written.extend(atts.iter().copied());
+        attwhy::op(class);
         let (st, acc) = Self::class_scope(class);
         self.since.0 |= st;
         self.since.1 |= acc;
@@ -680,5 +682,44 @@ mod tests {
 
         // Second compute dispatch with no writes since and empty `to_cs` emits no redundant barrier.
         assert!(pending.step_to_cs(&mut since).is_none());
+    }
+}
+
+/// Why an attachment barrier was needed (diagnostics; GPU overlap work, 2026-12-10): a draw on an
+/// attachment written since the last barrier whose pass is not the open one, by what came between
+/// it and the draw that wrote the attachment: another pass open (its targets changed and came
+/// back), or the last op recorded on this thread (a dispatch, a copy or clear, a draw of other
+/// targets that ended the pass).
+pub(crate) mod attwhy {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const NAMES: [&str; 6] = ["targets changed and came back", "after a dispatch", "after a copy", "after a clear", "after a draw (pass ended between)", "after something else"];
+    static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    thread_local!(static LAST: Cell<&'static str> = const { Cell::new("") });
+
+    /// The op recorded last on this thread.
+    pub(crate) fn op(class: &'static str) {
+        LAST.with(|l| l.set(class));
+    }
+
+    /// An attachment barrier: `other_pass`, another pass is open.
+    pub(crate) fn count(other_pass: bool) {
+        let k = if other_pass {
+            0
+        } else {
+            match LAST.with(Cell::get) {
+                "op: dispatch" => 1,
+                "op: copy" => 2,
+                "op: clear" => 3,
+                "op: draw" => 4,
+                _ => 5,
+            }
+        };
+        COUNTS[k].fetch_add(1, Relaxed);
+    }
+
+    /// The counts since the start, named.
+    pub(crate) fn report() -> String {
+        NAMES.iter().zip(&COUNTS).map(|(n, c)| format!("{n} {}", c.load(Relaxed))).collect::<Vec<_>>().join(", ")
     }
 }

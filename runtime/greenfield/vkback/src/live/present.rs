@@ -155,6 +155,7 @@ impl Live {
             {
                 let ss = &self.be.sync_stats;
                 (self.log)(&format!("  sync so far: {} ops, {} epochs ({} by descriptor conflicts, {} prologues skipped), {} barriers ({} title, {} title skipped, {} attachment, {} narrow steps, {} around copies; clamps put at their op {}), {} indirect clamps in {} prologues ({} checked in line), {} submits; {}", ss.ops, ss.epochs, ss.conflict_epochs, ss.skipped_prologues, ss.barriers, ss.title_barriers, ss.title_barriers_skipped, ss.attachment_barriers, ss.narrow_barriers, ss.copy_barriers, ss.clamp_splits, ss.clamps, ss.clamp_prologues, ss.clamp_verifies, self.be.submits, self.be.vk.report()));
+                (self.log)(&format!("  attachment barriers by cause: {}", crate::sync::attwhy::report()));
             }
             ck.push(("sync", std::time::Instant::now()));
             (self.log)(&format!(

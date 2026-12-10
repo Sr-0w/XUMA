@@ -256,6 +256,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.out.sync.merged_draws += 1;
         } else if atts.iter().any(|a| self.att_written.contains(a)) {
             self.out.sync.attachment_barriers += 1;
+            crate::sync::attwhy::count(self.pass_open.is_some());
             self.att_written.clear();
             self.end_pass();
             let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
@@ -273,6 +274,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.out.sync.barriers += 1;
         }
         self.att_written.extend(atts.iter().copied());
+        crate::sync::attwhy::op(class);
         let (st, acc) = class_scope(class);
         self.carry.since.0 |= st;
         self.carry.since.1 |= acc;
