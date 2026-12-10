@@ -214,6 +214,12 @@ impl Homes {
         std::mem::take(&mut self.gone)
     }
 
+    /// The open submission (`hold_serial`'s `OPEN`) went as `serial`: homes let go while lists
+    /// were recorded wait for it.
+    pub(crate) fn seal_open(&mut self, serial: u64) {
+        self.later.iter_mut().filter(|l| l.0 == crate::hwrt::HwRt::OPEN).for_each(|l| l.0 = serial);
+    }
+
     /// The timeline passed `done`: homes let go before it are free again.
     pub(crate) fn retire(&mut self, done: u64) {
         if !self.later.iter().any(|l| l.0 <= done) {
@@ -360,7 +366,7 @@ impl VulkanBackend {
                 }
             }
         }
-        let Some(off) = self.exact.attach(index, key, self.serial + 1) else {
+        let Some(off) = self.exact.attach(index, key, self.hold_serial()) else {
             self.fail("buffer view not on 4 bytes without room for a copy (null)", || format!("{:#x} len {}", key.addr, key.len));
             return;
         };

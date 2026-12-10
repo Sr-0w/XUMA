@@ -177,12 +177,6 @@ impl VulkanBackend {
         self.take_retry_slots()
     }
 
-    /// For tests: what the timeline passed is freed now (`retire`).
-    #[doc(hidden)]
-    pub fn retire_now(&mut self) {
-        self.retire();
-    }
-
     /// For tests: `evacuate` for the card's heap, as the reclaimer calls it at the limit.
     #[doc(hidden)]
     pub fn evacuate_now(&mut self) -> u64 {
@@ -262,7 +256,7 @@ impl VulkanBackend {
                 // The twin goes with its depth texture, once the GPU is past them.
                 let views = self.take_views(t.image);
                 self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0, epoch: 0 }, views, "depth twin destroyed while descriptors show it");
-                self.inflight_temps.push((self.serial + 1, vec![t.buf]));
+                self.inflight_temps.push((self.hold_serial(), vec![t.buf]));
             }
         }
         // (Slots get a twin's view only of a depth texture, slotwrite.rs: no scan of them for a

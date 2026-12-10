@@ -151,9 +151,9 @@ struct Card {
     bound: bool,
 }
 
-struct Retire {
+pub(crate) struct Retire {
     after: u64,
-    reader_after: u64,
+    pub(crate) reader_after: u64,
     block: usize,
     off: u64,
 }
@@ -170,7 +170,7 @@ pub(crate) struct Cards {
     by_addr: BTreeMap<u64, u64>,
     /// The page's own memory (chunk, offset) -> the page's number.
     by_backing: HashMap<(u32, u64), u64>,
-    retiring: Vec<Retire>,
+    pub(crate) retiring: Vec<Retire>,
     /// Copies evicted by umem itself (mapping changes), for the renderer (`card_take_dropped`).
     dropped: Vec<(u64, Evict)>,
     stats: CardStats,

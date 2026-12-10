@@ -198,7 +198,7 @@ impl VulkanBackend {
     /// the job writes changed: `derived_reach`).
     pub(crate) fn texback_drop_job(&mut self, id: u64) {
         if let Some(j) = self.texback.jobs.remove(&id) {
-            self.inflight_temps.push((self.serial + 1, vec![j.lin, j.runs]));
+            self.inflight_temps.push((self.hold_serial(), vec![j.lin, j.runs]));
         }
     }
 
@@ -455,7 +455,7 @@ impl VulkanBackend {
             return true;
         }
         if let Some(old) = self.texback.jobs.remove(&id) {
-            self.inflight_temps.push((self.serial + 1, vec![old.lin, old.runs]));
+            self.inflight_temps.push((self.hold_serial(), vec![old.lin, old.runs]));
         }
         let registration = self.derived_write_back(id, (address, tiled_bytes));
         let runs = match info.detile_runs() {

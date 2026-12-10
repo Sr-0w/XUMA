@@ -103,6 +103,7 @@ pub mod maporder;
 pub(crate) mod gpuprof;
 pub mod notes;
 pub mod landing;
+mod lifetime;
 mod pipewait;
 mod imgmake;
 mod xlate;
@@ -2959,6 +2960,7 @@ impl Backend for VulkanBackend {
     }
     fn submit(&mut self, _queue: Id, lists: &[Id]) {
         if self.ended.is_empty() || self.lost {
+            self.reader_seal(self.serial); // nothing recorded: what died waits for what is submitted
             return;
         }
         let mut cbs = std::mem::take(&mut self.ended);
@@ -2978,12 +2980,7 @@ impl Backend for VulkanBackend {
             eprintln!("[submit] lists {:x?}", lists);
         }
         self.bump_serial();
-        // What the lists' work used (RT structures, leases, images let go) goes after this submission.
-        if let Some(h) = self.hwrt.as_mut() {
-            h.seal_open(self.serial);
-        }
-        let serial = self.serial;
-        self.retired.iter_mut().filter(|r| r.0 == crate::hwrt::HwRt::OPEN).for_each(|r| r.0 = serial);
+        self.seal_submission(self.serial);
         // The authority of the copies (texwatch.rs): fills recorded from now on run after these lists.
         self.texw.submitted();
         let cpu_open = self.texw.cpu_open_any();

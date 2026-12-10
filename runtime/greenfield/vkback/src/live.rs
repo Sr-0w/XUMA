@@ -722,6 +722,9 @@ impl Live {
                 let closed = |i: usize| recs.get(i).and_then(|r| r.as_ref());
                 crate::lat::ev("exec", seq, lists.len() as u64);
                 self.stats.executes += 1;
+                // From here until this Execute's submission, what dies waits for that submission
+                // (no predicted serials: a setup flush may take values before it).
+                self.be.reader_open();
                 self.obj(this, seq);
                 self.be.slots_execute(seq);
                 // The slots boxon-gpu-vk brought its host heaps up to date with before the

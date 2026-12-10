@@ -739,20 +739,6 @@ fn window(bias: u64, va: u64) -> u64 {
 impl VulkanBackend {
     /// The manager, made at the first call; `None` (said once, loudly) without the device
     /// extensions.
-    /// The serial after which what the work being recorded uses may go: the open command buffer's
-    /// submission, not known yet (`HwRt::OPEN`, sealed at that submission), while one is open; else
-    /// the next submission. "The next serial" was wrong while a command buffer is open: a setup
-    /// flush in the middle of an Execute takes that serial and finishes first (vk234: a compaction
-    /// source buried at it was destroyed before the Execute's tape replayed the copy; driver
-    /// access violation).
-    /// Lists recorded and not submitted count as open too (`ended`: the lists of an Execute
-    /// already closed, and those the recording threads made, execpar.rs, which never set `cb`):
-    /// they go with the same submission, and until 2026-12-09 an object let go between two
-    /// lists of one Execute was stamped with the next serial, which a setup flush could take.
-    pub(crate) fn hold_serial(&self) -> u64 {
-        if self.cb.is_some() || !self.ended.is_empty() { HwRt::OPEN } else { self.serial + 1 }
-    }
-
     pub(crate) fn hwrt_mut(&mut self) -> Option<&mut HwRt> {
         if self.hwrt.is_none() && !self.hwrt_refused {
             let made = match self.vk.f.accel.clone() {
