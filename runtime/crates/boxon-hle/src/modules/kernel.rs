@@ -464,6 +464,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(VirtualFree),
             hle_export!(VirtualProtect),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -738,5 +739,61 @@ mod tests {
         let ptr_a = GetCommandLineA();
         assert!(!ptr_a.is_null());
         assert_eq!(narrow(ptr_a), text_w);
+    }
+}
+
+/// The title's thread priorities, by a platform policy (issue #1, after MiniXS b33d725 and the
+/// V1.6 engine of victory-bogdy: generic rules on the values, no title hook). The console runs
+/// the title on cores of its own; on a PC with fewer threads than the title asks for, a priority
+/// above normal crowds out the threads the title waits for (priority inversion), and one at idle
+/// or lowest (the streaming pager among them) is starved whenever every processor is busy. So a
+/// priority above "above normal" is held there, except time critical (asked as such), and one
+/// below "below normal" is lifted to it. `XUMA_TITLE_PRIORITIES=0`: as the title asks (A/B).
+pub(crate) fn title_priority(asked: i32) -> i32 {
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    const ABOVE_NORMAL: i32 = 1;
+    const TIME_CRITICAL: i32 = 15;
+    match asked {
+        TIME_CRITICAL => TIME_CRITICAL,
+        p if p > ABOVE_NORMAL => ABOVE_NORMAL,
+        p if p <= LOWEST => BELOW_NORMAL,
+        p => p,
+    }
+}
+
+fn title_priorities_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_TITLE_PRIORITIES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The title's `SetThreadPriority`, through [`title_priority`].
+#[allow(non_snake_case)]
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let given = if title_priorities_on() { title_priority(priority) } else { priority };
+    if given != priority {
+        static ADJUSTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = ADJUSTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            tracing::info!(asked = priority, given, n, "title thread priority held by the platform policy (XUMA_TITLE_PRIORITIES)");
+        }
+    }
+    // SAFETY: the title's own thread handle and a valid priority value, passed to the system.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread as _, given) }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::title_priority;
+
+    #[test]
+    fn priorities_are_held_between_below_and_above_normal_except_time_critical() {
+        assert_eq!(title_priority(15), 15);
+        assert_eq!(title_priority(2), 1);
+        assert_eq!(title_priority(1), 1);
+        assert_eq!(title_priority(0), 0);
+        assert_eq!(title_priority(-1), -1);
+        assert_eq!(title_priority(-2), -1);
+        assert_eq!(title_priority(-15), -1);
     }
 }

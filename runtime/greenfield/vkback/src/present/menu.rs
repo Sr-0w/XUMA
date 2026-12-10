@@ -15,6 +15,38 @@ pub struct HudStats {
     pub vram_budget_mb: u64,
 }
 
+/// The run's kind on one short line under the frame rate (read once): `STRICT` under
+/// `VKB_STRICT`, else `XUMA_RUN_KIND` (DISCOVERY, PERF TEST...), then `XUMA_SERIES` ("3/4": the run's
+/// place in a series); with `XUMA_AB`, the A/B's few
+/// words (what is tested, and WITH or WITHOUT the change). None when nothing says what the run is.
+fn run_label() -> Option<&'static str> {
+    static L: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let some = |v: Result<String, std::env::VarError>| v.ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let strict = some(std::env::var("VKB_STRICT")).is_some_and(|v| v != "0");
+        let kind = if strict { Some("STRICT".to_string()) } else { some(std::env::var("XUMA_RUN_KIND")).map(|k| k.to_uppercase()) };
+        let ab = some(std::env::var("XUMA_AB")).map(|a| format!("A/B {a}"));
+        // Its place in a series ("3/4"), after the kind.
+        let kind = match (kind, some(std::env::var("XUMA_SERIES"))) {
+            (Some(k), Some(n)) => Some(format!("{k} {n}")),
+            (None, Some(n)) => Some(format!("RUN {n}")),
+            (k, None) => k,
+        };
+        let mut l = match (kind, ab) {
+            (Some(k), Some(a)) => format!("{k} | {a}"),
+            (Some(k), None) => k,
+            (None, Some(a)) => a,
+            (None, None) => return None,
+        };
+        // Short: it shares the corner with the frame rate.
+        if l.chars().count() > 44 {
+            l = l.chars().take(43).collect::<String>() + "~";
+        }
+        Some(l)
+    })
+    .as_deref()
+}
+
 /// Renders the corner Mini-HUD into `px` (cleared and resized as needed), returning
 /// `(x, y, width, height)` in window coordinates, or `None` if `Off` or window too small.
 pub fn render_mini_hud(
@@ -52,6 +84,10 @@ pub fn render_mini_hud(
             ),
         ],
     };
+    let mut lines = lines;
+    if let Some(l) = run_label() {
+        lines.push(l.to_string());
+    }
     let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as u32;
     let pw = max_chars * 6 * s + 2 * pad;
     let ph = (lines.len() as u32) * line_h + 2 * pad;
