@@ -426,6 +426,13 @@ impl Accounts {
         st.retiring.push(Retiring { reader_after, b });
     }
 
+    /// The reader's recorded work was submitted as `value` (`Memory::reader_seal`): charges
+    /// released while its value was not known wait for it.
+    pub fn seal_reader(&self, value: u64) {
+        let mut st = self.lock();
+        st.retiring.iter_mut().filter(|r| r.reader_after == crate::READER_OPEN).for_each(|r| r.reader_after = value);
+    }
+
     /// The reader timeline passed `done`: charges released after GPU use up to it leave the books.
     /// Returns the bytes released.
     pub fn retire(&self, done: u64) -> u64 {

@@ -332,6 +332,51 @@ fn a_dead_chunk_waits_for_recorded_reader_work() {
     unsafe { d.destroy_semaphore(reader, None) };
 }
 
+/// CONTRACTS.md C11 L1, no predicted serials: while the reader records work whose submission's
+/// value is not known (`reader_open`: lists of an Execute, a setup flush may take values before
+/// them), a chunk that dies waits for that submission, sealed later (`reader_seal`), not for the
+/// value reserved at the last step. Here the reader passes the old reserved value (a setup flush)
+/// and the chunk must live on until the sealed value is passed.
+#[test]
+fn a_dead_chunk_waits_for_the_sealed_submission_of_open_recorded_work() {
+    let h = harness(cfg());
+    let d = h.mem.device().clone();
+    let w = window_low(64 * MIB);
+    let reader = unsafe {
+        let mut t = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut t), None).unwrap()
+    };
+    h.mem.set_reader_timeline(reader);
+    h.mem.reader_reserve(2);
+    // An Execute starts recording lists; the chunk dies while they wait.
+    h.mem.reader_open();
+    let big = h.mem.commit(Kind::GttCached, w, 32 * MIB).unwrap();
+    let freed = h.mem.stats().chunks_freed;
+    h.mem.decommit(&big).unwrap();
+    let next = h.mem.commit(Kind::GttCached, w + 50 * MIB as usize, 64 * KIB).unwrap();
+    let flush = |at: usize| { let x = h.mem.commit(Kind::GttCached, at, 64 * KIB).unwrap(); h.mem.decommit(&x).unwrap(); assert!(h.mem.wait_binds(5_000_000_000)); };
+    // A setup flush takes value 2 and completes; the lists are still not submitted.
+    h.mem.reader_reserve(3);
+    unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(reader).value(2)).unwrap() };
+    flush(w + 40 * MIB as usize);
+    flush(w + 41 * MIB as usize);
+    assert_eq!(h.mem.stats().chunks_freed, freed, "C11 L1: the chunk died at the setup flush's value while recorded lists that may read it were not submitted");
+    // The lists go as 4 (another setup flush took 3), and the reader passes 3: still alive.
+    h.mem.reader_seal(4);
+    unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(reader).value(3)).unwrap() };
+    flush(w + 42 * MIB as usize);
+    assert_eq!(h.mem.stats().chunks_freed, freed, "C11 L1: the chunk died before its sealed submission");
+    unsafe { d.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(reader).value(4)).unwrap() };
+    flush(w + 43 * MIB as usize);
+    flush(w + 44 * MIB as usize);
+    flush(w + 45 * MIB as usize);
+    assert!(h.mem.stats().chunks_freed > freed, "the chunk died once the reader passed the sealed submission");
+    assert_eq!(h.mem.buried(), 0, "and its memory was freed");
+    h.mem.decommit(&next).unwrap();
+    h.mem.set_reader_timeline(vk::Semaphore::null());
+    unsafe { d.destroy_semaphore(reader, None) };
+}
+
 /// The mapping system calls run outside the state lock (src/mapping.rs): threads viewing, unviewing and releasing
 /// the same addresses and pool chunks at once must leave the kernel's mappings and the lookup in agreement. After
 /// the churn, a GPU fill through the lookup's address must be what the CPU reads at every address still mapped.

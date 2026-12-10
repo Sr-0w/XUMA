@@ -112,8 +112,8 @@ struct ReplicaBlock {
     free: FreeList,
 }
 
-struct Retire {
-    reader_after: u64,
+pub(crate) struct Retire {
+    pub(crate) reader_after: u64,
     block: usize,
     off: u64,
     len: u64,
@@ -129,7 +129,7 @@ pub(crate) struct Replicas {
     /// Live pieces: id -> (block, offset, length).
     live: HashMap<u64, (usize, u64, u64)>,
     next: u64,
-    retiring: Vec<Retire>,
+    pub(crate) retiring: Vec<Retire>,
     stats: ReplicaStats,
 }
 
