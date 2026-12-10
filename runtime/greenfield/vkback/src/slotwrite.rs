@@ -716,7 +716,7 @@ impl VulkanBackend {
         if self.read_hooks.remove(index) {
             self.twin_slots.remove(&index);
             self.texback_slot(index, None);
-            self.exact.detach(index, self.serial + 1);
+            self.exact.detach(index, self.hold_serial());
         }
         if self.stride_owed.is_some() {
             self.stride_zeros_owed();
@@ -1092,7 +1092,7 @@ impl VulkanBackend {
         if self.read_hooks.remove(index) {
             self.twin_slots.remove(&index);
             self.texback_slot(index, None);
-            self.exact.detach(index, self.serial + 1);
+            self.exact.detach(index, self.hold_serial());
         }
         // As boxon-gpu-vk's slot write: stride 0 and address 0 unless the new view is a buffer's
         // (`write_buffer` writes those); only for slots that held a buffer view, the rest are 0.
@@ -1190,7 +1190,7 @@ impl VulkanBackend {
         }
         // Its copy of an unaligned view, if any, is no longer shown here.
         if self.read_hooks.contains(index) && !self.exact.is_empty() {
-            self.exact.detach(index, self.serial + 1);
+            self.exact.detach(index, self.hold_serial());
         }
         let zero_stride = self.stride_owed == Some(index) && self.strides.is_some();
         if zero_stride {

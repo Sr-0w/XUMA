@@ -121,6 +121,10 @@ pub(crate) struct Order {
     /// The highest reader timeline value work recorded so far (submitted or not) will signal
     /// (`reader_reserve`).
     reader_reserved: AtomicU64,
+    /// The reader is recording work it has not submitted, whose submission's value is not known
+    /// yet ([`crate::Memory::reader_open`]): what dies meanwhile waits for [`READER_OPEN`], sealed
+    /// with that submission's value ([`crate::Memory::reader_seal`]).
+    reader_open: std::sync::atomic::AtomicBool,
     /// The bind sender thread (`Memory::start_bind_sender`), woken whenever binds are queued.
     sender: std::sync::OnceLock<std::thread::Thread>,
 }
@@ -134,6 +138,10 @@ pub(crate) struct Retiring {
     pub(crate) off: u64,
     pub(crate) len: u64,
 }
+
+/// The reader value of what died while recorded work's submission was not known yet
+/// ([`crate::Memory::reader_open`]): never passed until sealed.
+pub const READER_OPEN: u64 = u64::MAX;
 
 /// A chunk's Vulkan objects, freed once its unbinding flush ran (`reap`).
 pub(crate) struct Dead {
@@ -181,7 +189,7 @@ impl Order {
     pub(crate) fn new(device: &ash::Device) -> Result<Order> {
         let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let tl = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None)? };
-        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() })
+        Ok(Order { tl, queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), reader_open: false.into(), sender: Default::default() })
     }
 
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) { device.destroy_semaphore(self.tl, None); }
@@ -214,9 +222,21 @@ impl Order {
         self.dirty.store(false, Ordering::Release);
     }
 
+    /// The reader value a resource dying now waits for: [`READER_OPEN`] while recorded work's
+    /// submission is not known, else every value reserved or submitted so far.
+    pub(crate) fn reader_after_now(&self) -> u64 {
+        if self.reader_open.load(Ordering::Acquire) {
+            return READER_OPEN;
+        }
+        self.reader_reserved.load(Ordering::Acquire).max(self.reader_submitted.load(Ordering::Acquire))
+    }
+
     /// Whether the reader timeline has already passed `reader_reserved` so buried chunks can be
     /// reaped as soon as their unbind flush completes.
     pub(crate) fn can_reap_now(&self, device: &ash::Device) -> bool {
+        if self.reader_open.load(Ordering::Acquire) {
+            return false;
+        }
         let reader = self.reader.load(Ordering::Acquire);
         if reader == 0 {
             return true;
@@ -356,8 +376,39 @@ impl Memory {
 
     /// The reader value a resource dying now must wait for (`reader_reserve`).
     pub(crate) fn order_reader_reserved(&self) -> u64 {
+        self.order().reader_after_now()
+    }
+
+    /// The reader starts recording work whose submission's timeline value is not known yet (its
+    /// lists may be submitted after other work takes values: a setup flush in the middle of an
+    /// Execute). Until [`Self::reader_seal`], what dies waits for that submission
+    /// ([`READER_OPEN`]), never for a value predicted now (CONTRACTS.md C11 L1: no predicted
+    /// serials).
+    pub fn reader_open(&self) {
+        self.order().reader_open.store(true, Ordering::Release);
+    }
+
+    /// The work recorded since [`Self::reader_open`] was submitted as `value`: what died meanwhile
+    /// waits for it, and recording is closed until the next `reader_open`.
+    pub fn reader_seal(&self, value: u64) {
         let o = self.order();
-        o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire))
+        {
+            let mut st = crate::lockwait::lock(&self.state).unwrap();
+            let seal = |v: &mut u64| {
+                if *v == READER_OPEN {
+                    *v = value;
+                }
+            };
+            st.graveyard.iter_mut().for_each(|d| seal(&mut d.reader_after));
+            st.retiring.iter_mut().for_each(|r| seal(&mut r.reader_after));
+            st.replicas.retiring.iter_mut().for_each(|r| seal(&mut r.reader_after));
+            st.cards.retiring.iter_mut().for_each(|r| seal(&mut r.reader_after));
+            o.reader_reserved.fetch_max(value, Ordering::AcqRel);
+            o.reader_open.store(false, Ordering::Release);
+        }
+        if let Some(b) = crate::budget::for_device(self.device.handle()) {
+            b.seal_reader(value);
+        }
     }
 
 
@@ -662,7 +713,7 @@ impl Memory {
         if prepare_now {
             self.prepare(st, false);
         }
-        let reader_after = o.reader_reserved.load(Ordering::Acquire);
+        let reader_after = o.reader_after_now();
         st.graveyard.push(Dead { after, reader_after, handle, buffer, memory });
     }
 
@@ -677,7 +728,7 @@ impl Memory {
         if prepare_now {
             self.prepare(st, false);
         }
-        let reader_after = o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire));
+        let reader_after = o.reader_after_now();
         st.retiring.push(Retiring { after, reader_after, chunk, off, len });
     }
 
@@ -689,7 +740,7 @@ impl Memory {
         if prepare_now {
             self.prepare(st, false);
         }
-        (after, o.reader_reserved.load(Ordering::Acquire).max(o.reader_submitted.load(Ordering::Acquire)))
+        (after, o.reader_after_now())
     }
 
     /// The last reader timeline value published (`reader_submitted`): work up to it is submitted.
@@ -832,7 +883,7 @@ mod tests {
     }
 
     fn order() -> Order {
-        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), sender: Default::default() }
+        Order { tl: vk::Semaphore::null(), queued: 0.into(), taken: 0.into(), dirty: false.into(), outbox: Mutex::new(VecDeque::new()), sending: Mutex::new(()), reader: 0.into(), reader_submitted: 0.into(), reader_reserved: 0.into(), reader_open: false.into(), sender: Default::default() }
     }
 
     /// The interleaving of a flush on one thread (binds queued, the flush's call, its publish) with a
