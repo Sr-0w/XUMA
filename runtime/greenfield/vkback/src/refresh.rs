@@ -57,6 +57,16 @@ impl VulkanBackend {
         if !self.texw.watched(id) {
             return;
         }
+        // (`XUMA_TEXSTREAM`: guards batched to the submission, `stream_arm`.) The copy's guard
+        // must be up before a GPU write to it is recorded: a store that lands between the two is
+        // then seen in its order (before: in title memory, under the GPU write, as on the
+        // console; after: a fault reported after the write). Armed later, the store was only
+        // found by a fingerprint at the batch and its order to the GPU write was lost (vk329:
+        // C8 "a missed synchronisation" under STRICT).
+        if self.stream_batched() && self.texw.has_requests() {
+            self.texw.publish();
+            self.stream.counts[5] += 1;
+        }
         // (An owed fill goes first whatever the copy's authority: an exact title write or a page
         // change made title memory its truth, and this GPU write lands over it. A fill that is only
         // due, not owed, is not made over a copy that is ahead.)

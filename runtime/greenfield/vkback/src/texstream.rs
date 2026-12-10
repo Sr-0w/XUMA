@@ -37,7 +37,7 @@ pub(crate) struct Stream {
     noticed: Vec<(u64, (u64, u64))>,
     /// Since the start: textures noticed, drained (registered by a drain), gone before their
     /// drain, drains that registered something, guard arms that carried requests.
-    pub(crate) counts: [u64; 5],
+    pub(crate) counts: [u64; 6],
     /// The replacement census (`stream_census_placed`).
     census: Census,
 }
@@ -187,7 +187,7 @@ impl VulkanBackend {
     #[doc(hidden)]
     pub fn stream_report(&self) -> String {
         let c = self.stream.counts;
-        format!("texture stream (XUMA_TEXSTREAM={}): noticed {}, registered by drains {} in {} drains, gone before their drain {}, guard arms {}", self.stream.level, c[0], c[1], c[3], c[2], c[4])
+        format!("texture stream (XUMA_TEXSTREAM={}): noticed {}, registered by drains {} in {} drains, gone before their drain {}, guard arms {} ({} early: a GPU write to a copy whose guard was pending)", self.stream.level, c[0], c[1], c[3], c[2], c[4], c[5])
     }
     /// Placed texture `id` was made over `[address, end)` with description `desc`, and the head
     /// rule ends `gone` (`Census`).
