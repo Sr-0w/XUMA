@@ -2591,6 +2591,72 @@ fn revert_maps(ops: &[super::umem::GpuPoolOp]) {
 
 /// Maps multiple consecutive-slice runs, batching pool runs in one umem call.
 fn map_runs(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end: usize) -> bool {
+    let verify: Vec<(usize, usize)> = if remap_verify() { runs.iter().map(|&(at, len, _)| (at, len)).collect() } else { Vec::new() };
+    let ok = map_runs_inner(physical, runs, fail_end);
+    if ok {
+        for (at, len) in verify {
+            verify_views(at, len);
+        }
+    }
+    ok
+}
+
+/// `XUMA_REMAP_VERIFY=1` (diagnostic, crash G): after every mapping call, each page mapped is
+/// compared byte for byte, as the CPU reads it, with every other address the ledger says shows
+/// the same page. They show one physical page, so they must be equal; a difference is the CPU
+/// mapping showing other bytes than its page (rule 32, at the call, before any reader).
+fn remap_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_REMAP_VERIFY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// 16 bytes at `at` and whether the whole page there is readable by the CPU now.
+fn page_readable(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own address space into a local.
+    if unsafe { VirtualQuery(at as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+        return false;
+    }
+    mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && at + PAGE <= mbi.BaseAddress as usize + mbi.RegionSize
+}
+
+/// See [`remap_verify`].
+fn verify_views(at: usize, len: usize) {
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static DIFFER: AtomicU64 = AtomicU64::new(0);
+    for page in (at..at + len).step_by(PAGE) {
+        let views: Vec<u64> = {
+            let l = umem::ledger::lock();
+            match l.shown_at(page as u64) {
+                Some((_, p)) => p.views.clone(),
+                None => continue,
+            }
+        };
+        if !page_readable(page) {
+            continue;
+        }
+        for v in views.into_iter().map(|v| v as usize).filter(|&v| v != page) {
+            if !page_readable(v) {
+                continue;
+            }
+            CHECKED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: both pages are committed and readable (checked just above); the title's
+            // mapping lock is held by the caller, so neither mapping changes meanwhile.
+            let (a, b) = unsafe { (std::slice::from_raw_parts(page as *const u8, PAGE), std::slice::from_raw_parts(v as *const u8, PAGE)) };
+            if let Some(off) = a.iter().zip(b).position(|(x, y)| x != y) {
+                let n = DIFFER.fetch_add(1, Ordering::Relaxed) + 1;
+                let hex = |s: &[u8]| s.iter().take(16).map(|x| format!("{x:02x}")).collect::<String>();
+                let zeros = a.iter().all(|&x| x == 0);
+                umem::loud::invariant("crash G: a page reads other bytes at two addresses that show it (XUMA_REMAP_VERIFY)", || {
+                    format!("{page:#x} against {v:#x}: first difference at +{off:#x}: {} / {}; the new address reads {} (difference {n}, pages compared {})", hex(&a[off..]), hex(&b[off..]), if zeros { "all zeros" } else { "data" }, CHECKED.load(Ordering::Relaxed))
+                });
+            }
+        }
+    }
+}
+
+fn map_runs_inner(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fail_end: usize) -> bool {
     if runs.is_empty() {
         return true;
     }
