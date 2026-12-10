@@ -376,10 +376,55 @@ thread_local! {
     /// it has sent for it since (cleared when the thread records another list, a reset or a
     /// close). Within one list vkback replays the calls in this order, so a repeat changes
     /// nothing there.
-    static SENT: std::cell::RefCell<(u64, FastMap<u64, [u32; 3]>)> = std::cell::RefCell::new((0, FastMap::default()));
+    static SENT: std::cell::RefCell<SlotBook> = std::cell::RefCell::new(SlotBook::default());
     /// Bumped at every slot read this thread sends (and when its dedupe starts another list):
     /// unchanged between two draws, nothing changed what [`SENT`] holds ([`draw_unchanged`]).
     static SENT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`SENT`]: per slot (a handle's 32-byte slot), the words last sent for it in this thread's list
+/// and the list's number, in pages of [`BOOK_PAGE`] slots by address, the last page used kept at
+/// hand (a draw's reads run along a table). A new list takes a new number instead of clearing.
+/// vk409: the hash map in its place cost most of `record::slot`'s 19 s on the title's threads.
+#[derive(Default)]
+pub(crate) struct SlotBook {
+    list: u64,
+    number: u32,
+    pages: FastMap<u64, Box<[(u32, [u32; 3])]>>,
+    last: Option<(u64, usize)>,
+}
+
+const BOOK_PAGE: u64 = 4096;
+
+impl SlotBook {
+    fn for_list(&mut self, list: u64) -> bool {
+        if self.list == list && self.number != 0 {
+            return false;
+        }
+        self.list = list;
+        self.number = self.number.wrapping_add(1).max(1);
+        if self.number == 1 {
+            // (Wrapped: no entry may claim the new number.)
+            self.pages.clear();
+            self.last = None;
+        }
+        true
+    }
+
+    fn entry(&mut self, handle: u64) -> &mut (u32, [u32; 3]) {
+        let slot = handle >> 5;
+        let key = slot / BOOK_PAGE;
+        if let Some((k, at)) = self.last
+            && k == key
+        {
+            // SAFETY: `at` is the start of the boxed page of `key` in `pages`, which stays where
+            // it is until `pages` is cleared (and `last` with it); the index is below its length.
+            return unsafe { &mut *(at as *mut (u32, [u32; 3])).add((slot % BOOK_PAGE) as usize) };
+        }
+        let page = self.pages.entry(key).or_insert_with(|| vec![(0, [0; 3]); BOOK_PAGE as usize].into_boxed_slice());
+        self.last = Some((key, page.as_mut_ptr() as usize));
+        &mut page[(slot % BOOK_PAGE) as usize]
+    }
 }
 
 /// Draws whose slot reads were all left out at once ([`draw_unchanged`]), and their reads.
@@ -551,9 +596,8 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
     if matches!(entry, Entry::ListReset | Entry::ListClose) {
         SENT.with(|m| {
             let mut m = m.borrow_mut();
-            if m.0 == this as u64 {
-                m.0 = 0;
-                m.1.clear();
+            if m.list == this as u64 {
+                m.for_list(0);
             }
         });
     }
@@ -774,20 +818,20 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
             let repeat = SENT.with(|m| {
                 let mut m = m.borrow_mut();
                 const NON_VIEW_SENT: [u32; 3] = [1, 0, 0];
-                if m.0 != list {
-                    m.0 = list;
-                    m.1.clear();
+                if m.for_list(list) {
                     SENT_SEQ.with(|c| c.set(c.get() + 1));
                 }
+                let number = m.number;
                 let is_view = words[0] == crate::descriptor::VIEW_TAG;
                 let key = if is_view { words } else { NON_VIEW_SENT };
-                if m.1.get(&handle) == Some(&key) {
+                let e = m.entry(handle);
+                if e.0 == number && e.1 == key {
                     return true;
                 }
                 if !is_view || crate::descriptor::slot_dedupable(words) {
-                    m.1.insert(handle, key);
+                    *e = (number, key);
                 } else {
-                    m.1.remove(&handle);
+                    e.0 = 0;
                 }
                 false
             });
@@ -1023,6 +1067,26 @@ fn take_loose() -> Vec<u8> {
 
 #[cfg(test)]
 mod loose_tests {
+    /// The slot book (pass B v2 step 2): an entry holds the words last sent in the current list
+    /// only; another list, or the same list again after a reset, sees none of them; slots of
+    /// one page and of pages far apart are kept apart.
+    #[test]
+    fn the_slot_book_keeps_a_lists_words_per_slot_and_forgets_them_with_the_list() {
+        let mut b = super::SlotBook::default();
+        assert!(b.for_list(1));
+        let n = b.number;
+        *b.entry(0x1000_0020) = (n, [7, 1, 2]);
+        *b.entry(0x7000_0000_0020) = (n, [9, 9, 9]);
+        assert_eq!(*b.entry(0x1000_0020), (n, [7, 1, 2]));
+        assert_eq!(b.entry(0x1000_0040).0, 0, "the next slot of the page holds nothing");
+        assert_eq!(*b.entry(0x7000_0000_0020), (n, [9, 9, 9]), "a page far away keeps its own");
+        assert!(!b.for_list(1), "the same list goes on");
+        assert!(b.for_list(2));
+        assert_ne!(b.entry(0x1000_0020).0, b.number, "another list sees none of the first's words");
+        assert!(b.for_list(0) && b.for_list(1));
+        assert_ne!(b.entry(0x1000_0020).0, b.number, "the first list again after a reset starts empty");
+    }
+
     use super::{coalesce_slot_bytes, latest_by_handle, pack_loose};
 
     /// The loose slots go out by handle, each with the words of its last read, whatever order the
