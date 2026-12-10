@@ -34,6 +34,14 @@
 //! * **A slot's last writer in an update wins whole.** A write of the renderer to a title slot
 //!   that has a record pending turns the record into a release ([`Rows::wrote`]): the copies run
 //!   before the expansions, so the record would otherwise land over the later write.
+//! * **A title slot the card expanded is the card's (step E).** The store keeps one bit a title
+//!   slot: an entry record was applied there and no release, null or buffer record since. A
+//!   write of the store's copy of such a slot (or of a slot with an entry record pending)
+//!   that no release came before is a rule-32 error ([`Rows::wrote`]): the store's copy of an
+//!   owned slot is not the slot's content, and the copy pass would put the renderer's bytes
+//!   under a slot the sweep keeps writing. Nothing reads the store's copy of a title slot
+//!   with the expansion on (`opwatch` reads a stride word only under a watch, which refuses
+//!   the expansion: expand.rs `wanted`).
 //! * **Nothing silent.** The renderer routes to the card only records of rows it made ready. A
 //!   record that reaches a row that is not ready is written null and counted on the card; the
 //!   count is read back when the submission completed and is a rule-32 error ([`Rows::judge`]).
@@ -159,6 +167,8 @@ pub(crate) struct Counts {
     pub count_rows: u64,
     pub count_differ: u64,
     pub count_unstaged: u64,
+    /// Step E: writes of a title slot the card owns with no release before (rule 32).
+    pub unreleased: u64,
 }
 
 /// The rows' slot counts as the records staged so far imply them (step G's check, the store's
@@ -261,6 +271,10 @@ pub(crate) struct Rows {
     counted: [AtomicU64; 4],
     /// The renderer's questions about rows' slot counts (`ask`).
     asks: Mutex<Asks>,
+    /// Step E: one bit a title slot, the card owns it (an entry record was staged for it and no
+    /// other record since); and the writes of such slots that no release came before (rule 32).
+    owned: Box<[AtomicU64]>,
+    unreleased: AtomicU64,
 }
 
 /// Questions the renderer asks about rows' slot counts (naming by row: a row whose followers
@@ -378,6 +392,8 @@ impl Rows {
                 }),
                 counted: Default::default(),
                 asks: Default::default(),
+                owned: (0..(lay.heap_slots as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                unreleased: AtomicU64::new(0),
                 rowcnt,
                 lay: lay.clone(),
                 info,
@@ -482,13 +498,24 @@ impl Rows {
         };
         if index < u64::from(lay.heap_slots) {
             // A title slot: a record pending for it is older than this write.
-            if self.pend_bits.contains(index) {
+            let entry = if self.pend_bits.contains(index) {
                 // SAFETY: a slot's records and writes are one thread's (the module's text).
                 let rec = unsafe { &mut *self.pend[index as usize].get() };
-                if rec[0] & 15 != OP_RELEASE {
+                let op = rec[0] & 15;
+                if op != OP_RELEASE {
                     *rec = [OP_RELEASE, 0, 0, 0];
                     self.overtaken.fetch_add(1, Relaxed);
                 }
+                op == OP_ENTRY
+            } else {
+                self.owned[index as usize >> 6].load(Relaxed) >> (index & 63) & 1 != 0
+            };
+            // Step E: the card owns the slot (an entry record applied or pending) and the
+            // renderer writes it with no release before: its bytes would lie under a slot the
+            // sweep keeps writing. (A pending record was made a release above: the write wins.)
+            if entry {
+                self.unreleased.fetch_add(1, Relaxed);
+                umem::loud::invariant("slot expansion: the renderer wrote a title slot the card owns with no release before it", || format!("vkback: slot {index}, buffer {sel} +{off:#x}"));
             }
             return;
         }
@@ -575,6 +602,14 @@ impl Rows {
             unsafe {
                 let rec = *self.pend[slot as usize].get();
                 self.sent[(rec[0] & 3) as usize].fetch_add(1, Relaxed);
+                // Step E: the slot is the card's behind an entry record, the renderer's behind
+                // any other.
+                let (word, bit) = (&self.owned[slot as usize >> 6], 1u64 << (slot & 63));
+                if rec[0] & 15 == OP_ENTRY {
+                    word.fetch_or(bit, Relaxed);
+                } else {
+                    word.fetch_and(!bit, Relaxed);
+                }
                 if rec[0] & 15 == OP_ENTRY && rec[1] < self.lay.entries {
                     self.had.set(u64::from(rec[1]));
                 }
@@ -679,6 +714,7 @@ impl Rows {
             count_rows: self.counted[1].load(Relaxed),
             count_differ: self.counted[2].load(Relaxed),
             count_unstaged: self.counted[3].load(Relaxed),
+            unreleased: self.unreleased.load(Relaxed),
         }
     }
 
@@ -888,7 +924,7 @@ impl Rows {
             c.sent[OP_ENTRY as usize], c.sent[OP_BUFFER as usize], c.sent[OP_NULL as usize], c.sent[OP_RELEASE as usize], self.overtaken.load(Relaxed), c.rows_ready, c.sweeps, c.swept, c.swept_stale, c.swept_null, c.not_ready, c.checks, c.checked, c.mismatch, c.count_updates, c.count_rows, c.count_differ, c.count_unstaged
         ) + &{
             let a = super::lock(&self.asks);
-            format!("; rows' slot counts asked by the renderer: {} answered, {} gathers without staging for them", a.answered, a.unstaged)
+            format!("; rows' slot counts asked by the renderer: {} answered, {} gathers without staging for them; writes of a slot the card owns with no release {} (rule 32)", a.answered, a.unstaged, self.unreleased.load(Relaxed))
         }
     }
 
@@ -1263,6 +1299,8 @@ mod tests {
         // records imply (followers; slots showing a freed generation's view).
         assert!(c.count_updates > 100 && c.count_rows > 500, "the rows' slot counts were not read back: {c:?}");
         assert_eq!((c.count_differ, c.count_unstaged), (0, 0), "the card's counts of a row's slots differ from the records sent: {c:?}");
+        // Step E: every write of the renderer to a slot the card owned came behind a release.
+        assert_eq!(c.unreleased, 0, "a slot the card owned was written with no release before: {c:?}");
         // The check compared every expansion from a ready row with the renderer's bytes.
         assert_eq!((c.checks, c.checked, c.mismatch), (expanded_ready, expanded_ready, 0), "the check of expanded slots: {c:?}");
     }
@@ -1445,6 +1483,52 @@ mod tests {
         assert_eq!(second, vec![(2, vec![[3, 0, 1], [4, 2, 0]])], "after the free: one slot shows entry 3's freed view, two follow entry 4");
         assert_eq!(third, vec![(3, vec![[3, 0, 0]])], "the last slot of the freed entry was written");
         assert_eq!((c.count_differ, c.not_ready), (0, 0), "rule 32: {c:?}");
+    }
+
+    /// Step E: a title slot the card expanded is the card's. A write of the renderer's to it
+    /// is counted (rule 32) unless a release came before, whether the entry record was applied
+    /// by an earlier update or is still pending; a slot behind a release, a null or a buffer
+    /// record is the renderer's to write.
+    #[test]
+    fn a_write_of_a_slot_the_card_owns_with_no_release_before_is_counted() {
+        let d = Dev::new().expect("device");
+        let mut a = Side::new(&d, Some(setup(0)));
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let v = View { parts: vec![(0, Some(rng.bytes(DSZ[0])))], stride: 0, addr: 0 };
+        a.store.row(2, RowOp::Reset);
+        write_view(&a.store, VIEWS + 2, &v);
+        a.store.row(2, RowOp::Ready(1));
+        let unreleased = |a: &Side| a.store.expand_counts().unwrap().unreleased;
+        // The renderer's own slots, and a slot behind a null record: no error.
+        write_view(&a.store, 7, &v);
+        a.store.expand(8, [OP_NULL, 0, 0, 0]);
+        a.flush(&d);
+        write_view(&a.store, 8, &v);
+        let free = unreleased(&a);
+        // Owned by an applied record: released first, then written (no error); written with no
+        // release (one error for the write of its one part, one for its stride word, one for
+        // its view address: each write is checked).
+        a.store.expand(9, entry_record(2, 1));
+        a.store.expand(10, entry_record(2, 1));
+        a.flush(&d);
+        a.store.expand(9, [OP_RELEASE, 0, 0, 0]);
+        write_view(&a.store, 9, &v);
+        let released = unreleased(&a);
+        write_view(&a.store, 10, &v);
+        let applied = unreleased(&a);
+        // Owned by a pending record: the same.
+        a.store.expand(11, entry_record(2, 1));
+        write_null(&a.store, 11);
+        let pending = unreleased(&a);
+        a.flush(&d);
+        // (Behind the flush the store's copy won at slot 11, the last writer: it is the renderer's.)
+        write_view(&a.store, 11, &v);
+        let after = unreleased(&a);
+        a.end(&d);
+        assert_eq!((free, released), (0, 0), "a write of a slot the card does not own, or behind a release, was counted");
+        assert!(applied > released, "a write of a slot the card expanded, with no release, was not counted");
+        assert!(pending > applied, "a write over a pending entry record, with no release, was not counted");
+        assert_eq!(after, pending, "a slot whose pending record the write overtook is the renderer's");
     }
 
     #[test]

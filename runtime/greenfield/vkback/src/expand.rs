@@ -792,11 +792,12 @@ impl VulkanBackend {
     }
 
     /// For tests, step G: the card's check of the rows' slot counts against the records sent
-    /// (updates read back, rows compared, rows that differ, updates not compared).
+    /// (updates read back, rows compared, rows that differ, updates not compared), and step E:
+    /// writes of a title slot the card owns with no release before (rule 32).
     #[doc(hidden)]
-    pub fn slot_count_check(&self) -> Option<[u64; 4]> {
+    pub fn slot_count_check(&self) -> Option<[u64; 5]> {
         let c = self.slots.as_ref()?.expand_counts()?;
-        Some([c.count_updates, c.count_rows, c.count_differ, c.count_unstaged])
+        Some([c.count_updates, c.count_rows, c.count_differ, c.count_unstaged, c.unreleased])
     }
 
     /// For tests: whether the row of entry `e` names and shows its image (false: no slot

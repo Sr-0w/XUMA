@@ -2391,6 +2391,7 @@ fn b2_a_row_that_changes_takes_its_slots_along() {
     assert_eq!((c3.not_ready, c3.mismatch), (0, 0), "rule 32: {c3:?}");
     assert!(counted[0] >= 2 && counted[1] >= 2, "the rows' counts were not read back from the card: {counted:?}");
     assert_eq!((counted[2], counted[3]), (0, 0), "rule 32: the card's counts of a row's slots differ from the records sent: {counted:?}");
+    assert_eq!(counted[4], 0, "rule 32 (step E): the renderer wrote a slot the card owned with no release before: {counted:?}");
     assert_eq!(first, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "the slots do not show their entry's texture: the test's setup is wrong");
     assert_eq!(unchanged, ((ta, PROBE_RAN), (ta, PROBE_RAN)), "expanded slots changed although neither they nor their row did");
     assert_eq!(swept, ((tb, PROBE_RAN), (tb, PROBE_RAN)), "the slots expanded from a row written again do not show what the row shows now (B {tb:#x}; A {ta:#x}; 0: null)");

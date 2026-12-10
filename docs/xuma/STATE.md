@@ -10,8 +10,11 @@ merged, not run in the game; `pass-b.md` "Step G built", "Step F built", "What i
   costs one class load, the slot's bit and a 12-byte record in a compact run (`Job::Expands`).
   Naming goes by the card's answers to questions asked at each present (`Job::Ask`, `xp_present`);
   the per-slot source words and the CPU counts are deleted.
-* Not built: E (title slot ranges owned by the card), the payload read by the card itself, the
-  deletions that wait for the game A/B and STRICT. Still behind `VKB_SLOT_EXPAND=1`.
+* E: the store knows which title slots the card owns; a write of one with no release before
+  is rule 32. No readback was needed (the one reader of a title slot's store copy runs under a
+  watch, which refuses the expansion).
+* Not built: the payload read by the card itself, the deletions that wait for the game A/B
+  and STRICT. Still behind `VKB_SLOT_EXPAND=1`.
 * Needs (main agent): the recipes in `pass-b.md` "Step F built".
 
 **2026-12-09 (pass B v2), branch `xuma/pass-b-v2` (worktree XUMA-passb, not merged, not run in
