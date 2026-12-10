@@ -152,5 +152,36 @@ fn main() -> Result<(), String> {
         unsafe { d.dev.destroy_image(image, None) };
     }
     println!("shapes whose layouts agree: {agree}, differ: {differ}");
+    // A linear image over scattered title pages could only be bound page by page (sparse binding,
+    // as umem's title window buffer): does the driver take SPARSE_BINDING with LINEAR tiling?
+    // (vk398: 6,220 linear textures whose pages lie in several non-contiguous mappings.)
+    let feats = unsafe { d.instance.get_physical_device_features(d.phys) };
+    println!("sparse: sparseBinding {}, sparseResidencyBuffer {}, sparseResidencyImage2D {}, sparseResidencyImage3D {}, residencyAliased {}", feats.sparse_binding, feats.sparse_residency_buffer, feats.sparse_residency_image2_d, feats.sparse_residency_image3_d, feats.sparse_residency_aliased);
+    for (fmt, name) in [(vk::Format::R8G8B8A8_UNORM, "R8G8B8A8_UNORM"), (vk::Format::R16G16B16A16_SFLOAT, "RGBA16F"), (vk::Format::R32_SFLOAT, "R32F")] {
+        for (ty, tname) in [(vk::ImageType::TYPE_1D, "1D"), (vk::ImageType::TYPE_2D, "2D"), (vk::ImageType::TYPE_3D, "3D")] {
+            for (flags, fname) in [(vk::ImageCreateFlags::SPARSE_BINDING, "binding"), (vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_ALIASED, "binding+aliased")] {
+                let r = unsafe { d.instance.get_physical_device_image_format_properties(d.phys, fmt, ty, vk::ImageTiling::LINEAR, vk::ImageUsageFlags::SAMPLED, flags) };
+                let made = (|| {
+                    let ci = vk::ImageCreateInfo::default()
+                        .flags(flags)
+                        .image_type(ty)
+                        .format(fmt)
+                        .extent(vk::Extent3D { width: 256, height: if ty == vk::ImageType::TYPE_1D { 1 } else { 64 }, depth: if ty == vk::ImageType::TYPE_3D { 4 } else { 1 } })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::LINEAR)
+                        .usage(vk::ImageUsageFlags::SAMPLED)
+                        .initial_layout(vk::ImageLayout::UNDEFINED);
+                    let image = unsafe { d.dev.create_image(&ci, None) }.ok()?;
+                    let req = unsafe { d.dev.get_image_memory_requirements(image) };
+                    let l = unsafe { d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 }) };
+                    unsafe { d.dev.destroy_image(image, None) };
+                    Some(format!("made: size {} alignment {} row {}", req.size, req.alignment, l.row_pitch))
+                })();
+                println!("sparse {fname} LINEAR {tname} {name}: properties {}; {}", match r { Ok(p) => format!("ok (levels {}, layers {})", p.max_mip_levels, p.max_array_layers), Err(e) => format!("refused ({e})") }, made.unwrap_or_else(|| "not made".into()));
+            }
+        }
+    }
     Ok(())
 }
