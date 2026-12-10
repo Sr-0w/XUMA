@@ -216,6 +216,7 @@ XUMA_PRESENT_DEPTH     tune   frames a present may run ahead (boxon-gpu-vk queue
 XUMA_SHADER_INFO       debug  shader statistics of the driver (dev.rs)
 XUMA_SHTEST_KEEP       test   keeps the shader test files (shtest.rs)
 XUMA_SHTEST_NAN_PRESERVE test 1 = the shader tests preserve NaNs (shtest.rs)
+XUMA_LAT_CPU           debug  1 = with VKB_LAT, the renderer thread's CPU time over a few coarse labels as `cpu:` labels (vkback lat.rs)
 XUMA_TEXSTREAM         ab     1 = textures filled from title memory are registered, guarded and first filled per batch, not per texture (vkback texstream.rs, docs/xuma/streaming.md)
 XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)

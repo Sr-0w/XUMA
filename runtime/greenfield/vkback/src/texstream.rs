@@ -132,10 +132,11 @@ impl VulkanBackend {
         if !self.stream_batched() || !self.texw.has_requests() {
             return;
         }
-        let t0 = crate::tick::Tick::now();
+        let (t0, c0) = (crate::tick::Tick::now(), crate::lat::cpu_start());
         self.texw.publish();
         self.stream.counts[4] += 1;
         self.pf("tex: stream guards armed (one call per submission)", t0);
+        self.pf_cpu("cpu: tex: stream guards armed", c0);
     }
 
     /// Rule 32 at a submission: a texture noticed and not drained would be shown by this
@@ -174,6 +175,18 @@ impl VulkanBackend {
     #[doc(hidden)]
     pub fn retry_slots_now(&mut self) -> Vec<u64> {
         self.take_retry_slots()
+    }
+
+    /// For tests: what the timeline passed is freed now (`retire`).
+    #[doc(hidden)]
+    pub fn retire_now(&mut self) {
+        self.retire();
+    }
+
+    /// For tests: `evacuate` for the card's heap, as the reclaimer calls it at the limit.
+    #[doc(hidden)]
+    pub fn evacuate_now(&mut self) -> u64 {
+        self.evacuate(umem::Kind::Vram, 0, true)
     }
 
     /// The stream's counts since the start.

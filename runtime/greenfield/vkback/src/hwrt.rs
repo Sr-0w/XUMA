@@ -745,8 +745,12 @@ impl VulkanBackend {
     /// flush in the middle of an Execute takes that serial and finishes first (vk234: a compaction
     /// source buried at it was destroyed before the Execute's tape replayed the copy; driver
     /// access violation).
+    /// Lists recorded and not submitted count as open too (`ended`: the lists of an Execute
+    /// already closed, and those the recording threads made, execpar.rs, which never set `cb`):
+    /// they go with the same submission, and until 2026-12-09 an object let go between two
+    /// lists of one Execute was stamped with the next serial, which a setup flush could take.
     pub(crate) fn hold_serial(&self) -> u64 {
-        if self.cb.is_some() { HwRt::OPEN } else { self.serial + 1 }
+        if self.cb.is_some() || !self.ended.is_empty() { HwRt::OPEN } else { self.serial + 1 }
     }
 
     pub(crate) fn hwrt_mut(&mut self) -> Option<&mut HwRt> {

@@ -450,7 +450,10 @@ impl VulkanBackend {
         // XOR modes; offsets past 32 bits) falls through to the flat runs and their byte runs.
         let rows = if self.runs.rows_pipe != vk::Pipeline::null() && matches!(pieces[..], [(0, _, _)]) { self.row_table(shape, info, address)? } else { None };
         if rows.is_none() && !self.runs.flat.contains_key(&shape) {
-            let runs = match info.detile_runs() {
+            let tr = crate::tick::Tick::now();
+            let flat = info.detile_runs();
+            self.pf("tex:  of which flat detile runs computed (a shape's first fill)", tr);
+            let runs = match flat {
                 Ok(r) if !r.is_empty() && !r.iter().any(|r| r[1] >= 1 << 32 || r[0] >= 1 << 32) => r,
                 Ok(_) => {
                     self.note("texture runs past 4 GiB (no GPU fill)", || format!("{address:#x} fmt {} {}x{}", info.format, info.width, info.height));
@@ -651,7 +654,10 @@ impl VulkanBackend {
         if let Some(&t) = self.runs.rows.get(&shape) {
             return Ok(t);
         }
-        let Some((words, count)) = row_words(info) else {
+        let t0 = crate::tick::Tick::now();
+        let made = row_words(info);
+        self.pf("tex:  of which a detile row table computed (a shape's first fill)", t0);
+        let Some((words, count)) = made else {
             self.note("texture row runs not usable (flat runs)", || format!("{address:#x} fmt {} {}x{}", info.format, info.width, info.height));
             self.runs.rows.insert(shape, None);
             return Ok(None);

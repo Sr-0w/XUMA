@@ -477,6 +477,61 @@ slot write made, filled, watched and superseded textures inline.
      for incarnation `n` (asynchronously or put off) is integrated only while the record's
      incarnation is `n`; a `Ready` answer carries it; a row made for `n` is not expanded for
      `n + 1`.
+* **Lifetime rules (2026-12-09, lead: no fault of the lifetime class at this seam; one owner
+  each, each with its check).** "Recorded work" below is every list recorded and not yet
+  submitted: the open command buffer, the lists of the Execute already closed, and the lists
+  the recording threads made (`ended`); it goes with one submission whose serial is not known
+  while it is recorded (`HwRt::OPEN`, sealed at `submit`).
+  * **L1. Destruction by serial, never by the next one.** An image, its views and its arena
+    piece are destroyed only after the timeline passed the submission of every list that can
+    read them, the setup job that holds their fills included. What recorded work may read is
+    stamped with the open submission (`hold_serial`), never with "the next serial": a setup
+    flush in the middle of an Execute takes the next serial and completes first. Owner:
+    vkback `retire_image` / `retired` (the lifecycle retires; nobody else destroys an image).
+    Check: `hold_serial` is the open submission whenever a list is recorded and not submitted
+    (until 2026-12-09 only while one was open: lists closed, or made by the recording threads,
+    did not count); test to add: an image let go between two lists of one Execute, with a setup
+    flush between them, is alive when the first list runs.
+  * **L2. What only idle state names goes behind the next serial.** A copy no slot shows and no
+    list of the frame used is read by no recorded work: the reclaimer retires it behind the
+    next serial and waits for it (`evict`). Owner: `residency.rs`. Check: `evictable_now`'s
+    filters (not named, not shown, not used this frame); the budget tests.
+  * **L3. Evacuation never frees under recorded work.** A copy a slot shows may be read by
+    recorded work through the slot's descriptor at its slot scope. A block of such copies is
+    evacuated only when no list is recorded and not submitted (at a present; inside an
+    Execute's slot reads, before its lists): its images then retire behind the next serial.
+    With recorded work the evacuation is not made (counted), and the allocation goes on as
+    without it. Owner: `residency.rs` `evacuate`. Check: the test
+    `a_block_of_copies_is_evacuated_before_an_allocation_passes_the_limit`; to add: an
+    evacuation asked for inside a list is refused.
+  * **L4. Released slots are made again before they are read.** `slots_release` nulls at the
+    renderer's position; the null reaches the device at the next slot scope, and the record is
+    read again by the retries that follow an Execute's slot reads. A submission made while
+    slots an evacuation released are still null is a rule-32 error
+    (`evacuated_check_submit`). Owner: the slot side for the null and the retry, the reclaimer
+    for the error.
+  * **L5. An arena piece is reused only after the GPU is past its image.** A piece returns to
+    its block when its image is destroyed (L1), not when it is let go: the arena never hands
+    out memory an image in the retire queue still has. Owner: `arena.rs` / `retire.rs`. Check:
+    `Arena::block_pieces` counts retired pieces (a block with one is not "empty").
+  * **L6. Incarnations at every integration point.** Whatever is put off for a texture (its
+    notice awaiting the drain, a refill awaiting the refresh, a job with a worker) is applied
+    only if the texture still is the one it was put off for: the drain and the refresh look the
+    texture up by id and drop what names an image or a key that is gone
+    (`stream_drain`'s filter; `refresh_dirty`'s "no image or no key"). A placed id is never
+    reused (`placed_next` only counts up); an object's id reused by the title passes
+    `destroy_object` first. Check: `stream_a_texture_superseded_before_its_drain_leaves_nothing_behind`.
+  * **L7. Guards before fills.** For every fill of a copy, the guards over its pages are armed
+    before the submission that holds the fill is handed to the queue (`stream_arm` in
+    `take_setup`, or at the texture with the per-texture path). Owner: `texstream.rs` /
+    `texwatch.rs`. Check: `stream_placed_textures_are_registered_guarded_and_filled_with_their_batch`,
+    `stream_a_texture_noticed_by_one_execute_and_drained_by_a_later_one_is_guarded_with_its_fill`.
+  * **L8. A fill reads title memory through the window at its queue position.** The fill is
+    GPU work in the setup job: a mapping change of its pages is ordered against it by umem (the
+    rebind behind the submissions that read the old binding, C5), and its registration is at
+    the renderer's position (C8). The lifecycle keeps no device address of title memory past
+    the recording of one fill. Owner: umem (binds), vkback `fill.rs`. Check: T3/T5 of the
+    memory tests (C5); nothing new here.
 * **Owner.** Readiness, creation, description, fills and refills, the ledger registration and
   guards, replacement, destruction: `texstream` (branch `xuma/streaming`). Slot store, rows,
   expansion, route scan, naming and eviction by row, hold and null semantics: the slot side

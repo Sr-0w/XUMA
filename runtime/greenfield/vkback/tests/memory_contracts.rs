@@ -2334,6 +2334,111 @@ fn a_block_of_copies_is_evacuated_before_an_allocation_passes_the_limit() {
     }
 }
 
+/// CONTRACTS.md C11 L1: an image let go between two lists of one Execute is read by the first
+/// list, recorded and not submitted. A setup flush made before the Execute's submission takes
+/// the next serial and completes first: the image must outlive it (stamped with the Execute's
+/// own submission, `hold_serial`). Until 2026-12-09 only an open command buffer counted as
+/// recorded work: between two lists the image was stamped with the next serial and destroyed
+/// when the flush completed, before the list that reads it ran.
+#[test]
+fn c11_l1_an_image_let_go_between_two_lists_outlives_a_setup_flush_before_their_submission() {
+    let mut r = live_rig();
+    let (ta, tb, tc) = (0xa600_0000u32, 0xb600_0000u32, 0xc600_0000u32);
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    for (at, tag) in s.tex.iter().zip([ta, tb, tc]) {
+        fill_words_swizzled(*at, 2, tag);
+    }
+    const A: u64 = 0x1031;
+    const B: u64 = 0x1032;
+    const C: u64 = 0x1033;
+    r.texture_layers(A, s.tex[0], 0, 2);
+    r.texture_layers(B, s.tex[1], 0, 2);
+    let i = 5u32;
+    let out = s.out as u64;
+    let v = r.execute_with_slots(&[(s.slot(i), A)], |be| {
+        assert!(be.probe_slot(i, out), "the slot probe was not recorded");
+    });
+    r.wait(v);
+    let first = s.probe(0);
+    // The Execute: its first list reads slot i (A).
+    let seq = r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.index_slots_begin();
+    be.index_slots_end();
+    be.refresh_dirty();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_slot(i, out + 8);
+    be.end_list(LIST);
+    // Between its lists: slot i shows B from here on, and the title lets A go.
+    let view = frame::views::View::Shader { resource: B, desc: Some(SRV_2D) };
+    be.write_view(&frame::backend::SlotView { addr: s.slot(i) as u64, words: [seq as u32, B as u32, 1], resolved: frame::views::Resolved::View(view) });
+    be.destroy_object(A);
+    let held = be.mem_report();
+    // Setup work of its own (a texture made now), flushed and completed before the submission.
+    r.texture_layers(C, s.tex[2], 0, 2);
+    let be = r.be();
+    be.flush_setup();
+    let flushed = be.submitted_serial();
+    r.wait(flushed);
+    let be = r.be();
+    be.retire_now();
+    let after_flush = be.mem_report();
+    // The second list, and the submission of both.
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_slot(i, out + 16);
+    be.end_list(LIST);
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    r.wait(v);
+    let (in_first, in_second) = (s.probe(1), s.probe(2));
+    s.end(r);
+    assert_eq!(first, (ta, PROBE_RAN), "the slot does not show its texture: the test's setup is wrong");
+    assert!(held.contains("retired, not freed yet 1 "), "the image let go is not in the retire queue (the test shows nothing): {held}");
+    assert!(after_flush.contains("retired, not freed yet 1 "), "C11 L1: the image a recorded list reads was destroyed when a setup flush completed, before the list's submission: {after_flush}");
+    // The GPU reads a slot's descriptor when the list executes, as the console reads its heap:
+    // the first list sees B, written before the submission. What L1 guards is that A, which it
+    // could still reference, was not freed under it: the probe reads a live texture's bytes.
+    assert!(in_first == (ta, PROBE_RAN) || in_first == (tb, PROBE_RAN), "C11 L1: the first list read no live texture (freed memory?): {in_first:x?}");
+    assert_eq!(in_second, (tb, PROBE_RAN), "the second list did not read the texture the slot shows since");
+}
+
+/// CONTRACTS.md C11 L3: a block of copies slots show is not evacuated while a list is recorded
+/// and not submitted (open, or closed and waiting for the Execute's submission): the list may
+/// read the copies through their slots, so their images could not be freed before its
+/// submission. Once the lists are submitted the same call empties the block.
+#[test]
+fn c11_l3_no_evacuation_under_recorded_lists() {
+    let mut r = live_rig();
+    let s = slot_scene(&mut r, [0, 0, 0]);
+    fill_words_swizzled(s.tex[0], 2, 0xa200_0000);
+    const A: u64 = 0x1041;
+    r.texture_layers(A, s.tex[0], 0, 2);
+    let i = 6u32;
+    let out = s.out as u64;
+    let v = r.execute_with_slots(&[(s.slot(i), A)], |_| {});
+    r.wait(v);
+    r.event();
+    let be = r.be();
+    be.derived_reach();
+    be.begin_list(LIST, ALLOCATOR, 0);
+    be.probe_slot(i, out);
+    let open = be.evacuate_now();
+    be.end_list(LIST);
+    let closed = be.evacuate_now();
+    be.submit(QUEUE, &[LIST]);
+    let v = be.submitted_serial();
+    let submitted = be.evacuate_now();
+    let line = be.reclaim_report();
+    r.wait(v);
+    let got = s.probe(0);
+    s.end(r);
+    assert_eq!((open, closed), (0, 0), "C11 L3: a block of copies was evacuated under a recorded list ({open} copies with the list open, {closed} with it closed)");
+    assert!(line.contains("2 not made inside recorded lists"), "the refusals are not counted: {line}");
+    assert!(submitted >= 1, "the block was not evacuated once its readers were submitted (the test shows nothing)");
+    assert_eq!(got, (0xa200_0000, PROBE_RAN), "the list did not read the texture its slot showed");
+}
+
 /// Audit C3 (performance-architecture-audit.md): with the card at its limit the reserve is short
 /// at every present. The search for copies to evict (every image no slot names, every block) runs
 /// when a copy may have become evictable since a search that took all there was, not at every

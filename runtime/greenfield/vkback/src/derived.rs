@@ -340,6 +340,8 @@ impl crate::VulkanBackend {
         if self.derived.stale.is_empty() {
             return;
         }
+        let t0 = crate::tick::Tick::now();
+        let owed = self.derived.stale.len() as u64;
         let behind: Vec<u64> = match used {
             Some(id) => self.derived.stale.contains(&id).then_some(id).into_iter().collect(),
             None => self.derived.stale.iter().copied().filter(|id| self.naming.contains_key(id)).collect(),
@@ -350,6 +352,10 @@ impl crate::VulkanBackend {
                 let state = (self.texw.watched(id), self.texw.dirty.contains(&id), self.texw.is_partial(id), self.texw.forced.contains(&id), self.tex_keys.get(&id).map(|k| k.1));
                 self.fail("derived: a texture copy used while behind a reported write of its bytes", || format!("texture {id:#x} at event {seq}, serial {serial}: watched {}, still dirty {}, partial {}, still forced {}, key state {:x?}", state.0, state.1, state.2, state.3, state.4));
             }
+        }
+        if used.is_none() {
+            // (Counted by the copies owed a fill it walked: most are copies no slot names.)
+            self.pf_batch("derived: stale uses checked (count: copies owed a fill)", t0, owed);
         }
     }
 
@@ -363,6 +369,13 @@ impl crate::VulkanBackend {
     /// at each Execute, Present and page-mapping copy; whoever else drives the backend's entry
     /// points does the same.
     pub fn derived_reach(&mut self) {
+        let (t0, c0) = (crate::tick::Tick::now(), crate::lat::cpu_start());
+        self.derived_reach_inner();
+        self.pf("derived: reach (changes and writes before this event acted on)", t0);
+        self.pf_cpu("cpu: derived: reach", c0);
+    }
+
+    fn derived_reach_inner(&mut self) {
         umem::derived::advance(self.cur_seq);
         // The copies whose memory a thread of the title is storing into (after a synchronisation,
         // until the guards report it): the stores land unseen, so what title memory holds now is

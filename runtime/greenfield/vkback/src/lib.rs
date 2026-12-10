@@ -1326,6 +1326,14 @@ impl VulkanBackend {
         Ok(())
     }
 
+    /// `XUMA_LAT_CPU`: the thread's CPU time since `start` (`lat::cpu_start`) under label `k`
+    /// (a `cpu: ...` label: counted in its total, no own time).
+    pub fn pf_cpu(&self, k: &'static str, start: u64) {
+        if let Some(d) = crate::lat::cpu_since(start) {
+            self.pf_span_n(k, d, None, 1);
+        }
+    }
+
     pub fn pf(&self, k: &'static str, t0: impl crate::tick::Stamp) {
         let (d, end) = t0.span();
         self.pf_span_n(k, d, Some(end), 1);

@@ -197,9 +197,13 @@ pub fn crash_note(addr: u64) -> String {
     }
 }
 
-/// Locks the process's ledger.
+/// Locks the process's ledger. A wait for it is timed by the caller's site (`lockwait`): the
+/// title's threads and the renderer meet here (mappings, registrations, write reports), and
+/// until 2026-12-09 that wait was in no instrument (vk314: the renderer off the CPU for 20 s of
+/// the 51 s it was busy in the slow frames, 0.1 s of it in the timed locks).
+#[track_caller]
 pub fn lock() -> std::sync::MutexGuard<'static, Ledger> {
-    global().lock().unwrap_or_else(|p| p.into_inner())
+    crate::lockwait::lock(global()).unwrap_or_else(|p| p.into_inner())
 }
 
 impl Ledger {

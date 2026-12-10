@@ -70,6 +70,8 @@ pub(crate) struct Reclaimed {
     /// Slots an evacuation at the limit released whose records were not read again yet
     /// (`take_retry_slots`): a submission made meanwhile shows them null (rule 32).
     pub(crate) released_open: u64,
+    /// Evacuations not made because lists were recorded and not submitted (`evacuate`).
+    pub(crate) evacuate_refused: u64,
     /// Images evicted at the limit and before it (`keep_reserve`), and their bytes.
     pub(crate) evicted: (u64, u64),
     pub(crate) evicted_bytes: u64,
@@ -357,6 +359,14 @@ impl VulkanBackend {
     /// Lets copy `id` go (made again from title memory when next named): its image retires once
     /// the timeline passed the work that may read it. Its bytes.
     fn evict(&mut self, id: u64) -> u64 {
+        // (A copy no slot names and no list of this frame used: no recorded work reads it, so
+        // the next submission's serial is behind every reader.)
+        let next = self.serial + 1;
+        self.evict_behind(id, next)
+    }
+
+    /// `evict`, the image retiring behind `serial`.
+    fn evict_behind(&mut self, id: u64, serial: u64) -> u64 {
         // Idle by its entries' marks: its entries show nothing from here on (entryuse.rs).
         if self.entry_use.idle_copies.contains_key(&id) && self.entry_idle(id) {
             self.entry_idle_evicted(id);
@@ -371,8 +381,7 @@ impl VulkanBackend {
         umem::texpath::gone_as(id, umem::texpath::Gone::Idle);
         self.derived_texture_gone(id);
         let views = self.take_views(img.image);
-        let next = self.serial + 1;
-        self.retire_image_at(img, views, "image evicted for the budget while descriptors show it (never: `slot_shows`)", next);
+        self.retire_image_at(img, views, "image evicted for the budget while descriptors show it (never: `slot_shows`)", serial);
         if self.texw.watched(id) {
             self.texw.remove(id);
         }
@@ -677,6 +686,16 @@ impl VulkanBackend {
     /// copies or more. `at_limit`: called where an allocation would pass the limit (else at a
     /// present). The copies evicted (0: no such block).
     pub(crate) fn evacuate(&mut self, kind: umem::Kind, min_idle: u64, at_limit: bool) -> u64 {
+        // C11.5: a copy a slot shows may be read by lists recorded and not yet submitted (the
+        // slot's descriptor at their slot scope). While such lists exist the block cannot be
+        // freed before their submission, so emptying it now makes no room: not done (the caller
+        // goes on as without it). With none recorded, every reader of the copies is submitted:
+        // their images retire behind the next serial, which is the reclaimer's own flush.
+        let serial = self.hold_serial();
+        if serial == crate::hwrt::HwRt::OPEN {
+            self.reclaimed.evacuate_refused += 1;
+            return 0;
+        }
         let t0 = crate::tick::Tick::now();
         let vram = kind == umem::Kind::Vram;
         // Per block: movable pieces, bytes slots show, idle bytes, the copies.
@@ -709,7 +728,7 @@ impl VulkanBackend {
             shown += u64::from(released > 0);
             slots += released as u64;
             self.count_remade(crate::remade::Why::Retry, released);
-            bytes += self.evict(id);
+            bytes += self.evict_behind(id, serial);
         }
         self.texw.publish();
         if let Some(books) = self.books() {
@@ -751,7 +770,7 @@ impl VulkanBackend {
     pub fn reclaim_report(&self) -> String {
         let r = &self.reclaimed;
         format!(
-            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); blocks of copies evacuated {} at the limit, {} at presents ({} copies slots showed made again, {} idle); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}, device searches left out with no block or own memory to give {} (counts now: own {}, blocks whose every piece is unnamed {:?})",
+            "  budget reclaim: at the limit {} times ({} found nothing to evict), {} waits for the GPU ({} ms); copies evicted {} at the limit, {} ahead of it ({} MB); blocks of copies evacuated {} at the limit, {} at presents ({} copies slots showed made again, {} idle; {} not made inside recorded lists); empty blocks given back {}; textures made at their first use while memory was short {}; reserve searches at presents {}, left out with nothing changed {}, device searches left out with no block or own memory to give {} (counts now: own {}, blocks whose every piece is unnamed {:?})",
             r.at_limit,
             r.nothing,
             r.waits,
@@ -763,6 +782,7 @@ impl VulkanBackend {
             r.evacuated[1],
             r.evacuated[2],
             r.evacuated[3],
+            r.evacuate_refused,
             r.blocks,
             self.let_go.1,
             self.reserve.searches,

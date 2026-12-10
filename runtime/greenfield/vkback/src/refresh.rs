@@ -92,9 +92,9 @@ impl VulkanBackend {
             (a, l)
         }).collect();
         self.gap_reports(&ranges);
-        for &(addr, len) in &ranges {
-            umem::derived::wrote_at(addr, len, self.cur_seq, None, umem::derived::Writer::TitlePage);
-        }
+        let t0 = crate::tick::Tick::now();
+        umem::derived::wrote_all_at(&ranges, self.cur_seq, umem::derived::Writer::TitlePage);
+        self.pf_batch("tex:  guard reports told to the registry (one lock round an event)", t0, ranges.len() as u64);
     }
 
     /// A copy read `id`: idle from now on, not since its last slot went, and wakes any
@@ -127,6 +127,12 @@ impl VulkanBackend {
         }
         // The textures the slot reads noticed: registered now, filled first below.
         self.stream_drain();
+        let c0 = crate::lat::cpu_start();
+        self.refresh_dirty_inner(byte_limit, limit_us);
+        self.pf_cpu("cpu: tex: refresh dirty", c0);
+    }
+
+    fn refresh_dirty_inner(&mut self, byte_limit: u64, limit_us: u64) {
         self.texw.refresh_begin_frame(self.frame_no);
         // The refused refills whose next try is due (`backoff`) are dirty again.
         self.texw.tick(self.frame_no);
