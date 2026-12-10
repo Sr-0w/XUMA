@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering::Relaxed;
 mod binds;
 pub use binds::READER_OPEN;
 pub mod inplace;
-pub use inplace::InPlace;
+pub use inplace::{InPlace, InPlacePages};
 mod create;
 mod extents;
 pub(crate) use extents::try_alloc_extents;
@@ -383,6 +383,8 @@ struct State {
     pools: HashMap<u64, PoolState>,
     windows: HashMap<u64, Window>,
     pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
+    /// Opaque binds of images over title pages (`bind_image_pages`), flushed with `pending`.
+    pub(crate) image_pending: Vec<(vk::Image, vk::SparseMemoryBind)>,
     /// True if `pending` contains any unbind (NULL) or overwrite requiring a reader timeline wait.
     pub(crate) pending_needs_reader_wait: bool,
     /// Title ranges of `pending` (start -> end): a range changed twice goes in a flush of its own.
@@ -446,7 +448,7 @@ impl State {
 
     pub(crate) fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), image_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
@@ -921,7 +923,9 @@ impl Memory {
         let buffer = unsafe {
             self.device.create_buffer(&vk::BufferCreateInfo::default().size(WIN_SIZE)
                 .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
-                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
+                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+                    // Images over title pages alias them (`bind_image_pages`).
+                    | if self.sparse_aliased() { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() })
                 .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
                     | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER)
                 .push_next(&mut cap), None)
@@ -1373,7 +1377,7 @@ impl Drop for Memory {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             for (&s, m) in st.maps.iter() { let _ = os::map_none(s, m.len); } // teardown: a failure is loud in map_none (C0)
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
-            st.pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
+            st.pending.clear(); st.image_pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
             let ids: Vec<u32> = st.chunks.keys().copied().collect();
             for id in ids { self.destroy_chunk(&mut st, id); }

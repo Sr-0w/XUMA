@@ -253,15 +253,37 @@ impl VulkanBackend {
         // pending changes together (`Memory::in_place`; vk233: the book and the ledger were asked
         // apart, and a page of the book had no ledger record yet).
         umem::derived::advance(self.cur_seq);
-        let (mem, off, remaining, ty) = match self.tm.as_ref().map(|t| t.m.in_place(address as usize, bytes)) {
-            Some(umem::InPlace::Memory(mem, off, remaining, ty)) => (mem, off, remaining, ty),
+        // One run of memory, or (the pages scattered over several of the title's mappings, the
+        // texture on a page boundary) page by page: a sparse image bound to each page, as umem's
+        // windows are (vk398: 6,220 linear textures kept as guarded copies so; the driver takes
+        // SPARSE_BINDING with LINEAR tiling at 64 KiB, vk-linprobe).
+        enum Over {
+            Run(vk::DeviceMemory, u64, u64, u32),
+            Pages(Vec<(vk::DeviceMemory, u64, u32)>),
+        }
+        let pending = |be: &mut Self| {
+            be.note("linear texture not in place yet: its title pages change after the event being handled (a copy until then)", || format!("{w}x{h} fmt {} at {address:#x}+{bytes:#x}", desc.format));
+            be.derived.declined = true;
+        };
+        let over = match self.tm.as_ref().map(|t| t.m.in_place(address as usize, bytes)) {
+            Some(umem::InPlace::Memory(mem, off, remaining, ty)) => Over::Run(mem, off, remaining, ty),
             Some(umem::InPlace::Pending) => {
-                self.note("linear texture not in place yet: its title pages change after the event being handled (a copy until then)", || format!("{w}x{h} fmt {} at {address:#x}+{bytes:#x}", desc.format));
-                self.derived.declined = true;
+                pending(self);
                 return out(10);
+            }
+            Some(umem::InPlace::No) if address % 0x10000 == 0 && self.tm.as_ref().is_some_and(|t| t.m.sparse_aliased()) => {
+                match self.tm.as_ref().map(|t| t.m.in_place_pages(address as usize, bytes)) {
+                    Some(umem::InPlacePages::Pages(p)) => Over::Pages(p),
+                    Some(umem::InPlacePages::Pending) => {
+                        pending(self);
+                        return out(10);
+                    }
+                    _ => return out(11),
+                }
             }
             Some(umem::InPlace::No) | None => return out(11),
         };
+        let sparse = matches!(over, Over::Pages(_));
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             return out(12);
@@ -278,6 +300,9 @@ impl VulkanBackend {
         // The views the usual image allows (cube views of square arrays of six, 2D views of 3D):
         // in place only where the driver allows them with LINEAR tiling.
         let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        if sparse {
+            flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_ALIASED;
+        }
         if !three && !one_d && layers % 6 == 0 && w == h {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
@@ -310,15 +335,35 @@ impl VulkanBackend {
                 // (A 1D image has one row: its row pitch says nothing; each level's and layer's offset does.)
                 l.offset != offset || (!one_d && l.row_pitch != row) || (three && l.depth_pitch != depth_pitch)
             });
-            let fits = differ.is_none() && subs.len() == (mips * layers) as usize && req.memory_type_bits & (1 << ty) != 0 && off % req.alignment.max(1) == 0 && req.size <= remaining && req.size <= bytes;
+            let fits = differ.is_none()
+                && subs.len() == (mips * layers) as usize
+                && match &over {
+                    Over::Run(_, off, remaining, ty) => req.memory_type_bits & (1 << ty) != 0 && off % req.alignment.max(1) == 0 && req.size <= *remaining && req.size <= bytes,
+                    // Every page's memory type allowed; the image's pages are the title's 64 KiB pages
+                    // (the last one may reach past the texture, into the page the title has there).
+                    Over::Pages(p) => 0x10000 % req.alignment.max(1) == 0 && req.size <= p.len() as u64 * 0x10000 && p.iter().all(|&(_, _, ty)| req.memory_type_bits & (1 << ty) != 0),
+                };
             if !fits {
-                self.note("linear texture not in place (layout or memory does not fit)", || format!("{w}x{h}x{depth} levels {mips} layers {layers} fmt {}: first differing subresource {differ:?}, off {off:#x} align {:#x} size {}/{remaining} console {bytes}", desc.format, req.alignment, req.size));
+                self.note("linear texture not in place (layout or memory does not fit)", || format!("{w}x{h}x{depth} levels {mips} layers {layers} fmt {} sparse {sparse}: first differing subresource {differ:?}, align {:#x} size {} console {bytes}", desc.format, req.alignment, req.size));
                 self.d.dev.destroy_image(image, None);
                 return out(13);
             }
-            if self.d.dev.bind_image_memory(image, mem, off).is_err() {
-                self.d.dev.destroy_image(image, None);
-                return Ok(None);
+            match &over {
+                Over::Run(mem, off, _, _) => {
+                    if self.d.dev.bind_image_memory(image, *mem, *off).is_err() {
+                        self.d.dev.destroy_image(image, None);
+                        return Ok(None);
+                    }
+                }
+                Over::Pages(p) => {
+                    let n = req.size.div_ceil(0x10000) as usize;
+                    let pages: Vec<(vk::DeviceMemory, u64)> = p[..n].iter().map(|&(m, o, _)| (m, o)).collect();
+                    // Bound in umem's next flush, which every submission that reads it waits for.
+                    if let Some(t) = self.tm.as_ref() {
+                        t.m.bind_image_pages(image, &pages);
+                    }
+                    IN_PLACE_SPARSE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             // PREINITIALIZED -> GENERAL keeps the contents (the title's).
             self.record_setup(|d, cb| {
@@ -506,3 +551,6 @@ pub(crate) fn inplace_why_line() -> Option<String> {
         )
     })
 }
+
+/// Linear textures made in place page by page (sparse, their pages scattered), since the start.
+pub(crate) static IN_PLACE_SPARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
