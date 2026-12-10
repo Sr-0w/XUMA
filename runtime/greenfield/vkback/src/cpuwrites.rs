@@ -46,8 +46,35 @@ static ON: LazyLock<bool> = LazyLock::new(|| {
     spawned.is_ok()
 });
 
+/// `XUMA_WRING`: the root views programs can store through in the submission being recorded
+/// (pipeline, address), each noted once per submission; and that submission's serial.
+static ROOTS: LazyLock<Mutex<std::collections::HashSet<(u64, u64)>>> = LazyLock::new(Default::default);
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The lists recorded so far went as `serial`: the next root views are the next submission's.
+pub(crate) fn submitted(serial: u64) {
+    if umem::wring::on() {
+        SERIAL.store(serial + 1, std::sync::atomic::Ordering::Relaxed);
+        ROOTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+}
+
 /// A write view of `[at, at + len)` used by `pipe`; `kind` 'u' slot, 'r' root view.
 pub(crate) fn note(pipe: u64, at: u64, len: u64, kind: u8) {
+    // The write ring: a root view has no length (the program stores from its address on); a
+    // slot's view is noted where its descriptor is made (descjob.rs) and here, on the
+    // renderer's own path.
+    if umem::wring::on() {
+        match kind {
+            b'r' if at != 0 => {
+                if ROOTS.lock().unwrap_or_else(|p| p.into_inner()).insert((pipe, at)) {
+                    umem::wring::note(umem::wring::STORE_ROOT, at, 0, pipe, SERIAL.load(std::sync::atomic::Ordering::Relaxed));
+                }
+            }
+            b'u' => umem::wring::note(umem::wring::STORE_VIEW, at, len, pipe, 1),
+            _ => {}
+        }
+    }
     if at >= HI || at.saturating_add(len.max(1)) <= LO || !*ON {
         return;
     }

@@ -56,6 +56,12 @@ pub const OBJECT_WRITE: u8 = 13;
 pub const STORE_VIEW: u8 = 32;
 pub const ROW: u8 = 33;
 pub const SLOT_UPDATE: u8 = 34;
+/// From 35: the third ring. A view by address a program can store through, with no length (a
+/// root unordered view: the program stores from this address on): once per submission and
+/// (pipeline, address).
+pub const STORE_ROOT: u8 = 35;
+/// How far above a root view's address a store through it is looked for at a crash.
+const ROOT_REACH: u64 = 256 << 20;
 
 fn label(kind: u8) -> &'static str {
     match kind {
@@ -72,8 +78,9 @@ fn label(kind: u8) -> &'static str {
         OBJECT_WRITE => "command writes the image on this memory (a: image, b: 1 attachment, 2 clear, 3 copy, 4 blit, 5 resolve)",
         ALIAS => "bind of memory also bound at title address a (b: memory offset)",
         ALIAS_OTHER_PAGE => "BIND OF MEMORY ALSO BOUND AT a, WHERE THE LEDGER HAS ANOTHER PAGE (b: this address's page number)",
-        STORE_VIEW => "view a program can store through (a: slot)",
+        STORE_VIEW => "view a program can store through (a: slot; with b 1, a: pipeline)",
         ROW => "row state (addr: entry, a: generation, b: 0 reset, 1 ready, 2 generation)",
+        STORE_ROOT => "root view a program can store through, from this address on (a: pipeline, b: the submission's serial)",
         SLOT_UPDATE => "slot update recorded (addr: serial, len: pieces, a: records, b: copy faults)",
         _ => "?",
     }
@@ -97,8 +104,8 @@ const PAGE_SHIFT: u32 = 16;
 struct State {
     path: String,
     start: std::time::Instant,
-    rings: [Box<[UnsafeCell<Rec>]>; 2],
-    heads: [AtomicU64; 2],
+    rings: [Box<[UnsafeCell<Rec>]>; 3],
+    heads: [AtomicU64; 3],
     /// Per page (by its number's low bits): the page and its last record of the first ring.
     last: Box<[UnsafeCell<(u64, Rec)>]>,
     /// The title windows' buffers and the title address of their first byte.
@@ -166,7 +173,7 @@ impl State {
         State {
             path,
             start: std::time::Instant::now(),
-            rings: [ring(), ring()],
+            rings: [ring(), ring(), ring()],
             heads: Default::default(),
             last: (0..PAGES).map(|_| UnsafeCell::new((u64::MAX, Rec::default()))).collect(),
             windows: RwLock::new(vec![]),
@@ -303,7 +310,7 @@ impl State {
 
     fn note(&self, kind: u8, addr: u64, len: u64, a: u64, b: u64) {
         let s = self;
-        let which = usize::from(kind >= 32);
+        let which = if kind >= STORE_ROOT { 2 } else { usize::from(kind >= 32) };
         let seq = s.heads[which].fetch_add(1, Relaxed);
         let rec = Rec { seq, ns: s.start.elapsed().as_nanos() as u64, addr, len, a, b, kind };
         // SAFETY: see `State`'s `Sync`.
@@ -374,6 +381,21 @@ impl State {
             for r in s.over(1, a, 2, |r| r.kind == STORE_VIEW) {
                 out += &format!("; a program could store at {a:#x} through [{}]", line(&r));
             }
+            // Root views below the address, nearest first: a program storing through one of them
+            // reaches the address if its buffer does (their length is not known to us).
+            let head = s.heads[2].load(Relaxed);
+            let mut roots: Vec<Rec> = vec![];
+            for k in 0..head.min(RING as u64) {
+                // SAFETY: see `State`'s `Sync`.
+                let r = unsafe { *s.rings[2][((head - 1 - k) as usize) % RING].get() };
+                if r.addr <= a && a - r.addr < ROOT_REACH && !roots.iter().any(|x| x.addr == r.addr && x.a == r.a) {
+                    roots.push(r);
+                }
+            }
+            roots.sort_by_key(|r| a - r.addr);
+            for r in roots.iter().take(4) {
+                out += &format!("; a program could store at {a:#x} through the root view {:#x} below it [{}]", a - r.addr, line(r));
+            }
             out += &s.objects_at(a);
         }
         if !out.contains("; ") {
@@ -429,9 +451,10 @@ fn dump(s: &State) {
     let Ok(f) = std::fs::File::create(&s.path) else { return };
     let mut f = std::io::BufWriter::with_capacity(1 << 20, f);
     let now = s.start.elapsed().as_nanos() as f64 / 1e6;
-    for (which, name) in ["writes of title memory through the device and by our CPU, binds", "views to store through, rows, slot updates"].iter().enumerate() {
+    // (The root views before the slot views: fewer, and the ones a crash asks for.)
+    for (which, name) in [(0, "writes of title memory through the device and by our CPU, binds, objects"), (2, "root views a program can store through, once per submission"), (1, "slot views to store through, rows, slot updates")] {
         let head = s.heads[which].load(Relaxed);
-        let kept = head.min(if which == 0 { RING as u64 } else { DUMP_SECOND });
+        let kept = head.min(if which == 1 { DUMP_SECOND } else { RING as u64 });
         let _ = writeln!(f, "# ring {which}: {name}; {head} records in all, the last {kept} written; dumped at {now:.3} ms");
         let _ = writeln!(f, "# seq, time, title address+length, a, b, kind");
         for k in head - kept..head {
@@ -738,6 +761,10 @@ mod tests {
         s.bind(0x9_8000_0000, 0x3_0000, 0xbeef, 0);
         s.note(COPY, 0x8_0002_0000, 0x40, 0xb1, 0);
         s.note(STORE_VIEW, 0x8_0002_0000, 0x1000, 77, 0);
+        // A root view a program can store through, 0x300 below an address: named with the distance;
+        // one far below is not.
+        s.note(STORE_ROOT, 0xa_0001_fd40, 0, 0x9199, 41);
+        s.note(STORE_ROOT, 0x2_0000_0000, 0, 0x9199, 41);
         // An image bound on that memory before a title address is bound to it again, and a
         // command that writes it: the address's note names it, with its age.
         s.object_made(0x1111, 0x10);
@@ -756,6 +783,8 @@ mod tests {
         assert!(old.contains("last on the page of 0x712345600") && old.contains("copy") && !old.contains("over 0x7"), "{old}");
         assert!(bound.contains("0x800020010") && bound.contains("over 0x800020010") && bound.contains("a 0xb1") && bound.contains("could store at 0x800020010"), "{bound}");
         assert!(reused.contains("image 0x1111") && reused.contains("BOUND THERE BEFORE THIS ADDRESS WAS") && reused.contains("last write command") && !reused.contains("image 0x2222 usage"), "{reused}");
+        assert!(reused.contains("through the root view 0x300 below it") && reused.contains("a 0x9199") && !reused.contains("0x200000000+0x0"), "{reused}");
+        assert!(text.contains("# end of ring 2") && text.contains("root view a program can store through"), "the root views are missing from the dump");
         assert!(reused.contains("object on this memory destroyed") && reused.contains("command writes the image"), "{reused}");
         assert!(text.contains("# end of objects") && text.contains("image 0x1111"), "the objects are missing from the dump");
         assert!(!bound.contains("0x980020010"), "an address bound again to other memory is still said to show the bytes: {bound}");

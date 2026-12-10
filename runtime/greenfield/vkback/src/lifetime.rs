@@ -46,6 +46,8 @@ impl VulkanBackend {
         self.inflight_temps.iter_mut().filter(|t| t.0 == crate::hwrt::HwRt::OPEN).for_each(|t| t.0 = serial);
         self.exact.seal_open(serial);
         self.reader_seal(serial);
+        // (`XUMA_WRING`: the root views noted from here on are the next submission's.)
+        crate::cpuwrites::submitted(serial);
     }
 
     /// The recorded work went as `serial` (umem's `reader_seal`).

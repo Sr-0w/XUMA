@@ -952,3 +952,11 @@ What the renderer did per expanded record after step B: the slot cache's compare
 * **Read first at the next crash:** `grep "BEFORE THIS ADDRESS" crashes.log`, then the `on the memory of` parts of the faulting registers' notes, then `# objects` at the end of `wring.txt`.
 * **Tests:** the ring's unit test (an image bound on memory before a title address is bound to it again is named with its age and its last write; one destroyed is not, and its end is a record); `memory_contracts` `b2_`, `p1_11`, `c11_` with the variable set (the wraps on a live device: images, views, buffers, render passes).
 
+### The ring after vk354: stores by address (2026-12-10)
+
+* **vk354:** nothing of ours is bound on the faulting pages' memory but umem's own windows; the page mappings are in order. Left: what programs store by address through the title window.
+* **Added:** a third ring of the **root views a program can store through** (`STORE_ROOT`: the address, the pipeline, the submission's serial), noted where the push block of a draw or dispatch takes the view's address (`draw.rs` `push_one`, through `cpuwrites::note`), once per submission and (pipeline, address). A root view has no length for us: the program stores from its address on. The renderer's own path of a slot's unordered buffer view (`bufview.rs`) is noted too (`STORE_VIEW` with the pipeline), beside the one made on the helper.
+* **At a crash,** for each address that shows the faulting bytes: the four nearest root views below it within 256 MiB (distance, pipeline, serial, time), latest record of each (pipeline, address). `wring.txt` has the third ring whole, before the slot views.
+* **Reading it:** a root view a few hundred bytes to a few MiB below the faulting object, noted after the title's rebind of the page, names the pipeline whose program could have written it; its shader is then the thing to read (what it stores, at which offsets). A root view far below, or only before the rebind, does not.
+* **Still unseen:** stores through a storage image; a program that takes an address from memory itself (a table of addresses in a buffer) and stores there, with no view of ours.
+
