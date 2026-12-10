@@ -723,6 +723,7 @@ impl crate::VulkanBackend {
         top.sort_unstable_by(|a, b| b.cmp(a));
         let once = self.derived.refill_textures.values().filter(|t| t.0 == 1).count();
         let mut lines = vec![format!("  refills by cause (since the start): {}; {} ({} MB) of them recorded just before a GPU write of the copy; {} textures refilled, {} of them once; refills from guard reports by layout: swizzled {} ({} MB), linear {} ({} MB)", if by.is_empty() { "none".to_owned() } else { by.join("; ") }, self.derived.refills_before_gpu_write[0], mb(self.derived.refills_before_gpu_write[1]), self.derived.refill_textures.len(), once, self.derived.guard_by_layout[0][0], mb(self.derived.guard_by_layout[0][1]), self.derived.guard_by_layout[1][0], mb(self.derived.guard_by_layout[1][1]))];
+        lines.extend(crate::imgmake::inplace_why_line());
         for (bytes, fills, id, why) in top.into_iter().take(8) {
             let what = self.images.get(&id).map_or_else(|| "gone".to_string(), |i| format!("{}x{}x{} fmt {} flags {:#x} mips {}", i.desc.width, i.desc.height, i.desc.depth_or_array, i.desc.format, i.desc.flags, i.desc.mips));
             let title = self.texw.title_of(id).unwrap_or_default();

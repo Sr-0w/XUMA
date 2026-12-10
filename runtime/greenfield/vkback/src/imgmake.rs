@@ -200,27 +200,46 @@ impl VulkanBackend {
     pub(crate) fn make_linear_in_place(&mut self, desc: &ResourceDesc, k: frame::texture::TexKey) -> Result<Option<Img>, String> {
         const TARGET: u32 = 1 | 2;
         const UNORDERED: u32 = 4;
-        if !matches!(desc.dimension, 3 | 4) || desc.flags & TARGET != 0 || desc.samples > 1 {
-            return Ok(None);
+        // `XUMA_INPLACE_WHY=1`: why linear console textures are not made in place, counted by
+        // cause (one provider question more per texture to know its layout first).
+        let why_on = inplace_why_on();
+        let linear = why_on && self.tex.as_mut().and_then(|p| p(&k)).is_some_and(|(i, _)| matches!(i.tiling, frame::texture::Tiling::Linear));
+        let out = |cause: usize| {
+            if linear {
+                INPLACE_WHY[cause].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(None)
+        };
+        if !matches!(desc.dimension, 3 | 4) {
+            return out(0);
+        }
+        if desc.flags & TARGET != 0 {
+            return out(1);
+        }
+        if desc.samples > 1 {
+            return out(2);
         }
         let uav = desc.flags & UNORDERED != 0;
-        let Some((fmt, bpp)) = fmt::dxgi(desc.format, false) else { return Ok(None) };
-        if fmt::is_depth(fmt) || fmt::is_bc(fmt) {
-            return Ok(None);
+        let Some((fmt, bpp)) = fmt::dxgi(desc.format, false) else { return out(3) };
+        if fmt::is_depth(fmt) {
+            return out(4);
         }
-        let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return Ok(None) };
-        let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Ok(None) };
+        if fmt::is_bc(fmt) {
+            return out(5);
+        }
+        let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return out(6) };
+        let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return out(6) };
         let three = desc.dimension == 4;
         let (w, h) = (desc.width as u32, desc.height.max(1));
         let (depth, layers) = if three { (u32::from(desc.depth_or_array).max(1), 1) } else { (1, u32::from(desc.depth_or_array).max(1)) };
         let mips = desc.mip_levels();
         // The whole chain from level 0 (a texture held from a higher level is filled).
         if info.mips != mips || info.subresources.first().is_some_and(|s| s.mip != 0) || (!three && info.layers != layers) {
-            return Ok(None);
+            return out(7);
         }
-        let Some((bytes, subs)) = info.linear_subresources() else { return Ok(None) };
+        let Some((bytes, subs)) = info.linear_subresources() else { return out(8) };
         if tiled_bytes < bytes {
-            return Ok(None);
+            return out(9);
         }
         // Stage M4: the address is resolved now, on the CPU, where the title's remaps took effect at
         // their calls. If the title changed these pages after the event being handled, the memory
@@ -236,13 +255,13 @@ impl VulkanBackend {
             Some(umem::InPlace::Pending) => {
                 self.note("linear texture not in place yet: its title pages change after the event being handled (a copy until then)", || format!("{w}x{h} fmt {} at {address:#x}+{bytes:#x}", desc.format));
                 self.derived.declined = true;
-                return Ok(None);
+                return out(10);
             }
-            Some(umem::InPlace::No) | None => return Ok(None),
+            Some(umem::InPlace::No) | None => return out(11),
         };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
-            return Ok(None);
+            return out(12);
         }
         // Unordered views store to it; ClearUnorderedAccessView clears it as a transfer.
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | if uav { vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST } else { vk::ImageUsageFlags::empty() };
@@ -260,7 +279,7 @@ impl VulkanBackend {
         let fits_limits = allowed.is_ok_and(|p| p.max_mip_levels >= mips && p.max_array_layers >= layers && p.max_extent.width >= w && p.max_extent.height >= h && p.max_extent.depth >= depth);
         if !fits_limits {
             self.note("linear texture not in place (the driver does not allow this shape with LINEAR tiling)", || format!("{w}x{h}x{depth} levels {mips} layers {layers} fmt {} flags {flags:?}", desc.format));
-            return Ok(None);
+            return out(13);
         }
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
@@ -285,7 +304,7 @@ impl VulkanBackend {
             if !fits {
                 self.note("linear texture not in place (layout or memory does not fit)", || format!("{w}x{h}x{depth} levels {mips} layers {layers} fmt {}: first differing subresource {differ:?}, off {off:#x} align {:#x} size {}/{remaining} console {bytes}", desc.format, req.alignment, req.size));
                 self.d.dev.destroy_image(image, None);
-                return Ok(None);
+                return out(13);
             }
             if self.d.dev.bind_image_memory(image, mem, off).is_err() {
                 self.d.dev.destroy_image(image, None);
@@ -443,4 +462,26 @@ impl VulkanBackend {
         self.texback_drop_job(id);
         self.derived_texture_gone(id);
     }
+}
+
+/// Causes of [`VulkanBackend::make_linear_in_place`] declining a linear console texture
+/// (`XUMA_INPLACE_WHY=1`), in the order of its checks.
+pub(crate) const INPLACE_WHY_NAMES: [&str; 14] = ["not 2D or 3D", "render target", "multisampled", "format unknown", "depth", "block compressed", "not from title memory", "levels or layers held apart", "no linear layout", "title memory shorter", "pages change after the event", "memory not umem's", "format not sampled with LINEAR tiling", "shape or layout the driver gives differs"];
+pub(crate) static INPLACE_WHY: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
+
+pub(crate) fn inplace_why_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_INPLACE_WHY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// One line of [`INPLACE_WHY`] (None when off or nothing counted).
+pub(crate) fn inplace_why_line() -> Option<String> {
+    if !inplace_why_on() {
+        return None;
+    }
+    let parts: Vec<String> = INPLACE_WHY.iter().zip(INPLACE_WHY_NAMES).filter_map(|(n, w)| {
+        let n = n.load(std::sync::atomic::Ordering::Relaxed);
+        (n > 0).then(|| format!("{w} {n}"))
+    }).collect();
+    (!parts.is_empty()).then(|| format!("  linear textures not made in place, by cause (since the start): {}", parts.join(", ")))
 }

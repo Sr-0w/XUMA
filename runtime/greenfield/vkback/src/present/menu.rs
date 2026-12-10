@@ -19,6 +19,11 @@ pub struct HudStats {
 /// `VKB_STRICT`, else `XUMA_RUN_KIND` (DISCOVERY, PERF TEST...), then `XUMA_SERIES` ("3/4": the run's
 /// place in a series); with `XUMA_AB`, the A/B's few
 /// words (what is tested, and WITH or WITHOUT the change). None when nothing says what the run is.
+fn run_tag() -> Option<&'static str> {
+    static T: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("XUMA_RUN_TAG").ok().map(|t| t.trim().chars().take(24).collect::<String>()).filter(|t| !t.is_empty())).as_deref()
+}
+
 fn run_label() -> Option<&'static str> {
     static L: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     L.get_or_init(|| {
@@ -93,6 +98,10 @@ pub fn render_mini_hud(
     let mut lines = lines;
     if let Some(l) = run_label() {
         lines.push(l.to_string());
+    }
+    // The run's tag (run.sh: `XUMA_RUN_TAG`, "vk395"), on a line of its own.
+    if let Some(t) = run_tag() {
+        lines.push(t.to_string());
     }
     let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) as u32;
     let pw = max_chars * 6 * s + 2 * pad;
