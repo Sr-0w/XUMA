@@ -146,9 +146,11 @@ lands.
     owned by the submission that records it, and is let go by that submission's serial. A serial
     expected in advance (`serial + 1`) is not a lifetime: a setup flush in the middle of an
     Execute takes it and completes first. The store's staging is open from its gather to
-    `Store::record` and belongs to the serial recorded there. An image is retired by
-    `hold_serial` (the open submission while lists are recorded and not submitted, the closed
-    and the parallel-recorded ones included) and once shown nowhere.
+    `Store::record` and belongs to the serial recorded there. The owner of the rule is
+    vkback `lifetime.rs` (`hold_serial`: the open submission while lists are recorded and not
+    submitted, sealed by `seal_submission`); images, exact homes and what else the slot side
+    lets go are retired through it, and an image only once shown nowhere. The store's staging
+    is the same rule kept by the store itself (it is recorded on the submission thread).
   * **S2. One order for a slot's content.** Slot content reaches the device in the order it was
     written: a submission made while an Execute's slot scopes wait for the Execute's submission
     (a setup flush) carries no slot update; a slot's and a row's records and writes travel in
