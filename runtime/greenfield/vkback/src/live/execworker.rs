@@ -99,6 +99,8 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
         }
         self.cur_tape().mem_barrier2(b);
         self.out.sync.barriers += 1;
+        // As in sync.rs: it orders every attachment written since the last barrier.
+        self.att_written.clear();
     }
 
     fn close_clamps(&mut self) {

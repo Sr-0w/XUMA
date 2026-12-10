@@ -139,6 +139,11 @@ impl VulkanBackend {
         let arr = [b];
         unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&arr)) };
         self.sync_stats.barriers += 1;
+        // Its source is every write since the last barrier (`step_all`: `since` and every pending
+        // scope), its destination every stage's reads and writes: the attachments written since
+        // are ordered by it. Kept, the next draw on one of them added an attachment barrier of
+        // its own (vk364: 1.28 M after an indirect op, whose `pre_op` takes this path).
+        self.att_written.clear();
     }
 
     /// Precise sync. Descriptor writes are hoisted to the start of the current epoch (one copy batch,
@@ -616,6 +621,35 @@ impl VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What lets `barrier_since` drop the attachment set: `step_all`'s barrier has every attachment
+    /// write since the last barrier as its source (also those a step moved to a pending scope) and
+    /// every stage's reads and writes as its destination.
+    #[test]
+    fn a_barrier_since_orders_every_attachment_write_since_the_last_barrier() {
+        let att = vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        for first in [VulkanBackend::class_scope("op: draw"), VulkanBackend::class_scope("op: clear")] {
+            for step in [0, 1, 2] {
+                let mut since = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
+                let mut pending = SyncScopes::default();
+                since = or_scope(since, first);
+                match step {
+                    1 => {
+                        let _ = pending.step_to_cs(&mut since);
+                    }
+                    2 => {
+                        let _ = pending.step_to_gfx(&mut since);
+                    }
+                    _ => {}
+                }
+                let (b, _) = pending.step_all(&mut since, true);
+                assert!(b.src_stage_mask.contains(first.0 & vk::PipelineStageFlags2::ALL_GRAPHICS), "step {step}");
+                assert!(b.src_access_mask.contains(first.1 & att), "step {step}");
+                assert!(b.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS));
+                assert!(b.dst_access_mask.contains(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE));
+            }
+        }
+    }
 
     /// What lets `pre_op_precise` drop its attachment set after a step to the graphics stages: the
     /// step's barrier orders every attachment write since the last barrier (draws, clears, and
