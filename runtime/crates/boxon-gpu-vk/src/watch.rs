@@ -2115,7 +2115,7 @@ pub(crate) fn install() {
         let block = at / BLOCK;
         // Before the block is opened (or the store made beside it): memory of a texture copy the
         // GPU writes is brought up to date first (docs/xuma/cpu-access-sync.md).
-        let state = live::block_state(block);
+        let state = c8trace::block_state(block);
         let rip = r.ExceptionAddress as usize;
         let mut synced = c8trace::SYNC_NONE;
         if ours.is_none() && PROTECTED.any(block, block + 1) {

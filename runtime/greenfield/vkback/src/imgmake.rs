@@ -271,7 +271,7 @@ impl VulkanBackend {
                 pending(self);
                 return out(10);
             }
-            Some(umem::InPlace::No) if address % 0x10000 == 0 && self.tm.as_ref().is_some_and(|t| t.m.sparse_aliased()) => {
+            Some(umem::InPlace::No) if address % 0x10000 == 0 && inplace_pages_on() && self.tm.as_ref().is_some_and(|t| t.m.sparse_aliased()) => {
                 match self.tm.as_ref().map(|t| t.m.in_place_pages(address as usize, bytes)) {
                     Some(umem::InPlacePages::Pages(p)) => Over::Pages(p),
                     Some(umem::InPlacePages::Pending) => {
@@ -554,3 +554,9 @@ pub(crate) fn inplace_why_line() -> Option<String> {
 
 /// Linear textures made in place page by page (sparse, their pages scattered), since the start.
 pub(crate) static IN_PLACE_SPARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `XUMA_INPLACE_PAGES=0` (A/B): no linear texture made in place page by page (sparse).
+fn inplace_pages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_INPLACE_PAGES").map_or(true, |v| v.trim() != "0"))
+}

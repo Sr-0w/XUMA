@@ -513,7 +513,7 @@ pub(super) fn live_reopen(at: usize, ours: bool) -> bool {
     if !live().blocks.contains_key(&block) {
         return false;
     }
-    let state = block_state(block);
+    let state = super::c8trace::block_state(block);
     let synced = if ours { super::c8trace::SYNC_NONE } else { super::prewrite::store(at) };
     super::c8trace::note(super::c8trace::Path::Reopen, at, 0, state, synced);
     let mut old = 0;

@@ -50,6 +50,14 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var("XUMA_C8_TRACE").is_ok_and(|v| !v.is_empty()))
 }
 
+/// The block's state bits for a note ([`super::live::block_state`]), only while the trace is on:
+/// off, 0 with no lock taken. Every write fault and every write of ours asked for them, and they
+/// take the ledger's lock (umem pagesync): vk399, the title threads waited 250-300 ms per window
+/// for that lock at the fault, for a trace that was off.
+pub(crate) fn block_state(block: usize) -> u64 {
+    if on() { super::live::block_state(block) } else { 0 }
+}
+
 /// Starts the writer thread (with the switch); called where the guards are installed.
 pub(crate) fn start() {
     if !on() {
