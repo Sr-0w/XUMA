@@ -797,6 +797,36 @@ pub(crate) extern "C" fn live_arm_now(pairs: *const u64, n: usize) {
     live_guard(&ranges);
 }
 
+/// Diagnostics: how the blocks guarded again spread (every 5 s, then reset): distinct blocks,
+/// guardings in all, and the hottest blocks with their counts. A block guarded again at nearly
+/// every batch is written between nearly every two: its guard tells nothing new each time and
+/// costs a fault and two protection changes.
+fn hot_blocks_note(want: &BTreeSet<usize>) {
+    use std::sync::{Mutex, OnceLock};
+    static HOT: OnceLock<Mutex<(std::time::Instant, std::collections::HashMap<usize, u32>, u64)>> = OnceLock::new();
+    let m = HOT.get_or_init(|| Mutex::new((std::time::Instant::now(), std::collections::HashMap::new(), 0)));
+    let mut h = m.lock().unwrap_or_else(|e| e.into_inner());
+    h.2 += 1;
+    for &b in want {
+        *h.1.entry(b).or_default() += 1;
+    }
+    if h.0.elapsed().as_secs() >= 5 && !h.1.is_empty() {
+        let total: u64 = h.1.values().map(|&n| u64::from(n)).sum();
+        let mut top: Vec<(usize, u32)> = h.1.iter().map(|(&b, &n)| (b, n)).collect();
+        top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let batches = h.2;
+        let hot = top.iter().filter(|&&(_, n)| u64::from(n) * 2 >= batches).count();
+        let hot_share: u64 = top.iter().filter(|&&(_, n)| u64::from(n) * 2 >= batches).map(|&(_, n)| u64::from(n)).sum();
+        let list: Vec<String> = top.iter().take(12).map(|&(b, n)| format!("{:#x} {n}", b * BLOCK)).collect();
+        tracing::info!(
+            "blocks guarded again in 5 s: {} distinct, {total} guardings over {batches} batches; {hot} blocks at half the batches or more ({hot_share} guardings); hottest: {}",
+            top.len(),
+            list.join(", ")
+        );
+        *h = (std::time::Instant::now(), std::collections::HashMap::new(), 0);
+    }
+}
+
 /// What was written since the last batch (merged ranges), with vkback's blocks among it guarded
 /// again first: a write after this faults anew and goes with a later batch.
 pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
@@ -865,6 +895,7 @@ pub(crate) fn live_take_written() -> Vec<(usize, usize, u16)> {
         // and they are guarded again then.
         #[cfg(feature = "vklive")]
         crate::vklive::LIVE_WAITS[7].fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        hot_blocks_note(&want);
         let uncovered = live_protect(&mut g, &mut l.covers, want.into_iter());
         let changed: Vec<(usize, bool)> = put_off.into_iter().filter(|(b, before)| l.blocks.contains_key(b) && (before.is_none() || *before != page_print(*b))).map(|(b, before)| (b, before.is_none())).collect();
         PUT_OFF_SEEN.fetch_add(changed.len() as u64, std::sync::atomic::Ordering::Relaxed);
