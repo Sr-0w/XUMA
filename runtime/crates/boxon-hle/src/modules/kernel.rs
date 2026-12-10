@@ -764,7 +764,7 @@ pub(crate) fn title_priority(asked: i32) -> i32 {
 
 fn title_priorities_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XUMA_TITLE_PRIORITIES").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("XUMA_TITLE_PRIORITIES").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The title's `SetThreadPriority`, through [`title_priority`].

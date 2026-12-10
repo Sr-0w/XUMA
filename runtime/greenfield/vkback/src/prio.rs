@@ -8,7 +8,7 @@
 /// Raises the calling thread to above normal (once, at its start).
 pub fn raise() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("XUMA_RENDER_PRIORITY").map_or(true, |v| v.trim() != "0")) {
+    if !*ON.get_or_init(|| std::env::var("XUMA_RENDER_PRIORITY").is_ok_and(|v| v.trim() == "1")) {
         return;
     }
     #[cfg(windows)]
