@@ -733,6 +733,12 @@ impl crate::VulkanBackend {
     /// reclaimer evicts the idle copies of the cheapest contiguous window that makes room for the
     /// piece (`Arena::cheapest_room`), else whole blocks.
     pub(crate) fn arena_memory(&mut self, ty: u32, class: Class, req: vk::MemoryRequirements, who: &'static str) -> Option<(vk::DeviceMemory, u64, Piece)> {
+        self.arena_memory_in(ty, class, req, who, true)
+    }
+
+    /// `arena_memory`; `pass`: false, the limit is never passed (None when the reclaimer found
+    /// nothing: the caller places the piece in another heap, `hwrt_provision`).
+    pub(crate) fn arena_memory_in(&mut self, ty: u32, class: Class, req: vk::MemoryRequirements, who: &'static str, pass: bool) -> Option<(vk::DeviceMemory, u64, Piece)> {
         let mut grow = None;
         loop {
             // Split for the frame flight recorder (frec): a block made here is a 256 MiB vkAllocateMemory
@@ -753,6 +759,9 @@ impl crate::VulkanBackend {
                 Got::Own => return None,
                 Got::Full => {
                     if !self.reclaim(req, ty, Some(class)) {
+                        if !pass {
+                            return None;
+                        }
                         grow = Some(true);
                         // E3 S0 (audit U1): who asks a block past the limit, and what the type's blocks
                         // hold free then (the largest range against the sum).
