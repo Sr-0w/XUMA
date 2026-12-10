@@ -340,7 +340,7 @@ impl Arena {
     ///
     /// `class` (E3 S3): the piece goes into a block of its class, else into an empty block (which
     /// takes the class), else into another class's block with a range long enough, else a new block.
-    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, class: Class, req: vk::MemoryRequirements, grow: bool, ahead: bool) -> Got {
+    pub fn alloc(&mut self, dev: &ash::Device, ty: u32, class: Class, req: vk::MemoryRequirements, grow: bool, forced: bool, ahead: bool) -> Got {
         if req.size > block() / 4 {
             return Got::Own;
         }
@@ -352,8 +352,13 @@ impl Arena {
                 if !grow {
                     return Got::Full;
                 }
-                if !self.new_block(dev, ty) {
-                    return Got::Own;
+                // A block not forced is made only within the limit, checked as it is made (the
+                // caller's check came earlier, and the maker may have taken the room since: vk332
+                // passed the limit with the reclaimer never called); refused, the caller reclaims.
+                match self.new_block(dev, ty, forced) {
+                    Some(true) => {}
+                    Some(false) => return Got::Full,
+                    None => return Got::Own,
                 }
             }
             got = fit(self);
@@ -463,14 +468,24 @@ impl Arena {
         }
     }
 
-    fn new_block(&mut self, dev: &ash::Device, ty: u32) -> bool {
+    /// A new block of memory type `ty`. `forced`: past the limit if need be (the caller found
+    /// nothing to reclaim; the books say the overrun aloud); else only within it. Some(false):
+    /// refused by the limit; None: the device refused.
+    fn new_block(&mut self, dev: &ash::Device, ty: u32, forced: bool) -> Option<bool> {
         let _tag = umem::memreport::tag("vkback arena block");
         let mut flags = block_flags();
-        let Ok(memory) = umem::budget::allocate_memory(dev, &vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty).push_next(&mut flags), umem::budget::Account::TextureCopy) else {
-            return false;
+        let info = vk::MemoryAllocateInfo::default().allocation_size(block()).memory_type_index(ty).push_next(&mut flags);
+        let memory = if forced {
+            umem::budget::allocate_memory(dev, &info, umem::budget::Account::TextureCopy).ok()?
+        } else {
+            match umem::budget::allocate_memory_within(dev, &info, umem::budget::Account::TextureCopy) {
+                Ok(Some(m)) => m,
+                Ok(None) => return Some(false),
+                Err(_) => return None,
+            }
         };
         self.push_block(memory, ty);
-        true
+        Some(true)
     }
 
     /// A block ahead of its use, made here (no maker thread): within the limit or not at all.
@@ -727,7 +742,7 @@ impl crate::VulkanBackend {
             let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
             let may = grow.unwrap_or_else(|| self.budget_fits(block(), ty));
             let ahead = grow.is_none() && may && self.budget_fits(2 * block(), ty);
-            let got = self.arena.alloc(&self.d.dev, ty, class, req, may, ahead);
+            let got = self.arena.alloc(&self.d.dev, ty, class, req, may, grow == Some(true), ahead);
             if self.arena.blocks() > n0 {
                 self.pf(if self.device_local(ty) { "img:    of which a new arena block in VRAM (vkAllocateMemory)" } else { "img:    of which a new arena block in GTT (vkAllocateMemory)" }, t0);
             } else {
