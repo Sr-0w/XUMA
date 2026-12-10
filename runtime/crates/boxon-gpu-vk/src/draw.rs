@@ -125,6 +125,9 @@ pub(crate) struct State {
     last_reads: Option<(u64, u64)>,
     last_words: Vec<(u64, [u32; 3])>,
     now_words: Vec<(u64, [u32; 3])>,
+    /// `XUMA_RANGE_STUDY=1` (pass B v2 step 2's measure): the ranges this list sent, by (first
+    /// slot, count), with their words' hash.
+    range_seen: std::collections::HashMap<(u64, u32), u64, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
 impl State {
@@ -285,6 +288,9 @@ impl State {
             self.last_reads = dedupable.then_some((list, 0));
             // (The words compared next time: these.)
             self.now_words = std::mem::replace(&mut self.last_words, now);
+        }
+        if range_study() {
+            self.range_study(&reads);
         }
         for &handle in &reads {
             // SAFETY: a descriptor slot in a title heap (`reads` checks).
@@ -655,5 +661,47 @@ impl ReadPlan {
             }
         }
         ReadPlan(items)
+    }
+}
+
+/// `XUMA_RANGE_STUDY=1`: a draw's reads as contiguous ranges (handles 32 bytes apart), each
+/// counted as sent or left out under a dedupe by range (the same first slot, count and words as
+/// a range this list sent before), against the dedupe by slot of today (`record::slot`):
+/// [`RANGE_STUDY`] = ranges, their slots, ranges left out, slots left out, bytes a range copy
+/// would take (12 a slot).
+pub(crate) static RANGE_STUDY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn range_study() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_RANGE_STUDY").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl State {
+    fn range_study(&mut self, reads: &[u64]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut i = 0;
+        while i < reads.len() {
+            let mut j = i + 1;
+            while j < reads.len() && reads[j] == reads[j - 1] + 32 {
+                j += 1;
+            }
+            let n = (j - i) as u32;
+            let mut h = RecordHash::default();
+            for &handle in &reads[i..j] {
+                // SAFETY: a descriptor slot in a title heap (`reads` checks).
+                h.add(unsafe { (handle as *const [u32; 3]).read_unaligned() });
+            }
+            let key = (reads[i], n);
+            RANGE_STUDY[0].fetch_add(1, Relaxed);
+            RANGE_STUDY[1].fetch_add(u64::from(n), Relaxed);
+            if self.range_seen.get(&key) == Some(&h.0) {
+                RANGE_STUDY[2].fetch_add(1, Relaxed);
+                RANGE_STUDY[3].fetch_add(u64::from(n), Relaxed);
+            } else {
+                RANGE_STUDY[4].fetch_add(u64::from(n) * 12, Relaxed);
+                self.range_seen.insert(key, h.0);
+            }
+            i = j;
+        }
     }
 }

@@ -228,6 +228,7 @@ XUMA_WRITTEN_LOG       debug    file: one line a batch, the physical pages of vk
 XUMA_INPLACE_WHY       debug    1: count why linear console textures are not made in place, by cause (vkback imgmake.rs)
 XUMA_INPLACE_PAGES     ab       0: no linear texture made in place page by page (sparse images over scattered title pages; vkback imgmake.rs)
 XUMA_FAULT_4K          debug    1: write faults on vkback blocks counted by whether their 4 KiB page holds watched bytes (guard granularity study; boxon-gpu-vk watch/live.rs)
+XUMA_RANGE_STUDY       debug    1: count a draw's reads as ranges and what a dedupe by range would send (pass B v2 step 2; boxon-gpu-vk draw.rs)
 XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)
 XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above normal (default normal: no measured gain, vk380-vk383; issue #1; vkback prio.rs)
 XUMA_SERIES            option   the run's place in a series shown on the mini HUD, "3/4" (vkback present/menu.rs)
