@@ -368,7 +368,9 @@ impl Presenter {
                 return Err("queue family cannot present to the surface".into());
             }
             if let Some((pq, pf)) = d.present_queue {
-                if pf != d.family && p.surface_fn.get_physical_device_surface_support(d.phys, pf, p.surface).unwrap_or(false) {
+                // A queue of its own (of the renderer's family since overlays need a graphics queue
+                // there, umem `present_queue`): presents never wait behind the renderer's submissions.
+                if pq != d.queue && p.surface_fn.get_physical_device_surface_support(d.phys, pf, p.surface).unwrap_or(false) {
                     let (tx, rx) = std::sync::mpsc::channel::<PresentCall>();
                     if std::thread::Builder::new()
                         .name("vkback-present".into())
@@ -470,7 +472,8 @@ impl Presenter {
             let mode = pick_present_mode(&modes, Some(crate::config_overlay::present_mode().as_str()));
             let want_imgs = if mode == vk::PresentModeKHR::IMMEDIATE { 2 } else { 3 };
             let old = self.swapchain;
-            let families = self.present_family.map(|pf| [d.family, pf]);
+            // Shared images only across two families (Vulkan wants the indices unique).
+            let families = self.present_family.filter(|&pf| pf != d.family).map(|pf| [d.family, pf]);
             let mut ci = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(caps.min_image_count.max(want_imgs).min(if caps.max_image_count == 0 { 8 } else { caps.max_image_count }))

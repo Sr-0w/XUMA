@@ -65,10 +65,15 @@ impl Memory {
             // so they never need the caller's queue.
             let bind_qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                 && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|i| i as u32);
-            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+            // The caller's family gives a second queue for presents (`present_queue`) where it has one.
+            // A present queue must take graphics work: overlays that draw into the swapchain at the
+            // present (RTSS, Steam, OBS, Discord) record their draws on the queue the present names, and
+            // graphics commands on a compute queue fault the GPU (vk430-vk433: a read of address 0 at the
+            // first presents, the device lost, whenever an overlay drew).
+            let two_main = qfs[qf as usize].queue_count >= 2;
+            let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(if two_main { &prio2 } else { &prio })];
             if let Some(b) = bind_qf {
-                let p: &[f32] = if qfs[b as usize].queue_count >= 2 { &prio2 } else { &prio };
-                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(p));
+                qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(b).queue_priorities(&prio));
             }
             let feats = vk::PhysicalDeviceFeatures::default()
                 .sparse_binding(sparse_ok).sparse_residency_buffer(sparse_ok);
@@ -191,9 +196,7 @@ impl Memory {
                 Some(b) => device.get_device_queue(b, 0),
                 None => return Err(Error::Setup("no queue family for sparse binds".into())),
             };
-            let present_queue = bind_qf
-                .filter(|&b| qfs[b as usize].queue_count >= 2)
-                .map(|b| (device.get_device_queue(b, 1), b));
+            let present_queue = two_main.then(|| (device.get_device_queue(qf, 1), qf));
             let order = binds::Order::new(&device)?;
             let mp = instance.get_physical_device_memory_properties(pdev);
             type F = vk::MemoryPropertyFlags;
