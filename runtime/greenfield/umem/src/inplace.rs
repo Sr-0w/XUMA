@@ -18,6 +18,17 @@ pub enum InPlace {
     No,
 }
 
+/// Why [`Memory::in_place`] answered [`InPlace::No`], counted since the start: no mapping at the
+/// address; the range goes past its mapping, on into mappings contiguous in the same chunk; past it
+/// otherwise; the book and the ledger name other pages; no device memory there. (Which of them an
+/// image over the title's pages could still take: vk395, 6,230 linear textures declined so.)
+pub static IN_PLACE_NO: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn no(why: usize) -> InPlace {
+    IN_PLACE_NO[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    InPlace::No
+}
+
 impl Memory {
     /// The Vulkan memory and offset that title address `cpu` is backed by now (an image bound in
     /// place checks it still matches its binding).
@@ -42,9 +53,24 @@ impl Memory {
         derived::with_between(
             || self.lock_state(),
             |registry, ledger, st| {
-                let Some((&ms, m)) = st.maps.range(..=cpu).next_back() else { return InPlace::No };
+                let Some((&ms, m)) = st.maps.range(..=cpu).next_back() else { return no(0) };
                 if cpu + len as usize > ms + m.len as usize {
-                    return InPlace::No;
+                    // Does the range go on in the mappings that follow, contiguous in the same chunk
+                    // (the title maps one allocation in several runs)?
+                    let (mut end, mut off) = (ms + m.len as usize, m.chunk_off + m.len);
+                    let mut contiguous = false;
+                    for (&s2, m2) in st.maps.range(end..) {
+                        if s2 != end || m2.chunk != m.chunk || m2.chunk_off != off {
+                            break;
+                        }
+                        end = s2 + m2.len as usize;
+                        off = m2.chunk_off + m2.len;
+                        if end >= cpu + len as usize {
+                            contiguous = true;
+                            break;
+                        }
+                    }
+                    return no(if contiguous { 1 } else { 2 });
                 }
                 let range = [(cpu as u64, len)];
                 if registry.pending_over(ledger, &range) {
@@ -66,12 +92,12 @@ impl Memory {
                     crate::loud::invariant("C0: umem's book maps title memory whose pages the ledger does not show", || {
                         format!("in place over {cpu:#x}+{len:#x}: at {at:#x} the book maps {:?}, the ledger shows {shown:?} (mapping {ms:#x}+{:#x})", first.map(|f| f.nth(k as u64)), m.len)
                     });
-                    return InPlace::No;
+                    return no(3);
                 }
                 // The lookup's records change under the state lock only: this is the mapping looked at.
                 match self.memory_of(cpu) {
                     Some((memory, offset, remaining, ty)) => InPlace::Memory(memory, offset, remaining, ty),
-                    None => InPlace::No,
+                    None => no(4),
                 }
             },
         )

@@ -210,7 +210,7 @@ impl VulkanBackend {
             }
             Ok(None)
         };
-        if !matches!(desc.dimension, 3 | 4) {
+        if !matches!(desc.dimension, 2..=4) {
             return out(0);
         }
         if desc.flags & TARGET != 0 {
@@ -230,7 +230,10 @@ impl VulkanBackend {
         let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return out(6) };
         let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return out(6) };
         let three = desc.dimension == 4;
-        let (w, h) = (desc.width as u32, desc.height.max(1));
+        // 1D (vk395: 12,846 linear 1D textures were filled and guarded; the usual image is TYPE_1D
+        // too, imgmake `make_image`).
+        let one_d = desc.dimension == 2;
+        let (w, h) = (desc.width as u32, if one_d { 1 } else { desc.height.max(1) });
         let (depth, layers) = if three { (u32::from(desc.depth_or_array).max(1), 1) } else { (1, u32::from(desc.depth_or_array).max(1)) };
         let mips = desc.mip_levels();
         // The whole chain from level 0 (a texture held from a higher level is filled).
@@ -265,11 +268,17 @@ impl VulkanBackend {
         }
         // Unordered views store to it; ClearUnorderedAccessView clears it as a transfer.
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | if uav { vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST } else { vk::ImageUsageFlags::empty() };
-        let ty_img = if three { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D };
+        let ty_img = if three {
+            vk::ImageType::TYPE_3D
+        } else if one_d {
+            vk::ImageType::TYPE_1D
+        } else {
+            vk::ImageType::TYPE_2D
+        };
         // The views the usual image allows (cube views of square arrays of six, 2D views of 3D):
         // in place only where the driver allows them with LINEAR tiling.
         let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
-        if !three && layers % 6 == 0 && w == h {
+        if !three && !one_d && layers % 6 == 0 && w == h {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         if three {
@@ -298,7 +307,8 @@ impl VulkanBackend {
             // Every level and layer where the console has it.
             let differ = subs.iter().find(|&&(level, layer, offset, row, depth_pitch)| {
                 let l = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, array_layer: layer });
-                l.offset != offset || l.row_pitch != row || (three && l.depth_pitch != depth_pitch)
+                // (A 1D image has one row: its row pitch says nothing; each level's and layer's offset does.)
+                l.offset != offset || (!one_d && l.row_pitch != row) || (three && l.depth_pitch != depth_pitch)
             });
             let fits = differ.is_none() && subs.len() == (mips * layers) as usize && req.memory_type_bits & (1 << ty) != 0 && off % req.alignment.max(1) == 0 && req.size <= remaining && req.size <= bytes;
             if !fits {
@@ -466,7 +476,7 @@ impl VulkanBackend {
 
 /// Causes of [`VulkanBackend::make_linear_in_place`] declining a linear console texture
 /// (`XUMA_INPLACE_WHY=1`), in the order of its checks.
-pub(crate) const INPLACE_WHY_NAMES: [&str; 14] = ["not 2D or 3D", "render target", "multisampled", "format unknown", "depth", "block compressed", "not from title memory", "levels or layers held apart", "no linear layout", "title memory shorter", "pages change after the event", "memory not umem's", "format not sampled with LINEAR tiling", "shape or layout the driver gives differs"];
+pub(crate) const INPLACE_WHY_NAMES: [&str; 14] = ["not 1D, 2D or 3D", "render target", "multisampled", "format unknown", "depth", "block compressed", "not from title memory", "levels or layers held apart", "no linear layout", "title memory shorter", "pages change after the event", "memory not umem's", "format not sampled with LINEAR tiling", "shape or layout the driver gives differs"];
 pub(crate) static INPLACE_WHY: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 pub(crate) fn inplace_why_on() -> bool {
@@ -483,5 +493,16 @@ pub(crate) fn inplace_why_line() -> Option<String> {
         let n = n.load(std::sync::atomic::Ordering::Relaxed);
         (n > 0).then(|| format!("{w} {n}"))
     }).collect();
-    (!parts.is_empty()).then(|| format!("  linear textures not made in place, by cause (since the start): {}", parts.join(", ")))
+    let no: Vec<u64> = umem::inplace::IN_PLACE_NO.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    (!parts.is_empty()).then(|| {
+        format!(
+            "  linear textures not made in place, by cause (since the start): {}; umem's \"no\" (all textures): no mapping {}, past its mapping into contiguous ones of the same chunk {}, past it otherwise {}, book and ledger differ {}, no memory {}",
+            parts.join(", "),
+            no[0],
+            no[1],
+            no[2],
+            no[3],
+            no[4]
+        )
+    })
 }

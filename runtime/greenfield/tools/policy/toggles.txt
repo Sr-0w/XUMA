@@ -225,7 +225,6 @@ XUMA_CLAMP_BUFFER_REACH  ab     1 = buffer stores since the shared clamp prologu
 XUMA_RUN_KIND          option   the run's kind shown on the mini HUD (PERF TEST, DISCOVERY...; run.sh sets PERF TEST; STRICT shows by itself; vkback present/menu.rs)
 XUMA_RUN_TAG           option   the run's tag (run.sh: its first argument, "vk395"), a line of its own on the mini HUD (vkback present/menu.rs)
 XUMA_WRITTEN_LOG       debug    file: one line a batch, the physical pages of vkback copies told written (page states study; boxon-gpu-vk watch/live.rs)
-XUMA_GUARDS            ab       off: no live guard at all (raw ceiling); refresh: no guard, every copy a slot shows filled before the lists; unset: guards (vkback texwatch.rs, refresh.rs)
 XUMA_INPLACE_WHY       debug    1: count why linear console textures are not made in place, by cause (vkback imgmake.rs)
 XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)
 XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above normal (default normal: no measured gain, vk380-vk383; issue #1; vkback prio.rs)

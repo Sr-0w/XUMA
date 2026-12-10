@@ -22,7 +22,7 @@ pub mod lockwait;
 use std::sync::atomic::Ordering::Relaxed;
 mod binds;
 pub use binds::READER_OPEN;
-mod inplace;
+pub mod inplace;
 pub use inplace::InPlace;
 mod create;
 mod extents;
