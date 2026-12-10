@@ -2144,6 +2144,12 @@ pub(crate) fn install() {
         if ours.is_none() && !PROTECTED.any(block, block + 1) && retry_first(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Faulted again: a block vkback guards (`live`) that the guards no longer hold is
+        // reopened from what we know of it, before any query (vk391: a tenth of the retried
+        // faults came back, each then paying up to three queries before this reopen).
+        if !PROTECTED.any(block, block + 1) && live_reopen(at, ours.is_some()) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
