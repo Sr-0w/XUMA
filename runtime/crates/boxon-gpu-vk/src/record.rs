@@ -372,34 +372,58 @@ struct Open {
 thread_local! {
     static OPEN: std::cell::RefCell<Open> = std::cell::RefCell::new(Open::default());
     static TLS_LIST: std::cell::RefCell<TlsList> = std::cell::RefCell::new(TlsList::default());
-    /// Live slot-read dedupe: the list this thread records and the words of the dedupable slots
-    /// it has sent for it since (cleared when the thread records another list, a reset or a
-    /// close). Within one list vkback replays the calls in this order, so a repeat changes
-    /// nothing there.
-    static SENT: std::cell::RefCell<(u64, FastMap<u64, [u32; 3]>)> = std::cell::RefCell::new((0, FastMap::default()));
-    /// Bumped at every slot read this thread sends (and when its dedupe starts another list):
-    /// unchanged between two draws, nothing changed what [`SENT`] holds ([`draw_unchanged`]).
-    static SENT_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Live slot-read dedupe, by run (pass B v2 step 2): the list this thread records and the
+    /// runs of contiguous slots it has sent for it since, by first slot, with their words (a
+    /// record that is not a view as [`NON_VIEW`]). A run is left out when it is in the book with the
+    /// same words: every slot of it is dedupable (`descriptor::slot_dedupable`) and no slot of it
+    /// was sent since by another run or a single read (each send drops the runs it overlaps), so
+    /// vkback's last record of each of its slots in this list holds those words. Cleared when the
+    /// thread records another list.
+    static RUNS: std::cell::RefCell<RunBook> = std::cell::RefCell::new(RunBook::default());
 }
 
-/// Draws whose slot reads were all left out at once ([`draw_unchanged`]), and their reads.
-pub(crate) static DRAWS_LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// See [`RUNS`].
+#[derive(Default)]
+struct RunBook {
+    list: u64,
+    by_first: std::collections::BTreeMap<u64, Vec<[u32; 3]>>,
+    /// The longest run in the book, in slots (how far back an overlap may start).
+    longest: u64,
+}
 
-/// The state a draw's slot reads may be left out against (`draw::State::bind`): the list this
-/// thread records and the number of reads it has sent, when the slot-read dedupe is on and no
-/// mode wants every read (`BOXON_VKBACK_DEDUPE=check`, `XUMA_C9_EVIDENCE`). Two draws of one
-/// list with the same reads (handles and words), all of them dedupable, and the same number
-/// between them: every read of the second is a repeat the dedupe drops one by one.
-pub(crate) fn draw_unchanged() -> Option<(u64, u64)> {
-    if dedupe_mode() == 2 || c9_on() {
-        return None;
+/// What a record that is not a view is compared as: vkback treats every such record alike.
+const NON_VIEW: [u32; 3] = [1, 0, 0];
+
+impl RunBook {
+    fn for_list(&mut self, list: u64) {
+        if self.list != list {
+            self.list = list;
+            self.by_first.clear();
+            self.longest = 0;
+        }
     }
-    let list = OPEN.with(|o| {
-        let o = o.borrow();
-        (o.depth > 0).then(|| o.calls.first().map_or(0, |c| c.1))
-    })?;
-    Some((list, SENT_SEQ.with(std::cell::Cell::get)))
+
+    /// Slots `[first, first + 32 * n)` were sent: the runs they overlap go.
+    fn sent(&mut self, first: u64, n: u64) {
+        let end = first + 32 * n;
+        let from = first.saturating_sub(32 * self.longest);
+        let gone: Vec<u64> = self.by_first.range(from..end).filter(|&(f, w)| f + 32 * w.len() as u64 > first).map(|(&f, _)| f).collect();
+        for f in gone {
+            self.by_first.remove(&f);
+        }
+    }
 }
+
+fn compared(words: [u32; 3]) -> [u32; 3] {
+    if words[0] == crate::descriptor::VIEW_TAG { words } else { NON_VIEW }
+}
+
+fn dedupable(words: [u32; 3]) -> bool {
+    words[0] != crate::descriptor::VIEW_TAG || crate::descriptor::slot_dedupable(words)
+}
+
+/// Runs left out whole by the dedupe, and their reads ([`slot_run`]).
+pub(crate) static RUNS_LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// `BOXON_VKBACK_DEDUPE=check`: the left-out reads are sent marked (bit 63 of the address) for
 /// vkback to verify that they would have changed nothing (no descriptor write, no depth-twin
@@ -549,11 +573,10 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
         c9_list_reset(this as u64);
     }
     if matches!(entry, Entry::ListReset | Entry::ListClose) {
-        SENT.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.0 == this as u64 {
-                m.0 = 0;
-                m.1.clear();
+        RUNS.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.list == this as u64 {
+                r.for_list(0);
             }
         });
     }
@@ -747,6 +770,70 @@ pub(crate) fn take_noted() -> Vec<u64> {
 
 
 
+/// The slot reads of a run of contiguous slots (handles 32 bytes apart, with their words), as
+/// a draw reads them (`draw::State::bind`): left out whole when the book holds the run with the
+/// same words ([`RUNS`]), else sent as [`slot`] sends each, in one go. Outside a list call, or
+/// in the modes that want every read, each goes through [`slot`].
+pub(crate) fn slot_run(run: &[(u64, [u32; 3])]) {
+    let Some(&(first, _)) = run.first() else { return };
+    let words = || run.iter().map(|&(_, w)| w);
+    if c9_on() {
+        for &(h, w) in run {
+            slot(h, w);
+        }
+        return;
+    }
+    let done = OPEN.with(|o| {
+        let mut o = o.borrow_mut();
+        if o.depth == 0 {
+            return false;
+        }
+        let list = o.calls.first().map_or(0, |c| c.1);
+        let n = run.len() as u64;
+        let all_dedupable = words().all(dedupable);
+        let repeat = RUNS.with(|r| {
+            let mut r = r.borrow_mut();
+            r.for_list(list);
+            all_dedupable && r.by_first.get(&first).is_some_and(|w| w.len() == run.len() && w.iter().zip(words()).all(|(a, b)| *a == compared(b)))
+        });
+        if repeat {
+            DEDUPED_READS.fetch_add(n, Relaxed);
+            RUNS_LEFT_OUT[0].fetch_add(1, Relaxed);
+            RUNS_LEFT_OUT[1].fetch_add(n, Relaxed);
+            if dedupe_mode() == 2 {
+                for &(h, w) in run {
+                    o.slots.extend_from_slice(&(h | DEDUPED).to_le_bytes());
+                    for x in w {
+                        o.slots.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            return true;
+        }
+        o.slots.reserve(20 * run.len());
+        for &(h, w) in run {
+            o.slots.extend_from_slice(&h.to_le_bytes());
+            for x in w {
+                o.slots.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RUNS.with(|r| {
+            let mut r = r.borrow_mut();
+            r.sent(first, n);
+            if all_dedupable {
+                r.longest = r.longest.max(n);
+                r.by_first.insert(first, words().map(compared).collect());
+            }
+        });
+        true
+    });
+    if !done {
+        for &(h, w) in run {
+            slot(h, w);
+        }
+    }
+}
+
 /// Records the words of a descriptor slot read while a command is being
 /// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
 /// thread (before the window too), else at once inside the window.
@@ -769,40 +856,13 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
         if o.depth == 0 {
             return false;
         }
-        {
-            let list = o.calls.first().map_or(0, |c| c.1);
-            let repeat = SENT.with(|m| {
-                let mut m = m.borrow_mut();
-                const NON_VIEW_SENT: [u32; 3] = [1, 0, 0];
-                if m.0 != list {
-                    m.0 = list;
-                    m.1.clear();
-                    SENT_SEQ.with(|c| c.set(c.get() + 1));
-                }
-                let is_view = words[0] == crate::descriptor::VIEW_TAG;
-                let key = if is_view { words } else { NON_VIEW_SENT };
-                if m.1.get(&handle) == Some(&key) {
-                    return true;
-                }
-                if !is_view || crate::descriptor::slot_dedupable(words) {
-                    m.1.insert(handle, key);
-                } else {
-                    m.1.remove(&handle);
-                }
-                false
-            });
-            if !repeat {
-                SENT_SEQ.with(|c| c.set(c.get() + 1));
-            }
-            if repeat {
-                DEDUPED_READS.fetch_add(1, Relaxed);
-                if dedupe_mode() == 2 {
-                    payload[..8].copy_from_slice(&(handle | DEDUPED).to_le_bytes());
-                    o.slots.extend_from_slice(&payload);
-                }
-                return true;
-            }
-        }
+        // (A single read is sent whatever was sent before; the runs it overlaps go from the book.)
+        let list = o.calls.first().map_or(0, |c| c.1);
+        RUNS.with(|r| {
+            let mut r = r.borrow_mut();
+            r.for_list(list);
+            r.sent(handle, 1);
+        });
         if o.slots.len() >= 20
             && dedupe_mode() != 2
             && o.slots[o.slots.len() - 20..o.slots.len() - 12] == payload[..8]
@@ -817,7 +877,6 @@ pub(crate) fn slot(handle: u64, words: [u32; 3]) {
     if held {
         return;
     }
-    SENT_SEQ.with(|c| c.set(c.get() + 1));
     // Slots read outside a list call (made by index: creations, the heaps' resync before a
     // submission) go with the next Execute, the latest words of each.
     // A thread that gathers its own (`loose_together`) keeps them until its work is done.
@@ -1023,6 +1082,32 @@ fn take_loose() -> Vec<u8> {
 
 #[cfg(test)]
 mod loose_tests {
+    /// Pass B v2 step 2: a send drops from the book every run it overlaps, those that start
+    /// before it included, and no other: a run is left out only while vkback's last record of
+    /// each of its slots in the list holds the run's words.
+    #[test]
+    fn a_send_drops_every_run_it_overlaps_and_no_other() {
+        let mut b = super::RunBook::default();
+        b.for_list(7);
+        let w = vec![[0u32; 3]; 4];
+        for first in [0x1000u64, 0x1100, 0x1200] {
+            b.by_first.insert(first, w.clone());
+        }
+        b.longest = 4;
+        // Inside the second run (its third slot).
+        b.sent(0x1140, 1);
+        assert!(b.by_first.contains_key(&0x1000) && !b.by_first.contains_key(&0x1100) && b.by_first.contains_key(&0x1200));
+        // Starting before the third run and reaching into it.
+        b.sent(0x11e0, 2);
+        assert!(!b.by_first.contains_key(&0x1200) && b.by_first.contains_key(&0x1000));
+        // Right after the first run: no overlap.
+        b.sent(0x1080, 3);
+        assert!(b.by_first.contains_key(&0x1000));
+        // Another list: the book starts again.
+        b.for_list(8);
+        assert!(b.by_first.is_empty());
+    }
+
     use super::{coalesce_slot_bytes, latest_by_handle, pack_loose};
 
     /// The loose slots go out by handle, each with the words of its last read, whatever order the

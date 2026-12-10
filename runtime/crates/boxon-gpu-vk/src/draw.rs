@@ -120,10 +120,7 @@ pub(crate) struct State {
     table_buf: Vec<Option<u64>>,
     out_buf: Vec<u64>,
     left_buf: Vec<u64>,
-    /// The last draw's sent reads: (list, sends counted after it), when all of them were
-    /// dedupable (`record::draw_unchanged`), with their handles and words, compared exactly.
-    last_reads: Option<(u64, u64)>,
-    last_words: Vec<(u64, [u32; 3])>,
+    /// A run of reads being gathered ([`State::bind`]), kept from draw to draw.
     now_words: Vec<(u64, [u32; 3])>,
     /// `XUMA_RANGE_STUDY=1` (pass B v2 step 2's measure): the ranges this list sent, by (first
     /// slot, count), with their words' hash.
@@ -256,42 +253,15 @@ impl State {
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
         self.reads(p, compute);
         let (reads, left_out) = (std::mem::take(&mut self.out_buf), std::mem::take(&mut self.left_buf));
-        // The same reads as the last draw's, with nothing sent since: all repeats (vk409: 1.36
-        // billion reads a run left out one by one by the dedupe, 82 % of them).
-        #[cfg(all(windows, feature = "vklive"))]
-        let at = crate::record::draw_unchanged();
-        #[cfg(all(windows, feature = "vklive"))]
-        if let Some((list, sent)) = at {
-            let mut now = std::mem::take(&mut self.now_words);
-            now.clear();
-            let mut dedupable = true;
-            for &handle in &reads {
-                // SAFETY: a descriptor slot in a title heap (`reads` checks).
-                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                dedupable &= words[0] != crate::descriptor::view_tag() || crate::descriptor::slot_dedupable(words);
-                now.push((handle, words));
-            }
-            let same = dedupable && !reads.is_empty() && self.last_reads == Some((list, sent)) && now == self.last_words;
-            if same {
-                self.now_words = now;
-                crate::record::DRAWS_LEFT_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                crate::record::DRAWS_LEFT_OUT[1].fetch_add(reads.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                crate::record::DEDUPED_READS.fetch_add(reads.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                for &handle in &left_out {
-                    // SAFETY: as above.
-                    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-                    crate::record::slot_left_out(handle, words);
-                }
-                (self.out_buf, self.left_buf) = (reads, left_out);
-                return;
-            }
-            self.last_reads = dedupable.then_some((list, 0));
-            // (The words compared next time: these.)
-            self.now_words = std::mem::replace(&mut self.last_words, now);
-        }
-        if range_study() {
-            self.range_study(&reads);
-        }
+        // The reads by run of contiguous slots, each left out whole when this list sent it
+        // with the same words and nothing touched it since (`record::slot_run`; pass B v2 step
+        // 2: vk409, 1.66 billion reads a run, 1.36 billion dropped one by one).
+        let mut run = std::mem::take(&mut self.now_words);
+        run.clear();
+        let flush = |run: &mut Vec<(u64, [u32; 3])>| {
+            crate::record::slot_run(run);
+            run.clear();
+        };
         for &handle in &reads {
             // SAFETY: a descriptor slot in a title heap (`reads` checks).
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -300,19 +270,23 @@ impl State {
             #[cfg(all(windows, feature = "vklive"))]
             if !crate::descriptor::read_is_sent(words) {
                 READS_NOT_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                flush(&mut run);
                 continue;
             }
-            crate::record::slot(handle, words);
+            if run.last().is_some_and(|&(h, _)| h + 32 != handle) {
+                flush(&mut run);
+            }
+            run.push((handle, words));
+        }
+        flush(&mut run);
+        self.now_words = run;
+        if range_study() {
+            self.range_study(&reads);
         }
         for &handle in &left_out {
             // SAFETY: as above.
             let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             crate::record::slot_left_out(handle, words);
-        }
-        // What a next draw with the same reads compares against: the sends after these.
-        #[cfg(all(windows, feature = "vklive"))]
-        if let (Some(last), Some((_, sent))) = (self.last_reads.as_mut(), crate::record::draw_unchanged()) {
-            last.1 = sent;
         }
         (self.out_buf, self.left_buf) = (reads, left_out);
     }
