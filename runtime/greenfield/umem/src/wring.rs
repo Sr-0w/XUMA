@@ -368,6 +368,14 @@ impl State {
         same.sort_unstable();
         same.dedup();
         let mut out = format!(" | write ring: the bytes show at {}", same.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>().join(" "));
+        // What the CPU reads at each address that should show these bytes (16 bytes, where
+        // committed and readable): the GPU's binds agree by construction of the table; a
+        // difference here is the CPU's mapping showing other bytes (crash G: the faulting
+        // objects read zeros on freshly remapped pool pages, vk338-vk357).
+        out += "; the CPU reads there:";
+        for &a in &same {
+            out += &format!(" {a:#x}={}", cpu_bytes(a).map_or_else(|| "unreadable".to_string(), |b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()));
+        }
         for &a in &same {
             let page = a >> PAGE_SHIFT;
             // SAFETY: see `State`'s `Sync`.
@@ -793,5 +801,31 @@ mod tests {
         assert!(text.lines().count() > RING && text.contains("# ring 1"), "the dump is short: {} lines", text.lines().count());
         // A second crashing thread's note comes after the dump, not instead of it.
         assert!(s.dump_done.load(Relaxed));
+    }
+}
+
+/// 16 bytes the CPU reads at `at`, if the memory there is committed and readable now.
+fn cpu_bytes(at: u64) -> Option<[u8; 16]> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space into a local.
+        if unsafe { VirtualQuery(at as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return None;
+        }
+        let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+        if mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || mbi.Protect == 0 || at + 16 > end {
+            return None;
+        }
+        let mut b = [0u8; 16];
+        // SAFETY: committed and readable for these 16 bytes (checked above).
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, b.as_mut_ptr(), 16) };
+        Some(b)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = at;
+        None
     }
 }
