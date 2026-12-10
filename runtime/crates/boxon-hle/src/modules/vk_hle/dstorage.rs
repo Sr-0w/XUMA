@@ -1736,6 +1736,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                     .map_err(|e| fail(INVALID_DATA, &e.to_string())),
                 None => inflate(source, plain).map_err(|hr| fail(hr, "zlib")),
             })?;
+            if tables.is_some() {
+                bcpack_dump(bc, source, &plain[..n]);
+            }
             timed(Stage::Copy, || out[..n].copy_from_slice(&plain[..n]));
             if n < size {
                 crate::loud::fail("dstorage: a request wrote fewer bytes than its destination", || {
@@ -3706,3 +3709,21 @@ pub(crate) mod kept {
     }
 }
 #[cfg(test)] mod contract_tests;
+
+/// `XUMA_BCPACK_DUMP=<dir>` (diagnostic, BCPack benchmark): every 16th BCPack request's packed
+/// input and decoded output, up to 2,000 pairs, as `<n>-bc<k>.in` / `.out` in `<dir>`, for
+/// boxon-formats' `bcpack_bench` (throughput, bit-exactness of a faster decoder). The files are
+/// the title's data: a local directory, never the repository.
+fn bcpack_dump(bc: u8, input: &[u8], output: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("XUMA_BCPACK_DUMP").map(std::path::PathBuf::from).filter(|d| std::fs::create_dir_all(d).is_ok())) else { return };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n % 16 != 0 || n / 16 >= 2000 {
+        return;
+    }
+    let base = dir.join(format!("{:05}-bc{bc}", n / 16));
+    let _ = std::fs::write(base.with_extension("in"), input);
+    let _ = std::fs::write(base.with_extension("out"), output);
+}
