@@ -38,6 +38,8 @@ pub mod present;
 pub mod hotkey;
 pub mod config_overlay;
 pub mod texwatch;
+mod texstream;
+mod slotrelease;
 pub mod backoff;
 pub mod pipejob;
 pub mod layout;
@@ -95,7 +97,7 @@ mod usage;
 mod dualsrc;
 mod valdump;
 mod clampreport;
-use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL, PLANES};
+use twin::{DepthTwin, PLANE_DEPTH, PLANE_STENCIL};
 pub(crate) mod listrec;
 mod sync;
 pub mod maporder;
@@ -362,6 +364,12 @@ pub struct VulkanBackend {
     /// lifetime of copies by their source memory, the spill to GTT (`srclife`).
     /// (Not `zero_buf`: that one is the null views' stand-in, which a shader may write; this one only fills read.)
     fill_zeros: Option<Buf>,
+    /// The texture whose description the provider gave last, and its console size
+    /// (`TextureInfo::tiled_bytes`): what `supersede_placed` needs of the texture `make_image`
+    /// just made, without asking the provider again.
+    pub(crate) last_described: Option<(u64, Option<u64>)>,
+    /// What is done per batch for the textures filled from title memory (texstream.rs).
+    pub(crate) stream: texstream::Stream,
     life: srclife::Life,
     /// Live: detile runs of textures split over several umem pieces (host visible, a ring).
     run_ring: Option<(Buf, arena::Ring)>,
@@ -911,6 +919,8 @@ impl VulkanBackend {
                 arena_past: Default::default(),
                 fill_ring: None,
                 fill_zeros: None,
+                last_described: None,
+                stream: texstream::Stream::at(texstream::env_level()),
                 life: Default::default(),
                 run_ring: None,
                 upload_ring: None,
@@ -1055,7 +1065,7 @@ impl VulkanBackend {
                 tex_keys: BTreeMap::new(),
                 fill_info: HashMap::new(),
                 refresh_at: 0,
-                texw: Default::default(),
+                texw: { let mut w = texwatch::TexWatch::default(); w.batched = texstream::env_level() >= 1; w },
                 tex_poll: crate::envc!("VKB_TEX_POLL").is_ok_and(|v| v == "1"),
                 setup: None,
                 setup_ops: 0,
@@ -1322,6 +1332,14 @@ impl VulkanBackend {
         self.setup_ops += 1;
         self.pf("rec: setup work (image init/upload/fills)", t0);
         Ok(())
+    }
+
+    /// `XUMA_LAT_CPU`: the thread's CPU time since `start` (`lat::cpu_start`) under label `k`
+    /// (a `cpu: ...` label: counted in its total, no own time).
+    pub fn pf_cpu(&self, k: &'static str, start: u64) {
+        if let Some(d) = crate::lat::cpu_since(start) {
+            self.pf_span_n(k, d, None, 1);
+        }
     }
 
     pub fn pf(&self, k: &'static str, t0: impl crate::tick::Stamp) {
@@ -2356,13 +2374,16 @@ impl Backend for VulkanBackend {
         // the last batch that may use them. Descriptors written earlier may still name the views,
         // but the title no longer reads a destroyed resource through them (as on D3D12).
         // `VKB_KEEP_DESTROYED=1`: keep them all, as before.
+        // What the object was, for the indexes below that only some kinds are in (an object
+        // without an image is taken as any kind).
+        let mut was_depth = true;
         if let Some(img) = self.images.remove(&id) {
             let mut views = self.take_views(img.image);
-            let indexed = self.attach_of.remove(&img.image);
-            let akeys: Vec<(ViewKey, u32)> = match indexed {
-                Some(k) => k,
-                _ => self.attach_cache.keys().filter(|k| k.0.image == img.image).copied().collect(),
-            };
+            // (Every attachment view is in `attach_of`, `attach_view`: an image without an entry has
+            // none. Until 2026-12-09 that case scanned every key of `attach_cache`, for each texture
+            // copy that went: copies have no attachment views, so it was the usual case.)
+            let akeys: Vec<(ViewKey, u32)> = self.attach_of.remove(&img.image).unwrap_or_default();
+            was_depth = img.depth;
             views.extend(akeys.iter().filter_map(|k| self.attach_cache.remove(k)));
             static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *KEEP.get_or_init(|| crate::envc!("VKB_KEEP_DESTROYED").is_ok_and(|v| v == "1")) {
@@ -2373,25 +2394,7 @@ impl Backend for VulkanBackend {
                 self.retire_image(img, views, "image destroyed or superseded while descriptors show it");
             }
         }
-        if self.texw.watched(id) {
-            self.texw.remove(id);
-            self.texw.publish();
-        }
-        self.tex_keys.remove(&id);
-        self.fill_info.remove(&id);
-        self.held_from.remove(&id);
-        self.lazy.remove(&id);
-        for p in PLANES {
-            if let Some(t) = self.twins.remove(&(id, p)) {
-                // The twin goes with its depth texture, once the GPU is past them.
-                let views = self.take_views(t.image);
-                self.retire_image(Img { image: t.image, mem: t.mem, desc: t.desc, fmt: t.fmt, bpp: 0, layers: 1, mips: 1, depth: false, base: 0, epoch: 0 }, views, "depth twin destroyed while descriptors show it");
-                self.inflight_temps.push((self.hold_serial(), vec![t.buf]));
-            }
-        }
-        self.twin_slots.retain(|_, v| v.0 != id);
-        self.texback_gone(id);
-        self.derived_texture_gone(id);
+        self.texture_state_gone(id, was_depth);
         // (Scanned only for an id it holds, `target_ids`; every insert goes through `target_at`.)
         if self.target_ids.remove(&id).is_some() {
             self.targets_at.retain(|_, v| *v != id);
@@ -2970,6 +2973,7 @@ impl Backend for VulkanBackend {
         let mut cbs = std::mem::take(&mut self.ended);
         let mut cuts = std::mem::take(&mut self.slot_cuts);
         self.scope_ops = 0;
+        self.stream_check_submit();
         // The setup work (image init, uploads, fills) goes first, in the same submission.
         let setup = self.take_setup();
         if let Some((first, _)) = &setup {

@@ -73,6 +73,11 @@ pub(crate) struct TexBack {
     /// Textures the list being recorded wrote (in first-use order).
     written: Vec<u64>,
     jobs: HashMap<u64, Job>,
+    /// Textures an unordered slot has shown (`slots`, `unordered`; `written` holds only such):
+    /// the ones `texback_gone` has anything to take out for. Superseded texture copies go by the
+    /// thousand while textures stream in and are in none of these maps (vk309: 633 us per
+    /// destroyed copy, part of it these scans).
+    shown: std::collections::HashSet<u64>,
     /// Write-backs recorded, and their texel bytes.
     pub(crate) made: (u64, u64),
     /// Synchronisation on CPU access (`sync_cpu_access`): requests, those that wrote a copy back,
@@ -127,6 +132,7 @@ impl VulkanBackend {
                 if !bits.contains(index) || self.texback.unordered.get(&index) != Some(&id) {
                     bits.insert(index);
                     self.texback.unordered.insert(index, id);
+                    self.texback.shown.insert(id);
                     self.texw.unordered_slot_shows(id);
                 }
             }
@@ -169,6 +175,11 @@ impl VulkanBackend {
 
     /// Texture `id` is destroyed: its job goes once the GPU is past it.
     pub(crate) fn texback_gone(&mut self, id: u64) {
+        if !self.texback.shown.remove(&id) {
+            // No unordered slot ever showed it: it is in no map but, possibly, the jobs.
+            self.texback_drop_job(id);
+            return;
+        }
         self.texback.slots.retain(|_, v| *v != id);
         if self.texback.unordered.values().any(|v| *v == id) {
             let gone: Vec<u32> = self.texback.unordered.iter().filter(|e| *e.1 == id).map(|e| *e.0).collect();

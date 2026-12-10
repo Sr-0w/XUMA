@@ -601,9 +601,10 @@ impl Live {
             if batch {
                 self.be.begin_aside_batch();
             }
-            let ts = crate::tick::Tick::now();
+            let (ts, c0) = (crate::tick::Tick::now(), crate::lat::cpu_start());
             self.slot_reads_fast_serial(slots, seq);
             self.be.pf("live:  slot reads: serial path (duplicates or small batches)", ts);
+            self.be.pf_cpu("cpu: live:  slot reads: serial path", c0);
             if batch {
                 self.be.flush_aside_batch();
             }

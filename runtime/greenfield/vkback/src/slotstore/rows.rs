@@ -459,6 +459,14 @@ impl Rows {
             return;
         }
         let at = u64::from(entry) * 2;
+        if umem::wring::on() {
+            let (g, k) = match op {
+                RowOp::Reset => (0, 0),
+                RowOp::Ready(g) => (g, 1),
+                RowOp::Generation(g) => (g, 2),
+            };
+            umem::wring::note(umem::wring::ROW, u64::from(entry), 0, u64::from(g), k);
+        }
         match op {
             RowOp::Reset => {
                 store.set_word(INFO, at, store.word(INFO, at) & ROW_GEN | ROW_CHANGED);

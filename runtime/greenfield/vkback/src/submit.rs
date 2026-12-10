@@ -86,6 +86,8 @@ impl VulkanBackend {
     /// `VKB_FILL_TAPE`, removed in the merge (rule 28; image-create ABBA: take_setup 15-16 against 423-460 ms).
     pub(crate) fn take_setup(&mut self) -> Option<(Vec<vk::CommandBuffer>, Vec<Buf>)> {
         self.flush_pending_img_barriers().ok()?;
+        // The guards of what was watched since the last submission, before its fills can run.
+        self.stream_arm();
         if self.setup.is_none() && self.setup_fills.is_empty() {
             return None;
         }

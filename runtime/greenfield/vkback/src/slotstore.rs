@@ -742,6 +742,9 @@ impl Store {
                 }
             }
         }
+        if umem::wring::on() {
+            umem::wring::note(umem::wring::SLOT_UPDATE, serial, updates.len() as u64, updates.iter().map(|u| u64::from(u.count)).sum(), self.copy_faults().0);
+        }
         let mut cbs = lock(&self.cbs);
         let cbs = &mut *cbs;
         // SAFETY: the pool and its command buffers are used under the lock only; the buffers the

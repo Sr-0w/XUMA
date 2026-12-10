@@ -805,7 +805,21 @@ impl VulkanBackend {
                 let local = |i: u32| req.memory_type_bits & (1 << i) != 0 && self.device_local(i);
                 let n = self.d.mem.memory_type_count;
                 let ty = (0..n).filter(|&i| local(i)).max_by_key(|&i| self.arena.free_where(None, |t| t == i)).or_else(|| self.d.find_mem(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL));
-                let piece = ty.and_then(|ty| self.arena_memory(ty, crate::arena::Class::Rt, req, "an RT heap block"));
+                // Within the card's limit first; at the limit with nothing to reclaim (inside an
+                // Execute shown copies cannot go: C11 L3), a memory type of the PC's heap the buffer
+                // allows (topology fallback, ARCHITECTURE.md 13.5; vk339: an RT heap block passed
+                // the card's limit under STRICT). Past a limit only when neither has room.
+                let other = (0..n).find(|&i| req.memory_type_bits & (1 << i) != 0 && !self.device_local(i));
+                let mut piece = ty.and_then(|ty| self.arena_memory_in(ty, crate::arena::Class::Rt, req, "an RT heap block", false));
+                if piece.is_none() {
+                    if let Some(o) = other {
+                        piece = self.arena_memory_in(o, crate::arena::Class::Rt, req, "an RT heap block (PC heap)", false);
+                        if piece.is_some() {
+                            self.pf_count("rt:  heap: a block placed in the PC's heap (the card at its limit) (count only)");
+                        }
+                    }
+                }
+                let piece = piece.or_else(|| ty.and_then(|ty| self.arena_memory(ty, crate::arena::Class::Rt, req, "an RT heap block")));
                 let Some((mem, off, piece)) = piece else {
                     unsafe { self.d.dev.destroy_buffer(buf, None) };
                     self.fail("C9: hardware RT heap: no arena piece for a block (its next allocation takes device memory of its own)", || format!("{block} B"));

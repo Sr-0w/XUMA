@@ -182,6 +182,8 @@ impl Memory {
                 if va_report { dci = dci.push_next(&mut vaf); }
                 instance.create_device(pdev, &dci, None)?
             };
+            // `XUMA_WRING`: the device's functions that write buffers or bind windows are noted.
+            let device = crate::wring::hook(device);
             let mut ext = os::create_ext_dev(&instance, &device);
 
             if !(sparse_ok && capture_replay) {

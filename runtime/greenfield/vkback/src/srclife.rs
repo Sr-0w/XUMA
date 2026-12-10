@@ -124,18 +124,9 @@ impl VulkanBackend {
             // addresses by the heap last written (one shader-visible view heap at a time: the assumption `hold_lower`
             // makes, audit A6, not proven).
             let heap = self.life.heap;
-            let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| self.slot_img.get(s as usize) == Some(&id)).collect();
-            for s in slots {
-                self.slot_set(s, None);
-                self.write_null_slot(s);
-                self.mt_why(s, umem::mattrack::Slot::Dropped as u8);
-                crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SourceGoneNulled, 1);
-                let at = self.slot_addr(heap, s);
-                // Rule 24: the words leave the slot cache when the retry comes (`take_retry_slots` uncaches them).
-                self.slot_retry.clock(self.frame_no);
-                self.slot_retry.failed(at);
-                self.life.slots_nulled += 1;
-            }
+            let released = self.slots_release(id, crate::slotrelease::Release::Later, heap, None);
+            crate::mattrack::texpresence::ev(crate::mattrack::texpresence::Ev::SourceGoneNulled, released as u64);
+            self.life.slots_nulled += released as u64;
         }
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);

@@ -218,6 +218,10 @@ impl Ctx {
                 self.null_slot(out, index);
             }
             Job::Buf(b) => {
+                // `XUMA_WRING`: a view a program can store through, by title address.
+                if b.kind == 1 && !b.cbv && umem::wring::on() {
+                    umem::wring::note(umem::wring::STORE_VIEW, b.addr, b.len, u64::from(b.index), 0);
+                }
                 // Pass B v2 step C: built on the card from one record, where the card can.
                 if self.buf_on_card(b, mem, notes) {
                     return Located::Yes;

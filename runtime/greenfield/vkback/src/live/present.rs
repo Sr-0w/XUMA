@@ -66,6 +66,12 @@ impl Live {
             for line in self.be.derived_lines() {
                 (self.log)(&line);
             }
+            if let Some(line) = self.be.stream_line() {
+                (self.log)(&format!("  {line}"));
+            }
+            if let Some(line) = self.be.stream_census_line() {
+                (self.log)(&format!("  texture stream census: {line}"));
+            }
         }
         // The usage history folded, then card-side copies (derived/card.rs).
         let mut card = self.be.card_present(self.stats.presents);

@@ -216,6 +216,8 @@ XUMA_PRESENT_DEPTH     tune   frames a present may run ahead (boxon-gpu-vk queue
 XUMA_SHADER_INFO       debug  shader statistics of the driver (dev.rs)
 XUMA_SHTEST_KEEP       test   keeps the shader test files (shtest.rs)
 XUMA_SHTEST_NAN_PRESERVE test 1 = the shader tests preserve NaNs (shtest.rs)
+XUMA_LAT_CPU           debug  1 = with VKB_LAT, the renderer thread's CPU time over a few coarse labels as `cpu:` labels (vkback lat.rs)
+XUMA_TEXSTREAM         ab     0 = the per-texture path (default 1 since 2026-12-10: per-batch registration, guards and first fills; vkback texstream.rs, docs/xuma/streaming.md); for the picture A/B, then removed
 XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)
 XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk descriptor/placedcallers.rs): pass B item 3
@@ -223,5 +225,6 @@ XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk desc
 VKB_SLOT_EXPAND        ab     1 = the records of view-table entries are expanded on the card from the entries' rows (vkback expand.rs, slotstore/rows.rs): off until the game A/B decides; then the default, and the per-slot path of those records goes
 VKB_EXPAND_CHECK       debug  N = with VKB_SLOT_EXPAND, one expansion in N is compared on the card with the renderer's own bytes (rule 32; vkback expand.rs): for STRICT validation runs
 VKB_SLOT_PROF          debug  1 = GPU time of the slot update's passes, by timestamps that serialise them (vkback slotstore.rs): never for measurement runs
+XUMA_WRING             debug  <file> = the ring of what our side does to title memory through the device (buffer copies, fills, query results, sparse binds of the windows; views a program can store through, rows, slot updates), written to the file at a crash, with a note per register in the crash report (umem wring.rs): the crashes of vk310-vk342
 VKB_EXPAND_BUFFERS     debug  0 = with VKB_SLOT_EXPAND, buffer views named whole stay on the renderer's job, not built on the card (vkback expand.rs `xp_setup`): bisection of the vk331-vk338 crashes; to be removed when they are explained
 VKB_SLOT_BLOCKS        debug  1 = without VKB_SLOT_EXPAND, slot update copies carry their 32-byte block whole, as before the word masks (vkback slotstore.rs): bisection of the vk310-vk315 crashes; removed when it is answered

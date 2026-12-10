@@ -794,7 +794,8 @@ fn with<R>(f: impl FnOnce(&mut Registry, &mut Ledger) -> R) -> R {
 /// The registry and the ledger, with the caller's own lock taken between the two (module note:
 /// umem's state lock, for a question that needs the mapping book as well).
 pub(crate) fn with_between<G, R>(between: impl FnOnce() -> G, f: impl FnOnce(&mut Registry, &mut Ledger, &G) -> R) -> R {
-    let mut g = GLOBAL.lock().unwrap_or_else(|p| p.into_inner());
+    // (Timed when waited for, as the ledger's lock is: `lockwait`.)
+    let mut g = crate::lockwait::lock(&GLOBAL).unwrap_or_else(|p| p.into_inner());
     let g = g.get_or_insert_with(|| Global { registry: Registry::new(), watching: false });
     let between = between();
     let mut ledger = ledger::lock();
@@ -815,6 +816,18 @@ pub fn register(kind: Kind, ranges: &[(u64, u64)]) -> DerivedId {
 /// See [`Registry::register_over_holes`].
 pub fn register_over_holes(kind: Kind, ranges: &[(u64, u64)]) -> DerivedId {
     with(|r, l| r.register_over_holes(l, kind, ranges))
+}
+
+/// The owner, at event `position` of the title's stream ([`Registry::advance`]), registers the
+/// objects of `what` (kind, the one range each is made from, over holes or not), in order: one
+/// round of the registry's and the ledger's locks for all of them. Textures come by the
+/// thousand while the title streams (vk309: two lock rounds per texture, 46 us each, 7.5 s of a
+/// 111 s scene on the renderer thread).
+pub fn register_at(position: u64, what: &[(Kind, (u64, u64), bool)]) -> Vec<DerivedId> {
+    with(|r, l| {
+        r.advance(l, position);
+        what.iter().map(|&(kind, range, holes)| r.register_with(l, kind, &[range], holes)).collect()
+    })
 }
 
 /// See [`Registry::pending_over`].
@@ -848,6 +861,19 @@ pub fn wrote(addr: u64, len: u64) {
 pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by: Writer) {
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         with(|r, l| r.wrote_at(l, addr, len, stream, except, by));
+    }
+}
+
+/// [`wrote_at`] for every range of `ranges`, in order, in one round of the locks (the guards'
+/// notes of one event: vk314, 370 us an event with a round per range).
+pub fn wrote_all_at(ranges: &[(u64, u64)], stream: u64, by: Writer) {
+    if ACTIVE.load(std::sync::atomic::Ordering::Acquire) && !ranges.is_empty() {
+        with(|r, l| {
+            r.drain(l);
+            for &(addr, len) in ranges {
+                r.wrote_by(l, addr, len, stream, None, by, true);
+            }
+        });
     }
 }
 

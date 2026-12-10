@@ -34,6 +34,7 @@ mod mapping;
 mod publish;
 pub use publish::observe_publications;
 pub mod loud;
+pub mod wring;
 pub mod osfault;
 
 /// Threads of the runtime's own that the renderer waits on (the renderer itself, its decoder, its
@@ -933,6 +934,7 @@ impl Memory {
         let old = self.device_bias.swap(bias, std::sync::atomic::Ordering::Relaxed);
         if old != 0 && old != bias { return Err(Error::Setup("sparse windows got inconsistent device biases".into())); }
         let w = Window { buffer, da };
+        crate::wring::window(buffer, idx << WIN_SHIFT);
         st.windows.insert(idx, w);
         eprintln!("umem: window {idx:#x} at {da:#x}");
         // The title windows all at once, first (they are one flat device range: `title_window`).
