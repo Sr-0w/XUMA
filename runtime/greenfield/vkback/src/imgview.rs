@@ -91,6 +91,29 @@ pub(crate) fn next_epoch() -> u64 {
     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The texture view translations kept (`VulkanBackend::tex_entry_cache`): by view-table entry,
+/// per kind (index 0 SRV, 1 UAV), and `placed`: a placed view's, by texture, kind (SRV: true) and
+/// view words, the views that have no table entry (vk385: 10 us a placed texture slot, its
+/// translation redone at each write, against 1.5 us for a table entry's).
+#[derive(Default)]
+pub(crate) struct TexCaches {
+    entry: [Vec<Option<TexEntryHit>>; 2],
+    pub(crate) placed: std::collections::HashMap<(u64, bool, [u32; 10]), TexEntryHit>,
+}
+
+impl std::ops::Index<usize> for TexCaches {
+    type Output = Vec<Option<TexEntryHit>>;
+    fn index(&self, i: usize) -> &Self::Output {
+        &self.entry[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for TexCaches {
+    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
+        &mut self.entry[i]
+    }
+}
+
 /// A texture view's translation, kept by view-table entry (`VulkanBackend::tex_entry_cache`): the
 /// title makes a view once and copies its record into each draw's table range, so the same entry
 /// and generation are written to many slots a frame. Valid while the entry's generation and the

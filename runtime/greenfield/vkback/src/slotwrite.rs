@@ -904,7 +904,7 @@ impl VulkanBackend {
         // `entry` (u32::MAX, _): a placed view, its translation kept by its words.
         let placed = entry.is_some_and(|(e, _)| e == u32::MAX);
         let cached = if placed {
-            self.tex_placed_cache.get(&(resource, srv, *desc))
+            self.tex_entry_cache.placed.get(&(resource, srv, *desc))
         } else if let Some((e, generation)) = entry {
             self.tex_entry_cache[usize::from(!srv)].get(e as usize).and_then(Option::as_ref).filter(|h| h.generation == generation)
         } else {
@@ -950,10 +950,10 @@ impl VulkanBackend {
         if placed {
             // Bounded: a texture's views are few; a full map is dropped (it refills at the
             // next writes).
-            if self.tex_placed_cache.len() >= 1 << 16 {
-                self.tex_placed_cache.clear();
+            if self.tex_entry_cache.placed.len() >= 1 << 16 {
+                self.tex_entry_cache.placed.clear();
             }
-            self.tex_placed_cache.insert((resource, srv, *desc), crate::imgview::TexEntryHit { generation: 0, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
+            self.tex_entry_cache.placed.insert((resource, srv, *desc), crate::imgview::TexEntryHit { generation: 0, resource, epoch: img.epoch, image: img.image, binding, blob, min_lod });
         } else if let Some((e, generation)) = entry {
             let cache = &mut self.tex_entry_cache[usize::from(!srv)];
             if cache.len() <= e as usize {
