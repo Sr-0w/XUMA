@@ -1092,7 +1092,13 @@ pub(crate) fn c0_check() {
     // xmem keeps no view table of its own any more (its views are the ledger's extents): the
     // ledger's own invariants, extents included, are what is left to check here.
     let _physical = physical();
-    {
+    // The whole ledger's own invariants: a walk of every page under the ledger's lock and the
+    // title's mapping lock, which the renderer and every title mapping call wait for. Every 5 s
+    // it stopped the renderer for 160-200 ms (vk364: a long frame every 5.2 s at the boat, in
+    // whatever the renderer was doing). It checks the ledger's code, not the run's state, so it
+    // runs under STRICT (where runs validate) and not in play; the window check below (umem's
+    // books and the OS against the ledger, a window a time) stays in every run.
+    if crate::loud::strict() {
         let l = umem::ledger::lock();
         if let Err(e) = l.check().and_then(|_| l.check_extents_cover()) {
             umem::loud::invariant("C0: the page ledger's own invariants are broken", || e);

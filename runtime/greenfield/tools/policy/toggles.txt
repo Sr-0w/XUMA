@@ -222,3 +222,5 @@ XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)
 XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk descriptor/placedcallers.rs): pass B item 3
 XUMA_CLAMP_BUFFER_REACH  ab     1 = buffer stores since the shared clamp prologue split it again (the rule before 2026-12-10; vkback sync.rs pro_stores_may_reach)
+XUMA_RUN_KIND          option   the run's kind shown on the mini HUD (PERF TEST, DISCOVERY...; run.sh sets PERF TEST; STRICT shows by itself; vkback present/menu.rs)
+XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)

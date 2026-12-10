@@ -9,6 +9,9 @@
 S=${XUMA_RUNS_DIR:?set XUMA_RUNS_DIR}; T=${XUMA_TITLE_EXE:?set XUMA_TITLE_EXE}; HERE=$(cd "$(dirname "$0")" && pwd)
 D=$S/$1; SECS=${2:-1200}; mkdir -p $D; rm -f $D/*
 export BOXON_FULLSCREEN=${BOXON_FULLSCREEN:-1}
+# The run's kind on the mini HUD (vkback present/menu.rs `run_label`): PERF TEST unless told
+# (DISCOVERY...); STRICT shows by itself. XUMA_AB="<what is tested> WITH|WITHOUT" marks an A/B arm.
+export XUMA_RUN_KIND=${XUMA_RUN_KIND:-PERF TEST}
 taskkill //F //IM RTSS.exe >/dev/null 2>&1; taskkill //F //IM MSIAfterburner.exe >/dev/null 2>&1; taskkill //F //IM RTSSHooksLoader64.exe >/dev/null 2>&1
 if [ -n "$RGD" ]; then
   RT=${XUMA_RDTS:?set XUMA_RDTS (Radeon Developer Tool Suite folder)}
