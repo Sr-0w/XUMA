@@ -122,13 +122,28 @@ pub struct TextureInfo {
 
 /// Resource flags the GPU writes through: render target, depth stencil, unordered access.
 
+/// The swizzle mode of a texture: its layout's, or for an unknown layout (0) the console driver's
+/// choice, measured on the console's own driver (null-GPU device, the descriptor's mode field):
+/// depth `SW_64KB_Z_X`; render target (with or without unordered access) `SW_64KB_R_X`; unordered
+/// access alone `SW_4KB_S_X` up to 64 KiB of mip 0, else `SW_64KB_R_X`; any other 2D texture,
+/// block-compressed included, `SW_4KB_S`; 1D linear.
 fn swizzle_of(desc: &ResourceDesc) -> Option<Swizzle> {
     const RENDER_TARGET: u32 = 1;
     const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
     Some(match desc.layout {
         0 if desc.dimension == 2 => Swizzle::LINEAR,
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
+        0 if desc.flags & UNORDERED != 0 => {
+            let f = crate::tiling::format(desc.format).unwrap_or(crate::tiling::Format { bytes: 4, block: 1, stencil: false });
+            let bytes = desc.width.div_ceil(u64::from(f.block)) * u64::from(desc.height.div_ceil(f.block)) * u64::from(f.bytes);
+            if bytes <= 1 << 16 {
+                Swizzle::SW_4KB_S_X
+            } else {
+                Swizzle::SW_64KB_R_X
+            }
+        }
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
@@ -608,6 +623,23 @@ mod tests {
         for d in [ResourceDesc { mips: 2, ..desc }, ResourceDesc { depth_or_array: 6, ..desc }] {
             let t = TextureInfo::build(TexKey::Object(1), d, Some(0x10000), None, 0).unwrap();
             assert!(matches!(t.source, Source::TitleMemory { .. }), "{:?}", t.source);
+        }
+    }
+
+    /// An unknown layout takes the console driver's mode (measured): plain and block-compressed
+    /// textures 4 KiB S, render targets 64 KiB R_X, depth 64 KiB Z_X, unordered access 4 KiB S_X up
+    /// to 64 KiB of mip 0, else 64 KiB R_X.
+    #[test]
+    fn unknown_layouts_take_the_console_drivers_mode() {
+        let mk = |width: u64, height: u32, format: u32, flags: u32| ResourceDesc { dimension: 3, alignment: 0, width, height, depth_or_array: 1, mips: 0, format, samples: 1, quality: 0, layout: 0, flags };
+        // (width, height, DXGI format, flags, mode)
+        for (w, h, f, fl, mode) in [
+            (256, 256, 28, 0, 5), (2048, 2048, 71, 0, 5), (1024, 1024, 98, 0, 5), (4, 4, 71, 0, 5),
+            (512, 512, 28, 1, 27), (1, 1, 61, 1, 27), (64, 64, 28, 5, 27), (1024, 1024, 40, 2, 24),
+            (256, 256, 61, 4, 21), (512, 512, 61, 4, 27), (128, 128, 49, 4, 21), (256, 256, 49, 4, 27),
+            (100, 60, 10, 4, 21), (128, 128, 10, 4, 27), (64, 64, 2, 4, 21), (128, 128, 2, 4, 27), (1920, 1080, 28, 4, 27),
+        ] {
+            assert_eq!(swizzle_of(&mk(w, h, f, fl)), Some(Swizzle(mode)), "{w}x{h} format {f} flags {fl}");
         }
     }
 
