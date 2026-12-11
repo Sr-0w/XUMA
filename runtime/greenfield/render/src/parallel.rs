@@ -83,6 +83,9 @@ pub struct ListJob {
     tables: *const (dyn Catalog + 'static),
     /// Each list with the range of its calls to build (a part when the list was cut at a value wait).
     lists: Vec<(u64, *const ListRec, std::ops::Range<usize>)>,
+    /// The position of the title's stream each list was sent at (its Execute): the in-flight
+    /// book checks the pages a list names against what the title did since (umem inflight.rs).
+    sent: Vec<u64>,
     tapes: Vec<Mutex<Option<Tape>>>,
     /// The timeline value the submission will signal.
     pub value: u64,
@@ -100,7 +103,7 @@ impl ListJob {
     /// # Safety
     /// `tables` and every list must stay alive and unchanged until the round that runs this job
     /// has returned.
-    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, rt: Option<crate::rt::RtCtx>, crumbs: Option<crate::crumbs::Crumbs>, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec, std::ops::Range<usize>)>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
+    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, rt: Option<crate::rt::RtCtx>, crumbs: Option<crate::crumbs::Crumbs>, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec, std::ops::Range<usize>)>, sent: Vec<u64>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
         // SAFETY: the lifetime is erased; the caller keeps the borrow alive for the round.
         let tables: *const (dyn Catalog + 'static) = unsafe { std::mem::transmute::<*const dyn Catalog, *const (dyn Catalog + 'static)>(tables as *const dyn Catalog) };
         ListJob {
@@ -111,6 +114,7 @@ impl ListJob {
             bindings,
             tables,
             lists: lists.into_iter().map(|(id, l, r)| (id, l as *const ListRec, r)).collect(),
+            sent,
             tapes: tapes.into_iter().map(|t| Mutex::new(Some(t))).collect(),
             value,
             done,
@@ -138,6 +142,8 @@ impl Job for ListJob {
         // SAFETY: alive for the round (`ListJob::new`).
         let (tables, (id, list)) = unsafe { (&*self.tables, (self.lists[i].0, &*self.lists[i].1)) };
         let range = self.lists[i].2.clone();
+        // What this thread locates in title memory from here on is this list's.
+        umem::inflight::recording(self.sent.get(i).copied().unwrap_or(u64::MAX));
         let tape = self.tapes[i].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let initial = list.calls.first().filter(|c| c.entry == Entry::ListReset as u16).map_or(0, |c| frame::rd::u64_at(list.args(c), 8));
         let mut undecoded = 0;

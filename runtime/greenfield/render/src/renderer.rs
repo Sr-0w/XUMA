@@ -31,7 +31,6 @@ mod copies;
 mod hold;
 mod placed;
 mod targets;
-use hold::{Held, WaitCensus};
 use crate::gpu::Gpu;
 use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
 use crate::images::Images;
@@ -192,15 +191,8 @@ pub struct Renderer {
     copies: umem::regbatch::Batch<u64>,
     /// Images to fill again (their title memory changed) before the next lists.
     refill: Vec<u64>,
-    /// Value waits at their Execute (diagnostic, wait census): met by a write earlier in the same
-    /// submission, by a GPU write of an earlier one, by title memory now; not met; and the first
-    /// unmet ones (queue, address, op, value, memory).
-    waits: WaitCensus,
-    /// Per queue: what is held behind a wait not met yet, in order, and the Execute count when
-    /// it started holding.
-    held: Vec<(u64, std::collections::VecDeque<Held>, u64)>,
-    /// Each fence's value reached by the work placed so far (its start, Signals placed, CPU signals).
-    fences: HashMap<u64, u64>,
+    /// The title's queues in order: what waits behind value and fence waits (renderer/hold.rs).
+    sched: hold::Sched,
     /// Render targets not made, by reason: count, first (resource, description).
     targets_missing: HashMap<&'static str, (u64, String)>,
     /// Frame dumps (`XUMA_DUMP_DIR`, dump.rs).
@@ -353,9 +345,7 @@ impl Renderer {
             derived_of: FxMap::default(),
             copies: umem::regbatch::Batch::new(),
             refill: Vec::new(),
-            waits: WaitCensus::default(),
-            held: Vec::new(),
-            fences: HashMap::new(),
+            sched: hold::Sched::default(),
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
@@ -420,9 +410,7 @@ impl Renderer {
                     .collect();
                 umem::derived::wrote_all_at(&r, seq, umem::derived::Writer::TitlePage);
                 self.counts.written += r.len() as u64;
-                if !self.held.is_empty() {
-                    self.release();
-                }
+                self.poll_held();
             }
         }
     }
@@ -460,7 +448,7 @@ impl Renderer {
                 self.t.signatures.insert(made, crate::front::Signature::parse(stride, args.unwrap_or(&[]), n));
             }
             Create::Fence { initial, .. } => {
-                self.fences.insert(made, initial);
+                self.sched.fence_made(made, initial);
             }
             Create::Heap { .. } => {
                 if let Some(a) = first {
@@ -649,38 +637,17 @@ impl Renderer {
         }
         match rec.call {
             // A queue's operations keep their place behind its held work.
-            Call::Signal { fence, value } => {
-                if self.queue_held(this) {
-                    self.hold(this, Held::Signal { fence, value });
-                } else {
-                    self.signal(fence, value);
-                    self.release();
-                }
-            }
+            Call::Signal { fence, value } => self.scheduled(|s, r| s.signal(r, this, fence, value)),
             Call::ViewPlaced { w0, w1 } => {
                 let t0 = std::time::Instant::now();
                 self.placed_view(w0, w1);
                 self.counts.placed_us += t0.elapsed().as_micros() as u64;
             }
-            Call::Present { resources, .. } => {
-                if self.queue_held(this) {
-                    self.hold(this, Held::Present { resources });
-                } else {
-                    self.present(&resources);
-                }
-            }
+            Call::Present { resources, .. } => self.scheduled(|s, r| s.present(r, this, resources)),
             // A GPU wait for a fence: met by a Signal already placed (or the fence's start or a
             // CPU signal), else the queue holds until it is.
-            Call::Wait { fence, value } => {
-                if self.queue_held(this) || !self.fences.get(&fence).is_some_and(|&r| r >= value) {
-                    self.hold(this, Held::Wait { fence, value });
-                }
-            }
-            Call::FenceSignal { value } => {
-                let r = self.fences.entry(this).or_insert(0);
-                *r = (*r).max(value);
-                self.release();
-            }
+            Call::Wait { fence, value } => self.scheduled(|s, r| s.wait(r, this, fence, value)),
+            Call::FenceSignal { value } => self.scheduled(|s, r| s.fence_signal(r, this, value)),
             // Covered elsewhere: a view's descriptor comes from its view-table event, not from the
             // call that made it; a pipeline builder names a pipeline the creation already gave.
             Call::CreateCbv { .. }
@@ -854,7 +821,7 @@ impl Renderer {
 
     /// Plans the RT builds and copies of the list at position `pos` (front thread, list order:
     /// the identity map moves as the title's calls do).
-    fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec, range: std::ops::Range<usize>) {
+    fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec, range: std::ops::Range<usize>, sent: u64) {
         let Some(rt) = self.rt.as_mut() else { return };
         let bias = self.g.mem.device_bias();
         let mut ordinal = 0u32;
@@ -875,7 +842,7 @@ impl Renderer {
             let rec = match decode::decode_call(c.entry, list_id, list.args(c)) {
                 Ok(r) => match r.call {
                     Call::HwRtBuild(bytes) => match frame::hwrt::parse_builds(bytes) {
-                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, guard),
+                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, sent, guard),
                         Err(e) => {
                             rt.stats.builds_failed += 1;
                             rt.first_error.get_or_insert(format!("build record: {e}"));
@@ -899,9 +866,11 @@ impl Renderer {
 
 
     /// Builds and submits `parts` (list, recording, calls) as one submission.
-    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)]) {
+    /// Submits `parts` (list, recording, calls) in order as one submission; `sent[i]`: the
+    /// position of the title's stream part `i` was sent at (its Execute).
+    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
         let t0 = std::time::Instant::now();
-        self.submit_parts_inner(parts);
+        self.submit_parts_inner(parts, sent);
         self.counts.submit_us += t0.elapsed().as_micros() as u64;
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
@@ -909,7 +878,7 @@ impl Renderer {
         self.counts.gpu_behind_max = self.counts.gpu_behind_max.max(self.counts.gpu_behind_last);
     }
 
-    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)]) {
+    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
         let t_setup = std::time::Instant::now();
         self.take_made();
         let value = self.serial + 1;
@@ -929,7 +898,7 @@ impl Renderer {
             if self.dumper.as_ref().is_some_and(|d| d.due()) {
                 self.trace_draws(*l, r);
             }
-            self.plan_rt(pos as u32, *l, r, range.clone());
+            self.plan_rt(pos as u32, *l, r, range.clone(), sent.get(pos).copied().unwrap_or(u64::MAX));
         }
         let recs: Vec<&crate::stream::ListRec> = parts.iter().map(|p| p.1).collect();
         self.wait_pipelines(&recs);
@@ -1004,7 +973,7 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
-        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, tapes, value, done) });
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) });
         self.counts.setup_us += t_setup.elapsed().as_micros() as u64;
         let t_rec = std::time::Instant::now();
         let built = match self.workers.run(job, n, &mut self.front_worker) {
@@ -1063,24 +1032,6 @@ impl Renderer {
         let t_q = std::time::Instant::now();
         self.submit(setup, cbs, value, summary);
         self.counts.queue_us += t_q.elapsed().as_micros() as u64;
-        // The label writes these parts carry ran before anything submitted later (one queue).
-        let serial = value;
-        for (id, r, range) in parts {
-            for c in &r.calls[range.clone()] {
-                if c.entry != Entry::Write32 as u16 && c.entry != Entry::Write64 as u16 {
-                    continue;
-                }
-                match decode::decode_call(c.entry, *id, r.args(c)).map(|d| d.call) {
-                    Ok(Call::Write32 { address, value, b: 0, .. }) => {
-                        self.waits.labels.wrote(address, u64::from(value), serial);
-                    }
-                    Ok(Call::Write64 { address, value, b: 0, .. }) => {
-                        self.waits.labels.wrote(address, value, serial);
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
 
     /// The device was lost: said once, with the GPU's own fault report and what the submissions in
@@ -1144,6 +1095,10 @@ impl Renderer {
             cbs.extend_from_slice(&lists);
             let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&sig).push_next(&mut tsi);
             let r = self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null());
+            // C0's in-flight book: the title pages the lists named go with this submission
+            // until the timeline passed `value` (and are checked against what the title did
+            // since it sent them: umem inflight.rs).
+            umem::inflight::seal(value);
             if r == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.lost("submit");
             }
@@ -1354,8 +1309,10 @@ impl Renderer {
             ("ops_unknown_buffer", l.unknown_buffer),
             ("list_calls_pending", l.other_pending),
             ("label_stamps_pending", l.label_stamps_pending),
-            ("value_waits_unreadable", self.waits.unreadable),
-            ("value_waits_given_up", self.waits.given_up),
+            ("value_waits_unreadable", self.sched.census.unreadable),
+            ("value_waits_given_up", self.sched.census.given_up),
+            // C0: pages of sent work the title changed before the work was recorded (rule 32).
+            ("pages_changed_under_sent_work", umem::inflight::stats().changed),
             ("indirect_refused", l.indirect_refused),
             ("indirect_failed", l.indirect_failed),
             ("rt_builds_pending", l.rt_builds_pending),
@@ -1390,6 +1347,9 @@ impl Catalog for Tables {
     }
     fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
         let l = self.mem.locate_span(address as usize, len)?;
+        // C0's in-flight book: the title pages the list being recorded on this thread names
+        // (its buffers, labels, copies, timestamps), with the position its Execute was sent at.
+        umem::inflight::note_here(address, len.max(1));
         Some((l.buffer, l.offset))
     }
     fn push_ctx(&self) -> PushCtx {

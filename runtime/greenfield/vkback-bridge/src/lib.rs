@@ -916,6 +916,13 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
                         f.ready.push((tag, address + i * stride));
                     }
                 }
+                // C0's in-flight book follows the timeline before a fence is answered: when the
+                // title sees its fence, the work behind it is no longer "submitted, not
+                // completed" (the title may free its memory at once; the renderer's own
+                // retirement comes at its next submission).
+                if f.signals.front().is_some_and(|s| s.0 <= done) && done != u64::MAX {
+                    umem::inflight::retire(done);
+                }
                 while f.signals.front().is_some_and(|s| s.0 <= done) {
                     let (_, fence, value) = f.signals.pop_front().unwrap();
                     REACHED.fetch_add(1, Relaxed);

@@ -68,7 +68,7 @@ fn main() {
     rt.round(&g, 1, 0);
     let start = rt.start(&g).expect("first start").expect("empty top level");
     let mut noguard = |_: &[(u64, u64)]| {};
-    let rec = rt.plan_build(&g, &[bottom, unused, top], 0, 1, &mut noguard);
+    let rec = rt.plan_build(&g, &[bottom, unused, top], 0, 1, u64::MAX, &mut noguard);
     println!("planned: {} builds, table {:?}, postbuild {:?}, inputs {:?}; stats {:?}", rec.builds.len(), rec.table, rec.postbuild, rec.inputs.map(|i| (i.1, i.2)), rt.stats);
     let entry = rec.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("a top-level entry");
     let ctx = rt.ctx();
@@ -121,7 +121,7 @@ fn main() {
     // SAFETY: the instance buffer's first record is not read by work in flight (round 1 done).
     unsafe { inst.write(64, &d2) };
     let top2 = Build { dest: 0x7_0040_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 64, told: 4096, ..Default::default() };
-    let rec2 = rt.plan_build(&g, &[top2], 0, 2, &mut noguard);
+    let rec2 = rt.plan_build(&g, &[top2], 0, 2, u64::MAX, &mut noguard);
     let entry2 = rec2.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the second top level");
     // SAFETY: as round 1.
     unsafe {
@@ -175,7 +175,7 @@ fn main() {
         // SAFETY: the third record of the instance buffer, read by nothing in flight.
         unsafe { inst.write(128, &d3) };
         let top3 = Build { dest: 0x7_0060_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 128, told: 4096, ..Default::default() };
-        let rec3 = rt.plan_build(&g, &[top3], 0, 3, &mut noguard);
+        let rec3 = rt.plan_build(&g, &[top3], 0, 3, u64::MAX, &mut noguard);
         let entry3 = rec3.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the third top level");
         // SAFETY: as round 1.
         unsafe {

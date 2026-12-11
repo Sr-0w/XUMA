@@ -746,7 +746,7 @@ impl Rt {
     /// levels before them). The call's inputs table is reserved first for every build it may
     /// need; each build is then prepared whole and only then named and published; one that
     /// cannot be made is taken out and its address names nothing.
-    pub fn plan_build(&mut self, g: &Gpu, builds: &[Build], bias: u64, position: u64, guard: &mut dyn FnMut(&[(u64, u64)])) -> RtRecord {
+    pub fn plan_build(&mut self, g: &Gpu, builds: &[Build], bias: u64, position: u64, sent: u64, guard: &mut dyn FnMut(&[(u64, u64)])) -> RtRecord {
         let mut call = Call { jobs: Vec::new(), rec: RtRecord::default() };
         for b in builds {
             answers(b, &mut call.rec.postbuild);
@@ -794,6 +794,18 @@ impl Rt {
                     self.refuse(|| format!("build at {:#x}: {e}", b.dest));
                 }
             }
+        }
+        // C0's in-flight book: the title memory the builds read (vertices, indices, transforms,
+        // boxes, instances), with the position their Execute was sent at. By the bytes each
+        // job reads for certain (16-bit indices: the least an index job reads).
+        for j in &call.jobs {
+            let bytes = match j.mode {
+                mode::POSITIONS | mode::QUANT24 | mode::AABBS => u64::from(j.count) * u64::from(j.limit),
+                mode::TRANSFORM => 48,
+                mode::INSTANCES => u64::from(j.count) * 64,
+                _ => u64::from(j.count) * 6,
+            };
+            umem::inflight::note_at(j.src.wrapping_sub(bias), bytes.max(1), sent);
         }
         if let (Some((i, o)), false) = (jobs_at, call.jobs.is_empty()) {
             let mut first = 0u32;
