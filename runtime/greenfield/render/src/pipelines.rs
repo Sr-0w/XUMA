@@ -117,24 +117,9 @@ impl Pipelines {
         if t.stage != vk::ShaderStageFlags::COMPUTE {
             return Err(format!("a compute pipeline from a {:?} stage", t.stage));
         }
-        let push = PushProgram::compile(&[StageInterface { push_base: t.push_base, roots: &t.roots, user_words: &t.user_words, user_dwords: t.user_dwords }])?;
         let layout = self.layout(dev, &t.static_samplers)?;
-        // SAFETY: object creation on a live device; the module is destroyed once the pipeline is made.
-        unsafe {
-            let module = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&t.spirv), None).map_err(|e| format!("shader module: {e}"))?;
-            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(t.wave.unwrap_or(0));
-            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            if t.wave.is_some() {
-                stage = stage.push_next(&mut size);
-            }
-            let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout);
-            let r = dev.create_compute_pipelines(self.cache, &[ci], None);
-            dev.destroy_shader_module(module, None);
-            let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false })
-        }
+        build_compute(dev, self.cache, layout, t)
     }
-
     /// Destroys every layout and sampler made (no pipeline may be used any more).
     pub fn destroy(&mut self, dev: &ash::Device) {
         // SAFETY: the caller's contract.
@@ -147,4 +132,27 @@ impl Pipelines {
             dev.destroy_pipeline_cache(self.cache, None);
         }
     }
+}
+
+/// A compute pipeline built with `layout` (any thread; `Pipelines::layout` made the layout).
+pub fn build_compute(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, t: &Translation) -> Result<PipelineEntry, String> {
+    if t.stage != vk::ShaderStageFlags::COMPUTE {
+        return Err(format!("a compute pipeline from a {:?} stage", t.stage));
+    }
+    let push = PushProgram::compile(&[StageInterface { push_base: t.push_base, roots: &t.roots, user_words: &t.user_words, user_dwords: t.user_dwords }])?;
+
+        // SAFETY: object creation on a live device; the module is destroyed once the pipeline is made.
+        unsafe {
+            let module = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&t.spirv), None).map_err(|e| format!("shader module: {e}"))?;
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(t.wave.unwrap_or(0));
+            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            if t.wave.is_some() {
+                stage = stage.push_next(&mut size);
+            }
+            let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout);
+            let r = dev.create_compute_pipelines(cache, &[ci], None);
+            dev.destroy_shader_module(module, None);
+            let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false })
+        }
 }

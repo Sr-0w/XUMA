@@ -176,9 +176,12 @@ impl DescriptorWriter for EntryWriter<'_> {
             }
             ViewRef::Entry(View::Shader { resource, desc }) => self.texture(slot, true, *resource, desc.as_ref()),
             ViewRef::Entry(View::Unordered { resource, desc, .. }) => self.texture(slot, false, *resource, desc.as_ref()),
+            // Samplers live in the sampler heap (the renderer keeps it in step with the title's);
+            // an entry's own slot reads null.
             ViewRef::Entry(View::Sampler(_) | View::ConsoleSampler(_)) => {
+                self.heap.null_view(slot);
                 self.stats.samplers_pending += 1;
-                false
+                true
             }
             // Textures: the image step.
             _ => {

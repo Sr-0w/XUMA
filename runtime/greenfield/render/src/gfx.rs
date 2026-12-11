@@ -218,12 +218,29 @@ pub fn vertex_input(g: &GraphicsState, sig: &[(String, u32, u32, u32)]) -> (Vec<
 impl Pipelines {
     /// A graphics pipeline from its stages (vertex or mesh/task, pixel, ...) and the title's state.
     pub fn graphics(&mut self, dev: &ash::Device, stages: &[&Translation], g: &GraphicsState) -> Result<PipelineEntry, String> {
+        let layout = self.layout_for(dev, stages)?;
+        build_graphics(dev, self.cache, layout, stages, g)
+    }
+
+    /// The pipeline layout of `stages` (made once per distinct set of static samplers): one set 2
+    /// for all stages, the first stage that declares static samplers gives them (the translator
+    /// gives every stage of a pipeline the same root signature's samplers).
+    pub fn layout_for(&mut self, dev: &ash::Device, stages: &[&Translation]) -> Result<vk::PipelineLayout, String> {
+        let statics = stages.iter().find(|t| t.static_samplers.iter().any(Option::is_some)).map_or([None; crate::pipelines::STATIC_SAMPLERS], |t| t.static_samplers);
+        self.layout(dev, &statics)
+    }
+
+    /// The pipeline cache (Vulkan synchronises it: builds on any thread share it).
+    pub fn cache(&self) -> vk::PipelineCache {
+        self.cache
+    }
+}
+
+/// A graphics pipeline built with `layout` (any thread; `Pipelines::layout_for` made the layout).
+pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, stages: &[&Translation], g: &GraphicsState) -> Result<PipelineEntry, String> {
+    {
         let ifaces: Vec<StageInterface<'_>> = stages.iter().map(|t| StageInterface { push_base: t.push_base, roots: &t.roots, user_words: &t.user_words, user_dwords: t.user_dwords }).collect();
         let push = PushProgram::compile(&ifaces)?;
-        // One set 2 for all stages: the first stage that declares static samplers gives them (the
-        // translator gives every stage of a pipeline the same root signature's samplers).
-        let statics = stages.iter().find(|t| t.static_samplers.iter().any(Option::is_some)).map_or([None; crate::pipelines::STATIC_SAMPLERS], |t| t.static_samplers);
-        let layout = self.layout(dev, &statics)?;
         let vs = stages.iter().find(|t| t.stage == vk::ShaderStageFlags::VERTEX);
         let (binds, attrs, vertex_slots, _refused) = vs.map_or((Vec::new(), Vec::new(), 0, 0), |v| vertex_input(g, &v.inputs));
 
@@ -328,7 +345,7 @@ impl Pipelines {
             if !mesh {
                 ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
             }
-            let r = dev.create_graphics_pipelines(self.cache, &[ci], None);
+            let r = dev.create_graphics_pipelines(cache, &[ci], None);
             modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
             let pipeline = r.map_err(|(_, e)| format!("graphics pipeline: {e}"))?[0];
             Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0 })

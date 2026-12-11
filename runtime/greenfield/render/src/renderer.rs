@@ -97,6 +97,7 @@ pub struct Renderer {
     images: Images,
     fills: Fills,
     pipes: Pipelines,
+    compiler: crate::compile::Compiler,
     sources: FxMap<u64, PipelineSource>,
     heaps: FxMap<u64, u64>,
     intake: Intake,
@@ -149,6 +150,7 @@ impl Renderer {
         let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
         let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
         let fills = Fills::new(&g)?;
+        let compiler = crate::compile::Compiler::new(g.dev.clone(), pipes.cache(), 4).map_err(|e| format!("compile threads: {e}"))?;
         let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };
@@ -201,6 +203,7 @@ impl Renderer {
             images: Images::default(),
             fills,
             pipes,
+            compiler,
             sources: FxMap::default(),
             heaps: FxMap::default(),
             intake: Intake::default(),
@@ -307,6 +310,7 @@ impl Renderer {
                 let graphics = graphics.and_then(frame::gfx::GraphicsState::parse).map(Box::new);
                 self.sources.insert(made, PipelineSource { shaders: list, graphics });
                 self.t.entries.remove(&made);
+                self.compiler.forget(made);
             }
             _ => {}
         }
@@ -496,7 +500,7 @@ impl Renderer {
 
     /// The pipeline `id`, made on first use from its translations.
     fn pipeline(&mut self, id: u64) {
-        if self.t.entries.contains_key(&id) {
+        if self.t.entries.contains_key(&id) || self.compiler.asked(id) {
             return;
         }
         let Some(src) = self.sources.get(&id) else { return };
@@ -515,21 +519,31 @@ impl Renderer {
                 }
             }
         }
-        let made = match &src.graphics {
-            Some(g) => {
-                let refs: Vec<_> = stages.iter().collect();
-                self.pipes.graphics(&self.g.dev, &refs, g)
-            }
-            None if stages.len() == 1 => self.pipes.compute(&self.g.dev, &stages[0]),
+        let refs: Vec<&crate::pipelines::Translation> = stages.iter().collect();
+        let layout = match &src.graphics {
+            Some(_) => self.pipes.layout_for(&self.g.dev, &refs),
+            None if stages.len() == 1 => self.pipes.layout_for(&self.g.dev, &refs),
             None => Err("a pipeline without state of several stages".into()),
         };
-        match made {
-            Ok(p) => {
-                self.t.entries.insert(id, p);
-                self.counts.pipelines_made += 1;
+        match layout {
+            Ok(layout) => {
+                let graphics = src.graphics.clone();
+                self.compiler.request(crate::compile::Job { id, layout, stages, graphics });
             }
             Err(_) => self.counts.pipelines_failed += 1,
         }
+    }
+
+    /// The pipelines the compile threads made since the last Execute.
+    fn take_made(&mut self) {
+        let (entries, counts) = (&mut self.t.entries, &mut self.counts);
+        self.compiler.ready(|id, r| match r {
+            Ok(p) => {
+                entries.insert(id, p);
+                counts.pipelines_made += 1;
+            }
+            Err(_) => counts.pipelines_failed += 1,
+        });
     }
 
     /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
@@ -588,6 +602,7 @@ impl Renderer {
 
     fn execute(&mut self, intake: &Intake, _queue: u64, lists: &[u64]) {
         self.counts.executes += 1;
+        self.take_made();
         for &l in lists {
             if let Some(r) = intake.list(l) {
                 self.prepare(r);
