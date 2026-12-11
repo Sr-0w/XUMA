@@ -59,6 +59,10 @@ pub type OnGuard = Box<dyn FnMut(&[(u64, u64)]) + Send>;
 pub type OnStamps = Box<dyn FnMut(u64, Vec<(u64, u8, u32, u64)>) + Send>;
 /// Called with each submission's timeline value.
 pub type OnSubmit = Box<dyn FnMut(u64) + Send>;
+/// Called with (token, timeline value) to answer a synchronisation request before a CPU store
+/// (`vicrec::event::SYNC`): the thread that sent it waits for the answer, then for the value (0:
+/// nothing to wait for).
+pub type OnSync = Box<dyn FnMut(u64, u64) + Send>;
 /// Called with a page-mapping copy's event sequence number when the render queue reaches it, every
 /// earlier submission already queued (the map-order protocol: the remap happens there, and the
 /// work built after it sees the new mapping). Returns once the remap is done.
@@ -238,6 +242,9 @@ pub struct Renderer {
     pub on_remap: Option<OnRemap>,
     pub on_stamps: Option<OnStamps>,
     pub on_guard: Option<OnGuard>,
+    pub on_sync: Option<OnSync>,
+    /// The completeness review's counters (renderer/review.rs).
+    review: review::ReviewCounts,
     /// The timestamps of the lists being submitted.
     stamps: Vec<(u64, u8, u32, u64)>,
 }
@@ -382,6 +389,8 @@ impl Renderer {
             on_remap: None,
             on_stamps: None,
             on_guard: None,
+            on_sync: None,
+            review: review::ReviewCounts::default(),
             stamps: Vec::new(),
         })
     }
@@ -405,13 +414,14 @@ impl Renderer {
 
     fn item(&mut self, intake: &Intake, item: Item<'_>) {
         self.position = match &item {
-            Item::Create { seq, .. } | Item::Gone { seq, .. } | Item::Call { seq, .. } | Item::Execute { seq, .. } | Item::Written { seq, .. } => *seq,
+            Item::Create { seq, .. } | Item::Gone { seq, .. } | Item::Call { seq, .. } | Item::Execute { seq, .. } | Item::Written { seq, .. } | Item::Sync { seq, .. } => *seq,
         };
         match item {
             Item::Create { entry, this, made, addresses, args, .. } => self.create(entry, this, made, addresses, args),
             Item::Gone { id, .. } => self.gone(id),
             Item::Call { entry, this, args, seq } => self.call(entry, this, args, seq),
             Item::Execute { queue, lists, .. } => self.execute(intake, queue, lists),
+            Item::Sync { payload, .. } => self.cpu_sync(payload),
             Item::Written { ranges, seq } => {
                 // The title's stores into guarded memory, told to the derived registry at their
                 // position (C8): the copies over them are filled again before later work.
@@ -1351,6 +1361,10 @@ impl Renderer {
             ("rt_geometries_refused", self.rt.as_ref().map_or(0, |r| r.stats.geometries_refused)),
             ("rt_table_full", self.rt.as_ref().map_or(0, |r| r.stats.table_full)),
             ("rt_instances_unresolved", self.rt.as_ref().map_or(0, |r| r.stats.instances_unresolved)),
+            ("events_unknown_kind", self.intake.stats.unknown_kinds),
+            ("events_malformed", self.intake.stats.malformed),
+            ("cpu_syncs_without_write_back", self.review.syncs_answered),
+            ("cpu_syncs_malformed", self.review.syncs_malformed),
             ("placed_views_over_written_mismatched", self.aliases.stats.mismatched),
             ("placed_alias_views_not_made", self.aliases.stats.not_made),
         ]

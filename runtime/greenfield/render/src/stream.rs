@@ -85,6 +85,9 @@ pub enum Item<'a> {
     /// The page guards saw the title store in these ranges: (address with the guard's origin in
     /// its top 16 bits, length) pairs.
     Written { ranges: &'a [u8], seq: u64 },
+    /// A thread of the title waits before a store into memory GPU-written copies are made from
+    /// (`vicrec::event::SYNC`): token (u64), what (u64), then the pages. It must be answered.
+    Sync { payload: &'a [u8], seq: u64 },
     /// `ExecuteCommandLists` on queue `queue`: the recordings of `lists` (None: a list never
     /// recorded or not closed, counted).
     Execute { queue: u64, lists: &'a [u64], seq: u64 },
@@ -99,6 +102,11 @@ pub struct IntakeStats {
     pub slot_reads_ignored: u64,
     pub calls_without_list: u64,
     pub truncated: u64,
+    /// Events that carry nothing for the core (frame marks, window start and end).
+    pub marks: u64,
+    /// Rule 32: events of a kind the core does not know, and events too short for their kind.
+    pub unknown_kinds: u64,
+    pub malformed: u64,
 }
 
 #[derive(Default)]
@@ -191,7 +199,11 @@ impl Intake {
                         self.stats.slot_reads_ignored += 1;
                     }
                 }
-                _ => self.stats.slot_reads_ignored += u64::from(kind == vicrec::event::SLOTS),
+                vicrec::event::SYNC => f(self, Item::Sync { payload, seq }),
+                vicrec::event::SLOTS => self.stats.slot_reads_ignored += 1,
+                vicrec::event::FRAME | vicrec::event::START | vicrec::event::END => self.stats.marks += 1,
+                CALL | CREATE | GONE | MEMORY => self.stats.malformed += 1,
+                _ => self.stats.unknown_kinds += 1,
             }
         }
     }
@@ -309,6 +321,27 @@ mod tests {
         assert_eq!(l.target_at(0x500, 0).map(|r| r.resource), None, "not read yet at the reset");
         assert_eq!(l.target(0x500).map(|r| r.resource), Some(42));
         assert_eq!(l.target_at(0x600, 9), None);
+    }
+
+    /// Nothing is dropped without a count: a synchronisation request is handed on, marks, unknown
+    /// kinds and events too short for their kind are counted apart.
+    #[test]
+    fn every_event_is_handed_on_or_counted() {
+        let mut b = Vec::new();
+        ev(&mut b, vicrec::event::SYNC, 1, &[7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        ev(&mut b, vicrec::event::FRAME, 2, &[0; 8]);
+        ev(&mut b, 200, 3, &[]);
+        ev(&mut b, CALL, 4, &[1, 2, 3]);
+        ev(&mut b, GONE, 5, &[1]);
+        let mut intake = Intake::default();
+        let mut syncs = Vec::new();
+        intake.batch(&b, |_, item| {
+            if let Item::Sync { payload, seq } = item {
+                syncs.push((payload[0], seq));
+            }
+        });
+        assert_eq!(syncs, [(7, 1)]);
+        assert_eq!((intake.stats.marks, intake.stats.unknown_kinds, intake.stats.malformed), (1, 1, 2));
     }
 
     #[test]

@@ -582,11 +582,13 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         Ok(Err(e)) => {
             log_line(&format!("xuma-render: did not start: {e}"));
             STOPPED.store(true, Relaxed);
+            vkback::cpusync::stop();
             return;
         }
         Err(_) => {
             log_line("xuma-render: panicked while starting");
             STOPPED.store(true, Relaxed);
+            vkback::cpusync::stop();
             return;
         }
     };
@@ -605,6 +607,8 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).signals.push_back((serial, fence, value));
         fence_state().1.notify_all();
     }));
+    // A title thread that waits before a store (`OP_LIVE_SYNC`, vkback cpusync.rs) is answered.
+    r.on_sync = Some(Box::new(|token, serial| vkback::cpusync::done(token, serial)));
     // Page mappings in queue order (vkback maporder.rs, the protocol shared with the PE side):
     // released to the remapper when the render queue reaches them, waited for before what follows.
     r.on_remap = Some(Box::new(|seq| {
@@ -627,6 +631,7 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.poll_held())).is_err() {
                         log_line("xuma-render: panicked while releasing held work; it stops (the title goes on)");
                         STOPPED.store(true, Relaxed);
+                        vkback::cpusync::stop();
                         vkback::maporder::stop();
                         return;
                     }
@@ -648,6 +653,7 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         if !ok {
             log_line("xuma-render: panicked on a batch; it stops (the title goes on)");
             STOPPED.store(true, Relaxed);
+            vkback::cpusync::stop();
             vkback::maporder::stop();
             while let Ok(d) = rx.recv() {
                 QUEUED.fetch_sub(d.len() as u64, Relaxed);
