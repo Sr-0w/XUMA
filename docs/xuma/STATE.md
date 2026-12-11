@@ -22,6 +22,16 @@
   (read through the sparse title window, bound in 64 KiB pieces) did not: next, the cost of reads
   through the sparse window itself (translation misses on scattered reads), against reads of the
   same bytes from an ordinary buffer.
+* **The cause found: reads through the sparse title window bound in small pieces.** `vk-pcie`
+  (random cycle over 1 GiB, contents checked): scattered dependent reads, 1,024 groups, plain VRAM
+  4.31 G/s; a sparse buffer bound in 64 KiB pieces 0.65 G/s (6.6x slower); 1-2 MiB binds 2.5-3.0;
+  8 MiB 4.1. Single-wave latency is about the same: the cost is address translation under many
+  scattered misses. In game (`UMEM_BIND_SIZES=1`, vk456, MiB bound over the run): binds < 128 KiB
+  9,339, 128 KiB-2 MiB 26,633, >= 2 MiB unaligned 13,222, >= 2 MiB aligned 10,891. Every read of
+  title memory by our shaders goes through that window, which explains the uniform 3-7x and why
+  the pool in VRAM changed nothing. LarpCity reads its copies of the title's buffers from ordinary
+  allocations (its pieces). Next: read-mostly title memory from ordinary VRAM allocations, through
+  the window where binds can be made large, else through copies (PLAN "Order now" 1).
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 

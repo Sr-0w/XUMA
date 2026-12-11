@@ -82,6 +82,37 @@ pub(crate) static MERGE: crate::switches::Switch = crate::switches::Switch::new(
 /// vkd3d's batch is: its hazard tracker (`d3d12_command_queue_register_sparse_hazard`) flushes
 /// before a tile is bound twice, as `queue_bind` does for a range, so no two binds of a batch
 /// overlap and their order within it does not matter.
+/// Bytes bound by the size and alignment of the binds sent (`UMEM_BIND_SIZES=1`, debug): the
+/// card's address translation reads a 64 KiB bind's pages through 64 KiB entries, a 2 MiB-aligned
+/// bind of 2 MiB or more through large ones (vk-pcie: scattered dependent reads 0.61 G/s through
+/// 64 KiB binds, 3.3 G/s through 2 MiB ones, 11.2 G/s from a plain allocation).
+mod bind_sizes {
+    use ash::vk;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// Bytes bound in binds below 128 KiB, below 2 MiB, of 2 MiB or more not aligned, of 2 MiB or
+    /// more with both offsets on 2 MiB.
+    static BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("UMEM_BIND_SIZES").is_some_and(|v| v == "1"))
+    }
+    pub(super) fn note(groups: &[(vk::Buffer, Vec<vk::SparseMemoryBind>)]) {
+        if !on() {
+            return;
+        }
+        const BIG: u64 = 2 << 20;
+        for b in groups.iter().flat_map(|g| g.1.iter()).filter(|b| b.memory != vk::DeviceMemory::null()) {
+            let k = if b.size < 128 << 10 { 0 } else if b.size < BIG { 1 } else if b.resource_offset % BIG != 0 || b.memory_offset % BIG != 0 { 2 } else { 3 };
+            BYTES[k].fetch_add(b.size, Relaxed);
+        }
+        if FLUSHES.fetch_add(1, Relaxed) % 2048 == 0 {
+            let m = |k: usize| BYTES[k].load(Relaxed) >> 20;
+            eprintln!("umem: bind sizes (UMEM_BIND_SIZES): MiB bound in binds < 128 KiB {}, < 2 MiB {}, >= 2 MiB unaligned {}, >= 2 MiB aligned {}", m(0), m(1), m(2), m(3));
+        }
+    }
+}
+
 pub(crate) fn merge_adjacent(binds: &mut Vec<vk::SparseMemoryBind>) {
     binds.sort_unstable_by_key(|b| b.resource_offset);
     let mut out: Vec<vk::SparseMemoryBind> = Vec::with_capacity(binds.len());
@@ -612,6 +643,7 @@ impl Memory {
             match groups.iter_mut().find(|g| g.0 == b) { Some(g) => g.1.push(bind), None => groups.push((b, vec![bind])) }
         }
         if MERGE.on() { for g in &mut groups { merge_adjacent(&mut g.1); } }
+        bind_sizes::note(&groups);
         let mut images: Vec<(vk::Image, Vec<vk::SparseMemoryBind>)> = Vec::new();
         let image_binds = std::mem::take(&mut st.image_pending);
         let queued = queued + image_binds.len();

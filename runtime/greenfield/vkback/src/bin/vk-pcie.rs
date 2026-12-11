@@ -21,20 +21,77 @@ fn main() -> Result<(), String> {
     let d = Dev::new()?;
     let e = |x: vk::Result| x.to_string();
     let acc = umem::budget::Account::Other("pcie probe");
-    let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
     // The card's memory, mapped (resizable BAR) so the CPU fills it; the PC's memory, as umem's GTT.
     let vram = d.buffer_bar(acc, bytes, usage)?;
     let gtt = d.buffer(acc, bytes, usage, true)?;
     let out = d.buffer(acc, 64 << 20, usage, false)?;
-    // The chain's next index: idx + a (mod n), `a` odd so every index comes once, and large so
-    // each read lands on another page.
-    let a: u64 = 0x9E37_79B9 | 1;
+    // The chain's next index: one random cycle through every dword (Sattolo's algorithm, fixed
+    // seed), so each read lands anywhere in the buffer as a shader's scattered reads do. (A constant
+    // stride, as before 2026-12-11, measured the stride's pattern against the memory channels.)
+    let mut next: Vec<u32> = (0..n).collect();
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for i in (1..n as usize).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        next.swap(i, (x % i as u64) as usize);
+    }
     for b in [&vram, &gtt] {
         let w = unsafe { std::slice::from_raw_parts_mut(b.ptr.cast::<u32>(), n as usize) };
-        for (i, x) in w.iter_mut().enumerate() {
-            *x = ((i as u64 + a) & u64::from(n - 1)) as u32;
-        }
+        w.copy_from_slice(&next);
     }
+    drop(next);
+    // The title window's shape (umem): a sparse buffer whose 64 KiB pages are bound to card memory,
+    // in order and in a shuffled order (the title maps physical pages wherever it likes). The same
+    // bytes are copied in, so the chains read the same values as from the plain VRAM buffer.
+    let sparse = |shuffle: bool, bind: u64, skew: u64| -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        unsafe {
+            let su = usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+            let buf = d.dev.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(su).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY), None).map_err(e)?;
+            let req = d.dev.get_buffer_memory_requirements(buf);
+            let page = req.alignment.max(bind);
+            let mem = d.alloc(acc, vk::MemoryRequirements { size: bytes + skew, alignment: page, memory_type_bits: req.memory_type_bits }, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)?;
+            let pages = bytes / page;
+            let mut order: Vec<u64> = (0..pages).collect();
+            if shuffle {
+                // A fixed permutation (xorshift), so runs compare.
+                let mut x = 0x2545_F491_4F6C_DD1Du64;
+                for i in (1..order.len()).rev() {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    order.swap(i, (x % (i as u64 + 1)) as usize);
+                }
+            }
+            let binds: Vec<vk::SparseMemoryBind> = (0..pages).map(|i| vk::SparseMemoryBind::default().resource_offset(i * page).size(page).memory(mem).memory_offset(order[i as usize] * page + skew)).collect();
+            let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&binds)];
+            d.dev.queue_bind_sparse(d.queue, &[vk::BindSparseInfo::default().buffer_binds(&bb)], vk::Fence::null()).map_err(e)?;
+            d.dev.queue_wait_idle(d.queue).map_err(e)?;
+            d.one_shot(|cb| d.dev.cmd_copy_buffer(cb, vram.buf, buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]))?;
+            let addr = d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            // The copy reached every page: a sample of 4 KiB from each 16 MiB read back and compared.
+            let check = d.buffer_readback(acc, 4096, vk::BufferUsageFlags::TRANSFER_DST)?;
+            let mut bad = 0u32;
+            for at in (0..bytes).step_by(16 << 20) {
+                d.one_shot(|cb| d.dev.cmd_copy_buffer(cb, buf, check.buf, &[vk::BufferCopy { src_offset: at, dst_offset: 0, size: 4096 }]))?;
+                let got = std::slice::from_raw_parts(check.ptr, 4096);
+                let want = std::slice::from_raw_parts(vram.ptr.add(at as usize), 4096);
+                bad += u32::from(got != want);
+            }
+            if bad > 0 {
+                return Err(format!("sparse buffer (binds of {bind} B, skew {skew}): {bad} sampled pages differ from the source"));
+            }
+            Ok((buf, mem, addr))
+        }
+    };
+    let in_order = sparse(false, 64 << 10, 0)?;
+    let k256 = sparse(true, 256 << 10, 0)?;
+    let k512 = sparse(true, 512 << 10, 0)?;
+    let m1 = sparse(true, 1 << 20, 0)?;
+    let big_shuffled = sparse(true, 2 << 20, 0)?;
+    let big_skewed = sparse(false, 2 << 20, 64 << 10)?;
+    let m8 = sparse(true, 8 << 20, 0)?;
     let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/pcieprobe.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     unsafe {
         let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(28)];
@@ -68,13 +125,13 @@ fn main() -> Result<(), String> {
             Ok(best)
         };
         println!("{}: {mib} MiB a buffer; card memory (BAR) and PC memory (GTT), the best of 5", d.name);
-        for (name, b) in [("VRAM", &vram), ("GTT ", &gtt)] {
-            let ns = run(b.addr, 0, 4096, 0)?;
+        for (name, addr) in [("VRAM", vram.addr), ("GTT ", gtt.addr), ("sparse 64 KiB binds", in_order.2), ("sparse 256 KiB binds", k256.2), ("sparse 512 KiB binds", k512.2), ("sparse 1 MiB binds", m1.2), ("sparse 2 MiB binds", big_shuffled.2), ("sparse 2 MiB binds, memory 64 KiB off", big_skewed.2), ("sparse 8 MiB binds", m8.2)] {
+            let ns = run(addr, 0, 4096, 0)?;
             let stream = bytes as f64 / ns;
             let steps = 2048u32;
-            let one = run(b.addr, 1, 1, steps)? / f64::from(steps);
+            let one = run(addr, 1, 1, steps)? / f64::from(steps);
             let groups = 1024u32;
-            let many = run(b.addr, 1, groups, steps)?;
+            let many = run(addr, 1, groups, steps)?;
             let reads = f64::from(groups * 64) * f64::from(steps);
             println!(
                 "{name}: stream {stream:6.1} GB/s | dependent read, one wave {one:7.0} ns each | {groups} groups of chains: {:7.2} G reads/s ({:5.1} ns a read amortised)",

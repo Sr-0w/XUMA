@@ -51,6 +51,7 @@ VKB_NARROW             ab     narrow barrier scopes (replay: within noise)
 VKB_ARENA_COMPACT      ab     1: blocks of texture copies on the card with more free bytes than the reserve are emptied (copies made again in the other blocks), one every 30 presents (vkback residency.rs compact_copies)
 VKB_BARRIER_SITES      debug  1: pipeline barriers counted by the code that recorded them and by destination, in the window line (vkback barsites.rs)
 VKB_NAME_PIPELINES     debug  1: pipelines named by their console programs through VK_EXT_debug_utils, for RGP (umem objnames.rs)
+UMEM_BIND_SIZES        debug  1: bytes bound by bind size and 2 MiB alignment, a line every 2,048 flushes (umem binds.rs bind_sizes)
 VKB_NOP_TIMING         debug  vk-replay
 VKB_NO_PIPELINE_CACHE  debug
 VKB_NO_RTBUILD         ab     vk-replay only: drop the ray-tracing structure builder (recordings use the recording arena, where the builder does not work yet; remove when replays run the builder)

@@ -12,6 +12,14 @@
 
 ## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
 
+**First (2026-12-11, measured, STATE.md):** our shaders read title memory through the sparse window,
+bound mostly in pieces under 2 MiB, and scattered reads through 64 KiB binds run 6.6x slower than
+from an ordinary allocation (`vk-pcie`). Fix at the source: large binds where the title's mapping
+allows (contiguous, aligned), and read-mostly title buffers (geometry, constants) from ordinary VRAM
+allocations elsewhere (copies kept by the ledger, as replica.rs does for descriptor reads, extended
+to the window). Each step measured by `UMEM_BIND_SIZES`, gpuprof per program and the cut-scene and
+boat stretches.
+
 The gap to LarpCity (38 fps at the boat) is in the backend, not the shader format:
 1. **VRAM footprint under the budget, with margin** (fast scenes collapse at the ceiling): copy-block
    compaction (`VKB_ARENA_COMPACT`), per-class residency priority of arena blocks (targets and RT
