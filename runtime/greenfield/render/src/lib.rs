@@ -21,6 +21,7 @@
 //! the GPU passed the timeline value that last used it ([`retire`], [`arena`]).
 
 pub mod arena;
+pub mod audit;
 pub mod barrier;
 pub mod clock;
 pub mod compile;

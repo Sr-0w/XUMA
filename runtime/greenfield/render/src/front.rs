@@ -132,6 +132,8 @@ pub struct ListStats {
     pub draws_no_targets: u64,
     /// Target slots with no record in the list (a handle the title never wrote a view to).
     pub target_no_record: u64,
+    /// The largest area (width, height) of a pass without attachments.
+    pub no_target_area: (u32, u32),
     pub graphics_pending: u64,
     pub unknown_pipeline: u64,
     pub unknown_buffer: u64,
@@ -169,6 +171,9 @@ impl ListStats {
         self.unknown_target += o.unknown_target;
         self.draws_no_targets += o.draws_no_targets;
         self.target_no_record += o.target_no_record;
+        if o.no_target_area.0 as u64 * o.no_target_area.1 as u64 > self.no_target_area.0 as u64 * self.no_target_area.1 as u64 {
+            self.no_target_area = o.no_target_area;
+        }
         self.graphics_pending += o.graphics_pending;
         self.unknown_pipeline += o.unknown_pipeline;
         self.unknown_buffer += o.unknown_buffer;
@@ -302,6 +307,14 @@ impl Default for ListBuilder {
 
 /// Root constants from their bytes, without allocating (at most a slot's dwords).
 #[inline]
+/// Whether draws with no target bound run (`XUMA_TARGETLESS`, default on; `=0` skips them,
+/// counted). A/B, owner xuma-render (2026-12-11): the slowdown measured once they ran (xr35-xr36);
+/// removed when its cause is known.
+fn targetless_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XUMA_TARGETLESS").map_or(true, |v| v != "0"))
+}
+
 fn words_of(bytes: &[u8], out: &mut [u32; crate::push::ROOT_DWORDS]) -> usize {
     let n = (bytes.len() / 4).min(out.len());
     for (k, c) in bytes.chunks_exact(4).take(n).enumerate() {
@@ -1054,6 +1067,9 @@ impl ListBuilder {
             return;
         }
         let area = self.area();
+        if self.gfx.color_count == 0 && self.gfx.depth.is_none() && u64::from(area.width) * u64::from(area.height) > u64::from(self.stats.no_target_area.0) * u64::from(self.stats.no_target_area.1) {
+            self.stats.no_target_area = (area.width, area.height);
+        }
         let colors: [crate::tape::Attachment; 8] = std::array::from_fn(|k| attachment_of(self.gfx.colors.get(k).copied().flatten()));
         let depth = self.gfx.depth.map(|t| attachment_of(Some(t)));
         let stencil = self.gfx.depth.is_some_and(|t| t.stencil);
@@ -1069,6 +1085,9 @@ impl ListBuilder {
         // ignored).
         if self.gfx.color_count == 0 && self.gfx.depth.is_none() {
             self.stats.draws_no_targets += 1;
+            if !targetless_draws() {
+                return false;
+            }
         }
         self.begin_pass();
         let Some(p) = self.bind(cat, vk::PipelineBindPoint::GRAPHICS) else { return false };

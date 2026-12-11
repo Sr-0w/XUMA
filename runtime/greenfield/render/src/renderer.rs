@@ -182,6 +182,10 @@ pub struct Renderer {
     targets_missing: HashMap<&'static str, (u64, String)>,
     /// Frame dumps (`XUMA_DUMP_DIR`, dump.rs).
     dumper: Option<crate::dump::Dumper>,
+    /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
+    fill_prints: FxMap<u64, u64>,
+    audit: crate::audit::AuditStats,
+    audit_first: Vec<String>,
     target_fail_first: Option<String>,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
@@ -319,6 +323,9 @@ impl Renderer {
             fences: HashMap::new(),
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
+            fill_prints: FxMap::default(),
+            audit: crate::audit::AuditStats::default(),
+            audit_first: Vec::new(),
             target_fail_first: None,
             pending_by: FxMap::default(),
             sampler_heap: None,
@@ -914,6 +921,47 @@ impl Renderer {
         Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
     }
 
+    /// With dumps: the fingerprint of texture `id`'s title memory as it is filled.
+    fn print_fill(&mut self, id: u64) {
+        if self.dumper.is_none() {
+            return;
+        }
+        let Some(&(_, (a, len))) = self.derived_of.get(&id) else { return };
+        if let Some((h, zero)) = crate::audit::fingerprint(a, len) {
+            self.fill_prints.insert(id, h);
+            if zero {
+                self.audit.filled_empty += 1;
+            }
+        }
+    }
+
+    /// With dumps: every registered texture's title memory against its fill (audit.rs).
+    fn audit_textures(&mut self) {
+        let mut a = crate::audit::AuditStats { filled_empty: self.audit.filled_empty, ..Default::default() };
+        let mut first = Vec::new();
+        for (&id, &(_, (addr, len))) in self.derived_of.iter() {
+            a.registered += 1;
+            match crate::audit::fingerprint(addr, len) {
+                None => a.unreadable += 1,
+                Some((h, zero)) => {
+                    if zero {
+                        a.empty_now += 1;
+                    }
+                    if self.fill_prints.get(&id).is_some_and(|&f| f != h) {
+                        a.stale += 1;
+                        if first.len() < 8 {
+                            let shape = self.images.get(id).map(|i| format!("{}x{}x{} fmt {} mips {} {:?}", i.info.width, i.info.height, i.info.layers.max(i.info.depth), i.info.format, i.info.mips, i.info.tiling)).unwrap_or_default();
+                            first.push(format!("{id:#x} at {addr:#x} +{len:#x} {shape}"));
+                        }
+                    }
+                }
+            }
+        }
+        self.audit = a;
+        self.audit_first = first;
+        eprintln!("xuma-render: texture audit {:?}; first stale: {}", self.audit, self.audit_first.join("; "));
+    }
+
     /// A render target that could not be made: counted by reason, the first of each kept.
     fn target_missing(&mut self, why: &'static str, resource: u64, d: &[u32; 6]) {
         let e = self.targets_missing.entry(why).or_insert((0, String::new()));
@@ -989,6 +1037,7 @@ impl Renderer {
                     self.fills.fill(&self.g, &mut setup, i, value);
                 }
                 self.refill.retain(|&r| r != id);
+                self.print_fill(id);
             }
         }
         // Copies whose title memory changed since they were filled.
@@ -997,6 +1046,7 @@ impl Renderer {
             if let Some(i) = self.images.get(id) {
                 self.fills.fill(&self.g, &mut setup, i, value);
             }
+            self.print_fill(id);
         }
         // The lists built and recorded on the workers (the front works too), in parallel.
         let refs: Vec<(u64, &crate::stream::ListRec, std::ops::Range<usize>)> = parts.to_vec();
@@ -1166,6 +1216,9 @@ impl Renderer {
 
     /// The title's present: its first resource's image blitted to the window, after the frame.
     fn present(&mut self, resources: &[u64]) {
+        if self.dumper.as_ref().is_some_and(|d| d.due()) {
+            self.audit_textures();
+        }
         let Some(img) = resources.first().and_then(|&r| self.images.get(r)) else {
             self.presenter.stats.no_image += 1;
             return;

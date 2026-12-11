@@ -246,3 +246,4 @@ XUMA_RT_COMPACT        ab     0 = no RT compaction, title = the title's compacti
 XUMA_WARM_PROGRESS     external  1 = boxon xuma-warm prints progress lines for the loading screen (set by the precompile on its child; greenfield/render warm.rs)
 XUMA_DUMP_DIR          path   where the new core writes frame dumps: each frame target and the presented image as PNG with channel statistics (debug; greenfield/render dump.rs)
 XUMA_DUMP_EVERY        debug  seconds between frame dumps (default 10; greenfield/render dump.rs)
+XUMA_TARGETLESS        ab     0 = the new core skips draws with no target bound (counted); the slowdown once they ran (greenfield/render front.rs)
