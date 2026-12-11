@@ -51,6 +51,40 @@ impl PartialEq for TargetInfo {
 }
 impl Eq for TargetInfo {}
 
+/// An image as copies need it.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageRef {
+    pub image: vk::Image,
+    pub extent: vk::Extent3D,
+    pub mips: u32,
+    pub layers: u32,
+    pub aspect: vk::ImageAspectFlags,
+    /// The title's DXGI format (element size and block for footprints).
+    pub format: u32,
+}
+
+impl ImageRef {
+    /// A D3D12 subresource index: (mip, layer, aspect of its plane).
+    pub fn subresource(&self, sub: u32) -> (u32, u32, vk::ImageAspectFlags) {
+        let mips = self.mips.max(1);
+        let layers = self.layers.max(1);
+        let (mip, layer, plane) = (sub % mips, (sub / mips) % layers, sub / (mips * layers));
+        let aspect = if self.aspect.contains(vk::ImageAspectFlags::STENCIL) && plane == 1 {
+            vk::ImageAspectFlags::STENCIL
+        } else if self.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            self.aspect
+        };
+        (mip, layer, aspect)
+    }
+
+    /// Mip `mip`'s extent.
+    pub fn level(&self, mip: u32) -> vk::Extent3D {
+        vk::Extent3D { width: (self.extent.width >> mip).max(1), height: (self.extent.height >> mip).max(1), depth: (self.extent.depth >> mip).max(1) }
+    }
+}
+
 /// What lists read of the renderer's state.
 pub trait Catalog: Sync {
     fn pipeline(&self, id: u64) -> Option<&PipelineEntry>;
@@ -64,6 +98,8 @@ pub trait Catalog: Sync {
     /// The attachment of a target record (resource and its six description words), made by the
     /// front before the lists are built.
     fn target(&self, resource: u64, desc: &[u32; 6], depth: bool) -> Option<TargetInfo>;
+    /// A texture resource's image.
+    fn image(&self, id: u64) -> Option<ImageRef>;
 }
 
 /// What a list left out, counted (rule 5): calls this build does not handle yet, and references
@@ -277,6 +313,14 @@ impl ListBuilder {
                 self.end_pass();
                 self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat)
             }
+            Call::CopyTextureRegion { dst, x, y, z, src, src_box } => {
+                self.end_pass();
+                self.copy_texture(*dst, [*x, *y, *z], *src, *src_box, cat)
+            }
+            Call::CopyResource { dst, src } => {
+                self.end_pass();
+                self.copy_resource(*dst, *src, cat)
+            }
             Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
                 if self.ready_to_draw(cat, true, false) {
                     self.tape.op(Op::Draw { vertices: *vertex_count, instances: *instance_count, first_vertex: *start_vertex, first_instance: *start_instance });
@@ -435,6 +479,120 @@ impl ListBuilder {
             self.tape.barrier(&[m], &[]);
             self.stats.barriers += 1;
         }
+    }
+
+    /// A texture copy region: between images, from a buffer footprint into an image, or out of an
+    /// image into a buffer footprint.
+    fn copy_texture(&mut self, dst: Option<frame::d3d::TexLoc>, at: [u32; 3], src: Option<frame::d3d::TexLoc>, bx: Option<frame::d3d::Box3>, cat: &dyn Catalog) {
+        use frame::d3d::TexLocKind as K;
+        let (Some(d), Some(s)) = (dst, src) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        let dst_off = vk::Offset3D { x: at[0] as i32, y: at[1] as i32, z: at[2] as i32 };
+        match (d.what, s.what) {
+            (K::Subresource(ds), K::Subresource(ss)) => {
+                let (Some(di), Some(si)) = (cat.image(d.resource), cat.image(s.resource)) else {
+                    self.stats.unknown_buffer += 1;
+                    return;
+                };
+                let (dm, dl, da) = di.subresource(ds);
+                let (sm, sl, sa) = si.subresource(ss);
+                let full = si.level(sm);
+                let (src_off, extent) = match bx {
+                    Some(b) => (vk::Offset3D { x: b.left as i32, y: b.top as i32, z: b.front as i32 }, vk::Extent3D { width: b.right.saturating_sub(b.left), height: b.bottom.saturating_sub(b.top), depth: b.back.saturating_sub(b.front).max(1) }),
+                    None => (vk::Offset3D::default(), full),
+                };
+                let r = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers { aspect_mask: sa, mip_level: sm, base_array_layer: sl, layer_count: 1 },
+                    src_offset: src_off,
+                    dst_subresource: vk::ImageSubresourceLayers { aspect_mask: da, mip_level: dm, base_array_layer: dl, layer_count: 1 },
+                    dst_offset: dst_off,
+                    extent,
+                };
+                self.tape.copy_image(si.image, di.image, &[r]);
+                self.stats.copies += 1;
+            }
+            (K::Subresource(ds), K::Placed { offset, format, width, height, depth, row_pitch }) => {
+                let (Some(di), Some(b)) = (cat.image(d.resource), cat.buffer(s.resource)) else {
+                    self.stats.unknown_buffer += 1;
+                    return;
+                };
+                let (dm, dl, da) = di.subresource(ds);
+                let f = frame::tiling::format(if format == 0 { di.format } else { format }).unwrap_or(frame::tiling::Format { bytes: 4, block: 1, stencil: false });
+                let rows = height.div_ceil(f.block);
+                let len = u64::from(row_pitch) * u64::from(rows) * u64::from(depth.max(1));
+                let Some((buf, boff)) = cat.locate(b.address + offset, len.max(1)) else {
+                    self.stats.unknown_buffer += 1;
+                    return;
+                };
+                let (src_off, extent) = match bx {
+                    Some(x) => ([x.left, x.top, x.front], vk::Extent3D { width: x.right.saturating_sub(x.left), height: x.bottom.saturating_sub(x.top), depth: x.back.saturating_sub(x.front).max(1) }),
+                    None => ([0, 0, 0], vk::Extent3D { width, height, depth: depth.max(1) }),
+                };
+                let skip = u64::from(src_off[2]) * u64::from(row_pitch) * u64::from(rows) + u64::from(src_off[1] / f.block) * u64::from(row_pitch) + u64::from(src_off[0] / f.block) * u64::from(f.bytes);
+                let r = vk::BufferImageCopy {
+                    buffer_offset: boff + skip,
+                    buffer_row_length: row_pitch / f.bytes.max(1) * f.block,
+                    buffer_image_height: rows * f.block,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: da, mip_level: dm, base_array_layer: dl, layer_count: 1 },
+                    image_offset: dst_off,
+                    image_extent: extent,
+                };
+                self.tape.copy_to_image(buf, di.image, &[r]);
+                self.stats.copies += 1;
+            }
+            (K::Placed { offset, format, height, depth, row_pitch, .. }, K::Subresource(ss)) => {
+                let (Some(si), Some(b)) = (cat.image(s.resource), cat.buffer(d.resource)) else {
+                    self.stats.unknown_buffer += 1;
+                    return;
+                };
+                let (sm, sl, sa) = si.subresource(ss);
+                let f = frame::tiling::format(if format == 0 { si.format } else { format }).unwrap_or(frame::tiling::Format { bytes: 4, block: 1, stencil: false });
+                let rows = height.div_ceil(f.block);
+                let len = u64::from(row_pitch) * u64::from(rows) * u64::from(depth.max(1));
+                let Some((buf, boff)) = cat.locate(b.address + offset, len.max(1)) else {
+                    self.stats.unknown_buffer += 1;
+                    return;
+                };
+                let (src_off, extent) = match bx {
+                    Some(x) => (vk::Offset3D { x: x.left as i32, y: x.top as i32, z: x.front as i32 }, vk::Extent3D { width: x.right.saturating_sub(x.left), height: x.bottom.saturating_sub(x.top), depth: x.back.saturating_sub(x.front).max(1) }),
+                    None => (vk::Offset3D::default(), si.level(sm)),
+                };
+                let skip = u64::from(at[2]) * u64::from(row_pitch) * u64::from(rows) + u64::from(at[1] / f.block) * u64::from(row_pitch) + u64::from(at[0] / f.block) * u64::from(f.bytes);
+                let r = vk::BufferImageCopy {
+                    buffer_offset: boff + skip,
+                    buffer_row_length: row_pitch / f.bytes.max(1) * f.block,
+                    buffer_image_height: rows * f.block,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: sa, mip_level: sm, base_array_layer: sl, layer_count: 1 },
+                    image_offset: src_off,
+                    image_extent: extent,
+                };
+                self.tape.copy_from_image(si.image, buf, &[r]);
+                self.stats.copies += 1;
+            }
+            _ => self.stats.other_pending += 1,
+        }
+    }
+
+    /// A whole resource copied: buffer to buffer, or every subresource of an image.
+    fn copy_resource(&mut self, dst: u64, src: u64, cat: &dyn Catalog) {
+        if let (Some(d), Some(s)) = (cat.buffer(dst), cat.buffer(src)) {
+            return self.copy(dst, 0, src, 0, d.size.min(s.size), cat);
+        }
+        let (Some(di), Some(si)) = (cat.image(dst), cat.image(src)) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        let mut regions = [vk::ImageCopy::default(); 16];
+        let mips = si.mips.min(di.mips).min(16);
+        for (m, r) in regions.iter_mut().enumerate().take(mips as usize) {
+            let m = m as u32;
+            let layers = vk::ImageSubresourceLayers { aspect_mask: si.aspect, mip_level: m, base_array_layer: 0, layer_count: si.layers.min(di.layers) };
+            *r = vk::ImageCopy { src_subresource: layers, src_offset: vk::Offset3D::default(), dst_subresource: vk::ImageSubresourceLayers { aspect_mask: di.aspect, ..layers }, dst_offset: vk::Offset3D::default(), extent: si.level(m) };
+        }
+        self.tape.copy_image(si.image, di.image, &regions[..mips as usize]);
+        self.stats.copies += 1;
     }
 
     /// A title label: `bytes` written at title `address` once the work before it is done (the
@@ -694,6 +852,9 @@ mod tests {
         fn target(&self, _: u64, _: &[u32; 6], _: bool) -> Option<TargetInfo> {
             None
         }
+        fn image(&self, _: u64) -> Option<ImageRef> {
+            None
+        }
     }
 
     fn cat() -> Cat {
@@ -754,6 +915,9 @@ mod tests {
                 depth: false,
                 stencil: false,
             })
+        }
+        fn image(&self, _: u64) -> Option<ImageRef> {
+            None
         }
     }
 

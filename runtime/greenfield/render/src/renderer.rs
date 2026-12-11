@@ -75,6 +75,7 @@ pub struct Tables {
     view_heaps: FxMap<u64, u64>,
     res: Resources,
     targets: FxMap<(u64, [u32; 6], bool), TargetInfo>,
+    images: FxMap<u64, crate::front::ImageRef>,
     zero: u64,
     tables: u64,
 }
@@ -154,6 +155,7 @@ impl Renderer {
             view_heaps: FxMap::default(),
             res: Resources::default(),
             targets: FxMap::default(),
+            images: FxMap::default(),
             zero: zero.addr,
             tables: heap.tables.addr,
         };
@@ -259,14 +261,23 @@ impl Renderer {
         }
         let key = frame::texture::TexKey::Object(id);
         let Some(info) = frame::texture::TextureInfo::build(key, d, address, None, 0) else { return };
+        let format = info.format;
         if self.images.make(&self.g, id, info).is_err() {
             self.counts.images_failed += 1;
+        } else if let Some(i) = self.images.get(id) {
+            let aspect = match (i.depth, i.stencil) {
+                (true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                (true, false) => vk::ImageAspectFlags::DEPTH,
+                _ => vk::ImageAspectFlags::COLOR,
+            };
+            self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format });
         }
     }
 
     fn gone(&mut self, id: u64) {
         self.t.res.gone(id);
         self.images.gone(id, self.serial);
+        self.t.images.remove(&id);
         self.t.entries.remove(&id);
         self.sources.remove(&id);
         self.t.view_heaps.remove(&id);
@@ -603,6 +614,9 @@ impl Catalog for Tables {
     }
     fn target(&self, resource: u64, desc: &[u32; 6], depth: bool) -> Option<TargetInfo> {
         self.targets.get(&(resource, *desc, depth)).copied()
+    }
+    fn image(&self, id: u64) -> Option<crate::front::ImageRef> {
+        self.images.get(&id).copied()
     }
 }
 

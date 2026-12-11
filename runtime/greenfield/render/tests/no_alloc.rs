@@ -127,6 +127,9 @@ mod list {
         fn target(&self, _: u64, _: &[u32; 6], _: bool) -> Option<xuma_render::front::TargetInfo> {
             None
         }
+        fn image(&self, _: u64) -> Option<xuma_render::front::ImageRef> {
+            None
+        }
     }
 
     /// Rules 1 and 2 on the list builder: a warm builder turns 10,000 dispatches with changing

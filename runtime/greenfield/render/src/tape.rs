@@ -102,6 +102,10 @@ pub enum Op {
     CopyBuffer { src: vk::Buffer, dst: vk::Buffer, regions: Span },
     /// Buffer to image regions (a span of `image_regions`), the image in `GENERAL`.
     CopyToImage { src: vk::Buffer, dst: vk::Image, regions: Span },
+    /// Image to buffer regions (a span of `image_regions`).
+    CopyFromImage { src: vk::Image, dst: vk::Buffer, regions: Span },
+    /// Image to image regions (a span of `image_copies`), both in `GENERAL`.
+    CopyImage { src: vk::Image, dst: vk::Image, regions: Span },
     Fill { buffer: vk::Buffer, offset: u64, size: u64, value: u32 },
     /// A small write of the GPU into a buffer (a title label: 4 or 8 bytes).
     Update { buffer: vk::Buffer, offset: u64, data: [u8; 8], len: u8 },
@@ -119,6 +123,7 @@ pub struct Tape {
     pub image_barriers: Vec<ImageBarrier>,
     pub regions: Vec<vk::BufferCopy>,
     pub image_regions: Vec<vk::BufferImageCopy>,
+    pub image_copies: Vec<vk::ImageCopy>,
     pub vertex_buffers: Vec<(vk::Buffer, u64, u64, u64)>,
     pub clears: Vec<(vk::ClearAttachment, vk::ClearRect)>,
     pub passes: Vec<Pass>,
@@ -150,6 +155,7 @@ impl Tape {
         self.image_barriers.clear();
         self.regions.clear();
         self.image_regions.clear();
+        self.image_copies.clear();
         self.vertex_buffers.clear();
         self.clears.clear();
         self.passes.clear();
@@ -206,6 +212,18 @@ impl Tape {
     pub fn copy_to_image(&mut self, src: vk::Buffer, dst: vk::Image, regions: &[vk::BufferImageCopy]) {
         let regions = push_span(&mut self.image_regions, regions);
         self.ops.push(Op::CopyToImage { src, dst, regions });
+    }
+
+    #[inline]
+    pub fn copy_from_image(&mut self, src: vk::Image, dst: vk::Buffer, regions: &[vk::BufferImageCopy]) {
+        let regions = push_span(&mut self.image_regions, regions);
+        self.ops.push(Op::CopyFromImage { src, dst, regions });
+    }
+
+    #[inline]
+    pub fn copy_image(&mut self, src: vk::Image, dst: vk::Image, regions: &[vk::ImageCopy]) {
+        let regions = push_span(&mut self.image_copies, regions);
+        self.ops.push(Op::CopyImage { src, dst, regions });
     }
 
     #[inline]
@@ -328,6 +346,8 @@ impl Tape {
                     Op::Fill { buffer, offset, size, value } => dev.cmd_fill_buffer(cb, buffer, offset, size, value),
                     Op::Update { buffer, offset, data, len } => dev.cmd_update_buffer(cb, buffer, offset, &data[..len as usize]),
                     Op::CopyToImage { src, dst, regions } => dev.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_regions, regions)),
+                    Op::CopyFromImage { src, dst, regions } => dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, dst, Span::of(&self.image_regions, regions)),
+                    Op::CopyImage { src, dst, regions } => dev.cmd_copy_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_copies, regions)),
                 }
             }
         }
