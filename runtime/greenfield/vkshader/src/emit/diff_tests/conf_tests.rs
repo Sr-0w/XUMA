@@ -16,7 +16,8 @@
 //! The cases are text files, `vkshader/conformance/<family>.conf` ([`parse`]), read when the test
 //! runs: a new case needs no rebuild.
 //!
-//! Switches: `XUMA_CONF_ONLY` (substring of `family/name`), `XUMA_CONF_REPORT` (a TSV the run
+//! Switches: `XUMA_CONF_ONLY` (substring of `family/name`), `XUMA_CONF_LOCK` (a file: while it
+//! exists no case starts), `XUMA_CONF_REPORT` (a TSV the run
 //! appends one line per case and backend to), `XUMA_CONF_KEEP` (a folder: each case's source,
 //! containers and translated DXIL), `XUMA_SHADER_HOSTS` (as the other GPU tests).
 
@@ -295,9 +296,32 @@ fn container(t: &Tools, family: &str, case: &Case, side: &str) -> Result<Vec<u8>
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (input, output) = (dir.join("t.hlsl"), dir.join("t.cso"));
     std::fs::write(&input, &text).map_err(|e| e.to_string())?;
-    let out = std::process::Command::new(dxc).args(&flags).arg("-Fo").arg(&output).arg(&input).args((side == "console").then_some("-DCONSOLE")).output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("{side} compiler: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    // (A compiler that does not finish in a minute is stopped: seen on a loop it unrolls.)
+    let errors = dir.join("errors.txt");
+    let mut child = std::process::Command::new(dxc)
+        .args(&flags)
+        .arg("-Fo")
+        .arg(&output)
+        .arg(&input)
+        .args((side == "console").then_some("-DCONSOLE"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&errors).map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if start.elapsed().as_secs() >= 60 => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{side} compiler: not finished after a minute"));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
+        return Err(format!("{side} compiler: {}", std::fs::read_to_string(&errors).unwrap_or_default().trim()));
     }
     let bytes = std::fs::read(&output).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&dir);
@@ -512,18 +536,21 @@ fn describe(case: &Case, variant: u32, uav: usize, word: usize, ours: u32, their
     }
 }
 
-/// Words of `ours` outside the case's tolerance of `theirs`, and the first.
-fn differences(case: &Case, variant: u32, ours: &[Vec<u32>], theirs: &[Vec<u32>], input: &[u32]) -> (usize, Option<String>) {
-    let (mut count, mut first) = (0, None);
+/// Words of `ours` outside the case's tolerance of `theirs`: how many, the first, and how many per
+/// slot (by label; "other" for the words no slot names).
+fn differences(case: &Case, variant: u32, ours: &[Vec<u32>], theirs: &[Vec<u32>], input: &[u32]) -> (usize, Option<String>, std::collections::BTreeMap<String, usize>) {
+    let (mut count, mut first, mut by) = (0, None, std::collections::BTreeMap::new());
     for (uav, (o, t)) in ours.iter().zip(theirs).enumerate() {
         for (word, (&a, &b)) in o.iter().zip(t).enumerate() {
             if !same(tol_of(case, uav, word), a, b) {
                 count += 1;
                 first.get_or_insert_with(|| describe(case, variant, uav, word, a, b, input));
+                let label = if uav == 0 { case.slots.get(word % SLOTS).map_or_else(|| format!("slot {}", word % SLOTS), |s| s.0.clone()) } else { format!("uav {uav}") };
+                *by.entry(label).or_default() += 1;
             }
         }
     }
-    (count, first)
+    (count, first, by)
 }
 
 struct Runner {
@@ -619,6 +646,7 @@ impl Runner {
         };
         let judge = |run: &dyn Fn(u32, &Data, &[View]) -> Result<Vec<Vec<u32>>, String>| -> Verdict {
             let (mut hw_bad, mut warp_bad, mut first, mut warp_all) = (0, 0, None, true);
+            let mut by = std::collections::BTreeMap::<String, usize>::new();
             for (v, hw_ref, warp_ref) in &refs {
                 let data = Data::new(*v);
                 let views = data.views();
@@ -626,8 +654,11 @@ impl Runner {
                     Ok(o) => o,
                     Err(e) => return Verdict::Refused(e),
                 };
-                let (n, f) = differences(case, *v, &ours, hw_ref, &data.input);
+                let (n, f, slots) = differences(case, *v, &ours, hw_ref, &data.input);
                 hw_bad += n;
+                for (label, n) in slots {
+                    *by.entry(label).or_default() += n;
+                }
                 if first.is_none() {
                     first = f;
                 }
@@ -639,7 +670,10 @@ impl Runner {
             match (hw_bad, warp_bad) {
                 (0, _) => Verdict::Equal,
                 (_, 0) if warp_all => Verdict::EqualWarp,
-                _ => Verdict::Mismatch(hw_bad, first.unwrap_or_default()),
+                _ => {
+                    let by: Vec<String> = by.iter().map(|(l, n)| format!("`{l}` {n}")).collect();
+                    Verdict::Mismatch(hw_bad, format!("{}; by slot: {}", first.unwrap_or_default(), by.join(", ")))
+                }
             }
         };
         if d3d12_on() {
@@ -691,6 +725,20 @@ fn report_line(o: &Outcome) -> String {
     )
 }
 
+/// Waits while the file `XUMA_CONF_LOCK` names exists (another agent's run holds the GPU): checked
+/// before every case, so a suite run yields within one case.
+fn wait_for_gpu() {
+    let Some(lock) = std::env::var_os("XUMA_CONF_LOCK").map(PathBuf::from) else { return };
+    let mut said = false;
+    while lock.exists() {
+        if !said {
+            eprintln!("{} exists; waiting", lock.display());
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
 /// Runs a family's cases and fails on any result that is neither equal nor [`KNOWN`].
 fn run_family(family: &str, cases: Vec<Case>) {
     let only = std::env::var("XUMA_CONF_ONLY").ok();
@@ -704,6 +752,7 @@ fn run_family(family: &str, cases: Vec<Case>) {
             continue;
         }
         assert!(case.slots.len() <= SLOTS, "{full}: more than {SLOTS} slots");
+        wait_for_gpu();
         let o = runner.run(family, case);
         let line = report_line(&o);
         if let Some(r) = &mut report {
@@ -886,6 +935,43 @@ fn conformance() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Every case whose console container is at hand translates, for both hosts' conventions (no GPU:
+/// what a machine without one can check). `XUMA_CONF_ONLY` narrows it.
+#[test]
+fn the_corpus_translates() {
+    let t = tools();
+    let only = std::env::var("XUMA_CONF_ONLY").ok();
+    let (mut done, mut refused) = (0, Vec::new());
+    for (family, cases) in corpus() {
+        for case in &cases {
+            let full = format!("{family}/{}", case.name);
+            if only.as_ref().is_some_and(|o| !full.contains(o.as_str())) {
+                continue;
+            }
+            let Ok(console) = container(&t, &family, case, "console") else { continue };
+            let start = std::time::Instant::now();
+            eprintln!("{full}: translating");
+            match translate(&console) {
+                Ok(_) => {
+                    let b = both(|| translate(&console).expect("translated a moment ago"));
+                    if let Err(e) = &b.vulkan {
+                        refused.push(format!("{full}: vkback's conventions: {e}"));
+                    }
+                    done += 1;
+                }
+                Err(e) => refused.push(format!("{full}: {e}")),
+            }
+            let took = start.elapsed();
+            if took.as_secs() >= 5 {
+                eprintln!("{full}: translated in {took:.1?}");
+            }
+        }
+    }
+    eprintln!("{done} cases translate; refused: {refused:#?}");
+    let unknown: Vec<&String> = refused.iter().filter(|r| !KNOWN.iter().any(|k| r.starts_with(&format!("{}:", k.0)))).collect();
+    assert!(unknown.is_empty(), "{unknown:#?}");
 }
 
 /// The corpus parses, and its names are unique (they name the fixtures).
