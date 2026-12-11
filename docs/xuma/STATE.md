@@ -56,6 +56,13 @@
   draw and dispatch finished: the fault is in unmarked work (prologues, copies, binds, present).
   Note: a crashed run can leave its boxon.exe alive holding VRAM (vk463 ran with half the budget);
   check for it before a run.
+* Direct mode's two halves (vk465, `BOXON_DIRECT_DESC=1` without the skip): recording falls (cut
+  scenes 6.1 ms a frame against about 8, boat 19.8 against about 25) but the frame does not: cut
+  scenes 19.0 fps, boat 8.8 (default about 21.5 / 15). The GPU pays more than the CPU saves; the
+  shaders now read every record from the title's heap through the window. The GPU hang comes at
+  the same place in every direct run (presents 4266-4543: umem's binds wait 10 s for the reader,
+  C6 queue waits given up at presents, then the title's watchdog ends at +0x23cf683), with or
+  without the skip, and no breadcrumbed draw or dispatch left unfinished.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 
