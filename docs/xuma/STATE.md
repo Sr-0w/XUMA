@@ -89,6 +89,15 @@
   path; and recording rose to 186 ms a frame in the cut scenes (placed views' direct path), 3.2 fps
   at the boat. The hang is to be found from the GPU side (which submission never completes), not
   from the value waits.
+* **Direct-mode hang, narrowed (vk468-vk471).** Not a semaphore cycle: with the bind log's new
+  per-slice timeline values (vk470), bind batch 311 waits for reader 1598 while the reader stands at
+  1596, and submission 1597 waits only for bind 308 (bound to 310): the GPU work of one renderer
+  submission never ends, and Windows resets the GPU (TDR) ~2 s later, before umem's 10 s time-out.
+  The C6 value waits given up at presents follow from the stopped GPU; they are not the cause.
+  vk464's breadcrumbs: every started op finished, the next issued op never started, so the hang is in
+  a command that was not marked (copies, resolves, structure builds now carry breadcrumbs too,
+  `crumbs::TAG_*`). vk471 (with them) did not hang: it ended at 225 s on crash G (+0x32629bb, read of
+  all-ones). Next: repeat with breadcrumbs until the hang names its command.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 

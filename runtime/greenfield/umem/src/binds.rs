@@ -525,6 +525,9 @@ impl Memory {
         let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
         let si = vk::SubmitInfo::default().command_buffers(cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&ss).push_next(&mut tsi);
         let r = unsafe { self.device.queue_submit(queue, &[si], fence) };
+        if crate::bindlog::on() {
+            crate::bindlog::line(format_args!("qsubmit {} signal {:?} waits binds {:?}", if is_reader { "reader" } else { "other" }, signal.map(|(_, v)| v), w.map(|(_, v)| v)));
+        }
         if let (Err(e), true, Some((s, v))) = (r, is_reader, signal) {
             // Its value was published: batches after it wait for it. The work did not go: the value is
             // reached from the host so they do not wait forever (the caller reports the failure).
@@ -710,9 +713,26 @@ impl Memory {
                 // the CPU first, on the sender thread only (never a title thread): per batch, on the
                 // exact values it needs, not a global wait. The GPU waits stay for drivers that honour them.
                 if !b.waits.is_empty() && std::thread::current().name() == Some("umem-binds") {
-                    let r = unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&b.waits).values(&b.wvals), 10_000_000_000) };
+                    // In 250 ms slices: with the bind log on, where each awaited timeline stands is
+                    // logged once a batch waits over a second (a GPU-side wait that never holds ends
+                    // the device in ~2 s on Windows, before the 10 s time-out could say which side stopped).
+                    let mut r = Err(vk::Result::TIMEOUT);
+                    for slice in 0..40 {
+                        r = unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&b.waits).values(&b.wvals), 250_000_000) };
+                        if r != Err(vk::Result::TIMEOUT) { break; }
+                        if slice >= 3 && crate::bindlog::on() {
+                            let have: Vec<String> = b.waits.iter().zip(&b.wvals).map(|(s, v)| format!("{} {v}/{:?}", if *s == o.tl { "binds" } else { "reader" }, unsafe { self.device.get_semaphore_counter_value(*s) })).collect();
+                            crate::bindlog::line(format_args!("waiting batch {} {}", b.n, have.join(" ")));
+                            crate::bindlog::flush();
+                        }
+                    }
                     if r.is_err() {
-                        crate::loud::fail("umem binds: a batch's dependencies were not met within 10 s", || format!("batch {}: {r:?}", b.n));
+                        // Where each awaited timeline stands: which side of the chain stopped.
+                        let have: Vec<String> = b.waits.iter().zip(&b.wvals).map(|(s, v)| {
+                            let c = unsafe { self.device.get_semaphore_counter_value(*s) };
+                            format!("{} waits {v}, has {c:?}", if *s == o.tl { "binds" } else { "reader" })
+                        }).collect();
+                        crate::loud::fail("umem binds: a batch's dependencies were not met within 10 s", || format!("batch {}: {r:?}; {}", b.n, have.join(", ")));
                     }
                 }
                 let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);

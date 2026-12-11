@@ -753,6 +753,22 @@ macro_rules! direct_or_tape {
     };
 }
 
+/// `direct_or_tape` with breadcrumbs (`VKB_BREADCRUMB=1`) around the op on a tape: for the commands
+/// other than draws and dispatches (copies, structure builds), so a GPU hang between two marked
+/// ops names its command. `tag` stands in the report's pipeline field (`crumbs::TAG_*`).
+macro_rules! crumbed_or_tape {
+    ($self:ident, $cb:ident, $tag:expr, $direct:expr, $op:expr) => {
+        if is_virtual($cb) {
+            let q = crate::crumbs::begin($tag, crate::crumbs::Kind::Dispatch);
+            if let Some(q) = q { $self.push($cb, Op::CrumbBegin(q)); }
+            $self.push($cb, $op);
+            if let Some(q) = q { $self.push($cb, Op::CrumbEnd(q)); }
+        } else {
+            unsafe { $direct }
+        }
+    };
+}
+
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 impl Tape {
     #[track_caller]
@@ -784,19 +800,19 @@ impl Tape {
         })
     }
     pub unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, t: vk::Buffer, r: &[vk::BufferCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_buffer(cb, s, t, r), Op::CopyBuffer(s, t, r.to_vec()))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_COPY_BUFFER, self.f.dev.cmd_copy_buffer(cb, s, t, r), Op::CopyBuffer(s, t, r.to_vec()))
     }
     pub unsafe fn cmd_copy_buffer_to_image(&self, cb: vk::CommandBuffer, s: vk::Buffer, i: vk::Image, l: vk::ImageLayout, r: &[vk::BufferImageCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_buffer_to_image(cb, s, i, l, r), Op::CopyBufferToImage(s, i, l, r.to_vec()))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_COPY_TO_IMAGE, self.f.dev.cmd_copy_buffer_to_image(cb, s, i, l, r), Op::CopyBufferToImage(s, i, l, r.to_vec()))
     }
     pub unsafe fn cmd_copy_image_to_buffer(&self, cb: vk::CommandBuffer, i: vk::Image, l: vk::ImageLayout, s: vk::Buffer, r: &[vk::BufferImageCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_image_to_buffer(cb, i, l, s, r), Op::CopyImageToBuffer(i, l, s, r.to_vec()))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_COPY_TO_BUFFER, self.f.dev.cmd_copy_image_to_buffer(cb, i, l, s, r), Op::CopyImageToBuffer(i, l, s, r.to_vec()))
     }
     pub unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageCopy]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_copy_image(cb, s, sl, t, tl, r), Op::CopyImage(s, sl, t, tl, r.to_vec()))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_COPY_IMAGE, self.f.dev.cmd_copy_image(cb, s, sl, t, tl, r), Op::CopyImage(s, sl, t, tl, r.to_vec()))
     }
     pub unsafe fn cmd_resolve_image(&self, cb: vk::CommandBuffer, s: vk::Image, sl: vk::ImageLayout, t: vk::Image, tl: vk::ImageLayout, r: &[vk::ImageResolve]) {
-        direct_or_tape!(self, cb, self.f.dev.cmd_resolve_image(cb, s, sl, t, tl, r), Op::ResolveImage(s, sl, t, tl, r.to_vec()))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_RESOLVE, self.f.dev.cmd_resolve_image(cb, s, sl, t, tl, r), Op::ResolveImage(s, sl, t, tl, r.to_vec()))
     }
     pub unsafe fn cmd_clear_color_image(&self, cb: vk::CommandBuffer, i: vk::Image, l: vk::ImageLayout, c: &vk::ClearColorValue, r: &[vk::ImageSubresourceRange]) {
         direct_or_tape!(self, cb, self.f.dev.cmd_clear_color_image(cb, i, l, c, r), Op::ClearColor(i, l, *c, r.to_vec()))
@@ -886,7 +902,7 @@ impl Tape {
     /// Pass E: `vkCmdBuildAccelerationStructuresKHR` of one info (`record_as_build`).
     pub unsafe fn cmd_build_as(&self, cb: vk::CommandBuffer, b: AsBuild) {
         let Some(a) = &self.f.accel else { panic!("tape: an acceleration-structure build without VK_KHR_acceleration_structure") };
-        direct_or_tape!(self, cb, record_as_build(a, cb, &b), Op::BuildAs(Box::new(b)))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_AS_BUILD, record_as_build(a, cb, &b), Op::BuildAs(Box::new(b)))
     }
     /// Pass E: `a`'s compacted size into query `q` of `p`.
     pub unsafe fn cmd_as_compacted_size(&self, cb: vk::CommandBuffer, a: vk::AccelerationStructureKHR, p: vk::QueryPool, q: u32) {
@@ -896,7 +912,7 @@ impl Tape {
     /// Pass E: `s` copied compacted into `t`.
     pub unsafe fn cmd_copy_as_compact(&self, cb: vk::CommandBuffer, s: vk::AccelerationStructureKHR, t: vk::AccelerationStructureKHR) {
         let Some(x) = &self.f.accel else { panic!("tape: a structure copy without VK_KHR_acceleration_structure") };
-        direct_or_tape!(self, cb, x.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(s).dst(t).mode(vk::CopyAccelerationStructureModeKHR::COMPACT)), Op::CopyAsCompact(s, t))
+        crumbed_or_tape!(self, cb, crate::crumbs::TAG_AS_COMPACT, x.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(s).dst(t).mode(vk::CopyAccelerationStructureModeKHR::COMPACT)), Op::CopyAsCompact(s, t))
     }
     pub unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, o: u64, s: u64, v: u32) {
         direct_or_tape!(self, cb, self.f.dev.cmd_fill_buffer(cb, b, o, s, v), Op::FillBuffer(b, o, s, v))

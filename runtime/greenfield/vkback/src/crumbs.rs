@@ -17,6 +17,16 @@ use ash::vk;
 /// Ops remembered (the newest `RING`; a loss is reported within one frame of work).
 pub const RING: usize = 1 << 16;
 
+/// The pipeline field of the ops other than draws and dispatches (`tape::crumbed_or_tape`): small
+/// values no pipeline handle takes.
+pub const TAG_COPY_BUFFER: u64 = 0xc1;
+pub const TAG_COPY_TO_IMAGE: u64 = 0xc2;
+pub const TAG_COPY_TO_BUFFER: u64 = 0xc3;
+pub const TAG_COPY_IMAGE: u64 = 0xc4;
+pub const TAG_RESOLVE: u64 = 0xc5;
+pub const TAG_AS_BUILD: u64 = 0xa5;
+pub const TAG_AS_COMPACT: u64 = 0xa6;
+
 /// What an op was, for the report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

@@ -120,3 +120,13 @@ pub(crate) fn flushed(buffers: usize, number: u64, after: u64, queued: usize, se
         b.clear();
     }
 }
+
+/// Writes out the buffered lines now (a wait that may end in a device loss).
+pub(crate) fn flush() {
+    if let Some(m) = log() {
+        let mut g = crate::lockwait::lock(&m).unwrap_or_else(|p| p.into_inner());
+        let (f, b) = &mut *g;
+        let _ = f.write_all(b);
+        b.clear();
+    }
+}
