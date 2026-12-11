@@ -60,6 +60,11 @@ pub type OnRemap = Box<dyn FnMut(u64) + Send>;
 /// Counts of what the renderer did and left out (rule 5).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts {
+    /// The front's time building and submitting (microseconds), and the most submissions the GPU
+    /// was behind at a submission.
+    pub submit_us: u64,
+    pub gpu_behind_max: u64,
+    pub gpu_behind_last: u64,
     pub executes: u64,
     pub lists: u64,
     pub lists_unknown: u64,
@@ -927,7 +932,8 @@ impl Renderer {
             return;
         }
         let Some(&(_, (a, len))) = self.derived_of.get(&id) else { return };
-        if let Some((h, zero)) = crate::audit::fingerprint(a, len) {
+        let mem = self.g.mem.clone();
+        if let Some((h, zero)) = crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
             self.fill_prints.insert(id, h);
             if zero {
                 self.audit.filled_empty += 1;
@@ -941,7 +947,8 @@ impl Renderer {
         let mut first = Vec::new();
         for (&id, &(_, (addr, len))) in self.derived_of.iter() {
             a.registered += 1;
-            match crate::audit::fingerprint(addr, len) {
+            let mem = &self.g.mem;
+            match crate::audit::fingerprint(addr, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
                 None => a.unreadable += 1,
                 Some((h, zero)) => {
                     if zero {
@@ -973,6 +980,16 @@ impl Renderer {
 
     /// Builds and submits `parts` (list, recording, calls) as one submission.
     fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)]) {
+        let t0 = std::time::Instant::now();
+        self.submit_parts_inner(parts);
+        self.counts.submit_us += t0.elapsed().as_micros() as u64;
+        // SAFETY: a timeline query on a live semaphore.
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        self.counts.gpu_behind_last = self.serial.saturating_sub(done);
+        self.counts.gpu_behind_max = self.counts.gpu_behind_max.max(self.counts.gpu_behind_last);
+    }
+
+    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)]) {
         self.take_made();
         let value = self.serial + 1;
         // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals

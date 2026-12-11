@@ -8,8 +8,9 @@ const SAMPLES: u64 = 64;
 const SPAN: usize = 64;
 
 /// A fingerprint of `len` bytes at `address`: an FNV-1a hash of 64 evenly spread 64-byte samples,
-/// and whether every sample was zero. `None` when the memory cannot be read.
-pub fn fingerprint(address: u64, len: u64) -> Option<(u64, bool)> {
+/// and whether every sample was zero, read through `read` (umem's own view of the pages: the title
+/// address may have no CPU mapping). `None` when the memory cannot be read.
+pub fn fingerprint(address: u64, len: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> Option<(u64, bool)> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut zero = true;
     let mut buf = [0u8; SPAN];
@@ -17,7 +18,7 @@ pub fn fingerprint(address: u64, len: u64) -> Option<(u64, bool)> {
     for k in 0..n {
         let at = address + (len.saturating_sub(SPAN as u64) * k / n.max(1)) / 64 * 64;
         let take = (SPAN as u64).min(len) as usize;
-        if !crate::selfread::read(at, &mut buf[..take]) {
+        if !read(at, &mut buf[..take]) {
             return None;
         }
         for &b in &buf[..take] {
