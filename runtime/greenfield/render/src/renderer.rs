@@ -81,6 +81,10 @@ pub struct Counts {
     pub pipelines_unserved_words: u64,
     /// Executes that waited for their pipelines, and the time they waited.
     pub pipeline_waits: u64,
+    /// Textures whose title memory another live texture also covers, and buffers made over a
+    /// texture's memory (the title writing a texture's bytes through another resource).
+    pub textures_aliased: u64,
+    pub buffers_over_textures: u64,
     pub pipeline_wait_us: u64,
 }
 
@@ -144,6 +148,9 @@ pub struct Renderer {
     serial: u64,
     mesh: ash::ext::mesh_shader::Device,
     rt: Option<crate::rt::Rt>,
+    /// Live textures' title memory: start to (end, resource), for the aliasing counts.
+    texture_spans: std::collections::BTreeMap<u64, (u64, u64)>,
+    span_of: FxMap<u64, u64>,
     /// Submissions in flight and what they hold; the device lost once said.
     flight: std::collections::VecDeque<(u64, String)>,
     device_lost: bool,
@@ -273,6 +280,8 @@ impl Renderer {
             serial: 0,
             mesh,
             rt,
+            texture_spans: std::collections::BTreeMap::new(),
+            span_of: FxMap::default(),
             flight: std::collections::VecDeque::new(),
             device_lost: false,
             in_flight: std::collections::VecDeque::new(),
@@ -404,11 +413,23 @@ impl Renderer {
         if d.is_buffer() {
             if let Some(a) = address {
                 self.t.res.buffer_made(id, BufferRes { address: a, size: d.width });
+                // A buffer over a texture's memory (the title may write the texture's bytes
+                // through it: measured, see `texture_spans`).
+                if self.overlaps(a, d.width.max(1), id) {
+                    self.counts.buffers_over_textures += 1;
+                }
             }
             return;
         }
         let key = frame::texture::TexKey::Object(id);
         let Some(info) = frame::texture::TextureInfo::build(key, d, address, None, 0) else { return };
+        if let (Some(a), Some(n)) = (address, info.tiled_bytes) {
+            if self.overlaps(a, n.max(1), id) {
+                self.counts.textures_aliased += 1;
+            }
+            self.texture_spans.insert(a, (a + n.max(1), id));
+            self.span_of.insert(id, a);
+        }
         let format = info.format;
         // A texture the GPU does not write takes its contents from title memory: registered with
         // the derived registry, filled again when its memory changes (C8).
@@ -517,6 +538,11 @@ impl Renderer {
             }
         }
         self.t.res.gone(id);
+        if let Some(a) = self.span_of.remove(&id) {
+            if self.texture_spans.get(&a).is_some_and(|v| v.1 == id) {
+                self.texture_spans.remove(&a);
+            }
+        }
         self.images.gone(id, self.serial);
         self.t.images.remove(&id);
         self.t.entries.remove(&id);
@@ -773,6 +799,11 @@ impl Renderer {
             self.t.rt.insert((pos, ordinal), rec);
             ordinal += 1;
         }
+    }
+
+    /// Whether `[a, a + n)` overlaps a live texture's title memory other than `id`'s.
+    fn overlaps(&self, a: u64, n: u64, id: u64) -> bool {
+        self.texture_spans.range(..a + n).next_back().is_some_and(|(_, &(end, other))| end > a && other != id)
     }
 
     /// An attachment view of image `resource` from its RTV/DSV description words.
