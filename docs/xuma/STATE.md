@@ -37,6 +37,16 @@
   large-bind speed, 3.09 G/s) changed no program's GPU time. The shaders' slow reads are not those
   ranges' translation. The census (`UMEM_BIND_SIZES`) and the probe stay. RGP still classes the frame
   CPU bound (GPU idle 37 %): next, the CPU side (recording ~25 ms a frame at the boat, LarpCity 3.7).
+* CPU: the renderer is busy the whole frame, mostly mirroring descriptor slots (vk451 window:
+  serial slot reads 1,040 ms, descriptor writes 550 ms, by kind placed buffer views 732, not a view
+  364, buffer views 362, texture views 344, constant views 302). Direct mode as it stands is not
+  the cure: vk460 (`BOXON_DIRECT_DESC=1 BOXON_DIRECT_SKIP=1`) cut scenes 19.2 fps, boat 7.6, recording
+  32 ms a frame, 54 C9.4 rewrites, 1 device loss; vk459 with `XUMA_PRESENT_DEPTH=1` stalls the
+  present 10 s a frame (the title's previous frame is not submitted yet) and still has C9.4
+  rewrites, so they are not our GPU's lag. The C9.4 check compares against the words at the call:
+  a record the title fills after recording and before its Execute is legal (the console's GPU reads
+  it at execution) and is counted as a rewrite. To settle first: the reference at the title's
+  Execute, on its own thread.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 
