@@ -150,8 +150,9 @@ impl Job for ListJob {
         if range.start > 0 {
             // A part after a cut: the earlier calls give the state, their work is dropped.
             w.builder.begin(Tape::default(), initial, i as u32);
-            for c in &list.calls[..range.start.min(list.calls.len())] {
+            for (k, c) in list.calls[..range.start.min(list.calls.len())].iter().enumerate() {
                 if let Ok(rec) = decode::decode_call(c.entry, id, list.args(c)) {
+                    w.builder.at = k as u32;
                     w.builder.call(&rec.call, tables, Some(list));
                 }
             }
@@ -159,9 +160,13 @@ impl Job for ListJob {
         } else {
             w.builder.begin(tape, initial, i as u32);
         }
-        for c in &list.calls[range.start.min(list.calls.len())..range.end.min(list.calls.len())] {
+        let first = range.start.min(list.calls.len());
+        for (k, c) in list.calls[first..range.end.min(list.calls.len())].iter().enumerate() {
             match decode::decode_call(c.entry, id, list.args(c)) {
-                Ok(rec) => w.builder.call(&rec.call, tables, Some(list)),
+                Ok(rec) => {
+                    w.builder.at = (first + k) as u32;
+                    w.builder.call(&rec.call, tables, Some(list))
+                }
                 Err(_) => undecoded += 1,
             }
         }

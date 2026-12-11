@@ -223,6 +223,9 @@ pub struct ListBuilder {
     /// The list's position in its Execute and its RT calls so far (`Catalog::rt_record`).
     list_pos: u32,
     rt_ordinal: u32,
+    /// The index, in the list's recording, of the call being built: a target slot is read as that
+    /// call read it (`ListRec::target_at`). Set by the caller before each `call`.
+    pub at: u32,
 }
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
@@ -304,6 +307,7 @@ impl Default for ListBuilder {
             gpu_writes: Vec::new(),
             list_pos: 0,
             rt_ordinal: 0,
+            at: 0,
         }
     }
 }
@@ -332,6 +336,7 @@ impl ListBuilder {
         self.tape = tape;
         self.list_pos = list_pos;
         self.rt_ordinal = 0;
+        self.at = 0;
         self.gpu_writes.clear();
         self.compute.reset();
         self.graphics.reset();
@@ -1017,8 +1022,9 @@ impl ListBuilder {
 
     /// The list's targets from their records (`depth`: the depth target's slot, if any).
     fn targets(&mut self, handles: &[u64], depth: Option<u64>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
+        let at = self.at;
         let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<TargetInfo> {
-            let Some(r) = list.and_then(|l| l.target(h)) else {
+            let Some(r) = list.and_then(|l| l.target_at(h, at)) else {
                 stats.target_no_record += 1;
                 return None;
             };
@@ -1176,7 +1182,7 @@ impl ListBuilder {
     ///   the whole image instead would clear what the title did not ask);
     /// * else the view's subresources, on the image outside any pass.
     fn clear(&mut self, handle: u64, depth: bool, value: impl Fn(&TargetInfo) -> (vk::ClearValue, vk::ImageAspectFlags), rects: &[frame::d3d::Rect], cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
-        let Some(t) = list.and_then(|l| l.target(handle)).and_then(|r| cat.target(r.resource, &r.desc, depth)) else {
+        let Some(t) = list.and_then(|l| l.target_at(handle, self.at)).and_then(|r| cat.target(r.resource, &r.desc, depth)) else {
             self.stats.unknown_target += 1;
             return;
         };

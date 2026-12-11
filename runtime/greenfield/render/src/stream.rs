@@ -38,8 +38,12 @@ pub struct Rec {
 pub struct ListRec {
     pub calls: Vec<Rec>,
     pub bytes: Vec<u8>,
-    /// Target records by slot address, as the calls that read them saw them (the latest of each).
+    /// Target records by slot address, as the calls that read them saw them: every version of a
+    /// slot's record, in the order the list's calls read them (the title writes other records
+    /// into a slot between two calls of one list).
     pub targets: Vec<(u64, TargetRecord)>,
+    /// For each of `targets`, the index (in `calls`) of the first call that read that version.
+    pub target_calls: Vec<u32>,
     pub closed: bool,
 }
 
@@ -48,6 +52,7 @@ impl ListRec {
         self.calls.clear();
         self.bytes.clear();
         self.targets.clear();
+        self.target_calls.clear();
         self.closed = false;
     }
 
@@ -57,9 +62,15 @@ impl ListRec {
         &self.bytes[c.args.clone()]
     }
 
-    /// The target record at slot address `handle`, as the list's calls read it.
+    /// The target record at slot address `handle`, as the list's last call that read it saw it.
     pub fn target(&self, handle: u64) -> Option<&TargetRecord> {
         self.targets.iter().rev().find(|(h, _)| *h == handle).map(|(_, r)| r)
+    }
+
+    /// The target record at slot address `handle` as call `call` (its index in `calls`) read it:
+    /// the latest version read by that call or an earlier one.
+    pub fn target_at(&self, handle: u64, call: u32) -> Option<&TargetRecord> {
+        (0..self.targets.len()).rev().find(|&i| self.targets[i].0 == handle && self.target_calls.get(i).copied().unwrap_or(0) <= call).map(|i| &self.targets[i].1)
     }
 }
 
@@ -198,11 +209,15 @@ impl Intake {
         let at = l.bytes.len();
         l.bytes.extend_from_slice(args);
         l.calls.push(Rec { entry, seq, args: at..at + args.len() });
+        let call = (l.calls.len() - 1) as u32;
         for t in self.pending_targets.drain(..) {
-            match l.targets.iter_mut().find(|(h, _)| *h == t.0) {
-                Some(slot) => *slot = t,
-                None => l.targets.push(t),
+            // A version is kept when it differs from the slot's latest: the calls before this one
+            // keep the record they read.
+            if l.targets.iter().rev().find(|(h, _)| *h == t.0).is_some_and(|(_, r)| *r == t.1) {
+                continue;
             }
+            l.targets.push(t);
+            l.target_calls.push(call);
         }
         if entry == Entry::ListClose as u16 {
             l.closed = true;
@@ -256,6 +271,44 @@ mod tests {
         assert_eq!(intake.stats.slot_reads_ignored, 1);
         let l10 = intake.list(10).unwrap();
         assert_eq!(l10.args(&l10.calls[1]), &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    }
+
+    fn target_event(out: &mut Vec<u8>, seq: u64, handle: u64, resource: u64) {
+        let mut p = handle.to_le_bytes().to_vec();
+        p.extend_from_slice(&frame::views::RTV_TAG.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&resource.to_le_bytes());
+        p.extend_from_slice(&[0; 24]);
+        ev(out, MEMORY, seq, &p);
+    }
+
+    /// The title writes another record into a target slot between two calls of one list: each
+    /// call keeps the record it read.
+    #[test]
+    fn each_call_keeps_the_target_record_it_read() {
+        let mut b = Vec::new();
+        call(&mut b, 1, Entry::ListReset, 10, &[0; 16]);
+        target_event(&mut b, 2, 0x500, 41);
+        call(&mut b, 3, Entry::Targets, 10, &[]);
+        call(&mut b, 4, Entry::Draw, 10, &[0; 16]);
+        // The same record read again: no new version.
+        target_event(&mut b, 5, 0x500, 41);
+        call(&mut b, 6, Entry::ClearRtv, 10, &[]);
+        // Another record in the same slot.
+        target_event(&mut b, 7, 0x500, 42);
+        call(&mut b, 8, Entry::Targets, 10, &[]);
+        call(&mut b, 9, Entry::ListClose, 10, &[]);
+        let mut intake = Intake::default();
+        intake.batch(&b, |_, _| {});
+        let l = intake.list(10).unwrap();
+        assert_eq!(l.targets.len(), 2);
+        assert_eq!(l.target_calls, [1, 4]);
+        assert_eq!(l.target_at(0x500, 1).map(|r| r.resource), Some(41));
+        assert_eq!(l.target_at(0x500, 3).map(|r| r.resource), Some(41), "the clear reads the first record");
+        assert_eq!(l.target_at(0x500, 4).map(|r| r.resource), Some(42));
+        assert_eq!(l.target_at(0x500, 0).map(|r| r.resource), None, "not read yet at the reset");
+        assert_eq!(l.target(0x500).map(|r| r.resource), Some(42));
+        assert_eq!(l.target_at(0x600, 9), None);
     }
 
     #[test]
