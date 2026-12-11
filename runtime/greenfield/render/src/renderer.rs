@@ -189,6 +189,9 @@ pub struct Renderer {
     dumper: Option<crate::dump::Dumper>,
     /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
     fill_prints: FxMap<u64, u64>,
+    /// With dumps: GPU copies into each texture and its fills from title memory.
+    copies_in: FxMap<u64, u32>,
+    fill_counts: FxMap<u64, u32>,
     audit: crate::audit::AuditStats,
     audit_first: Vec<String>,
     target_fail_first: Option<String>,
@@ -329,6 +332,8 @@ impl Renderer {
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
             fill_prints: FxMap::default(),
+            copies_in: FxMap::default(),
+            fill_counts: FxMap::default(),
             audit: crate::audit::AuditStats::default(),
             audit_first: Vec::new(),
             target_fail_first: None,
@@ -815,9 +820,22 @@ impl Renderer {
 
     /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
     fn prepare(&mut self, list: &crate::stream::ListRec) {
-        // With dumps: the textures the list's barriers name (what its passes, compute too, write).
+        // With dumps: the textures the list's barriers name (what its passes, compute too, write),
+        // and the GPU copies into textures.
         if self.dumper.is_some() {
             for c in &list.calls {
+                if c.entry == Entry::CopyTextureRegion as u16 || c.entry == Entry::CopyResource as u16 {
+                    if let Ok(rec) = decode::decode_call(c.entry, 0, list.args(c)) {
+                        let dst = match rec.call {
+                            Call::CopyTextureRegion { dst: Some(d), .. } => Some(d.resource),
+                            Call::CopyResource { dst, .. } => Some(dst),
+                            _ => None,
+                        };
+                        if let Some(d) = dst {
+                            *self.copies_in.entry(d).or_insert(0) += 1;
+                        }
+                    }
+                }
                 if c.entry != Entry::Barrier as u16 {
                     continue;
                 }
@@ -830,7 +848,7 @@ impl Renderer {
                     };
                     if let (Some(img), Some(d)) = (self.images.get(r), self.dumper.as_mut()) {
                         if img.samples == vk::SampleCountFlags::TYPE_1 && img.ty == vk::ImageType::TYPE_2D {
-                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r, title: 0 });
+                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r, title: 0, copies_in: 0, fills: 0 });
                         }
                     }
                 }
@@ -854,7 +872,7 @@ impl Renderer {
                 }
             }
             if let (Some(d), Some(t), Some(img)) = (self.dumper.as_mut(), self.t.targets.get(&key), self.images.get(r.resource)) {
-                d.note(crate::dump::Shot { image: t.image, format: img.format, extent: t.extent, mip: t.range.base_mip_level, layer: t.range.base_array_layer, depth: t.depth, resource: r.resource, title: 0 });
+                d.note(crate::dump::Shot { image: t.image, format: img.format, extent: t.extent, mip: t.range.base_mip_level, layer: t.range.base_array_layer, depth: t.depth, resource: r.resource, title: 0, copies_in: 0, fills: 0 });
             }
         }
     }
@@ -952,6 +970,7 @@ impl Renderer {
         if self.dumper.is_none() {
             return;
         }
+        *self.fill_counts.entry(id).or_insert(0) += 1;
         let Some(&(_, (a, len))) = self.derived_of.get(&id) else { return };
         let mem = self.g.mem.clone();
         if let Some((h, zero)) = crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
@@ -1286,7 +1305,7 @@ impl Renderer {
                             }
                             None => 0,
                         };
-                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id, title });
+                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id, title, copies_in: self.copies_in.get(&id).copied().unwrap_or(0), fills: self.fill_counts.get(&id).copied().unwrap_or(0) });
                     }
                 }
             }
@@ -1296,7 +1315,7 @@ impl Renderer {
         }
         if let Some(d) = self.dumper.as_mut() {
             if d.due() {
-                let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0], title: 0 };
+                let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0], title: 0, copies_in: 0, fills: 0 };
                 d.dump(&self.g, self.queue, self.pool, Some(shot));
             } else {
                 d.frame.clear();

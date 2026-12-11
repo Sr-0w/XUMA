@@ -29,6 +29,9 @@ pub struct Shot {
     pub resource: u64,
     /// For a texture check: its title memory now (0 not looked at, 1 zeros, 2 data, 3 unreadable).
     pub title: u8,
+    /// For a texture check: GPU copies into it and fills from title memory so far.
+    pub copies_in: u32,
+    pub fills: u32,
 }
 
 pub struct Dumper {
@@ -124,7 +127,7 @@ impl Dumper {
                     _ => {}
                 }
             }
-            out.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%, title memory {title}\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64));
+            out.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%, title memory {title}, copies in {}, fills {}\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64, s.copies_in, s.fills));
         }
         out.push_str(&format!("{stamp:04}-tex summary: {empty} of {total} sampled textures entirely zero; of those, title memory now: data {empty_title_data}, zeros {empty_title_zero}, unreadable {empty_title_unreadable}\n"));
         out
