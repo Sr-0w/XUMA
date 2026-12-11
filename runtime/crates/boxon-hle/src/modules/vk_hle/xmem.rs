@@ -808,12 +808,7 @@ impl Physical {
         } else {
             let r = umem::ledger::lock().show_extent(base as u64, &backings);
             match r {
-                Ok((gone, refused)) => {
-                    for (at, e) in refused {
-                        ledger_divergence("view shown", format_args!("{at:#x}: {e:?}"));
-                    }
-                    release_backings(gone);
-                }
+                Ok(gone) => release_backings(gone),
                 Err(e) => ledger_divergence("view shown", format_args!("{base:#x}+{len:#x}: {e:?}")),
             }
         }

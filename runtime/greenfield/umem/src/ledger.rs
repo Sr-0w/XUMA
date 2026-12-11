@@ -69,6 +69,10 @@ pub struct Page {
     pub backing: Backing,
     pub state: State,
     pub gen: u32,
+    /// Its birth: a count no other page of the process's ledger ever has. Numbers and backings
+    /// are given to later pages (a number as soon as the title's 21 bits ran out once); a
+    /// consumer that must know "the same page" compares births (the derived registry).
+    pub born: u64,
     /// Title addresses (page-aligned) that show it, in mapping order.
     pub views: Vec<u64>,
     /// The allocation it came from (first number of the call), for budgets and reports.
@@ -90,6 +94,8 @@ pub struct Transition {
     pub number: u64,
     pub backing: Backing,
     pub gen: u32,
+    /// The page's birth (`Page::born`).
+    pub born: u64,
     pub kind: TransitionKind,
 }
 
@@ -141,6 +147,8 @@ pub struct Ledger {
     /// allocation) takes them (`take_released`).
     released: Vec<Backing>,
     next: u64,
+    /// Pages made so far (`Page::born`).
+    births: u64,
     /// The next internal number (committed virtual memory's pages; never handed to the title).
     next_internal: u64,
     /// Transitions not yet taken by their consumer (`take_transitions`), recorded only while one is
@@ -211,6 +219,14 @@ impl Ledger {
         Ledger { next: FIRST_NUMBER, next_internal: NUMBER_LIMIT, ..Default::default() }
     }
 
+    /// A ledger whose first number is `first` (a multiple of [`FRAMES`] from [`FIRST_NUMBER`] to
+    /// [`NUMBER_LIMIT`]): the conformance suite starts one near the limit, where numbers are
+    /// taken from the free runs (a process reaches it after 2^21 pages allocated).
+    pub fn starting_at(first: u64) -> Ledger {
+        assert!(first % FRAMES == 0 && (FIRST_NUMBER..=NUMBER_LIMIT).contains(&first));
+        Ledger { next: first, next_internal: NUMBER_LIMIT, ..Default::default() }
+    }
+
     /// `n` new pages backed by `backing(i)`: their numbers, `FRAMES` apart, in one run.
     pub fn allocate(&mut self, n: u64, backing: impl Fn(u64) -> Backing) -> Result<u64, Refusal> {
         let mut seen = std::collections::HashSet::new();
@@ -225,7 +241,8 @@ impl Ledger {
             let number = first + i * FRAMES;
             let b = backing(i);
             self.by_backing.insert(b, number);
-            self.pages.insert(number, Page { backing: b, state: State::Owned, gen: 0, views: Vec::new(), allocation: first });
+            self.births += 1;
+            self.pages.insert(number, Page { backing: b, state: State::Owned, gen: 0, born: self.births, views: Vec::new(), allocation: first });
         }
         Ok(first)
     }
@@ -238,7 +255,9 @@ impl Ledger {
             return Ok(first);
         }
         // Past the title's 21 bits: the lowest run of free numbers.
-        let mut used: Vec<u64> = self.pages.keys().copied().collect();
+        // (The title's numbers only: committed memory's internal ones lie above the limit, and
+        // counted here they let a run end past it. Conformance D1.)
+        let mut used: Vec<u64> = self.pages.keys().copied().filter(|n| *n < NUMBER_LIMIT).collect();
         used.sort_unstable();
         let mut start = FIRST_NUMBER;
         for at in used.into_iter().chain([NUMBER_LIMIT]) {
@@ -260,8 +279,13 @@ impl Ledger {
         self.free_any(numbers)
     }
 
+    /// Refused whole, nothing changed: a number that names no page its owner still holds
+    /// (unknown, or freed already and waiting for its last view), or a number named twice. (The
+    /// list is the title's: a page named twice was a panic under the lock once the first naming
+    /// had dropped it, and a page freed twice a second `Freed` for its views. Conformance D4.)
     fn free_any(&mut self, numbers: &[u64]) -> Result<Vec<Backing>, Refusal> {
-        if let Some(&bad) = numbers.iter().find(|n| !self.pages.contains_key(n)) {
+        let mut named = std::collections::HashSet::with_capacity(numbers.len());
+        if let Some(&bad) = numbers.iter().find(|n| !self.pages.get(n).is_some_and(|p| p.state == State::Owned) || !named.insert(**n)) {
             return Err(Refusal::UnknownNumber(bad));
         }
         if let Some(&n) = numbers.iter().find(|n| self.leases.contains_key(n)) {
@@ -379,7 +403,8 @@ impl Ledger {
         LAST_SEQ.store(self.seq, std::sync::atomic::Ordering::Release);
         if self.watching {
             let stream = stream_position();
-            self.transitions.push(Transition { seq: self.seq, stream, addr, number, backing, gen, kind });
+            let born = self.pages.get(&number).map_or(0, |p| p.born);
+            self.transitions.push(Transition { seq: self.seq, stream, addr, number, backing, gen, born, kind });
         }
     }
 
@@ -469,11 +494,16 @@ impl Ledger {
         if self.at.get(&at).and_then(|n| self.pages.get(n)).is_some_and(|p| !matches!(p.backing, Backing::Chunk(..))) {
             return Err(Refusal::NotOwner(at));
         }
+        // (Before the page is made: a refused call leaves no page behind. Conformance D7.)
+        if at % PAGE != 0 {
+            return Err(Refusal::Unaligned(at));
+        }
         if !self.by_backing.contains_key(&backing) {
             let number = self.next_internal;
             self.next_internal += FRAMES;
             self.by_backing.insert(backing, number);
-            self.pages.insert(number, Page { backing, state: State::Owned, gen: 0, views: Vec::new(), allocation: number });
+            self.births += 1;
+            self.pages.insert(number, Page { backing, state: State::Owned, gen: 0, born: self.births, views: Vec::new(), allocation: number });
         }
         self.map_backing(at, backing)
     }
@@ -481,7 +511,16 @@ impl Ledger {
     /// The committed memory behind these backings is given back (a decommit or release): pages shown
     /// nowhere go, the others when their last view goes.
     pub fn free_committed(&mut self, backings: &[Backing]) -> Vec<Backing> {
-        let numbers: Vec<u64> = backings.iter().filter(|b| matches!(b, Backing::Chunk(..))).filter_map(|b| self.by_backing.get(b).copied()).collect();
+        // (Each page once, and not one given back already and still shown: `free_any` refuses
+        // the whole list for those.)
+        let mut numbers: Vec<u64> = Vec::new();
+        for b in backings.iter().filter(|b| matches!(b, Backing::Chunk(..))) {
+            if let Some(&n) = self.by_backing.get(b) {
+                if self.pages[&n].state == State::Owned && !numbers.contains(&n) {
+                    numbers.push(n);
+                }
+            }
+        }
         self.free_any(&numbers).unwrap_or_default()
     }
 
@@ -524,11 +563,12 @@ impl Ledger {
     }
 
     /// A mapping of `backings.len()` pages at `base`, page `k` showing `backings[k]`: recorded as one
-    /// extent, each page through [`Self::map_backing`]. The extent must not overlap another (the
-    /// mapping code removes what it replaces first): an overlap is refused before anything changes.
-    /// Returns the backings that became free and the pages that were refused (their address then
-    /// shows nothing: a broken invariant the caller makes loud).
-    pub fn show_extent(&mut self, base: u64, backings: &[Backing]) -> Result<(Vec<Backing>, Vec<(u64, Refusal)>), Refusal> {
+    /// extent, each page through [`Self::map_backing`]. Refused before anything changes: an
+    /// overlap with another extent (the mapping code removes what it replaces first), a backing
+    /// no page has. (Until the conformance suite, D6, a page whose backing was unknown was
+    /// skipped and the extent recorded over an address showing nothing: the ledger's own
+    /// invariant broken by a refused call.) Returns the backings that became free.
+    pub fn show_extent(&mut self, base: u64, backings: &[Backing]) -> Result<Vec<Backing>, Refusal> {
         if base % PAGE != 0 {
             return Err(Refusal::Unaligned(base));
         }
@@ -536,16 +576,37 @@ impl Ledger {
         if let Some((b, l)) = self.extent_overlapping(base, base + len) {
             return Err(Refusal::ExtentOverlap(b, l));
         }
-        let (mut gone, mut refused) = (Vec::new(), Vec::new());
-        for (k, &b) in backings.iter().enumerate() {
-            let at = base + k as u64 * PAGE;
-            match self.map_backing(at, b) {
-                Ok(g) => gone.extend(g),
-                Err(e) => refused.push((at, e)),
+        if let Some(&b) = backings.iter().find(|b| !self.by_backing.contains_key(b)) {
+            return Err(Refusal::UnknownBacking(b));
+        }
+        // A named page the title freed, still shown: it leaves the ledger if the pages placed
+        // before it replace its last view, and could not be shown then.
+        for (j, b) in backings.iter().enumerate() {
+            let page = &self.pages[&self.by_backing[b]];
+            if page.state != State::FreedShown {
+                continue;
+            }
+            let mut views = page.views.clone();
+            for (k, other) in backings[..j].iter().enumerate() {
+                let at = base + k as u64 * PAGE;
+                if other != b {
+                    views.retain(|v| *v != at);
+                } else if !views.contains(&at) {
+                    views.push(at);
+                }
+                if views.is_empty() {
+                    return Err(Refusal::UnknownBacking(*b));
+                }
             }
         }
-        self.extents.insert(base, len);
-        Ok((gone, refused))
+        let mut gone = Vec::new();
+        for (k, &b) in backings.iter().enumerate() {
+            gone.extend(self.map_backing(base + k as u64 * PAGE, b)?);
+        }
+        if len > 0 {
+            self.extents.insert(base, len);
+        }
+        Ok(gone)
     }
 
     /// The extent of a view whose pages umem published (module note): `backings.len()` pages at
@@ -565,7 +626,9 @@ impl Ledger {
                 return Err(Refusal::NotShown(at));
             }
         }
-        self.extents.insert(base, len);
+        if len > 0 {
+            self.extents.insert(base, len);
+        }
         Ok(())
     }
 
@@ -632,6 +695,11 @@ impl Ledger {
     pub fn split_extent(&mut self, base: u64, cut_from: u64, cut_to: u64) -> Option<Vec<Backing>> {
         let len = *self.extents.get(&base)?;
         let (from, to) = (cut_from.max(base), cut_to.min(base + len));
+        if from >= to {
+            // A cut outside the extent: nothing to cut (the extent grew or moved to the cut's
+            // bounds, over addresses showing nothing: conformance D5).
+            return Some(Vec::new());
+        }
         self.extents.remove(&base);
         let gone = if from < to { self.unmap(from, to - from).unwrap_or_default() } else { Vec::new() };
         if from > base {
@@ -931,8 +999,8 @@ mod tests {
         l.allocate(4, pool).unwrap();
         let a = 0x20_0000_0000u64;
         let b = a + 0x100_0000;
-        let (gone, refused) = l.show_extent(a, &[pool(0), pool(1), pool(2)]).unwrap();
-        assert!(gone.is_empty() && refused.is_empty());
+        let gone = l.show_extent(a, &[pool(0), pool(1), pool(2)]).unwrap();
+        assert!(gone.is_empty());
         assert_eq!(l.extent_at(a + 2 * PAGE + 7), Some((a, 3 * PAGE)));
         assert_eq!(l.extent_at(a + 3 * PAGE), None);
         assert!(matches!(l.show_extent(a + PAGE, &[pool(3)]), Err(Refusal::ExtentOverlap(x, _)) if x == a));
