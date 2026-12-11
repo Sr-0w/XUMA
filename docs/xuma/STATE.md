@@ -77,6 +77,13 @@
   resolve elsewhere (to find: which writer, likely a placed buffer view); with the cached memory in
   VRAM, likely because the CPU-side check reads a stale view. Two fixes to weigh: never submit past a
   given-up wait in a way that can close a cycle with a bind batch, and make the value's writer right.
+* **Correction of the per-program comparison above.** gpuprof serialises every op (ALL_COMMANDS
+  timestamps around each), so its per-program times are upper bounds with cold caches; LarpCity's
+  `LARP_CARD_TIMES` are not taken that way. The 3-7x per program is in part this artifact: the same
+  `Dispatch(320, 180, 1)` takes 215 us in RGP (vk450) where gpuprof gives 750 us. Compare RGP with
+  RGP only: frame at the boat ours ~60-65 ms with the GPU idle ~37 % (busy ~40 ms), LarpCity ~26 ms
+  with the GPU idle 5 % (busy ~25 ms). So the GPU gap is about 1.6x and the larger share of the
+  frame is the GPU waiting for our CPU: the renderer's recording (descriptor mirroring) comes first.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 
