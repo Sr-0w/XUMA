@@ -85,6 +85,15 @@ impl ImageRef {
     }
 }
 
+/// A command signature: the bytes per command and its arguments' types
+/// (`D3D12_INDIRECT_ARGUMENT_TYPE`: 0 draw, 1 draw indexed, 2 dispatch, 3 vertex buffer, 4 index
+/// buffer, 5 constant, 6 CBV, 7 SRV, 8 UAV, 9 rays, 10 mesh dispatch).
+#[derive(Clone, Debug, Default)]
+pub struct Signature {
+    pub stride: u32,
+    pub args: Vec<u32>,
+}
+
 /// What lists read of the renderer's state.
 pub trait Catalog: Sync {
     fn pipeline(&self, id: u64) -> Option<&PipelineEntry>;
@@ -100,6 +109,8 @@ pub trait Catalog: Sync {
     fn target(&self, resource: u64, desc: &[u32; 6], depth: bool) -> Option<TargetInfo>;
     /// A texture resource's image.
     fn image(&self, id: u64) -> Option<ImageRef>;
+    /// A command signature.
+    fn signature(&self, id: u64) -> Option<&Signature>;
 }
 
 /// What a list left out, counted (rule 5): calls this build does not handle yet, and references
@@ -122,6 +133,8 @@ pub struct ListStats {
     pub labels: u64,
     pub label_stamps_pending: u64,
     pub value_waits: u64,
+    pub indirect: u64,
+    pub indirect_pending: u64,
 }
 
 impl ListStats {
@@ -143,6 +156,8 @@ impl ListStats {
         self.labels += o.labels;
         self.label_stamps_pending += o.label_stamps_pending;
         self.value_waits += o.value_waits;
+        self.indirect += o.indirect;
+        self.indirect_pending += o.indirect_pending;
     }
 }
 
@@ -397,6 +412,7 @@ impl ListBuilder {
                 self.gfx.dirty |= D_VERTEX;
             }
             Call::DispatchMeshX { .. } => self.stats.graphics_pending += 1,
+            Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => self.indirect(*signature, *max, *args, *offset, *count, *count_offset, cat),
             Call::Write32 { address, value, b, .. } => {
                 self.end_pass();
                 if *b == 0 { self.label(*address, &value.to_le_bytes(), cat) } else { self.stats.label_stamps_pending += 1 }
@@ -478,6 +494,74 @@ impl ListBuilder {
         if let Some(m) = m {
             self.tape.barrier(&[m], &[]);
             self.stats.barriers += 1;
+        }
+    }
+
+    /// `ExecuteIndirect` of a signature with one draw, indexed draw, dispatch or mesh dispatch
+    /// argument: the GPU reads the commands and their count from the title's buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn indirect(&mut self, sig: u64, max: u32, args: u64, offset: u64, count: u64, count_offset: u64, cat: &dyn Catalog) {
+        let Some(s) = cat.signature(sig) else {
+            self.stats.indirect_pending += 1;
+            return;
+        };
+        let (kind, stride) = match s.args.as_slice() {
+            [k] => (*k, s.stride),
+            _ => {
+                self.stats.indirect_pending += 1;
+                return;
+            }
+        };
+        let Some(a) = cat.buffer(args) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        let len = u64::from(stride) * u64::from(max.max(1));
+        let Some((ab, ao)) = cat.locate(a.address + offset, len) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        // No count buffer: exactly `max` commands (a count of `max` read from a constant place would
+        // need a buffer; dispatches take the plain indirect call).
+        let counted = (count != 0).then(|| cat.buffer(count).and_then(|c| cat.locate(c.address + count_offset, 4))).flatten();
+        if count != 0 && counted.is_none() {
+            self.stats.unknown_buffer += 1;
+            return;
+        }
+        match kind {
+            0 | 1 | 10 => {
+                if !self.ready_to_draw(cat, kind != 10, kind == 1) {
+                    return;
+                }
+                let (cb, co) = counted.unwrap_or((vk::Buffer::null(), 0));
+                if counted.is_none() {
+                    let op = match kind {
+                        0 => Op::DrawIndirect { buffer: ab, offset: ao, count: max, stride },
+                        1 => Op::DrawIndexedIndirect { buffer: ab, offset: ao, count: max, stride },
+                        _ => {
+                            self.stats.indirect_pending += 1;
+                            return;
+                        }
+                    };
+                    self.tape.op(op);
+                } else {
+                    let op = match kind {
+                        0 => Op::DrawIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
+                        1 => Op::DrawIndexedIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
+                        _ => Op::DrawMeshIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
+                    };
+                    self.tape.op(op);
+                }
+                self.stats.indirect += 1;
+            }
+            2 if counted.is_none() && max == 1 => {
+                self.end_pass();
+                let Some(p) = self.bind(cat, vk::PipelineBindPoint::COMPUTE) else { return };
+                self.push(p, true, 0, cat);
+                self.tape.op(Op::DispatchIndirect { buffer: ab, offset: ao });
+                self.stats.indirect += 1;
+            }
+            _ => self.stats.indirect_pending += 1,
         }
     }
 
@@ -855,6 +939,9 @@ mod tests {
         fn image(&self, _: u64) -> Option<ImageRef> {
             None
         }
+        fn signature(&self, _: u64) -> Option<&Signature> {
+            None
+        }
     }
 
     fn cat() -> Cat {
@@ -917,6 +1004,9 @@ mod tests {
             })
         }
         fn image(&self, _: u64) -> Option<ImageRef> {
+            None
+        }
+        fn signature(&self, _: u64) -> Option<&Signature> {
             None
         }
     }

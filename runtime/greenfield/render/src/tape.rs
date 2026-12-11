@@ -90,6 +90,10 @@ pub enum Op {
     /// Clear attachments of the open pass (a span of `clears`: attachment, value, rect).
     ClearAttachments(Span),
     DrawMesh { x: u32, y: u32, z: u32 },
+    /// Indirect draws with a count read by the GPU (at most `max`).
+    DrawIndirectCount { buffer: vk::Buffer, offset: u64, count: vk::Buffer, count_offset: u64, max: u32, stride: u32 },
+    DrawIndexedIndirectCount { buffer: vk::Buffer, offset: u64, count: vk::Buffer, count_offset: u64, max: u32, stride: u32 },
+    DrawMeshIndirectCount { buffer: vk::Buffer, offset: u64, count: vk::Buffer, count_offset: u64, max: u32, stride: u32 },
     IndexBuffer { buffer: vk::Buffer, offset: u64, kind: vk::IndexType },
     Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 },
     DrawIndexed { indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32 },
@@ -312,6 +316,9 @@ impl Tape {
                         }
                     }
                     Op::DrawMesh { x, y, z } => mesh.cmd_draw_mesh_tasks(cb, x, y, z),
+                    Op::DrawIndirectCount { buffer, offset, count, count_offset, max, stride } => dev.cmd_draw_indirect_count(cb, buffer, offset, count, count_offset, max, stride),
+                    Op::DrawIndexedIndirectCount { buffer, offset, count, count_offset, max, stride } => dev.cmd_draw_indexed_indirect_count(cb, buffer, offset, count, count_offset, max, stride),
+                    Op::DrawMeshIndirectCount { buffer, offset, count, count_offset, max, stride } => mesh.cmd_draw_mesh_tasks_indirect_count(cb, buffer, offset, count, count_offset, max, stride),
                     Op::IndexBuffer { buffer, offset, kind } => dev.cmd_bind_index_buffer(cb, buffer, offset, kind),
                     Op::Draw { vertices, instances, first_vertex, first_instance } => dev.cmd_draw(cb, vertices, instances, first_vertex, first_instance),
                     Op::DrawIndexed { indices, instances, first_index, vertex_offset, first_instance } => {

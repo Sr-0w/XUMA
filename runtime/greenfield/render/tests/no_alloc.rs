@@ -130,6 +130,9 @@ mod list {
         fn image(&self, _: u64) -> Option<xuma_render::front::ImageRef> {
             None
         }
+        fn signature(&self, _: u64) -> Option<&xuma_render::front::Signature> {
+            None
+        }
     }
 
     /// Rules 1 and 2 on the list builder: a warm builder turns 10,000 dispatches with changing

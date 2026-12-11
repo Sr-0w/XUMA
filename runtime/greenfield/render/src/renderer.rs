@@ -76,6 +76,7 @@ pub struct Tables {
     res: Resources,
     targets: FxMap<(u64, [u32; 6], bool), TargetInfo>,
     images: FxMap<u64, crate::front::ImageRef>,
+    signatures: FxMap<u64, crate::front::Signature>,
     zero: u64,
     tables: u64,
 }
@@ -156,6 +157,7 @@ impl Renderer {
             res: Resources::default(),
             targets: FxMap::default(),
             images: FxMap::default(),
+            signatures: FxMap::default(),
             zero: zero.addr,
             tables: heap.tables.addr,
         };
@@ -230,6 +232,14 @@ impl Renderer {
                         self.t.view_heaps.insert(made, start);
                     }
                 }
+            }
+            Create::Signature { desc, args, .. } => {
+                let d = desc.unwrap_or(&[]);
+                let (stride, n) = (frame::rd::u32_at(d, 0), frame::rd::u32_at(d, 4) as usize);
+                let a = args.unwrap_or(&[]);
+                let each = if n == 0 { 16 } else { (a.len() / n).max(4) };
+                let types = (0..n).map(|i| frame::rd::u32_at(a, i * each)).collect();
+                self.t.signatures.insert(made, crate::front::Signature { stride, args: types });
             }
             Create::Heap { .. } => {
                 if let Some(a) = first {
@@ -617,6 +627,9 @@ impl Catalog for Tables {
     }
     fn image(&self, id: u64) -> Option<crate::front::ImageRef> {
         self.images.get(&id).copied()
+    }
+    fn signature(&self, id: u64) -> Option<&crate::front::Signature> {
+        self.signatures.get(&id)
     }
 }
 
