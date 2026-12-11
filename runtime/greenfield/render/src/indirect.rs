@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
-use crate::gpu::{Buffer, Gpu, Place};
+use crate::gpu::{Gpu, Place};
 use crate::push::{PUSH_WORDS, PushProgram, Src};
 
 
@@ -42,6 +42,9 @@ pub mod ty {
     pub const UNORDERED_ACCESS_VIEW: u32 = 8;
     pub const DISPATCH_RAYS: u32 = 9;
     pub const DISPATCH_MESH: u32 = 10;
+    /// The console's single dispatch (frame `IndirectKind::DispatchSingle`): a dispatch's
+    /// 12-byte record.
+    pub const DISPATCH_SINGLE: u32 = 105;
 }
 
 /// One argument of a signature, with its byte offset in each command.
@@ -81,6 +84,7 @@ impl Signature {
                 ty::DRAW => (Arg::Run { kind: t, at }, 16),
                 ty::DRAW_INDEXED => (Arg::Run { kind: t, at }, 20),
                 ty::DISPATCH | ty::DISPATCH_MESH => (Arg::Run { kind: t, at }, 12),
+                ty::DISPATCH_SINGLE => (Arg::Run { kind: ty::DISPATCH, at }, 12),
                 ty::VERTEX_BUFFER_VIEW => (Arg::Vertex { slot: w(4), at }, 16),
                 ty::INDEX_BUFFER_VIEW => (Arg::Index { at }, 16),
                 ty::CONSTANT => (Arg::Constant { root: w(4), dest: w(8), count: w(12), at }, 4 * w(12)),
@@ -242,59 +246,7 @@ pub fn program(sig: &Signature, push: &PushProgram, base: &[u32; PUSH_WORDS], th
 
 use umem::vkext_dgc as dgc;
 
-/// A ring of chunks of one kind of memory, reused by timeline value.
-struct Ring {
-    account: &'static str,
-    usage: vk::BufferUsageFlags,
-    extra: vk::BufferUsageFlags2KHR,
-    place: Place,
-    chunk: u64,
-    /// Chunks with the timeline value of the last work that used them.
-    chunks: Vec<(Buffer, u64)>,
-    cur: usize,
-    used: u64,
-}
-
-impl Ring {
-    fn new(account: &'static str, usage: vk::BufferUsageFlags, extra: vk::BufferUsageFlags2KHR, place: Place, chunk: u64) -> Ring {
-        Ring { account, usage, extra, place, chunk, chunks: Vec::new(), cur: usize::MAX, used: 0 }
-    }
-
-    /// `size` bytes aligned to `align`, in a memory type of `type_bits`, for work of timeline
-    /// value `value`, the GPU having done `done`: (chunk, offset).
-    #[allow(clippy::too_many_arguments)]
-    fn alloc(&mut self, g: &Gpu, size: u64, align: u64, type_bits: u32, value: u64, done: u64) -> Result<(usize, u64), String> {
-        let align = align.max(16);
-        let fits = |b: &Buffer| type_bits & (1 << b.ty) != 0;
-        if self.cur != usize::MAX && fits(&self.chunks[self.cur].0) {
-            let at = self.used.next_multiple_of(align);
-            if at + size <= self.chunks[self.cur].0.size {
-                self.used = at + size;
-                self.chunks[self.cur].1 = value;
-                return Ok((self.cur, at));
-            }
-        }
-        let need = size.max(self.chunk);
-        let reuse = (0..self.chunks.len()).find(|&i| i != self.cur && self.chunks[i].1 <= done && self.chunks[i].0.size >= need && fits(&self.chunks[i].0));
-        let i = match reuse {
-            Some(i) => i,
-            None => {
-                let b = g.buffer_with(umem::budget::Account::Other(self.account), need, self.usage, self.extra, self.place, type_bits)?;
-                self.chunks.push((b, 0));
-                self.chunks.len() - 1
-            }
-        };
-        // A chunk's base is aligned far past any requirement (a whole allocation).
-        self.cur = i;
-        self.used = size;
-        self.chunks[i].1 = value;
-        Ok((i, 0))
-    }
-
-    fn buffer(&self, i: usize) -> &Buffer {
-        &self.chunks[i].0
-    }
-}
+use crate::ring::Ring;
 
 /// The layout of the rewritten commands: what the driver needs to read them.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -621,6 +573,13 @@ mod tests {
         assert_eq!(p.push_len, 1);
         assert_eq!(p.words[0], [op(OP_MUL, 0), 64]);
         assert_eq!(p.out_words(), 4);
+    }
+
+    #[test]
+    fn the_console_single_dispatch_is_a_dispatch() {
+        let s = Signature::parse(12, &desc(ty::DISPATCH_SINGLE, 0, 0, 0), 1);
+        assert!(s.refused.is_empty());
+        assert_eq!(s.run(), Some((ty::DISPATCH, 0)));
     }
 
     #[test]

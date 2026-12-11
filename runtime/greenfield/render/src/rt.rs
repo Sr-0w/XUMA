@@ -1,0 +1,1085 @@
+//! Hardware ray tracing: the title's acceleration structures as Vulkan ones.
+//!
+//! **Contract.** The title builds console structures (`HwRtBuild`, `HwRtCopy`) and its traversal
+//! code, lifted to ray queries by the translator, finds a top level by its console address: a
+//! hash of the address in the tables buffer (`TLAS_KEYS`, every one of `TLAS_PROBES` entries
+//! probed) gives an entry, whose host structure address is in the top-level table (set 0 binding
+//! 7); entry 0 is an empty top level (every ray misses). The lifted code reads the hit triangle's
+//! vertices by position fetch, in the title's order, in object space, unquantised; geometry and
+//! primitive indices and instance words are the title's.
+//!
+//! **Design.**
+//! * One owner: the front plans every build and copy of an Execute in list order before the lists
+//!   are built; a worker only records the plan ([`RtRecord`]).
+//! * The books ([`crate::rt_book`]): who names and who keeps each structure, by counts; the
+//!   top-level table's entries, released once the GPU passed their last use.
+//! * Inputs made on the card from title memory in one dispatch per call
+//!   (`shaders/rt_inputs.comp`); a top level's instance job marks the bottom levels its instances
+//!   named, and once its build completed it keeps only those.
+//! * Every build is prepared whole (sizes, structure, scratch, inputs) before anything is named or
+//!   published; a build that cannot be made is discarded and its address names nothing (no stale
+//!   structure answers for content the title replaced).
+//! * A build always makes a new structure: work already submitted keeps tracing the old one.
+//! * Compaction on the card: bottom levels report their compacted size (query); the title's
+//!   compacting copy gets a compacted structure, and a bottom level unchanged for a while is
+//!   compacted in place of itself. The postbuild answers stay the console's sizes, the ones the
+//!   title places its copies with and our registrations cover.
+//! * Memory: structures in chunks with free lists; chunks left empty are given back under VRAM
+//!   pressure.
+//! * Counted, never approximated: every refusal is in the report's IGNORED line; an instance
+//!   naming no known structure is a rule-32 error in STRICT.
+
+use std::collections::HashMap;
+
+use ash::vk;
+use frame::hwrt::{Build, Geometry, NULL_GEOMETRY};
+
+use crate::gpu::{Buffer, Gpu, Place};
+use crate::ring::Ring;
+use crate::rt_book::{Book, Sid};
+
+const RT_INPUTS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rt_inputs.spv"));
+
+/// Console index formats (DXGI numbers).
+const IFMT_R16_UINT: u32 = 57;
+const IFMT_R32_UINT: u32 = 42;
+const IFMT_R32_TYPELESS: u32 = 39;
+/// The console's meshlet index stream.
+const IFMT_MESHLET: u32 = 53;
+/// The console's quantised 24-24-16 positions.
+const VFMT_QUANT24: u32 = 16;
+/// Compacted-size query slots.
+const QUERIES: u32 = 4096;
+/// Rounds a bottom level stays unchanged before it is compacted in place of itself.
+const COMPACT_AFTER: u64 = 64;
+
+/// `rt_inputs.comp` modes.
+mod mode {
+    pub const IB16: u32 = 0;
+    pub const IB32: u32 = 1;
+    pub const MESHLET: u32 = 2;
+    pub const POSITIONS: u32 = 3;
+    pub const QUANT24: u32 = 4;
+    pub const TRANSFORM: u32 = 5;
+    pub const INSTANCES: u32 = 6;
+}
+
+/// How the positions of a console vertex format are read (encoding in the low byte, components
+/// above), `None` for a format the console builder does not take.
+pub fn vertex_kind(fmt: u32) -> Option<u32> {
+    let k = |enc: u32, comps: u32| Some(enc | comps << 8);
+    match fmt {
+        1 | 2 | 5 | 6 => k(0, 3),
+        15 => k(0, 2),
+        9 | 10 => k(1, 3),
+        33 | 34 => k(1, 2),
+        11 => k(2, 3),
+        35 => k(2, 2),
+        13 => k(3, 3),
+        37 => k(3, 2),
+        28 => k(4, 3),
+        49 => k(4, 2),
+        31 => k(5, 3),
+        51 => k(5, 2),
+        24 => k(6, 3),
+        _ => None,
+    }
+}
+
+/// One job of `rt_inputs.comp` (16 words).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Job {
+    src: u64,
+    dst: u64,
+    aux: u64,
+    count: u32,
+    limit: u32,
+    mode: u32,
+    fmt: u32,
+    first: u32,
+    _pad: u32,
+    bits: u64,
+    _pad2: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Job>() == 64);
+
+/// One geometry of a build, as plain data (the Vulkan structures are made at recording).
+#[derive(Clone, Copy, Debug)]
+pub enum Geom {
+    Triangles { flags: u32, vertices: u64, max_vertex: u32, indices: u64, transform: u64 },
+    Aabbs { flags: u32, data: u64, stride: u64 },
+    Instances { data: u64 },
+}
+
+impl Geom {
+    fn vk(&self) -> vk::AccelerationStructureGeometryKHR<'static> {
+        match *self {
+            Geom::Triangles { flags, vertices, max_vertex, indices, transform } => {
+                let tri = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                    .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vertices })
+                    .vertex_stride(12)
+                    .max_vertex(max_vertex)
+                    .index_type(if indices == 0 { vk::IndexType::NONE_KHR } else { vk::IndexType::UINT32 })
+                    .index_data(vk::DeviceOrHostAddressConstKHR { device_address: indices })
+                    .transform_data(vk::DeviceOrHostAddressConstKHR { device_address: transform });
+                vk::AccelerationStructureGeometryKHR::default()
+                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                    .flags(vk::GeometryFlagsKHR::from_raw(flags))
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri })
+            }
+            Geom::Aabbs { flags, data, stride } => vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::AABBS)
+                .flags(vk::GeometryFlagsKHR::from_raw(flags))
+                .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs: vk::AccelerationStructureGeometryAabbsDataKHR::default().data(vk::DeviceOrHostAddressConstKHR { device_address: data }).stride(stride) }),
+            Geom::Instances { data } => vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+                .geometry(vk::AccelerationStructureGeometryDataKHR { instances: vk::AccelerationStructureGeometryInstancesDataKHR::default().data(vk::DeviceOrHostAddressConstKHR { device_address: data }) }),
+        }
+    }
+}
+
+/// One structure build of a record.
+#[derive(Clone, Debug)]
+pub struct AsBuild {
+    pub top: bool,
+    pub flags: vk::BuildAccelerationStructureFlagsKHR,
+    pub dst: vk::AccelerationStructureKHR,
+    pub scratch: u64,
+    pub geoms: Vec<Geom>,
+    pub counts: Vec<u32>,
+    /// The compacted-size query slot it reports to.
+    pub query: Option<u32>,
+}
+
+/// What recording an [`RtRecord`] needs (cloned to the workers once per round).
+#[derive(Clone)]
+pub struct RtCtx {
+    pub accel: ash::khr::acceleration_structure::Device,
+    pub inputs: (vk::Pipeline, vk::PipelineLayout),
+    pub table: vk::Buffer,
+    pub queries: vk::QueryPool,
+}
+
+/// What is recorded for one `HwRtBuild` or `HwRtCopy` call (or the front's own maintenance),
+/// planned by the front. In this order: inputs, bottom levels and their size queries, top levels,
+/// compacting copies, top-level table entries.
+#[derive(Clone, Debug, Default)]
+pub struct RtRecord {
+    /// The inputs' dispatch: jobs table, job count, elements, counters.
+    pub inputs: Option<(u64, u32, u32, u64)>,
+    pub builds: Vec<AsBuild>,
+    /// Compacting copies: (source, destination).
+    pub compactions: Vec<(vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>,
+    /// Top-level table entries to write, in this order: (entry, host structure address).
+    pub table: Vec<(u32, u64)>,
+    /// Postbuild answers: (title address, value).
+    pub postbuild: Vec<(u64, u64)>,
+}
+
+impl RtRecord {
+    pub fn is_empty(&self) -> bool {
+        self.inputs.is_none() && self.builds.is_empty() && self.compactions.is_empty() && self.table.is_empty()
+    }
+}
+
+/// One host structure's Vulkan side.
+struct Host {
+    accel: vk::AccelerationStructureKHR,
+    addr: u64,
+    storage: (usize, u64, u64),
+    /// Compacted-size query slot, then the size it reported.
+    query: Option<u32>,
+    compacted: Option<u64>,
+    /// The round it was made at, and whether it is a compacted copy.
+    round: u64,
+    compact: bool,
+    /// A top level's bitmap of the snapshot rows its instances named (host pointer, words).
+    bits: Option<(*const u32, u32)>,
+}
+
+/// Device memory for structures: chunks with first-fit free lists.
+struct AsHeap {
+    chunks: Vec<Option<(Buffer, Vec<(u64, u64)>)>>,
+    chunk: u64,
+}
+
+impl AsHeap {
+    fn alloc(&mut self, g: &Gpu, size: u64) -> Result<(usize, u64), String> {
+        let size = size.next_multiple_of(256);
+        for (i, c) in self.chunks.iter_mut().enumerate() {
+            let Some((_, free)) = c else { continue };
+            if let Some(k) = free.iter().position(|&(_, n)| n >= size) {
+                let (at, n) = free[k];
+                if n == size {
+                    free.remove(k);
+                } else {
+                    free[k] = (at + size, n - size);
+                }
+                return Ok((i, at));
+            }
+        }
+        let n = size.max(self.chunk);
+        let b = g.buffer(umem::budget::Account::Other("xuma rt structures"), n, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, Place::Device)?;
+        let free = if n > size { vec![(size, n - size)] } else { vec![] };
+        let i = match self.chunks.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                self.chunks.push(None);
+                self.chunks.len() - 1
+            }
+        };
+        self.chunks[i] = Some((b, free));
+        Ok((i, 0))
+    }
+
+    fn buffer(&self, chunk: usize) -> vk::Buffer {
+        self.chunks[chunk].as_ref().map_or(vk::Buffer::null(), |c| c.0.buf)
+    }
+
+    fn free(&mut self, chunk: usize, at: u64, size: u64) {
+        let size = size.next_multiple_of(256);
+        let Some((_, free)) = self.chunks[chunk].as_mut() else { return };
+        let k = free.partition_point(|&(a, _)| a < at);
+        free.insert(k, (at, size));
+        if k + 1 < free.len() && free[k].0 + free[k].1 == free[k + 1].0 {
+            free[k].1 += free[k + 1].1;
+            free.remove(k + 1);
+        }
+        if k > 0 && free[k - 1].0 + free[k - 1].1 == free[k].0 {
+            free[k - 1].1 += free[k].1;
+            free.remove(k);
+        }
+    }
+
+    /// Gives back the chunks no structure uses (all of them under `pressure`, else all but one
+    /// spare); the bytes given back.
+    fn trim(&mut self, g: &Gpu, pressure: bool) -> u64 {
+        let mut spare = if pressure { 0 } else { 1 };
+        let mut given = 0;
+        for c in &mut self.chunks {
+            let empty = c.as_ref().is_some_and(|(b, f)| f.len() == 1 && f[0] == (0, b.size));
+            if !empty {
+                continue;
+            }
+            if spare > 0 {
+                spare -= 1;
+                continue;
+            }
+            if let Some((b, _)) = c.take() {
+                given += b.size;
+                g.destroy(b);
+            }
+        }
+        given
+    }
+}
+
+/// What the manager did and refused.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtStats {
+    pub blas: u64,
+    pub tlas: u64,
+    pub copies: u64,
+    pub updates_built_whole: u64,
+    pub postbuild: u64,
+    pub structures: u64,
+    pub destroyed: u64,
+    pub forgotten: u64,
+    pub tables: u64,
+    pub narrowed: u64,
+    pub compactions_asked: u64,
+    pub compactions_deferred: u64,
+    pub compactions_own: u64,
+    pub compacted_saved: u64,
+    pub entries_released: u64,
+    pub bytes_given_back: u64,
+    /// Refused (IGNORED): builds that could not be made, copies of unknown structures or
+    /// modes, geometries the console builder does not take, top levels past the table.
+    pub builds_failed: u64,
+    pub copies_refused: u64,
+    pub geometries_refused: u64,
+    pub table_full: u64,
+    /// The title's own inputs out of range, as `rt_inputs.comp` counts them.
+    pub inputs_altered: [u64; 4],
+    pub instances_unresolved: u64,
+}
+
+/// The hardware-RT manager (front thread only).
+pub struct Rt {
+    accel: ash::khr::acceleration_structure::Device,
+    pub inputs_pipeline: vk::Pipeline,
+    pub inputs_layout: vk::PipelineLayout,
+    heap: AsHeap,
+    ring: Ring,
+    upload: Ring,
+    scratch_align: u64,
+    pub book: Book,
+    hosts: HashMap<Sid, Host>,
+    snapshot_buffers: HashMap<u32, (Buffer, u32)>,
+    /// The top-level table (set 0 binding 7) and the empty top level at entry 0.
+    pub table_buffer: Buffer,
+    /// The keys' area of the heap's tables buffer (`TLAS_KEYS`), 8 bytes an entry.
+    keys: *mut u8,
+    empty: Option<(vk::AccelerationStructureKHR, u64)>,
+    /// Entries to point at the empty top level before the next lists (top levels forgotten).
+    pub pending_table: Vec<(u32, u64)>,
+    queries: vk::QueryPool,
+    free_queries: Vec<u32>,
+    /// Bottom levels to compact in place of themselves at the next maintenance.
+    due: Vec<Sid>,
+    /// Derived registrations of console structures: id to console address, and back.
+    derived: HashMap<umem::derived::DerivedId, u64>,
+    derived_of: HashMap<u64, (umem::derived::DerivedId, u64)>,
+    counters: Buffer,
+    pub stats: RtStats,
+    /// The first reason a build or copy was refused (the report says it).
+    pub first_error: Option<String>,
+    value: u64,
+    done: u64,
+    round: u64,
+}
+
+// SAFETY: Vulkan handles and mapped buffers used by the front's thread.
+unsafe impl Send for Rt {}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE` answers: the console's sizes,
+/// the ones the title places its copies with (our registrations cover the same bytes).
+fn answers(b: &Build, out: &mut Vec<(u64, u64)>) {
+    for &(address, kind) in &b.postbuild {
+        match kind {
+            // Compacted and current size.
+            0 | 3 => out.push((address, b.told)),
+            // Serialization: size and bottom-level pointers.
+            2 => {
+                out.push((address, b.told));
+                out.push((address + 8, 0));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Planning state of one call: the jobs and the record.
+struct Call {
+    jobs: Vec<Job>,
+    rec: RtRecord,
+}
+
+impl Rt {
+    /// The manager, or `None` when hardware RT is switched off.
+    pub fn new(g: &Gpu, heap: &crate::heap::Heap) -> Result<Option<Rt>, String> {
+        if !umem::hw_rt_requested() {
+            return Ok(None);
+        }
+        let accel = ash::khr::acceleration_structure::Device::new(&g.instance, &g.dev);
+        let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        // SAFETY: a query on a live physical device; the chain lives across the call.
+        unsafe { g.instance.get_physical_device_properties2(g.pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props)) };
+        let e = |x: vk::Result| format!("rt: {x}");
+        // SAFETY: object creation on a live device.
+        let (inputs_layout, inputs_pipeline, queries) = unsafe {
+            let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 28 }];
+            let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).map_err(e)?;
+            let code: Vec<u32> = RT_INPUTS_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(e)?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
+            g.dev.destroy_shader_module(module, None);
+            let pipe = r.map_err(|(_, x)| e(x))?[0];
+            let qp = g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(QUERIES), None).map_err(e)?;
+            (layout, pipe, qp)
+        };
+        let entries = vkshader::emit::TLAS_TABLE_ENTRIES as usize;
+        let table_buffer = g.buffer(umem::budget::Account::Other("xuma rt top levels"), entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
+        let counters = g.buffer(umem::budget::Account::Other("xuma rt counters"), 64, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
+        let keys_end = u64::from(vkshader::emit::TLAS_KEYS) + entries as u64 * 8;
+        if keys_end > heap.tables.size {
+            return Err(format!("the tables buffer ({} B) has no room for the top-level keys (to {keys_end})", heap.tables.size));
+        }
+        // SAFETY: fresh mapped buffers no GPU work reads yet; the keys' area is inside the tables.
+        let keys = unsafe {
+            std::ptr::write_bytes(table_buffer.ptr, 0, entries * 8);
+            std::ptr::write_bytes(counters.ptr, 0, 64);
+            heap.tables.ptr.add(vkshader::emit::TLAS_KEYS as usize)
+        };
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        Ok(Some(Rt {
+            accel,
+            inputs_pipeline,
+            inputs_layout,
+            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20 },
+            ring: Ring::new("xuma rt inputs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Device, 32 << 20),
+            upload: Ring::new("xuma rt jobs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 4 << 20),
+            scratch_align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
+            book: Book::new(entries),
+            hosts: HashMap::new(),
+            snapshot_buffers: HashMap::new(),
+            table_buffer,
+            keys,
+            empty: None,
+            pending_table: Vec::new(),
+            queries,
+            free_queries: (0..QUERIES).rev().collect(),
+            due: Vec::new(),
+            derived: HashMap::new(),
+            derived_of: HashMap::new(),
+            counters,
+            stats: RtStats::default(),
+            first_error: None,
+            value: 0,
+            done: 0,
+            round: 0,
+        }))
+    }
+
+    pub fn ctx(&self) -> RtCtx {
+        RtCtx { accel: self.accel.clone(), inputs: (self.inputs_pipeline, self.inputs_layout), table: self.table_buffer.buf, queries: self.queries }
+    }
+
+    /// The Execute's timeline value and the GPU's progress: what completed is collected first,
+    /// before this round allocates anything (the leases it reads back are not reused before).
+    pub fn round(&mut self, g: &Gpu, value: u64, done: u64) {
+        self.value = value;
+        self.done = done;
+        self.round += 1;
+        self.collect(g, done);
+    }
+
+    fn refuse(&mut self, why: impl FnOnce() -> String) {
+        if self.first_error.is_none() {
+            self.first_error = Some(why());
+        }
+    }
+
+    /// Storage and a Vulkan structure of `size` bytes.
+    fn make(&mut self, g: &Gpu, size: u64, top: bool) -> Result<(vk::AccelerationStructureKHR, u64, (usize, u64, u64)), String> {
+        let (chunk, at) = self.heap.alloc(g, size)?;
+        let ci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(self.heap.buffer(chunk))
+            .offset(at)
+            .size(size)
+            .ty(if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL });
+        // SAFETY: object creation on a live device; the storage is this structure's.
+        let accel = match unsafe { self.accel.create_acceleration_structure(&ci, None) } {
+            Ok(a) => a,
+            Err(x) => {
+                self.heap.free(chunk, at, size);
+                return Err(format!("acceleration structure: {x}"));
+            }
+        };
+        // SAFETY: a query on the structure just made.
+        let addr = unsafe { self.accel.get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
+        Ok((accel, addr, (chunk, at, size)))
+    }
+
+    /// A host structure of `size` bytes in the books (named by nobody, not recorded yet).
+    fn create(&mut self, g: &Gpu, size: u64, top: bool, compact: bool) -> Result<Sid, String> {
+        let (accel, addr, storage) = self.make(g, size, top)?;
+        let s = self.book.create(top, self.value);
+        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None });
+        self.stats.structures += 1;
+        Ok(s)
+    }
+
+    /// Destroys structure `s`'s Vulkan side (the books let it go).
+    fn destroy(&mut self, s: Sid) {
+        if let Some(h) = self.hosts.remove(&s) {
+            // SAFETY: the books say no submission and no live top level uses it.
+            unsafe { self.accel.destroy_acceleration_structure(h.accel, None) };
+            self.heap.free(h.storage.0, h.storage.1, h.storage.2);
+            if let Some(q) = h.query {
+                self.free_queries.push(q);
+            }
+            self.stats.destroyed += 1;
+        }
+    }
+
+    /// A prepared structure whose build is given up: never recorded, let go now.
+    fn discard(&mut self, s: Sid) {
+        self.book.discard(s);
+        self.destroy(s);
+        self.stats.destroyed -= 1;
+        self.stats.structures -= 1;
+    }
+
+    fn sizes(&self, geoms: &[Geom], counts: &[u32], top: bool, flags: vk::BuildAccelerationStructureFlagsKHR) -> (u64, u64) {
+        let vg: Vec<vk::AccelerationStructureGeometryKHR<'_>> = geoms.iter().map(Geom::vk).collect();
+        let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(ty).flags(flags).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&vg);
+        let mut s = vk::AccelerationStructureBuildSizesInfoKHR::default();
+        // SAFETY: a query; the geometry descriptions live across the call.
+        unsafe { self.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, counts, &mut s) };
+        (s.acceleration_structure_size, s.build_scratch_size)
+    }
+
+    fn lease(&mut self, g: &Gpu, bytes: u64, align: u64) -> Result<u64, String> {
+        let (i, o) = self.ring.alloc(g, bytes.max(16), align, u32::MAX, self.value, self.done)?;
+        Ok(self.ring.buffer(i).addr + o)
+    }
+
+    fn scratch(&mut self, g: &Gpu, bytes: u64) -> Result<u64, String> {
+        Ok(self.lease(g, bytes + self.scratch_align, self.scratch_align)?.next_multiple_of(self.scratch_align))
+    }
+
+    /// The record that makes the empty top level (entry 0: every lookup that finds nothing
+    /// misses), once, for the first Execute's setup, before any list.
+    pub fn start(&mut self, g: &Gpu) -> Option<Result<RtRecord, String>> {
+        if self.empty.is_some() {
+            return None;
+        }
+        let make = |rt: &mut Rt| -> Result<RtRecord, String> {
+            let geom = Geom::Instances { data: 0 };
+            let (size, scratch) = rt.sizes(&[geom], &[0], true, vk::BuildAccelerationStructureFlagsKHR::empty());
+            let (accel, addr, _) = rt.make(g, size, true)?;
+            let s = rt.scratch(g, scratch)?;
+            rt.empty = Some((accel, addr));
+            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None }], table: vec![(0, addr)], ..Default::default() })
+        };
+        Some(make(self))
+    }
+
+    fn empty_addr(&self) -> u64 {
+        self.empty.map_or(0, |e| e.1)
+    }
+
+    /// `dest` names nothing from this submission on; a top level's entry points at the empty
+    /// top level in command order (`out`).
+    fn forget(&mut self, dest: u64, out: &mut Vec<(u32, u64)>) {
+        if let Some(e) = self.book.forget(dest, self.value) {
+            out.push((e, self.empty_addr()));
+        }
+    }
+
+    /// Names `dest` with `s` from this submission on; a top level's entry gets its address in
+    /// command order (`rec`).
+    fn publish(&mut self, dest: u64, s: Sid, rec: &mut RtRecord) {
+        let top = self.book.slot(s).top;
+        // A different kind over the address: the old name goes first (its entry, if a top level,
+        // released in order).
+        if self.book.named(dest).is_some_and(|o| self.book.slot(o).top != top) {
+            self.forget(dest, &mut rec.table);
+        }
+        self.book.name(dest, s, self.value);
+        if !top {
+            return;
+        }
+        use vkshader::emit::{TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash};
+        let first = tlas_hash(dest as u32, (dest >> 32) as u32);
+        let probes = (0..TLAS_PROBES).map(move |k| {
+            let e = (first + k) & (TLAS_TABLE_ENTRIES - 1);
+            if e == 0 { 1 } else { e }
+        });
+        match self.book.entry(dest, probes) {
+            Some((e, new)) => {
+                if new {
+                    // An entry no lookup matches before: its key written now.
+                    // SAFETY: inside the keys' area of the tables buffer (checked at `new`).
+                    unsafe { std::ptr::copy_nonoverlapping(dest.to_le_bytes().as_ptr(), self.keys.add(e as usize * 8), 8) };
+                }
+                rec.table.push((e, self.hosts[&s].addr));
+            }
+            None => {
+                self.stats.table_full += 1;
+                self.refuse(|| format!("top-level table: every probe of {dest:#x} taken"));
+            }
+        }
+    }
+
+    /// The console structure at `dest` registered over `span` bytes at `position` (a change or a
+    /// move of its memory ends it); `guard` asks the page guards for its range.
+    fn register(&mut self, dest: u64, span: u64, position: u64, guard: &mut dyn FnMut(&[(u64, u64)])) {
+        if let Some((id, s)) = self.derived_of.get(&dest).copied() {
+            if s == span {
+                return;
+            }
+            umem::derived::unregister(id);
+            self.derived.remove(&id);
+            guard(&[(dest, s | 1 << 63)]);
+        }
+        let id = umem::derived::register_at(position, &[(umem::derived::Kind::RtStructure, (dest, span), false)])[0];
+        self.derived.insert(id, dest);
+        self.derived_of.insert(dest, (id, span));
+        guard(&[(dest, span)]);
+    }
+
+    /// A derived invalidation: the console structure it names is forgotten (true when it was one
+    /// of ours); a top level's entry points at the empty top level before the next lists.
+    pub fn invalidated(&mut self, id: umem::derived::DerivedId, guard: &mut dyn FnMut(&[(u64, u64)])) -> bool {
+        let Some(dest) = self.derived.remove(&id) else { return false };
+        umem::derived::unregister(id);
+        if let Some((_, span)) = self.derived_of.remove(&dest) {
+            guard(&[(dest, span | 1 << 63)]);
+        }
+        if self.book.named(dest).is_some() {
+            let mut out = std::mem::take(&mut self.pending_table);
+            self.forget(dest, &mut out);
+            self.pending_table = out;
+            self.stats.forgotten += 1;
+        }
+        true
+    }
+
+    /// The console structure's bytes: what the title was told, or for a structure it streamed in
+    /// packed (rehydrated, sized without our answer) its header's own size when smaller.
+    fn footprint(b: &Build) -> u64 {
+        if !b.rehydrate {
+            return b.told.max(1);
+        }
+        let mut hdr = [0u8; 8];
+        if crate::selfread::read(b.dest, &mut hdr) && u32::from_le_bytes(hdr[..4].try_into().unwrap()) == 0x8002_0006 {
+            let n = u64::from(u32::from_le_bytes(hdr[4..].try_into().unwrap()));
+            return ((n + 1) * 64).min(b.told).max(1);
+        }
+        b.told.max(1)
+    }
+
+    /// Plans one `HwRtBuild` call: bottom levels, then top levels (which may name the bottom
+    /// levels before them). The call's inputs table is reserved first for every build it may
+    /// need; each build is then prepared whole and only then named and published; one that
+    /// cannot be made is taken out and its address names nothing.
+    pub fn plan_build(&mut self, g: &Gpu, builds: &[Build], bias: u64, position: u64, guard: &mut dyn FnMut(&[(u64, u64)])) -> RtRecord {
+        let mut call = Call { jobs: Vec::new(), rec: RtRecord::default() };
+        for b in builds {
+            answers(b, &mut call.rec.postbuild);
+        }
+        self.stats.postbuild += call.rec.postbuild.len() as u64;
+        // At most three jobs a geometry and one a top level.
+        let bound: u64 = builds.iter().map(|b| if b.kind == 0 { 1 } else { 3 * b.geometries.len() as u64 }).sum();
+        let jobs_at = if bound > 0 {
+            match self.upload.alloc(g, bound * 64, 64, u32::MAX, self.value, self.done) {
+                Ok((i, o)) => Some((i, o)),
+                Err(e) => {
+                    // Nothing prepared, nothing named: every build of the call refused, their
+                    // addresses name nothing.
+                    for b in builds {
+                        self.forget(b.dest, &mut call.rec.table);
+                    }
+                    self.stats.builds_failed += builds.len() as u64;
+                    self.refuse(|| format!("inputs table: {e}"));
+                    return call.rec;
+                }
+            }
+        } else {
+            None
+        };
+        let (bottoms, tops): (Vec<&Build>, Vec<&Build>) = builds.iter().partition(|b| b.kind != 0);
+        for b in bottoms.into_iter().chain(tops) {
+            let (jobs_before, builds_before) = (call.jobs.len(), call.rec.builds.len());
+            let staged = if b.kind == 0 { self.stage_top(g, b, bias, &mut call) } else { self.stage_bottom(g, b, bias, &mut call) };
+            match staged {
+                Ok(s) => {
+                    self.publish(b.dest, s, &mut call.rec);
+                    self.register(b.dest, Self::footprint(b), position, guard);
+                }
+                Err((s, e)) => {
+                    call.jobs.truncate(jobs_before);
+                    call.rec.builds.truncate(builds_before);
+                    if let Some(s) = s {
+                        self.discard(s);
+                    }
+                    self.forget(b.dest, &mut call.rec.table);
+                    self.stats.builds_failed += 1;
+                    self.refuse(|| format!("build at {:#x}: {e}", b.dest));
+                }
+            }
+        }
+        if let (Some((i, o)), false) = (jobs_at, call.jobs.is_empty()) {
+            let mut first = 0u32;
+            for j in &mut call.jobs {
+                j.first = first;
+                first += j.count;
+            }
+            let b = self.upload.buffer(i);
+            // SAFETY: the reserved, mapped range (at most `bound` jobs); `Job` is plain data.
+            unsafe { b.write(o, std::slice::from_raw_parts(call.jobs.as_ptr().cast::<u8>(), call.jobs.len() * 64)) };
+            call.rec.inputs = Some((b.addr + o, call.jobs.len() as u32, first, self.counters.addr));
+        }
+        call.rec
+    }
+
+    /// Prepares a bottom level: its inputs' jobs, its structure, scratch and size query.
+    fn stage_bottom(&mut self, g: &Gpu, b: &Build, bias: u64, call: &mut Call) -> Result<Sid, (Option<Sid>, String)> {
+        let aabbs = b.geometries.iter().any(|x| x.kind == 1);
+        let mut geoms = Vec::with_capacity(b.geometries.len());
+        let mut counts = Vec::with_capacity(b.geometries.len());
+        let dummy = self.lease(g, 64, 16).map_err(|e| (None, e))?;
+        // A geometry that cannot be given keeps its place empty: GeometryIndex stays the title's.
+        let empty = |aabbs: bool| if aabbs { Geom::Aabbs { flags: 0, data: dummy, stride: 24 } } else { Geom::Triangles { flags: 0, vertices: dummy, max_vertex: 0, indices: 0, transform: 0 } };
+        for x in &b.geometries {
+            let flags = x.flags & 3;
+            match (x.kind, aabbs) {
+                (0, false) => match self.triangles(g, x, flags, bias, &mut call.jobs).map_err(|e| (None, e))? {
+                    Some((geom, tris)) => {
+                        geoms.push(geom);
+                        counts.push(tris);
+                    }
+                    None => {
+                        geoms.push(empty(false));
+                        counts.push(0);
+                    }
+                },
+                (1, true) => {
+                    let (n, start, stride) = x.aabbs();
+                    if n == 0 || start == 0 || start % 8 != 0 || stride < 24 || stride % 8 != 0 || n > u64::from(u32::MAX) {
+                        if n != 0 {
+                            self.stats.geometries_refused += 1;
+                        }
+                        geoms.push(empty(true));
+                        counts.push(0);
+                    } else {
+                        geoms.push(Geom::Aabbs { flags, data: start + bias, stride });
+                        counts.push(n as u32);
+                    }
+                }
+                _ => {
+                    if x.kind != NULL_GEOMETRY {
+                        self.stats.geometries_refused += 1;
+                    }
+                    geoms.push(empty(aabbs));
+                    counts.push(0);
+                }
+            }
+        }
+        // Position fetch reads the hit triangle's vertices from the structure; every bottom level
+        // may be compacted (the title's copy, or ours once it stays unchanged). An update is built
+        // whole (correct; a refit is a later optimisation).
+        let flags = (vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F) | vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION) & !vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+        if b.flags & 0x20 != 0 {
+            self.stats.updates_built_whole += 1;
+        }
+        let (size, scratch) = self.sizes(&geoms, &counts, false, flags);
+        let s = self.create(g, size, false, false).map_err(|e| (None, e))?;
+        let sc = self.scratch(g, scratch).map_err(|e| (Some(s), e))?;
+        let query = self.free_queries.pop();
+        let h = self.hosts.get_mut(&s).unwrap();
+        h.query = query;
+        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query });
+        self.stats.blas += 1;
+        Ok(s)
+    }
+
+    /// A triangle geometry's inputs: the jobs that make them and the geometry, or `None` for an
+    /// empty one (counted when the title gave a format the console builder does not take).
+    fn triangles(&mut self, g: &Gpu, x: &Geometry, flags: u32, bias: u64, jobs: &mut Vec<Job>) -> Result<Option<(Geom, u32)>, String> {
+        let (vcount, icount) = (x.vertex_count(), x.index_count());
+        let tris = if icount > 0 { icount / 3 } else { vcount / 3 };
+        let vfmt = x.vertex_format();
+        let kind = if vfmt == VFMT_QUANT24 { Some(u32::MAX) } else { vertex_kind(vfmt) };
+        let imode = match x.index_format() {
+            _ if icount == 0 => Some(None),
+            IFMT_R16_UINT => Some(Some(mode::IB16)),
+            IFMT_R32_UINT | IFMT_R32_TYPELESS => Some(Some(mode::IB32)),
+            IFMT_MESHLET => Some(Some(mode::MESHLET)),
+            _ => None,
+        };
+        let (Some(kind), Some(imode)) = (kind, imode) else {
+            self.stats.geometries_refused += 1;
+            return Ok(None);
+        };
+        if vcount == 0 || tris == 0 || x.vertex_buffer() == 0 || (icount > 0 && x.index_buffer() == 0) {
+            return Ok(None);
+        }
+        let stride = (x.vertex_stride() & 0x7FFF) as u32;
+        let vb = self.lease(g, u64::from(vcount) * 12, 16)?;
+        jobs.push(if kind == u32::MAX {
+            Job { src: x.vertex_buffer() + bias, dst: vb, count: vcount, limit: stride.max(8), mode: mode::QUANT24, ..Default::default() }
+        } else {
+            Job { src: x.vertex_buffer() + bias, dst: vb, count: vcount, limit: stride, mode: mode::POSITIONS, fmt: kind, ..Default::default() }
+        });
+        let mut indices = 0;
+        if let Some(m) = imode {
+            let ib = self.lease(g, u64::from(tris) * 12, 16)?;
+            jobs.push(Job { src: x.index_buffer() + bias, dst: ib, count: tris, limit: vcount, mode: m, ..Default::default() });
+            indices = ib;
+        }
+        let mut transform = 0;
+        if x.transform() != 0 {
+            let t = self.lease(g, 48, 16)?;
+            jobs.push(Job { src: x.transform() + bias, dst: t, count: 12, mode: mode::TRANSFORM, ..Default::default() });
+            transform = t;
+        }
+        Ok(Some((Geom::Triangles { flags, vertices: vb, max_vertex: vcount - 1, indices, transform }, tris)))
+    }
+
+    /// Prepares a top level: the bottom levels' table it resolves against, its instances' job
+    /// (with the bitmap of rows named), its structure and scratch.
+    fn stage_top(&mut self, g: &Gpu, b: &Build, bias: u64, call: &mut Call) -> Result<Sid, (Option<Sid>, String)> {
+        let n = if b.instances == 0 { 0 } else { b.num_descs };
+        let (k, table, entries) = self.snapshot(g).map_err(|e| (None, e))?;
+        let out = self.lease(g, u64::from(n.max(1)) * 64, 16).map_err(|e| (None, e))?;
+        let words = entries.div_ceil(32).max(1);
+        let (bi, bo) = self.upload.alloc(g, u64::from(words) * 4, 16, u32::MAX, self.value, self.done).map_err(|e| (None, e))?;
+        let bits = self.upload.buffer(bi);
+        // SAFETY: a mapped chunk no running work reads.
+        unsafe { std::ptr::write_bytes(bits.ptr.add(bo as usize), 0, words as usize * 4) };
+        let (bits_addr, bits_ptr) = (bits.addr + bo, bits.ptr.wrapping_add(bo as usize) as *const u32);
+        let flags = vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F) & !vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+        if b.flags & 0x20 != 0 {
+            self.stats.updates_built_whole += 1;
+        }
+        let geoms = vec![Geom::Instances { data: out }];
+        let (size, scratch) = self.sizes(&geoms, &[n], true, flags);
+        let s = self.create(g, size, true, false).map_err(|e| (None, e))?;
+        let sc = self.scratch(g, scratch).map_err(|e| (Some(s), e))?;
+        if n > 0 {
+            call.jobs.push(Job { src: b.instances + bias, dst: out, aux: table, count: n, limit: entries, mode: mode::INSTANCES, bits: bits_addr, ..Default::default() });
+        }
+        self.book.built_from(s, k);
+        let h = self.hosts.get_mut(&s).unwrap();
+        h.bits = Some((bits_ptr, words));
+        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None });
+        self.stats.tlas += 1;
+        Ok(s)
+    }
+
+    /// The bottom levels' table now: the books' snapshot and its buffer (made when it changed).
+    fn snapshot(&mut self, g: &Gpu) -> Result<(u32, u64, u32), String> {
+        let ids: HashMap<u64, umem::derived::DerivedId> = self.derived_of.iter().map(|(&d, &(id, _))| (d, id)).collect();
+        let (k, fresh) = self.book.snapshot(self.value, |a, _| {
+            let Some(&id) = ids.get(&a) else { return vec![] };
+            umem::derived::other_addresses_at_position(&[id]).into_iter().flat_map(|(_, v)| v).collect()
+        });
+        if !fresh {
+            let (b, n) = &self.snapshot_buffers[&k];
+            return Ok((k, b.addr, *n));
+        }
+        let rows: Vec<(u64, u64)> = self.book.snapshot_rows(k).iter().map(|&(a, s)| (a, self.hosts[&s].addr)).collect();
+        let b = g.buffer(umem::budget::Account::Other("xuma rt bottom table"), (rows.len() as u64 * 16).max(16), vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
+        for (i, (a, h)) in rows.iter().enumerate() {
+            let mut row = [0u8; 16];
+            row[..8].copy_from_slice(&a.to_le_bytes());
+            row[8..].copy_from_slice(&h.to_le_bytes());
+            // SAFETY: a fresh mapped buffer, 16 bytes a row inside it.
+            unsafe { b.write(i as u64 * 16, &row) };
+        }
+        let (addr, n) = (b.addr, rows.len() as u32);
+        self.snapshot_buffers.insert(k, (b, n));
+        self.stats.tables += 1;
+        Ok((k, addr, n))
+    }
+
+    /// Plans one `HwRtCopy` call. A clone names the source's structure at the destination (the
+    /// content is immutable: a later build of either makes a new structure). A compacting copy
+    /// gets a compacted structure when the source's compacted size is known, else the source's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_copy(&mut self, g: &Gpu, dest: u64, src: u64, mode: u32, position: u64, guard: &mut dyn FnMut(&[(u64, u64)])) -> RtRecord {
+        let mut rec = RtRecord::default();
+        // D3D12 modes: 0 clone, 1 compact (2-4 are tools' modes).
+        let Some(s) = self.book.named(src).filter(|_| mode <= 1) else {
+            self.stats.copies_refused += 1;
+            self.refuse(|| format!("copy mode {mode} of {src:#x}: no structure there or a tools' mode"));
+            // The destination's former content is not what the title asked for any more.
+            self.forget(dest, &mut rec.table);
+            return rec;
+        };
+        self.stats.copies += 1;
+        let mut named = s;
+        if mode == 1 && !self.book.slot(s).top {
+            self.stats.compactions_asked += 1;
+            match self.compacted(g, s) {
+                Ok(Some((c, from, to))) => {
+                    rec.compactions.push((from, to));
+                    named = c;
+                }
+                Ok(None) => self.stats.compactions_deferred += 1,
+                Err(e) => self.refuse(|| format!("compaction of {src:#x}: {e}")),
+            }
+        }
+        self.publish(dest, named, &mut rec);
+        let span = self.derived_of.get(&src).map_or(1, |r| r.1);
+        self.register(dest, span, position, guard);
+        rec
+    }
+
+    /// A compacted copy of bottom level `s` (its size known from its query): the new structure,
+    /// the copy's source and destination; `None` while the size is not known yet.
+    #[allow(clippy::type_complexity)]
+    fn compacted(&mut self, g: &Gpu, s: Sid) -> Result<Option<(Sid, vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>, String> {
+        let Some(size) = self.hosts[&s].compacted else { return Ok(None) };
+        let c = self.create(g, size, false, true)?;
+        let (from, to) = (self.hosts[&s].accel, self.hosts[&c].accel);
+        self.stats.compacted_saved += self.hosts[&s].storage.2.saturating_sub(size);
+        Ok(Some((c, from, to)))
+    }
+
+    /// The front's own maintenance for the next setup: bottom levels unchanged long enough
+    /// compacted in place of themselves (every address naming one names the compacted copy).
+    pub fn maintenance(&mut self, g: &Gpu) -> RtRecord {
+        let mut rec = RtRecord::default();
+        for s in std::mem::take(&mut self.due) {
+            if !self.hosts.contains_key(&s) || self.book.slot(s).names == 0 {
+                continue;
+            }
+            match self.compacted(g, s) {
+                Ok(Some((c, from, to))) => {
+                    rec.compactions.push((from, to));
+                    self.book.replace(s, c, self.value);
+                    self.stats.compactions_own += 1;
+                }
+                Ok(None) => {}
+                Err(e) => self.refuse(|| format!("own compaction: {e}")),
+            }
+        }
+        rec
+    }
+
+    /// What completed by `done`: compacted sizes read, top levels narrowed to the bottom levels
+    /// they named, structures and tables nobody holds destroyed, released entries' keys cleared,
+    /// empty chunks given back under VRAM pressure, the title's out-of-range inputs counted
+    /// (instances naming no known structure: rule 32 in STRICT).
+    fn collect(&mut self, g: &Gpu, done: u64) {
+        let ready: Vec<(Sid, u32)> = self.hosts.iter().filter(|(s, h)| h.compacted.is_none() && h.query.is_some() && self.book.slot(**s).built <= done).map(|(s, h)| (*s, h.query.unwrap())).collect();
+        for (s, q) in ready {
+            let mut v = [0u64; 1];
+            // SAFETY: a query of a submission that completed.
+            let r = unsafe { g.dev.get_query_pool_results(self.queries, q, &mut v, vk::QueryResultFlags::TYPE_64) };
+            self.free_queries.push(q);
+            let h = self.hosts.get_mut(&s).unwrap();
+            h.query = None;
+            if r.is_ok() && v[0] > 0 {
+                h.compacted = Some(v[0]);
+            }
+        }
+        // Bottom levels unchanged long enough, with a compacted size worth it: due.
+        let round = self.round;
+        for (s, h) in &self.hosts {
+            if !h.compact && h.compacted.is_some_and(|c| c * 10 < h.storage.2 * 9) && round == h.round + COMPACT_AFTER && !self.book.slot(*s).top && self.book.slot(*s).names > 0 {
+                self.due.push(*s);
+            }
+        }
+        for t in self.book.to_narrow(done) {
+            let rows: Vec<u32> = match self.hosts.get(&t).and_then(|h| h.bits) {
+                Some((ptr, words)) => {
+                    // SAFETY: the bitmap's lease is not reused before this round's allocations
+                    // (collect runs first) and the build that wrote it completed.
+                    let w = unsafe { std::slice::from_raw_parts(ptr, words as usize) };
+                    (0..words * 32).filter(|&r| w[(r / 32) as usize] >> (r % 32) & 1 != 0).collect()
+                }
+                None => Vec::new(),
+            };
+            self.book.narrow(t, &rows);
+            if let Some(h) = self.hosts.get_mut(&t) {
+                h.bits = None;
+            }
+            self.stats.narrowed += 1;
+        }
+        let released = self.book.collect(done);
+        for s in released.structures {
+            self.destroy(s);
+        }
+        for k in released.snapshots {
+            if let Some((b, _)) = self.snapshot_buffers.remove(&k) {
+                g.destroy(b);
+            }
+        }
+        for e in released.entries {
+            // The entry's address is the empty top level's since its release was recorded and that
+            // completed: the key goes, the entry is free for another address.
+            // SAFETY: inside the keys' area (checked at `new`).
+            unsafe { std::ptr::write_bytes(self.keys.add(e as usize * 8), 0, 8) };
+            self.stats.entries_released += 1;
+        }
+        let pressure = umem::budget::for_device(g.dev.handle()).is_some_and(|a| a.room(umem::Kind::Vram) < 256 << 20);
+        self.stats.bytes_given_back += self.heap.trim(g, pressure);
+        // SAFETY: host-coherent counters the shader adds to; read as they are now.
+        let c = unsafe { std::slice::from_raw_parts(self.counters.ptr.cast::<u32>(), 5) };
+        for k in 0..4 {
+            self.stats.inputs_altered[k] = u64::from(c[k]);
+        }
+        let unresolved = u64::from(c[4]);
+        if unresolved > self.stats.instances_unresolved && umem::loud::strict() {
+            umem::loud::fail("xuma-render RT: top-level instances name console structures with no host structure", || format!("{} more (total {unresolved})", unresolved - self.stats.instances_unresolved));
+        }
+        self.stats.instances_unresolved = unresolved;
+    }
+
+    /// Host structures alive (named, held or in flight).
+    pub fn structures(&self) -> usize {
+        self.hosts.len()
+    }
+
+    /// A console address's host structure device address (tests and probes).
+    pub fn host_address(&self, dest: u64) -> Option<u64> {
+        self.book.named(dest).and_then(|s| self.hosts.get(&s)).map(|h| h.addr)
+    }
+}
+
+impl RtRecord {
+    /// Records the call, each step behind the barrier its readers need.
+    ///
+    /// # Safety
+    /// `cb` is recording; every structure and buffer named lives until the work completes.
+    pub unsafe fn record(&self, dev: &ash::Device, ctx: &RtCtx, cb: vk::CommandBuffer) {
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        let barrier = |src: S, sa: A, dst: S, da: A| {
+            let b = [vk::MemoryBarrier2::default().src_stage_mask(src).src_access_mask(sa).dst_stage_mask(dst).dst_access_mask(da)];
+            // SAFETY: the caller's contract.
+            unsafe { dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+        };
+        // SAFETY: the caller's contract.
+        unsafe {
+            if let Some((jobs, count, total, counters)) = self.inputs {
+                barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, S::COMPUTE_SHADER, A::SHADER_READ);
+                let row = 64 * 65535u32;
+                let mut pc = [0u8; 28];
+                pc[..8].copy_from_slice(&jobs.to_le_bytes());
+                pc[8..16].copy_from_slice(&counters.to_le_bytes());
+                pc[16..20].copy_from_slice(&count.to_le_bytes());
+                pc[20..24].copy_from_slice(&total.to_le_bytes());
+                pc[24..28].copy_from_slice(&row.to_le_bytes());
+                dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, ctx.inputs.0);
+                dev.cmd_push_constants(cb, ctx.inputs.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                dev.cmd_dispatch(cb, total.div_ceil(64).clamp(1, 65535), total.div_ceil(row).max(1), 1);
+                barrier(S::COMPUTE_SHADER, A::SHADER_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR);
+            }
+            for top in [false, true] {
+                let builds: Vec<&AsBuild> = self.builds.iter().filter(|b| b.top == top).collect();
+                if builds.is_empty() {
+                    continue;
+                }
+                let geoms: Vec<Vec<vk::AccelerationStructureGeometryKHR<'static>>> = builds.iter().map(|b| b.geoms.iter().map(Geom::vk).collect()).collect();
+                let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> = builds
+                    .iter()
+                    .zip(&geoms)
+                    .map(|(b, g)| {
+                        vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                            .ty(if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL })
+                            .flags(b.flags)
+                            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                            .dst_acceleration_structure(b.dst)
+                            .geometries(g)
+                            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch })
+                    })
+                    .collect();
+                let ranges: Vec<Vec<vk::AccelerationStructureBuildRangeInfoKHR>> = builds.iter().map(|b| b.counts.iter().map(|&n| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n)).collect()).collect();
+                let range_refs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = ranges.iter().map(Vec::as_slice).collect();
+                ctx.accel.cmd_build_acceleration_structures(cb, &infos, &range_refs);
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ACCELERATION_STRUCTURE_COPY_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
+                // Compacted sizes of the bottom levels just built.
+                for b in builds.iter().filter(|b| b.query.is_some()) {
+                    let q = b.query.unwrap();
+                    dev.cmd_reset_query_pool(cb, ctx.queries, q, 1);
+                    ctx.accel.cmd_write_acceleration_structures_properties(cb, &[b.dst], vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, ctx.queries, q);
+                }
+            }
+            if !self.compactions.is_empty() {
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_COPY_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
+                for &(src, dst) in &self.compactions {
+                    ctx.accel.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(src).dst(dst).mode(vk::CopyAccelerationStructureModeKHR::COMPACT));
+                }
+                barrier(S::ACCELERATION_STRUCTURE_COPY_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
+            }
+            if !self.table.is_empty() {
+                barrier(S::ALL_COMMANDS, A::MEMORY_READ, S::COPY, A::TRANSFER_WRITE);
+                for &(e, addr) in &self.table {
+                    dev.cmd_update_buffer(cb, ctx.table, u64::from(e) * 8, &addr.to_le_bytes());
+                }
+                barrier(S::COPY, A::TRANSFER_WRITE, S::ALL_COMMANDS, A::SHADER_READ | A::MEMORY_READ);
+            }
+        }
+    }
+}

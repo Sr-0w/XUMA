@@ -102,6 +102,8 @@ pub struct Tables {
     signatures: FxMap<u64, crate::front::Signature>,
     zero: u64,
     tables: u64,
+    /// This Execute's RT records by (list position, RT call ordinal), planned by the front.
+    rt: FxMap<(u32, u32), crate::rt::RtRecord>,
 }
 
 pub struct Renderer {
@@ -141,6 +143,7 @@ pub struct Renderer {
     timeline: vk::Semaphore,
     serial: u64,
     mesh: ash::ext::mesh_shader::Device,
+    rt: Option<crate::rt::Rt>,
     in_flight: std::collections::VecDeque<(u64, vk::CommandBuffer)>,
     pub entry_stats: EntryStats,
     /// Texture copies registered with umem's derived registry (contract C8): registration -> image,
@@ -227,7 +230,13 @@ impl Renderer {
             signatures: FxMap::default(),
             zero: zero.addr,
             tables: heap.tables.addr,
+            rt: FxMap::default(),
         };
+        // Hardware RT: the top-level table at set 0 binding 7 (entry 0 the empty top level).
+        let rt = crate::rt::Rt::new(&g, &heap)?;
+        if let Some(r) = rt.as_ref() {
+            heap.rtas_table(&g, r.table_buffer.addr, r.table_buffer.size);
+        }
         Ok(Renderer {
             g,
             t,
@@ -260,6 +269,7 @@ impl Renderer {
             timeline,
             serial: 0,
             mesh,
+            rt,
             in_flight: std::collections::VecDeque::new(),
             entry_stats: EntryStats::default(),
             derived: FxMap::default(),
@@ -469,6 +479,15 @@ impl Renderer {
     fn reach(&mut self) {
         umem::derived::advance(self.position);
         for inv in umem::derived::take_invalidated() {
+            if let (Some(rt), Some(guard)) = (self.rt.as_mut(), self.on_guard.as_mut()) {
+                if rt.invalidated(inv.id, &mut **guard) {
+                    continue;
+                }
+            } else if let Some(rt) = self.rt.as_mut() {
+                if rt.invalidated(inv.id, &mut |_| {}) {
+                    continue;
+                }
+            }
             let Some(&id) = self.derived.get(&inv.id) else { continue };
             if inv.cause == umem::derived::Cause::Mapping {
                 umem::derived::unregister(inv.id);
@@ -716,6 +735,41 @@ impl Renderer {
         }
     }
 
+    /// Plans the RT builds and copies of the list at position `pos` (front thread, list order:
+    /// the identity map moves as the title's calls do).
+    fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec) {
+        let Some(rt) = self.rt.as_mut() else { return };
+        let bias = self.g.mem.device_bias();
+        let mut ordinal = 0u32;
+        let mut noguard = |_: &[(u64, u64)]| {};
+        for c in &list.calls {
+            if c.entry != Entry::HwRtBuild as u16 && c.entry != Entry::HwRtCopy as u16 {
+                continue;
+            }
+            let guard: &mut dyn FnMut(&[(u64, u64)]) = match self.on_guard.as_mut() {
+                Some(g) => &mut **g,
+                None => &mut noguard,
+            };
+            let rec = match decode::decode_call(c.entry, list_id, list.args(c)) {
+                Ok(r) => match r.call {
+                    Call::HwRtBuild(bytes) => match frame::hwrt::parse_builds(bytes) {
+                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, guard),
+                        Err(e) => {
+                            rt.stats.builds_failed += 1;
+                            rt.first_error.get_or_insert(format!("build record: {e}"));
+                            crate::rt::RtRecord::default()
+                        }
+                    },
+                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&self.g, dest, src, mode, self.position, guard),
+                    _ => crate::rt::RtRecord::default(),
+                },
+                Err(_) => crate::rt::RtRecord::default(),
+            };
+            self.t.rt.insert((pos, ordinal), rec);
+            ordinal += 1;
+        }
+    }
+
     /// An attachment view of image `resource` from its RTV/DSV description words.
     fn make_target(&mut self, resource: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
         let img = self.images.get(resource)?;
@@ -750,16 +804,42 @@ impl Renderer {
     fn execute(&mut self, intake: &Intake, _queue: u64, lists: &[u64]) {
         self.counts.executes += 1;
         self.take_made();
-        for &l in lists {
+        let value = self.serial + 1;
+        // SAFETY: a timeline query on a live semaphore.
+        let done_now = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        if let Some(r) = self.rt.as_mut() {
+            r.round(&self.g, value, done_now);
+        }
+        self.t.rt.clear();
+        for (pos, &l) in lists.iter().enumerate() {
             if let Some(r) = intake.list(l) {
                 self.prepare(r);
+                self.plan_rt(pos as u32, l, r);
             }
         }
         self.wait_pipelines(intake, lists);
-        let value = self.serial + 1;
         self.sync_samplers();
-        // Setup: new images to GENERAL, then their fills.
+        // Setup: the empty top level once, the top levels forgotten pointed at it; new images to
+        // GENERAL, then their fills.
         let mut setup = self.tapes.take();
+        if let Some(rt) = self.rt.as_mut() {
+            let mut rec = match rt.start(&self.g) {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => {
+                    rt.first_error.get_or_insert(e);
+                    crate::rt::RtRecord::default()
+                }
+                None => crate::rt::RtRecord::default(),
+            };
+            // Entries of top levels forgotten, then the front's own compactions, before any list.
+            rec.table.append(&mut rt.pending_table);
+            let own = rt.maintenance(&self.g);
+            rec.compactions.extend(own.compactions);
+            if !rec.is_empty() {
+                setup.rt.push(rec);
+                setup.op(crate::tape::Op::Rt(0));
+            }
+        }
         let mut fresh = Vec::new();
         self.images.take_new(&mut fresh);
         let mut fills = Vec::new();
@@ -808,7 +888,7 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
-        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.heap.bindings(), &self.t, refs, tapes, value, done) });
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.heap.bindings(), &self.t, refs, tapes, value, done) });
         let built = match self.workers.run(job, n, &mut self.front_worker) {
             Ok(b) => b,
             Err(crate::workers::Panicked(ix)) => {
@@ -843,7 +923,8 @@ impl Renderer {
             };
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
             self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
-            setup.record(&self.g.dev, &self.g.db, &self.mesh, None, cb, &mut self.scratch);
+            let rt = self.rt.as_ref().map(crate::rt::Rt::ctx);
+            setup.record(&self.g.dev, &self.g.db, &self.mesh, None, rt.as_ref(), cb, &mut self.scratch);
             let _ = self.g.dev.end_command_buffer(cb);
             let w = self.g.mem.submit_wait(Some((self.timeline, value)));
             let (ws, wv) = match w {
@@ -958,6 +1039,7 @@ impl Renderer {
     fn retire(&mut self) {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+
         while let Some(&(v, cb)) = self.in_flight.front() {
             if v > done {
                 break;
@@ -989,11 +1071,12 @@ impl Renderer {
         let total: u64 = ignored.iter().map(|x| x.1).sum();
         let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {}\nxuma-render: IGNORED {total}{}{}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
             self.first_indirect_error.as_deref().unwrap_or("none"),
+            self.fills.unfilled().iter().map(|(w, n, first)| format!("{w}: {n} (first {first})")).collect::<Vec<_>>().join("; "),
             if total > 0 { ": " } else { " (every operation run)" },
             list.join(", "),
             self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
@@ -1035,13 +1118,21 @@ impl Renderer {
             ("value_waits_not_on_gpu", l.value_waits),
             ("indirect_refused", l.indirect_refused),
             ("indirect_failed", l.indirect_failed),
+            ("rt_builds_pending", l.rt_builds_pending),
+            ("rt_copies_pending", l.rt_copies_pending),
+            ("rt_builds_failed", self.rt.as_ref().map_or(0, |r| r.stats.builds_failed)),
+            ("rt_copies_refused", self.rt.as_ref().map_or(0, |r| r.stats.copies_refused)),
+            ("rt_geometries_refused", self.rt.as_ref().map_or(0, |r| r.stats.geometries_refused)),
+            ("rt_table_full", self.rt.as_ref().map_or(0, |r| r.stats.table_full)),
+            ("rt_instances_unresolved", self.rt.as_ref().map_or(0, |r| r.stats.instances_unresolved)),
         ]
     }
 
     fn report_counts(&self) -> String {
         format!(
-            "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}",
-            self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats
+            "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}; rt {:?} (first error: {})",
+            self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats,
+            self.rt.as_ref().map(|r| r.stats), self.rt.as_ref().and_then(|r| r.first_error.as_deref()).unwrap_or("none")
         )
     }
 }
@@ -1071,6 +1162,9 @@ impl Catalog for Tables {
     }
     fn signature(&self, id: u64) -> Option<&crate::front::Signature> {
         self.signatures.get(&id)
+    }
+    fn rt_record(&self, list: u32, ordinal: u32) -> Option<&crate::rt::RtRecord> {
+        self.rt.get(&(list, ordinal))
     }
 }
 

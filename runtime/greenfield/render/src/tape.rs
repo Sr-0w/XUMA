@@ -122,6 +122,8 @@ pub enum Op {
     /// execution.
     IndirectPass { at: u32, pipeline: vk::Pipeline, layout: vk::PipelineLayout },
     IndirectExecute(u32),
+    /// Ray-tracing builds and copies (`rt[at]`), planned by the front.
+    Rt(u32),
 }
 
 /// A list's commands and their payloads.
@@ -142,6 +144,7 @@ pub struct Tape {
     pub passes: Vec<Pass>,
     pub attachments: Vec<Attachment>,
     pub generated: Vec<crate::indirect::Generated>,
+    pub rt: Vec<crate::rt::RtRecord>,
 }
 
 // SAFETY: every field is plain data: Vulkan handles are integers and the structures kept here
@@ -175,6 +178,7 @@ impl Tape {
         self.passes.clear();
         self.attachments.clear();
         self.generated.clear();
+        self.rt.clear();
     }
 
     #[inline]
@@ -277,7 +281,7 @@ impl Tape {
     /// # Safety
     /// `cb` is in the recording state and used by this thread only; every handle in the tape is
     /// alive until the command buffer completes.
-    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, dgc: Option<&umem::vkext_dgc::Device>, cb: vk::CommandBuffer, scratch: &mut Scratch) {
+    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, dgc: Option<&umem::vkext_dgc::Device>, rt: Option<&crate::rt::RtCtx>, cb: vk::CommandBuffer, scratch: &mut Scratch) {
         let Scratch { colors, mems, imgs } = scratch;
         for op in &self.ops {
             // SAFETY: the caller's contract; each call's arguments come from this tape.
@@ -383,6 +387,12 @@ impl Tape {
                     Op::IndirectPass { at, pipeline, layout } => self.generated[at as usize].record_pass(dev, cb, pipeline, layout),
                     // A tape with generated commands is only made by a builder that has them
                     // (`ListBuilder::dgc`), and recorded by the same worker.
+                    // A tape with RT records is only made with the RT context (`Catalog::rt_record`).
+                    Op::Rt(at) => {
+                        if let Some(c) = rt {
+                            self.rt[at as usize].record(dev, c, cb);
+                        }
+                    }
                     Op::IndirectExecute(at) => {
                         if let Some(f) = dgc {
                             self.generated[at as usize].record_execute(f, cb);

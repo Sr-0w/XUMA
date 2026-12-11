@@ -108,6 +108,10 @@ pub trait Catalog: Sync {
     fn image(&self, id: u64) -> Option<ImageRef>;
     /// A command signature.
     fn signature(&self, id: u64) -> Option<&Signature>;
+    /// The planned record of the list at position `list` in its Execute, RT call `ordinal`.
+    fn rt_record(&self, _list: u32, _ordinal: u32) -> Option<&crate::rt::RtRecord> {
+        None
+    }
 }
 
 /// What a list left out, counted (rule 5): calls this build does not handle yet, and references
@@ -137,6 +141,12 @@ pub struct ListStats {
     pub indirect_failed: u64,
     /// ExecuteIndirect calls run through device-generated commands.
     pub generated: u64,
+    /// Ray tracing: postbuild answers written, answers of an unknown kind, builds and copies not
+    /// made on the host yet.
+    pub rt_postbuild: u64,
+    pub rt_postbuild_unknown: u64,
+    pub rt_builds_pending: u64,
+    pub rt_copies_pending: u64,
     /// The list calls left out, a bit per entry number (below 64).
     pub other_entries: u64,
 }
@@ -164,6 +174,10 @@ impl ListStats {
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
         self.generated += o.generated;
+        self.rt_postbuild += o.rt_postbuild;
+        self.rt_postbuild_unknown += o.rt_postbuild_unknown;
+        self.rt_builds_pending += o.rt_builds_pending;
+        self.rt_copies_pending += o.rt_copies_pending;
         self.other_entries |= o.other_entries;
     }
 }
@@ -190,6 +204,9 @@ pub struct ListBuilder {
     pub dgc: Option<crate::indirect::Dgc>,
     /// The first reason an ExecuteIndirect was refused or failed in this list.
     pub indirect_error: Option<String>,
+    /// The list's position in its Execute and its RT calls so far (`Catalog::rt_record`).
+    list_pos: u32,
+    rt_ordinal: u32,
 }
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
@@ -268,6 +285,8 @@ impl Default for ListBuilder {
             stats: ListStats::default(),
             dgc: None,
             indirect_error: None,
+            list_pos: 0,
+            rt_ordinal: 0,
         }
     }
 }
@@ -284,8 +303,10 @@ fn words_of(bytes: &[u8], out: &mut [u32; crate::push::ROOT_DWORDS]) -> usize {
 
 impl ListBuilder {
     /// Starts a list into `tape` (a pooled one): the state a list begins with.
-    pub fn begin(&mut self, tape: Tape, initial_pipeline: u64) {
+    pub fn begin(&mut self, tape: Tape, initial_pipeline: u64, list_pos: u32) {
         self.tape = tape;
+        self.list_pos = list_pos;
+        self.rt_ordinal = 0;
         self.compute.reset();
         self.graphics.reset();
         self.pipeline = initial_pipeline;
@@ -487,6 +508,45 @@ impl ListBuilder {
             // queues' step).
             Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.stats.value_waits += 1,
             Call::ListClose => self.end_pass(),
+            // The console's extended copies are recorded beside the plain call, which carries
+            // everything they run (frame decode): nothing more to do.
+            Call::CopyTextureRegionX(_) | Call::CopyResourceX(_) => {}
+            // Ray-tracing builds and copies: planned by the front in list order (rt.rs); the
+            // record runs here at its place, then the postbuild answers the title reads.
+            Call::HwRtBuild(_) | Call::HwRtCopy { .. } => {
+                let ordinal = self.rt_ordinal;
+                self.rt_ordinal += 1;
+                let Some(r) = cat.rt_record(self.list_pos, ordinal) else {
+                    if matches!(call, Call::HwRtBuild(_)) { self.stats.rt_builds_pending += 1 } else { self.stats.rt_copies_pending += 1 }
+                    return;
+                };
+                self.end_pass();
+                if r.inputs.is_some() || !r.builds.is_empty() || !r.table.is_empty() {
+                    let at = self.tape.rt.len() as u32;
+                    self.tape.rt.push(r.clone());
+                    self.tape.op(Op::Rt(at));
+                    // The inputs' pass binds a compute pipeline and push block of its own.
+                    self.bound = vk::Pipeline::null();
+                    self.offsets_for = vk::PipelineLayout::null();
+                    self.last_push_layout = vk::PipelineLayout::null();
+                }
+                for &(address, value) in &r.postbuild {
+                    self.label(address, &value.to_le_bytes(), cat);
+                    self.stats.rt_postbuild += 1;
+                }
+            }
+            // A copy between title addresses.
+            Call::CopyMemory { dst, src, len, .. } => {
+                self.end_pass();
+                self.copy_memory(*dst, *src, *len, cat);
+            }
+            // The title's synchronisation point in the list: everything before it done and
+            // visible to everything after it.
+            Call::Sync { .. } => {
+                self.end_pass();
+                self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+                self.stats.barriers += 1;
+            }
             // The list's initial pipeline is taken at `begin`.
             Call::ListReset { .. } => {}
             other => {
@@ -884,6 +944,19 @@ impl ListBuilder {
         self.stats.copies += 1;
     }
 
+    /// `len` bytes from title address `src` to title address `dst`, through the title window.
+    fn copy_memory(&mut self, dst: u64, src: u64, len: u64, cat: &dyn Catalog) {
+        if len == 0 {
+            return;
+        }
+        let (Some((db, doff)), Some((sb, soff))) = (cat.locate(dst, len), cat.locate(src, len)) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        self.tape.copy_buffer(sb, db, &[vk::BufferCopy { src_offset: soff, dst_offset: doff, size: len }]);
+        self.stats.copies += 1;
+    }
+
     /// The finished tape (the builder is ready for the next list).
     pub fn finish(&mut self) -> Tape {
         self.end_pass();
@@ -1149,7 +1222,7 @@ mod tests {
     fn a_dispatch_loop_binds_once_and_pushes_only_changes() {
         let c = cat();
         let mut b = ListBuilder::default();
-        b.begin(Tape::default(), 7);
+        b.begin(Tape::default(), 7, 0);
         b.call(&Call::Heaps(vec![3]), &c, None);
         b.call(&Call::ComputeTable { slot: 1, handle: 0x1000 + 64 }, &c, None);
         for i in 0..100 {
@@ -1214,7 +1287,7 @@ mod tests {
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
         let mut b = ListBuilder::default();
-        b.begin(Tape::default(), 7);
+        b.begin(Tape::default(), 7, 0);
         b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
         b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
         b.call(&Call::VertexBuffers { start: 0, count: 1, views: vec![frame::d3d::VertexView { address: 0x1000, size: 4096, stride: 16 }] }, &c, Some(&list));
@@ -1233,7 +1306,7 @@ mod tests {
     fn barriers_merge_per_call_and_unknowns_are_counted() {
         let c = cat();
         let mut b = ListBuilder::default();
-        b.begin(Tape::default(), 1);
+        b.begin(Tape::default(), 1, 0);
         b.call(&Call::Barrier(vec![ResBarrier::Uav { resource: 1 }, ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 0 }]), &c, None);
         b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
         b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 4, src_offset: 0, len: 16 }, &c, None);

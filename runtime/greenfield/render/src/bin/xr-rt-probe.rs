@@ -1,0 +1,164 @@
+//! Hardware RT on the real device, end to end: console builds planned by the render core's RT
+//! manager (`rt.rs`), recorded as a worker records them, then a ray query that finds the top level
+//! through the table as a lifted query does, and position fetch.
+//!
+//! The scene, in "title memory" (buffers whose device addresses stand for title addresses, bias
+//! 0): a bottom level of two geometries (a null slot, then one triangle with 16-bit indices and
+//! float3 vertices given in a rotated order), a top level of one instance (id 0x123, identity
+//! transform) naming the bottom level by its console address. Exit code 0 when the ray hits at
+//! T = 1 with primitive 0, geometry 1, id 0x123 and the title's three vertices in its order.
+
+use std::sync::Arc;
+
+use ash::vk;
+use frame::hwrt::{Build, Geometry, NULL_GEOMETRY};
+use xuma_render::gpu::{Gpu, Place};
+use xuma_render::heap::Heap;
+use xuma_render::rt::Rt;
+
+const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_rt.spv"));
+
+fn main() {
+    let mem = Arc::new(umem::Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).expect("umem device"));
+    let g = Arc::new(Gpu::new(mem));
+    let heap = Heap::new(&g).expect("heap");
+    let mut rt = Rt::new(&g, &heap).expect("rt").expect("hardware RT on this device");
+    let acct = || umem::budget::Account::Other("xr-rt-probe");
+    let up = |n: u64| g.buffer(acct(), n, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload).expect("buffer");
+    let (vb, ib, inst, out) = (up(256), up(64), up(64), up(256));
+    // The triangle (z = 0), its vertices stored rotated: index order 2, 0, 1 gives the title's
+    // vertices A, B, C.
+    let (a, b, c) = ([0.0f32, 0.0, 0.0], [1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0]);
+    let stored = [b, c, a];
+    let mut v = Vec::new();
+    for p in stored {
+        for x in p {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    let idx: Vec<u8> = [2u16, 0, 1].iter().flat_map(|i| i.to_le_bytes()).collect();
+    let blas_dest = 0x7_0000_0000u64;
+    let tlas_dest = 0x7_0010_0000u64;
+    // The instance: identity 3x4, id 0x123 mask 0xFF, contribution 0 flags 0, the console
+    // bottom-level address.
+    let mut d = Vec::new();
+    for (k, x) in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].iter().enumerate() {
+        let _ = k;
+        d.extend_from_slice(&x.to_le_bytes());
+    }
+    d.extend_from_slice(&(0x123u32 | 0xFF << 24).to_le_bytes());
+    d.extend_from_slice(&0u32.to_le_bytes());
+    d.extend_from_slice(&blas_dest.to_le_bytes());
+    // SAFETY: fresh mapped buffers no GPU work reads yet.
+    unsafe {
+        vb.write(0, &v);
+        ib.write(0, &idx);
+        inst.write(0, &d);
+        out.write(0, &[0u8; 256]);
+    }
+    let null = Geometry { kind: NULL_GEOMETRY, flags: 0, data: [0; 6] };
+    // Triangles: no transform; index format R16_UINT (57), vertex format R32G32B32_FLOAT (6);
+    // 3 indices, 3 vertices; buffers; stride 12.
+    let tri = Geometry { kind: 0, flags: 1, data: [0, 57 | 6 << 32, 3 | 3 << 32, ib.addr, vb.addr, 12] };
+    let bottom = Build { dest: blas_dest, kind: 1, flags: 0, num_descs: 2, told: 4096, geometries: vec![null, tri], postbuild: vec![(out.addr + 128, 0)], ..Default::default() };
+    let top = Build { dest: tlas_dest, kind: 0, flags: 0, num_descs: 1, instances: inst.addr, told: 4096, ..Default::default() };
+    // A second bottom level no instance names (the top level must not keep it once narrowed).
+    let unused = Build { dest: 0x7_0020_0000, kind: 1, flags: 0, num_descs: 1, told: 4096, geometries: vec![tri], ..Default::default() };
+
+    rt.round(&g, 1, 0);
+    let start = rt.start(&g).expect("first start").expect("empty top level");
+    let mut noguard = |_: &[(u64, u64)]| {};
+    let rec = rt.plan_build(&g, &[bottom, unused, top], 0, 1, &mut noguard);
+    println!("planned: {} builds, table {:?}, postbuild {:?}, inputs {:?}; stats {:?}", rec.builds.len(), rec.table, rec.postbuild, rec.inputs.map(|i| (i.1, i.2)), rt.stats);
+    let entry = rec.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("a top-level entry");
+    let ctx = rt.ctx();
+
+    // SAFETY: object creation, recording and submission on a live device; everything named lives
+    // until the wait.
+    unsafe {
+        let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
+        let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).expect("layout");
+        let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).expect("module");
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipe = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| e).expect("pipeline")[0];
+        let queue = g.dev.get_device_queue(g.family, 0);
+        let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
+        let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
+        g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+        start.record(&g.dev, &ctx, cb);
+        rec.record(&g.dev, &ctx, cb);
+        let mut pc = [0u8; 20];
+        pc[..8].copy_from_slice(&rt.table_buffer.addr.to_le_bytes());
+        pc[8..16].copy_from_slice(&out.addr.to_le_bytes());
+        pc[16..20].copy_from_slice(&entry.to_le_bytes());
+        g.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        g.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        g.dev.cmd_dispatch(cb, 1, 1, 1);
+        let b = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+        g.dev.end_command_buffer(cb).expect("end");
+        let fence = g.dev.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
+        g.dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], fence).expect("submit");
+        g.dev.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+    }
+    // SAFETY: mapped memory the GPU finished writing.
+    let w = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u32>(), 16) };
+    let f = |i: usize| f32::from_bits(w[i]);
+    let got_v = [[f(5), f(6), f(7)], [f(8), f(9), f(10)], [f(11), f(12), f(13)]];
+    println!("hit {} t {} primitive {} geometry {} id {:#x} vertices {:?}; inputs altered {:?}, instances unresolved {}", w[0], f(1), w[2], w[3], w[4], got_v, rt.stats.inputs_altered, rt.stats.instances_unresolved);
+    let mut ok = w[0] == 1 && (f(1) - 1.0).abs() < 1e-5 && w[2] == 0 && w[3] == 1 && w[4] == 0x123 && got_v == [a, b, c] && rt.stats.instances_unresolved == 0;
+    println!("round 1: {}", if ok { "the ray hit the title's triangle with the title's indices and vertices" } else { "FAILED" });
+
+    // Round 2: what round 1 built completed. The title compacts the bottom level into another
+    // address and builds a second top level naming the compacted copy.
+    rt.round(&g, 2, 1);
+    let (narrowed, compactable) = (rt.stats.narrowed, rt.stats.compactions_asked);
+    let compact_dest = 0x7_0030_0000u64;
+    let copy = rt.plan_copy(&g, compact_dest, blas_dest, 1, 2, &mut noguard);
+    let mut d2 = d.clone();
+    d2[56..64].copy_from_slice(&compact_dest.to_le_bytes());
+    // SAFETY: the instance buffer's first record is not read by work in flight (round 1 done).
+    unsafe { inst.write(64, &d2) };
+    let top2 = Build { dest: 0x7_0040_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 64, told: 4096, ..Default::default() };
+    let rec2 = rt.plan_build(&g, &[top2], 0, 2, &mut noguard);
+    let entry2 = rec2.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the second top level");
+    // SAFETY: as round 1.
+    unsafe {
+        out.write(0, &[0u8; 64]);
+        let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
+        let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
+        g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+        copy.record(&g.dev, &ctx, cb);
+        rec2.record(&g.dev, &ctx, cb);
+        let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
+        let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).expect("layout");
+        let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).expect("module");
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipe = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| e).expect("pipeline")[0];
+        let mut pc = [0u8; 20];
+        pc[..8].copy_from_slice(&rt.table_buffer.addr.to_le_bytes());
+        pc[8..16].copy_from_slice(&out.addr.to_le_bytes());
+        pc[16..20].copy_from_slice(&entry2.to_le_bytes());
+        g.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+        g.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        g.dev.cmd_dispatch(cb, 1, 1, 1);
+        let b = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+        g.dev.end_command_buffer(cb).expect("end");
+        let fence = g.dev.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
+        g.dev.queue_submit(g.dev.get_device_queue(g.family, 0), &[vk::SubmitInfo::default().command_buffers(&[cb])], fence).expect("submit");
+        g.dev.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+    }
+    rt.round(&g, 3, 2);
+    let w = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u32>(), 16) };
+    let got2 = [[f32::from_bits(w[5]), f32::from_bits(w[6]), f32::from_bits(w[7])], [f32::from_bits(w[8]), f32::from_bits(w[9]), f32::from_bits(w[10])], [f32::from_bits(w[11]), f32::from_bits(w[12]), f32::from_bits(w[13])]];
+    // (A one-triangle structure saves nothing compacted: the copy itself is what is checked.)
+    let compacted = rt.stats.compactions_asked == compactable + 1 && rt.stats.compactions_deferred == 0 && copy.compactions.len() == 1;
+    let round2 = w[0] == 1 && w[2] == 0 && w[3] == 1 && w[4] == 0x123 && got2 == [a, b, c];
+    println!("round 2: narrowed {} (before: {narrowed}), compacted copy {compacted} (saved {} B), hit through the compacted copy {round2}, stats {:?}", rt.stats.narrowed, rt.stats.compacted_saved, rt.stats);
+    ok &= narrowed >= 1 && compacted && round2 && rt.stats.instances_unresolved == 0;
+    println!("{}", if ok { "xr-rt-probe: every check passed" } else { "xr-rt-probe: FAILED" });
+    std::process::exit(if ok { 0 } else { 1 });
+}

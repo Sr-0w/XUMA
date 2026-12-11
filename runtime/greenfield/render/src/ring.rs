@@ -1,0 +1,62 @@
+//! Rings of memory chunks for transient GPU data (generated command streams, RT build inputs and
+//! scratch): a worker or the front owns its rings (no lock); a chunk is reused once the timeline
+//! passed the last submission that used it.
+
+use ash::vk;
+
+use crate::gpu::{Buffer, Gpu, Place};
+
+/// A ring of chunks of one kind of memory, reused by timeline value.
+pub(crate) struct Ring {
+    account: &'static str,
+    usage: vk::BufferUsageFlags,
+    extra: vk::BufferUsageFlags2KHR,
+    place: Place,
+    chunk: u64,
+    /// Chunks with the timeline value of the last work that used them.
+    chunks: Vec<(Buffer, u64)>,
+    cur: usize,
+    used: u64,
+}
+
+impl Ring {
+    pub(crate) fn new(account: &'static str, usage: vk::BufferUsageFlags, extra: vk::BufferUsageFlags2KHR, place: Place, chunk: u64) -> Ring {
+        Ring { account, usage, extra, place, chunk, chunks: Vec::new(), cur: usize::MAX, used: 0 }
+    }
+
+    /// `size` bytes aligned to `align`, in a memory type of `type_bits`, for work of timeline
+    /// value `value`, the GPU having done `done`: (chunk, offset).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc(&mut self, g: &Gpu, size: u64, align: u64, type_bits: u32, value: u64, done: u64) -> Result<(usize, u64), String> {
+        let align = align.max(16);
+        let fits = |b: &Buffer| type_bits & (1 << b.ty) != 0;
+        if self.cur != usize::MAX && fits(&self.chunks[self.cur].0) {
+            let at = self.used.next_multiple_of(align);
+            if at + size <= self.chunks[self.cur].0.size {
+                self.used = at + size;
+                self.chunks[self.cur].1 = value;
+                return Ok((self.cur, at));
+            }
+        }
+        let need = size.max(self.chunk);
+        let reuse = (0..self.chunks.len()).find(|&i| i != self.cur && self.chunks[i].1 <= done && self.chunks[i].0.size >= need && fits(&self.chunks[i].0));
+        let i = match reuse {
+            Some(i) => i,
+            None => {
+                let b = g.buffer_with(umem::budget::Account::Other(self.account), need, self.usage, self.extra, self.place, type_bits)?;
+                self.chunks.push((b, 0));
+                self.chunks.len() - 1
+            }
+        };
+        // A chunk's base is aligned far past any requirement (a whole allocation).
+        self.cur = i;
+        self.used = size;
+        self.chunks[i].1 = value;
+        Ok((i, 0))
+    }
+
+    pub(crate) fn buffer(&self, i: usize) -> &Buffer {
+        &self.chunks[i].0
+    }
+}
+

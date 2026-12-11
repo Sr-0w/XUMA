@@ -1,0 +1,253 @@
+#version 460
+// The inputs of an Execute's acceleration-structure builds, made from title memory in one
+// dispatch (src/rt.rs). A table of jobs (48 bytes each, `first` the running count of elements
+// before the job) gives every invocation its job by a binary search, then its element:
+//   0  16-bit index triangle   -> three 32-bit indices
+//   1  32-bit index triangle   -> three 32-bit indices
+//   2  the console's meshlet index stream (index format 53) -> three 32-bit indices
+//   3  a vertex of a format the console builder takes -> float3 (object space)
+//   4  a vertex of the console's quantised 24-24-16 positions (header 32 bytes before) -> float3
+//   5  one word of a 3x4 transform, copied to its 16-byte aligned place
+//   6  a top-level instance: the console's 64-byte description with its bottom-level address
+//      made the host structure's (a sorted table of console address, host address; none: 0,
+//      an inactive instance)
+// Positions and indices keep the title's order: primitive and geometry indices, and the vertex
+// order position fetch returns, are the title's. An instance job with a bitmap marks the table
+// rows its instances named (the top level then keeps only those bottom levels alive). Inputs the title gave out of range are counted
+// (`counters`): a triangle naming a vertex at or past the count is given as 0,0,0 (degenerate),
+// a vertex not finite or past 1e10 as NaN (inactive), an instance whose structure is unknown is
+// inactive. Integer work on the bits: no compiler folds a NaN test away.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant) uniform P {
+    uint64_t jobs;
+    uint64_t counters; // [0] triangles out of range, [1] meshlet triangles out of range,
+                       // [2] vertices not finite or too far, [3] quantised headers not finite,
+                       // [4] instances of unknown structures
+    uint job_count;
+    uint total;
+    uint row;          // invocations per row of the grid
+} p;
+
+// Job words: src lo/hi, dst lo/hi, aux lo/hi, count, limit, mode, fmt, first, pad, bits lo/hi,
+// pad, pad (16 words).
+uint64_t job_u64(uint j, uint k) {
+    Words t = Words(p.jobs);
+    return uint64_t(t.w[j * 16u + k]) | (uint64_t(t.w[j * 16u + k + 1u]) << 32);
+}
+uint job_u32(uint j, uint k) {
+    return Words(p.jobs).w[j * 16u + k];
+}
+
+uint word_at(uint64_t a) {
+    return Words(a & ~uint64_t(3)).w[0];
+}
+uint half_at(uint64_t a) {
+    uint w = word_at(a);
+    return (uint(a) & 2u) != 0u ? w >> 16 : w & 0xFFFFu;
+}
+uint byte_at(uint64_t a) {
+    return (word_at(a) >> ((uint(a) & 3u) * 8u)) & 0xFFu;
+}
+void count(uint k) {
+    if (p.counters != 0ul) {
+        atomicAdd(Words(p.counters).w[k], 1u);
+    }
+}
+
+const uint TOO_FAR = 0x501502F9u; // 1e10
+const uint QNAN = 0x7FC00000u;
+
+uvec3 checked_vertex(uvec3 bits) {
+    uvec3 m = bits & 0x7FFFFFFFu;
+    if (any(greaterThan(m, uvec3(TOO_FAR)))) {
+        // x NaN is the API's own inactive vertex: kept, not counted.
+        if (m.x <= 0x7F800000u) {
+            count(2u);
+        }
+        return uvec3(QNAN);
+    }
+    return bits;
+}
+uvec3 checked_triangle(uvec3 t, uint vertices) {
+    if (any(greaterThanEqual(t, uvec3(vertices)))) {
+        count(0u);
+        return uvec3(0u);
+    }
+    return t;
+}
+void put3(uint64_t dst, uint i, uvec3 v) {
+    Words d = Words(dst);
+    d.w[3u * i] = v.x;
+    d.w[3u * i + 1u] = v.y;
+    d.w[3u * i + 2u] = v.z;
+}
+
+float unorm_n(uint v, uint bits) {
+    return float(v) / float((1u << bits) - 1u);
+}
+float snorm_n(uint v, uint bits) {
+    int s = int(v << (32u - bits)) >> (32u - bits);
+    return max(float(s) / float((1u << (bits - 1u)) - 1u), -1.0);
+}
+
+// The meshlet stream: word 0 & 0x1FFFF meshlets, word 1 packed triangles; 16-byte meshlet
+// records from byte 12 (base vertex ((m0 << 2) & 0x10000) | (m1 & 0xFFFF)); then the packed
+// triangles (7, 7, 7 local indices, 11-bit meshlet); then 16-bit vertex indices.
+uvec3 meshlet_triangle(uint64_t ib, uint t, uint vertices) {
+    uint meshlets = word_at(ib) & 0x1FFFFu;
+    uint packed_count = word_at(ib + 4u);
+    if (t >= packed_count) {
+        count(1u);
+        return uvec3(0u);
+    }
+    uint64_t packed_at = ib + 12u + uint64_t(meshlets) * 16u;
+    uint64_t indices_at = packed_at + uint64_t(packed_count) * 4u;
+    uint packed = word_at(packed_at + uint64_t(t) * 4u);
+    uint m = (packed >> 21) & 0x7FFu;
+    if (m >= meshlets) {
+        count(1u);
+        return uvec3(0u);
+    }
+    uint m0 = word_at(ib + 12u + uint64_t(m) * 16u);
+    uint m1 = word_at(ib + 16u + uint64_t(m) * 16u);
+    uint base = ((m0 << 2) & 0x10000u) | (m1 & 0xFFFFu);
+    uvec3 local = uvec3(packed & 0x7Fu, (packed >> 7) & 0x7Fu, (packed >> 14) & 0x7Fu);
+    uvec3 tri = uvec3(half_at(indices_at + uint64_t(base + local.x) * 2u), half_at(indices_at + uint64_t(base + local.y) * 2u), half_at(indices_at + uint64_t(base + local.z) * 2u));
+    return checked_triangle(tri, vertices);
+}
+
+// Vertex kinds: low byte the encoding (0 float32, 1 float16, 2 unorm16, 3 snorm16, 4 unorm8,
+// 5 snorm8, 6 unorm 10-10-10-2), bits 8.. the components (2 or 3).
+uvec3 vertex(uint64_t at, uint kind) {
+    uint enc = kind & 0xFFu;
+    bool three = (kind >> 8) >= 3u;
+    if (enc == 0u) {
+        return uvec3(word_at(at), word_at(at + 4u), three ? word_at(at + 8u) : 0u);
+    }
+    vec3 f;
+    if (enc == 1u) {
+        f = vec3(unpackHalf2x16(half_at(at)).x, unpackHalf2x16(half_at(at + 2u)).x, three ? unpackHalf2x16(half_at(at + 4u)).x : 0.0);
+    } else if (enc == 2u) {
+        f = vec3(unorm_n(half_at(at), 16u), unorm_n(half_at(at + 2u), 16u), three ? unorm_n(half_at(at + 4u), 16u) : 0.0);
+    } else if (enc == 3u) {
+        f = vec3(snorm_n(half_at(at), 16u), snorm_n(half_at(at + 2u), 16u), three ? snorm_n(half_at(at + 4u), 16u) : 0.0);
+    } else if (enc == 4u) {
+        f = vec3(unorm_n(byte_at(at), 8u), unorm_n(byte_at(at + 1u), 8u), three ? unorm_n(byte_at(at + 2u), 8u) : 0.0);
+    } else if (enc == 5u) {
+        f = vec3(snorm_n(byte_at(at), 8u), snorm_n(byte_at(at + 1u), 8u), three ? snorm_n(byte_at(at + 2u), 8u) : 0.0);
+    } else {
+        uint w = word_at(at);
+        f = vec3(unorm_n(w & 0x3FFu, 10u), unorm_n((w >> 10) & 0x3FFu, 10u), unorm_n((w >> 20) & 0x3FFu, 10u));
+    }
+    return floatBitsToUint(f);
+}
+
+// 24-24-16 positions, 8 bytes each (or the stride); header at src - 32: bias xyz, swizzle,
+// scale xyz.
+uvec3 quantised(uint64_t src, uint v, uint stride) {
+    uint64_t h = src - 32u;
+    uvec3 bias_bits = uvec3(word_at(h), word_at(h + 4u), word_at(h + 8u));
+    uint swizzle = word_at(h + 12u);
+    uvec3 scale_bits = uvec3(word_at(h + 16u), word_at(h + 20u), word_at(h + 24u));
+    if (any(greaterThanEqual(bias_bits & 0x7FFFFFFFu, uvec3(0x7F800000u))) || any(greaterThanEqual(scale_bits & 0x7FFFFFFFu, uvec3(0x7F800000u)))) {
+        count(3u);
+        return uvec3(QNAN);
+    }
+    uint64_t at = src + uint64_t(v) * max(stride, 8u);
+    uint w0 = word_at(at);
+    uint w1 = word_at(at + 4u);
+    vec3 q = vec3(float(w0 >> 8), float(((w1 & 0xFFFFu) << 8) | (w0 & 0xFFu)), float(w1 >> 16));
+    vec3 o = fma(uintBitsToFloat(scale_bits), q, uintBitsToFloat(bias_bits));
+    vec3 pos = swizzle == 0u ? o.zyx : (swizzle == 1u ? vec3(o.y, o.z, o.x) : o);
+    return checked_vertex(floatBitsToUint(pos));
+}
+
+// The row of console structure `key` in the sorted table, or `entries` when it has none.
+uint row_of(uint64_t table, uint entries, uint64_t key) {
+    Words t = Words(table);
+    uint lo = 0u;
+    uint hi = entries;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        uint64_t k = uint64_t(t.w[mid * 4u]) | (uint64_t(t.w[mid * 4u + 1u]) << 32);
+        if (k < key) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < entries && (uint64_t(t.w[lo * 4u]) | (uint64_t(t.w[lo * 4u + 1u]) << 32)) == key) {
+        return lo;
+    }
+    return entries;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * p.row;
+    if (gid >= p.total) {
+        return;
+    }
+    // The job: the last whose `first` is at or before gid.
+    uint lo = 0u;
+    uint hi = p.job_count;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1;
+        if (job_u32(mid, 10u) <= gid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    uint j = lo;
+    uint e = gid - job_u32(j, 10u);
+    uint64_t src = job_u64(j, 0u);
+    uint64_t dst = job_u64(j, 2u);
+    uint64_t aux = job_u64(j, 4u);
+    uint limit = job_u32(j, 7u);
+    uint mode = job_u32(j, 8u);
+    uint fmt = job_u32(j, 9u);
+    if (mode == 0u) {
+        uint64_t at = src + uint64_t(e) * 6u;
+        put3(dst, e, checked_triangle(uvec3(half_at(at), half_at(at + 2u), half_at(at + 4u)), limit));
+    } else if (mode == 1u) {
+        uint64_t at = src + uint64_t(e) * 12u;
+        put3(dst, e, checked_triangle(uvec3(word_at(at), word_at(at + 4u), word_at(at + 8u)), limit));
+    } else if (mode == 2u) {
+        put3(dst, e, meshlet_triangle(src & ~uint64_t(3), e, limit));
+    } else if (mode == 3u) {
+        put3(dst, e, checked_vertex(vertex(src + uint64_t(e) * limit, fmt)));
+    } else if (mode == 4u) {
+        put3(dst, e, quantised(src, e, limit));
+    } else if (mode == 5u) {
+        Words(dst).w[e] = word_at(src + uint64_t(e) * 4u);
+    } else {
+        // D3D12_RAYTRACING_INSTANCE_DESC and VkAccelerationStructureInstanceKHR share their
+        // layout and flag bits: the words as they are, the structure's address made the host's.
+        uint64_t at = src + uint64_t(e) * 64u;
+        Words d = Words(dst + uint64_t(e) * 64u);
+        for (uint k = 0u; k < 14u; k++) {
+            d.w[k] = word_at(at + uint64_t(k) * 4u);
+        }
+        uint64_t key = uint64_t(word_at(at + 56u)) | (uint64_t(word_at(at + 60u)) << 32);
+        uint row = key == 0ul ? limit : row_of(aux, limit, key);
+        uint64_t host = 0ul;
+        if (row < limit) {
+            Words t = Words(aux);
+            host = uint64_t(t.w[row * 4u + 2u]) | (uint64_t(t.w[row * 4u + 3u]) << 32);
+            uint64_t bits = job_u64(j, 12u);
+            if (bits != 0ul) {
+                atomicOr(Words(bits).w[row >> 5], 1u << (row & 31u));
+            }
+        } else if (key != 0ul) {
+            count(4u);
+        }
+        d.w[14] = uint(host);
+        d.w[15] = uint(host >> 32);
+    }
+}

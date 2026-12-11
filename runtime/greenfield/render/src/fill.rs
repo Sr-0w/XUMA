@@ -45,6 +45,8 @@ pub struct Fills {
     runs: HashMap<RunsKey, (Buffer, u32), BuildHasherDefault<Fx>>,
     staging: RetireQueue<Buffer>,
     pub stats: FillStats,
+    /// Textures left unfilled by reason: count and the first one's shape.
+    unfilled: HashMap<&'static str, (u64, String)>,
 }
 
 impl Fills {
@@ -59,7 +61,7 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), stats: FillStats::default() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), stats: FillStats::default(), unfilled: HashMap::new() })
         }
     }
 
@@ -96,6 +98,22 @@ impl Fills {
         Some((addr, n))
     }
 
+    /// A texture left unfilled: counted by reason, the first of each kept for the report.
+    fn note(&mut self, why: &'static str, info: &TextureInfo) {
+        let e = self.unfilled.entry(why).or_insert((0, String::new()));
+        e.0 += 1;
+        if e.1.is_empty() {
+            e.1 = format!("{}x{}x{} fmt {} mips {} tiling {:?}", info.width, info.height, info.layers.max(info.depth), info.format, info.mips, info.tiling);
+        }
+    }
+
+    /// The unfilled textures by reason: (reason, count, first one).
+    pub fn unfilled(&self) -> Vec<(&'static str, u64, String)> {
+        let mut v: Vec<_> = self.unfilled.iter().map(|(&k, (n, s))| (k, *n, s.clone())).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        v
+    }
+
     /// Records the fill of `img` from title memory into `tape`; `use_value`: the timeline value of
     /// the submission that carries the tape (its staging goes back after it). False when the
     /// texture has no contents in title memory or its shape gives no runs (counted).
@@ -103,6 +121,11 @@ impl Fills {
         let info = &img.info;
         let Source::TitleMemory { address, .. } = info.source else {
             self.stats.no_contents += 1;
+            let why = match info.source {
+                Source::None(w) => w,
+                _ => "host copy only",
+            };
+            self.note(why, info);
             return false;
         };
         if img.depth {
@@ -112,6 +135,7 @@ impl Fills {
         }
         if info.contents_bytes == 0 || matches!(info.tiling, Tiling::Unknown(_)) {
             self.stats.no_contents += 1;
+            self.note(if info.contents_bytes == 0 { "no contents bytes" } else { "unknown tiling" }, info);
             return false;
         }
         let Some((runs, count)) = self.runs(g, info) else { return false };

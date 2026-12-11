@@ -73,6 +73,8 @@ pub struct Built {
 pub struct ListJob {
     pub g: Arc<Gpu>,
     pub mesh: ash::ext::mesh_shader::Device,
+    /// Recording RT records (None: no hardware RT).
+    pub rt: Option<crate::rt::RtCtx>,
     pub bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2],
     tables: *const (dyn Catalog + 'static),
     lists: Vec<(u64, *const ListRec)>,
@@ -93,12 +95,13 @@ impl ListJob {
     /// # Safety
     /// `tables` and every list must stay alive and unchanged until the round that runs this job
     /// has returned.
-    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec)>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
+    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, rt: Option<crate::rt::RtCtx>, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec)>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
         // SAFETY: the lifetime is erased; the caller keeps the borrow alive for the round.
         let tables: *const (dyn Catalog + 'static) = unsafe { std::mem::transmute::<*const dyn Catalog, *const (dyn Catalog + 'static)>(tables as *const dyn Catalog) };
         ListJob {
             g,
             mesh,
+            rt,
             bindings,
             tables,
             lists: lists.into_iter().map(|(id, l)| (id, l as *const ListRec)).collect(),
@@ -130,7 +133,7 @@ impl Job for ListJob {
         let (tables, (id, list)) = unsafe { (&*self.tables, (self.lists[i].0, &*self.lists[i].1)) };
         let tape = self.tapes[i].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let initial = list.calls.first().filter(|c| c.entry == Entry::ListReset as u16).map_or(0, |c| frame::rd::u64_at(list.args(c), 8));
-        w.builder.begin(tape, initial);
+        w.builder.begin(tape, initial, i as u32);
         let mut undecoded = 0;
         for c in &list.calls {
             match decode::decode_call(c.entry, id, list.args(c)) {
@@ -150,7 +153,7 @@ impl Job for ListJob {
                     let cb = v[0];
                     let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
                     self.g.db.cmd_bind_descriptor_buffers(cb, &self.bindings);
-                    tape.record(&self.g.dev, &self.g.db, &self.mesh, w.builder.dgc.as_ref().map(|d| &d.f), cb, &mut w.scratch);
+                    tape.record(&self.g.dev, &self.g.db, &self.mesh, w.builder.dgc.as_ref().map(|d| &d.f), self.rt.as_ref(), cb, &mut w.scratch);
                     let _ = self.g.dev.end_command_buffer(cb);
                     w.in_flight.push_back((self.value, cb));
                     cb

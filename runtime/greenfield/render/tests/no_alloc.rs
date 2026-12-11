@@ -147,7 +147,7 @@ mod list {
         let mut pool = TapePool::default();
         let mut b = ListBuilder::default();
         for round in 0..2 {
-            b.begin(pool.take(), 1);
+            b.begin(pool.take(), 1, 0);
             let before = allocs();
             for c in &consts {
                 b.call(c, &cat, None);
