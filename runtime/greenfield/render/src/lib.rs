@@ -52,6 +52,7 @@ pub mod staging;
 pub mod selfread;
 pub mod stream;
 pub mod tape;
+pub mod target_desc;
 pub mod translation;
 pub mod views;
 pub mod warm;

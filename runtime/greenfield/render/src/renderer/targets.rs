@@ -14,17 +14,16 @@ impl Renderer {
             return None;
         };
         let (image, extent0, mips, layers, img_depth, img_stencil, format) = (img.image, img.extent, img.mips, img.layers, img.depth, img.stencil, img.format);
-        // RTV/DSV: format, dimension, then (DSV: flags) the union; a texture 2D: mip slice, an array:
-        // mip slice, first slice, size.
-        let (u, dim) = if depth { (3usize, d[1]) } else { (2usize, d[1]) };
-        let (mip, first, count) = match dim {
-            3 | 5 | 7 => (if dim == 7 { 0 } else { d[u] }, if dim == 7 { d[u] } else { d[u + 1] }, if dim == 7 { d[u + 1] } else { d[u + 2] }),
-            8 => (d[u], d[u + 1], d[u + 2]),
-            _ => (d[u.min(5)], 0, 1),
+        // The level and layers the description names (target_desc.rs: the two descriptions have
+        // their own layouts and dimension numbers; a 3D target's layers are depth slices).
+        let of = crate::target_desc::TargetImage { mips, layers, depth: (img.ty == vk::ImageType::TYPE_3D).then_some(extent0.depth) };
+        let (mip, first, count) = match crate::target_desc::decode(depth, d, of) {
+            Ok(r) => (r.mip, r.first, r.count),
+            Err(why) => {
+                self.target_missing(why, resource, d);
+                return None;
+            }
         };
-        let mip = mip.min(mips.saturating_sub(1));
-        let first = first.min(layers.saturating_sub(1));
-        let count = if count == 0 || count == u32::MAX { layers - first } else { count.min(layers - first) };
         let aspect = if img_depth {
             if img_stencil { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH }
         } else {
@@ -46,6 +45,6 @@ impl Renderer {
             }
         };
         let extent = vk::Extent2D { width: (extent0.width >> mip).max(1), height: (extent0.height >> mip).max(1) };
-        Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
+        Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil, slices: of.depth.is_some() })
     }
 }

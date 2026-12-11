@@ -61,6 +61,9 @@ pub struct Pass {
     pub colors: Span,
     pub depth: Option<Attachment>,
     pub stencil: bool,
+    /// Layers of the pass (the fewest of its attachments' views; 1 without attachments): a
+    /// shader that picks a layer of a layered target reaches it.
+    pub layers: u32,
 }
 
 /// One command. Every variant is small and `Copy`; the large payloads are spans.
@@ -268,9 +271,14 @@ impl Tape {
 
     /// Begins a rendering pass over `colors` and `depth`.
     pub fn begin_pass(&mut self, area: vk::Rect2D, colors: &[Attachment], depth: Option<Attachment>, stencil: bool) {
+        self.begin_pass_layered(area, 1, colors, depth, stencil);
+    }
+
+    /// Begins a rendering pass of `layers` layers over `colors` and `depth`.
+    pub fn begin_pass_layered(&mut self, area: vk::Rect2D, layers: u32, colors: &[Attachment], depth: Option<Attachment>, stencil: bool) {
         let colors = push_span(&mut self.attachments, colors);
         let n = self.passes.len() as u32;
-        self.passes.push(Pass { area, colors, depth, stencil });
+        self.passes.push(Pass { area, colors, depth, stencil, layers: layers.max(1) });
         self.ops.push(Op::BeginPass(n));
     }
 
@@ -300,7 +308,7 @@ impl Tape {
                         colors.clear();
                         colors.extend(Span::of(&self.attachments, p.colors).iter().map(attachment));
                         let depth = p.depth.as_ref().map(attachment);
-                        let mut info = vk::RenderingInfo::default().render_area(p.area).layer_count(1).color_attachments(&colors);
+                        let mut info = vk::RenderingInfo::default().render_area(p.area).layer_count(p.layers).color_attachments(&colors);
                         if let Some(d) = depth.as_ref() {
                             info = info.depth_attachment(d);
                             if p.stencil {

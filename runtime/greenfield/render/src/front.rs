@@ -46,6 +46,9 @@ pub struct TargetInfo {
     pub range: vk::ImageSubresourceRange,
     pub depth: bool,
     pub stencil: bool,
+    /// The view's layers are depth slices of a 3D image: they cannot be cleared as image
+    /// subresources (a 3D image has one layer), only as attachments of a pass.
+    pub slices: bool,
 }
 
 impl PartialEq for TargetInfo {
@@ -1061,6 +1064,12 @@ impl ListBuilder {
         vk::Extent2D { width: (w.ceil() as u32).clamp(1, 16384), height: (h.ceil() as u32).clamp(1, 16384) }
     }
 
+    /// The layers of a pass over the current targets: those every attachment has (a layered
+    /// target: cube faces, cascades, depth slices), 1 without attachments.
+    fn pass_layers(&self) -> u32 {
+        self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).map(|t| t.range.layer_count).min().unwrap_or(1)
+    }
+
     /// Opens the pass over the current targets when none is open.
     fn begin_pass(&mut self) {
         if self.gfx.pass_open {
@@ -1073,7 +1082,8 @@ impl ListBuilder {
         let colors: [crate::tape::Attachment; 8] = std::array::from_fn(|k| attachment_of(self.gfx.colors.get(k).copied().flatten()));
         let depth = self.gfx.depth.map(|t| attachment_of(Some(t)));
         let stencil = self.gfx.depth.is_some_and(|t| t.stencil);
-        self.tape.begin_pass(vk::Rect2D { offset: vk::Offset2D::default(), extent: area }, &colors[..self.gfx.color_count], depth, stencil);
+        let layers = self.pass_layers();
+        self.tape.begin_pass_layered(vk::Rect2D { offset: vk::Offset2D::default(), extent: area }, layers, &colors[..self.gfx.color_count], depth, stencil);
         self.gfx.pass_open = true;
         self.stats.passes += 1;
     }
@@ -1383,6 +1393,7 @@ mod tests {
                 range: vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
                 depth: false,
                 stencil: false,
+                slices: false,
             })
         }
         fn image(&self, _: u64) -> Option<ImageRef> {
