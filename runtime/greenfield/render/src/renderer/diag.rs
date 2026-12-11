@@ -178,13 +178,7 @@ impl Renderer {
                                         None => format!("entry {w0} NOT MADE"),
                                     },
                                     1 => "constant".to_owned(),
-                                    2 => {
-                                        if self.placed.has_record(w0, w1) {
-                                            "placed".to_owned()
-                                        } else {
-                                            format!("placed MISSING ({w0:#x} {w1:#x})")
-                                        }
-                                    }
+                                    2 => self.placed_trace_name(w0, w1),
                                     _ => format!("record kind {}", w1 >> 30),
                                 }
                             });
@@ -201,6 +195,22 @@ impl Renderer {
         if let Some(d) = self.dumper.as_mut() {
             let room = MAX_LINES.saturating_sub(d.trace.len());
             d.trace.extend(lines.into_iter().take(room));
+        }
+    }
+
+    /// What a placed record names on the host, for the trace: a texture view in the placed table
+    /// (`placed`), a buffer view (read by address through its shape's row: never in the table), a
+    /// texture view the table lacks (`MISSING`: the shader reads a null), or a record of a shape
+    /// the table does not know.
+    fn placed_trace_name(&self, w0: u32, w1: u32) -> String {
+        use frame::views::{ResolvedRef, VIEW_TAG};
+        if self.placed.has_record(w0, w1) {
+            return "placed".to_owned();
+        }
+        match self.table.resolve_ref([VIEW_TAG, w0, w1]) {
+            ResolvedRef::Placed { resource, .. } if resource[0] == crate::desc::DIM_BUFFER => "placed buffer".to_owned(),
+            ResolvedRef::Placed { .. } => format!("placed MISSING ({w0:#x} {w1:#x})"),
+            _ => format!("placed BAD SHAPE ({w0:#x} {w1:#x})"),
         }
     }
 
