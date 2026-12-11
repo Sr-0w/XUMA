@@ -10,11 +10,20 @@
 //! console's ray-tracing structure builder, `XboxBvhBuilder.dll`, is of this
 //! kind; measured there: 118 of 118 such loads land on a declared parameter.)
 //!
+//! A root signature may also keep its first parameters in registers and
+//! spill the rest: the parameters the layout declares below index 16 arrive
+//! in the SGPR of that index, those at 16 and above are in the table (the
+//! console compiler's output for a root signature of constants, tables and
+//! root views that needs 20 dwords: measured, the conformance suite's
+//! `spill` family). The system SGPRs (thread-group ids) follow the user
+//! SGPRs there, at codes a table index may have too.
+//!
 //! [`user_data`] rewrites those loads away: each dword they read becomes the
-//! entry value of the SGPR its user-data index names, as if the parameter
-//! had arrived in a register. Resource tracking and lowering then treat a
-//! spilled parameter like any other (the host binds user data by root slot
-//! and dword, not by register).
+//! entry value of an SGPR that stands for its user-data index
+//! ([`entry_sgpr`]: past every register the hardware sets, so it is never a
+//! system SGPR's), as if the parameter had arrived in a register. Resource
+//! tracking and lowering then treat a spilled parameter like any other (the
+//! host binds user data by root slot and dword, not by register).
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
@@ -23,6 +32,20 @@ use crate::native::{HwStage, NativeProgram, StageIo};
 
 /// The user-data index of the table's first dword.
 const FIRST: u32 = 16;
+
+/// How far above its user-data index the SGPR that stands for a spilled
+/// dword is: a compute program has at most 16 user SGPRs, then up to five
+/// the hardware sets (three group ids, the group info, the scratch offset),
+/// codes 16 to 20 at most.
+const ABOVE: u8 = 8;
+
+/// The SGPR whose entry value is user-data dword `user_data` of a `stage`
+/// program: the register the console passes it in, or for a dword of a
+/// compute program's spilled table the code that stands for it once
+/// [`user_data`] rewrote its loads.
+pub fn entry_sgpr(stage: HwStage, user_data: u8) -> u8 {
+    if stage == HwStage::Cs && u32::from(user_data) >= FIRST { user_data.saturating_add(ABOVE) } else { stage.user_sgpr(user_data) }
+}
 
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
@@ -54,11 +77,14 @@ fn spilled(native: &NativeProgram) -> Option<Vec<(u32, u32)>> {
     (spilled.iter().map(|e| e.0).min() == Some(FIRST) && registers >= 2).then_some(spilled)
 }
 
-/// Whether `native` reads its root parameters from a spilled user-data
-/// table. (In the title exactly the compute programs of the
-/// console's ray-tracing structure builder do.)
+/// Whether `native` reads every root parameter from a spilled user-data
+/// table, none from a register. (In the title exactly the compute programs
+/// of the console's ray-tracing structure builder do; the lowering treats
+/// such a program's root views as title memory by address.) A program that
+/// keeps some parameters in registers and spills the rest is not of this
+/// kind: its spilled parameters are ordinary ones once [`user_data`] ran.
 pub fn is_spilled(native: &NativeProgram) -> bool {
-    spilled(native).is_some()
+    spilled(native).is_some() && native.layout.iter().all(|e| e.sgprs == 0 || u32::from(e.user_data) >= FIRST)
 }
 
 /// Rewrites the loads of `native`'s spilled user-data table in `p`; returns
@@ -195,9 +221,10 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                     continue;
                 }
                 // SGPR codes end at 105; no root signature reaches there.
-                let Ok(code) = u8::try_from(index) else {
+                let Ok(index) = u8::try_from(index) else {
                     continue 'insts;
                 };
+                let code = entry_sgpr(native.stage, index);
                 if code > 105 {
                     continue 'insts;
                 }
@@ -345,7 +372,38 @@ mod tests {
         // first root constant, and bytes 0-7 are the first root view.
         let mut regs: Vec<Reg> = p.inputs.iter().map(|i| i.0).collect();
         regs.sort();
-        assert_eq!(regs, [Reg::S(16), Reg::S(17), Reg::S(20)]);
+        assert_eq!(regs, [Reg::S(16 + ABOVE), Reg::S(17 + ABOVE), Reg::S(20 + ABOVE)]);
+        assert!(is_spilled(&n));
+    }
+
+    /// Parameters in registers and others in the table (a root signature of 20 dwords): the
+    /// group ids follow the 15 user SGPRs, at s15 and s16, and the table's first dword is
+    /// user-data index 16 too. The spilled root view's dwords become entry values of their own,
+    /// not s16's and s17's; the program is not one whose parameters are all spilled.
+    #[test]
+    fn a_spilled_dword_is_never_a_system_registers() {
+        // s_and_b32 s3, s1, 0xff; s_mov_b32 s2, s0; s_load_dwordx2 s[20:21], s[2:3], 0;
+        // s_add_i32 s22, s16, s20; s_endpgm.
+        let words = [0x8703_FF01, 0x0000_00FF, 0xBE82_0300, 0xF404_0501, 0xFA00_0000, 0x8116_1410, 0xBF81_0000];
+        let mut n = native(
+            &words,
+            15,
+            vec![param(RootType::Constants, 4, 8, 0), param(RootType::Table, 12, 1, 1), param(RootType::Descriptor, 16, 2, 4)],
+        );
+        n.io = StageIo::Cs(ComputeIo { rsrc2: 15 << 1 | 3 << 7, threads: [8, 8, 1] });
+        assert!(!is_spilled(&n));
+        let mut p = ir::build(&n.code, false, 256).unwrap();
+        assert_eq!(user_data(&mut p, &n), 1);
+        let mut regs: Vec<Reg> = p.inputs.iter().map(|i| i.0).collect();
+        regs.sort();
+        // The group id y (s16) and the root view's two dwords.
+        assert_eq!(regs, [Reg::S(16), Reg::S(16 + ABOVE), Reg::S(17 + ABOVE)]);
+        let add = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == "s_add_i32").unwrap();
+        let entry = |r: Reg| p.inputs.iter().find(|i| i.0 == r).unwrap().1;
+        assert_eq!(add.read(Reg::S(16)), Some(entry(Reg::S(16))));
+        assert_eq!(add.read(Reg::S(20)), Some(entry(Reg::S(16 + ABOVE))));
+        assert_eq!(entry_sgpr(HwStage::Cs, 12), 12);
+        assert_eq!(entry_sgpr(HwStage::Cs, 16), 16 + ABOVE);
     }
 
     #[test]
