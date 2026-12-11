@@ -135,8 +135,9 @@ pub enum Cause {
 /// What an address showed when an object was registered over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seen {
-    /// A page of the ledger, with its generation.
-    Page { number: u64, gen: u32 },
+    /// A page of the ledger: its number and generation, its birth (the page's identity: numbers
+    /// and backings are given to later pages, a birth never is) and its backing.
+    Page { number: u64, gen: u32, born: u64, backing: ledger::Backing },
     /// Nothing anybody knows (a rule-32 error at registration).
     Unknown,
 }
@@ -163,13 +164,26 @@ struct Pending {
     addr: u64,
     len: u64,
     /// The page the change names (`None`: a write).
-    page: Option<(u64, u32, ledger::TransitionKind)>,
-    /// A write of the bytes `[addr, addr + len)` (contract C8): content, not identity.
+    page: Option<PageChange>,
+    /// A write (contract C8): content, not identity. Of the bytes `[addr, addr + len)` of the
+    /// page born `born` (`addr`: the offset in the page), or, `born` 0, of the title addresses
+    /// `[addr, addr + len)` where no page was shown.
     content: bool,
+    born: u64,
     /// A write: the object that is not told (the writer's own, which holds what it wrote); 0: none.
     except: u64,
     /// A write: who made it.
     by: Writer,
+}
+
+/// A transition of the ledger, as a pending change keeps it.
+#[derive(Clone, Copy, Debug)]
+struct PageChange {
+    number: u64,
+    gen: u32,
+    born: u64,
+    backing: ledger::Backing,
+    kind: ledger::TransitionKind,
 }
 
 /// Counters, since the start.
@@ -193,9 +207,15 @@ pub struct Registry {
     next: u64,
     objects: HashMap<u64, Object>,
     by_addr: HashMap<u64, Vec<u64>>,
-    /// The objects by the physical pages they showed at registration (`Object::views`).
-    by_number: HashMap<u64, Vec<u64>>,
+    /// The objects by the physical pages (births) they showed at registration (`Object::views`).
+    by_page: HashMap<u64, Vec<u64>>,
     pending: VecDeque<Pending>,
+    /// The pending transitions by address and by page (birth), each in order: what an address or
+    /// a page was at the owner's position is asked for every page of every registration and
+    /// write, and a scan of all the pending changes made each of them cost the title's lead
+    /// (thousands of transitions while it streams).
+    pending_at: HashMap<u64, VecDeque<PageChange>>,
+    pending_of: HashMap<u64, VecDeque<(u64, ledger::TransitionKind)>>,
     /// Reported writes not yet reached by the owner's position, apart from the transitions: a
     /// write is applied as soon as the position reaches its own stream position, whatever
     /// transition, stamped later, was recorded before it (audit P1-1: in one FIFO a write at event
@@ -209,6 +229,22 @@ pub struct Registry {
     /// Page transitions applied at the owner's position: what the views of a page were at the
     /// position changes only with it (`other_addresses_at_position`).
     views_epoch: u64,
+}
+
+/// The per-key queues of the pending transitions: the first of a key leaves.
+trait PendingIndex {
+    fn pop(&mut self, key: u64);
+}
+
+impl<T> PendingIndex for HashMap<u64, VecDeque<T>> {
+    fn pop(&mut self, key: u64) {
+        if let Some(q) = self.get_mut(&key) {
+            q.pop_front();
+            if q.is_empty() {
+                self.remove(&key);
+            }
+        }
+    }
 }
 
 fn pages_of(ranges: &[(u64, u64)]) -> impl Iterator<Item = u64> + '_ {
@@ -256,28 +292,43 @@ impl Registry {
             if t.kind == ledger::TransitionKind::Shown {
                 crate::texpath::page_shown(t.addr);
             }
-            self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, by: Writer::Title });
+            self.take_in(&t);
         }
+    }
+
+    /// One transition joins the pending changes (and their indexes).
+    fn take_in(&mut self, t: &ledger::Transition) {
+        let change = PageChange { number: t.number, gen: t.gen, born: t.born, backing: t.backing, kind: t.kind };
+        self.pending_at.entry(t.addr).or_default().push_back(change);
+        self.pending_of.entry(t.born).or_default().push_back((t.addr, t.kind));
+        self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some(change), content: false, born: 0, except: 0, by: Writer::Title });
+    }
+
+    /// The first pending change leaves (it is the first of its address and of its page too).
+    fn pop_pending(&mut self) -> Option<Pending> {
+        let p = self.pending.pop_front()?;
+        if let Some(c) = p.page {
+            self.pending_at.pop(p.addr);
+            self.pending_of.pop(c.born);
+        }
+        Some(p)
     }
 
     /// What `addr` (page-aligned) showed at the owner's position: the ledger's answer now, undone by
     /// the first pending change at that address.
     fn seen(&self, ledger: &Ledger, addr: u64) -> Seen {
-        for p in self.pending.iter() {
-            if p.addr <= addr && addr < p.addr + p.len {
-                match p.page {
-                    // Hidden first: the address showed that page, one generation earlier.
-                    // Freed first (its owner changed, the address still shows it): the same page, one
-                    // generation earlier.
-                    Some((number, gen, ledger::TransitionKind::Hidden | ledger::TransitionKind::Freed)) => return Seen::Page { number, gen: gen.wrapping_sub(1) },
-                    // Shown first: nothing of the ledger's was there.
-                    Some((_, _, ledger::TransitionKind::Shown)) => return Seen::Unknown,
-                    None => {}
-                }
-            }
+        if let Some(c) = self.pending_at.get(&addr).and_then(|q| q.front()) {
+            return match c.kind {
+                // Hidden first: the address showed that page, one generation earlier.
+                // Freed first (its owner changed, the address still shows it): the same page, one
+                // generation earlier.
+                ledger::TransitionKind::Hidden | ledger::TransitionKind::Freed => Seen::Page { number: c.number, gen: c.gen.wrapping_sub(1), born: c.born, backing: c.backing },
+                // Shown first: nothing of the ledger's was there.
+                ledger::TransitionKind::Shown => Seen::Unknown,
+            };
         }
         match ledger.shown_at(addr) {
-            Some((number, page)) => Seen::Page { number, gen: page.gen },
+            Some((number, page)) => Seen::Page { number, gen: page.gen, born: page.born, backing: page.backing },
             None => Seen::Unknown,
         }
     }
@@ -325,13 +376,13 @@ impl Registry {
                 format!("{kind:?} over {ranges:x?} at position {}: {} of {} pages show nothing in the ledger at the position: {}{}", self.position, unknown.len(), pages.len(), shown.join(" "), if unknown.len() > 8 { " ..." } else { "" })
             });
         }
-        if self.pending.iter().any(|p| pages.iter().any(|&(a, _)| p.addr <= a && a < p.addr + p.len)) {
+        if pages.iter().any(|(a, _)| self.pending_at.contains_key(a)) {
             self.stats.registered_behind += 1;
         }
         for &(addr, seen) in &pages {
             self.by_addr.entry(addr).or_default().push(id);
-            if let Seen::Page { number, .. } = seen {
-                self.by_number.entry(number).or_default().push(id);
+            if let Seen::Page { born, .. } = seen {
+                self.by_page.entry(born).or_default().push(id);
             }
         }
         self.stats.registered[kind.index()] += 1;
@@ -346,7 +397,7 @@ impl Registry {
         if self.pending.is_empty() {
             return false;
         }
-        pages_of(ranges).any(|a| self.pending.iter().any(|p| p.addr <= a && a < p.addr + p.len))
+        pages_of(ranges).any(|a| self.pending_at.contains_key(&a))
     }
 
     /// What each page of `ranges` showed at the owner's position: its address and the backing of
@@ -355,8 +406,10 @@ impl Registry {
     pub fn backings_at_position(&mut self, ledger: &mut Ledger, ranges: &[(u64, u64)]) -> Vec<(u64, Option<ledger::Backing>)> {
         self.advance(ledger, self.position);
         pages_of(ranges)
+            // (The backing the transition named: the page may have left the ledger since, and
+            // its number may be another page's. Conformance D8.)
             .map(|a| match self.seen(ledger, a) {
-                Seen::Page { number, .. } => (a, ledger.page(number).map(|p| p.backing)),
+                Seen::Page { backing, .. } => (a, Some(backing)),
                 Seen::Unknown => (a, None),
             })
             .collect()
@@ -371,12 +424,8 @@ impl Registry {
         // In order: a change waits behind an earlier one that is not reached yet (positions never
         // decrease along the stream; one without a position, 0, goes with its predecessors).
         let mut batch = Vec::new();
-        while let Some(p) = self.pending.front().copied() {
-            if p.stream > self.position {
-                break;
-            }
-            self.pending.pop_front();
-            batch.push(p);
+        while self.pending.front().is_some_and(|p| p.stream <= self.position) {
+            batch.extend(self.pop_pending());
         }
         // Every reported write the position reached, wherever it stands among the transitions.
         let position = self.position;
@@ -393,7 +442,10 @@ impl Registry {
     /// position.
     pub fn apply_pending(&mut self, ledger: &mut Ledger) {
         self.drain(ledger);
-        let mut batch: Vec<Pending> = self.pending.drain(..).collect();
+        let mut batch: Vec<Pending> = Vec::with_capacity(self.pending.len());
+        while let Some(p) = self.pop_pending() {
+            batch.push(p);
+        }
         let position = self.position;
         let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.writes).into_iter().partition(|w| w.stream <= position);
         self.writes = later;
@@ -408,47 +460,79 @@ impl Registry {
         if batch.is_empty() {
             return;
         }
-        // Per address touched: what it shows after the batch (`None`: nothing), whether that page was
-        // freed by the title, and the last change there.
-        let mut after: HashMap<u64, (Option<u64>, bool, u64, u64)> = HashMap::new();
+        // Per address touched: the page it shows after the batch (`None`: nothing) and the last
+        // change there. The pages the title freed in the batch: an address that still shows one,
+        // or shows it again, shows a page whose owner changed (conformance D3: only the last
+        // change of an address was looked at, so a freed page hidden and shown again at its
+        // address read as unchanged).
+        let mut after: HashMap<u64, (Option<u64>, u64, u64)> = HashMap::new();
+        let mut freed: HashSet<u64> = HashSet::new();
         let mut gone: Vec<(u64, u64, u64)> = Vec::new();
-        let mut written: Vec<(u64, u64, u64, Writer, (u64, u64))> = Vec::new();
+        // Per object written: the first write that touched it and the strongest writer.
+        // and the exact title writes, at the object's own addresses.
+        #[allow(clippy::type_complexity)]
+        let mut written: HashMap<u64, (u64, u64, (u64, u64), Writer, Vec<(u64, u64)>)> = HashMap::new();
+        let strength = |w: Writer| match w {
+            Writer::Gpu => 0,
+            Writer::TitlePage => 1,
+            Writer::Title => 2,
+        };
         for p in batch {
             if p.content {
                 self.stats.content_changes += 1;
-                for a in pages_of(&[(p.addr, p.len)]) {
-                    for id in self.by_addr.get(&a).into_iter().flatten() {
-                        if *id != p.except && self.objects.get(id).is_some_and(|o| o.ranges.iter().any(|r| r.0 < p.addr + p.len && p.addr < r.0 + r.1)) {
-                            written.push((p.seq, p.stream, *id, p.by, (p.addr, p.len)));
+                // The objects made from the written bytes: by the page (whatever address the
+                // writer used, whatever addresses show the page now), or by the address where
+                // no page was. Each with the written bytes at its own address.
+                let ids = if p.born != 0 { self.by_page.get(&p.born) } else { self.by_addr.get(&(p.addr & !(PAGE - 1))) };
+                for id in ids.into_iter().flatten() {
+                    let Some(o) = self.objects.get(id).filter(|_| *id != p.except) else { continue };
+                    for &(page, seen) in &o.pages {
+                        let at = match seen {
+                            Seen::Page { born, .. } if p.born != 0 && born == p.born => page + p.addr,
+                            Seen::Unknown if p.born == 0 && page == p.addr & !(PAGE - 1) => p.addr,
+                            _ => continue,
+                        };
+                        if !o.ranges.iter().any(|r| r.0 < at + p.len && at < r.0 + r.1) {
+                            continue;
+                        }
+                        let w = written.entry(*id).or_insert((p.seq, p.stream, (at, p.len), p.by, Vec::new()));
+                        if (p.seq, p.stream) < (w.0, w.1) {
+                            (w.0, w.1, w.2) = (p.seq, p.stream, (at, p.len));
+                        }
+                        if strength(p.by) > strength(w.3) {
+                            w.3 = p.by;
+                        }
+                        if p.by == Writer::Title {
+                            w.4.push((at, p.len));
                         }
                     }
                 }
                 continue;
             }
-            match p.page {
-                Some((number, _, kind)) => {
-                    self.views_epoch += 1;
-                    for id in self.by_number.get(&number).into_iter().flatten() {
-                        if let Some(o) = self.objects.get_mut(id) {
-                            o.views += 1;
-                        }
+            if let Some(c) = p.page {
+                self.views_epoch += 1;
+                for id in self.by_page.get(&c.born).into_iter().flatten() {
+                    if let Some(o) = self.objects.get_mut(id) {
+                        o.views += 1;
                     }
-                    let now = match kind {
-                        ledger::TransitionKind::Shown => (Some(number), false),
-                        ledger::TransitionKind::Hidden => (None, false),
-                        ledger::TransitionKind::Freed => (Some(number), true),
-                    };
-                    after.insert(p.addr, (now.0, now.1, p.seq, p.stream));
                 }
-                None => {}
+                let now = match c.kind {
+                    ledger::TransitionKind::Shown => Some(c.born),
+                    ledger::TransitionKind::Hidden => None,
+                    ledger::TransitionKind::Freed => {
+                        freed.insert(c.born);
+                        Some(c.born)
+                    }
+                };
+                after.insert(p.addr, (now, p.seq, p.stream));
             }
         }
-        for (addr, (now, freed, seq, stream)) in after {
+        for (addr, (now, seq, stream)) in after {
             let Some(ids) = self.by_addr.get(&addr) else { continue };
             for &id in ids {
                 let Some((seen, kind)) = self.objects.get(&id).and_then(|o| o.pages.iter().find(|p| p.0 == addr).map(|p| (p.1, o.kind))) else { continue };
                 let changed = match (seen, now) {
-                    (Seen::Page { number, .. }, Some(n)) => n != number || freed,
+                    (Seen::Page { born, .. }, Some(b)) => b != born || freed.contains(&b),
                     (Seen::Page { .. }, None) => true,
                     // An RT structure is registered over the size bound of its console structure, past
                     // the bytes the title backs: a page appearing in such a hole is not its memory
@@ -464,27 +548,22 @@ impl Registry {
         }
         // Content: each object once per batch, at the first write that touched it; not for one that
         // is (or becomes) invalid, whose owner drops it anyway.
-        written.sort_unstable_by_key(|w| (w.0, w.1, w.2));
-        let mut told: Vec<u64> = Vec::new();
-        for &(seq, stream, id, _, at) in &written {
-            if told.contains(&id) || gone.iter().any(|g| g.2 == id) {
-                continue;
-            }
+        let going: HashSet<u64> = gone.iter().map(|g| g.2).collect();
+        #[allow(clippy::type_complexity)]
+        let mut told: Vec<(u64, u64, u64, (u64, u64), Writer, Vec<(u64, u64)>)> = written.into_iter().filter(|(id, _)| !going.contains(id)).map(|(id, w)| (w.0, w.1, id, w.2, w.3, w.4)).collect();
+        told.sort_unstable_by_key(|w| (w.0, w.1, w.2));
+        for (seq, stream, id, at, by, exact) in told {
             let Some(o) = self.objects.get_mut(&id) else { continue };
             if o.invalid.is_none() {
-                told.push(id);
                 o.content += 1;
                 // The strongest report decides: an exact write by the title's side, then a store
                 // the guards saw somewhere in the block, then the renderer's own GPU write.
-                let by = |who: Writer| written.iter().any(|w| w.2 == id && w.3 == who);
-                let cause = if by(Writer::Title) {
-                    Cause::Content
-                } else if by(Writer::TitlePage) {
-                    Cause::PageContent
-                } else {
-                    Cause::GpuContent
+                let cause = match by {
+                    Writer::Title => Cause::Content,
+                    Writer::TitlePage => Cause::PageContent,
+                    Writer::Gpu => Cause::GpuContent,
                 };
-                let whole = cause == Cause::Content && covered(&o.ranges, batch.iter().filter(|p| p.content && p.by == Writer::Title && p.except != id).map(|p| (p.addr, p.len)));
+                let whole = cause == Cause::Content && covered(&o.ranges, exact.into_iter());
                 self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole, at });
             }
         }
@@ -513,8 +592,8 @@ impl Registry {
         };
         for (addr, seen) in o.pages {
             unlink(&mut self.by_addr, addr, id.0);
-            if let Seen::Page { number, .. } = seen {
-                unlink(&mut self.by_number, number, id.0);
+            if let Seen::Page { born, .. } = seen {
+                unlink(&mut self.by_page, born, id.0);
             }
         }
         self.out.retain(|i| i.id != id);
@@ -564,24 +643,31 @@ impl Registry {
         self.wrote_by(ledger, addr, len, stream, except, by, true)
     }
 
-    /// The addresses that showed page `number` at the owner's position: the ledger's views now,
-    /// with the changes still pending undone (a view hidden since is one; a view shown since is
-    /// not).
-    fn views_at_position(&self, ledger: &Ledger, number: u64) -> Vec<u64> {
-        let mut views: Vec<u64> = ledger.page(number).map(|p| p.views.clone()).unwrap_or_default();
-        // The pending changes, latest first: each one undone in turn.
-        for p in self.pending.iter().rev() {
-            match p.page {
-                Some((n, _, ledger::TransitionKind::Hidden)) if n == number => {
-                    if !views.contains(&p.addr) {
-                        views.push(p.addr);
+    /// The addresses that showed the page `number` born `born` at the owner's position: the
+    /// ledger's views now (none if the page left, or if the number is another page's), with the
+    /// changes still pending undone (a view hidden since is one; a view shown since is not).
+    fn views_at_position(&self, ledger: &Ledger, number: u64, born: u64) -> Vec<u64> {
+        let mut views: Vec<u64> = ledger.page(number).filter(|p| p.born == born).map(|p| p.views.clone()).unwrap_or_default();
+        // The pending changes of the page, latest first: each one undone in turn.
+        for &(addr, kind) in self.pending_of.get(&born).into_iter().flatten().rev() {
+            match kind {
+                ledger::TransitionKind::Hidden => {
+                    if !views.contains(&addr) {
+                        views.push(addr);
                     }
                 }
-                Some((n, _, ledger::TransitionKind::Shown)) if n == number => views.retain(|v| *v != p.addr),
-                _ => {}
+                ledger::TransitionKind::Shown => views.retain(|v| *v != addr),
+                ledger::TransitionKind::Freed => {}
             }
         }
         views
+    }
+
+    /// The birth of the page that had `number` at the owner's position: the ledger's page now,
+    /// or the page a pending change names by that number (it left since).
+    fn born_at_position(&self, ledger: &Ledger, number: u64) -> Option<u64> {
+        // (The first pending change that names the number: the page that had it at the position.)
+        self.pending.iter().find_map(|p| p.page.filter(|c| c.number == number).map(|c| c.born)).or_else(|| ledger.page(number).map(|p| p.born))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,24 +682,21 @@ impl Registry {
         while at < addr + len {
             let page = at & !(PAGE - 1);
             let n = (page + PAGE - at).min(addr + len - at);
-            let views: Vec<u64> = if at_position {
+            // The page written: the one the address showed (at the owner's position, or now).
+            // Its objects are found by the page when the write is applied, whatever addresses
+            // show it then or showed it at the report (conformance D9: the write was expanded
+            // to the views of the report's time, so an object at a view hidden then and shown
+            // again before the owner's next position was never told). Where no page is: by this
+            // address (objects registered over holes).
+            let born = if at_position {
                 match self.seen(ledger, page) {
-                    Seen::Page { number, .. } => self.views_at_position(ledger, number),
-                    Seen::Unknown => vec![],
+                    Seen::Page { born, .. } => born,
+                    Seen::Unknown => 0,
                 }
             } else {
-                ledger.shown_at(at).map(|(_, p)| p.views.clone()).unwrap_or_default()
+                ledger.shown_at(at).map_or(0, |(_, p)| p.born)
             };
-            // The same bytes at every address the title sees the page at; where nothing of the
-            // ledger's is, by this address only (objects registered over holes).
-            let mut told_here = false;
-            for &view in &views {
-                told_here |= view == page;
-                self.writes.push(Pending { seq, stream, addr: view + (at - page), len: n, page: None, content: true, except, by });
-            }
-            if !told_here {
-                self.writes.push(Pending { seq, stream, addr: at, len: n, page: None, content: true, except, by });
-            }
+            self.writes.push(Pending { seq, stream, addr: if born != 0 { at - page } else { at }, len: n, page: None, content: true, born, except, by });
             at += n;
         }
     }
@@ -630,11 +713,7 @@ impl Registry {
             let (i, within) = ((at / PAGE) as usize, at % PAGE);
             let n = (PAGE - within).min(end - at);
             match numbers.get(i).and_then(|&number| ledger.page(number)) {
-                Some(p) => {
-                    for &view in &p.views {
-                        self.writes.push(Pending { seq, stream, addr: view + within, len: n, page: None, content: true, except, by });
-                    }
-                }
+                Some(p) => self.writes.push(Pending { seq, stream, addr: within, len: n, page: None, content: true, born: p.born, except, by }),
                 None => unknown += 1,
             }
             at += n;
@@ -687,7 +766,8 @@ impl Registry {
         self.drain(ledger);
         let mut out: Vec<DerivedId> = Vec::new();
         for &(number, offset, len) in pages {
-            for view in self.views_at_position(ledger, number) {
+            let Some(born) = self.born_at_position(ledger, number) else { continue };
+            for view in self.views_at_position(ledger, number, born) {
                 let (from, to) = (view + offset, view + offset + len);
                 for id in self.by_addr.get(&view).into_iter().flatten() {
                     if !out.contains(&DerivedId(*id)) && self.objects.get(id).is_some_and(|o| o.invalid.is_none() && o.ranges.iter().any(|r| r.0 < to && from < r.0 + r.1)) {
@@ -721,14 +801,14 @@ impl Registry {
     pub fn other_addresses_at_position(&mut self, ledger: &mut Ledger, id: DerivedId) -> Vec<u64> {
         self.drain(ledger);
         let Some(o) = self.objects.get(&id.0).filter(|o| o.invalid.is_none()) else { return vec![] };
-        let (Some(&(addr, _)), Some(&(first, Seen::Page { number, .. }))) = (o.ranges.first(), o.pages.first()) else { return vec![] };
+        let (Some(&(addr, _)), Some(&(first, Seen::Page { number, born, .. }))) = (o.ranges.first(), o.pages.first()) else { return vec![] };
         let mut out = vec![];
-        for view in self.views_at_position(ledger, number) {
+        for view in self.views_at_position(ledger, number, born) {
             if view == first {
                 continue;
             }
             let whole = o.pages.iter().skip(1).all(|&(page, seen)| match seen {
-                Seen::Page { number, .. } => page >= first && self.views_at_position(ledger, number).contains(&(view + (page - first))),
+                Seen::Page { number, born, .. } => page >= first && self.views_at_position(ledger, number, born).contains(&(view + (page - first))),
                 Seen::Unknown => false,
             });
             if whole {
@@ -1103,14 +1183,14 @@ mod tests {
         let (mut l, mut r, n) = setup(1);
         let o = r.register(&mut l, Kind::TextureCopy, &[(A, PAGE)]);
         let gen = l.page(n[0]).unwrap().gen;
-        assert_eq!(r.objects[&o.0].pages, vec![(A, Seen::Page { number: n[0], gen })]);
+        assert!(matches!(r.objects[&o.0].pages[..], [(A, Seen::Page { number, gen: g, .. })] if number == n[0] && g == gen));
         // An object registered after a change is not hit by it.
         l.map(B, &[n[0]]).unwrap();
         let later = r.register(&mut l, Kind::TextureCopy, &[(B, PAGE)]);
         r.advance(&mut l, 0);
         assert!(r.take_invalidated().is_empty());
         assert!(r.is_valid(later) && r.is_valid(o));
-        assert_eq!(r.objects[&later.0].pages[0].1, Seen::Page { number: n[0], gen: gen + 1 });
+        assert!(matches!(r.objects[&later.0].pages[0].1, Seen::Page { number, gen: g, .. } if number == n[0] && g == gen + 1));
     }
 
     #[test]
@@ -1571,7 +1651,7 @@ mod tests {
                         m.2 = true;
                     }
                 }
-                r.pending.push_back(Pending { seq: t.seq, stream: 0, addr: t.addr, len: PAGE, page: Some((t.number, t.gen, t.kind)), content: false, except: 0, by: Writer::Title });
+                r.take_in(&ledger::Transition { stream: 0, ..t });
             }
             r.advance(&mut l, 0);
             if rnd(16) == 0 && !model.is_empty() {

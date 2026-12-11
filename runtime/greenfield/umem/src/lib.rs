@@ -12,6 +12,7 @@ pub mod objnames;
 pub mod c9exec;
 pub mod freelist;
 pub mod derived;
+pub mod regbatch;
 pub mod texpath;
 pub mod mattrack;
 pub mod inflight;
