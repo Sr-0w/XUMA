@@ -84,6 +84,11 @@
   RGP only: frame at the boat ours ~60-65 ms with the GPU idle ~37 % (busy ~40 ms), LarpCity ~26 ms
   with the GPU idle 5 % (busy ~25 ms). So the GPU gap is about 1.6x and the larger share of the
   frame is the GPU waiting for our CPU: the renderer's recording (descriptor mirroring) comes first.
+* Direct mode with direct placed views (vk467, `BOXON_DIRECT_PLACED=1`): no C6 given up any more,
+  but the bind time-outs (6) and the device loss remain, so the C6 release is not the hang's only
+  path; and recording rose to 186 ms a frame in the cut scenes (placed views' direct path), 3.2 fps
+  at the boat. The hang is to be found from the GPU side (which submission never completes), not
+  from the value waits.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 
