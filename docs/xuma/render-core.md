@@ -143,8 +143,9 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
      pipelines. `xr-pipe-probe` on all 25,750 translations: every meta parses and every push
      program compiles; 400 of 400 compute pipelines are made. Open:
      * the host words 0x101/0x102 (64 shaders);
-     * a persistent pipeline cache on disk (cold builds take 832 ms each; the old renderer bakes
-       ahead);
+     * pipeline builds: 832 ms each cold, but 0.7 ms once the AMD driver's own disk cache holds
+       them (second probe run). No cache of our own is needed, only the ahead-of-time warm-up the
+       old renderer also does;
      * builds on background threads;
      * graphics pipelines (state blob, vertex input, formats).
   4. **Memory and images.** Title buffers through umem's window; textures, tiling, and render
