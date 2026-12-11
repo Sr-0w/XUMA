@@ -1,0 +1,131 @@
+//! Diagnostics of the renderer (with the frame dumps, `XUMA_DUMP_DIR`): the texture contents
+//! audit and the render targets that could not be made, by reason.
+
+use ash::vk;
+use frame::decode::{self, Call};
+use vicrec::Entry;
+
+use super::Renderer;
+
+impl Renderer {
+    /// With dumps: the fingerprint of texture `id`'s title memory as it is filled.
+    pub(super) fn print_fill(&mut self, id: u64) {
+        if self.dumper.is_none() {
+            return;
+        }
+        *self.fill_counts.entry(id).or_insert(0) += 1;
+        let Some(&(_, (a, len))) = self.derived_of.get(&id) else { return };
+        let mem = self.g.mem.clone();
+        if let Some((h, zero)) = crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
+            self.fill_prints.insert(id, h);
+            if zero {
+                self.audit.filled_empty += 1;
+            }
+        }
+    }
+
+    /// With dumps: every registered texture's title memory against its fill (audit.rs).
+    pub(super) fn audit_textures(&mut self) {
+        let mut a = crate::audit::AuditStats { filled_empty: self.audit.filled_empty, ..Default::default() };
+        let mut first = Vec::new();
+        for (&id, &(_, (addr, len))) in self.derived_of.iter() {
+            a.registered += 1;
+            let mem = &self.g.mem;
+            match crate::audit::fingerprint(addr, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
+                None => a.unreadable += 1,
+                Some((h, zero)) => {
+                    if zero {
+                        a.empty_now += 1;
+                    }
+                    if self.fill_prints.get(&id).is_some_and(|&f| f != h) {
+                        a.stale += 1;
+                        if first.len() < 8 {
+                            let shape = self.images.get(id).map(|i| format!("{}x{}x{} fmt {} mips {} {:?}", i.info.width, i.info.height, i.info.layers.max(i.info.depth), i.info.format, i.info.mips, i.info.tiling)).unwrap_or_default();
+                            first.push(format!("{id:#x} at {addr:#x} +{len:#x} {shape}"));
+                        }
+                    }
+                }
+            }
+        }
+        self.audit = a;
+        self.audit_first = first;
+        eprintln!("xuma-render: texture audit {:?}; first stale: {}", self.audit, self.audit_first.join("; "));
+    }
+
+    /// A render target that could not be made: counted by reason, the first of each kept.
+    pub(super) fn target_missing(&mut self, why: &'static str, resource: u64, d: &[u32; 6]) {
+        let e = self.targets_missing.entry(why).or_insert((0, String::new()));
+        e.0 += 1;
+        if e.1.is_empty() {
+            e.1 = format!("resource {resource:#x} desc {d:x?}");
+        }
+    }
+
+    /// With dumps: the textures a list's barriers name (what its passes, compute too, write) and
+    /// its GPU copies into textures.
+    pub(super) fn dump_note_list(&mut self, list: &crate::stream::ListRec) {
+            for c in &list.calls {
+                if c.entry == Entry::CopyTextureRegion as u16 || c.entry == Entry::CopyResource as u16 {
+                    if let Ok(rec) = decode::decode_call(c.entry, 0, list.args(c)) {
+                        let dst = match rec.call {
+                            Call::CopyTextureRegion { dst: Some(d), .. } => Some(d.resource),
+                            Call::CopyResource { dst, .. } => Some(dst),
+                            _ => None,
+                        };
+                        if let Some(d) = dst {
+                            *self.copies_in.entry(d).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if c.entry != Entry::Barrier as u16 {
+                    continue;
+                }
+                let Ok(rec) = decode::decode_call(c.entry, 0, list.args(c)) else { continue };
+                let Call::Barrier(bars) = rec.call else { continue };
+                for b in bars {
+                    let r = match b {
+                        frame::d3d::ResBarrier::Transition { resource, .. } | frame::d3d::ResBarrier::Uav { resource } => resource,
+                        _ => continue,
+                    };
+                    if let (Some(img), Some(d)) = (self.images.get(r), self.dumper.as_mut()) {
+                        if img.samples == vk::SampleCountFlags::TYPE_1 && img.ty == vk::ImageType::TYPE_2D {
+                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r, title: 0, copies_in: 0, fills: 0 });
+                        }
+                    }
+                }
+            }
+    }
+
+    /// With dumps, at a dump: 48 textures copied from title memory to check.
+    pub(super) fn dump_pick_textures(&mut self) {
+            // 48 textures copied from title memory, spread over the registry.
+            let ids: Vec<u64> = self.derived_of.keys().copied().collect();
+            let step = (ids.len() / 48).max(1);
+            let mut texs = Vec::new();
+            for &id in ids.iter().step_by(step).take(48) {
+                if let Some(i) = self.images.get(id) {
+                    if i.samples == vk::SampleCountFlags::TYPE_1 && i.ty == vk::ImageType::TYPE_2D {
+                        // A small mip: a streaming title gives memory to the small ones first.
+                        let mip = i.mips.saturating_sub(1).min(2);
+                        let extent = vk::Extent2D { width: (i.extent.width >> mip).max(1), height: (i.extent.height >> mip).max(1) };
+                        // Its title memory now, through umem's view of the pages.
+                        let title = match self.derived_of.get(&id) {
+                            Some(&(_, (a, len))) => {
+                                let mem = &self.g.mem;
+                                match crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
+                                    Some((_, true)) => 1,
+                                    Some((_, false)) => 2,
+                                    None => 3,
+                                }
+                            }
+                            None => 0,
+                        };
+                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id, title, copies_in: self.copies_in.get(&id).copied().unwrap_or(0), fills: self.fill_counts.get(&id).copied().unwrap_or(0) });
+                    }
+                }
+            }
+            if let Some(d) = self.dumper.as_mut() {
+                d.textures = texs;
+            }
+    }
+}

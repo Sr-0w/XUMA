@@ -333,6 +333,20 @@ impl Heap {
         unsafe { self.tables.write(u64::from(VIEW_SIZES) + u64::from(e) * 4, &word.to_le_bytes()) };
     }
 
+    /// Placed table entry `e` (the translator's `PLACED_KEYS`): the record's words `w0`, `w1` and
+    /// the heap index of its descriptor; `w1` = 0 empties it.
+    pub fn set_placed(&self, e: u32, w0: u32, w1: u32, index: u32) {
+        if e >= vkshader::emit::PLACED_TABLE_ENTRIES {
+            return;
+        }
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&w0.to_le_bytes());
+        bytes[4..8].copy_from_slice(&w1.to_le_bytes());
+        bytes[8..12].copy_from_slice(&index.to_le_bytes());
+        // SAFETY: inside the placed table (entry checked).
+        unsafe { self.tables.write(u64::from(vkshader::emit::PLACED_KEYS) + u64::from(e) * 16, &bytes) };
+    }
+
     /// Placed shape `n`'s row: first element offset (low, high), bytes, stride word.
     pub fn set_shape_row(&self, n: u32, row: [u32; 4]) {
         if n >= VIEW_SHAPE_ROWS {

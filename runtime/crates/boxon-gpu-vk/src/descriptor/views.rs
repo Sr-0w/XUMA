@@ -331,7 +331,14 @@ pub(super) fn words_for(view: View) -> [u32; 2] {
                     let shape = known.or_else(|| views_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        let words = placed_words(shape, address);
+                        // The new render core makes the view's texture and descriptor from this
+                        // (it reads no slots): told at each naming, in stream order.
+                        #[cfg(all(windows, feature = "vklive"))]
+                        if crate::xuma_render() {
+                            crate::record::view_table(crate::record::Entry::ViewPlaced, &[&words[0] as &dyn crate::record::Arg, &words[1]]);
+                        }
+                        return words;
                     }
                 }
             }

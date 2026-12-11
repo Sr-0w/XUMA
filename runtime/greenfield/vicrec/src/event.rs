@@ -83,7 +83,7 @@ entries! {
     CreateSampler = 305, CreateSamplerX = 306, CreatePlacedSrv = 307,
     CreatePlacedUav = 308, CopyDescriptorsSimple = 309, CopyDescriptors = 310,
     FenceSignal = 311, UnregisterPagePool = 312,
-    ViewEntry = 313, ViewShape = 314, ViewForget = 315, PipelineBuilder = 316,
+    ViewEntry = 313, ViewShape = 314, ViewForget = 315, PipelineBuilder = 316, ViewPlaced = 317,
 }
 
 impl Entry {

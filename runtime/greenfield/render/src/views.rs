@@ -267,6 +267,38 @@ impl ViewCache {
         Lookup::Slot(slot)
     }
 
+    /// The slot of a view of placed memory (`words`, its record), made once and pinned: the host
+    /// does not see the shaders' lookups of it (they find it in the placed table), so it is kept
+    /// until [`ViewCache::release_placed`], never let go by [`ViewCache::sweep`]. `None` when it
+    /// cannot be made now or no slot is free.
+    pub fn placed_slot(&mut self, words: [u32; 3], view: ViewRef<'_>, w: &mut impl DescriptorWriter) -> Option<u32> {
+        if let Some(e) = self.inline.get(&words) {
+            self.stats.inline_hits += 1;
+            return Some(e.slot);
+        }
+        let Some(slot) = self.arena.alloc() else {
+            self.stats.not_now += 1;
+            return None;
+        };
+        if !w.write(slot, view) {
+            self.arena.release(slot, 0);
+            self.stats.not_now += 1;
+            return None;
+        }
+        self.inline.insert(words, Inline { slot, last_use: u64::MAX });
+        self.stats.inline_made += 1;
+        Some(slot)
+    }
+
+    /// A placed view's record is no longer looked up by work submitted after now; work up to
+    /// timeline value `last_use` may still read its slot.
+    pub fn release_placed(&mut self, words: [u32; 3], last_use: u64) {
+        if let Some(e) = self.inline.remove(&words) {
+            self.arena.release(e.slot, last_use);
+            self.stats.inline_let_go += 1;
+        }
+    }
+
     /// Lets go of the inline views no work named after `idle_before` (a timeline value), each
     /// slot reusable once the GPU completed the work that last named it; then takes back the
     /// slots whose work the GPU completed (`completed`).

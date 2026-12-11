@@ -91,8 +91,24 @@ pub const VIEW_SHAPES: u32 = VIEW_SIZES + VIEW_ENTRIES_ROUNDED * 4;
 pub const VIEW_SHAPE_ROWS: u32 = 1 << 16;
 /// [`VIEW_ENTRIES`] rounded up to the store's 32-byte blocks (8 dwords).
 const VIEW_ENTRIES_ROUNDED: u32 = (1 << 21) - VIEWS_AT;
+/// Views of placed memory (docs/xuma/render-core.md "View lifetime"): where the sixth table begins
+/// (bytes): an open-addressing table of [`PLACED_TABLE_ENTRIES`] entries of four dwords, the two
+/// words of a placed record after its tag (`w0`, `w1`; `w1` = 0: an empty entry, a placed record's
+/// `w1` never is), the heap index of the descriptor the host made for that record, and a spare
+/// dword. A lookup probes [`PLACED_PROBES`] entries from [`placed_hash`]; a record not found reads
+/// its title slot (null on the host: counted by the host, rule 32). The host writes an entry before
+/// the submission that may read it and clears it only after the GPU completed its readers.
+pub const PLACED_KEYS: u32 = VIEW_SHAPES + VIEW_SHAPE_ROWS * 16;
+/// Entries of the placed table (a power of two).
+pub const PLACED_TABLE_ENTRIES: u32 = 1 << 18;
+/// Entries a lookup probes from the record's hash.
+pub const PLACED_PROBES: u32 = 4;
+/// The first entry a placed record's lookup probes.
+pub const fn placed_hash(w0: u32, w1: u32) -> u32 {
+    ((w0.wrapping_mul(0x9E37_79B1) ^ w1.wrapping_mul(0x85EB_CA6B)) >> 14) & (PLACED_TABLE_ENTRIES - 1)
+}
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = VIEW_SHAPES + VIEW_SHAPE_ROWS * 16;
+pub const SLOT_STRIDES_BYTES: u32 = PLACED_KEYS + PLACED_TABLE_ENTRIES * 16;
 
 /// Pass B item 2, the one rule both sides share: whether a buffer view of this DXGI format,
 /// structure stride and raw flag is one whose every access a direct shader makes by address (a

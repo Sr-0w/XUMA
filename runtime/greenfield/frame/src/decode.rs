@@ -126,6 +126,8 @@ pub enum Call<'a> {
     /// structure builder; its programs can store by address; the root parameters they read as root
     /// UAVs (a bit per slot). Records from before the last two read as (builder, builder, 0).
     PipelineBuilder { pipeline: u64, builder: bool },
+    /// A view of placed memory a record names: the record's two words after its tag.
+    ViewPlaced { w0: u32, w1: u32 },
     /// Pass E (`BOXON_HW_RT=1`): the title's structure builds as boxon-gpu-vk `hwrt.rs` records
     /// them, the record's bytes ([`crate::hwrt::parse_builds`]).
     HwRtBuild(&'a [u8]),
@@ -386,6 +388,7 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         ViewEntry => Call::ViewEntry { i: a.u32(), generation: a.u32(), view: a.bytes() },
         ViewShape => Call::ViewShape { number: a.u32(), shape: a.bytes() },
         ViewForget => Call::ViewForget { i: a.u32(), generation: a.u32() },
+        ViewPlaced => Call::ViewPlaced { w0: a.u32(), w1: a.u32() },
         PipelineBuilder => {
             let (pipeline, flags) = (a.u64(), a.u32());
             Call::PipelineBuilder { pipeline, builder: flags & 1 != 0 }

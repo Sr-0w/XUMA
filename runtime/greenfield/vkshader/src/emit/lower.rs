@@ -9908,6 +9908,7 @@ impl<'a> Lower<'a> {
     /// whose title slot is `slot`: a view-table entry's own index ([`super::shader::VIEWS_AT`]
     /// `+ w0`) when the record names one (tag, kind 0, inside the entries), else the slot.
     fn direct_index(&mut self, slot: V, (tag, w0, w1): (V, V, V)) -> V {
+        use super::shader::{PLACED_KEYS, PLACED_PROBES, PLACED_TABLE_ENTRIES, SLOT_STRIDES};
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (tagk, k30, zero) = (k(self, super::shader::VIEW_TAG_WORD), k(self, 30), k(self, 0));
@@ -9920,7 +9921,42 @@ impl<'a> Lower<'a> {
         let take = self.s.m.bin(c, Bin::And, both, fits);
         let base = k(self, super::shader::VIEWS_AT);
         let virt = self.s.m.bin(c, Bin::Add, base, w0);
-        self.s.m.select(c, take, virt, slot)
+        // A view of placed memory (kind 2): the descriptor the host made for this record, found in
+        // the placed table (`PLACED_KEYS`, probes from `placed_hash`); not found: the slot.
+        let k2 = k(self, 2);
+        let is_kind2 = self.s.m.cmp(c, pred::EQ, kind, k2);
+        let is_placed = self.s.m.bin(c, Bin::And, is_view, is_kind2);
+        let t = self.s.root_srv_handle(SLOT_STRIDES);
+        let (m1, m2, k14) = (k(self, 0x9E37_79B1), k(self, 0x85EB_CA6B), k(self, 14));
+        let a = self.s.m.bin(c, Bin::Mul, w0, m1);
+        let b = self.s.m.bin(c, Bin::Mul, w1, m2);
+        let h = self.s.m.bin(c, Bin::Xor, a, b);
+        let h = self.s.m.bin(c, Bin::LShr, h, k14);
+        let mask = k(self, PLACED_TABLE_ENTRIES - 1);
+        let first = self.s.m.bin(c, Bin::And, h, mask);
+        let (k4, keys) = (k(self, 4), k(self, PLACED_KEYS));
+        let none = k(self, u32::MAX);
+        let mut pick = none;
+        for p in (0..PLACED_PROBES).rev() {
+            let kp = k(self, p);
+            let e = self.s.m.bin(c, Bin::Add, first, kp);
+            let e = self.s.m.bin(c, Bin::And, e, mask);
+            let off = self.s.m.bin(c, Bin::Shl, e, k4);
+            let off = self.s.m.bin(c, Bin::Add, off, keys);
+            let kw = self.raw_dwords(t, off, 2);
+            let el = self.s.m.cmp(c, pred::EQ, kw[0], w0);
+            let eh = self.s.m.cmp(c, pred::EQ, kw[1], w1);
+            let hit = self.s.m.bin(c, Bin::And, el, eh);
+            pick = self.s.m.select(c, hit, off, pick);
+        }
+        let found = self.s.m.cmp(c, pred::NE, pick, none);
+        let at = self.s.m.select(c, found, pick, keys);
+        let k8 = k(self, 8);
+        let at = self.s.m.bin(c, Bin::Add, at, k8);
+        let placed = self.raw_dwords(t, at, 1)[0];
+        let use_placed = self.s.m.bin(c, Bin::And, is_placed, found);
+        let other = self.s.m.select(c, take, virt, slot);
+        self.s.m.select(c, use_placed, placed, other)
     }
 
     /// Pass B: the title's own slot of the view descriptor `src` (a table's or the heap's, the

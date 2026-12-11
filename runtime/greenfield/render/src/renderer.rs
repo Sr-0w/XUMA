@@ -25,7 +25,9 @@ use crate::entries::{BufferRes, EntryStats, EntryWriter, Resources};
 use crate::fill::Fills;
 use crate::front::{Catalog, PipelineEntry, TargetInfo};
 
+mod diag;
 mod hold;
+mod placed;
 use hold::{Held, WaitCensus};
 use crate::gpu::Gpu;
 use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
@@ -187,6 +189,8 @@ pub struct Renderer {
     targets_missing: HashMap<&'static str, (u64, String)>,
     /// Frame dumps (`XUMA_DUMP_DIR`, dump.rs).
     dumper: Option<crate::dump::Dumper>,
+    /// Views of placed memory: their textures and table entries (renderer/placed.rs).
+    placed: placed::Placed,
     /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
     fill_prints: FxMap<u64, u64>,
     /// With dumps: GPU copies into each texture and its fills from title memory.
@@ -331,6 +335,7 @@ impl Renderer {
             fences: HashMap::new(),
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
+            placed: placed::Placed::default(),
             fill_prints: FxMap::default(),
             copies_in: FxMap::default(),
             fill_counts: FxMap::default(),
@@ -656,6 +661,7 @@ impl Renderer {
                     self.release();
                 }
             }
+            Call::ViewPlaced { w0, w1 } => self.placed_view(w0, w1),
             Call::Present { resources, .. } => {
                 if self.queue_held(this) {
                     self.hold(this, Held::Present { resources });
@@ -820,39 +826,8 @@ impl Renderer {
 
     /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
     fn prepare(&mut self, list: &crate::stream::ListRec) {
-        // With dumps: the textures the list's barriers name (what its passes, compute too, write),
-        // and the GPU copies into textures.
         if self.dumper.is_some() {
-            for c in &list.calls {
-                if c.entry == Entry::CopyTextureRegion as u16 || c.entry == Entry::CopyResource as u16 {
-                    if let Ok(rec) = decode::decode_call(c.entry, 0, list.args(c)) {
-                        let dst = match rec.call {
-                            Call::CopyTextureRegion { dst: Some(d), .. } => Some(d.resource),
-                            Call::CopyResource { dst, .. } => Some(dst),
-                            _ => None,
-                        };
-                        if let Some(d) = dst {
-                            *self.copies_in.entry(d).or_insert(0) += 1;
-                        }
-                    }
-                }
-                if c.entry != Entry::Barrier as u16 {
-                    continue;
-                }
-                let Ok(rec) = decode::decode_call(c.entry, 0, list.args(c)) else { continue };
-                let Call::Barrier(bars) = rec.call else { continue };
-                for b in bars {
-                    let r = match b {
-                        frame::d3d::ResBarrier::Transition { resource, .. } | frame::d3d::ResBarrier::Uav { resource } => resource,
-                        _ => continue,
-                    };
-                    if let (Some(img), Some(d)) = (self.images.get(r), self.dumper.as_mut()) {
-                        if img.samples == vk::SampleCountFlags::TYPE_1 && img.ty == vk::ImageType::TYPE_2D {
-                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r, title: 0, copies_in: 0, fills: 0 });
-                        }
-                    }
-                }
-            }
+            self.dump_note_list(list);
         }
         for c in &list.calls {
             if c.entry == Entry::SetPipeline as u16 || c.entry == Entry::ListReset as u16 {
@@ -963,59 +938,6 @@ impl Renderer {
         };
         let extent = vk::Extent2D { width: (extent0.width >> mip).max(1), height: (extent0.height >> mip).max(1) };
         Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
-    }
-
-    /// With dumps: the fingerprint of texture `id`'s title memory as it is filled.
-    fn print_fill(&mut self, id: u64) {
-        if self.dumper.is_none() {
-            return;
-        }
-        *self.fill_counts.entry(id).or_insert(0) += 1;
-        let Some(&(_, (a, len))) = self.derived_of.get(&id) else { return };
-        let mem = self.g.mem.clone();
-        if let Some((h, zero)) = crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
-            self.fill_prints.insert(id, h);
-            if zero {
-                self.audit.filled_empty += 1;
-            }
-        }
-    }
-
-    /// With dumps: every registered texture's title memory against its fill (audit.rs).
-    fn audit_textures(&mut self) {
-        let mut a = crate::audit::AuditStats { filled_empty: self.audit.filled_empty, ..Default::default() };
-        let mut first = Vec::new();
-        for (&id, &(_, (addr, len))) in self.derived_of.iter() {
-            a.registered += 1;
-            let mem = &self.g.mem;
-            match crate::audit::fingerprint(addr, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
-                None => a.unreadable += 1,
-                Some((h, zero)) => {
-                    if zero {
-                        a.empty_now += 1;
-                    }
-                    if self.fill_prints.get(&id).is_some_and(|&f| f != h) {
-                        a.stale += 1;
-                        if first.len() < 8 {
-                            let shape = self.images.get(id).map(|i| format!("{}x{}x{} fmt {} mips {} {:?}", i.info.width, i.info.height, i.info.layers.max(i.info.depth), i.info.format, i.info.mips, i.info.tiling)).unwrap_or_default();
-                            first.push(format!("{id:#x} at {addr:#x} +{len:#x} {shape}"));
-                        }
-                    }
-                }
-            }
-        }
-        self.audit = a;
-        self.audit_first = first;
-        eprintln!("xuma-render: texture audit {:?}; first stale: {}", self.audit, self.audit_first.join("; "));
-    }
-
-    /// A render target that could not be made: counted by reason, the first of each kept.
-    fn target_missing(&mut self, why: &'static str, resource: u64, d: &[u32; 6]) {
-        let e = self.targets_missing.entry(why).or_insert((0, String::new()));
-        e.0 += 1;
-        if e.1.is_empty() {
-            e.1 = format!("resource {resource:#x} desc {d:x?}");
-        }
     }
 
     /// Builds and submits `parts` (list, recording, calls) as one submission.
@@ -1275,6 +1197,7 @@ impl Renderer {
     fn present(&mut self, resources: &[u64]) {
         if self.dumper.as_ref().is_some_and(|d| d.due()) {
             self.audit_textures();
+            self.dump_pick_textures();
         }
         let Some(img) = resources.first().and_then(|&r| self.images.get(r)) else {
             self.presenter.stats.no_image += 1;
@@ -1282,37 +1205,6 @@ impl Renderer {
         };
         let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
         let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        if self.dumper.as_ref().is_some_and(|d| d.due()) {
-            // 48 textures copied from title memory, spread over the registry.
-            let ids: Vec<u64> = self.derived_of.keys().copied().collect();
-            let step = (ids.len() / 48).max(1);
-            let mut texs = Vec::new();
-            for &id in ids.iter().step_by(step).take(48) {
-                if let Some(i) = self.images.get(id) {
-                    if i.samples == vk::SampleCountFlags::TYPE_1 && i.ty == vk::ImageType::TYPE_2D {
-                        // A small mip: a streaming title gives memory to the small ones first.
-                        let mip = i.mips.saturating_sub(1).min(2);
-                        let extent = vk::Extent2D { width: (i.extent.width >> mip).max(1), height: (i.extent.height >> mip).max(1) };
-                        // Its title memory now, through umem's view of the pages.
-                        let title = match self.derived_of.get(&id) {
-                            Some(&(_, (a, len))) => {
-                                let mem = &self.g.mem;
-                                match crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
-                                    Some((_, true)) => 1,
-                                    Some((_, false)) => 2,
-                                    None => 3,
-                                }
-                            }
-                            None => 0,
-                        };
-                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id, title, copies_in: self.copies_in.get(&id).copied().unwrap_or(0), fills: self.fill_counts.get(&id).copied().unwrap_or(0) });
-                    }
-                }
-            }
-            if let Some(d) = self.dumper.as_mut() {
-                d.textures = texs;
-            }
-        }
         if let Some(d) = self.dumper.as_mut() {
             if d.due() {
                 let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0], title: 0, copies_in: 0, fills: 0 };
@@ -1438,7 +1330,7 @@ impl Renderer {
         let total: u64 = ignored.iter().map(|x| x.1).sum();
         let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | placed views {:?} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
@@ -1454,6 +1346,7 @@ impl Renderer {
             self.held.iter().map(|(_, v, _)| v.len()).sum::<usize>(),
             self.targets_missing.iter().map(|(w, (n, f))| format!("{w}: {n} (first {f})")).collect::<Vec<_>>().join("; "),
             self.target_fail_first.as_deref().unwrap_or(""),
+            self.placed.stats,
             self.fills.xor_filled().join("; "),
             if total > 0 { ": " } else { " (every operation run)" },
             list.join(", "),

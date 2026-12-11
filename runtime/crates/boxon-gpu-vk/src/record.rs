@@ -165,13 +165,16 @@ pub enum Entry {
     /// (`pipeline::memory_use`): pipeline (u64), flags (u32: 1 builder, 2 stores by address), root
     /// UAV slots (u64, a bit per root parameter).
     PipelineBuilder = 316,
+    /// Live, new render core: a view of placed memory was named by a record, its two words after
+    /// the tag (u32 w0, u32 w1): the renderer makes its texture and descriptor once per content.
+    ViewPlaced = 317,
 }
 
 impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 91] = [
+        const ALL: [Entry; 92] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -187,7 +190,7 @@ impl Entry {
             RegisterPagePool, CreatePipeline, CreateCbv, CreateSrv, CreateUav, CreateRtv, CreateDsv,
             CreateSampler, CreateSamplerX, CreatePlacedSrv, CreatePlacedUav, CopyDescriptorsSimple,
             CopyDescriptors, FenceSignal, UnregisterPagePool, ViewEntry, ViewShape, ViewForget,
-            PipelineBuilder,
+            PipelineBuilder, ViewPlaced,
         ];
         ALL.into_iter().find(|e| *e as u16 == n)
     }
