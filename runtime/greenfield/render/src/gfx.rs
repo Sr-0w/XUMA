@@ -230,7 +230,8 @@ impl Pipelines {
         let count = (g.rt_count as usize).min(8);
         let colors: Vec<vk::Format> = (0..count).map(|i| target_format(g.rt_formats[i])).collect();
         let blends: Vec<vk::PipelineColorBlendAttachmentState> = (0..count).map(|i| attachment(&g.blend[if g.independent_blend { i } else { 0 }])).collect();
-        let depth_format = if g.depth_format == 0 { vk::Format::UNDEFINED } else { target_format(g.depth_format) };
+        // The same depth format the depth image was made with (images.rs).
+        let depth_format = if g.depth_format == 0 { vk::Format::UNDEFINED } else { crate::images::depth_format(g.depth_format).unwrap_or_else(|| target_format(g.depth_format)) };
         let stencil_format = match depth_format {
             vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT => depth_format,
             _ => vk::Format::UNDEFINED,

@@ -83,6 +83,19 @@ pub struct Images {
     pub stats: ImageStats,
 }
 
+/// The depth format of a depth-stencil resource's DXGI format (typeless families included). 24-bit
+/// depth is made 32-bit float: the AMD cards here take no D24 attachment, and every D24 value is
+/// exact in a float.
+pub fn depth_format(dxgi: u32) -> Option<vk::Format> {
+    Some(match dxgi {
+        19..=22 => vk::Format::D32_SFLOAT_S8_UINT,
+        39..=41 => vk::Format::D32_SFLOAT,
+        44..=47 => vk::Format::D32_SFLOAT_S8_UINT,
+        53 | 55 | 56 => vk::Format::D16_UNORM,
+        _ => return None,
+    })
+}
+
 fn has_stencil(f: vk::Format) -> bool {
     matches!(f, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM_S8_UINT | vk::Format::S8_UINT)
 }
@@ -95,12 +108,18 @@ impl Images {
 
     /// Makes the image of texture `id`.
     pub fn make(&mut self, g: &Gpu, id: u64, info: TextureInfo) -> Result<(), String> {
-        let Some(map) = info.vk.filter(|m| m.vk != 0) else {
-            self.stats.refused_format += 1;
-            return Err(format!("DXGI format {} has no Vulkan format", info.format));
+        // A resource the title makes depth-stencil takes a depth format for its (often typeless)
+        // DXGI format; the others the table's.
+        let (format, depth) = match depth_format(info.format).filter(|_| info.desc.flags & ALLOW_DEPTH_STENCIL != 0) {
+            Some(f) => (f, true),
+            None => {
+                let Some(map) = info.vk.filter(|m| m.vk != 0) else {
+                    self.stats.refused_format += 1;
+                    return Err(format!("DXGI format {} has no Vulkan format", info.format));
+                };
+                (vk::Format::from_raw(map.vk as i32), map.depth)
+            }
         };
-        let format = vk::Format::from_raw(map.vk as i32);
-        let depth = map.depth;
         let stencil = has_stencil(format);
         let flags = info.desc.flags;
         let (ty, extent, layers) = match info.dimensions {
