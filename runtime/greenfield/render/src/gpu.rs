@@ -82,6 +82,11 @@ impl Gpu {
         Self { mem, dev, instance, pdev, family, db, db_props, limits, mem_props }
     }
 
+    /// The property flags of memory type `i` (empty past the device's types).
+    pub fn memory_type_flags(&self, i: u32) -> vk::MemoryPropertyFlags {
+        if i < self.mem_props.memory_type_count { self.mem_props.memory_types[i as usize].property_flags } else { vk::MemoryPropertyFlags::empty() }
+    }
+
     /// The first memory type in `bits` with all of `want`.
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem_props.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))

@@ -1,0 +1,371 @@
+//! The title's textures as Vulkan images.
+//!
+//! An image is made from the title's resource description (frame `TextureInfo`: dimensions,
+//! format, mips, layers, its tiling and where its bytes are in title memory). Every image lives in
+//! the `GENERAL` layout from its first use on: no layout is tracked per image, so lists that use
+//! the same image are recorded on different workers with nothing shared (design rule 3), and a
+//! title barrier only orders memory (barrier.rs).
+//!
+//! Views are made from the title's view descriptions (`D3D12_SHADER_RESOURCE_VIEW_DESC` /
+//! `D3D12_UNORDERED_ACCESS_VIEW_DESC` words) once per distinct view of an image and kept with it.
+//! An image the title lets go is destroyed after the GPU completed its last reader.
+
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+use ash::vk;
+use frame::texture::TextureInfo;
+
+use crate::gpu::Gpu;
+use crate::retire::RetireQueue;
+use crate::views::Fx;
+
+/// `D3D12_RESOURCE_FLAGS`.
+const ALLOW_RENDER_TARGET: u32 = 1;
+const ALLOW_DEPTH_STENCIL: u32 = 2;
+const ALLOW_UNORDERED_ACCESS: u32 = 4;
+
+/// The default `Shader4ComponentMapping` (R, G, B, A).
+const IDENTITY_MAPPING: u32 = 0x1688;
+
+/// A view of an image as the title describes it, decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewKey {
+    pub storage: bool,
+    pub format: vk::Format,
+    pub ty: vk::ImageViewType,
+    pub aspect: vk::ImageAspectFlags,
+    pub base_mip: u32,
+    pub mips: u32,
+    pub base_layer: u32,
+    pub layers: u32,
+    pub mapping: u32,
+}
+
+pub struct Image {
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub format: vk::Format,
+    pub depth: bool,
+    pub stencil: bool,
+    pub ty: vk::ImageType,
+    pub extent: vk::Extent3D,
+    pub mips: u32,
+    pub layers: u32,
+    pub samples: vk::SampleCountFlags,
+    pub info: TextureInfo,
+    /// Made by `Images::make`, waiting for the layout change to `GENERAL` (`take_new`).
+    fresh: bool,
+    views: Vec<(ViewKey, vk::ImageView)>,
+}
+
+/// What images were made and what was refused, counted (rule 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageStats {
+    pub made: u64,
+    pub views: u64,
+    pub refused_format: u64,
+    pub refused_view: u64,
+    pub min_lod_ignored: u64,
+    pub destroyed: u64,
+}
+
+struct Gone {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    views: Vec<vk::ImageView>,
+}
+
+#[derive(Default)]
+pub struct Images {
+    by_id: HashMap<u64, Image, BuildHasherDefault<Fx>>,
+    retiring: RetireQueue<Gone>,
+    pub stats: ImageStats,
+}
+
+fn has_stencil(f: vk::Format) -> bool {
+    matches!(f, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM_S8_UINT | vk::Format::S8_UINT)
+}
+
+impl Images {
+    #[inline]
+    pub fn get(&self, id: u64) -> Option<&Image> {
+        self.by_id.get(&id)
+    }
+
+    /// Makes the image of texture `id`.
+    pub fn make(&mut self, g: &Gpu, id: u64, info: TextureInfo) -> Result<(), String> {
+        let Some(map) = info.vk.filter(|m| m.vk != 0) else {
+            self.stats.refused_format += 1;
+            return Err(format!("DXGI format {} has no Vulkan format", info.format));
+        };
+        let format = vk::Format::from_raw(map.vk as i32);
+        let depth = map.depth;
+        let stencil = has_stencil(format);
+        let flags = info.desc.flags;
+        let (ty, extent, layers) = match info.dimensions {
+            1 => (vk::ImageType::TYPE_1D, vk::Extent3D { width: info.width, height: 1, depth: 1 }, info.layers),
+            2 => (vk::ImageType::TYPE_2D, vk::Extent3D { width: info.width, height: info.height, depth: 1 }, info.layers),
+            _ => (vk::ImageType::TYPE_3D, vk::Extent3D { width: info.width, height: info.height, depth: info.depth }, 1),
+        };
+        type U = vk::ImageUsageFlags;
+        let mut usage = U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST;
+        let mut create = vk::ImageCreateFlags::empty();
+        if depth {
+            usage |= U::DEPTH_STENCIL_ATTACHMENT;
+        } else {
+            // Typed views of another format of the same size (typeless resources, UNORM/SRGB pairs),
+            // and storage views of formats the base format does not take as storage.
+            create |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+            if flags & ALLOW_RENDER_TARGET != 0 {
+                usage |= U::COLOR_ATTACHMENT;
+            }
+            if flags & ALLOW_UNORDERED_ACCESS != 0 {
+                usage |= U::STORAGE;
+            }
+        }
+        if flags & ALLOW_DEPTH_STENCIL != 0 && !depth {
+            return Err(format!("a depth-stencil resource of colour format {}", info.format));
+        }
+        if ty == vk::ImageType::TYPE_2D && layers >= 6 && info.samples <= 1 {
+            create |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if ty == vk::ImageType::TYPE_3D && !depth {
+            create |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
+        let samples = vk::SampleCountFlags::from_raw(info.samples.max(1));
+        let ci = vk::ImageCreateInfo::default()
+            .flags(create)
+            .image_type(ty)
+            .format(format)
+            .extent(extent)
+            .mip_levels(info.mips.max(1))
+            .array_layers(layers.max(1))
+            .samples(samples)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: object creation on a live device; the image is destroyed on any failure after.
+        unsafe {
+            let image = g.dev.create_image(&ci, None).map_err(|e| format!("image {}x{}x{} fmt {format:?}: {e}", extent.width, extent.height, extent.depth))?;
+            let req = g.dev.get_image_memory_requirements(image);
+            let ty_index = (0..32).find(|&i| req.memory_type_bits & (1 << i) != 0 && g.memory_type_flags(i).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+            let Some(ty_index) = ty_index else {
+                g.dev.destroy_image(image, None);
+                return Err("no device-local memory type for an image".into());
+            };
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
+            let memory = match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
+                Ok(m) => m,
+                Err(e) => {
+                    g.dev.destroy_image(image, None);
+                    return Err(format!("image memory {} B: {e}", req.size));
+                }
+            };
+            if let Err(e) = g.dev.bind_image_memory(image, memory, 0) {
+                g.dev.destroy_image(image, None);
+                umem::budget::free_memory(&g.dev, memory);
+                return Err(format!("bind image memory: {e}"));
+            }
+            let mips = info.mips.max(1);
+            if let Some(old) = self.by_id.insert(id, Image { image, memory, format, depth, stencil, ty, extent, mips, layers: layers.max(1), samples, info, fresh: true, views: Vec::new() }) {
+                // The id was made again without a GONE between: the old image goes after the GPU.
+                self.retiring.push(0, Gone { image: old.image, memory: old.memory, views: old.views.into_iter().map(|v| v.1).collect() });
+            }
+        }
+        self.stats.made += 1;
+        Ok(())
+    }
+
+    /// The images made since the last call, for their move to `GENERAL` (whole image).
+    pub fn take_new(&mut self, out: &mut Vec<(vk::Image, vk::ImageAspectFlags)>) {
+        for img in self.by_id.values_mut().filter(|i| i.fresh) {
+            img.fresh = false;
+            out.push((img.image, aspect_all(img)));
+        }
+    }
+
+    /// The view of image `id` that view words `d` describe (`srv`: a shader resource view, else an
+    /// unordered access view; `None`: the resource's own format and whole range), made once.
+    pub fn view(&mut self, g: &Gpu, id: u64, srv: bool, d: Option<&[u32; 10]>) -> Option<vk::ImageView> {
+        let img = self.by_id.get_mut(&id)?;
+        let Some(key) = view_key(img, srv, d, &mut self.stats) else {
+            self.stats.refused_view += 1;
+            return None;
+        };
+        if let Some(&(_, v)) = img.views.iter().find(|(k, _)| *k == key) {
+            return Some(v);
+        }
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if key.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
+        let ci = vk::ImageViewCreateInfo::default()
+            .image(img.image)
+            .view_type(key.ty)
+            .format(key.format)
+            .components(components(key.mapping))
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: key.aspect, base_mip_level: key.base_mip, level_count: key.mips, base_array_layer: key.base_layer, layer_count: key.layers })
+            .push_next(&mut usage);
+        // SAFETY: object creation on a live device; the image is alive.
+        let v = unsafe { g.dev.create_image_view(&ci, None) }.ok()?;
+        img.views.push((key, v));
+        self.stats.views += 1;
+        Some(v)
+    }
+
+    /// The title let image `id` go; work up to timeline value `last_use` may still read it.
+    pub fn gone(&mut self, id: u64, last_use: u64) {
+        if let Some(img) = self.by_id.remove(&id) {
+            self.retiring.push(last_use, Gone { image: img.image, memory: img.memory, views: img.views.into_iter().map(|v| v.1).collect() });
+        }
+    }
+
+    /// Destroys the images the GPU is done with.
+    pub fn completed(&mut self, g: &Gpu, done: u64) {
+        let stats = &mut self.stats;
+        self.retiring.drain(done, |x| {
+            // SAFETY: no submitted work reads it any more (retire order).
+            unsafe {
+                x.views.iter().for_each(|&v| g.dev.destroy_image_view(v, None));
+                g.dev.destroy_image(x.image, None);
+            }
+            umem::budget::free_memory(&g.dev, x.memory);
+            stats.destroyed += 1;
+        });
+    }
+}
+
+fn aspect_all(img: &Image) -> vk::ImageAspectFlags {
+    match (img.depth, img.stencil) {
+        (true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        (true, false) if img.format == vk::Format::S8_UINT => vk::ImageAspectFlags::STENCIL,
+        (true, false) => vk::ImageAspectFlags::DEPTH,
+        _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
+/// The component swizzle of a `Shader4ComponentMapping`: three bits per component, 0-3 the
+/// source R, G, B, A, 4 zero, 5 one.
+pub fn components(mapping: u32) -> vk::ComponentMapping {
+    let c = |i: u32| match mapping >> (3 * i) & 7 {
+        0 => vk::ComponentSwizzle::R,
+        1 => vk::ComponentSwizzle::G,
+        2 => vk::ComponentSwizzle::B,
+        3 => vk::ComponentSwizzle::A,
+        4 => vk::ComponentSwizzle::ZERO,
+        _ => vk::ComponentSwizzle::ONE,
+    };
+    vk::ComponentMapping { r: c(0), g: c(1), b: c(2), a: c(3) }
+}
+
+/// Decodes a view of `img` from its description words.
+fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStats) -> Option<ViewKey> {
+    use vk::ImageViewType as T;
+    let all_mips = |first: u32, n: u32| -> (u32, u32) {
+        let first = first.min(img.mips - 1);
+        let rest = img.mips - first;
+        (first, if n == 0 || n == u32::MAX { rest } else { n.min(rest) })
+    };
+    let all_layers = |first: u32, n: u32| -> (u32, u32) {
+        let first = first.min(img.layers - 1);
+        let rest = img.layers - first;
+        (first, if n == 0 || n == u32::MAX { rest } else { n.min(rest) })
+    };
+    let whole_type = match (img.ty, img.layers) {
+        (vk::ImageType::TYPE_1D, 1) => T::TYPE_1D,
+        (vk::ImageType::TYPE_1D, _) => T::TYPE_1D_ARRAY,
+        (vk::ImageType::TYPE_3D, _) => T::TYPE_3D,
+        (_, 1) => T::TYPE_2D,
+        _ => T::TYPE_2D_ARRAY,
+    };
+    let Some(d) = d else {
+        return Some(ViewKey { storage: !srv, format: img.format, ty: whole_type, aspect: plane_aspect(img, 0), base_mip: 0, mips: if srv { img.mips } else { 1 }, base_layer: 0, layers: img.layers, mapping: IDENTITY_MAPPING });
+    };
+    let dim = d[1];
+    let (ty, (base_mip, mips), (base_layer, layers), plane, clamp, mapping) = if srv {
+        let u = 4;
+        match dim {
+            2 => (T::TYPE_1D, all_mips(d[u], d[u + 1]), (0, 1), 0, d[u + 2], d[2]),
+            3 => (T::TYPE_1D_ARRAY, all_mips(d[u], d[u + 1]), all_layers(d[u + 2], d[u + 3]), 0, d[u + 4], d[2]),
+            4 => (T::TYPE_2D, all_mips(d[u], d[u + 1]), (0, 1), d[u + 2], d[u + 3], d[2]),
+            5 => (T::TYPE_2D_ARRAY, all_mips(d[u], d[u + 1]), all_layers(d[u + 2], d[u + 3]), d[u + 4], d[u + 5], d[2]),
+            6 => (T::TYPE_2D, (0, 1), (0, 1), 0, 0, d[2]),
+            7 => (T::TYPE_2D_ARRAY, (0, 1), all_layers(d[u], d[u + 1]), 0, 0, d[2]),
+            8 => (T::TYPE_3D, all_mips(d[u], d[u + 1]), (0, 1), 0, d[u + 2], d[2]),
+            9 => (T::CUBE, all_mips(d[u], d[u + 1]), (0, 6), 0, d[u + 2], d[2]),
+            10 => {
+                let cubes = if d[u + 3] == 0 || d[u + 3] == u32::MAX { (img.layers - d[u + 2].min(img.layers)) / 6 } else { d[u + 3] };
+                (T::CUBE_ARRAY, all_mips(d[u], d[u + 1]), (d[u + 2], 6 * cubes.max(1)), 0, d[u + 4], d[2])
+            }
+            _ => return None,
+        }
+    } else {
+        let u = 2;
+        match dim {
+            2 => (T::TYPE_1D, (d[u].min(img.mips - 1), 1), (0, 1), 0, 0, IDENTITY_MAPPING),
+            3 => (T::TYPE_1D_ARRAY, (d[u].min(img.mips - 1), 1), all_layers(d[u + 1], d[u + 2]), 0, 0, IDENTITY_MAPPING),
+            4 => (T::TYPE_2D, (d[u].min(img.mips - 1), 1), (0, 1), d[u + 1], 0, IDENTITY_MAPPING),
+            5 => (T::TYPE_2D_ARRAY, (d[u].min(img.mips - 1), 1), all_layers(d[u + 1], d[u + 2]), d[u + 3], 0, IDENTITY_MAPPING),
+            6 => (T::TYPE_2D, (0, 1), (0, 1), 0, 0, IDENTITY_MAPPING),
+            7 => (T::TYPE_2D_ARRAY, (0, 1), all_layers(d[u], d[u + 1]), 0, 0, IDENTITY_MAPPING),
+            // A 3D UAV: its whole depth (a range of W slices is not a Vulkan view).
+            8 => (T::TYPE_3D, (d[u].min(img.mips - 1), 1), (0, 1), 0, 0, IDENTITY_MAPPING),
+            _ => return None,
+        }
+    };
+    if f32::from_bits(clamp) > 0.0 && f32::from_bits(clamp).is_finite() {
+        stats.min_lod_ignored += 1;
+    }
+    // A view type the image cannot take: a cube of a 2D image without six layers, an array view
+    // of a 3D image.
+    let ty = match (img.ty, ty) {
+        (vk::ImageType::TYPE_3D, T::TYPE_3D) => ty,
+        (vk::ImageType::TYPE_3D, _) => return None,
+        (_, T::TYPE_3D) => return None,
+        (_, T::CUBE | T::CUBE_ARRAY) if img.layers < 6 => return None,
+        _ => ty,
+    };
+    let layers = if ty == T::TYPE_1D || ty == T::TYPE_2D || ty == T::TYPE_3D { 1 } else { layers };
+    let aspect = plane_aspect(img, plane);
+    let format = view_format(img, d[0], aspect)?;
+    Some(ViewKey { storage: !srv, format, ty, aspect, base_mip, mips, base_layer, layers, mapping })
+}
+
+/// The aspect plane `plane` of the image is (depth-stencil formats: plane 1 the stencil).
+fn plane_aspect(img: &Image, plane: u32) -> vk::ImageAspectFlags {
+    if !img.depth {
+        vk::ImageAspectFlags::COLOR
+    } else if plane == 1 || img.format == vk::Format::S8_UINT {
+        vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::DEPTH
+    }
+}
+
+/// A view's format: the view's DXGI format where it has one of the image's size, the image's own
+/// for a depth image (the depth or stencil aspect reads its own values).
+fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<vk::Format> {
+    if img.depth {
+        // The aspect picks depth or stencil; the format stays the image's.
+        let _ = aspect;
+        return Some(img.format);
+    }
+    if dxgi == 0 {
+        return Some(img.format);
+    }
+    let m = frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0 && !m.depth)?;
+    Some(vk::Format::from_raw(m.vk as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn component_mappings() {
+        let m = components(IDENTITY_MAPPING);
+        assert_eq!((m.r, m.g, m.b, m.a), (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G, vk::ComponentSwizzle::B, vk::ComponentSwizzle::A));
+        // R, R, R, one (a luminance texture's mapping).
+        let m = components(0 | 0 << 3 | 0 << 6 | 5 << 9);
+        assert_eq!((m.g, m.a), (vk::ComponentSwizzle::R, vk::ComponentSwizzle::ONE));
+    }
+}

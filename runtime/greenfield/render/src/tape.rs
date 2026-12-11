@@ -86,6 +86,8 @@ pub enum Op {
     /// Memory barriers and image barriers (spans of `mem_barriers`, `image_barriers`).
     Barrier { mem: Span, images: Span },
     CopyBuffer { src: vk::Buffer, dst: vk::Buffer, regions: Span },
+    /// Buffer to image regions (a span of `image_regions`), the image in `GENERAL`.
+    CopyToImage { src: vk::Buffer, dst: vk::Image, regions: Span },
     Fill { buffer: vk::Buffer, offset: u64, size: u64, value: u32 },
 }
 
@@ -100,6 +102,7 @@ pub struct Tape {
     pub mem_barriers: Vec<MemBarrier>,
     pub image_barriers: Vec<ImageBarrier>,
     pub regions: Vec<vk::BufferCopy>,
+    pub image_regions: Vec<vk::BufferImageCopy>,
     pub passes: Vec<Pass>,
     pub attachments: Vec<Attachment>,
 }
@@ -128,6 +131,7 @@ impl Tape {
         self.mem_barriers.clear();
         self.image_barriers.clear();
         self.regions.clear();
+        self.image_regions.clear();
         self.passes.clear();
         self.attachments.clear();
     }
@@ -176,6 +180,12 @@ impl Tape {
     pub fn copy_buffer(&mut self, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
         let regions = push_span(&mut self.regions, regions);
         self.ops.push(Op::CopyBuffer { src, dst, regions });
+    }
+
+    #[inline]
+    pub fn copy_to_image(&mut self, src: vk::Buffer, dst: vk::Image, regions: &[vk::BufferImageCopy]) {
+        let regions = push_span(&mut self.image_regions, regions);
+        self.ops.push(Op::CopyToImage { src, dst, regions });
     }
 
     /// Begins a rendering pass over `colors` and `depth`.
@@ -255,6 +265,7 @@ impl Tape {
                     }
                     Op::CopyBuffer { src, dst, regions } => dev.cmd_copy_buffer(cb, src, dst, Span::of(&self.regions, regions)),
                     Op::Fill { buffer, offset, size, value } => dev.cmd_fill_buffer(cb, buffer, offset, size, value),
+                    Op::CopyToImage { src, dst, regions } => dev.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_regions, regions)),
                 }
             }
         }

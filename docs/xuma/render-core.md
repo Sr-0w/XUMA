@@ -148,7 +148,20 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
        old renderer also does;
      * builds on background threads;
      * graphics pipelines (state blob, vertex input, formats).
-  4. **Memory and images.** Title buffers through umem's window; textures, tiling, and render
+  4. **Images (started).**
+     * `images.rs`: images from the title's descriptions. Every image stays in `GENERAL`, so no
+       layout state is shared between lists (rule 3; the DCC cost on render targets is to be
+       measured by RGP). Views are decoded from the D3D12 words (dimension, levels, slices, plane,
+       component mapping), made once per image and released after the GPU.
+     * `fill.rs` and `shaders/detile.comp`: the GPU detile reads the title window directly, with
+       no pieces and no partial-fill logic (an unmapped page reads zero). Runs are kept per shape.
+     * Checked by `xr-fill-probe`: random tiled bytes in real title memory, then fill and
+       read-back, byte-exact against frame's CPU detile for 6 shapes (SW_4KB_S, SW_64KB_S, linear,
+       BC1, mips plus layers).
+     * Open: refills on title writes (the derived registry C8), write-back of GPU-written
+       textures, depth/stencil, image memory from an arena instead of dedicated allocations.
+
+     Rest of the step, as first planned: Title buffers through umem's window; textures, tiling, and render
      targets aliased through the ledger.
   5. **Queues and synchronisation.** Fences, waits and title value waits as GPU-side timeline
      waits; the sparse binds ordered against readers. Nothing is held on the CPU at a present
