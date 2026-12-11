@@ -47,6 +47,7 @@ pub mod ring;
 pub mod rt;
 pub mod rt_book;
 pub mod sampler;
+pub mod sched;
 pub mod selfread;
 pub mod stream;
 pub mod tape;
