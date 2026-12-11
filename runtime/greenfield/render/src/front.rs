@@ -92,6 +92,34 @@ impl ImageRef {
 pub struct Signature {
     pub stride: u32,
     pub args: Vec<u32>,
+    /// The byte offset of the draw or dispatch arguments (the last argument) in each command,
+    /// after the per-command state changes before them.
+    pub draw_offset: u32,
+}
+
+impl Signature {
+    /// From the `D3D12_INDIRECT_ARGUMENT_DESC`s (16 bytes each: type, then the union: a constant's
+    /// root index, destination offset and count of dwords at +4, +8, +12).
+    pub fn parse(stride: u32, descs: &[u8], n: usize) -> Signature {
+        let each = if n == 0 { 16 } else { (descs.len() / n).max(4) };
+        let mut args = Vec::with_capacity(n);
+        let mut offset = 0u32;
+        for i in 0..n {
+            let d = descs.get(i * each..).unwrap_or(&[]);
+            let w = |k: usize| d.get(k..k + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let t = w(0);
+            args.push(t);
+            if i + 1 < n {
+                offset += match t {
+                    5 => 4 * w(12),
+                    3 | 4 => 16,
+                    6..=8 => 8,
+                    _ => 0,
+                };
+            }
+        }
+        Signature { stride, args, draw_offset: offset }
+    }
 }
 
 /// What lists read of the renderer's state.
@@ -135,6 +163,7 @@ pub struct ListStats {
     pub value_waits: u64,
     pub indirect: u64,
     pub indirect_pending: u64,
+    pub indirect_state_ignored: u64,
     /// The list calls left out, a bit per entry number (below 64).
     pub other_entries: u64,
 }
@@ -160,6 +189,7 @@ impl ListStats {
         self.value_waits += o.value_waits;
         self.indirect += o.indirect;
         self.indirect_pending += o.indirect_pending;
+        self.indirect_state_ignored += o.indirect_state_ignored;
         self.other_entries |= o.other_entries;
     }
 }
@@ -564,13 +594,17 @@ impl ListBuilder {
             self.stats.indirect_pending += 1;
             return;
         };
-        let (kind, stride) = match s.args.as_slice() {
-            [k] => (*k, s.stride),
-            _ => {
-                self.stats.indirect_pending += 1;
-                return;
-            }
+        // The draw or dispatch is the last argument; the ones before it change state per command
+        // (root constants, views, vertex and index buffers): not applied yet, counted.
+        let Some(&kind) = s.args.last() else {
+            self.stats.indirect_pending += 1;
+            return;
         };
+        let stride = s.stride;
+        if s.args.len() > 1 {
+            self.stats.indirect_state_ignored += 1;
+        }
+        let offset = offset + u64::from(s.draw_offset);
         let Some(a) = cat.buffer(args) else {
             self.stats.unknown_buffer += 1;
             return;

@@ -334,10 +334,7 @@ impl Renderer {
             Create::Signature { desc, args, .. } => {
                 let d = desc.unwrap_or(&[]);
                 let (stride, n) = (frame::rd::u32_at(d, 0), frame::rd::u32_at(d, 4) as usize);
-                let a = args.unwrap_or(&[]);
-                let each = if n == 0 { 16 } else { (a.len() / n).max(4) };
-                let types = (0..n).map(|i| frame::rd::u32_at(a, i * each)).collect();
-                self.t.signatures.insert(made, crate::front::Signature { stride, args: types });
+                self.t.signatures.insert(made, crate::front::Signature::parse(stride, args.unwrap_or(&[]), n));
             }
             Create::Heap { .. } => {
                 if let Some(a) = first {
