@@ -258,3 +258,18 @@ Written for the core, not ported from vkback's `hwrt` (lead: and complete what t
 * **Checks**: `xr-rt-probe` (ray hit with the title's indices and vertices; narrowing; a ray
   through a compacted copy); unresolved instances are rule 32 in STRICT; refusals in IGNORED.
 * Not yet: refits (updates are built whole: correct, slower), measured against vkback's numbers.
+
+### 2026-12-11 evening, device losses
+
+* **Device losses (xr10-xr18).** Found with the Khronos validation layer (enabled per run): RT
+  copy barriers named the stage of VK_KHR_ray_tracing_maintenance1 (not enabled), so they
+  synchronised nothing (fixed, 5ebd61f). Losses continued; A/B: no compaction, title's only and
+  ours only all clean, both together lost the device; full barriers changed nothing. An isolated
+  probe (xr-rt-probe round 3) shows the driver compacts one source twice correctly: the cause is
+  ours, under investigation (books audit XUMA_RT_AUDIT, breadcrumbs VKB_BREADCRUMB).
+* **Console contracts now handled:** indirect argument types 100-109 (padding, descriptor table,
+  DISPATCHX, DISPATCH_L2 parsed; the rest refused by number), RT instance builder hints
+  (0x40/0x80/0xC0, other extensions' bits in Vulkan: masked), the console BVH header (flags
+  BottomLevel, Offline, Compressed, Dehydrated, version; size (n + 1) x 64 bytes; 64-byte leaves;
+  128-byte instances with the bottom-level pointer >> 8). Next: host structures from bottom
+  levels the title loads already built; a translator bench for the 296 heuristic lifted loops.
