@@ -45,10 +45,12 @@ pub enum Cat {
     Violation = 7,
     /// Images and views: made, ended.
     Image = 8,
+    /// Texture contents audit: title memory fingerprinted at each fill (costly: off by default).
+    Audit = 9,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 9] = [Cat::Exec, Cat::Wait, Cat::Fill, Cat::Placed, Cat::Rt, Cat::Mem, Cat::Present, Cat::Violation, Cat::Image];
+    pub const ALL: [Cat; 10] = [Cat::Exec, Cat::Wait, Cat::Fill, Cat::Placed, Cat::Rt, Cat::Mem, Cat::Present, Cat::Violation, Cat::Image, Cat::Audit];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -61,6 +63,7 @@ impl Cat {
             Cat::Present => "present",
             Cat::Violation => "violation",
             Cat::Image => "image",
+            Cat::Audit => "audit",
         }
     }
 

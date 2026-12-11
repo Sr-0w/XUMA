@@ -37,6 +37,9 @@ pub struct FillStats {
     pub runs_failed: u64,
     pub depth_skipped: u64,
     pub runs_shapes: u64,
+    /// Time (microseconds): shapes' runs found or made, staging taken.
+    pub runs_us: u64,
+    pub staging_us: u64,
 }
 
 pub struct Fills {
@@ -155,7 +158,10 @@ impl Fills {
             self.note(if info.contents_bytes == 0 { "no contents bytes" } else { "unknown tiling" }, info);
             return false;
         }
-        let Some((runs, count)) = self.runs(g, info) else { return false };
+        let t0 = std::time::Instant::now();
+        let runs = self.runs(g, info);
+        self.stats.runs_us += t0.elapsed().as_micros() as u64;
+        let Some((runs, count)) = runs else { return false };
         if let Tiling::Xor(mode) = info.tiling {
             let e = self.xor_filled.entry((mode, info.desc.flags)).or_insert((0, String::new()));
             e.0 += 1;
@@ -163,7 +169,10 @@ impl Fills {
                 e.1 = format!("{}x{}x{} fmt {} mips {}", info.width, info.height, info.layers.max(info.depth), info.format, info.mips);
             }
         }
-        let Some((staging, sbuf, saddr, soff)) = self.pool.alloc(g, info.contents_bytes) else {
+        let t1 = std::time::Instant::now();
+        let got = self.pool.alloc(g, info.contents_bytes);
+        self.stats.staging_us += t1.elapsed().as_micros() as u64;
+        let Some((staging, sbuf, saddr, soff)) = got else {
             self.stats.no_contents += 1;
             return false;
         };

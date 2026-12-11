@@ -69,6 +69,10 @@ pub struct ImageStats {
     pub refused_view: u64,
     pub min_lod_ignored: u64,
     pub destroyed: u64,
+    /// Time (microseconds): vkCreateImage, memory taken, memory bound.
+    pub create_us: u64,
+    pub memory_us: u64,
+    pub bind_us: u64,
 }
 
 struct Gone {
@@ -245,7 +249,10 @@ impl Images {
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: object creation on a live device; the image is destroyed on any failure after.
         unsafe {
+            let t0 = std::time::Instant::now();
             let image = g.dev.create_image(&ci, None).map_err(|e| format!("image {}x{}x{} fmt {format:?}: {e}", extent.width, extent.height, extent.depth))?;
+            self.stats.create_us += t0.elapsed().as_micros() as u64;
+            let t1 = std::time::Instant::now();
             let req = g.dev.get_image_memory_requirements(image);
             let ty_index = (0..32).find(|&i| req.memory_type_bits & (1 << i) != 0 && g.memory_type_flags(i).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
             let Some(ty_index) = ty_index else {
@@ -274,7 +281,11 @@ impl Images {
                     }
                 }
             };
-            if let Err(e) = g.dev.bind_image_memory(image, memory, offset) {
+            self.stats.memory_us += t1.elapsed().as_micros() as u64;
+            let t2 = std::time::Instant::now();
+            let bound = g.dev.bind_image_memory(image, memory, offset);
+            self.stats.bind_us += t2.elapsed().as_micros() as u64;
+            if let Err(e) = bound {
                 g.dev.destroy_image(image, None);
                 mem.release(g, &mut self.blocks);
                 return Err(format!("bind image memory: {e}"));

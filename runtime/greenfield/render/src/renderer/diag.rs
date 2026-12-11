@@ -45,7 +45,7 @@ impl Renderer {
 
     /// With dumps: the fingerprint of texture `id`'s title memory as it is filled.
     pub(super) fn print_fill(&mut self, id: u64) {
-        if self.dumper.is_none() {
+        if !xuma_debug::on(xuma_debug::Cat::Audit) {
             return;
         }
         *self.fill_counts.entry(id).or_insert(0) += 1;
@@ -61,6 +61,9 @@ impl Renderer {
 
     /// With dumps: every registered texture's title memory against its fill (audit.rs).
     pub(super) fn audit_textures(&mut self) {
+        if !xuma_debug::on(xuma_debug::Cat::Audit) {
+            return;
+        }
         let mut a = crate::audit::AuditStats { filled_empty: self.audit.filled_empty, ..Default::default() };
         let mut first = Vec::new();
         for (&id, &(_, (addr, len))) in self.derived_of.iter() {
