@@ -135,10 +135,9 @@ impl Intake {
                         self.list_call(entry, this, args, seq);
                     } else if entry == Entry::Execute as u16 {
                         self.execute.clear();
-                        // Execute: a count, then the list objects (every 8 bytes that follow, as
-                        // frame's decoder reads them).
-                        for c in args.get(4..).unwrap_or(&[]).chunks_exact(8) {
-                            self.execute.push(u64::from_le_bytes(c.try_into().expect("8 bytes")));
+                        // The lists as frame's decoder reads them (a count, then a sized blob of ids).
+                        if let Ok(frame::decode::CallRec { call: frame::decode::Call::Execute { lists }, .. }) = frame::decode::decode_call(entry, this, args) {
+                            self.execute.extend_from_slice(&lists);
                         }
                         let lists = std::mem::take(&mut self.execute);
                         f(self, Item::Execute { queue: this, lists: &lists, seq });
@@ -235,6 +234,7 @@ mod tests {
         call(&mut b, 5, Entry::ListClose, 20, &[]);
         call(&mut b, 6, Entry::ListClose, 10, &[]);
         let mut exe = 2u32.to_le_bytes().to_vec();
+        exe.extend_from_slice(&16u32.to_le_bytes());
         exe.extend_from_slice(&10u64.to_le_bytes());
         exe.extend_from_slice(&20u64.to_le_bytes());
         call(&mut b, 7, Entry::Execute, 99, &exe);

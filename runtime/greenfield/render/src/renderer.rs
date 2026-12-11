@@ -120,6 +120,8 @@ pub struct Renderer {
     derived_of: FxMap<u64, (umem::derived::DerivedId, (u64, u64))>,
     /// Images to fill again (their title memory changed) before the next lists.
     refill: Vec<u64>,
+    /// Calls not handled, by entry (the report's top ones).
+    pending_by: FxMap<u16, u64>,
     /// The stream position of the item being handled.
     position: u64,
     /// Title presents handled, and each frame's last timeline value (contract C4: the PE side
@@ -213,6 +215,7 @@ impl Renderer {
             derived: FxMap::default(),
             derived_of: FxMap::default(),
             refill: Vec::new(),
+            pending_by: FxMap::default(),
             position: 0,
             presents: 0,
             frame_ends: std::collections::VecDeque::new(),
@@ -410,7 +413,10 @@ impl Renderer {
             }
             Call::Present { resources, .. } => self.present(&resources),
             Call::Wait { .. } | Call::FenceSignal { .. } => {}
-            _ => self.counts.calls_pending += 1,
+            _ => {
+                self.counts.calls_pending += 1;
+                *self.pending_by.entry(entry).or_insert(0) += 1;
+            }
         }
     }
 
@@ -697,6 +703,17 @@ impl Renderer {
 
     /// One line of what was done and left out.
     pub fn report(&self) -> String {
+        let mut top: Vec<(u16, u64)> = self.pending_by.iter().map(|(&e, &n)| (e, n)).collect();
+        top.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let top: Vec<String> = top.iter().take(8).map(|(e, n)| format!("{:?} {n}", Entry::from_u16(*e).map_or_else(|| format!("#{e}"), |x| format!("{x:?}")))).collect();
+        format!(
+            "{} | pending calls: {}",
+            self.report_counts(),
+            top.join(", ")
+        )
+    }
+
+    fn report_counts(&self) -> String {
         format!(
             "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}",
             self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats
