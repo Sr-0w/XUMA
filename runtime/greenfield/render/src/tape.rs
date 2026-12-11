@@ -281,7 +281,7 @@ impl Tape {
     /// # Safety
     /// `cb` is in the recording state and used by this thread only; every handle in the tape is
     /// alive until the command buffer completes.
-    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, dgc: Option<&umem::vkext_dgc::Device>, rt: Option<&crate::rt::RtCtx>, cb: vk::CommandBuffer, scratch: &mut Scratch) {
+    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, dgc: Option<&umem::vkext_dgc::Device>, rt: Option<&crate::rt::RtCtx>, crumbs: Option<(&crate::crumbs::Crumbs, u32)>, cb: vk::CommandBuffer, scratch: &mut Scratch) {
         let Scratch { colors, mems, imgs } = scratch;
         for op in &self.ops {
             // SAFETY: the caller's contract; each call's arguments come from this tape.
@@ -390,7 +390,7 @@ impl Tape {
                     // A tape with RT records is only made with the RT context (`Catalog::rt_record`).
                     Op::Rt(at) => {
                         if let Some(c) = rt {
-                            self.rt[at as usize].record(dev, c, cb);
+                            self.rt[at as usize].record(dev, c, cb, crumbs);
                         }
                     }
                     Op::IndirectExecute(at) => {

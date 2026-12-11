@@ -88,7 +88,7 @@ fn main() {
                 .image(img.image)
                 .subresource_range(range);
             g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_general)));
-            tape.record(&g.dev, &db, &mesh, None, None, cb, &mut Scratch::default());
+            tape.record(&g.dev, &db, &mesh, None, None, None, cb, &mut Scratch::default());
             let regions: Vec<vk::BufferImageCopy> = info
                 .subresources
                 .iter()

@@ -84,6 +84,8 @@ pub struct Counts {
     /// Textures whose title memory another live texture also covers, and buffers made over a
     /// texture's memory (the title writing a texture's bytes through another resource).
     pub textures_aliased: u64,
+    /// Title memory ranges the renderer's copies wrote, told to the derived registry.
+    pub gpu_writes: u64,
     pub buffers_over_textures: u64,
     pub pipeline_wait_us: u64,
 }
@@ -148,6 +150,8 @@ pub struct Renderer {
     serial: u64,
     mesh: ash::ext::mesh_shader::Device,
     rt: Option<crate::rt::Rt>,
+    crumbs: Option<crate::crumbs::Crumbs>,
+    crumb_buffer: crate::gpu::Buffer,
     /// Live textures' title memory: start to (end, resource), for the aliasing counts.
     texture_spans: std::collections::BTreeMap<u64, (u64, u64)>,
     span_of: FxMap<u64, u64>,
@@ -244,6 +248,8 @@ impl Renderer {
         };
         // Hardware RT: the top-level table at set 0 binding 7 (entry 0 the empty top level).
         let rt = crate::rt::Rt::new(&g, &heap)?;
+        let crumb_buffer = g.buffer(umem::budget::Account::Other("xuma breadcrumbs"), 256, vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Upload)?;
+        let crumbs = crate::crumbs::Crumbs::new(&g.instance, &g.dev, crumb_buffer.buf);
         if let Some(r) = rt.as_ref() {
             heap.rtas_table(&g, r.table_buffer.addr, r.table_buffer.size);
         }
@@ -280,6 +286,8 @@ impl Renderer {
             serial: 0,
             mesh,
             rt,
+            crumbs,
+            crumb_buffer,
             texture_spans: std::collections::BTreeMap::new(),
             span_of: FxMap::default(),
             flight: std::collections::VecDeque::new(),
@@ -924,7 +932,7 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
-        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.heap.bindings(), &self.t, refs, tapes, value, done) });
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, tapes, value, done) });
         let built = match self.workers.run(job, n, &mut self.front_worker) {
             Ok(b) => b,
             Err(crate::workers::Panicked(ix)) => {
@@ -942,6 +950,12 @@ impl Renderer {
             self.stamps.extend_from_slice(&b.stamps);
             if self.first_indirect_error.is_none() {
                 self.first_indirect_error = b.indirect_error;
+            }
+            // The renderer's own writes into title memory, at this Execute's position: the copies
+            // made from those bytes are filled again before later work (C8.7).
+            if !b.gpu_writes.is_empty() {
+                umem::derived::wrote_all_at(&b.gpu_writes, self.position, umem::derived::Writer::Gpu);
+                self.counts.gpu_writes += b.gpu_writes.len() as u64;
             }
             if b.cb != vk::CommandBuffer::null() {
                 cbs.push(b.cb);
@@ -969,6 +983,11 @@ impl Renderer {
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) };
         eprintln!("xuma-render: DEVICE LOST at {at}; completed {done:?}, submitted {}", self.serial);
         eprintln!("xuma-render: {}", self.g.mem.fault_report());
+        if self.crumbs.is_some() {
+            // SAFETY: host-coherent words the GPU wrote; read as they are.
+            let w = unsafe { std::slice::from_raw_parts(self.crumb_buffer.ptr.cast::<u32>(), 2) };
+            eprintln!("xuma-render: breadcrumbs: last started {} ({:#x}), last finished {} ({:#x})", crate::crumbs::describe(w[0]), w[0], crate::crumbs::describe(w[1]), w[1]);
+        }
         for (v, s) in &self.flight {
             eprintln!("xuma-render: in flight {v}: {s}");
         }
@@ -985,7 +1004,14 @@ impl Renderer {
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
             self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
             let rt = self.rt.as_ref().map(crate::rt::Rt::ctx);
-            setup.record(&self.g.dev, &self.g.db, &self.mesh, None, rt.as_ref(), cb, &mut self.scratch);
+            let crumbs = self.crumbs.as_ref().map(|c| (c, crate::crumbs::base(value, 0xFF)));
+            if let Some((c, b)) = crumbs {
+                c.mark(cb, b, crate::crumbs::phase::SETUP, false);
+            }
+            setup.record(&self.g.dev, &self.g.db, &self.mesh, None, rt.as_ref(), crumbs, cb, &mut self.scratch);
+            if let Some((c, b)) = crumbs {
+                c.mark(cb, b, crate::crumbs::phase::SETUP, true);
+            }
             let _ = self.g.dev.end_command_buffer(cb);
             let w = self.g.mem.submit_wait(Some((self.timeline, value)));
             let (ws, wv) = match w {

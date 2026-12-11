@@ -157,6 +157,8 @@ impl Fills {
         push[24..28].copy_from_slice(&count.to_le_bytes());
         type S = vk::PipelineStageFlags2;
         type A = vk::AccessFlags2;
+        // Title memory as the GPU last wrote it (a copy into it in an earlier submission).
+        tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COMPUTE_SHADER, dst_access: A::SHADER_STORAGE_READ }], &[]);
         tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: self.pipeline });
         tape.push_constants(self.layout, 0, &push);
         tape.op(Op::Dispatch { x: count.div_ceil(64), y: 1, z: 1 });

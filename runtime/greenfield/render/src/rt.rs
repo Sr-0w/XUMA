@@ -1128,7 +1128,10 @@ impl RtRecord {
     ///
     /// # Safety
     /// `cb` is recording; every structure and buffer named lives until the work completes.
-    pub unsafe fn record(&self, dev: &ash::Device, ctx: &RtCtx, cb: vk::CommandBuffer) {
+    pub unsafe fn record(&self, dev: &ash::Device, ctx: &RtCtx, cb: vk::CommandBuffer, crumbs: Option<(&crate::crumbs::Crumbs, u32)>) {
+        use crate::crumbs::phase;
+        // SAFETY: the caller's contract.
+        let mark = |p: u8, end: bool| if let Some((c, base)) = crumbs { unsafe { c.mark(cb, base, p, end) } };
         type S = vk::PipelineStageFlags2;
         type A = vk::AccessFlags2;
         let barrier = |src: S, sa: A, dst: S, da: A| {
@@ -1139,6 +1142,7 @@ impl RtRecord {
         // SAFETY: the caller's contract.
         unsafe {
             if let Some((jobs, count, total, counters)) = self.inputs {
+                mark(phase::RT_INPUTS, false);
                 barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, S::COMPUTE_SHADER, A::SHADER_READ);
                 let row = 64 * 65535u32;
                 let mut pc = [0u8; 28];
@@ -1151,6 +1155,7 @@ impl RtRecord {
                 dev.cmd_push_constants(cb, ctx.inputs.1, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                 dev.cmd_dispatch(cb, total.div_ceil(64).clamp(1, 65535), total.div_ceil(row).max(1), 1);
                 barrier(S::COMPUTE_SHADER, A::SHADER_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR);
+                mark(phase::RT_INPUTS, true);
             }
             for top in [false, true] {
                 let builds: Vec<&AsBuild> = self.builds.iter().filter(|b| b.top == top).collect();
@@ -1173,6 +1178,8 @@ impl RtRecord {
                     .collect();
                 let ranges: Vec<Vec<vk::AccelerationStructureBuildRangeInfoKHR>> = builds.iter().map(|b| b.counts.iter().map(|&n| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n)).collect()).collect();
                 let range_refs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = ranges.iter().map(Vec::as_slice).collect();
+                let p = if top { phase::RT_TOP } else { phase::RT_BOTTOM };
+                mark(p, false);
                 ctx.accel.cmd_build_acceleration_structures(cb, &infos, &range_refs);
                 barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
                 // Compacted sizes of the bottom levels just built.
@@ -1181,8 +1188,10 @@ impl RtRecord {
                     dev.cmd_reset_query_pool(cb, ctx.queries, q, 1);
                     ctx.accel.cmd_write_acceleration_structures_properties(cb, &[b.dst], vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, ctx.queries, q);
                 }
+                mark(p, true);
             }
             if !self.compactions.is_empty() {
+                mark(phase::RT_COMPACT, false);
                 // Copies of structures run in the build stage (core Vulkan: the copy stage is
                 // VK_KHR_ray_tracing_maintenance1's, not enabled; a barrier naming it synchronised
                 // nothing and two compactions raced the builds that read them: xr10-xr12's device
@@ -1200,6 +1209,7 @@ impl RtRecord {
                     }
                 }
                 barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
+                mark(phase::RT_COMPACT, true);
             }
             if !self.table.is_empty() {
                 barrier(S::ALL_COMMANDS, A::MEMORY_READ, S::COPY, A::TRANSFER_WRITE);

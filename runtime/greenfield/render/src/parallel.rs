@@ -67,6 +67,8 @@ pub struct Built {
     pub stamps: Vec<(u64, u8, u32, u64)>,
     /// The first reason an ExecuteIndirect of the list was refused or failed.
     pub indirect_error: Option<String>,
+    /// Title memory the list's copies write.
+    pub gpu_writes: Vec<(u64, u64)>,
 }
 
 /// One round: the lists of an Execute.
@@ -75,6 +77,8 @@ pub struct ListJob {
     pub mesh: ash::ext::mesh_shader::Device,
     /// Recording RT records (None: no hardware RT).
     pub rt: Option<crate::rt::RtCtx>,
+    /// GPU breadcrumbs (`VKB_BREADCRUMB=1`).
+    pub crumbs: Option<crate::crumbs::Crumbs>,
     pub bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2],
     tables: *const (dyn Catalog + 'static),
     lists: Vec<(u64, *const ListRec)>,
@@ -95,13 +99,14 @@ impl ListJob {
     /// # Safety
     /// `tables` and every list must stay alive and unchanged until the round that runs this job
     /// has returned.
-    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, rt: Option<crate::rt::RtCtx>, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec)>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
+    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, rt: Option<crate::rt::RtCtx>, crumbs: Option<crate::crumbs::Crumbs>, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec)>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
         // SAFETY: the lifetime is erased; the caller keeps the borrow alive for the round.
         let tables: *const (dyn Catalog + 'static) = unsafe { std::mem::transmute::<*const dyn Catalog, *const (dyn Catalog + 'static)>(tables as *const dyn Catalog) };
         ListJob {
             g,
             mesh,
             rt,
+            crumbs,
             bindings,
             tables,
             lists: lists.into_iter().map(|(id, l)| (id, l as *const ListRec)).collect(),
@@ -144,6 +149,7 @@ impl Job for ListJob {
         let stats = w.builder.stats;
         let stamps = std::mem::take(&mut w.builder.stamps);
         let indirect_error = w.builder.indirect_error.take();
+        let gpu_writes = std::mem::take(&mut w.builder.gpu_writes);
         let tape = w.builder.finish();
         // SAFETY: a command buffer of this worker's pool, recorded on this thread from a tape whose
         // handles stay alive until it completes.
@@ -153,7 +159,15 @@ impl Job for ListJob {
                     let cb = v[0];
                     let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
                     self.g.db.cmd_bind_descriptor_buffers(cb, &self.bindings);
-                    tape.record(&self.g.dev, &self.g.db, &self.mesh, w.builder.dgc.as_ref().map(|d| &d.f), self.rt.as_ref(), cb, &mut w.scratch);
+                    let base = crate::crumbs::base(self.value, i as u32);
+                    let crumbs = self.crumbs.as_ref().map(|c| (c, base));
+                    if let Some((c, b)) = crumbs {
+                        c.mark(cb, b, crate::crumbs::phase::LIST, false);
+                    }
+                    tape.record(&self.g.dev, &self.g.db, &self.mesh, w.builder.dgc.as_ref().map(|d| &d.f), self.rt.as_ref(), crumbs, cb, &mut w.scratch);
+                    if let Some((c, b)) = crumbs {
+                        c.mark(cb, b, crate::crumbs::phase::LIST, true);
+                    }
                     let _ = self.g.dev.end_command_buffer(cb);
                     w.in_flight.push_back((self.value, cb));
                     cb
@@ -161,6 +175,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded, stamps, indirect_error }
+        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes }
     }
 }

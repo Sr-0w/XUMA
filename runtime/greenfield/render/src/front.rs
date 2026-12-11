@@ -204,6 +204,9 @@ pub struct ListBuilder {
     pub dgc: Option<crate::indirect::Dgc>,
     /// The first reason an ExecuteIndirect was refused or failed in this list.
     pub indirect_error: Option<String>,
+    /// Title memory the list's GPU work writes (copies): (address, length), told to the derived
+    /// registry so the copies made from those bytes are filled again (C8.7).
+    pub gpu_writes: Vec<(u64, u64)>,
     /// The list's position in its Execute and its RT calls so far (`Catalog::rt_record`).
     list_pos: u32,
     rt_ordinal: u32,
@@ -285,6 +288,7 @@ impl Default for ListBuilder {
             stats: ListStats::default(),
             dgc: None,
             indirect_error: None,
+            gpu_writes: Vec::new(),
             list_pos: 0,
             rt_ordinal: 0,
         }
@@ -307,6 +311,7 @@ impl ListBuilder {
         self.tape = tape;
         self.list_pos = list_pos;
         self.rt_ordinal = 0;
+        self.gpu_writes.clear();
         self.compute.reset();
         self.graphics.reset();
         self.pipeline = initial_pipeline;
@@ -941,6 +946,7 @@ impl ListBuilder {
             return;
         };
         self.tape.copy_buffer(sb, db, &[vk::BufferCopy { src_offset: soff, dst_offset: doff, size: len }]);
+        self.gpu_writes.push((d.address + dst_offset, len));
         self.stats.copies += 1;
     }
 
@@ -954,6 +960,7 @@ impl ListBuilder {
             return;
         };
         self.tape.copy_buffer(sb, db, &[vk::BufferCopy { src_offset: soff, dst_offset: doff, size: len }]);
+        self.gpu_writes.push((dst, len));
         self.stats.copies += 1;
     }
 

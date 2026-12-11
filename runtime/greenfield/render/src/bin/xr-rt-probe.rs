@@ -86,8 +86,8 @@ fn main() {
         let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
         let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
         g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
-        start.record(&g.dev, &ctx, cb);
-        rec.record(&g.dev, &ctx, cb);
+        start.record(&g.dev, &ctx, cb, None);
+        rec.record(&g.dev, &ctx, cb, None);
         let mut pc = [0u8; 20];
         pc[..8].copy_from_slice(&rt.table_buffer.addr.to_le_bytes());
         pc[8..16].copy_from_slice(&out.addr.to_le_bytes());
@@ -129,8 +129,8 @@ fn main() {
         let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
         let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
         g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
-        copy.record(&g.dev, &ctx, cb);
-        rec2.record(&g.dev, &ctx, cb);
+        copy.record(&g.dev, &ctx, cb, None);
+        rec2.record(&g.dev, &ctx, cb, None);
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
         let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).expect("layout");
         let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -183,8 +183,8 @@ fn main() {
             let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
             let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
             g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
-            copy3.record(&g.dev, &ctx, cb);
-            rec3.record(&g.dev, &ctx, cb);
+            copy3.record(&g.dev, &ctx, cb, None);
+            rec3.record(&g.dev, &ctx, cb, None);
             let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
             let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).expect("layout");
             let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
