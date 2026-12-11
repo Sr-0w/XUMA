@@ -134,7 +134,6 @@ BOXON_BVH_BOUNDS                       gpu
 BOXON_BVH_FENCES                       gpu
 BOXON_COPY_BESIDE                      gpu
 BOXON_DISPLAY_MODE                     gpu
-BOXON_F16_NEAREST                      gpu
 BOXON_FAST_CORES                       gpu
 BOXON_FIRSTLANE_OWN                    gpu
 BOXON_FIRST_HALF                       gpu

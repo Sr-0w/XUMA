@@ -20,6 +20,8 @@ use crate::ir::{EXEC, Inst, Program, Reg, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
     AddU,
+    /// A product of dwords (`v_mul_lo_u32`: HLSL `WaveActiveProduct` and `WavePrefixProduct`).
+    MulU,
     AddF,
     /// A sum of 16-bit floats in the low halves (`v_add_f16`), each addition rounded to 16
     /// bits: not associative, so only the balanced tree over the lanes in their order is
@@ -42,6 +44,7 @@ impl Op {
             // the low dword of a 64-bit sum (`v_add_co_ci_u32` carries into
             // the high one) is the 32-bit sum of the low dwords
             "v_add_nc_u32" | "v_add_co_u32" => Op::AddU,
+            "v_mul_lo_u32" => Op::MulU,
             "v_add_f32" => Op::AddF,
             "v_add_f16" => Op::AddH,
             "v_min_u32" => Op::MinU,
@@ -61,6 +64,7 @@ impl Op {
     fn identity(self, k: u32) -> bool {
         match self {
             Op::AddU | Op::AddH | Op::Or | Op::Xor | Op::MaxU => k == 0,
+            Op::MulU => k == 1,
             Op::AddF => k == 0 || k == 0x8000_0000,
             Op::MinU | Op::And => k == u32::MAX,
             Op::MinI => k == 0x7FFF_FFFF,
@@ -72,7 +76,7 @@ impl Op {
 
     /// Counting a lane twice changes the result.
     fn counts(self) -> bool {
-        matches!(self, Op::AddU | Op::AddF | Op::AddH | Op::Xor)
+        matches!(self, Op::AddU | Op::MulU | Op::AddF | Op::AddH | Op::Xor)
     }
 }
 
@@ -639,39 +643,21 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                     _ => vec![Sym::Unknown; wave as usize],
                 }
             }
-            ("v_sub_nc_u32", Some(a)) => {
-                // A prefix sum less the lane's own term: the exclusive one.
+            ("v_sub_nc_u32" | "v_sub_f32", Some(a)) => {
+                // A prefix sum less the lane's own term: the exclusive one. (Of floats the
+                // console's value is that difference, not the sum of the lanes before; the
+                // host's exclusive prefix stands for it as its sum stands for the console's
+                // tree of additions: equal where the additions are exact.)
+                let sum = if name == "v_sub_f32" { Op::AddF } else { Op::AddU };
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied()) {
                         (
-                            Sym::Red {
-                                op: None | Some(Op::AddU),
-                                src,
-                                mask,
-                                ident: 0,
-                                lanes,
-                            },
-                            Some(Sym::Red {
-                                op: None | Some(Op::AddU),
-                                src: s2,
-                                mask: m2,
-                                ident: 0,
-                                lanes: l2,
-                            }),
-                        ) if (src, mask) == (s2, m2) && lanes & l2 == l2 => {
+                            Sym::Red { op: o1, src, mask, ident: 0, lanes },
+                            Some(Sym::Red { op: o2, src: s2, mask: m2, ident: 0, lanes: l2 }),
+                        ) if (src, mask) == (s2, m2) && lanes & l2 == l2 && [o1, o2].iter().all(|o| o.is_none_or(|o| o == sum)) => {
                             let rest = lanes & !l2;
-                            if rest == 0 {
-                                Sym::K(0)
-                            } else {
-                                Sym::Red {
-                                    op: Some(Op::AddU),
-                                    src,
-                                    mask,
-                                    ident: 0,
-                                    lanes: rest,
-                                }
-                            }
+                            if rest == 0 { Sym::K(0) } else { Sym::Red { op: Some(sum), src, mask, ident: 0, lanes: rest } }
                         }
                         _ => Sym::Unknown,
                     })
@@ -987,6 +973,22 @@ mod tests {
             per_lane(&vec![red(u64::MAX); 64], u64::MAX),
             Some(Shape::Active(Op::AddU, x, m, 0))
         );
+    }
+
+    /// A product over the wave and the product of the lanes before (`v_mul_lo_u32`, identity 1).
+    #[test]
+    fn products_are_recognised() {
+        let (x, m) = (Value(1), Value(2));
+        let red = |lanes: u64| Sym::Red { op: Some(Op::MulU), src: x, mask: m, ident: 1, lanes };
+        assert_eq!(per_lane(&vec![red(u64::MAX); 64], u64::MAX), Some(Shape::Active(Op::MulU, x, m, 1)));
+        let mut exclusive: Vec<Sym> = (0..64).map(|l| red((1u64 << l) - 1)).collect();
+        exclusive[0] = Sym::K(1);
+        assert_eq!(per_lane(&exclusive, u64::MAX), Some(Shape::Prefix(Op::MulU, x, m, 1, false)));
+        // Lane 0 must hold the identity: 0 there is no product's start.
+        exclusive[0] = Sym::K(0);
+        assert_eq!(per_lane(&exclusive, u64::MAX), None);
+        assert!(Op::MulU.identity(1) && !Op::MulU.identity(0) && Op::MulU.counts());
+        assert_eq!(Op::of("v_mul_lo_u32"), Some(Op::MulU));
     }
 
     #[test]

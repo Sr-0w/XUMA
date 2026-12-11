@@ -113,7 +113,6 @@ fn build() -> [u8; 32] {
             "BOXON_WAVE_DEEP_SKIPS",
             "BOXON_WAVE_OWN_BITS",
             "BOXON_WAVE_LOCAL",
-            "BOXON_F16_NEAREST",
             "BOXON_HELPER_OWN",
             "BOXON_FIRSTLANE_OWN",
             "BOXON_FIRST_HALF",

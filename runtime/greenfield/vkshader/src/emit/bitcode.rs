@@ -109,6 +109,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// To a wider float (a float to a double).
+    FpExt = 8,
     Bitcast = 11,
 }
 

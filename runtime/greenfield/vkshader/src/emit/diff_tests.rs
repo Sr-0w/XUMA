@@ -1313,3 +1313,7 @@ fn translated_compute_matches_pc() {
 // The conformance suite (docs/xuma/shader-conformance.md): its runner; the cases are the files of `vkshader/conformance`.
 #[cfg(test)]
 mod conf_tests;
+#[cfg(test)]
+mod conf_fix_tests;
+#[cfg(test)]
+mod conf_store_tests;

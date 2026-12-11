@@ -724,6 +724,15 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
+            // The branch's own block met again without a block every lane comes back
+            // through: a loop it closes, whose later rounds the lanes that left do not run.
+            // (It post-dominates itself, so the test below would leave it out: a loop of one
+            // block had an empty region, and a lane read in it was taken for one every lane
+            // runs. Conformance case `wave/prefixes and lanes`.)
+            if b == d {
+                seen[d] = true;
+                continue;
+            }
             if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
@@ -1625,26 +1634,6 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `BOXON_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
-/// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
-/// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
-/// the last place of a result that is not exact is then one lower than the console's).
-/// Off by default: it adds instructions to every such operation. The wave sum of 16-bit
-/// floats ([`Lower::half_sum`]) is always exact.
-fn f16_nearest_on() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_F16_NEAREST.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_F16_NEAREST").is_some_and(|v| v == "1"))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's choice for [`f16_nearest_on`], for its thread only.
-    pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
 
 /// `BOXON_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
@@ -2746,6 +2735,13 @@ impl<'a> Lower<'a> {
                     r
                 }
             }
+            // (The product of the lanes before this one; a host wave of fewer lanes than the
+            // console's would need the lower half's product: refused there.)
+            (Op::MulU, Some(inclusive)) if self.exchange.is_none() || self.local => {
+                let (k1, ku) = (self.s.m.i8(1), self.s.m.i8(1));
+                let r = self.s.op(c, "wavePrefixOp.i32", Attr::NoUnwind, ty, 121, &[arg, k1, ku]);
+                if inclusive { self.s.m.bin(c, Bin::Mul, r, arg) } else { r }
+            }
             (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
             (Op::Or | Op::And | Op::Xor, None) => {
                 let k = self.s.m.i8(match op {
@@ -2759,6 +2755,7 @@ impl<'a> Lower<'a> {
             (_, None) => {
                 let (code, unsigned) = match op {
                     Op::AddU => (0, 1),
+                    Op::MulU => (1, 1),
                     Op::AddF => (0, 0),
                     Op::MinU => (2, 1),
                     Op::MaxU => (3, 1),
@@ -2816,6 +2813,7 @@ impl<'a> Lower<'a> {
                     let (lo, hi) = (back(self, lo), back(self, hi));
                     match op {
                         Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+                        Op::MulU => self.s.m.bin(c, Bin::Mul, lo, hi),
                         Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
                         Op::And => self.s.m.bin(c, Bin::And, lo, hi),
                         Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
@@ -4914,9 +4912,12 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded to nearest, ties to even, as the console's
-    /// 16-bit float operations round, whatever the host's own conversion does: D3D lets
-    /// `f32tof16` round toward zero, and the NVIDIA driver's does (measured on an RTX 4070:
-    /// `wave64_tests`). The conversion toward zero, or the next half away from zero where
+    /// 16-bit float operations round (its programs run with the float mode's 16-bit rounding at
+    /// nearest even), whatever the host's own conversion does: D3D lets `f32tof16` round toward
+    /// zero, and the NVIDIA and AMD drivers' do (measured on an RTX 4070, `wave64_tests`, and on
+    /// an RX 7800 XT, the conformance suite's `conv/half arithmetic`: 65503 became 65472, the
+    /// console's and the PC's 16-bit subtraction give 65504). Every 16-bit float result the
+    /// console's code computes goes through here. The conversion toward zero, or the next half away from zero where
     /// that one is nearer, or as near and the first one odd. Past the largest half the next
     /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
@@ -8528,9 +8529,10 @@ impl<'a> Lower<'a> {
                     0 => 1,
                     1 => 2,
                     2 => 4,
+                    3 => 5,
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    _ => return Err("an image dimension (MSAA)"),
                 };
                 ((kind | u, 0x409), Some(kind))
             }
@@ -11105,6 +11107,48 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
                 int(self, r)
             }
+            // 64-bit float arithmetic, on the host's doubles (IEEE, round to nearest even: the
+            // console's float mode for 64 bits; its denormals are kept there as here).
+            "v_add_f64" | "v_mul_f64" | "v_min_f64" | "v_max_f64" => {
+                let (a, b) = (self.f64_src(inst, 0)?, self.f64_src(inst, 1)?);
+                let r = match name {
+                    "v_add_f64" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_mul_f64" => self.s.m.bin(c, Bin::Mul, a, b),
+                    _ => {
+                        let f64t = self.s.m.double();
+                        // FMax 35, FMin 36
+                        self.s.op(c, "binary.f64", Attr::ReadNone, f64t, if name == "v_max_f64" { 35 } else { 36 }, &[a, b])
+                    }
+                };
+                self.write_f64(inst, r, guard)
+            }
+            "v_fma_f64" => {
+                let (a, b, d) = (self.f64_src(inst, 0)?, self.f64_src(inst, 1)?, self.f64_src(inst, 2)?);
+                let f64t = self.s.m.double();
+                // Fma 47: fused, as the instruction.
+                let r = self.s.op(c, "tertiary.f64", Attr::ReadNone, f64t, 47, &[a, b, d]);
+                self.write_f64(inst, r, guard)
+            }
+            "v_cvt_f64_f32" => {
+                let a = f(self, 0)?;
+                let f64t = self.s.m.double();
+                self.s.flags |= flags::DOUBLES;
+                let r = self.s.m.cast(c, Cast::FpExt, a, f64t);
+                self.write_f64(inst, r, guard)
+            }
+            "v_cvt_f64_i32" | "v_cvt_f64_u32" => {
+                let a = s(self, 0)?;
+                let f64t = self.s.m.double();
+                self.s.flags |= flags::DOUBLES;
+                let r = self.s.m.cast(c, if name == "v_cvt_f64_i32" { Cast::SiToFp } else { Cast::UiToFp }, a, f64t);
+                self.write_f64(inst, r, guard)
+            }
+            "v_cvt_i32_f64" | "v_cvt_u32_f64" => {
+                // (Saturating, 0 for a NaN, as the 32-bit float conversions above.)
+                let a = self.f64_src(inst, 0)?;
+                let r = self.s.m.cast(c, if name == "v_cvt_i32_f64" { Cast::FpToSi } else { Cast::FpToUi }, a, self.s.t.i32);
+                int(self, r)
+            }
             "v_cvt_f32_f64" => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
                 let bits = self.f64_to_f32_bits(lo, hi);
@@ -11182,9 +11226,7 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                let h = self.f16_nearest(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -11209,9 +11251,7 @@ impl<'a> Lower<'a> {
             "v_cvt_f16_f32" if v.opsel == 0 => {
                 // Rounded to nearest even (the MODE default) into the low half.
                 let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
+                let r = self.f16_nearest(a);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -11650,6 +11690,36 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Operand `k` as a double of the host's ([`Self::f64_pair`]'s two dwords made one).
+    fn f64_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let (lo, hi) = self.f64_pair(inst, k)?;
+        self.s.flags |= flags::DOUBLES;
+        let f64t = self.s.m.double();
+        Ok(self.s.op(self.cur, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi]))
+    }
+
+    /// Writes the double `r` to the instruction's destination, two VGPRs (low dword first),
+    /// with its output modifiers.
+    fn write_f64(&mut self, inst: &Inst, r: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.omod != 0 || v.clamp {
+            return Err("a 64-bit float result's output modifier");
+        }
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a 64-bit result");
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let split_ty = self.s.m.named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+        let split = self.s.op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[r]);
+        let (lo, hi) = (self.s.m.extract(c, split, 0), self.s.m.extract(c, split, 1));
+        self.write(inst, Reg::V(reg), lo, guard);
+        self.write(inst, Reg::V(reg + 1), hi, guard);
+        Ok(())
+    }
+
     /// Reads an IEEE-754 binary64 operand as `(lo, hi)` 32-bit words, applying
     /// `abs` and `neg` input modifiers on operand `k`.
     fn f64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
@@ -12081,15 +12151,9 @@ impl<'a> Lower<'a> {
             if v.clamp {
                 f = l.unary(7, f);
             }
-            // The console rounds to nearest; the host's conversion may round toward zero
-            // (NVIDIA's does), one step of the last place lower where the two differ.
-            // shortcut: the host's conversion unless `BOXON_F16_NEAREST=1`
-            // ([`f16_nearest_on`]), which costs a dozen instructions per result.
-            let h = if f16_nearest_on() {
-                l.f16_nearest(f)
-            } else {
-                l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            };
+            // The console rounds to nearest; the host's conversion rounds toward zero (one
+            // step of the last place lower where the two differ).
+            let h = l.f16_nearest(f);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -12412,7 +12476,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -12447,8 +12511,7 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                self.f16_nearest(f)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -13073,6 +13136,69 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            "f64" => {
+                // As the 32-bit comparisons above: a NaN is tested on the bits, the rest
+                // compares ordered.
+                let (alo, ahi) = self.f64_pair(inst, 0)?;
+                let (blo, bhi) = self.f64_pair(inst, 1)?;
+                let nan = |l: &mut Self, lo: V, hi: V| {
+                    let (m, inf, zero) = (l.s.m.i32(0x7FFF_FFFF), l.s.m.i32(0x7FF0_0000), l.s.m.i32(0));
+                    let top = l.s.m.bin(c, Bin::And, hi, m);
+                    let above = l.s.m.cmp(c, pred::IUGT, top, inf);
+                    let at = l.s.m.cmp(c, pred::EQ, top, inf);
+                    let low = l.s.m.cmp(c, pred::NE, lo, zero);
+                    let at = l.s.m.bin(c, Bin::And, at, low);
+                    l.s.m.bin(c, Bin::Or, above, at)
+                };
+                let (na, nb) = (nan(self, alo, ahi), nan(self, blo, bhi));
+                let nan = self.s.m.bin(c, Bin::Or, na, nb);
+                self.s.flags |= flags::DOUBLES;
+                let f64t = self.s.m.double();
+                let a = self.s.op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[alo, ahi]);
+                let b = self.s.op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[blo, bhi]);
+                let ordered = |l: &mut Self, op: &str| -> Option<V> {
+                    Some(match op {
+                        "lt" => l.s.m.cmp(c, pred::OLT, a, b),
+                        "eq" => l.s.m.cmp(c, pred::OEQ, a, b),
+                        "le" => l.s.m.cmp(c, pred::OLE, a, b),
+                        "gt" => l.s.m.cmp(c, pred::OGT, a, b),
+                        "ge" => l.s.m.cmp(c, pred::OGE, a, b),
+                        "lg" => {
+                            let lt = l.s.m.cmp(c, pred::OLT, a, b);
+                            let gt = l.s.m.cmp(c, pred::OGT, a, b);
+                            l.s.m.bin(c, Bin::Or, lt, gt)
+                        }
+                        _ => return None,
+                    })
+                };
+                let yes = self.s.m.bool(true);
+                let not_nan = self.s.m.bin(c, Bin::Xor, nan, yes);
+                if let Some(r) = ordered(self, op) {
+                    // (false for a NaN whatever the driver makes of the ordered test)
+                    self.s.m.bin(c, Bin::And, r, not_nan)
+                } else {
+                    let opposite = match op {
+                        "f" => return Err(inst.name()),
+                        "u" => None,
+                        "o" => None,
+                        "nge" => Some("lt"),
+                        "nlg" => Some("eq"),
+                        "ngt" => Some("le"),
+                        "nle" => Some("gt"),
+                        "neq" => Some("lg"),
+                        "nlt" => Some("ge"),
+                        _ => return Err(inst.name()),
+                    };
+                    match opposite {
+                        None if op == "u" => nan,
+                        None => not_nan,
+                        Some(o) => {
+                            let r = ordered(self, o).expect("an ordered comparison");
+                            self.s.m.bin(c, Bin::Or, r, nan)
+                        }
+                    }
+                }
+            }
             "u64" | "i64" => {
                 // On the two dwords, not as i64: AMD's D3D12 shader compiler
                 // orders 64-bit integers as if their dwords were swapped
@@ -13348,10 +13474,7 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| {
-                    let i32t = l.s.t.i32;
-                    l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-                };
+                let to_f16 = |l: &mut Self, f: V| l.f16_nearest(f);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -13831,13 +13954,15 @@ impl<'a> Lower<'a> {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
-            "image_sample_c_lz" => (65, true),
-            "image_sample_d" | "image_sample_d_cl" => (63, true),
+            "image_sample_c_lz" | "image_sample_c_lz_o" => (65, true),
+            "image_sample_d" | "image_sample_d_cl" | "image_sample_d_o" => (63, true),
             "image_get_lod" if self.s.pixel => (81, true),
             // Implicit derivatives: pixel shaders only.
             "image_sample_c" if self.s.pixel => (64, true),
             "image_sample_c_cl" if self.s.pixel => (64, true),
             "image_gather4" | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => (73, true),
+            // A gather of comparison results at level zero (HLSL `GatherCmp`).
+            "image_gather4_c_lz" | "image_gather4_c_lz_o" => (74, true),
             "image_load" | "image_load_mip" => (66, false),
             "image_get_resinfo" => (72, false),
             _ => return Err(name),
@@ -13892,7 +14017,7 @@ impl<'a> Lower<'a> {
             let ss = sampler.ok_or("an untracked sampler")?;
             // Comparison: the reference value is the first address after
             // the bias, and the sampler is a comparison sampler.
-            let cmp = matches!(op, 64 | 65);
+            let cmp = matches!(op, 64 | 65 | 74);
             if cmp && (*a16 || dmask.count_ones() != 1) {
                 return Err("a comparison sample of 16-bit coordinates or several channels");
             }
@@ -14021,6 +14146,27 @@ impl<'a> Lower<'a> {
                     os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                 }
             }
+            if offset_word && offsets > 0 && matches!(op, 60 | 63 | 65) {
+                // DXIL wants immediate offsets in -8..=7 for these; the
+                // console's are 6-bit and may be computed. A
+                // constant word in range becomes immediates
+                // (upstream PR #634); anything else keeps the
+                // offsets computed above (upstream refuses those).
+                let w = addr_val(self, 0)?;
+                if let Some(w) = self.s.m.int_value(w) {
+                    let w = w as u32;
+                    let field = |k: usize| {
+                        let x = (w >> (8 * k) & 0x3F) as i32;
+                        if x >= 32 { x - 64 } else { x }
+                    };
+                    let n = offsets.min(2);
+                    if (0..n).all(|k| (-8..=7).contains(&field(k))) {
+                        for (k, o) in os.iter_mut().enumerate().take(n) {
+                            *o = self.s.m.i32(field(k) as u32);
+                        }
+                    }
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -14099,27 +14245,6 @@ impl<'a> Lower<'a> {
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
-                    if offset_word {
-                        // DXIL wants immediate offsets in -8..=7 here; the
-                        // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
-                        // offsets computed above (upstream refuses those).
-                        let w = addr_val(self, 0)?;
-                        if let Some(w) = self.s.m.int_value(w) {
-                            let w = w as u32;
-                            let field = |k: usize| {
-                                let x = (w >> (8 * k) & 0x3F) as i32;
-                                if x >= 32 { x - 64 } else { x }
-                            };
-                            let n = offsets.min(2);
-                            if (0..n).all(|k| (-8..=7).contains(&field(k))) {
-                                for (k, o) in os.iter_mut().enumerate().take(n) {
-                                    *o = self.s.m.i32(field(k) as u32);
-                                }
-                            }
-                        }
-                    }
                     args.extend(&os);
                     args.push(clamp);
                     call_sample(self, "sample.f32", 60, &args, &mut gathered)
@@ -14222,6 +14347,15 @@ impl<'a> Lower<'a> {
                     args.extend(&os);
                     args.push(lod);
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                }
+                74 => {
+                    // (The check above: one channel, 32-bit coordinates.)
+                    let reference = addr_u32(self, first - 1)?;
+                    let reference = self.as_float(reference);
+                    args.extend(&os[..2]);
+                    args.push(self.s.m.i32(dmask.trailing_zeros()));
+                    args.push(reference);
+                    call_sample(self, "textureGatherCmp.f32", 74, &args, &mut gathered)
                 }
                 _ => {
                     if name == "image_gather4" {
@@ -14336,7 +14470,7 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
-        let channels: Vec<u32> = if op == 73 {
+        let channels: Vec<u32> = if matches!(op, 73 | 74) {
             vec![0, 1, 2, 3]
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
@@ -14634,6 +14768,19 @@ impl<'a> Lower<'a> {
             };
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
+            };
+            // A lane the console's EXEC leaves out does not load. Here every lane does (the
+            // guard picks the result), at the index its register holds: in a lane that left a
+            // loop that is whatever the register was reused for, and a constant buffer has no
+            // bound the host checks (a root view is an address): a read far outside it loses
+            // the device (conformance suite, `mem/constant buffers`). Such a lane reads the
+            // buffer's first row.
+            let byte = match guard {
+                Some(g) => {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(c, g, byte, zero)
+                }
+                None => byte,
             };
             if let Some(h) = made {
                 for k in 0..count {

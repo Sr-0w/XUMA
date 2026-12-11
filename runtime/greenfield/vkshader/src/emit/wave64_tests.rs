@@ -423,10 +423,10 @@ fn a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
 
 /// One `v_add_f16` whose exact result lies between two halves: 1 + 3/1024 (0x3C03) plus 2
 /// (0x4000) is 3 + 1.5 steps of that range, which the console rounds up to 0x4202. The
-/// host's `f32tof16` may give 0x4201 (toward zero); with `BOXON_F16_NEAREST=1` the
-/// translation gives the console's whatever the host does.
+/// host's `f32tof16` gives 0x4201 where it rounds toward zero; the translation gives the
+/// console's whatever the host does.
 #[test]
-fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
+fn a_16_bit_sum_rounds_to_nearest() {
     let words = [
         0x7E0E_02FF,
         0x0000_3C03, // v_mov_b32 v7, 0x3c03
@@ -439,26 +439,13 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
     let native = native(&words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "v_add_f16"));
-    for nearest in [false, true] {
-        let shader = both(|| {
-            let was = lower::TEST_F16_NEAREST.replace(Some(nearest));
-            let shader = lowered(&native, &p, &HashSet::new());
-            lower::TEST_F16_NEAREST.set(was);
-            shader.expect("lower")
-        });
-        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-            let mut copy = shader.dxil.clone();
-            v.validate(&mut copy).expect("DXIL validation failed");
-        }
-        for (label, got) in dispatched(&shader, &[]) {
-            let got = got & 0xFFFF;
-            eprintln!("v_add_f16 0x3c03 + 0x4000 on {label}, nearest {nearest}: {got:#x}");
-            if nearest {
-                assert_eq!(got, 0x4202, "{label}");
-            } else {
-                assert!(got == 0x4201 || got == 0x4202, "{label}: {got:#x}");
-            }
-        }
+    let shader = both(|| lowered(&native, &p, &HashSet::new()).expect("lower"));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for (label, got) in dispatched(&shader, &[]) {
+        assert_eq!(got & 0xFFFF, 0x4202, "{label}");
     }
 }
 
