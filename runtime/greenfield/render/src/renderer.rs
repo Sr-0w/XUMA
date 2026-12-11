@@ -25,6 +25,7 @@ use crate::entries::{BufferRes, EntryStats, EntryWriter, Resources};
 use crate::fill::Fills;
 use crate::front::{Catalog, PipelineEntry, TargetInfo};
 
+mod census;
 mod diag;
 mod hold;
 mod placed;
@@ -202,6 +203,8 @@ pub struct Renderer {
     dumper: Option<crate::dump::Dumper>,
     /// Views of placed memory: their textures and table entries (renderer/placed.rs).
     placed: placed::Placed,
+    /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
+    census: census::Census,
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
     control: Option<xuma_debug::control::Control>,
     /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
@@ -351,6 +354,7 @@ impl Renderer {
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
+            census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
             fill_prints: FxMap::default(),
             copies_in: FxMap::default(),
@@ -434,6 +438,9 @@ impl Renderer {
                 if let Some(start) = frame::objects::placed_heap_start(d).or(first) {
                     if kind == 0 {
                         self.t.view_heaps.insert(made, start);
+                        if frame::rd::u32_at(d, 8) & 1 != 0 {
+                            self.census.heap_made(made, start, u64::from(frame::rd::u32_at(d, 4)));
+                        }
                     }
                     // A shader-visible sampler heap (flag 1): the shaders index its slots.
                     if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
@@ -635,6 +642,7 @@ impl Renderer {
         self.t.entries.remove(&id);
         self.sources.remove(&id);
         self.t.view_heaps.remove(&id);
+        self.census.heap_gone(id);
         self.t.targets.retain(|k, _| k.0 != id);
     }
 
@@ -1207,6 +1215,7 @@ impl Renderer {
     /// The title's present: its first resource's image blitted to the window, after the frame.
     fn present(&mut self, resources: &[u64]) {
         self.debug_at_present();
+        self.placed_census();
         self.placed_pressure();
         if self.dumper.as_ref().is_some_and(|d| d.due()) {
             self.audit_textures();

@@ -90,6 +90,15 @@ impl Placed {
 }
 
 impl Renderer {
+    /// The census saw placed record `(w0, w1)`: its texture marked named; false when it has none.
+    pub(super) fn placed_mark_named(&mut self, w0: u32, w1: u32) -> bool {
+        let Some(&id) = self.placed.record_texture.get(&(w0, w1)) else { return false };
+        if let Some(t) = self.placed.by_id.get_mut(&id) {
+            t.4 = self.presents;
+        }
+        true
+    }
+
     /// The title named the placed record `(w0, w1)`: its texture and view made if they are not.
     pub(super) fn placed_view(&mut self, w0: u32, w1: u32) {
         self.placed.stats.records += 1;
