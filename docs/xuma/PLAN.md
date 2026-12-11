@@ -12,6 +12,16 @@
 
 ## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
 
+**Order now (xuma-render, 2026-12-11 evening):**
+1. First live runs with `XUMA_RENDER=1`: read the core's report (`xuma-render:` lines) and
+   handle what it counts as pending, by frequency.
+2. Value waits as GPU timeline dependencies, and the title's queues on queues of their own.
+3. Hardware RT (HwRtBuild/HwRtCopy, the top-level tables).
+4. Write-back of GPU-written textures the title reads by address; queries; resolves; rectangle
+   lists; placed textures.
+5. Parity with vkback (vmatch sheets, STRICT), then performance (RGP, the 30 fps goal), then
+   vkback deleted.
+
 **Decided 2026-12-11 (lead): a render core written from scratch, `xuma-render`** (render-core.md).
 The profile at the boat (vk452) shows the renderer thread busy for the whole frame: descriptor
 slots ~15 ms and serial list recording ~21 ms of ~58 ms. Neither can be sped up enough where it

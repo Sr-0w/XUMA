@@ -13,7 +13,18 @@
   780k placed views in 3 min, with no safe release rule). They stay self-describing records, made
   once on the host and found through a GPU hash table that is only a cache, with the by-address
   path as the fallback.
-* Next: the front (events -> per-list tapes), pipelines, images, synchronisation, the bridge switch.
+* Built since (all pushed):
+  * the front: push programs, list builder with compute and draws (state written only on change),
+    barriers and barrier groups, copies of buffers and textures, ExecuteIndirect (one-argument
+    signatures), labels;
+  * pipelines: compute and graphics (2,000/2,000 recorded graphics pipelines made);
+  * images and the GPU detile (byte-exact), texture views, refills through the derived registry (C8);
+  * the stream intake, the renderer, lists built and recorded in parallel on workers, present,
+    page mappings in queue order (map-order);
+  * the bridge switch `XUMA_RENDER=1` (vkback stays the default and the reference).
+* The translator fingerprint now covers only its own dependency closure (a dependency added
+  elsewhere re-translated all 25,889 shaders, 28 min).
+* First live run (xr1) under way: the one-time bake under the new key first.
 
 
 **2026-12-11 (night), `main`: where our shaders wait, measured.**
