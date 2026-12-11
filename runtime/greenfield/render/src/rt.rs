@@ -334,6 +334,10 @@ pub struct Rt {
     derived: HashMap<umem::derived::DerivedId, u64>,
     derived_of: HashMap<u64, (umem::derived::DerivedId, u64)>,
     counters: Buffer,
+    /// Console addresses whose structure was forgotten (memory changed or moved), and every
+    /// address a structure was ever built at: what an unresolved instance's key was (bounded).
+    forgotten_at: std::collections::HashSet<u64>,
+    built_at: std::collections::HashSet<u64>,
     pub stats: RtStats,
     /// The first reason a build or copy was refused (the report says it).
     pub first_error: Option<String>,
@@ -427,6 +431,8 @@ impl Rt {
             derived: HashMap::new(),
             derived_of: HashMap::new(),
             counters,
+            forgotten_at: std::collections::HashSet::new(),
+            built_at: std::collections::HashSet::new(),
             stats: RtStats::default(),
             first_error: None,
             value: 0,
@@ -614,6 +620,9 @@ impl Rt {
             guard(&[(dest, span | 1 << 63)]);
         }
         if self.book.named(dest).is_some() {
+            if self.forgotten_at.len() < 1 << 20 {
+                self.forgotten_at.insert(dest);
+            }
             let mut out = std::mem::take(&mut self.pending_table);
             self.forget(dest, &mut out);
             self.pending_table = out;
@@ -671,6 +680,9 @@ impl Rt {
             let staged = if b.kind == 0 { self.stage_top(g, b, bias, &mut call) } else { self.stage_bottom(g, b, bias, &mut call) };
             match staged {
                 Ok(s) => {
+                    if self.built_at.len() < 1 << 20 {
+                        self.built_at.insert(b.dest);
+                    }
                     self.publish(b.dest, s, &mut call.rec);
                     self.register(b.dest, Self::footprint(b), position, guard);
                 }
@@ -1010,7 +1022,8 @@ impl Rt {
                 let i = bottoms.partition_point(|&a| a < key);
                 let below = i.checked_sub(1).map(|j| bottoms[j]);
                 let above = bottoms.get(i).copied();
-                format!("{key:#x} (below {:?}, above {:?})", below.map(|b| format!("{b:#x} -{:#x}", key - b)), above.map(|a| format!("{a:#x} +{:#x}", a - key)))
+                let past = if self.forgotten_at.contains(&key) { "forgotten" } else if self.built_at.contains(&key) { "built, not named now" } else { "never built" };
+                format!("{key:#x} {past} (below {:?}, above {:?})", below.map(|b| format!("{b:#x} -{:#x}", key - b)), above.map(|a| format!("{a:#x} +{:#x}", a - key)))
             })
             .collect::<Vec<_>>()
             .join("; ")

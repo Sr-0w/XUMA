@@ -144,6 +144,9 @@ pub struct Renderer {
     serial: u64,
     mesh: ash::ext::mesh_shader::Device,
     rt: Option<crate::rt::Rt>,
+    /// Submissions in flight and what they hold; the device lost once said.
+    flight: std::collections::VecDeque<(u64, String)>,
+    device_lost: bool,
     in_flight: std::collections::VecDeque<(u64, vk::CommandBuffer)>,
     pub entry_stats: EntryStats,
     /// Texture copies registered with umem's derived registry (contract C8): registration -> image,
@@ -270,6 +273,8 @@ impl Renderer {
             serial: 0,
             mesh,
             rt,
+            flight: std::collections::VecDeque::new(),
+            device_lost: false,
             in_flight: std::collections::VecDeque::new(),
             entry_stats: EntryStats::default(),
             derived: FxMap::default(),
@@ -897,7 +902,9 @@ impl Renderer {
             }
         };
         let mut cbs = Vec::with_capacity(built.len());
+        let mut ex = crate::front::ListStats::default();
         for b in built {
+            ex.add(&b.stats);
             self.counts.lists += 1;
             self.counts.calls_undecoded += b.undecoded;
             self.list_stats.add(&b.stats);
@@ -910,10 +917,33 @@ impl Renderer {
             }
             self.tapes.give(b.tape);
         }
-        self.submit(setup, cbs, value);
+        // What this submission holds, said if the device is lost while it is in flight.
+        let rt_builds: usize = self.t.rt.values().map(|r| r.builds.len()).sum();
+        let rt_compactions: usize = self.t.rt.values().map(|r| r.compactions.len()).sum();
+        let summary = format!(
+            "{} lists, {} draws, {} dispatches, {} indirect ({} generated), {} copies, {} fills in setup, rt {} builds {} compactions",
+            lists.len(), ex.draws, ex.dispatches, ex.indirect, ex.generated, ex.copies, setup.ops.iter().filter(|o| matches!(o, crate::tape::Op::CopyToImage { .. } | crate::tape::Op::Dispatch { .. })).count(), rt_builds, rt_compactions
+        );
+        self.submit(setup, cbs, value, summary);
     }
 
-    fn submit(&mut self, setup: Tape, lists: Vec<vk::CommandBuffer>, value: u64) {
+    /// The device was lost: said once, with the GPU's own fault report and what the submissions in
+    /// flight held (the fault is in one of them).
+    fn lost(&mut self, at: &str) {
+        if self.device_lost {
+            return;
+        }
+        self.device_lost = true;
+        // SAFETY: a timeline query on a live semaphore handle (it fails on a lost device).
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) };
+        eprintln!("xuma-render: DEVICE LOST at {at}; completed {done:?}, submitted {}", self.serial);
+        eprintln!("xuma-render: {}", self.g.mem.fault_report());
+        for (v, s) in &self.flight {
+            eprintln!("xuma-render: in flight {v}: {s}");
+        }
+    }
+
+    fn submit(&mut self, setup: Tape, lists: Vec<vk::CommandBuffer>, value: u64, summary: String) {
         // SAFETY: the setup command buffer recorded on this thread from a tape whose handles are
         // alive until it completes; the lists' command buffers were recorded by the workers.
         unsafe {
@@ -939,7 +969,15 @@ impl Renderer {
             cbs.push(cb);
             cbs.extend_from_slice(&lists);
             let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&sig).push_next(&mut tsi);
-            if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
+            let r = self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null());
+            if r == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.lost("submit");
+            }
+            if r.is_ok() {
+                self.flight.push_back((value, summary));
+                if self.flight.len() > 64 {
+                    self.flight.pop_front();
+                }
                 self.serial = value;
                 self.counts.submits += 1;
                 if !self.stamps.is_empty() {
@@ -1038,7 +1076,18 @@ impl Renderer {
     /// Frees what the GPU is done with.
     fn retire(&mut self) {
         // SAFETY: a timeline query on a live semaphore.
-        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let done = match unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) } {
+            Ok(d) => d,
+            Err(e) => {
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    self.lost("timeline query");
+                }
+                0
+            }
+        };
+        while self.flight.front().is_some_and(|f| f.0 <= done) {
+            self.flight.pop_front();
+        }
 
         while let Some(&(v, cb)) = self.in_flight.front() {
             if v > done {

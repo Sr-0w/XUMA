@@ -49,6 +49,11 @@ fn main() {
         (512, 256, 1, 1, 71, 0),
         (256, 256, 3, 5, 28, 0),
         (1024, 64, 1, 4, 10, 0x100 | 9),
+        // SW_64KB_R_X (27) with the XOR tables: four bytes, one byte (the loading screens' 4K A8),
+        // sixteen bytes.
+        (512, 512, 1, 1, 28, 0x100 | 27),
+        (3840, 2160, 1, 1, 65, 0x100 | 27),
+        (256, 256, 1, 1, 2, 0x100 | 27),
     ];
     let mut failures = 0;
     let mut at = base as u64;
