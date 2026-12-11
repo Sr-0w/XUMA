@@ -1,0 +1,148 @@
+//! Translations as the translator stores them: one SQLite database per translator build
+//! (`shaders`: hash, push base, meta; `spirv`: hash, push base, code), the meta a JSON object.
+//!
+//! **The meta's contract** (translate-dir): `stage` ("VS", "PS", "CS", ...), `user_data` rows of
+//! four numbers (index, slot, kind, dword), `user_dwords`, `root_cbvs` / `root_srvs` /
+//! `root_uavs` (slots, pushed in that order), `samplers` (static samplers: filter, address[3],
+//! bias, aniso, cmp, border, min_lod, max_lod), `threads` (a compute group), `waves` (`wave`:
+//! declared min, max, preferred; `hwave`: the converter's heuristic min, max).
+
+use std::path::Path;
+
+use ash::vk;
+
+use crate::pipelines::{STATIC_SAMPLERS, Translation};
+use crate::sampler::SamplerDesc;
+
+/// A translation's stage from the meta's name.
+pub fn stage_of(name: &str) -> Option<vk::ShaderStageFlags> {
+    use vk::ShaderStageFlags as S;
+    Some(match name {
+        "VS" | "vertex" => S::VERTEX,
+        "PS" | "pixel" => S::FRAGMENT,
+        "CS" | "compute" => S::COMPUTE,
+        "GS" | "geometry" => S::GEOMETRY,
+        "MS" | "mesh" => S::MESH_EXT,
+        "AS" | "amplification" | "task" => S::TASK_EXT,
+        _ => return None,
+    })
+}
+
+/// The wave sizes the converter read from the program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Waves {
+    pub min: u32,
+    pub max: u32,
+    pub preferred: u32,
+}
+
+/// The subgroup size a compute stage runs at: the size the console ran it at (AGENTS.md rule 29).
+/// A declared `[WaveSize]` gives it (its preferred size, else the top of its range on a device of
+/// 32 to 64 lanes); without a declaration the console ran 64 lanes.
+pub fn compute_wave(w: Option<Waves>) -> u32 {
+    let Some(w) = w.filter(|w| w.min != 0) else { return 64 };
+    let max = if w.max == 0 { w.min } else { w.max };
+    if (32..=64).contains(&w.preferred) {
+        w.preferred
+    } else if max < 32 {
+        // A range below the device's: no size required, the driver's 64.
+        64
+    } else if w.min > 32 || max < 64 {
+        max.min(64)
+    } else {
+        64
+    }
+}
+
+/// Parses a meta and its SPIR-V into a translation.
+pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translation, String> {
+    let m: serde_json::Value = serde_json::from_slice(meta).map_err(|e| format!("meta: {e}"))?;
+    let stage_name = m["stage"].as_str().ok_or("meta: no stage")?;
+    let stage = stage_of(stage_name).ok_or_else(|| format!("meta: stage {stage_name} unknown"))?;
+    let num = |v: &serde_json::Value, what: &str| v.as_u64().map(|x| x as u32).ok_or_else(|| format!("meta: {what} is not a number"));
+    let mut user_words = Vec::new();
+    let mut max_index = 0;
+    for row in m["user_data"].as_array().ok_or("meta: no user_data list")? {
+        let w = (num(&row[0], "user index")?, num(&row[1], "user slot")?, num(&row[2], "user kind")?, num(&row[3], "user dword")?);
+        max_index = max_index.max(w.0 + 1);
+        user_words.push(w);
+    }
+    let user_dwords = m["user_dwords"].as_u64().map_or(max_index.div_ceil(4) * 4, |v| v as u32);
+    let mut roots = Vec::new();
+    for (key, class) in [("root_cbvs", 'c'), ("root_srvs", 's'), ("root_uavs", 'u')] {
+        for s in m[key].as_array().into_iter().flatten() {
+            roots.push((class, num(s, key)?));
+        }
+    }
+    let mut static_samplers: [Option<SamplerDesc>; STATIC_SAMPLERS] = [None; STATIC_SAMPLERS];
+    for (i, q) in m["samplers"].as_array().into_iter().flatten().enumerate().take(STATIC_SAMPLERS) {
+        let f = |v: &serde_json::Value, what: &str| v.as_f64().map(|x| x as f32).ok_or_else(|| format!("meta: sampler {what} missing"));
+        static_samplers[i] = Some(SamplerDesc {
+            filter: num(&q["filter"], "sampler filter")?,
+            address: [num(&q["address"][0], "sampler address")?, num(&q["address"][1], "sampler address")?, num(&q["address"][2], "sampler address")?],
+            bias: f(&q["bias"], "bias")?,
+            aniso: num(&q["aniso"], "sampler aniso")?,
+            cmp: num(&q["cmp"], "sampler cmp")?,
+            border: num(&q["border"], "sampler border")?,
+            border_rgba: None,
+            min_lod: f(&q["min_lod"], "min_lod")?,
+            max_lod: f(&q["max_lod"], "max_lod")?,
+        });
+    }
+    let threads = match m["threads"].as_array() {
+        Some(t) if t.len() == 3 => [num(&t[0], "threads")?, num(&t[1], "threads")?, num(&t[2], "threads")?],
+        _ => [1, 1, 1],
+    };
+    let waves = m["waves"]["wave"].as_array().filter(|a| a.len() == 3).map(|a| Waves {
+        min: a[0].as_u64().unwrap_or(0) as u32,
+        max: a[1].as_u64().unwrap_or(0) as u32,
+        preferred: a[2].as_u64().unwrap_or(0) as u32,
+    });
+    if spirv_bytes.len() % 4 != 0 || spirv_bytes.len() < 20 {
+        return Err(format!("SPIR-V of {} bytes", spirv_bytes.len()));
+    }
+    let spirv: Vec<u32> = spirv_bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let wave = match stage {
+        vk::ShaderStageFlags::COMPUTE => Some(compute_wave(waves)),
+        vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(64),
+        _ => None,
+    };
+    Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave })
+}
+
+/// The translation database of the newest translator build in `db_dir` (`tr-*.sqlite`).
+pub fn newest_database(db_dir: &Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(db_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tr-") && e.file_name().to_string_lossy().ends_with(".sqlite"))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_meta_as_the_translator_writes_it() {
+        let meta = br#"{"stage":"CS","user_data":[[0,0,0,0],[1,2,2,0],[2,0,262,0]],"user_dwords":4,"root_cbvs":[],"root_srvs":[255,3],"root_uavs":[1],"samplers":[{"filter":21,"address":[1,1,3],"bias":0.0,"aniso":1,"cmp":8,"border":0,"min_lod":0.0,"max_lod":3.4e38}],"threads":[64,1,1],"waves":{"wave":[32,32,32],"hwave":[0,0]}}"#;
+        let spirv = [0x07230203u32, 0x10000, 0, 1, 0].map(u32::to_le_bytes).concat();
+        let t = parse(meta, &spirv, 0).unwrap();
+        assert_eq!(t.stage, vk::ShaderStageFlags::COMPUTE);
+        assert_eq!(t.roots, [('s', 255), ('s', 3), ('u', 1)]);
+        assert_eq!(t.user_words[2], (2, 0, 262, 0));
+        assert_eq!(t.threads, [64, 1, 1]);
+        assert_eq!(t.wave, Some(32));
+        assert_eq!(t.static_samplers[0].unwrap().filter, 21);
+        assert!(t.static_samplers[1].is_none());
+    }
+
+    #[test]
+    fn waves_follow_the_console() {
+        assert_eq!(compute_wave(None), 64);
+        assert_eq!(compute_wave(Some(Waves { min: 0, max: 0, preferred: 0 })), 64);
+        assert_eq!(compute_wave(Some(Waves { min: 32, max: 32, preferred: 32 })), 32);
+        assert_eq!(compute_wave(Some(Waves { min: 32, max: 64, preferred: 0 })), 64);
+    }
+}

@@ -137,7 +137,16 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
      (pipeline, root constants, tables and views as push constants, targets, viewports), passes
      opened and closed from target changes, and barriers from the title's barrier calls. Each list
      keeps its own state only.
-  3. **Pipelines.** The translator's SPIR-V, the pipeline cache and background compiles.
+  3. **Pipelines (compute done).** `translation.rs` reads the translator's database itself (meta
+     and SPIR-V; the console's wave size, rule 29). `sampler.rs` converts the title's samplers.
+     `pipelines.rs` makes layouts (static samplers in set 2, shared by content) and compute
+     pipelines. `xr-pipe-probe` on all 25,750 translations: every meta parses and every push
+     program compiles; 400 of 400 compute pipelines are made. Open:
+     * the host words 0x101/0x102 (64 shaders);
+     * a persistent pipeline cache on disk (cold builds take 832 ms each; the old renderer bakes
+       ahead);
+     * builds on background threads;
+     * graphics pipelines (state blob, vertex input, formats).
   4. **Memory and images.** Title buffers through umem's window; textures, tiling, and render
      targets aliased through the ledger.
   5. **Queues and synchronisation.** Fences, waits and title value waits as GPU-side timeline

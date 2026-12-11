@@ -13,6 +13,9 @@ vkshader = { package = "boxon-vkshader", path = "../vkshader" }
 # The one memory authority: the device, the budget, the title window.
 umem = { path = "../umem" }
 ash = "=0.38.0"
+# The translator's meta (JSON) and its database (the probes read translations).
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

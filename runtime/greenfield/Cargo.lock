@@ -602,6 +602,8 @@ dependencies = [
  "ash",
  "boxon-vkshader",
  "frame",
+ "rusqlite",
+ "serde_json",
  "umem",
 ]
 
