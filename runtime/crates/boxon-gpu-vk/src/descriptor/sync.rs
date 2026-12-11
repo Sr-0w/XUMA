@@ -8,7 +8,8 @@ use super::*;
 /// Whether [`sync_heaps`] is done (`BOXON_HEAP_SYNC=0`: not).
 fn sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_HEAP_SYNC"))
+    // The new render core reads the records where the title put them (`xuma_render`).
+    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_HEAP_SYNC") && !crate::xuma_render())
 }
 
 /// Where [`sync_heaps`] sends what it finds of a heap: vkback, through the heap's

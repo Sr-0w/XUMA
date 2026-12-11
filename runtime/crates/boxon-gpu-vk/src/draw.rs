@@ -254,6 +254,10 @@ impl State {
     /// The slot reads of the tables the shaders of `p` read go to vkback (`record::slot`), as
     /// the title's words now; repeated tables are left out (`record::slot_left_out`).
     fn bind(&mut self, p: &HostPipeline, compute: bool) {
+        // The new render core reads no slot reads (`xuma_render`).
+        if crate::xuma_render() {
+            return;
+        }
         self.reads(p, compute);
         let (reads, left_out) = (std::mem::take(&mut self.out_buf), std::mem::take(&mut self.left_buf));
         // The same reads as the last draw's, with nothing sent since: all repeats (vk409: 1.36

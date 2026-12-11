@@ -122,6 +122,10 @@ pub struct Renderer {
     refill: Vec<u64>,
     /// The stream position of the item being handled.
     position: u64,
+    /// Title presents handled, and each frame's last timeline value (contract C4: the PE side
+    /// reuses what a frame may read once its work completed, `umem::set_gpu_done_frame`).
+    presents: u64,
+    frame_ends: std::collections::VecDeque<(u64, u64)>,
     list_stats: crate::front::ListStats,
     pub counts: Counts,
     pub on_signal: Option<OnSignal>,
@@ -158,6 +162,10 @@ impl Renderer {
         // every reader of title memory keeps): this timeline is the reader.
         mem.set_reader_timeline(timeline);
         mem.reader_reserve(1);
+        // It publishes completed frames: the title's Present is paced on them (C6), freed view-table
+        // entries wait for them (C4).
+        umem::register_frame_pacing_renderer();
+        umem::derived::advance(0);
         let mesh = ash::ext::mesh_shader::Device::new(&g.instance, &g.dev);
         // Workers: the cores the title's threads leave (the front thread works in every round too).
         let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(4).clamp(1, 8);
@@ -206,6 +214,8 @@ impl Renderer {
             derived_of: FxMap::default(),
             refill: Vec::new(),
             position: 0,
+            presents: 0,
+            frame_ends: std::collections::VecDeque::new(),
             list_stats: crate::front::ListStats::default(),
             counts: Counts::default(),
             on_signal: None,
@@ -646,6 +656,8 @@ impl Renderer {
             if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
                 self.serial = value;
                 self.in_flight.push_back((value, cb));
+                self.presents += 1;
+                self.frame_ends.push_back((self.presents, value));
                 if let Some(s) = &shown {
                     self.presenter.finish(self.queue, s);
                 }
@@ -668,6 +680,15 @@ impl Renderer {
             // SAFETY: the command buffer completed.
             unsafe { self.g.dev.free_command_buffers(self.pool, &[cb]) };
             self.in_flight.pop_front();
+        }
+        // umem's books follow the timeline: what the GPU finished is let go there too.
+        umem::inflight::retire(done);
+        umem::texpath::completed(done);
+        umem::budget::retire(self.g.dev.handle(), done);
+        while self.frame_ends.front().is_some_and(|&(_, v)| v <= done) {
+            if let Some((f, _)) = self.frame_ends.pop_front() {
+                umem::set_gpu_done_frame(f);
+            }
         }
         self.images.completed(&self.g, done);
         self.fills.completed(&self.g, done);

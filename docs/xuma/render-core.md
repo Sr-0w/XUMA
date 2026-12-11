@@ -116,6 +116,24 @@ Work this adds to the translator: emit the hash lookup for constant and placed r
 by-address path as its fallback. Work it adds to the host: fill and evict the table, in
 `views.rs`'s inline arena.
 
+## Contracts kept, changed and dropped with the new core (2026-12-11, lead: question them)
+
+* **C4** (reuse after GPU completion) stays: descriptors are written in place, with no copy. Its
+  grain changes: frames today (`umem::set_gpu_done_frame`, the core publishes them); next, the
+  exact timeline value of the last submission that could read an entry, so entries come back
+  sooner.
+* **C6**:
+  * pacing the title's Present on completed frames stays (a latency bound, as D3D's maximum frame
+    latency);
+  * holding queues on the CPU for value waits and letting them go at a present is dropped: value
+    waits become GPU timeline waits, the queues' step. That hold was the mechanism of the old
+    hangs.
+* The reader timeline (umem `set_reader_timeline`/`submit_wait`), map-order, the derived registry
+  (C8) and umem's retirements (`inflight`, `texpath`, budget) are kept as they are.
+* Title side (`boxon-gpu-vk`): under `XUMA_RENDER=1`, no slot reads (per draw or loose) and no
+  heap sync. That work existed only for the old renderer's mirror. The title-side layer itself is
+  to be rewritten as `xuma-gpu` after the first images.
+
 ## State
 
 * Built and tested (14 unit tests and the allocation test): `retire`, `arena`, `views` (entries once, inline content

@@ -197,3 +197,12 @@ pub fn remap_pending_over(_at: u64, _len: u64) -> Option<u64> {
 /// one at a time: queue.rs T13 and descriptor/views.rs `release_tests`.
 #[cfg(test)]
 pub(crate) static FRAME_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `XUMA_RENDER=1`: the new render core renders (greenfield/render, docs/xuma/render-core.md). Its
+/// shaders read the title's descriptor records themselves, so the title side sends no slot reads
+/// (per draw or loose) and does not mirror the records copied into its heaps: that work (about
+/// 320,000 reads a frame at the boat, and the heap scan) exists only for the old renderer.
+pub(crate) fn xuma_render() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1"))
+}

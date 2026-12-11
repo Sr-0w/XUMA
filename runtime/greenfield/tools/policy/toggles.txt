@@ -236,3 +236,4 @@ XUMA_RANGE_STUDY       debug    1: count a draw's reads as ranges and what a ded
 XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)
 XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above normal (default normal: no measured gain, vk380-vk383; issue #1; vkback prio.rs)
 XUMA_SERIES            option   the run's place in a series shown on the mini HUD, "3/4" (vkback present/menu.rs)
+XUMA_RENDER            gpu    the new render core renders (greenfield/render; vkback-bridge, boxon-gpu-vk lib.rs): render-core.md

@@ -795,6 +795,10 @@ pub(crate) fn take_noted() -> Vec<u64> {
 /// recorded (`draw::State::bind`, `descriptor` mirrors): with the list call open on this
 /// thread (before the window too), else at once inside the window.
 pub(crate) fn slot(handle: u64, words: [u32; 3]) {
+    // The new render core reads no slot reads (`xuma_render`).
+    if crate::xuma_render() {
+        return;
+    }
     if c9_on() {
         OPEN.with(|o| {
             let mut o = o.borrow_mut();
