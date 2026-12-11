@@ -1169,8 +1169,12 @@ impl ListBuilder {
         true
     }
 
-    /// A clear of the target at slot `handle`: inside the pass when it is one of its attachments
-    /// and rectangles are given, else on the image outside any pass.
+    /// A clear of the target at slot `handle`:
+    /// * rectangles of an attachment of the current pass: inside that pass;
+    /// * rectangles of another target, or depth slices of a 3D target: in a pass of its own over
+    ///   that target (an image clear takes neither rectangles nor a 3D image's slices; clearing
+    ///   the whole image instead would clear what the title did not ask);
+    /// * else the view's subresources, on the image outside any pass.
     fn clear(&mut self, handle: u64, depth: bool, value: impl Fn(&TargetInfo) -> (vk::ClearValue, vk::ImageAspectFlags), rects: &[frame::d3d::Rect], cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let Some(t) = list.and_then(|l| l.target(handle)).and_then(|r| cat.target(r.resource, &r.desc, depth)) else {
             self.stats.unknown_target += 1;
@@ -1181,31 +1185,64 @@ impl ListBuilder {
             return;
         }
         self.stats.clears += 1;
-        if !rects.is_empty() {
-            let bound = if depth { self.gfx.depth == Some(t) } else { self.gfx.colors[..self.gfx.color_count].iter().position(|c| *c == Some(t)).is_some() };
-            if bound {
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE };
+        let after = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE };
+        if !rects.is_empty() || t.slices {
+            let whole = [frame::d3d::Rect { left: 0, top: 0, right: t.extent.width as i32, bottom: t.extent.height as i32 }];
+            let rects = if rects.is_empty() { &whole[..] } else { rects };
+            let bound = if depth { self.gfx.depth == Some(t) } else { self.gfx.colors[..self.gfx.color_count].iter().any(|c| *c == Some(t)) };
+            // Inside the current pass only when that pass covers the target whole, with its layers.
+            let in_pass = bound && self.pass_layers() == t.range.layer_count && self.area() == t.extent;
+            let index = if in_pass && !depth { self.gfx.colors[..self.gfx.color_count].iter().position(|c| *c == Some(t)).unwrap_or(0) as u32 } else { 0 };
+            if in_pass {
                 self.begin_pass();
-                let index = if depth { 0 } else { self.gfx.colors[..self.gfx.color_count].iter().position(|c| *c == Some(t)).unwrap_or(0) as u32 };
-                let mut cl: [(vk::ClearAttachment, vk::ClearRect); 16] = [(vk::ClearAttachment::default(), vk::ClearRect::default()); 16];
-                let n = rects.len().min(16);
-                for (k, r) in rects.iter().take(n).enumerate() {
-                    cl[k] = (
-                        vk::ClearAttachment { aspect_mask: aspect, color_attachment: index, clear_value: v },
-                        vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: r.left.max(0), y: r.top.max(0) }, extent: vk::Extent2D { width: (r.right - r.left).max(0) as u32, height: (r.bottom - r.top).max(0) as u32 } }, base_array_layer: 0, layer_count: t.range.layer_count },
-                    );
+            } else {
+                self.end_pass();
+                self.tape.barrier(&[before], &[]);
+                let att = attachment_of(Some(t));
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: t.extent };
+                if depth {
+                    self.tape.begin_pass_layered(area, t.range.layer_count, &[], Some(att), t.stencil);
+                } else {
+                    self.tape.begin_pass_layered(area, t.range.layer_count, &[att], None, false);
                 }
-                self.tape.clear_attachments(&cl[..n]);
-                return;
+                self.stats.passes += 1;
             }
+            // Rectangles in sixteens (the tape's payload is a slice; no allocation here).
+            for chunk in rects.chunks(16) {
+                let mut cl: [(vk::ClearAttachment, vk::ClearRect); 16] = [(vk::ClearAttachment::default(), vk::ClearRect::default()); 16];
+                let mut n = 0;
+                for r in chunk {
+                    // The rectangle inside the target (an attachment clear outside it is not allowed).
+                    let (x0, y0) = (r.left.clamp(0, t.extent.width as i32), r.top.clamp(0, t.extent.height as i32));
+                    let (x1, y1) = (r.right.clamp(x0, t.extent.width as i32), r.bottom.clamp(y0, t.extent.height as i32));
+                    if x1 == x0 || y1 == y0 {
+                        continue;
+                    }
+                    cl[n] = (
+                        vk::ClearAttachment { aspect_mask: aspect, color_attachment: index, clear_value: v },
+                        vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } }, base_array_layer: 0, layer_count: t.range.layer_count },
+                    );
+                    n += 1;
+                }
+                if n > 0 {
+                    self.tape.clear_attachments(&cl[..n]);
+                }
+            }
+            if !in_pass {
+                self.tape.op(Op::EndPass);
+                self.tape.barrier(&[after], &[]);
+            }
+            return;
         }
         self.end_pass();
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.range };
-        // SAFETY: plain union reads of the value this clear made for its own aspect.
         // The clear writes after what came before and before what follows: a pass loading the
         // image after it read it unsynchronised (read after write, sync validation in xr17).
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
         self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::CLEAR, dst_access: A::TRANSFER_WRITE }], &[]);
+        // SAFETY: plain union reads of the value this clear made for its own aspect.
         if depth {
             self.tape.op(Op::ClearDepth { image: t.image, value: unsafe { v.depth_stencil }, range });
         } else {
@@ -1424,6 +1461,111 @@ mod tests {
         assert_eq!(count(|o| matches!(o, Op::Viewports(_))), 1);
         assert_eq!(count(|o| matches!(o, Op::VertexBuffers { .. })), 1);
         assert_eq!(count(|o| matches!(o, Op::EndPass)), 1, "the list's end closes its pass");
+    }
+
+    /// A catalog whose targets are layered or depth slices by their resource number: 42 a plain
+    /// 2D target, 43 six layers, 44 eight depth slices of a 3D image.
+    struct ClearCat(GfxCat);
+    impl Catalog for ClearCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            self.0.pipeline(id)
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            self.0.buffer(id)
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, resource: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            let mut t = self.0.target(resource, d, depth)?;
+            t.range.layer_count = match resource {
+                43 => 6,
+                44 => 8,
+                _ => 1,
+            };
+            t.slices = resource == 44;
+            Some(t)
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            self.0.image(id)
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            self.0.signature(id)
+        }
+    }
+
+    fn clear_setup() -> (ClearCat, crate::stream::ListRec) {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = ClearCat(GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } });
+        let mut list = crate::stream::ListRec::default();
+        for (handle, resource) in [(0x500, 42), (0x600, 43), (0x700, 44)] {
+            list.targets.push((handle, frame::views::TargetRecord { tag: 0, described: false, resource, desc: [0; 6] }));
+        }
+        (c, list)
+    }
+
+    /// A clear with rectangles of a target that is not bound clears those rectangles, in a pass
+    /// of its own: never the whole image.
+    #[test]
+    fn a_rectangle_clear_of_an_unbound_target_clears_only_the_rectangles() {
+        let (c, list) = clear_setup();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        let rects = vec![frame::d3d::Rect { left: 10, top: 20, right: 110, bottom: 70 }, frame::d3d::Rect { left: -5, top: 0, right: 4000, bottom: 8 }];
+        b.call(&Call::ClearRtv { handle: 0x500, color: [1.0, 0.0, 0.0, 1.0], rects }, &c, Some(&list));
+        let t = b.finish();
+        assert!(!t.ops.iter().any(|o| matches!(o, Op::ClearColor { .. })), "no whole-image clear");
+        assert_eq!(t.passes.len(), 1);
+        assert_eq!(t.passes[0].layers, 1);
+        assert_eq!(t.clears.len(), 2);
+        assert_eq!(t.clears[0].1.rect, vk::Rect2D { offset: vk::Offset2D { x: 10, y: 20 }, extent: vk::Extent2D { width: 100, height: 50 } });
+        // The second rectangle, kept inside the target.
+        assert_eq!(t.clears[1].1.rect, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 1920, height: 8 } });
+        let order: Vec<u8> = t.ops.iter().filter_map(|o| match o { Op::BeginPass(_) => Some(b'B'), Op::ClearAttachments(_) => Some(b'C'), Op::EndPass => Some(b'E'), _ => None }).collect();
+        assert_eq!(order, b"BCE");
+        assert_eq!(b.stats.clears, 1);
+    }
+
+    /// A whole clear of a layered target clears its subresources on the image; of depth slices of
+    /// a 3D image, the slices as layers of a pass (an image clear would take the whole level).
+    #[test]
+    fn whole_clears_of_layers_and_of_depth_slices() {
+        let (c, list) = clear_setup();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::ClearRtv { handle: 0x600, color: [0.0; 4], rects: vec![] }, &c, Some(&list));
+        b.call(&Call::ClearRtv { handle: 0x700, color: [0.0; 4], rects: vec![] }, &c, Some(&list));
+        let t = b.finish();
+        let image_clears: Vec<u32> = t.ops.iter().filter_map(|o| match o { Op::ClearColor { range, .. } => Some(range.layer_count), _ => None }).collect();
+        assert_eq!(image_clears, [6], "the layered target, as subresources");
+        assert_eq!(t.passes.len(), 1, "the slices, in a pass");
+        assert_eq!(t.passes[0].layers, 8);
+        assert_eq!((t.clears.len(), t.clears[0].1.layer_count), (1, 8));
+        assert_eq!(t.clears[0].1.rect.extent, vk::Extent2D { width: 1920, height: 1080 });
+    }
+
+    /// A rectangle clear of a bound target goes inside the list's pass; a draw into a layered
+    /// target opens a pass with its layers.
+    #[test]
+    fn clears_inside_the_pass_and_layered_passes() {
+        let (c, list) = clear_setup();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 1, handles: vec![0x600], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
+        b.call(&Call::ClearRtv { handle: 0x600, color: [0.0; 4], rects: vec![frame::d3d::Rect { left: 0, top: 0, right: 16, bottom: 16 }] }, &c, Some(&list));
+        b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
+        let t = b.finish();
+        assert_eq!(t.passes.len(), 1, "one pass for the draws and the clear");
+        assert_eq!(t.passes[0].layers, 6);
+        assert_eq!(t.clears[0].1.layer_count, 6);
     }
 
     #[test]
