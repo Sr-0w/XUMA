@@ -1,5 +1,21 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-11 day: render core rewrite started (`xuma-render`, render-core.md)
+
+* Lead decision: a render core written from scratch, vkback kept as the reference until parity.
+  Rules: no allocation per draw, no repeated resolution, no global lock on the worker path, sync
+  from real dependencies; only Xbox contracts and XUMA invariants are kept.
+* Built and checked: foundations (views made once, tapes, worker pool, reorder, retire, arena;
+  14 unit tests and an allocation test showing 0 allocations on warm paths); step 1 device and
+  descriptor heap on umem (xr-heap-probe on the 7900 XT: 384 MB heap in 88 ms); view descriptions
+  and the entry writer (entry event -> cache -> heap, 10/10 GPU checks).
+* Design correction: constant and placed views cannot simply become table entries (vk109: about
+  780k placed views in 3 min, with no safe release rule). They stay self-describing records, made
+  once on the host and found through a GPU hash table that is only a cache, with the by-address
+  path as the fallback.
+* Next: the front (events -> per-list tapes), pipelines, images, synchronisation, the bridge switch.
+
+
 **2026-12-11 (night), `main`: where our shaders wait, measured.**
 * Per program at the boat, by console hash (our gpuprof over 269 frames against LarpCity's
   `LARP_CARD_TIMES`): f22a76fc 3.15 ms (LarpCity < 0.12, hand-written there), 3592426e 1.71 (same),

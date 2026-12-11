@@ -84,6 +84,38 @@ move the bottleneck. Four rules hold from the design on, each with its mechanism
      waits for the batches that mapped what it reads, and an unbind waits for the readers of that
      range only.
 
+## View lifetime: why constant and placed views stay self-describing (2026-12-11)
+
+The validated plan was to make every constant and placed view a view-table entry. The record of
+vk109 (title side `descriptor/views.rs`, `BOXON_DIRECT_PLACED`) shows why this cannot be done as
+plain entries. The title makes about 780,000 distinct placed views in 3 minutes (frame-ring
+memory). An entry can only be reused when no record names it any more, and the title copies its
+32-byte records wherever it wants (heaps, CPU arrays, later copies). No one can know when the
+last copy is gone. Reusing an entry early makes a surviving record name another view. That would
+be silent corruption, the exact failure the lead asked to rule out.
+
+**Rule kept.** A constant or placed record stays self-describing (its words carry the address and
+the shape or size), so it is valid forever, whatever happens to any table. The host makes the
+view's descriptor once per distinct content, in the inline arena (`views.rs`). To find it, a
+shader looks the record's payload up in a GPU hash table the host fills, using open addressing
+and a bounded number of probes. It is the same scheme as the translator's top-level structure
+table (`TLAS_KEYS`).
+* Found: the shader indexes the made-once descriptor, the cost of a descriptor access plus one
+  cached probe.
+* Not found: the shader reads the view by address from the record itself (the direct mode's
+  by-address path), which is always correct.
+
+The table is therefore only a cache. Evicting an entry, after the GPU completed its readers
+(`retire.rs`), can make a lookup slower, never wrong. Correctness never depends on lifetime.
+
+View-table entries (views of resources made by calls) keep their generations. The title reuses an
+entry only after the renderer reported the old generation's readers complete (contract C4). The
+new renderer reports completion the same way (the timeline value of the frame).
+
+Work this adds to the translator: emit the hash lookup for constant and placed records, with the
+by-address path as its fallback. Work it adds to the host: fill and evict the table, in
+`views.rs`'s inline arena.
+
 ## State
 
 * Built and tested (14 unit tests and the allocation test): `retire`, `arena`, `views` (entries once, inline content
