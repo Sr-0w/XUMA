@@ -18,6 +18,7 @@ use frame::views::View;
 use crate::desc::{self, Access, BufferRange, DIM_BUFFER, DIM_STRUCTURE};
 use crate::gpu::Gpu;
 use crate::heap::{BufferClass, Heap, Texel, VIEWS_AT};
+use crate::images::Images;
 use crate::views::{DescriptorWriter, Fx, ViewRef};
 
 /// A buffer resource: its title address and bytes.
@@ -56,6 +57,7 @@ pub struct EntryStats {
     pub structures: u64,
     pub unaligned_null: u64,
     pub format_null: u64,
+    pub textures: u64,
     pub textures_pending: u64,
     pub samplers_pending: u64,
     pub resource_missing: u64,
@@ -66,6 +68,7 @@ pub struct EntryWriter<'a> {
     pub gpu: &'a Gpu,
     pub heap: &'a Heap,
     pub res: &'a Resources,
+    pub images: &'a mut Images,
     /// Device address of title address 0 (umem `device_bias`).
     pub bias: u64,
     /// The device's storage buffer offset alignment.
@@ -123,6 +126,18 @@ impl EntryWriter<'_> {
         }
     }
 
+    /// A texture view of image `resource`: made once per distinct view (images.rs); an image not
+    /// made yet is "not now", made at the view's next use.
+    fn texture(&mut self, slot: u32, srv: bool, resource: u64, d: Option<&[u32; 10]>) -> bool {
+        let Some(view) = self.images.view(self.gpu, resource, srv, d) else {
+            self.stats.textures_pending += 1;
+            return false;
+        };
+        self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
+        self.stats.textures += 1;
+        true
+    }
+
     fn resource_buffer(&mut self, slot: u32, class: BufferClass, resource: u64, d: &[u32; 10]) -> bool {
         let Some(b) = self.res.buffer(resource) else {
             self.stats.resource_missing += 1;
@@ -159,6 +174,8 @@ impl DescriptorWriter for EntryWriter<'_> {
                 let r = desc::buffer(!unordered, d);
                 self.buffer(slot, class, address, size, d[0], &r)
             }
+            ViewRef::Entry(View::Shader { resource, desc }) => self.texture(slot, true, *resource, desc.as_ref()),
+            ViewRef::Entry(View::Unordered { resource, desc, .. }) => self.texture(slot, false, *resource, desc.as_ref()),
             ViewRef::Entry(View::Sampler(_) | View::ConsoleSampler(_)) => {
                 self.stats.samplers_pending += 1;
                 false

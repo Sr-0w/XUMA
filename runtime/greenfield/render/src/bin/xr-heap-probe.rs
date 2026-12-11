@@ -92,7 +92,8 @@ fn main() {
         table.entries.push((View::Shader { resource: 77, desc: Some(srv) }, 3));
         let mut cache = ViewCache::new(VIEWS_AT, 1 << 16, RAW_TWIN - 1 - 4096 - 1024, 1024);
         let mut stats = EntryStats::default();
-        let mut w = EntryWriter { gpu: &g, heap: &heap, res: &res, bias, align: 4, stats: &mut stats };
+        let mut images = xuma_render::images::Images::default();
+        let mut w = EntryWriter { gpu: &g, heap: &heap, res: &res, images: &mut images, bias, align: 4, stats: &mut stats };
         cache.entry_changed(0, 3, &table.entries[0].0, &mut w);
         let got = cache.slot_of([VIEW_TAG, 0, 3], &table, 1, &mut w);
         check("the entry's slot is VIEWS_AT", got == Lookup::Slot(VIEWS_AT));
@@ -100,7 +101,7 @@ fn main() {
         check("the entry's descriptor views the title window at the view's bytes", at(4, VIEWS_AT, ssbo_size) == want);
         check("one buffer made, nothing pending", stats.buffers == 1 && stats.resource_missing == 0);
         // A stale generation reads null and writes nothing.
-        let mut w = EntryWriter { gpu: &g, heap: &heap, res: &res, bias, align: 4, stats: &mut stats };
+        let mut w = EntryWriter { gpu: &g, heap: &heap, res: &res, images: &mut images, bias, align: 4, stats: &mut stats };
         check("a stale record reads null", cache.slot_of([VIEW_TAG, 0, 2], &table, 2, &mut w) == Lookup::Null);
     }
 
