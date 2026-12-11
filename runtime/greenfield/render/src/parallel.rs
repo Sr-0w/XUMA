@@ -1,0 +1,151 @@
+//! The lists of an Execute built and recorded on the workers (design rule 3).
+//!
+//! Each worker has its own list builder, scratch and command pool. For list `i` it builds the
+//! tape from the list's recording, records it into a command buffer of its own pool (descriptor
+//! buffers bound first), and hands both back by index. The front submits the command buffers in
+//! the lists' order. The worker frees its command buffers itself once the timeline passed them: a
+//! Vulkan command pool belongs to one thread.
+//!
+//! The job borrows the front's tables and the intake's recordings for the length of the round:
+//! `Pool::run` returns only once every index is done, and the front changes neither meanwhile.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use ash::vk;
+use frame::decode;
+use vicrec::Entry;
+
+use crate::front::{Catalog, ListBuilder};
+use crate::gpu::Gpu;
+use crate::stream::ListRec;
+use crate::tape::{Scratch, Tape};
+use crate::workers::Job;
+
+/// A worker's own state, kept across rounds.
+pub struct Worker {
+    builder: ListBuilder,
+    scratch: Scratch,
+    pool: vk::CommandPool,
+    /// Command buffers recorded, with the timeline value of their submission.
+    in_flight: VecDeque<(u64, vk::CommandBuffer)>,
+}
+
+// SAFETY: a command pool and its command buffers are used by the worker's thread only.
+unsafe impl Send for Worker {}
+
+impl Worker {
+    pub fn new(g: &Gpu) -> Result<Worker, String> {
+        // SAFETY: object creation on a live device.
+        let pool = unsafe { g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("worker pool: {e}"))?;
+        Ok(Worker { builder: ListBuilder::default(), scratch: Scratch::default(), pool, in_flight: VecDeque::new() })
+    }
+
+    /// Frees the command buffers the GPU completed (timeline value `done`).
+    fn retire(&mut self, g: &Gpu, done: u64) {
+        while let Some(&(v, cb)) = self.in_flight.front() {
+            if v > done {
+                break;
+            }
+            // SAFETY: the command buffer completed; this thread owns its pool.
+            unsafe { g.dev.free_command_buffers(self.pool, &[cb]) };
+            self.in_flight.pop_front();
+        }
+    }
+}
+
+/// A built list: its tape (for the pool) and its command buffer (null when it failed).
+pub struct Built {
+    pub tape: Tape,
+    pub cb: vk::CommandBuffer,
+    pub stats: crate::front::ListStats,
+    pub undecoded: u64,
+}
+
+/// One round: the lists of an Execute.
+pub struct ListJob {
+    pub g: Arc<Gpu>,
+    pub mesh: ash::ext::mesh_shader::Device,
+    pub bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2],
+    tables: *const (dyn Catalog + 'static),
+    lists: Vec<(u64, *const ListRec)>,
+    tapes: Vec<Mutex<Option<Tape>>>,
+    /// The timeline value the submission will signal.
+    pub value: u64,
+    /// The timeline value the GPU has completed (for the workers' retirement).
+    pub done: u64,
+}
+
+// SAFETY: the pointers are the front's tables and the intake's recordings, alive and unchanged for
+// the round (`Pool::run` returns once every index is done); the rest is plain data.
+unsafe impl Send for ListJob {}
+// SAFETY: as above; the job is only read, each tape slot taken once by its index.
+unsafe impl Sync for ListJob {}
+
+impl ListJob {
+    /// # Safety
+    /// `tables` and every list must stay alive and unchanged until the round that runs this job
+    /// has returned.
+    pub unsafe fn new(g: Arc<Gpu>, mesh: ash::ext::mesh_shader::Device, bindings: [vk::DescriptorBufferBindingInfoEXT<'static>; 2], tables: &dyn Catalog, lists: Vec<(u64, &ListRec)>, tapes: Vec<Tape>, value: u64, done: u64) -> ListJob {
+        // SAFETY: the lifetime is erased; the caller keeps the borrow alive for the round.
+        let tables: *const (dyn Catalog + 'static) = unsafe { std::mem::transmute::<*const dyn Catalog, *const (dyn Catalog + 'static)>(tables as *const dyn Catalog) };
+        ListJob {
+            g,
+            mesh,
+            bindings,
+            tables,
+            lists: lists.into_iter().map(|(id, l)| (id, l as *const ListRec)).collect(),
+            tapes: tapes.into_iter().map(|t| Mutex::new(Some(t))).collect(),
+            value,
+            done,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.lists.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+}
+
+impl Job for ListJob {
+    type Ctx = Worker;
+    type Out = Built;
+
+    fn run(&self, w: &mut Worker, i: usize) -> Built {
+        w.retire(&self.g, self.done);
+        // SAFETY: alive for the round (`ListJob::new`).
+        let (tables, (id, list)) = unsafe { (&*self.tables, (self.lists[i].0, &*self.lists[i].1)) };
+        let tape = self.tapes[i].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let initial = list.calls.first().filter(|c| c.entry == Entry::ListReset as u16).map_or(0, |c| frame::rd::u64_at(list.args(c), 8));
+        w.builder.begin(tape, initial);
+        let mut undecoded = 0;
+        for c in &list.calls {
+            match decode::decode_call(c.entry, id, list.args(c)) {
+                Ok(rec) => w.builder.call(&rec.call, tables, Some(list)),
+                Err(_) => undecoded += 1,
+            }
+        }
+        let stats = w.builder.stats;
+        let tape = w.builder.finish();
+        // SAFETY: a command buffer of this worker's pool, recorded on this thread from a tape whose
+        // handles stay alive until it completes.
+        let cb = unsafe {
+            match self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(w.pool).command_buffer_count(1)) {
+                Ok(v) => {
+                    let cb = v[0];
+                    let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+                    self.g.db.cmd_bind_descriptor_buffers(cb, &self.bindings);
+                    tape.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut w.scratch);
+                    let _ = self.g.dev.end_command_buffer(cb);
+                    w.in_flight.push_back((self.value, cb));
+                    cb
+                }
+                Err(_) => vk::CommandBuffer::null(),
+            }
+        };
+        Built { tape, cb, stats, undecoded }
+    }
+}

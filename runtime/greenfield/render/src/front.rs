@@ -85,6 +85,25 @@ pub struct ListStats {
     pub other_pending: u64,
 }
 
+impl ListStats {
+    /// Adds another list's counts.
+    pub fn add(&mut self, o: &ListStats) {
+        self.dispatches += o.dispatches;
+        self.barriers += o.barriers;
+        self.copies += o.copies;
+        self.pushes += o.pushes;
+        self.binds += o.binds;
+        self.draws += o.draws;
+        self.passes += o.passes;
+        self.clears += o.clears;
+        self.unknown_target += o.unknown_target;
+        self.graphics_pending += o.graphics_pending;
+        self.unknown_pipeline += o.unknown_pipeline;
+        self.unknown_buffer += o.unknown_buffer;
+        self.other_pending += o.other_pending;
+    }
+}
+
 /// One list being built.
 pub struct ListBuilder {
     pub tape: Tape,

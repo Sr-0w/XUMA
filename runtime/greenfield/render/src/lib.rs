@@ -31,6 +31,7 @@ pub mod gpu;
 pub mod heap;
 pub mod images;
 pub mod order;
+pub mod parallel;
 pub mod pipelines;
 pub mod present;
 pub mod push;

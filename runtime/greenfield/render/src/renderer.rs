@@ -23,7 +23,7 @@ use vicrec::Entry;
 
 use crate::entries::{BufferRes, EntryStats, EntryWriter, Resources};
 use crate::fill::Fills;
-use crate::front::{Catalog, ListBuilder, PipelineEntry, TargetInfo};
+use crate::front::{Catalog, PipelineEntry, TargetInfo};
 use crate::gpu::Gpu;
 use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
 use crate::images::Images;
@@ -50,6 +50,7 @@ pub struct Counts {
     pub executes: u64,
     pub lists: u64,
     pub lists_unknown: u64,
+    pub lists_failed: u64,
     pub submits: u64,
     pub creates_failed: u64,
     pub pipelines_made: u64,
@@ -91,8 +92,9 @@ pub struct Renderer {
     heaps: FxMap<u64, u64>,
     intake: Intake,
     tapes: TapePool,
-    builder: ListBuilder,
     scratch: Scratch,
+    workers: crate::workers::Pool<crate::parallel::ListJob>,
+    front_worker: crate::parallel::Worker,
     translations: Option<rusqlite::Connection>,
     /// The zero buffer root views never set read (its address is `t.zero`), kept alive here.
     _zero: crate::gpu::Buffer,
@@ -104,6 +106,7 @@ pub struct Renderer {
     mesh: ash::ext::mesh_shader::Device,
     in_flight: std::collections::VecDeque<(u64, vk::CommandBuffer)>,
     pub entry_stats: EntryStats,
+    list_stats: crate::front::ListStats,
     pub counts: Counts,
     pub on_signal: Option<OnSignal>,
     pub on_submit: Option<OnSubmit>,
@@ -139,6 +142,11 @@ impl Renderer {
         mem.set_reader_timeline(timeline);
         mem.reader_reserve(1);
         let mesh = ash::ext::mesh_shader::Device::new(&g.instance, &g.dev);
+        // Workers: the cores the title's threads leave (the front thread works in every round too).
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(4).clamp(1, 8);
+        let ctxs = (0..n).map(|_| crate::parallel::Worker::new(&g)).collect::<Result<Vec<_>, _>>()?;
+        let workers = crate::workers::Pool::new(ctxs, "xuma-list").map_err(|e| format!("workers: {e}"))?;
+        let front_worker = crate::parallel::Worker::new(&g)?;
         let g_ref = g.clone();
         let t = Tables {
             mem: mem.clone(),
@@ -162,8 +170,9 @@ impl Renderer {
             heaps: FxMap::default(),
             intake: Intake::default(),
             tapes: TapePool::default(),
-            builder: ListBuilder::default(),
             scratch: Scratch::default(),
+            workers,
+            front_worker,
             translations,
             presenter: crate::present::Presenter::new(&g_ref),
             _zero: zero,
@@ -174,6 +183,7 @@ impl Renderer {
             mesh,
             in_flight: std::collections::VecDeque::new(),
             entry_stats: EntryStats::default(),
+            list_stats: crate::front::ListStats::default(),
             counts: Counts::default(),
             on_signal: None,
             on_submit: None,
@@ -429,29 +439,46 @@ impl Renderer {
                 }
             }
         }
-        let mut tapes = Vec::with_capacity(lists.len());
-        for &l in lists {
-            let Some(r) = intake.list(l) else {
-                self.counts.lists_unknown += 1;
-                continue;
-            };
-            let initial = r.calls.first().filter(|c| c.entry == Entry::ListReset as u16).map_or(0, |c| frame::rd::u64_at(r.args(c), 8));
-            self.builder.begin(self.tapes.take(), initial);
-            for c in &r.calls {
-                match decode::decode_call(c.entry, l, r.args(c)) {
-                    Ok(rec) => self.builder.call(&rec.call, &self.t, Some(r)),
-                    Err(_) => self.counts.calls_undecoded += 1,
+        // The lists built and recorded on the workers (the front works too), in parallel.
+        let refs: Vec<(u64, &crate::stream::ListRec)> = lists
+            .iter()
+            .filter_map(|&l| {
+                let r = intake.list(l);
+                if r.is_none() {
+                    self.counts.lists_unknown += 1;
                 }
+                r.map(|r| (l, r))
+            })
+            .collect();
+        let n = refs.len();
+        let tapes: Vec<Tape> = (0..n).map(|_| self.tapes.take()).collect();
+        // SAFETY: a timeline query on a live semaphore.
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        // SAFETY: the tables and the recordings are not changed before `run` returns.
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.heap.bindings(), &self.t, refs, tapes, value, done) });
+        let built = match self.workers.run(job, n, &mut self.front_worker) {
+            Ok(b) => b,
+            Err(crate::workers::Panicked(ix)) => {
+                self.counts.lists_failed += ix.len() as u64;
+                Vec::new()
             }
-            tapes.push(self.builder.finish());
+        };
+        let mut cbs = Vec::with_capacity(built.len());
+        for b in built {
             self.counts.lists += 1;
+            self.counts.calls_undecoded += b.undecoded;
+            self.list_stats.add(&b.stats);
+            if b.cb != vk::CommandBuffer::null() {
+                cbs.push(b.cb);
+            }
+            self.tapes.give(b.tape);
         }
-        self.submit(setup, tapes, value);
+        self.submit(setup, cbs, value);
     }
 
-    fn submit(&mut self, setup: Tape, tapes: Vec<Tape>, value: u64) {
-        // SAFETY: one command buffer recorded on this thread from tapes whose handles are alive
-        // until it completes (images and views go through the retire queues).
+    fn submit(&mut self, setup: Tape, lists: Vec<vk::CommandBuffer>, value: u64) {
+        // SAFETY: the setup command buffer recorded on this thread from a tape whose handles are
+        // alive until it completes; the lists' command buffers were recorded by the workers.
         unsafe {
             let cb = match self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) {
                 Ok(v) => v[0],
@@ -460,9 +487,6 @@ impl Renderer {
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
             self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
             setup.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut self.scratch);
-            for t in &tapes {
-                t.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut self.scratch);
-            }
             let _ = self.g.dev.end_command_buffer(cb);
             let w = self.g.mem.submit_wait(Some((self.timeline, value)));
             let (ws, wv) = match w {
@@ -473,7 +497,9 @@ impl Renderer {
             let sig = [self.timeline];
             let sv = [value];
             let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-            let cbs = [cb];
+            let mut cbs = Vec::with_capacity(lists.len() + 1);
+            cbs.push(cb);
+            cbs.extend_from_slice(&lists);
             let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&sig).push_next(&mut tsi);
             if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
                 self.serial = value;
@@ -485,9 +511,6 @@ impl Renderer {
             }
         }
         self.tapes.give(setup);
-        for t in tapes {
-            self.tapes.give(t);
-        }
         self.retire();
     }
 
@@ -556,7 +579,7 @@ impl Renderer {
     pub fn report(&self) -> String {
         format!(
             "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}",
-            self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.builder.stats, self.presenter.stats
+            self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats
         )
     }
 }
