@@ -1051,6 +1051,11 @@ impl Renderer {
             if r == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.lost("submit");
             }
+            // `XUMA_SERIAL_SUBMIT=1` (debug, device-loss investigation): each submission completes
+            // before the front goes on (what GPU-AV does, which hid the losses in xr25).
+            if r.is_ok() && std::env::var("XUMA_SERIAL_SUBMIT").is_ok_and(|v| v == "1") {
+                let _ = self.g.dev.queue_wait_idle(self.queue);
+            }
             if r.is_ok() {
                 self.flight.push_back((value, summary));
                 if self.flight.len() > 64 {

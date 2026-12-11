@@ -239,6 +239,7 @@ XUMA_SERIES            option   the run's place in a series shown on the mini HU
 XUMA_RENDER            gpu    the new render core renders (greenfield/render; vkback-bridge, boxon-gpu-vk lib.rs): render-core.md
 XUMA_RENDER_PROBE      debug  1 = the new render core reads back texels of the presented image every 60 presents (greenfield/render renderer.rs)
 XUMA_RT_COPY_FULL_BARRIER debug  1 = full barriers around every RT compacting copy (device-loss experiment; greenfield/render rt.rs)
+XUMA_SERIAL_SUBMIT     debug  1 = each submission of the new core completes before the next (device-loss investigation; greenfield/render renderer.rs)
 XUMA_RT_AUDIT          debug  1 = the RT books recomputed and checked every round (STRICT always; greenfield/render rt.rs)
 XUMA_RT_COMPACT_REPEAT debug  1 = allow a second compaction of one RT source (device-loss investigation; greenfield/render rt.rs)
 XUMA_RT_COMPACT        ab     0 = no RT compaction, title = the title's compacting copies only, own = ours only: device-loss A/B (greenfield/render rt.rs)
