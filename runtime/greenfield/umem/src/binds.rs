@@ -97,7 +97,7 @@ mod bind_sizes {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("UMEM_BIND_SIZES").is_some_and(|v| v == "1"))
     }
-    pub(super) fn note(groups: &[(vk::Buffer, Vec<vk::SparseMemoryBind>)]) {
+    pub(super) fn note(groups: &[(vk::Buffer, Vec<vk::SparseMemoryBind>)], maps: &std::collections::BTreeMap<usize, crate::Mapping>) {
         if !on() {
             return;
         }
@@ -109,6 +109,25 @@ mod bind_sizes {
         if FLUSHES.fetch_add(1, Relaxed) % 2048 == 0 {
             let m = |k: usize| BYTES[k].load(Relaxed) >> 20;
             eprintln!("umem: bind sizes (UMEM_BIND_SIZES): MiB bound in binds < 128 KiB {}, < 2 MiB {}, >= 2 MiB unaligned {}, >= 2 MiB aligned {}", m(0), m(1), m(2), m(3));
+            // What is mapped now, by contiguous run (next mapping at the next address and the next
+            // offset of the same chunk): the bytes large binds could cover.
+            let (mut runs, mut cur): (Vec<(usize, u32, u64, u64)>, Option<(usize, u32, u64, u64)>) = (Vec::new(), None);
+            for (&at, m) in maps {
+                match cur.as_mut() {
+                    Some(c) if c.0 + c.3 as usize == at && c.1 == m.chunk && c.2 + c.3 == m.chunk_off => c.3 += m.len,
+                    _ => {
+                        if let Some(c) = cur.take() { runs.push(c); }
+                        cur = Some((at, m.chunk, m.chunk_off, m.len));
+                    }
+                }
+            }
+            runs.extend(cur);
+            let mut by = [0u64; 4];
+            for &(at, _, off, len) in &runs {
+                let k = if len < 128 << 10 { 0 } else if len < BIG { 1 } else if (at as u64).wrapping_sub(off) % BIG != 0 { 2 } else { 3 };
+                by[k] += len;
+            }
+            eprintln!("umem: mapped now by contiguous run: MiB < 128 KiB {}, < 2 MiB {}, >= 2 MiB not congruent {}, >= 2 MiB congruent mod 2 MiB {} ({} runs)", by[0] >> 20, by[1] >> 20, by[2] >> 20, by[3] >> 20, runs.len());
         }
     }
 }
@@ -643,7 +662,7 @@ impl Memory {
             match groups.iter_mut().find(|g| g.0 == b) { Some(g) => g.1.push(bind), None => groups.push((b, vec![bind])) }
         }
         if MERGE.on() { for g in &mut groups { merge_adjacent(&mut g.1); } }
-        bind_sizes::note(&groups);
+        bind_sizes::note(&groups, &st.maps);
         let mut images: Vec<(vk::Image, Vec<vk::SparseMemoryBind>)> = Vec::new();
         let image_binds = std::mem::take(&mut st.image_pending);
         let queued = queued + image_binds.len();

@@ -50,7 +50,7 @@ fn main() -> Result<(), String> {
             let su = usage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
             let buf = d.dev.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(su).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY), None).map_err(e)?;
             let req = d.dev.get_buffer_memory_requirements(buf);
-            let page = req.alignment.max(bind);
+            let page = req.alignment.max(if bind == 0 { 2 << 20 } else { bind });
             let mem = d.alloc(acc, vk::MemoryRequirements { size: bytes + skew, alignment: page, memory_type_bits: req.memory_type_bits }, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)?;
             let pages = bytes / page;
             let mut order: Vec<u64> = (0..pages).collect();
@@ -64,10 +64,15 @@ fn main() -> Result<(), String> {
                     order.swap(i, (x % (i as u64 + 1)) as usize);
                 }
             }
-            let binds: Vec<vk::SparseMemoryBind> = (0..pages).map(|i| vk::SparseMemoryBind::default().resource_offset(i * page).size(page).memory(mem).memory_offset(order[i as usize] * page + skew)).collect();
-            let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&binds)];
-            d.dev.queue_bind_sparse(d.queue, &[vk::BindSparseInfo::default().buffer_binds(&bb)], vk::Fence::null()).map_err(e)?;
-            d.dev.queue_wait_idle(d.queue).map_err(e)?;
+            // `bind` 0: bound first in 64 KiB pieces, then again in 2 MiB binds of the same memory at
+            // the same offsets (what umem's consolidation does over the title window).
+            let (first, then) = if bind == 0 { (64u64 << 10, Some(2u64 << 20)) } else { (page, None) };
+            for size in std::iter::once(first).chain(then) {
+                let binds: Vec<vk::SparseMemoryBind> = (0..bytes / size).map(|i| vk::SparseMemoryBind::default().resource_offset(i * size).size(size).memory(mem).memory_offset(if bind == 0 { i * size } else { order[i as usize] * page + skew })).collect();
+                let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(buf).binds(&binds)];
+                d.dev.queue_bind_sparse(d.queue, &[vk::BindSparseInfo::default().buffer_binds(&bb)], vk::Fence::null()).map_err(e)?;
+                d.dev.queue_wait_idle(d.queue).map_err(e)?;
+            }
             d.one_shot(|cb| d.dev.cmd_copy_buffer(cb, vram.buf, buf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]))?;
             let addr = d.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             // The copy reached every page: a sample of 4 KiB from each 16 MiB read back and compared.
@@ -92,6 +97,7 @@ fn main() -> Result<(), String> {
     let big_shuffled = sparse(true, 2 << 20, 0)?;
     let big_skewed = sparse(false, 2 << 20, 64 << 10)?;
     let m8 = sparse(true, 8 << 20, 0)?;
+    let rebound = sparse(false, 0, 0)?;
     let code: Vec<u32> = include_bytes!(concat!(env!("OUT_DIR"), "/pcieprobe.spv")).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     unsafe {
         let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(28)];
@@ -125,7 +131,7 @@ fn main() -> Result<(), String> {
             Ok(best)
         };
         println!("{}: {mib} MiB a buffer; card memory (BAR) and PC memory (GTT), the best of 5", d.name);
-        for (name, addr) in [("VRAM", vram.addr), ("GTT ", gtt.addr), ("sparse 64 KiB binds", in_order.2), ("sparse 256 KiB binds", k256.2), ("sparse 512 KiB binds", k512.2), ("sparse 1 MiB binds", m1.2), ("sparse 2 MiB binds", big_shuffled.2), ("sparse 2 MiB binds, memory 64 KiB off", big_skewed.2), ("sparse 8 MiB binds", m8.2)] {
+        for (name, addr) in [("VRAM", vram.addr), ("GTT ", gtt.addr), ("sparse 64 KiB binds", in_order.2), ("sparse 256 KiB binds", k256.2), ("sparse 512 KiB binds", k512.2), ("sparse 1 MiB binds", m1.2), ("sparse 2 MiB binds", big_shuffled.2), ("sparse 2 MiB binds, memory 64 KiB off", big_skewed.2), ("sparse 8 MiB binds", m8.2), ("sparse 64 KiB then 2 MiB again", rebound.2)] {
             let ns = run(addr, 0, 4096, 0)?;
             let stream = bytes as f64 / ns;
             let steps = 2048u32;

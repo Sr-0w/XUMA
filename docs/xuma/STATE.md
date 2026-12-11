@@ -32,6 +32,11 @@
   the pool in VRAM changed nothing. LarpCity reads its copies of the title's buffers from ordinary
   allocations (its pieces). Next: read-mostly title memory from ordinary VRAM allocations, through
   the window where binds can be made large, else through copies (PLAN "Order now" 1).
+* Consolidating the window's binds tried and dropped: the 2 MiB-aligned inside of each contiguous
+  mapped run bound again as one bind (vk458: 10.9 GB rebound; vk-pcie shows a rebind recovers the
+  large-bind speed, 3.09 G/s) changed no program's GPU time. The shaders' slow reads are not those
+  ranges' translation. The census (`UMEM_BIND_SIZES`) and the probe stay. RGP still classes the frame
+  CPU bound (GPU idle 37 %): next, the CPU side (recording ~25 ms a frame at the boat, LarpCity 3.7).
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 

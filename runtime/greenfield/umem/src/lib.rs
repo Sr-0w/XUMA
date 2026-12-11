@@ -343,7 +343,7 @@ struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: 
 /// window): the ledger's backing of its first page. The ledger shows those pages at those addresses
 /// exactly while the mapping is in the book: both change in one critical section (contract C0,
 /// `publish_title`, `unpublish_title`).
-struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, title: Option<ledger::Backing> }
+pub(crate) struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, title: Option<ledger::Backing> }
 
 /// `UMEM_LAZY_UNBIND`: a title range unviewed but still bound on the GPU (`State::stale`, by start).
 #[derive(Clone)]
