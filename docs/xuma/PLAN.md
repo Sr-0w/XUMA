@@ -12,6 +12,17 @@
 
 ## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
 
+**Re-ordered 2026-12-11 07:00 (RGP against RGP, STATE.md):** the frame at the boat is ~60-65 ms
+with the GPU idle ~37 % (LarpCity ~26 ms, idle 5 %); the GPU gap is ~1.6x, the rest is the GPU
+waiting for our renderer. Order:
+1. **The renderer's CPU**: descriptor mirroring (serial slot reads ~1,040 ms and writes ~550 ms a
+   measurement window at the boat). Direct mode removes most of it but hangs (a given-up value wait,
+   then a bind/reader cycle) and costs the GPU more than it saves: fix the hang's two causes first,
+   then measure its GPU cost by RGP; in parallel, the slot path's serial fallbacks (duplicates in a
+   batch send the whole batch serial).
+2. The GPU, measured by RGP only (gpuprof's serialised times are upper bounds for ranking).
+3. Crash G (intermittent; 0 in vk451/vk452 after e2cbd4d).
+
 **First (2026-12-11, measured, STATE.md):** our shaders read title memory through the sparse window,
 bound mostly in pieces under 2 MiB, and scattered reads through 64 KiB binds run 6.6x slower than
 from an ordinary allocation (`vk-pcie`). Fix at the source: large binds where the title's mapping
