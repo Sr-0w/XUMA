@@ -12,6 +12,15 @@
 
 ## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
 
+**Decided 2026-12-11 (lead): a render core written from scratch, `xuma-render`** (render-core.md).
+The profile at the boat (vk452) shows the renderer thread busy for the whole frame: descriptor
+slots ~15 ms and serial list recording ~21 ms of ~58 ms. Neither can be sped up enough where it
+is: the slot state is serial by design (vk292). The new core makes each view once (no per-slot
+work), records lists in parallel, and submits in order. Its foundations are built and tested.
+Next, in order: device and descriptor buffers, the `Backend` front, pipelines, memory and images,
+queues and synchronisation, then present/RT/indirect, then parity with vkback (vmatch, STRICT),
+then vkback is deleted. GPU changes are judged by GPU time (RGP), not fps, while the CPU limits.
+
 **Re-ordered 2026-12-11 07:00 (RGP against RGP, STATE.md):** the frame at the boat is ~60-65 ms
 with the GPU idle ~37 % (LarpCity ~26 ms, idle 5 %); the GPU gap is ~1.6x, the rest is the GPU
 waiting for our renderer. Order:

@@ -1,0 +1,15 @@
+[package]
+name = "xuma-render"
+version = "0.1.0"
+edition = "2024"
+description = "XUMA's render core: views made once, lists recorded in parallel, submissions in order"
+publish = false
+
+[dependencies]
+# The title-side records and the renderer boundary (`Backend`, `ViewTable`).
+frame = { path = "../frame" }
+ash = "=0.38.0"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"

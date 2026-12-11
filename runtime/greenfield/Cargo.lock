@@ -596,6 +596,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xuma-render"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "frame",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

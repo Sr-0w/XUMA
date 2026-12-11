@@ -1,0 +1,300 @@
+//! A title list as Vulkan commands, recorded later on any thread.
+//!
+//! The renderer turns a title list into a [`Tape`] (what to bind, draw, copy, which barriers),
+//! then a worker replays the tape into a command buffer ([`Tape::record`]). A tape is plain data:
+//! `Send`, no Vulkan structure with pointers in it (those are built at replay), so lists move to
+//! the workers as they are and every list is recorded independently of the others.
+//!
+//! Layout: one `Vec<Op>` of small fixed-size ops; variable-size payloads (push constant bytes,
+//! barriers, copy regions, rendering passes) live in side vectors the ops index, so recording a
+//! tape walks one array and never allocates.
+
+use ash::vk;
+
+/// A range of a side vector: `[start, start + len)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl Span {
+    #[inline]
+    fn of<T>(v: &[T], s: Span) -> &[T] {
+        &v[s.start as usize..(s.start + s.len) as usize]
+    }
+}
+
+/// A memory barrier (`VkMemoryBarrier2` without its pointer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemBarrier {
+    pub src_stage: vk::PipelineStageFlags2,
+    pub src_access: vk::AccessFlags2,
+    pub dst_stage: vk::PipelineStageFlags2,
+    pub dst_access: vk::AccessFlags2,
+}
+
+/// An image barrier (`VkImageMemoryBarrier2` without its pointer; no queue family transfer).
+#[derive(Clone, Copy, Debug)]
+pub struct ImageBarrier {
+    pub mem: MemBarrier,
+    pub old_layout: vk::ImageLayout,
+    pub new_layout: vk::ImageLayout,
+    pub image: vk::Image,
+    pub range: vk::ImageSubresourceRange,
+}
+
+/// One colour or depth attachment of a rendering pass.
+#[derive(Clone, Copy)]
+pub struct Attachment {
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+    pub load: vk::AttachmentLoadOp,
+    pub store: vk::AttachmentStoreOp,
+    pub clear: vk::ClearValue,
+}
+
+/// A dynamic rendering pass: its area, colour attachments (a span of `attachments`) and depth.
+#[derive(Clone, Copy)]
+pub struct Pass {
+    pub area: vk::Rect2D,
+    pub colors: Span,
+    pub depth: Option<Attachment>,
+    pub stencil: bool,
+}
+
+/// One command. Every variant is small and `Copy`; the large payloads are spans.
+#[derive(Clone, Copy, Debug)]
+pub enum Op {
+    BindPipeline { point: vk::PipelineBindPoint, pipeline: vk::Pipeline },
+    /// Push constant bytes (a span of `bytes`) at `offset` of the layout's range.
+    Push { layout: vk::PipelineLayout, offset: u32, bytes: Span },
+    /// Descriptor buffer offsets of sets `first..` of `layout` (a span of `offsets`; buffer
+    /// indices 0, 1, ... in order).
+    DescriptorOffsets { point: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, offsets: Span },
+    BeginPass(u32),
+    EndPass,
+    Viewports(Span),
+    Scissors(Span),
+    IndexBuffer { buffer: vk::Buffer, offset: u64, kind: vk::IndexType },
+    Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 },
+    DrawIndexed { indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32 },
+    DrawIndirect { buffer: vk::Buffer, offset: u64, count: u32, stride: u32 },
+    DrawIndexedIndirect { buffer: vk::Buffer, offset: u64, count: u32, stride: u32 },
+    Dispatch { x: u32, y: u32, z: u32 },
+    DispatchIndirect { buffer: vk::Buffer, offset: u64 },
+    /// Memory barriers and image barriers (spans of `mem_barriers`, `image_barriers`).
+    Barrier { mem: Span, images: Span },
+    CopyBuffer { src: vk::Buffer, dst: vk::Buffer, regions: Span },
+    Fill { buffer: vk::Buffer, offset: u64, size: u64, value: u32 },
+}
+
+/// A list's commands and their payloads.
+#[derive(Default)]
+pub struct Tape {
+    pub ops: Vec<Op>,
+    pub bytes: Vec<u8>,
+    pub offsets: Vec<vk::DeviceSize>,
+    pub viewports: Vec<vk::Viewport>,
+    pub scissors: Vec<vk::Rect2D>,
+    pub mem_barriers: Vec<MemBarrier>,
+    pub image_barriers: Vec<ImageBarrier>,
+    pub regions: Vec<vk::BufferCopy>,
+    pub passes: Vec<Pass>,
+    pub attachments: Vec<Attachment>,
+}
+
+// SAFETY: every field is plain data: Vulkan handles are integers and the structures kept here
+// (`Viewport`, `Rect2D`, `BufferCopy`, `ClearValue`, flags) hold no pointers. A tape is read by
+// one worker at a time.
+unsafe impl Send for Tape {}
+// SAFETY: as above; a tape is never written while it is shared.
+unsafe impl Sync for Tape {}
+
+#[inline]
+fn push_span<T: Copy>(v: &mut Vec<T>, items: &[T]) -> Span {
+    let start = v.len() as u32;
+    v.extend_from_slice(items);
+    Span { start, len: items.len() as u32 }
+}
+
+impl Tape {
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.bytes.clear();
+        self.offsets.clear();
+        self.viewports.clear();
+        self.scissors.clear();
+        self.mem_barriers.clear();
+        self.image_barriers.clear();
+        self.regions.clear();
+        self.passes.clear();
+        self.attachments.clear();
+    }
+
+    #[inline]
+    pub fn op(&mut self, op: Op) {
+        self.ops.push(op);
+    }
+
+    #[inline]
+    pub fn push_constants(&mut self, layout: vk::PipelineLayout, offset: u32, bytes: &[u8]) {
+        let bytes = push_span(&mut self.bytes, bytes);
+        self.ops.push(Op::Push { layout, offset, bytes });
+    }
+
+    #[inline]
+    pub fn descriptor_offsets(&mut self, point: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, offsets: &[vk::DeviceSize]) {
+        let offsets = push_span(&mut self.offsets, offsets);
+        self.ops.push(Op::DescriptorOffsets { point, layout, first, offsets });
+    }
+
+    #[inline]
+    pub fn viewports(&mut self, v: &[vk::Viewport]) {
+        let s = push_span(&mut self.viewports, v);
+        self.ops.push(Op::Viewports(s));
+    }
+
+    #[inline]
+    pub fn scissors(&mut self, r: &[vk::Rect2D]) {
+        let s = push_span(&mut self.scissors, r);
+        self.ops.push(Op::Scissors(s));
+    }
+
+    /// Barriers; nothing when both lists are empty.
+    #[inline]
+    pub fn barrier(&mut self, mem: &[MemBarrier], images: &[ImageBarrier]) {
+        if mem.is_empty() && images.is_empty() {
+            return;
+        }
+        let mem = push_span(&mut self.mem_barriers, mem);
+        let images = push_span(&mut self.image_barriers, images);
+        self.ops.push(Op::Barrier { mem, images });
+    }
+
+    #[inline]
+    pub fn copy_buffer(&mut self, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        let regions = push_span(&mut self.regions, regions);
+        self.ops.push(Op::CopyBuffer { src, dst, regions });
+    }
+
+    /// Begins a rendering pass over `colors` and `depth`.
+    pub fn begin_pass(&mut self, area: vk::Rect2D, colors: &[Attachment], depth: Option<Attachment>, stencil: bool) {
+        let colors = push_span(&mut self.attachments, colors);
+        let n = self.passes.len() as u32;
+        self.passes.push(Pass { area, colors, depth, stencil });
+        self.ops.push(Op::BeginPass(n));
+    }
+
+    /// Records the tape into `cb` (begun by the caller). `db`: the device's descriptor buffer
+    /// functions, for [`Op::DescriptorOffsets`].
+    ///
+    /// # Safety
+    /// `cb` is in the recording state and used by this thread only; every handle in the tape is
+    /// alive until the command buffer completes.
+    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, cb: vk::CommandBuffer) {
+        // Built once per pass, reused: no allocation per op.
+        let mut colors: Vec<vk::RenderingAttachmentInfo<'_>> = Vec::new();
+        let mut mems: Vec<vk::MemoryBarrier2<'_>> = Vec::new();
+        let mut imgs: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
+        for op in &self.ops {
+            // SAFETY: the caller's contract; each call's arguments come from this tape.
+            unsafe {
+                match *op {
+                    Op::BindPipeline { point, pipeline } => dev.cmd_bind_pipeline(cb, point, pipeline),
+                    Op::Push { layout, offset, bytes } => dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, offset, Span::of(&self.bytes, bytes)),
+                    Op::DescriptorOffsets { point, layout, first, offsets } => {
+                        let o = Span::of(&self.offsets, offsets);
+                        let indices: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+                        db.cmd_set_descriptor_buffer_offsets(cb, point, layout, first, &indices[..o.len()], o);
+                    }
+                    Op::BeginPass(n) => {
+                        let p = &self.passes[n as usize];
+                        colors.clear();
+                        colors.extend(Span::of(&self.attachments, p.colors).iter().map(attachment));
+                        let depth = p.depth.as_ref().map(attachment);
+                        let mut info = vk::RenderingInfo::default().render_area(p.area).layer_count(1).color_attachments(&colors);
+                        if let Some(d) = depth.as_ref() {
+                            info = info.depth_attachment(d);
+                            if p.stencil {
+                                info = info.stencil_attachment(d);
+                            }
+                        }
+                        dev.cmd_begin_rendering(cb, &info);
+                    }
+                    Op::EndPass => dev.cmd_end_rendering(cb),
+                    Op::Viewports(s) => dev.cmd_set_viewport(cb, 0, Span::of(&self.viewports, s)),
+                    Op::Scissors(s) => dev.cmd_set_scissor(cb, 0, Span::of(&self.scissors, s)),
+                    Op::IndexBuffer { buffer, offset, kind } => dev.cmd_bind_index_buffer(cb, buffer, offset, kind),
+                    Op::Draw { vertices, instances, first_vertex, first_instance } => dev.cmd_draw(cb, vertices, instances, first_vertex, first_instance),
+                    Op::DrawIndexed { indices, instances, first_index, vertex_offset, first_instance } => {
+                        dev.cmd_draw_indexed(cb, indices, instances, first_index, vertex_offset, first_instance)
+                    }
+                    Op::DrawIndirect { buffer, offset, count, stride } => dev.cmd_draw_indirect(cb, buffer, offset, count, stride),
+                    Op::DrawIndexedIndirect { buffer, offset, count, stride } => dev.cmd_draw_indexed_indirect(cb, buffer, offset, count, stride),
+                    Op::Dispatch { x, y, z } => dev.cmd_dispatch(cb, x, y, z),
+                    Op::DispatchIndirect { buffer, offset } => dev.cmd_dispatch_indirect(cb, buffer, offset),
+                    Op::Barrier { mem, images } => {
+                        mems.clear();
+                        mems.extend(Span::of(&self.mem_barriers, mem).iter().map(|m| {
+                            vk::MemoryBarrier2::default().src_stage_mask(m.src_stage).src_access_mask(m.src_access).dst_stage_mask(m.dst_stage).dst_access_mask(m.dst_access)
+                        }));
+                        imgs.clear();
+                        imgs.extend(Span::of(&self.image_barriers, images).iter().map(|b| {
+                            vk::ImageMemoryBarrier2::default()
+                                .src_stage_mask(b.mem.src_stage)
+                                .src_access_mask(b.mem.src_access)
+                                .dst_stage_mask(b.mem.dst_stage)
+                                .dst_access_mask(b.mem.dst_access)
+                                .old_layout(b.old_layout)
+                                .new_layout(b.new_layout)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(b.image)
+                                .subresource_range(b.range)
+                        }));
+                        dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mems).image_memory_barriers(&imgs));
+                    }
+                    Op::CopyBuffer { src, dst, regions } => dev.cmd_copy_buffer(cb, src, dst, Span::of(&self.regions, regions)),
+                    Op::Fill { buffer, offset, size, value } => dev.cmd_fill_buffer(cb, buffer, offset, size, value),
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn attachment(a: &Attachment) -> vk::RenderingAttachmentInfo<'static> {
+    vk::RenderingAttachmentInfo::default().image_view(a.view).image_layout(a.layout).load_op(a.load).store_op(a.store).clear_value(a.clear)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payloads_are_spans_of_the_side_vectors() {
+        let mut t = Tape::default();
+        t.push_constants(vk::PipelineLayout::null(), 0, &[1, 2, 3, 4]);
+        t.push_constants(vk::PipelineLayout::null(), 16, &[5, 6]);
+        t.barrier(&[], &[]);
+        assert_eq!(t.ops.len(), 2, "an empty barrier records nothing");
+        match t.ops[1] {
+            Op::Push { offset, bytes, .. } => {
+                assert_eq!(offset, 16);
+                assert_eq!(Span::of(&t.bytes, bytes), &[5, 6]);
+            }
+            ref o => panic!("not a push: {o:?}"),
+        }
+        t.clear();
+        assert!(t.ops.is_empty() && t.bytes.is_empty());
+    }
+
+    #[test]
+    fn a_tape_moves_to_another_thread() {
+        let mut t = Tape::default();
+        t.op(Op::Dispatch { x: 1, y: 2, z: 3 });
+        let n = std::thread::spawn(move || t.ops.len()).join().unwrap();
+        assert_eq!(n, 1);
+    }
+}

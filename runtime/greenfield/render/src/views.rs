@@ -1,0 +1,345 @@
+//! Views made once.
+//!
+//! A title record is three words `[tag, i, generation]` (frame `views`): a view-table entry `i`
+//! valid while its generation is `generation`, or a constant or placed view carried inline. The
+//! old renderer wrote a host descriptor at every slot whose words changed, ~84,000 a frame at the
+//! boat, each through a per-slot state machine. Here:
+//!
+//! * an **entry**'s descriptor lives at a fixed slot, `entries_base + i`, the slot the translated
+//!   shaders index for that record. It is written when the entry is made or changed
+//!   ([`ViewCache::entry_changed`]), once, whatever the number of slots that name it;
+//! * an **inline** view is made once per distinct content (the three words are its content) at a
+//!   slot of an arena ([`ViewCache::inline_slot`]), and let go when no work named it for a while
+//!   ([`ViewCache::sweep`]), after the GPU is done with it.
+//!
+//! The title only reuses an entry once the GPU completed every reader of its old generation
+//! (contract C4, the view table's deferred free on the title side), so an entry's slot is written
+//! in place without a retire step.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use frame::views::{ResolvedRef, View, ViewTable};
+
+use crate::arena::SlotArena;
+
+/// A view as the descriptor writer gets it: borrowed, nothing allocated.
+#[derive(Clone, Copy, Debug)]
+pub enum ViewRef<'a> {
+    /// A view-table entry's view.
+    Entry(&'a View),
+    /// A constant buffer view named whole.
+    Constant { address: u64, size: u32 },
+    /// A view of placed memory: its shape's words and its address.
+    Placed { unordered: bool, resource: &'a [u32; 14], rest: &'a [u32; 14], address: u64 },
+}
+
+/// Writes host descriptors (the device side: descriptor buffer bytes). Implemented over Vulkan by
+/// the backend, by a recorder in tests.
+pub trait DescriptorWriter {
+    /// Writes `view`'s descriptors at `slot`. False when it cannot be made now (its resource is
+    /// not there yet): the slot is left null and the view is made again at its next use.
+    fn write(&mut self, slot: u32, view: ViewRef<'_>) -> bool;
+    /// Null descriptors at `slot`.
+    fn null(&mut self, slot: u32);
+}
+
+/// What a record's words come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The view is at this slot.
+    Slot(u32),
+    /// The record names no view (another tag, a stale or unknown entry, a bad shape): reads null.
+    Null,
+    /// The view could not be made now (no free slot, or its resource is missing): reads null,
+    /// made again at its next use.
+    NotNow,
+}
+
+/// FxHash (rustc's mix): the inline map is looked up per record; no adversary feeds it.
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+
+impl Hasher for Fx {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(4) {
+            let mut a = [0u8; 4];
+            a[..c.len()].copy_from_slice(c);
+            self.write_u32(u32::from_le_bytes(a));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, x: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(x)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// An inline view's slot and the last timeline value of work that named it.
+#[derive(Clone, Copy, Debug)]
+struct Inline {
+    slot: u32,
+    last_use: u64,
+}
+
+/// No generation made at an entry's slot.
+const NONE: u32 = u32::MAX;
+
+pub struct ViewCache {
+    entries_base: u32,
+    entry_count: u32,
+    /// Per entry: the generation whose descriptor its slot holds (`NONE`: null).
+    entry_made: Vec<u32>,
+    inline: FxMap<[u32; 3], Inline>,
+    arena: SlotArena,
+    /// Counters (rule 5): entries written, inline views made, inline lookups that found theirs.
+    pub stats: Stats,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub entries_written: u64,
+    pub entries_nulled: u64,
+    pub inline_made: u64,
+    pub inline_hits: u64,
+    pub inline_let_go: u64,
+    pub not_now: u64,
+}
+
+impl ViewCache {
+    /// Entry `i` at slot `entries_base + i` for `i < entry_count`; inline views at
+    /// `[inline_base, inline_base + inline_count)`.
+    pub fn new(entries_base: u32, entry_count: u32, inline_base: u32, inline_count: u32) -> Self {
+        debug_assert!(
+            inline_base >= entries_base + entry_count || inline_base + inline_count <= entries_base,
+            "the entry and inline ranges overlap"
+        );
+        Self {
+            entries_base,
+            entry_count,
+            entry_made: Vec::new(),
+            inline: FxMap::default(),
+            arena: SlotArena::new(inline_base, inline_count),
+            stats: Stats::default(),
+        }
+    }
+
+    /// The slot that holds entry `i`'s descriptor.
+    #[inline]
+    pub fn entry_slot(&self, i: u32) -> Option<u32> {
+        (i < self.entry_count).then(|| self.entries_base + i)
+    }
+
+    /// The title made or changed entry `i` (a view-table event, in stream order): its descriptor
+    /// is written now, the one time for this generation.
+    pub fn entry_changed(&mut self, i: u32, generation: u32, view: &View, w: &mut impl DescriptorWriter) {
+        let Some(slot) = self.entry_slot(i) else { return };
+        let made = self.made_mut(i);
+        if *made == generation {
+            return;
+        }
+        if w.write(slot, ViewRef::Entry(view)) {
+            *self.made_mut(i) = generation;
+            self.stats.entries_written += 1;
+        } else {
+            // Not makeable yet: null now, made at the record's next use (`slot_of`).
+            w.null(slot);
+            *self.made_mut(i) = NONE;
+            self.stats.not_now += 1;
+        }
+    }
+
+    /// The title let entry `i` go (or moved its generation on without a view): its slot reads null.
+    pub fn entry_forgotten(&mut self, i: u32, w: &mut impl DescriptorWriter) {
+        let Some(slot) = self.entry_slot(i) else { return };
+        if *self.made_mut(i) != NONE {
+            w.null(slot);
+            *self.made_mut(i) = NONE;
+            self.stats.entries_nulled += 1;
+        }
+    }
+
+    #[inline]
+    fn made_mut(&mut self, i: u32) -> &mut u32 {
+        let i = i as usize;
+        if self.entry_made.len() <= i {
+            self.entry_made.resize(i + 1, NONE);
+        }
+        &mut self.entry_made[i]
+    }
+
+    /// The slot of the view a record's words name, made if it is not yet; `use_value` is the
+    /// timeline value of the work that names it now (an inline view lives at least until then).
+    #[inline]
+    pub fn slot_of(&mut self, words: [u32; 3], table: &ViewTable, use_value: u64, w: &mut impl DescriptorWriter) -> Lookup {
+        match table.resolve_ref(words) {
+            ResolvedRef::Borrowed(view) => {
+                let i = words[1];
+                let Some(slot) = self.entry_slot(i) else { return Lookup::Null };
+                if self.entry_made.get(i as usize) == Some(&words[2]) {
+                    return Lookup::Slot(slot);
+                }
+                // Made late: its event came while its resource was missing.
+                if w.write(slot, ViewRef::Entry(view)) {
+                    *self.made_mut(i) = words[2];
+                    self.stats.entries_written += 1;
+                    Lookup::Slot(slot)
+                } else {
+                    self.stats.not_now += 1;
+                    Lookup::NotNow
+                }
+            }
+            ResolvedRef::Constant { address, size } => self.inline_slot(words, ViewRef::Constant { address, size }, use_value, w),
+            ResolvedRef::Placed { unordered, resource, rest, address } => {
+                self.inline_slot(words, ViewRef::Placed { unordered, resource, rest, address }, use_value, w)
+            }
+            ResolvedRef::NotAView(_) | ResolvedRef::BeyondTable | ResolvedRef::Stale | ResolvedRef::BadShape => Lookup::Null,
+        }
+    }
+
+    /// An inline view's slot: found by its words, else made once.
+    #[inline]
+    pub fn inline_slot(&mut self, words: [u32; 3], view: ViewRef<'_>, use_value: u64, w: &mut impl DescriptorWriter) -> Lookup {
+        if let Some(e) = self.inline.get_mut(&words) {
+            e.last_use = e.last_use.max(use_value);
+            self.stats.inline_hits += 1;
+            return Lookup::Slot(e.slot);
+        }
+        let Some(slot) = self.arena.alloc() else {
+            self.stats.not_now += 1;
+            return Lookup::NotNow;
+        };
+        if !w.write(slot, view) {
+            // Never named by work: back at once.
+            self.arena.release(slot, 0);
+            self.stats.not_now += 1;
+            return Lookup::NotNow;
+        }
+        self.inline.insert(words, Inline { slot, last_use: use_value });
+        self.stats.inline_made += 1;
+        Lookup::Slot(slot)
+    }
+
+    /// Lets go of the inline views no work named after `idle_before` (a timeline value), each
+    /// slot reusable once the GPU completed the work that last named it; then takes back the
+    /// slots whose work the GPU completed (`completed`).
+    pub fn sweep(&mut self, idle_before: u64, completed: u64) {
+        let arena = &mut self.arena;
+        let mut gone = 0;
+        self.inline.retain(|_, e| {
+            if e.last_use < idle_before {
+                arena.release(e.slot, e.last_use);
+                gone += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.stats.inline_let_go += gone;
+        self.arena.completed(completed);
+    }
+
+    /// Inline views alive (made and not let go).
+    pub fn inline_views(&self) -> usize {
+        self.inline.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frame::views::VIEW_TAG;
+
+    /// Counts the writes, refuses the views it is told to.
+    #[derive(Default)]
+    struct Rec {
+        writes: Vec<u32>,
+        nulls: Vec<u32>,
+        refuse: bool,
+    }
+
+    impl DescriptorWriter for Rec {
+        fn write(&mut self, slot: u32, _view: ViewRef<'_>) -> bool {
+            if self.refuse {
+                return false;
+            }
+            self.writes.push(slot);
+            true
+        }
+        fn null(&mut self, slot: u32) {
+            self.nulls.push(slot);
+        }
+    }
+
+    fn table_with(i: u32, generation: u32) -> ViewTable {
+        let mut t = ViewTable::default();
+        t.entries.resize((i + 1) as usize, (View::Constant { address: 0, size: 0 }, u32::MAX));
+        t.entries[i as usize] = (View::Shader { resource: 7, desc: None }, generation);
+        t
+    }
+
+    #[test]
+    fn an_entry_is_written_once_whatever_the_slots_that_name_it() {
+        let t = table_with(3, 5);
+        let mut c = ViewCache::new(1000, 16, 2000, 16);
+        let mut w = Rec::default();
+        c.entry_changed(3, 5, &t.entries[3].0, &mut w);
+        for v in 0..1000 {
+            assert_eq!(c.slot_of([VIEW_TAG, 3, 5], &t, v, &mut w), Lookup::Slot(1003));
+        }
+        assert_eq!(w.writes, [1003]);
+        // The same generation again: nothing.
+        c.entry_changed(3, 5, &t.entries[3].0, &mut w);
+        assert_eq!(w.writes.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_record_reads_null() {
+        let t = table_with(3, 6);
+        let mut c = ViewCache::new(1000, 16, 2000, 16);
+        let mut w = Rec::default();
+        assert_eq!(c.slot_of([VIEW_TAG, 3, 5], &t, 1, &mut w), Lookup::Null);
+        assert_eq!(c.slot_of([0, 3, 6], &t, 1, &mut w), Lookup::Null);
+        assert!(w.writes.is_empty());
+    }
+
+    #[test]
+    fn an_entry_not_makeable_at_its_event_is_made_at_its_use() {
+        let t = table_with(2, 1);
+        let mut c = ViewCache::new(0, 8, 100, 8);
+        let mut w = Rec { refuse: true, ..Default::default() };
+        c.entry_changed(2, 1, &t.entries[2].0, &mut w);
+        assert_eq!(w.nulls, [2]);
+        assert_eq!(c.slot_of([VIEW_TAG, 2, 1], &t, 1, &mut w), Lookup::NotNow);
+        w.refuse = false;
+        assert_eq!(c.slot_of([VIEW_TAG, 2, 1], &t, 2, &mut w), Lookup::Slot(2));
+        assert_eq!(c.slot_of([VIEW_TAG, 2, 1], &t, 3, &mut w), Lookup::Slot(2));
+        assert_eq!(w.writes, [2]);
+    }
+
+    #[test]
+    fn an_inline_view_is_made_once_and_let_go_after_the_gpu() {
+        let mut c = ViewCache::new(0, 8, 100, 1);
+        let mut w = Rec::default();
+        let words = [VIEW_TAG, 0x1234, 0x4000_0001];
+        let v = ViewRef::Constant { address: 0x1000, size: 256 };
+        assert_eq!(c.inline_slot(words, v, 5, &mut w), Lookup::Slot(100));
+        assert_eq!(c.inline_slot(words, v, 9, &mut w), Lookup::Slot(100));
+        assert_eq!(w.writes, [100]);
+        assert_eq!(c.stats.inline_hits, 1);
+        // Another content: no slot left until the first goes and the GPU passes its last use (9).
+        let other = [VIEW_TAG, 0x5678, 0x4000_0001];
+        assert_eq!(c.inline_slot(other, v, 10, &mut w), Lookup::NotNow);
+        c.sweep(10, 8);
+        assert_eq!(c.inline_views(), 0);
+        assert_eq!(c.inline_slot(other, v, 11, &mut w), Lookup::NotNow, "the GPU may still read slot 100");
+        c.sweep(10, 9);
+        assert_eq!(c.inline_slot(other, v, 11, &mut w), Lookup::Slot(100));
+    }
+}
