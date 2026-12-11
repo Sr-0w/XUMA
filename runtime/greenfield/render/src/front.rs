@@ -710,7 +710,7 @@ impl ListBuilder {
         ctx.heap_start = self.heap_start;
         let mut base = [0u32; PUSH_WORDS];
         p.push.fill(if compute { &self.compute } else { &self.graphics }, &ctx, &mut base);
-        let prog = match crate::indirect::program(s, &p.push, &base, p.threads[0]) {
+        let prog = match crate::indirect::program(s, &p.push, &base, p.threads[0], self.heap_start) {
             Ok(x) => x,
             Err(e) => {
                 self.stats.indirect_refused += 1;

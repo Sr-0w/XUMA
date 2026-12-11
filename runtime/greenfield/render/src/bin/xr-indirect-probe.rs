@@ -79,7 +79,7 @@ fn main() {
         (layout, p)
     };
 
-    let prog = program(&sig, &push, &[0; PUSH_WORDS], GROUP).expect("program");
+    let prog = program(&sig, &push, &[0; PUSH_WORDS], GROUP, 0).expect("program");
     println!("program: {} words per command, push {} words", prog.out_words(), prog.push_len);
     let mut dgc = Dgc::new(&g).expect("device-generated commands");
     dgc.round(1, 0);

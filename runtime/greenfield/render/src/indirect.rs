@@ -42,9 +42,20 @@ pub mod ty {
     pub const UNORDERED_ACCESS_VIEW: u32 = 8;
     pub const DISPATCH_RAYS: u32 = 9;
     pub const DISPATCH_MESH: u32 = 10;
-    /// The console's single dispatch (frame `IndirectKind::DispatchSingle`): a dispatch's
-    /// 12-byte record.
+    /// Console argument types.
+    pub const PADDING: u32 = 100;
+    pub const PRIMITIVE_TOPOLOGY: u32 = 101;
+    pub const DESCRIPTOR_TABLE: u32 = 102;
+    pub const PIPELINE_STATE: u32 = 103;
+    /// x, y, z and dispatch flags (16 bytes).
+    pub const DISPATCHX: u32 = 104;
+    /// `DISPATCH_L2`, also named `DISPATCH_SINGLE`: a dispatch's 12-byte record.
     pub const DISPATCH_SINGLE: u32 = 105;
+    /// A binning hint (4 bytes): nothing for the host to do.
+    pub const DPBB_BREAK_BATCH: u32 = 106;
+    pub const DISPATCH_MESH_X: u32 = 107;
+    pub const FLUSH_PIPELINEX: u32 = 108;
+    pub const COMPUTE_SHADER_LAUNCH_PARAMETERSX: u32 = 109;
 }
 
 /// One argument of a signature, with its byte offset in each command.
@@ -55,6 +66,8 @@ pub enum Arg {
     Constant { root: u32, dest: u32, count: u32, at: u32 },
     /// A root constant, shader resource or unordered view's 64-bit address.
     View { root: u32, at: u32 },
+    /// A root descriptor table's GPU descriptor handle (64 bits).
+    Table { root: u32, at: u32 },
     /// The draw or dispatch: its type and offset.
     Run { kind: u32, at: u32 },
 }
@@ -85,6 +98,17 @@ impl Signature {
                 ty::DRAW_INDEXED => (Arg::Run { kind: t, at }, 20),
                 ty::DISPATCH | ty::DISPATCH_MESH => (Arg::Run { kind: t, at }, 12),
                 ty::DISPATCH_SINGLE => (Arg::Run { kind: ty::DISPATCH, at }, 12),
+                ty::DISPATCHX => (Arg::Run { kind: ty::DISPATCH, at }, 16),
+                ty::DESCRIPTOR_TABLE => (Arg::Table { root: w(4), at }, 8),
+                // Bytes with nothing in them, and a binning hint: only their size counts.
+                ty::PADDING => {
+                    at += w(4);
+                    continue;
+                }
+                ty::DPBB_BREAK_BATCH => {
+                    at += 4;
+                    continue;
+                }
                 ty::VERTEX_BUFFER_VIEW => (Arg::Vertex { slot: w(4), at }, 16),
                 ty::INDEX_BUFFER_VIEW => (Arg::Index { at }, 16),
                 ty::CONSTANT => (Arg::Constant { root: w(4), dest: w(8), count: w(12), at }, 4 * w(12)),
@@ -138,6 +162,7 @@ const OP_RAW: u32 = 1;
 const OP_ADDR_LO: u32 = 2;
 const OP_ADDR_HI: u32 = 3;
 const OP_MUL: u32 = 4;
+const OP_SUB: u32 = 5;
 
 #[inline]
 fn op(kind: u32, src: u32) -> u32 {
@@ -175,7 +200,8 @@ impl Program {
 /// The program of `sig` for a pipeline with push program `push`, whose block at the call is
 /// `base` (the list's roots), and compute group size in x `threads_x`. `Err` names what cannot be
 /// run.
-pub fn program(sig: &Signature, push: &PushProgram, base: &[u32; PUSH_WORDS], threads_x: u32) -> Result<Program, String> {
+pub fn program(sig: &Signature, push: &PushProgram, base: &[u32; PUSH_WORDS], threads_x: u32, heap_start: u64) -> Result<Program, String> {
+    let base_heap = heap_start as u32;
     if !sig.refused.is_empty() {
         return Err(format!("signature argument types {:?} not run", sig.refused));
     }
@@ -202,6 +228,14 @@ pub fn program(sig: &Signature, push: &PushProgram, base: &[u32; PUSH_WORDS], th
                 }),
                 _ => None,
             }),
+            // A table's offset from the view heap's start: the handle's low word minus the start's.
+            Src::Table { slot } => sig.args.iter().find_map(|a| match *a {
+                Arg::Table { root, at } if root == u32::from(slot) => Some((op(OP_SUB, at), base_heap)),
+                _ => None,
+            }).map(|(o, b)| {
+                block[at] = [o, b];
+                changed = true;
+            }).and(None),
             // The dispatch's threads in x: its groups in x (the run's first word) times the group size.
             Src::ThreadsX if kind == ty::DISPATCH => {
                 block[at] = [op(OP_MUL, run_at), threads_x];
@@ -530,7 +564,7 @@ mod tests {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &roots, user_words: &words, user_dwords: 4 }]).unwrap();
         let mut base = [0u32; PUSH_WORDS];
         base[4] = 0xbeef;
-        let p = program(&s, &push, &base, 1).unwrap();
+        let p = program(&s, &push, &base, 1, 0).unwrap();
         assert_eq!(p.push_len, 6);
         // Root view s3: device address words; then constants dwords 2 and 3; dword 0 from the
         // base; the title address low word raw.
@@ -557,7 +591,7 @@ mod tests {
         d.extend(desc(ty::DISPATCH, 0, 0, 0));
         let s = Signature::parse(16, &d, 2);
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 1, 0, 0)], user_dwords: 1 }]).unwrap();
-        let p = program(&s, &push, &[0; PUSH_WORDS], 1).unwrap();
+        let p = program(&s, &push, &[0; PUSH_WORDS], 1, 0).unwrap();
         assert_eq!(p.push_len, 0);
         assert_eq!(p.out_words(), 3);
         assert_eq!(p.words[0], [op(OP_RAW, 4), 0]);
@@ -569,7 +603,7 @@ mod tests {
         d.extend(desc(ty::DISPATCH, 0, 0, 0));
         let s = Signature::parse(12, &d, 1);
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 6 + 0x106, 0)], user_dwords: 1 }]).unwrap();
-        let p = program(&s, &push, &[0; PUSH_WORDS], 64).unwrap();
+        let p = program(&s, &push, &[0; PUSH_WORDS], 64, 0).unwrap();
         assert_eq!(p.push_len, 1);
         assert_eq!(p.words[0], [op(OP_MUL, 0), 64]);
         assert_eq!(p.out_words(), 4);
@@ -583,6 +617,21 @@ mod tests {
     }
 
     #[test]
+    fn console_padding_tables_and_dispatchx() {
+        let mut d = Vec::new();
+        d.extend(desc(ty::PADDING, 8, 0, 0));
+        d.extend(desc(ty::DESCRIPTOR_TABLE, 2, 0, 0));
+        d.extend(desc(ty::DPBB_BREAK_BATCH, 0, 0, 0));
+        d.extend(desc(ty::DISPATCHX, 0, 0, 0));
+        let s = Signature::parse(48, &d, 4);
+        assert!(s.refused.is_empty(), "{:?}", s.refused);
+        assert_eq!(s.args, vec![Arg::Table { root: 2, at: 8 }, Arg::Run { kind: ty::DISPATCH, at: 20 }]);
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 2, 2, 0)], user_dwords: 1 }]).unwrap();
+        let p = program(&s, &push, &[0; PUSH_WORDS], 1, 0x1000).unwrap();
+        assert_eq!(p.words[0], [op(OP_SUB, 8), 0x1000]);
+    }
+
+    #[test]
     fn rays_or_a_misplaced_draw_are_refused_whole() {
         let mut d = Vec::new();
         d.extend(desc(ty::DISPATCH_RAYS, 0, 0, 0));
@@ -592,6 +641,6 @@ mod tests {
         d.extend(desc(ty::CONSTANT, 0, 0, 1));
         let s = Signature::parse(32, &d, 2);
         assert!(!s.refused.is_empty());
-        assert!(program(&s, &PushProgram::default(), &[0; PUSH_WORDS], 1).is_err());
+        assert!(program(&s, &PushProgram::default(), &[0; PUSH_WORDS], 1, 0).is_err());
     }
 }

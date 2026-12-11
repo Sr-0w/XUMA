@@ -34,6 +34,7 @@ const uint OP_RAW = 1u;
 const uint OP_ADDR_LO = 2u;
 const uint OP_ADDR_HI = 3u;
 const uint OP_MUL = 4u;
+const uint OP_SUB = 5u;
 
 uint commands() {
     if (p.count == 0ul) {
@@ -68,8 +69,10 @@ void main() {
         uint64_t a = uint64_t(r.w[0]) | (uint64_t(r.w[1]) << 32);
         uint64_t d = a == 0ul ? p.zero : a + p.bias;
         v = kind == OP_ADDR_LO ? uint(d) : uint(d >> 32);
-    } else {
+    } else if (kind == OP_MUL) {
         v = Words(rec).w[0] * prog.w[2u * word + 1u];
+    } else {
+        v = Words(rec).w[0] - prog.w[2u * word + 1u];
     }
     Words(p.outp + uint64_t(cmd) * uint64_t(p.out_words) * 4ul).w[word] = v;
 }
