@@ -103,6 +103,8 @@ pub enum Op {
     /// Buffer to image regions (a span of `image_regions`), the image in `GENERAL`.
     CopyToImage { src: vk::Buffer, dst: vk::Image, regions: Span },
     Fill { buffer: vk::Buffer, offset: u64, size: u64, value: u32 },
+    /// A small write of the GPU into a buffer (a title label: 4 or 8 bytes).
+    Update { buffer: vk::Buffer, offset: u64, data: [u8; 8], len: u8 },
 }
 
 /// A list's commands and their payloads.
@@ -324,6 +326,7 @@ impl Tape {
                     }
                     Op::CopyBuffer { src, dst, regions } => dev.cmd_copy_buffer(cb, src, dst, Span::of(&self.regions, regions)),
                     Op::Fill { buffer, offset, size, value } => dev.cmd_fill_buffer(cb, buffer, offset, size, value),
+                    Op::Update { buffer, offset, data, len } => dev.cmd_update_buffer(cb, buffer, offset, &data[..len as usize]),
                     Op::CopyToImage { src, dst, regions } => dev.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_regions, regions)),
                 }
             }

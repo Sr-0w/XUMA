@@ -83,6 +83,9 @@ pub struct ListStats {
     pub unknown_pipeline: u64,
     pub unknown_buffer: u64,
     pub other_pending: u64,
+    pub labels: u64,
+    pub label_stamps_pending: u64,
+    pub value_waits: u64,
 }
 
 impl ListStats {
@@ -101,6 +104,9 @@ impl ListStats {
         self.unknown_pipeline += o.unknown_pipeline;
         self.unknown_buffer += o.unknown_buffer;
         self.other_pending += o.other_pending;
+        self.labels += o.labels;
+        self.label_stamps_pending += o.label_stamps_pending;
+        self.value_waits += o.value_waits;
     }
 }
 
@@ -347,6 +353,17 @@ impl ListBuilder {
                 self.gfx.dirty |= D_VERTEX;
             }
             Call::DispatchMeshX { .. } => self.stats.graphics_pending += 1,
+            Call::Write32 { address, value, b, .. } => {
+                self.end_pass();
+                if *b == 0 { self.label(*address, &value.to_le_bytes(), cat) } else { self.stats.label_stamps_pending += 1 }
+            }
+            Call::Write64 { address, value, b, .. } => {
+                self.end_pass();
+                if *b == 0 { self.label(*address, &value.to_le_bytes(), cat) } else { self.stats.label_stamps_pending += 1 }
+            }
+            // Ordered by the stream on one queue for now: counted (the GPU-side wait comes with the
+            // queues' step).
+            Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.stats.value_waits += 1,
             Call::ListClose => self.end_pass(),
             _ => self.stats.other_pending += 1,
         }
@@ -418,6 +435,23 @@ impl ListBuilder {
             self.tape.barrier(&[m], &[]);
             self.stats.barriers += 1;
         }
+    }
+
+    /// A title label: `bytes` written at title `address` once the work before it is done (the
+    /// title's CPU and other queues read it).
+    fn label(&mut self, address: u64, bytes: &[u8], cat: &dyn Catalog) {
+        let Some((buffer, offset)) = cat.locate(address, bytes.len() as u64) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_WRITE }], &[]);
+        let mut data = [0u8; 8];
+        data[..bytes.len()].copy_from_slice(bytes);
+        self.tape.op(Op::Update { buffer, offset, data, len: bytes.len() as u8 });
+        self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.stats.labels += 1;
     }
 
     fn copy(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64, cat: &dyn Catalog) {
