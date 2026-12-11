@@ -1,6 +1,6 @@
 //! Which title memory a program's stores can reach (closure C3: the shared clamp prologue,
 //! sync.rs `pro_stores_may_reach`). The translator says the kinds of memory a program stores to
-//! (`boxon_vkshader::emit::stores`); D3D12 bounds where each kind can land:
+//! (`xuma_vkshader::emit::stores`); D3D12 bounds where each kind can land:
 //! * an image store lands in an image, and in title memory only through an image bound in place
 //!   with unordered access (its physical pages are kept here as it is made and forgotten);
 //! * a buffer store goes through a buffer descriptor, which exists only for a buffer resource made
@@ -108,7 +108,7 @@ fn numbers(addr: u64, len: u64) -> Vec<Option<(u64, Vec<u64>)>> {
 
 /// Whether a store of the kinds `kinds` may reach title bytes `[addr, addr + len)`.
 pub(crate) fn may_reach(kinds: u8, addr: u64, len: u64) -> bool {
-    use boxon_vkshader::emit::stores::{BUFFER, IMAGE, SCALAR};
+    use xuma_vkshader::emit::stores::{BUFFER, IMAGE, SCALAR};
     if kinds == 0 {
         return false;
     }

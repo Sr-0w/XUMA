@@ -195,7 +195,7 @@ pub fn xor_detile() -> bool {
     *ON.get_or_init(|| std::env::var("VKB_XOR_DETILE").map_or(true, |v| v != "0"))
 }
 
-/// Not proven: vkback assumes a Series X. The PE side picks the console (boxon-gpu-vk
+/// Not proven: vkback assumes a Series X. The PE side picks the console (xuma-gpu-vk
 /// `console::current`), and the Series S tables differ; plumb it through when vkback runs a
 /// Series S.
 const SERIES_S: bool = false;
@@ -573,7 +573,7 @@ impl Layout {
 
     /// The level from which on the texture is read for a view that starts
     /// at `first`: the smallest levels share a block and are read together;
-    /// 0 where the larger ones lie between the smaller ones. As boxon-gpu-vk
+    /// 0 where the larger ones lie between the smaller ones. As xuma-gpu-vk
     /// `resource::read_from` (resource.rs:1324).
     pub fn read_from(&self, first: u32) -> u32 {
         if self.slices != 1 || self.mips.is_empty() {

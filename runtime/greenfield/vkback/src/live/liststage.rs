@@ -13,7 +13,7 @@
 //! changed. A handled batch goes back to the decoder (`reuse`), which frees or reuses its buffers:
 //! what one thread allocates the same thread frees.
 //!
-//! Reference (rule 9): boxon-gpu-vk has no such stage, its lists are recorded into host lists on
+//! Reference (rule 9): xuma-gpu-vk has no such stage, its lists are recorded into host lists on
 //! the title's threads (host.rs `HostList`); vkd3d-proton likewise records on the caller's thread.
 //! vkback replays the calls at Execute, so the recording is ours to build, and the title's
 //! threads already deliver it in parallel.
@@ -429,7 +429,7 @@ pub(super) enum Item {
     /// Handled from the batch's bytes: creations, releases, written title memory, calls that are
     /// not a list's (`at`: the payload).
     Event { kind: u8, seq: u64, at: Range<usize> },
-    /// An Execute (`at`: its payload) with the slots read before it (boxon-gpu-vk's index slots)
+    /// An Execute (`at`: its payload) with the slots read before it (xuma-gpu-vk's index slots)
     /// and, per list it names, the recording closed when the Execute came (None: not closed).
     Execute { seq: u64, at: Range<usize>, slots: Vec<SlotRead>, lists: Vec<Option<Arc<ClosedList>>> },
 }
@@ -554,7 +554,7 @@ impl Decoder {
                 let w = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
                 self.push_pending(SlotRead { addr, words: [w(0), w(1), w(2)] });
             }
-            // A target record as the list call after it read it (boxon-gpu-vk `record::target`).
+            // A target record as the list call after it read it (xuma-gpu-vk `record::target`).
             Parsed::Memory { addr, data } if data.len() == TargetRecord::SIZE => {
                 self.pending_targets.push((addr, data.try_into().unwrap()));
             }
@@ -565,7 +565,7 @@ impl Decoder {
                     return;
                 }
                 // Not a list's call: the records read before it are not a list's either. Only an
-                // Execute's are used (the slots boxon-gpu-vk brought its host heaps up to date with).
+                // Execute's are used (the slots xuma-gpu-vk brought its host heaps up to date with).
                 self.pending_targets.clear();
                 if entry == Entry::Execute as u16 {
                     let lists = match decode::decode_call(entry, this, args) {
@@ -618,7 +618,7 @@ impl Decoder {
                 self.closed.insert(this, Arc::new(ClosedList::build(v, &mut self.seen_slots)));
             }
             // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
-            // which boxon-gpu-vk runs itself, with its flags.)
+            // which xuma-gpu-vk runs itself, with its flags.)
             Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => self.give_back(rec),
             _ => match self.open.get_mut(&this) {
                 Some(v) => v.push(rec),

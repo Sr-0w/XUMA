@@ -130,7 +130,7 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
     hangs.
 * The reader timeline (umem `set_reader_timeline`/`submit_wait`), map-order, the derived registry
   (C8) and umem's retirements (`inflight`, `texpath`, budget) are kept as they are.
-* Title side (`boxon-gpu-vk`): under `XUMA_RENDER=1`, no slot reads (per draw or loose) and no
+* Title side (`xuma-gpu-vk`): under `XUMA_RENDER=1`, no slot reads (per draw or loose) and no
   heap sync. That work existed only for the old renderer's mirror. The title-side layer itself is
   to be rewritten as `xuma-gpu` after the first images.
 

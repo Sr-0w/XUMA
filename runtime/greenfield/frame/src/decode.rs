@@ -2,7 +2,7 @@
 //!
 //! Argument layouts are ported from the user's own capture branch
 //! (`<capture checkout>`, `capture/step1-probes`,
-//! `crates/boxon-gpu-vk/src/record.rs`, `call()` and `create()`): the order
+//! `crates/xuma-gpu-vk/src/record.rs`, `call()` and `create()`): the order
 //! the replayer reads them in is the order the recorder wrote them. Object
 //! pointers are the recorded object ids (`u64`, 0 = null); pointers to
 //! structures are decoded to console-shaped Rust values where the layout is
@@ -113,7 +113,7 @@ pub enum Call<'a> {
     },
     FenceSignal { value: u64 },
     UnregisterPagePool { handle: u64 },
-    /// Live only: the view table's changes as boxon-gpu-vk makes them, under its lock
+    /// Live only: the view table's changes as xuma-gpu-vk makes them, under its lock
     /// (`descriptor.rs` `Views`). A new or reused entry: its number, generation and view
     /// (`views.bin` encoding of one view, [`crate::views::view_from_bytes`]).
     ViewEntry { i: u32, generation: u32, view: Option<&'a [u8]> },
@@ -121,14 +121,14 @@ pub enum Call<'a> {
     ViewShape { number: u32, shape: Option<&'a [u8]> },
     /// An entry freed with its resource: its new generation.
     ViewForget { i: u32, generation: u32 },
-    /// Live: boxon-gpu-vk's builder decision for a pipeline (`pipeline::of_builder`).
-    /// boxon-gpu-vk's decisions at a pipeline's creation (`pipeline.rs` `hand_out`): a stage of the
+    /// Live: xuma-gpu-vk's builder decision for a pipeline (`pipeline::of_builder`).
+    /// xuma-gpu-vk's decisions at a pipeline's creation (`pipeline.rs` `hand_out`): a stage of the
     /// structure builder; its programs can store by address; the root parameters they read as root
     /// UAVs (a bit per slot). Records from before the last two read as (builder, builder, 0).
     PipelineBuilder { pipeline: u64, builder: bool },
     /// A view of placed memory a record names: the record's two words after its tag.
     ViewPlaced { w0: u32, w1: u32 },
-    /// Pass E (`BOXON_HW_RT=1`): the title's structure builds as boxon-gpu-vk `hwrt.rs` records
+    /// Pass E (`BOXON_HW_RT=1`): the title's structure builds as xuma-gpu-vk `hwrt.rs` records
     /// them, the record's bytes ([`crate::hwrt::parse_builds`]).
     HwRtBuild(&'a [u8]),
     /// Pass E: a structure copy (compaction, clone): console dest and source, the D3D12 mode.
@@ -533,7 +533,7 @@ pub fn decode_create<'a>(
 mod pipeline_builder_tests {
     use super::*;
 
-    /// boxon-gpu-vk `pipeline.rs` `hand_out` writes pipeline (u64), flags (u32: bit 0 a builder stage).
+    /// xuma-gpu-vk `pipeline.rs` `hand_out` writes pipeline (u64), flags (u32: bit 0 a builder stage).
     #[test]
     fn reads_the_builder_flag() {
         let mut a = 0x5b09_d440u64.to_le_bytes().to_vec();

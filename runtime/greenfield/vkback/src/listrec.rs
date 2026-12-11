@@ -5,7 +5,7 @@
 //! and the cross-list state stay with the backend. Today it is one field of `VulkanBackend`, reset at
 //! every `begin_list`, with the same semantics as the separate fields it replaces.
 //!
-//! Reference (rule 9): boxon-gpu-vk `State::reset` (draw.rs:960, `*self = State::default(); self.pipeline
+//! Reference (rule 9): xuma-gpu-vk `State::reset` (draw.rs:960, `*self = State::default(); self.pipeline
 //! = pipeline`) and D3D12's `ID3D12GraphicsCommandList::Reset`: no heaps, roots, buffers or targets,
 //! the default viewports, topology, stencil reference and blend factor, and the list's initial pipeline.
 
@@ -13,7 +13,7 @@ use crate::fx::{FxNew, HashMap};
 use crate::pipestate;
 use frame::backend::{Stage, TargetRef};
 
-/// The topology a list starts with: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST (4). boxon-gpu-vk's default
+/// The topology a list starts with: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST (4). xuma-gpu-vk's default
 /// state has the same.
 pub const DEFAULT_TOPOLOGY: u32 = 4;
 

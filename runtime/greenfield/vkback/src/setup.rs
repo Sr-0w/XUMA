@@ -15,7 +15,7 @@ impl VulkanBackend {
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, st.buf, 0, vk::WHOLE_SIZE, 0) })?;
         // Pass E: the heap RTAS buffer and its descriptor at set 0 binding 7 (written once; entries in
         // command order by hwrt.rs). Entry 0 is the empty top level once hardware RT makes it.
-        let tb = self.d.buffer(umem::budget::Account::RtStructure, u64::from(boxon_vkshader::emit::TLAS_TABLE_ENTRIES) * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
+        let tb = self.d.buffer(umem::budget::Account::RtStructure, u64::from(xuma_vkshader::emit::TLAS_TABLE_ENTRIES) * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, false)?;
         self.one_shot_timed(|cb| unsafe { self.vk.cmd_fill_buffer(cb, tb.buf, 0, vk::WHOLE_SIZE, 0) })?;
         let blob = self.buf_blob(4, tb.addr, tb.size, vk::Format::UNDEFINED);
         let off = unsafe { self.dbx.get_descriptor_set_layout_binding_offset(self.set_layouts[0], crate::layout::SET0_RTAS) };

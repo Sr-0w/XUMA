@@ -3,7 +3,7 @@
 //!
 //! Format definitions are copied from the user's own capture branch
 //! (`<capture checkout>`, `capture/step1-probes`):
-//! - `event`: `crates/boxon-gpu-vk/src/record.rs` (kinds, entries, framing,
+//! - `event`: `crates/xuma-gpu-vk/src/record.rs` (kinds, entries, framing,
 //!   `each_event`),
 //! - `memfile`: `snapshot.rs` (`memory.bin`, `VICMEM01/02`),
 //! - `regions`: `probe.rs` (`regions.txt`),

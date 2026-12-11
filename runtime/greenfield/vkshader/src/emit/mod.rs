@@ -160,7 +160,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
 /// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`boxon-gpu-vk`'s does).
+/// translation, so the shader cache must key on it (`xuma-gpu-vk`'s does).
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -287,7 +287,7 @@ pub fn early_depth_counts() -> [u64; 3] {
 ///   whether a barrier is what stops the card: with it no run can stand in
 ///   a barrier.
 ///
-/// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
+/// Part of the translation: the shader cache keys on it (`xuma-gpu-vk`'s
 /// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -424,7 +424,7 @@ pub fn builder_bounds() -> bool {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
 ///
-/// Part of the translation: the shader cache keys on it (`boxon-gpu-vk`'s
+/// Part of the translation: the shader cache keys on it (`xuma-gpu-vk`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -869,7 +869,7 @@ thread_local! {
 /// Runs `f` (a translation) with the wave-wide form of a wave64 compute
 /// program on a host of 32-lane waves allowed, as `BOXON_WAVE_WIDE=1`
 /// allows it for all, for one program chosen by its hash
-/// (`boxon-gpu-vk`'s `BOXON_WAVE_WIDE_ONLY`). The form is still tried only
+/// (`xuma-gpu-vk`'s `BOXON_WAVE_WIDE_ONLY`). The form is still tried only
 /// after the exact ones. (After upstream PR #823: volumetrics, particle visibility,
 /// and reflection tiling passes come out of it with 32-lane waves.)
 pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -974,7 +974,7 @@ fn emit_inner(
                     };
                     kept_per_lane = Some(reason);
                     eprintln!(
-                        "boxon-vkshader: SCALAR-SPLITS not taken wave-wide ({} branches, blocks {splits:?}): {}; \
+                        "xuma-vkshader: SCALAR-SPLITS not taken wave-wide ({} branches, blocks {splits:?}): {}; \
                          the per-lane form gives lanes that skipped them their old scalars and loses lane writes",
                         splits.len(),
                         match &other {

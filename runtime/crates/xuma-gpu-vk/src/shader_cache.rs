@@ -1,6 +1,6 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content, by the translator's
-//! version ([`boxon_vkshader::TRANSLATOR_VERSION`]) and by its settings.
+//! version ([`xuma_vkshader::TRANSLATOR_VERSION`]) and by its settings.
 //! A rebuild that leaves the version keeps every translation: the store
 //! grows by the shaders a change made translate, not by a whole new set
 //! each build (16 GB of sets of earlier builds had piled up when the key
@@ -27,9 +27,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 2;
 
 use boxon_pipeline::{Cache, Converter};
-use boxon_vkshader::emit::{HostShader, StaticSampler, UserData};
-use boxon_vkshader::resource::RootIndexedView;
-use boxon_vkshader::{HwStage, RootType};
+use xuma_vkshader::emit::{HostShader, StaticSampler, UserData};
+use xuma_vkshader::resource::RootIndexedView;
+use xuma_vkshader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -88,8 +88,8 @@ fn build() -> [u8; 32] {
     crate::pipeline::translator_settings();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
-        let limit = boxon_vkshader::emit::loop_limit();
-        if limit != boxon_vkshader::emit::DEFAULT_LOOP_LIMIT {
+        let limit = xuma_vkshader::emit::loop_limit();
+        if limit != xuma_vkshader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
                 limit,
                 "BOXON_SHADER_LOOP_LIMIT: translated loops stop sooner"
@@ -98,12 +98,12 @@ fn build() -> [u8; 32] {
         let mut bytes = if keyed_by_source() {
             SOURCE.as_bytes().to_vec()
         } else {
-            format!("version {}", boxon_vkshader::TRANSLATOR_VERSION).into_bytes()
+            format!("version {}", xuma_vkshader::TRANSLATOR_VERSION).into_bytes()
         };
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
-        bytes.push(boxon_vkshader::emit::group_sync());
+        bytes.push(xuma_vkshader::emit::group_sync());
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `BOXON_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -125,7 +125,7 @@ fn build() -> [u8; 32] {
             "BOXON_DIRECT_DESC",
             // Pass E, hardware ray tracing: traversal loops lifted to
             // `RayQuery` (`BOXON_HW_RT=1`), the lift diagnostic, and the
-            // software walk's forced miss (boxon-vkshader `emit::hw_rt`).
+            // software walk's forced miss (xuma-vkshader `emit::hw_rt`).
             "BOXON_HW_RT",
             "BOXON_HW_RT_LIFT",
             "BOXON_HW_RT_BUILDER",
@@ -139,12 +139,12 @@ fn build() -> [u8; 32] {
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&boxon_vkshader::emit::shader_opt().to_le_bytes());
+        bytes.extend_from_slice(&xuma_vkshader::emit::shader_opt().to_le_bytes());
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in boxon_vkshader::emit::host_settings() {
+    for value in xuma_vkshader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
@@ -157,7 +157,7 @@ fn build() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     crate::pipeline::translator_settings();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| xuma_vkshader::emit::translate(c).map_err(|e| e.to_string());
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -170,7 +170,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| boxon_vkshader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| xuma_vkshader::emit::translate(c).map_err(|e| e.to_string());
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
@@ -318,8 +318,8 @@ fn root_type(code: u32) -> RootType {
 /// With `BOXON_HW_RT=1`: the ray queries' record after the rest, none for
 /// a program without any (so the entries of every other one are as before).
 /// (Ported from the Victory D3D12 tree, after SandBar-developer/VIctory-SandBar.)
-fn has_ray_queries(q: &boxon_vkshader::emit::RayQueries) -> bool {
-    *q != boxon_vkshader::emit::RayQueries::default()
+fn has_ray_queries(q: &xuma_vkshader::emit::RayQueries) -> bool {
+    *q != xuma_vkshader::emit::RayQueries::default()
 }
 
 /// Little-endian words and length-prefixed lists, after the build of the
@@ -464,7 +464,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
-    let mut ray_queries = boxon_vkshader::emit::RayQueries::default();
+    let mut ray_queries = xuma_vkshader::emit::RayQueries::default();
     if !r.0.is_empty() {
         let n = r.word()? as usize;
         for _ in 0..n.min(64) {
@@ -496,7 +496,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             // (the D3D12 path's cache keeps no such note: vkback reads translate-dir's meta)
             kept_per_lane: None,
             // (the D3D12 path's cache keeps no stores mask either: may store anywhere)
-            stores: boxon_vkshader::emit::stores::UNKNOWN,
+            stores: xuma_vkshader::emit::stores::UNKNOWN,
             ray_queries,
         },
         made_by,
@@ -535,7 +535,7 @@ mod tests {
                 shift: 5,
             }],
             kept_per_lane: None,
-            stores: boxon_vkshader::emit::stores::UNKNOWN,
+            stores: xuma_vkshader::emit::stores::UNKNOWN,
             ray_queries: Default::default(),
         }
     }

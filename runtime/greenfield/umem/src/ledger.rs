@@ -172,7 +172,7 @@ pub fn stream_position() -> u64 {
     STREAM.get().map_or(0, |f| f())
 }
 
-/// The title's event stream position, as the GPU side counts it (boxon-gpu-vk registers it once):
+/// The title's event stream position, as the GPU side counts it (xuma-gpu-vk registers it once):
 /// stamped on every transition (M2, memory-interfaces.md 6).
 pub fn set_stream_source(f: fn() -> u64) {
     let _ = STREAM.set(f);

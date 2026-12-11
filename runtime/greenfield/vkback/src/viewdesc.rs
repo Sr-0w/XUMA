@@ -4,7 +4,7 @@
 //! `Unordered`/`Sampler`, the first ten words of a placed view, the six words of a target record).
 //! Word positions are not counted by hand: they come from `#[repr(C)]` mirrors of the D3D12 structs
 //! below (`offset_of!`), whose sizes are checked against the real ones at compile time. The D3D12
-//! path reads the same words as the real structs (boxon-gpu-vk `descriptor/host.rs`
+//! path reads the same words as the real structs (xuma-gpu-vk `descriptor/host.rs`
 //! `srv_desc`/`uav_desc`, `descriptor.rs` `RtvRecord::host_desc`).
 //!
 //! **Correction (2026-11-26):** vkback read the SRV union from word 3. It starts at word 4: the
@@ -225,10 +225,10 @@ pub fn range(srv: bool, d: &[u32; 10], mips: u32, layers: u32) -> Option<(vk::Im
     })
 }
 
-/// Whether a texture UAV of a depth-stencil texture names its stencil plane, as boxon-gpu-vk's
+/// Whether a texture UAV of a depth-stencil texture names its stencil plane, as xuma-gpu-vk's
 /// `twin_uav` (descriptor/host.rs:4123-4145) decides it: `PlaneSlice` 1 of a 2D or 2D-array view,
 /// or a stencil view format (DXGI 22, 47). The console's X16_TYPELESS_G8_UINT (120) is the stencil
-/// view of its 16-bit depth-stencil formats ([`components`] reads it so too); boxon-gpu-vk's list
+/// view of its 16-bit depth-stencil formats ([`components`] reads it so too); xuma-gpu-vk's list
 /// leaves it out because it swaps console formats for PC ones before (`pc_format`).
 pub fn uav_stencil(d: &[u32; 10]) -> bool {
     let u = UAV_UNION;
@@ -248,7 +248,7 @@ pub fn dsv_read_only(d: &[u32; 6]) -> (bool, bool) {
 }
 
 /// Whether a render target record without a texture still takes its attachment slot: a typed null
-/// view (format and dimension given), as the D3D12 path's (boxon-gpu-vk draw.rs:1072-1085), so the
+/// view (format and dimension given), as the D3D12 path's (xuma-gpu-vk draw.rs:1072-1085), so the
 /// next live target does not move into it and the pixel shader's outputs reach the targets they name.
 /// An undescribed one is left out, as there.
 pub fn null_target_keeps_slot(desc: Option<[u32; 6]>) -> bool {
@@ -326,7 +326,7 @@ pub fn border_color(q: &crate::shader::SamplerDesc, custom: bool) -> (ash::vk::B
     }
 }
 
-/// A sampler description made valid for vkCreateSampler: LOD bounds as boxon-gpu-vk's
+/// A sampler description made valid for vkCreateSampler: LOD bounds as xuma-gpu-vk's
 /// `sampler::finite_lod` (NaN -> 0 for the minimum, -> the minimum for the maximum, infinities clamped,
 /// the maximum at least the minimum; VUID-VkSamplerCreateInfo-maxLod-01973), the bias NaN -> 0 and
 /// within the device's `max_bias` (VUID-VkSamplerCreateInfo-mipLodBias-01069; D3D12's own range is
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn a_structure_views_location_is_the_unions_first_quadword() {
         // D3D12_SHADER_RESOURCE_VIEW_DESC { Format 0, ViewDimension 11, Shader4ComponentMapping 0x1688, pad,
-        // RaytracingAccelerationStructure.Location }: words 4 and 5 (boxon-gpu-vk `view_address`,
+        // RaytracingAccelerationStructure.Location }: words 4 and 5 (xuma-gpu-vk `view_address`,
         // 9a9091d1, reads the same two).
         assert_eq!(structure(&[0, SRV_STRUCTURE, 0x1688, 0, 0x605a_9300, 0xd, 0, 0, 0, 0]), 0xd_605a_9300);
         assert_eq!(structure(&[0, SRV_STRUCTURE, 0x1688, 0, 0x5f60_f700, 0xd, 0, 0, 0, 0]), 0xd_5f60_f700);

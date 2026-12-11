@@ -17,7 +17,7 @@
 //! Without it (before 2026-11-29) `SV_Target1` went to an attachment that does not exist and the
 //! SRC1 factor read whatever the colour export held: the jar's first glass draw wrote up to 321 into
 //! the HDR target (shore-jar, learnings shore-jar.md). The rest of the glass speckles (65504, NaN)
-//! came from the shader's own output: discarded lanes missing from its quad average (boxon-vkshader
+//! came from the shader's own output: discarded lanes missing from its quad average (xuma-vkshader
 //! `wqm_kill_branch`, learnings jar.md).
 
 use frame::gfx::RtBlend;

@@ -19,7 +19,7 @@ static LIVE_FRAME_US_RVA: AtomicUsize = AtomicUsize::new(0);
 static SITES_PATCHED: AtomicBool = AtomicBool::new(false);
 
 /// The switch: interval in milliseconds our frame clock ticks at
-/// (`boxon-gpu`/`boxon-gpu-vk`), 0 for no wait at all. Falls back to
+/// (`boxon-gpu`/`xuma-gpu-vk`), 0 for no wait at all. Falls back to
 /// `overlay.conf` `fps_limit` if the env switch is unset.
 pub fn asked_interval_ms() -> Option<f64> {
     if let Ok(spec) = boxon_core::env::var_result("BOXON_FRAME_INTERVAL_MS") {

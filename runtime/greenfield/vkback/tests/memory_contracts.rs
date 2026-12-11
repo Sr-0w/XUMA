@@ -570,7 +570,7 @@ impl Rig {
     }
 
     /// A thread of the title is about to store into the 64 KiB block of `addr` and waits: what the
-    /// PE side's pre-write entry does (boxon-gpu-vk watch/prewrite.rs). It asks the ledger's marks
+    /// PE side's pre-write entry does (xuma-gpu-vk watch/prewrite.rs). It asks the ledger's marks
     /// which pages of the block owe a synchronisation (`umem::pagesync::owed`: the mark is the
     /// page's, whatever address the store goes through); for those the `SYNC` event as the live
     /// loop handles it (`live.rs` -> `sync_cpu_access`), then the wait for the submission that
@@ -1575,7 +1575,7 @@ fn a_copy_destination_keeps_receiving_writes_and_remaps() {
 /// Audit P1-3 (C8.1, C8.7) at the renderer: the title maps a second view of the page of a
 /// GPU-written copy, and unmaps it. Neither is a write. The copy, ahead of its title memory, keeps
 /// the GPU's bytes and no content report reaches it. (The hooks that sent every map and unmap as
-/// an exact write, boxon-gpu-vk `title_memory_remapped` / `title_memory_unmapping`, no longer
+/// an exact write, xuma-gpu-vk `title_memory_remapped` / `title_memory_unmapping`, no longer
 /// report anything: the registry learns identity from the ledger's transitions alone, which is
 /// what this test drives.)
 #[test]
@@ -2717,7 +2717,7 @@ trait PresentGate: Sync {
     fn completed(&self, frame: u64);
 }
 
-/// Today's behaviour (boxon-gpu-vk `queue.rs::present`: records the call and returns; vkback's
+/// Today's behaviour (xuma-gpu-vk `queue.rs::present`: records the call and returns; vkback's
 /// live `lag_limit` is `u64::MAX` in the game, vkback-bridge `lib.rs:529`).
 struct ReturnsAtOnce;
 impl PresentGate for ReturnsAtOnce {
@@ -2779,12 +2779,12 @@ fn largest_lag(gate: &dyn PresentGate, frames: u64, frame_time: std::time::Durat
 /// (memory-ledger.md section 1); 2 is used here.
 /// The reference gate passes, which checks the test itself. The real `Present` cannot be called
 /// from a test: it is an `extern "system"` method of the title's queue object that records an
-/// event into the live recorder's global state (boxon-gpu-vk `queue.rs::present`,
+/// event into the live recorder's global state (xuma-gpu-vk `queue.rs::present`,
 /// `record::at_present`, `vklive::frame_presented`), and the renderer's progress is another
 /// process-wide state (`umem::gpu_done_frame`). The model of today's behaviour stands in for it
 /// and fails.
 #[test]
-#[ignore = "specification on a model of the Present of before M3 (returns at once); the real gate (boxon-gpu-vk queue.rs `present_gate`) is tested by boxon-gpu-vk `queue::tests::t13_present_returns_within_the_swap_depth` (docs/xuma/step5-tests.md)"]
+#[ignore = "specification on a model of the Present of before M3 (returns at once); the real gate (xuma-gpu-vk queue.rs `present_gate`) is tested by xuma-gpu-vk `queue::tests::t13_present_returns_within_the_swap_depth` (docs/xuma/step5-tests.md)"]
 fn t13_present_back_pressure() {
     const DEPTH: u64 = 2;
     let frame_time = std::time::Duration::from_millis(2);

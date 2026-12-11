@@ -1359,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark: cargo test --release -p boxon-vkshader bitcode -- --ignored --nocapture"]
+    #[ignore = "benchmark: cargo test --release -p xuma-vkshader bitcode -- --ignored --nocapture"]
     fn bench_write() {
         for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
             let m = synthetic(regs, stages, read);

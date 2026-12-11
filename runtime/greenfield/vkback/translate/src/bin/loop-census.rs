@@ -7,7 +7,7 @@
 //! translate-dir's bytes (part of the shader cache's key) stay as they are.
 use std::{fs, path::PathBuf};
 
-use boxon_vkshader::emit;
+use xuma_vkshader::emit;
 use rayon::prelude::*;
 
 fn main() {

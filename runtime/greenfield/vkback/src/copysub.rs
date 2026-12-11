@@ -40,7 +40,7 @@ pub(crate) fn plane_texel_bytes(f: vk::Format, aspect: vk::ImageAspectFlags) -> 
 }
 
 /// The region a ResolveSubresource covers: the mip's extent of both, the smaller where they differ
-/// (boxon-gpu-vk list.rs:1331-1352: "the console clips a larger source to the destination", by
+/// (xuma-gpu-vk list.rs:1331-1352: "the console clips a larger source to the destination", by
 /// ResolveSubresourceRegion). vkback resolved the source's whole size into any destination.
 pub(crate) fn resolve_extent(src: (u32, u32), dst: (u32, u32), src_mip: u32, dst_mip: u32) -> vk::Extent3D {
     let at = |v: u32, m: u32| (v >> m).max(1);

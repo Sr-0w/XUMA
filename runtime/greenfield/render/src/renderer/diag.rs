@@ -7,7 +7,42 @@ use vicrec::Entry;
 
 use super::Renderer;
 
+/// Set by the first-violation hook: the next Present captures.
+static VIOLATION_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Renderer {
+    /// At each Present: the control channel's commands, a capture after the first violation,
+    /// the Present in the history. Installs the panic hook and the violation hook once.
+    pub(super) fn debug_at_present(&mut self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            xuma_debug::install_panic_hook();
+            xuma_debug::on_first_violation(|_| VIOLATION_CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed));
+        });
+        if xuma_debug::on(xuma_debug::Cat::Present) {
+            xuma_debug::record(xuma_debug::Cat::Present, "present", self.presents, self.serial, self.counts.executes);
+        }
+        let mut ask = VIOLATION_CAPTURE.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = self.control.as_mut() {
+            for cmd in c.poll() {
+                match cmd {
+                    xuma_debug::control::Command::Capture(_) => ask = true,
+                    xuma_debug::control::Command::Ring => {
+                        if let Ok(p) = xuma_debug::dump_ring(c.dir(), "asked") {
+                            c.log(&format!("ring written to {}", p.display()));
+                        }
+                    }
+                    xuma_debug::control::Command::Other(line) => c.log(&format!("{line}: not a renderer command yet")),
+                }
+            }
+        }
+        if ask {
+            if let Some(d) = self.dumper.as_mut() {
+                d.ask();
+            }
+        }
+    }
+
     /// With dumps: the fingerprint of texture `id`'s title memory as it is filled.
     pub(super) fn print_fill(&mut self, id: u64) {
         if self.dumper.is_none() {
@@ -128,4 +163,38 @@ impl Renderer {
                 d.textures = texs;
             }
     }
+
+    /// One line of what was done and left out.
+    pub fn report(&self) -> String {
+        let mut top: Vec<(u16, u64)> = self.pending_by.iter().map(|(&e, &n)| (e, n)).collect();
+        top.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let top: Vec<String> = top.iter().take(8).map(|(e, n)| format!("{:?} {n}", Entry::from_u16(*e).map_or_else(|| format!("#{e}"), |x| format!("{x:?}")))).collect();
+        let ignored = self.ignored();
+        let total: u64 = ignored.iter().map(|x| x.1).sum();
+        let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
+        format!(
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | placed views {:?} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
+            self.report_counts(),
+            top.join(", "),
+            self.first_pipeline_error.as_deref().unwrap_or("none"),
+            self.first_indirect_error.as_deref().unwrap_or("none"),
+            self.fills.unfilled().iter().map(|(w, n, first)| format!("{w}: {n} (first {first})")).collect::<Vec<_>>().join("; "),
+            self.waits.local,
+            self.waits.earlier_gpu,
+            self.waits.memory,
+            self.waits.held,
+            self.waits.unreadable,
+            self.waits.given_up,
+            self.waits.queues_given_up,
+            self.held.iter().map(|(_, v, _)| v.len()).sum::<usize>(),
+            self.targets_missing.iter().map(|(w, (n, f))| format!("{w}: {n} (first {f})")).collect::<Vec<_>>().join("; "),
+            self.target_fail_first.as_deref().unwrap_or(""),
+            self.placed.stats,
+            self.fills.xor_filled().join("; "),
+            if total > 0 { ": " } else { " (every operation run)" },
+            list.join(", "),
+            self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
+        )
+    }
+
 }

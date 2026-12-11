@@ -456,7 +456,7 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
 }
 
 /// Pass E, the store's containers (never in the repository):
-/// `BOXON_RT_CONTAINERS=<dir of compute-*.bin> cargo test -p boxon-vkshader --release rayquery_tests::the_store -- --ignored --nocapture`.
+/// `BOXON_RT_CONTAINERS=<dir of compute-*.bin> cargo test -p xuma-vkshader --release rayquery_tests::the_store -- --ignored --nocapture`.
 /// Every program translates with hardware ray tracing (no panic: a lifted form the lowering
 /// cannot write is refused, never written), and none is refused for a lane mask its walk left at
 /// the exit that the lift gives (EXEC as it came in, a mask the walk does not change, a register

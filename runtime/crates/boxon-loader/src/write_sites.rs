@@ -8,7 +8,7 @@
 //! Here the instruction becomes a jump to a stub that reads the byte, preserves the instruction's
 //! flags, and executes the store only if the byte would change.
 //!
-//! The sites are discovered dynamically by `boxon-gpu-vk` (`titlewrite`) while the target binary
+//! The sites are discovered dynamically by `xuma-gpu-vk` (`titlewrite`) while the target binary
 //! runs, by their faults, and written into that file, one line each: the image file's name and the
 //! hexadecimal offset in it. Nothing of the target's code is kept in the Boxon Custom Software
 //! Runtime. Anything that does not match a supported instruction form is left alone.

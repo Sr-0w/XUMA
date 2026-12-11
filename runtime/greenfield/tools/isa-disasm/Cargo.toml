@@ -8,6 +8,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-boxon-vkshader = { path = "../../vkshader" }
+xuma-vkshader = { path = "../../vkshader" }
 
 [workspace]

@@ -3,7 +3,7 @@
 //!
 //! boxon-hle serves the title's `XboxBvhBuilder.dll` (`vk_hle/xboxbvh.rs`); each build,
 //! rehydration and copy arrives here in the title's list order as `Call::HwRtBuild` /
-//! `Call::HwRtCopy` (boxon-gpu-vk `hwrt.rs` records, `frame::hwrt` parses). Each console
+//! `Call::HwRtCopy` (xuma-gpu-vk `hwrt.rs` records, `frame::hwrt` parses). Each console
 //! structure, by its destination address, gets a host structure: its identity is the console
 //! address, the host structure is derived data (counted in [`HwRt::line`]). The traversal loops
 //! the translator lifted to `RayQuery` read the host top level through a root address
@@ -356,7 +356,7 @@ impl HwRt {
         let heaps = [BufHeap::new(umem::budget::Account::RtScratch, lease_use, false, rt_block()), BufHeap::new(umem::budget::Account::RtScratch, lease_use, true, 64 << 20)];
         // Blocks of an arena piece's size at most (closure E2: the renderer gives them from the arena).
         let store = BufHeap::new(umem::budget::Account::RtStructure, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, false, rt_block()).provisioned();
-        let mut tlas_taken = vec![false; boxon_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
+        let mut tlas_taken = vec![false; xuma_vkshader::emit::TLAS_TABLE_ENTRIES as usize];
         tlas_taken[0] = true;
         let qpool = unsafe { d.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(COMPACT_QUERIES), None) }.map_err(|e| format!("compacted-size query pool: {e}"))?;
         let data_access = d.keep.as_ref().is_some_and(|m| m.has_position_fetch());
@@ -575,7 +575,7 @@ impl HwRt {
     /// The table entry of the console top level at `console` (vkshader `tlas_hash`, the same probes
     /// as the lifted query's), taken if new; `None` when its probes are all taken by others.
     fn tlas_entry(&mut self, console: u64) -> Option<u32> {
-        use boxon_vkshader::emit::{TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash};
+        use xuma_vkshader::emit::{TLAS_PROBES, TLAS_TABLE_ENTRIES, tlas_hash};
         if let Some(&e) = self.tlas_entries.get(&console) {
             return Some(e);
         }
@@ -1369,7 +1369,7 @@ impl VulkanBackend {
         if writes.is_empty() {
             return;
         }
-        let keys = u64::from(boxon_vkshader::emit::TLAS_KEYS);
+        let keys = u64::from(xuma_vkshader::emit::TLAS_KEYS);
         for (e, console, addr) in writes {
             let at = u64::from(e) * 8;
             unsafe {

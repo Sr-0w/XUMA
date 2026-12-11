@@ -2,7 +2,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 // Copies one ExecuteIndirect record of the title's argument memory to a scratch slot, clamped as
-// boxon-gpu-vk's indirect.rs does (garbage in slots the title has not filled must not hang the GPU):
+// xuma-gpu-vk's indirect.rs does (garbage in slots the title has not filled must not hang the GPU):
 // - a count buffer (`cnt`, 0: none) whose count is 0 makes the record empty;
 // - draws: MOST_DRAW (2^23) vertices or indices an instance or more run empty, instances capped
 //   so the record stays under 2^26;

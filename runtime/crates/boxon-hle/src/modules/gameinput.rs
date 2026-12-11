@@ -438,7 +438,7 @@ impl Hub {
         if !SENT_STORAGE.load(Ordering::Relaxed) {
             let storage = crate::runtime::title().storage;
             if !storage.as_os_str().is_empty()
-                && boxon_gpu_vk::overlay_storage(&storage.to_string_lossy())
+                && xuma_gpu_vk::overlay_storage(&storage.to_string_lossy())
             {
                 SENT_STORAGE.store(true, Ordering::Relaxed);
             }
@@ -452,13 +452,13 @@ impl Hub {
         let new = held & !HOTKEYS_HELD.swap(held, Ordering::Relaxed);
         for i in 0..12u8 {
             if new & (1 << i) != 0 {
-                boxon_gpu_vk::hotkey(0x70 + i);
+                xuma_gpu_vk::hotkey(0x70 + i);
             }
         }
         let was_open = boxon_core::live_config::is_overlay_open();
         let actions = lock(&TRACKER).step(&pads, &keys, was_open);
         for act in actions {
-            boxon_gpu_vk::overlay_nav(act);
+            xuma_gpu_vk::overlay_nav(act);
         }
         if was_open || boxon_core::live_config::is_overlay_open() {
             mask_inputs_for_overlay(&mut pads, &mut keys);

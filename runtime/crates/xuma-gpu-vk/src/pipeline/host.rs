@@ -1,7 +1,7 @@
 //! Host pipelines for title pipelines (decision 0007, step 3): the
 //! title's graphics state with the translated shaders, under a root
 //! signature of our own that the translated shaders' bindings define
-//! (`boxon_vkshader::emit`): per stage one block of root constants for the
+//! (`xuma_vkshader::emit`): per stage one block of root constants for the
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
@@ -326,7 +326,7 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     pub(crate) inputs: Vec<Input>,
     /// Has the geometry stage that completes the console's rectangles
-    /// (`boxon_vkshader::emit::rect_list_gs`): its rectangle draws go out
+    /// (`xuma_vkshader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports.
@@ -389,7 +389,7 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|s| s.translated());
             let vs = &stages[0].translated()?.host.dxil;
-            match boxon_vkshader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match xuma_vkshader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(_) => rects = true,
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }

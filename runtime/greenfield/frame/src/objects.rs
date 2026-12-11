@@ -279,10 +279,10 @@ impl ObjectTable {
 }
 
 /// The start of a descriptor heap placed in title memory, from its recorded description (16
-/// bytes, then the placement slot: address u64, size u64). As boxon-gpu-vk's `create_heap`
+/// bytes, then the placement slot: address u64, size u64). As xuma-gpu-vk's `create_heap`
 /// decides it: a placement only when the address is not 0 and the size is the heap's
 /// (stride times count); otherwise the slot is whatever followed a plain description, and
-/// the heap is boxon-gpu-vk's own memory (its address is among the creation's addresses).
+/// the heap is xuma-gpu-vk's own memory (its address is among the creation's addresses).
 pub fn placed_heap_start(d: &[u8]) -> Option<u64> {
     if d.len() < 32 {
         return None;

@@ -11,7 +11,7 @@ frame = { path = "../frame" }
 # The event stream's format (event kinds, entries).
 vicrec = { path = "../vicrec" }
 # The translator's conventions (heap layout, tables), imported, never copied.
-vkshader = { package = "boxon-vkshader", path = "../vkshader" }
+vkshader = { package = "xuma-vkshader", path = "../vkshader" }
 # The one memory authority: the device, the budget, the title window.
 umem = { path = "../umem" }
 ash = "=0.38.0"
@@ -22,6 +22,8 @@ blake3 = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 # Frame dumps (debug, dump.rs).
 png = "0.18"
+# Diagnostics infrastructure (docs/xuma/xuma-debug.md).
+xuma-debug = { path = "../debug" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_UI_WindowsAndMessaging"] }

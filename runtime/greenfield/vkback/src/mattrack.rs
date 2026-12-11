@@ -17,7 +17,7 @@
 //! ledger is asked once per page and present (`pages`, cleared at each present).
 //!
 //! **Bound textures.** The PE side sends, with each draw, the descriptor slots its shaders read
-//! through tables (boxon-gpu-vk `draw::State::reads`: each used table entry), and leaves out a slot
+//! through tables (xuma-gpu-vk `draw::State::reads`: each used table entry), and leaves out a slot
 //! it already sent in the same list with the same words. The tracker learns, per pipeline, where in
 //! its root tables those reads fall (`Footprint`: table root slot and byte offset) from the reads it
 //! does get, and names at every draw the slots at those offsets of the tables bound now, with the

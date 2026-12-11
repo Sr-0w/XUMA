@@ -217,7 +217,7 @@ Of the 200, 190 changed: 177 with fewer instructions, 13 with more; VGPRs fewer 
 * Both changes are exact on the console's semantics within the translation's existing
   assumption (a console SGPR is the same in every lane of the host wave). `TABLE_SLOTS` differs
   from the old clamp only for a table within its offset of 4 GiB (garbage on any side).
-* Level 1 (`cargo test -p boxon-vkshader`, D3D12 and Vulkan test hosts): all pass, with two new
+* Level 1 (`cargo test -p xuma-vkshader`, D3D12 and Vulkan test hosts): all pass, with two new
   tests: `v_readlane_b32_of_a_computed_lane_reads_that_lane` (SGPR lanes, wrap past the wave,
   with and without `UNIFORM_READS`) and `a_tables_views_are_its_own_or_null_past_the_heap` (a
   table inside the heap reads its view; tables past the null run's first slot and far past the

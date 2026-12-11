@@ -953,7 +953,7 @@ impl Live {
     fn slot_read_miss(&mut self, r: &SlotRead, fast_idx: Option<u32>, seq: u64) {
         // A slot nulled because its placed texture was superseded, read with the words it had
         // then: left null at the index slots, written again when a list reads it (a draw's
-        // table), as boxon-gpu-vk makes such a record's texture only at its first use
+        // table), as xuma-gpu-vk makes such a record's texture only at its first use
         // (`VulkanBackend::supersede_placed`). Other words: an ordinary write.
         if !self.stale_words.is_empty() {
             if self.be.index_slots && self.stale_words.get(&r.addr) == Some(&r.words) {

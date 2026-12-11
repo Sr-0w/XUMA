@@ -47,7 +47,7 @@ fn main() {
     println!("cargo:rustc-env=BOXON_TRANSLATOR={}", hash.finalize().to_hex());
 }
 
-/// The `[[package]]` blocks of Cargo.lock in the dependency closure of `boxon-vkshader` (the
+/// The `[[package]]` blocks of Cargo.lock in the dependency closure of `xuma-vkshader` (the
 /// translator), sorted, line endings removed.
 fn translator_closure(lock: &str) -> Vec<String> {
     struct Pkg {
@@ -67,7 +67,7 @@ fn translator_closure(lock: &str) -> Vec<String> {
         pkgs.push(Pkg { name: field("name "), version: field("version "), deps, text });
     }
     let mut keep = vec![false; pkgs.len()];
-    let mut todo: Vec<String> = vec!["boxon-vkshader".into()];
+    let mut todo: Vec<String> = vec!["xuma-vkshader".into()];
     while let Some(want) = todo.pop() {
         // A dependency is "name" or "name version".
         let (name, version) = want.split_once(' ').map_or((want.as_str(), None), |(n, v)| (n, Some(v)));

@@ -20,22 +20,22 @@ pub mod modules;
 mod registry;
 pub mod runtime;
 
-pub use boxon_gpu_vk::console;
+pub use xuma_gpu_vk::console;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, exports_of, registry, set_wrapped, wrapped, wraps};
 
 /// Sets the active console profile.
 pub fn set_console(c: console::Console) {
-    boxon_gpu_vk::console::set(c);
+    xuma_gpu_vk::console::set(c);
 }
 
 /// Frames the title has begun.
 pub fn frames_begun() -> u64 {
-    boxon_gpu_vk::frames_begun()
+    xuma_gpu_vk::frames_begun()
 }
 
 #[cfg(windows)]
-pub use boxon_gpu_vk::port_descriptors;
+pub use xuma_gpu_vk::port_descriptors;
 
 use boxon_loader::{ImportResolver, Provenance, Resolution};
 use boxon_pe::ImportSymbol;

@@ -137,7 +137,7 @@ pub enum Prot { None, Read, ReadWrite }
 
 /// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`: one sparse window (the title
 /// window, window 0) holds them all at device address `bias + title address`, which shaders reach
-/// through views of it (`boxon_vkshader::emit::TITLE_ADDRESS_BITS`; vkback's tests check that the two
+/// through views of it (`xuma_vkshader::emit::TITLE_ADDRESS_BITS`; vkback's tests check that the two
 /// agree). A window is that big: `WIN_SHIFT`.
 pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// The device address umem asks for title address 0 (capture replay): every title mapping is bound into

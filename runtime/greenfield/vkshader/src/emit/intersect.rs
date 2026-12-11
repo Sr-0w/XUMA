@@ -85,7 +85,7 @@ pub(in crate::emit) fn bvh_miss() -> bool {
     // never written, and a loop left unlifted would read memory nobody filled
     // (garbage nodes, a walk that may not end: a device removal), so it misses,
     // whatever `BOXON_BVH_MISS` says; such a translation is a rule-32 error
-    // where it is loaded (vkback `shader::parse`, boxon-gpu-vk `hwrt`).
+    // where it is loaded (vkback `shader::parse`, xuma-gpu-vk `hwrt`).
     if crate::emit::hw_rt() {
         if !hw_rt_builder() {
             return true;
@@ -101,7 +101,7 @@ pub(in crate::emit) fn bvh_miss() -> bool {
 }
 
 /// `BOXON_HW_RT_BUILDER=1` (with `BOXON_HW_RT=1`, a diagnostic for A/B comparisons): the
-/// title's structure builder runs beside the host's (boxon-gpu-vk `hwrt::builder_forwarding`),
+/// title's structure builder runs beside the host's (xuma-gpu-vk `hwrt::builder_forwarding`),
 /// so a loop left on the software walk walks real structures. Unset (the default), it never
 /// runs, and such loops miss every node. Part of the translation.
 pub(in crate::emit) fn hw_rt_builder() -> bool {

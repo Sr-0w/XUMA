@@ -191,6 +191,8 @@ pub struct Renderer {
     dumper: Option<crate::dump::Dumper>,
     /// Views of placed memory: their textures and table entries (renderer/placed.rs).
     placed: placed::Placed,
+    /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
+    control: Option<xuma_debug::control::Control>,
     /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
     fill_prints: FxMap<u64, u64>,
     /// With dumps: GPU copies into each texture and its fills from title memory.
@@ -336,6 +338,7 @@ impl Renderer {
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
+            control: xuma_debug::control::Control::from_env(),
             fill_prints: FxMap::default(),
             copies_in: FxMap::default(),
             fill_counts: FxMap::default(),
@@ -574,6 +577,9 @@ impl Renderer {
                 }
             }
             let Some(&id) = self.derived.get(&inv.id) else { continue };
+            if xuma_debug::on(xuma_debug::Cat::Mem) {
+                xuma_debug::record(xuma_debug::Cat::Mem, "copy invalidated", id, inv.cause as u64, self.position);
+            }
             if inv.cause == umem::derived::Cause::Mapping {
                 umem::derived::unregister(inv.id);
                 self.derived.remove(&inv.id);
@@ -1017,6 +1023,9 @@ impl Renderer {
                 }
                 self.refill.retain(|&r| r != id);
                 self.print_fill(id);
+                if xuma_debug::on(xuma_debug::Cat::Fill) {
+                    xuma_debug::record(xuma_debug::Cat::Fill, "fill", id, value, 0);
+                }
             }
         }
         // Copies whose title memory changed since they were filled.
@@ -1026,6 +1035,9 @@ impl Renderer {
                 self.fills.fill(&self.g, &mut setup, i, value);
             }
             self.print_fill(id);
+            if xuma_debug::on(xuma_debug::Cat::Fill) {
+                xuma_debug::record(xuma_debug::Cat::Fill, "refill", id, value, 0);
+            }
         }
         // The lists built and recorded on the workers (the front works too), in parallel.
         let refs: Vec<(u64, &crate::stream::ListRec, std::ops::Range<usize>)> = parts.to_vec();
@@ -1117,6 +1129,12 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore handle (it fails on a lost device).
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) };
         eprintln!("xuma-render: DEVICE LOST at {at}; completed {done:?}, submitted {}", self.serial);
+        xuma_debug::violation("device lost", &format!("at {at}; completed {done:?}, submitted {}", self.serial));
+        if let Some(d) = xuma_debug::dir() {
+            if let Ok(p) = xuma_debug::dump_ring(&d, "device-lost") {
+                eprintln!("xuma-render: diagnostics ring written to {}", p.display());
+            }
+        }
         eprintln!("xuma-render: {}", self.g.mem.fault_report());
         if self.crumbs.is_some() {
             // SAFETY: host-coherent words the GPU wrote; read as they are.
@@ -1195,6 +1213,7 @@ impl Renderer {
 
     /// The title's present: its first resource's image blitted to the window, after the frame.
     fn present(&mut self, resources: &[u64]) {
+        self.debug_at_present();
         if self.dumper.as_ref().is_some_and(|d| d.due()) {
             self.audit_textures();
             self.dump_pick_textures();
@@ -1205,14 +1224,23 @@ impl Renderer {
         };
         let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
         let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        if let Some(d) = self.dumper.as_mut() {
-            if d.due() {
-                let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0], title: 0, copies_in: 0, fills: 0 };
-                d.dump(&self.g, self.queue, self.pool, Some(shot));
-            } else {
-                d.frame.clear();
+        // A capture (xuma-debug): its copies go into this Present's command buffer; a worker
+        // finishes it once the GPU reached the Present's timeline value.
+        let capture_shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0], title: 0, copies_in: 0, fills: 0 };
+        let capturing = match self.dumper.as_mut() {
+            Some(d) if d.due() => {
+                if !d.has_worker() {
+                    d.start_worker(self.g.clone(), self.timeline);
+                }
+                true
             }
-        }
+            Some(d) => {
+                d.frame.clear();
+                false
+            }
+            None => false,
+        };
+        let mut pending = None;
         let value = self.serial + 1;
         self.g.mem.reader_reserve(value);
         // SAFETY: one command buffer recorded and submitted on this thread.
@@ -1220,6 +1248,9 @@ impl Renderer {
             let Ok(cbs) = self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) else { return };
             let cb = cbs[0];
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            if capturing {
+                pending = self.dumper.as_mut().map(|d| d.record(&self.g, cb, Some(capture_shot)));
+            }
             let probing = self.probe.is_some() && self.presents % 60 == 0;
             if let (true, Some(pb)) = (probing, self.probe.as_ref()) {
                 // Five 4x4 blocks: the centre and the four quarter points.
@@ -1280,6 +1311,9 @@ impl Renderer {
                 }
             }
         }
+        if let (Some(p), Some(d)) = (pending, self.dumper.as_mut()) {
+            d.submitted(&self.g, p, (self.serial == value).then_some(value));
+        }
         self.retire();
     }
 
@@ -1319,39 +1353,6 @@ impl Renderer {
         self.images.completed(&self.g, done);
         self.fills.completed(&self.g, done);
         self.views.sweep(done.saturating_sub(64), done);
-    }
-
-    /// One line of what was done and left out.
-    pub fn report(&self) -> String {
-        let mut top: Vec<(u16, u64)> = self.pending_by.iter().map(|(&e, &n)| (e, n)).collect();
-        top.sort_by_key(|x| std::cmp::Reverse(x.1));
-        let top: Vec<String> = top.iter().take(8).map(|(e, n)| format!("{:?} {n}", Entry::from_u16(*e).map_or_else(|| format!("#{e}"), |x| format!("{x:?}")))).collect();
-        let ignored = self.ignored();
-        let total: u64 = ignored.iter().map(|x| x.1).sum();
-        let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
-        format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | placed views {:?} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
-            self.report_counts(),
-            top.join(", "),
-            self.first_pipeline_error.as_deref().unwrap_or("none"),
-            self.first_indirect_error.as_deref().unwrap_or("none"),
-            self.fills.unfilled().iter().map(|(w, n, first)| format!("{w}: {n} (first {first})")).collect::<Vec<_>>().join("; "),
-            self.waits.local,
-            self.waits.earlier_gpu,
-            self.waits.memory,
-            self.waits.held,
-            self.waits.unreadable,
-            self.waits.given_up,
-            self.waits.queues_given_up,
-            self.held.iter().map(|(_, v, _)| v.len()).sum::<usize>(),
-            self.targets_missing.iter().map(|(w, (n, f))| format!("{w}: {n} (first {f})")).collect::<Vec<_>>().join("; "),
-            self.target_fail_first.as_deref().unwrap_or(""),
-            self.placed.stats,
-            self.fills.xor_filled().join("; "),
-            if total > 0 { ": " } else { " (every operation run)" },
-            list.join(", "),
-            self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
-        )
     }
 
     /// Every operation the core did not run as the title asked, by kind. No visual or performance

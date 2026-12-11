@@ -1,9 +1,16 @@
-//! Frame dumps (debug, `XUMA_DUMP_DIR`): every `XUMA_DUMP_EVERY` seconds (default 10), at a
-//! Present, each render target the frame's lists used and each texture its barriers named (the
-//! images compute passes write), in first-use order, and the presented
-//! image are read back and written as PNG, with per-channel statistics (minimum, maximum, mean,
-//! NaN and infinite counts) in `index.txt`. For checking each stage of a frame: geometry,
-//! materials, lighting, post-processing.
+//! Frame captures (xuma-debug, docs/xuma/xuma-debug.md; `XUMA_DUMP_DIR`): every
+//! `XUMA_DUMP_EVERY` seconds (default 10), or when the control channel asks, at a Present: each
+//! render target the frame's lists used and each texture its barriers named (the images compute
+//! passes write), in first-use order, the presented image, and a sample of textures copied from
+//! title memory. Written as PNG with per-channel statistics (minimum, maximum, mean, NaN and
+//! infinite counts) in `index.txt`; the sampled textures as the share of their 16-byte words that
+//! are zero.
+//!
+//! **Asynchronous** (xuma-debug principle 1): the copies are recorded into the Present's own
+//! command buffer, on its timeline value; a worker thread waits for that value, decodes, encodes
+//! and frees. The renderer's thread never waits for the GPU or encodes (the first version did both
+//! and blocked it past the title's 10 s frame watchdog: xr41, xr45). A capture reads back at most
+//! [`CAPTURE_BYTES`]; what does not fit is listed, not read.
 //!
 //! Display mapping: normalized formats as they are; float and integer formats scaled per channel
 //! from their finite minimum to maximum; NaN pixels magenta, infinite ones cyan. Alpha is in the
@@ -11,11 +18,12 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ash::vk;
 
-use crate::gpu::{Gpu, Place};
+use crate::gpu::{Buffer, Gpu, Place};
 
 /// One image the frame drew into: the subresource the target view names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,27 +42,81 @@ pub struct Shot {
     pub fills: u32,
 }
 
+/// What a capture job is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Target { present: bool },
+    Texture,
+}
+
+struct Job {
+    k: usize,
+    shot: Shot,
+    kind: Kind,
+    buf: Buffer,
+    size: u64,
+}
+
+/// A capture recorded into a submission, waiting for its timeline value.
+pub struct Pending {
+    stamp: u32,
+    jobs: Vec<Job>,
+    index: String,
+}
+
 pub struct Dumper {
     dir: PathBuf,
     every: Duration,
     last: Instant,
     count: u32,
+    asked: bool,
     /// The current frame's targets, in first-use order.
     pub frame: Vec<Shot>,
-    /// Textures filled from title memory to check at the next dump (their raw bytes: the share
-    /// of all-zero 16-byte words).
+    /// Textures filled from title memory to check at the next capture.
     pub textures: Vec<Shot>,
+    worker: Option<std::sync::mpsc::Sender<(Pending, u64)>>,
 }
 
-/// At most this many targets per dump (the first used).
+/// At most this many targets per capture (the first used).
 const MAX_SHOTS: usize = 120;
+/// Bytes a capture reads back at most.
+const CAPTURE_BYTES: u64 = 512 << 20;
 
 impl Dumper {
+    /// Periodic captures in `XUMA_DUMP_DIR`; or, with only `XUMA_DEBUG_DIR`, captures on request
+    /// (control channel, first violation) in its `captures` directory.
     pub fn from_env() -> Option<Dumper> {
-        let dir = PathBuf::from(std::env::var_os("XUMA_DUMP_DIR")?);
-        let every = std::env::var("XUMA_DUMP_EVERY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+        let (dir, every) = match std::env::var_os("XUMA_DUMP_DIR") {
+            Some(d) => (PathBuf::from(d), std::env::var("XUMA_DUMP_EVERY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0)),
+            None => (xuma_debug::dir()?.join("captures"), f64::INFINITY),
+        };
         let _ = std::fs::create_dir_all(&dir);
-        Some(Dumper { dir, every: Duration::from_secs_f64(every.max(0.5)), last: Instant::now(), count: 0, frame: Vec::new(), textures: Vec::new() })
+        Some(Dumper { dir, every: Duration::try_from_secs_f64(every.max(0.5)).unwrap_or(Duration::MAX), last: Instant::now(), count: 0, asked: false, frame: Vec::new(), textures: Vec::new(), worker: None })
+    }
+
+    /// The worker that finishes captures: waits for each one's timeline value on `timeline`.
+    pub fn start_worker(&mut self, g: Arc<Gpu>, timeline: vk::Semaphore) {
+        let (tx, rx) = std::sync::mpsc::channel::<(Pending, u64)>();
+        let dir = self.dir.clone();
+        let started = std::thread::Builder::new().name("xuma-capture".into()).spawn(move || {
+            while let Ok((p, value)) = rx.recv() {
+                // SAFETY: a wait on a live timeline semaphore.
+                let ok = unsafe { g.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[timeline]).values(&[value]), 30_000_000_000) }.is_ok();
+                finish(&g, &dir, p, ok);
+            }
+        });
+        if started.is_ok() {
+            self.worker = Some(tx);
+        }
+    }
+
+    pub fn has_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// The control channel asked a capture of the next frame.
+    pub fn ask(&mut self) {
+        self.asked = true;
     }
 
     /// A target the frame uses (kept once, in first-use order).
@@ -65,111 +127,132 @@ impl Dumper {
     }
 
     pub fn due(&self) -> bool {
-        self.last.elapsed() >= self.every
+        self.asked || self.last.elapsed() >= self.every
     }
 
-    /// Reads back the frame's targets and `present` after everything submitted so far, writes
-    /// them, and starts the next frame's list. One image at a time (its copy waited for, its buffer
-    /// freed), so a dump never holds more than one image's bytes. Waits for the queue (debug only).
-    pub fn dump(&mut self, g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, present: Option<Shot>) {
+    /// Records the copies of the frame's targets, `present` and the textures to check into `cb`
+    /// (the Present's command buffer, before its own commands). Returns the capture to hand to the
+    /// worker with the submission's timeline value ([`Dumper::submitted`]).
+    pub fn record(&mut self, g: &Gpu, cb: vk::CommandBuffer, present: Option<Shot>) -> Pending {
         self.last = Instant::now();
+        self.asked = false;
         self.count += 1;
-        let mut shots = std::mem::take(&mut self.frame);
-        shots.extend(present);
         let stamp = self.count;
+        let mut shots: Vec<(Shot, Kind)> = std::mem::take(&mut self.frame).into_iter().map(|s| (s, Kind::Target { present: false })).collect();
+        shots.extend(present.map(|p| (p, Kind::Target { present: true })));
+        shots.extend(std::mem::take(&mut self.textures).into_iter().map(|s| (s, Kind::Texture)));
         let mut index = String::new();
-        let last = shots.len().saturating_sub(1);
-        for (k, s) in shots.iter().enumerate() {
-            let Some(bpp) = texel_bytes(s.format, s.depth) else {
+        let mut jobs = Vec::new();
+        let mut total = 0u64;
+        for (k, (s, kind)) in shots.into_iter().enumerate() {
+            let size = match (kind, block_bytes(s.format)) {
+                (Kind::Texture, Some(b)) => Some(u64::from(s.extent.width.div_ceil(4)) * u64::from(s.extent.height.div_ceil(4)) * u64::from(b)),
+                _ => texel_bytes(s.format, s.depth).map(|b| u64::from(s.extent.width) * u64::from(s.extent.height) * u64::from(b)),
+            };
+            let Some(size) = size else {
                 index.push_str(&format!("{stamp:04}-{k:02} resource {:#x} {:?} {}x{}: format not read back\n", s.resource, s.format, s.extent.width, s.extent.height));
                 continue;
             };
-            let n = (s.extent.width * s.extent.height) as usize;
-            let Some(bytes) = read_back(g, queue, pool, s, (n * bpp as usize) as u64) else { continue };
-            let is_present = present.is_some_and(|p| p == *s) && k == last;
-            let name = format!("{stamp:04}-{k:02}{}-{:x}-{:?}-{}x{}", if is_present { "-present" } else { "" }, s.resource, s.format, s.extent.width, s.extent.height).replace(' ', "");
-            let (rgb, stats) = picture(&bytes, s.format, s.depth, n);
-            let _ = write_png(&self.dir.join(format!("{name}.png")), s.extent.width, s.extent.height, &rgb);
-            index.push_str(&format!("{name}: {stats}\n"));
+            if total + size > CAPTURE_BYTES {
+                index.push_str(&format!("{stamp:04}-{k:02} resource {:#x} {:?} {}x{}: over the capture's {} MiB, not read back\n", s.resource, s.format, s.extent.width, s.extent.height, CAPTURE_BYTES >> 20));
+                continue;
+            }
+            let Ok(buf) = g.buffer(umem::budget::Account::Other("xuma capture"), size.max(16), vk::BufferUsageFlags::TRANSFER_DST, Place::Upload) else { continue };
+            total += size;
+            jobs.push(Job { k, shot: s, kind, buf, size });
         }
-        index.push_str(&self.texture_check(g, queue, pool, stamp));
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("index.txt")) {
-            let _ = f.write_all(index.as_bytes());
+        // SAFETY: recording into the caller's command buffer; the images are alive until the
+        // submission completes (they retire on the timeline).
+        unsafe {
+            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
+            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
+            for j in &jobs {
+                let s = &j.shot;
+                let region = vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: if s.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR }, mip_level: s.mip, base_array_layer: s.layer, layer_count: 1 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 },
+                };
+                g.dev.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, j.buf.buf, &[region]);
+            }
+            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ);
+            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
         }
+        Pending { stamp, jobs, index }
     }
 
-    /// Reads back the chosen mip of the textures in [`Dumper::textures`] and says, per texture, the
-    /// share of its 16-byte words that are all zero (an empty texture: its contents never arrived).
-    fn texture_check(&mut self, g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, stamp: u32) -> String {
-        let texs = std::mem::take(&mut self.textures);
-        let mut out = String::new();
-        let (mut empty, mut total) = (0, 0);
-        let (mut empty_title_data, mut empty_title_zero, mut empty_title_unreadable) = (0, 0, 0);
-        for s in &texs {
-            let size = match block_bytes(s.format) {
-                Some(b) => u64::from(s.extent.width.div_ceil(4)) * u64::from(s.extent.height.div_ceil(4)) * u64::from(b),
-                None => match texel_bytes(s.format, s.depth) {
-                    Some(b) => u64::from(s.extent.width) * u64::from(s.extent.height) * u64::from(b),
-                    None => continue,
-                },
-            };
-            let Some(bytes) = read_back(g, queue, pool, s, size) else { continue };
-            let words = bytes.chunks_exact(16).count().max(1);
-            let zero = bytes.chunks_exact(16).filter(|w| w.iter().all(|&b| b == 0)).count();
-            total += 1;
-            let title = ["?", "zeros", "data", "unreadable"][s.title.min(3) as usize];
-            if zero == words {
-                empty += 1;
-                match s.title {
-                    2 => empty_title_data += 1,
-                    1 => empty_title_zero += 1,
-                    3 => empty_title_unreadable += 1,
-                    _ => {}
+    /// The capture's submission went with timeline value `value` (`None`: it failed; the
+    /// buffers are freed now).
+    pub fn submitted(&mut self, g: &Gpu, p: Pending, value: Option<u64>) {
+        match (value, self.worker.as_ref()) {
+            (Some(v), Some(w)) => {
+                if let Err(e) = w.send((p, v)) {
+                    for j in e.0.0.jobs {
+                        g.destroy(j.buf);
+                    }
                 }
             }
-            out.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%, title memory {title}, copies in {}, fills {}\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64, s.copies_in, s.fills));
+            _ => {
+                for j in p.jobs {
+                    g.destroy(j.buf);
+                }
+            }
         }
-        out.push_str(&format!("{stamp:04}-tex summary: {empty} of {total} sampled textures entirely zero; of those, title memory now: data {empty_title_data}, zeros {empty_title_zero}, unreadable {empty_title_unreadable}\n"));
-        out
     }
 }
 
-/// Copies one subresource (`s`) into a host-visible buffer of `size` bytes, waits, and returns
-/// the bytes (the buffer freed).
-fn read_back(g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, s: &Shot, size: u64) -> Option<Vec<u8>> {
-    let buf = g.buffer(umem::budget::Account::Other("xuma frame dump"), size.max(16), vk::BufferUsageFlags::TRANSFER_DST, Place::Upload).ok()?;
-    // SAFETY: one command buffer recorded, submitted and waited for on this thread; the image is
-    // alive (the frame's); the buffer is this call's.
-    let ok = unsafe {
-        let Ok(cbs) = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) else {
-            g.destroy(buf);
-            return None;
-        };
-        let cb = cbs[0];
-        let _ = g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
-        let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
-        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
-        let region = vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers { aspect_mask: if s.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR }, mip_level: s.mip, base_array_layer: s.layer, layer_count: 1 },
-            image_offset: vk::Offset3D::default(),
-            image_extent: vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 },
-        };
-        g.dev.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
-        let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ);
-        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
-        let _ = g.dev.end_command_buffer(cb);
-        let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
-        let ok = g.dev.queue_submit(queue, &[si], vk::Fence::null()).is_ok() && g.dev.queue_wait_idle(queue).is_ok();
-        g.dev.free_command_buffers(pool, &[cb]);
-        ok
-    };
-    // SAFETY: mapped, `size` bytes, written by the finished copy.
-    let bytes = ok.then(|| unsafe { std::slice::from_raw_parts(buf.ptr, size as usize) }.to_vec());
-    g.destroy(buf);
-    bytes
+/// The worker's side: decodes, writes and frees one capture (`ok`: its submission completed).
+fn finish(g: &Gpu, dir: &std::path::Path, p: Pending, ok: bool) {
+    let stamp = p.stamp;
+    let mut index = p.index;
+    let (mut empty, mut total) = (0, 0);
+    let (mut empty_title_data, mut empty_title_zero, mut empty_title_unreadable) = (0, 0, 0);
+    for j in p.jobs {
+        if !ok {
+            g.destroy(j.buf);
+            continue;
+        }
+        // SAFETY: mapped, `size` bytes, written by the completed copy.
+        let bytes = unsafe { std::slice::from_raw_parts(j.buf.ptr, j.size as usize) }.to_vec();
+        g.destroy(j.buf);
+        let s = j.shot;
+        match j.kind {
+            Kind::Target { present } => {
+                let n = (s.extent.width * s.extent.height) as usize;
+                let k = j.k;
+                let name = format!("{stamp:04}-{k:02}{}-{:x}-{:?}-{}x{}", if present { "-present" } else { "" }, s.resource, s.format, s.extent.width, s.extent.height).replace(' ', "");
+                let (rgb, stats) = picture(&bytes, s.format, s.depth, n);
+                let _ = write_png(&dir.join(format!("{name}.png")), s.extent.width, s.extent.height, &rgb);
+                index.push_str(&format!("{name}: {stats}\n"));
+            }
+            Kind::Texture => {
+                let words = bytes.chunks_exact(16).count().max(1);
+                let zero = bytes.chunks_exact(16).filter(|w| w.iter().all(|&b| b == 0)).count();
+                total += 1;
+                let title = ["?", "zeros", "data", "unreadable"][s.title.min(3) as usize];
+                if zero == words {
+                    empty += 1;
+                    match s.title {
+                        2 => empty_title_data += 1,
+                        1 => empty_title_zero += 1,
+                        3 => empty_title_unreadable += 1,
+                        _ => {}
+                    }
+                }
+                index.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%, title memory {title}, copies in {}, fills {}\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64, s.copies_in, s.fills));
+            }
+        }
+    }
+    if !ok {
+        index.push_str(&format!("{stamp:04}: the capture's submission did not complete in time; nothing read\n"));
+    }
+    index.push_str(&format!("{stamp:04}-tex summary: {empty} of {total} sampled textures entirely zero; of those, title memory now: data {empty_title_data}, zeros {empty_title_zero}, unreadable {empty_title_unreadable}\n"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("index.txt")) {
+        let _ = f.write_all(index.as_bytes());
+    }
 }
 
 /// Bytes per 4x4 block of a block-compressed format.

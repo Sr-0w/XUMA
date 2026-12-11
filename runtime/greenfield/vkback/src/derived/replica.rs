@@ -600,7 +600,7 @@ impl crate::VulkanBackend {
                 _ => merged.push((s, e)),
             }
         }
-        use boxon_vkshader::emit::stores::{BUFFER, IMAGE};
+        use xuma_vkshader::emit::stores::{BUFFER, IMAGE};
         let page_ok = |p: u64| {
             let k = merged.partition_point(|r| r.0 < p + PAGE);
             !(k > 0 && merged[k - 1].1 > p) && !cards.held.contains_key(&p) && !cards.by_page.contains_key(&p) && !crate::sync::reach::may_reach(IMAGE | BUFFER, p, PAGE)

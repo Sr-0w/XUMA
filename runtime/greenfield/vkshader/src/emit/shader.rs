@@ -80,14 +80,14 @@ pub const TLAS_PROBES: u32 = 8;
 /// the host's descriptor bounds them.
 pub const VIEW_SIZES: u32 = TLAS_KEYS + TLAS_TABLE_ENTRIES * 8;
 /// Pass B: where the fifth table begins (bytes): [`VIEW_SHAPE_ROWS`] rows of four dwords, row `n`
-/// what the shape numbered `n` of views of placed memory (boxon-gpu-vk `descriptor::views`
+/// what the shape numbered `n` of views of placed memory (xuma-gpu-vk `descriptor::views`
 /// `Shape`: a view's description without its address) says of a buffer view: the byte offset of
 /// the view's first element from the record's address (low, high), the view's bytes, and its
 /// stride word as [`SLOT_STRIDES`] holds it. All zero for a shape that is no buffer view. Written
 /// once per shape, when the title first makes a view of it.
 pub const VIEW_SHAPES: u32 = VIEW_SIZES + VIEW_ENTRIES_ROUNDED * 4;
 /// Rows of [`VIEW_SHAPES`]: a record names a shape above them only as a view-table entry
-/// (boxon-gpu-vk keeps the inline record for shapes below).
+/// (xuma-gpu-vk keeps the inline record for shapes below).
 pub const VIEW_SHAPE_ROWS: u32 = 1 << 16;
 /// [`VIEW_ENTRIES`] rounded up to the store's 32-byte blocks (8 dwords).
 const VIEW_ENTRIES_ROUNDED: u32 = (1 << 21) - VIEWS_AT;
@@ -154,7 +154,7 @@ pub const fn tlas_hash(lo: u32, hi: u32) -> u32 {
 /// loop of the picked view, which runs once where a wave's lanes share one
 /// slice (a view picked per lane costs nothing while the lanes share it).
 /// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`: the
-/// one definition of that limit (`boxon-hle` xmem, `boxon-gpu-vk` upload, and
+/// one definition of that limit (`boxon-hle` xmem, `xuma-gpu-vk` upload, and
 /// umem's title window, checked by vkback's tests, derive from it).
 pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// See [`TITLE_ADDRESS_BITS`]: title bytes per view (2 GiB: a view's byte
@@ -319,7 +319,7 @@ thread_local! {
 }
 
 /// Whether translations mark the pages they read by address (`BOXON_PAGE_USAGE=1`; part of the
-/// translation cache key, boxon-gpu-vk shader_cache.rs).
+/// translation cache key, xuma-gpu-vk shader_cache.rs).
 pub fn page_usage() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var("BOXON_PAGE_USAGE").is_ok_and(|v| v == "1"))
@@ -366,7 +366,7 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console reads its descriptor (pass B, [`direct_desc`]).
 pub const USER_HEAP_BASE: u32 = 0x107;
 
-/// Pass B: where the host keeps the descriptor of view-table entry `i` (boxon-gpu-vk
+/// Pass B: where the host keeps the descriptor of view-table entry `i` (xuma-gpu-vk
 /// `descriptor::views`): heap index `VIEWS_AT + i`, above the title's heap slots (vkback
 /// `heap_slots` 1,245,184) and below the raw twins (`RAW_VIEWS`, 2^21). The host writes it once per
 /// entry, through the virtual slot at [`VIRT_SLOTS`] `+ 32 i`, not per heap slot write.
@@ -378,10 +378,10 @@ pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT - 1 - NULL_RUN;
 /// Pass B: the address range of the virtual slots (one per view-table entry, 32 bytes apart); no
 /// title memory (above the 47-bit user space).
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
-/// The record tag (boxon-gpu-vk `descriptor::VIEW_TAG`, "vVIE").
+/// The record tag (xuma-gpu-vk `descriptor::VIEW_TAG`, "vVIE").
 pub const VIEW_TAG_WORD: u32 = u32::from_le_bytes(*b"vVIE");
 
-/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, off by default; in the translation cache key, boxon-gpu-vk
+/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, off by default; in the translation cache key, xuma-gpu-vk
 /// shader_cache.rs): shaders read the heap slot's record from title memory and decode it
 /// (docs/xuma/pass-b.md).
 pub fn direct_desc() -> bool {

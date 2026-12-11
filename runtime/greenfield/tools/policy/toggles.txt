@@ -1,5 +1,5 @@
 # Toggle registry (AGENTS.md rule 2): every environment variable the code under greenfield/ and
-# crates/boxon-gpu-vk reads, one per line: NAME KIND [runtime] [note]. Checked by
+# crates/xuma-gpu-vk reads, one per line: NAME KIND [runtime] [note]. Checked by
 # greenfield/vkback/tests/policy.rs (`cargo test` in greenfield/vkback): a variable read but not
 # listed fails, and so does an entry no code reads.
 #
@@ -19,7 +19,7 @@
 #   path      where files are read or written
 #   test      a test hook or test tool (code under tests/ and #[cfg(test)] is not scanned)
 #   external  set by someone else (the system, Mesa, RenderDoc, cargo)
-#   gpu       boxon-gpu-vk toggle not reviewed yet for the vkback path (most serve the D3D12 path)
+#   gpu       xuma-gpu-vk toggle not reviewed yet for the vkback path (most serve the D3D12 path)
 #   option    a kept user option (not removed when an A/B ends): a setting the user chooses, off by default
 
 # --- greenfield: vkback, umem
@@ -127,7 +127,7 @@ BOXON_UPSCALER                   gpu
 VICTORY_RENDER_SCALE             gpu
 VICTORY_UPSCALER                 gpu
 
-# --- crates/boxon-gpu-vk
+# --- crates/xuma-gpu-vk
 BOXON_AB                               gpu
 BOXON_ASK_NORESET                      gpu
 BOXON_BVH_BOUNDS                       gpu
@@ -185,17 +185,17 @@ XUMA_VRAM_CAP_MB       debug  cuts the VRAM limit of the budget below the device
 XUMA_C8_TRACE          debug  every write the guards see, to a file, for the C8 store class (watch/c8trace.rs)
 
 # --- registered 2026-12-07 (policy debt cleared; each read where noted)
-BOXON_HW_RT            ab     0 = hardware ray tracing off (on by default since the baseline, 2026-12-08; boxon-gpu-vk hwrt.rs, umem lib.rs, vkshader emit): A/B until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
+BOXON_HW_RT            ab     0 = hardware ray tracing off (on by default since the baseline, 2026-12-08; xuma-gpu-vk hwrt.rs, umem lib.rs, vkshader emit): A/B until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
 BOXON_HW_RT_BUILDER    debug  1 = the title's builder DLL runs beside ours (console structures written too): A/B diagnostic only; off by default since vk260
 BOXON_HW_RT_LIFT       ab     lifting of traversal loops to RayQuery (shader_cache.rs): pass E
 BOXON_HW_RT_REFIT      ab     0 = updates built whole instead of refitted (refits on by default since the baseline, 2026-12-08; vkback hwrt.rs)
 BOXON_BVH_MISS         debug  legacy forced miss of traversal loops (shader_cache.rs): not an RT OFF mode; never used for runs (lead 2026-12-06)
-BOXON_DESC_CENSUS      debug  descriptor census (boxon-gpu-vk descriptor/sync.rs)
-BOXON_DIRECT_DESC      gpu    direct descriptor path (boxon-gpu-vk descriptor.rs, sync.rs, shader_cache.rs; vkback direct.rs): pass B
-BOXON_DIRECT_PLACED    gpu    direct placed views (boxon-gpu-vk descriptor/views.rs): pass B
-BOXON_DIRECT_SKIP      gpu    skips of the direct path (boxon-gpu-vk descriptor/sync.rs; vkback direct.rs): pass B
+BOXON_DESC_CENSUS      debug  descriptor census (xuma-gpu-vk descriptor/sync.rs)
+BOXON_DIRECT_DESC      gpu    direct descriptor path (xuma-gpu-vk descriptor.rs, sync.rs, shader_cache.rs; vkback direct.rs): pass B
+BOXON_DIRECT_PLACED    gpu    direct placed views (xuma-gpu-vk descriptor/views.rs): pass B
+BOXON_DIRECT_SKIP      gpu    skips of the direct path (xuma-gpu-vk descriptor/sync.rs; vkback direct.rs): pass B
 BOXON_PAGE_USAGE       debug  page usage marks of shaders (shader_cache.rs)
-BOXON_REMAP_IDCHECK    debug  identity check of page-mapping copies (boxon-gpu-vk maporder.rs)
+BOXON_REMAP_IDCHECK    debug  identity check of page-mapping copies (xuma-gpu-vk maporder.rs)
 BOXON_REMAP_SYNC       debug  1 = a CopyPageMappings call returns once its remap is applied (maporder.rs; corruption G causal test)
 BOXON_SHADER_CENSUS    debug  shader census of the lowering proof of concept (translate lowering-poc.rs)
 BOXON_TRACE_AT         debug  trace of one address (umem os_win.rs)
@@ -210,13 +210,13 @@ VKB_USAGE              debug  per-frame page usage of the GPU (usage.rs)
 VKB_WATCH_WRITER       debug  names the writer of a watched address (usage.rs)
 VKS_PROGRESS           debug  progress lines of the vk-store tool (bin/vk-store.rs)
 XUMA_DYN_FIXED         ab     0 = fixed-function state in the pipelines instead of per draw (EDS3; vkback dev.rs): removed once the baseline confirms the p99
-XUMA_C9_EVIDENCE       debug  C9 evidence counters (boxon-gpu-vk record.rs, vkback c9ev.rs): CPU-costly, never for measurement runs
+XUMA_C9_EVIDENCE       debug  C9 evidence counters (xuma-gpu-vk record.rs, vkback c9ev.rs): CPU-costly, never for measurement runs
 XUMA_DXIL_PROBE        test   dxil-probe for the shader tests (shtest.rs)
 XUMA_MATTRACK          debug  material tracking (umem mattrack.rs)
 XUMA_MATTRACK_FILE     path   material tracking output (umem mattrack.rs)
 XUMA_MATTRACK_SPV      debug  material tracking of SPIR-V (umem mattrack.rs)
 XUMA_TEXPRESENCE       debug  1 = per present, the textures the graphics calls read by class, the events that touch many at once, and a line on a spike (vkback mattrack/texpresence.rs): removed once the periodic texture blackout is explained
-XUMA_PRESENT_DEPTH     tune   frames a present may run ahead (boxon-gpu-vk queue.rs)
+XUMA_PRESENT_DEPTH     tune   frames a present may run ahead (xuma-gpu-vk queue.rs)
 XUMA_SHADER_INFO       debug  shader statistics of the driver (dev.rs)
 XUMA_SHTEST_KEEP       test   keeps the shader test files (shtest.rs)
 XUMA_SHTEST_NAN_PRESERVE test 1 = the shader tests preserve NaNs (shtest.rs)
@@ -224,19 +224,19 @@ XUMA_LAT_CPU           debug  1 = with VKB_LAT, the renderer thread's CPU time o
 XUMA_TEXSTREAM         ab     0 = the per-texture path (default 1 since 2026-12-10: per-batch registration, guards and first fills; vkback texstream.rs, docs/xuma/streaming.md); for the picture A/B, then removed
 XUMA_TEXPATH           debug  texture path log (umem texpath.rs)
 XUMA_TEXPATH_FILE      path   texture path log output (umem texpath.rs)
-XUMA_PLACED_CALLERS    debug  placed views by title call site (boxon-gpu-vk descriptor/placedcallers.rs): pass B item 3
+XUMA_PLACED_CALLERS    debug  placed views by title call site (xuma-gpu-vk descriptor/placedcallers.rs): pass B item 3
 XUMA_CLAMP_BUFFER_REACH  ab     1 = buffer stores since the shared clamp prologue split it again (the rule before 2026-12-10; vkback sync.rs pro_stores_may_reach)
 XUMA_RUN_KIND          option   the run's kind shown on the mini HUD (PERF TEST, DISCOVERY...; run.sh sets PERF TEST; STRICT shows by itself; vkback present/menu.rs)
 XUMA_RUN_TAG           option   the run's tag (run.sh: its first argument, "vk395"), a line of its own on the mini HUD (vkback present/menu.rs)
-XUMA_WRITTEN_LOG       debug    file: one line a batch, the physical pages of vkback copies told written (page states study; boxon-gpu-vk watch/live.rs)
+XUMA_WRITTEN_LOG       debug    file: one line a batch, the physical pages of vkback copies told written (page states study; xuma-gpu-vk watch/live.rs)
 XUMA_INPLACE_WHY       debug    1: count why linear console textures are not made in place, by cause (vkback imgmake.rs)
 XUMA_INPLACE_PAGES     ab       0: no linear texture made in place page by page (sparse images over scattered title pages; vkback imgmake.rs)
-XUMA_FAULT_4K          debug    1: write faults on vkback blocks counted by whether their 4 KiB page holds watched bytes (guard granularity study; boxon-gpu-vk watch/live.rs)
-XUMA_RANGE_STUDY       debug    1: count a draw's reads as ranges and what a dedupe by range would send (pass B v2 step 2; boxon-gpu-vk draw.rs)
+XUMA_FAULT_4K          debug    1: write faults on vkback blocks counted by whether their 4 KiB page holds watched bytes (guard granularity study; xuma-gpu-vk watch/live.rs)
+XUMA_RANGE_STUDY       debug    1: count a draw's reads as ranges and what a dedupe by range would send (pass B v2 step 2; xuma-gpu-vk draw.rs)
 XUMA_AB                option   an A/B arm shown on the mini HUD: a few words on what is tested, and WITH or WITHOUT the change (vkback present/menu.rs)
 XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above normal (default normal: no measured gain, vk380-vk383; issue #1; vkback prio.rs)
 XUMA_SERIES            option   the run's place in a series shown on the mini HUD, "3/4" (vkback present/menu.rs)
-XUMA_RENDER            gpu    the new render core renders (greenfield/render; vkback-bridge, boxon-gpu-vk lib.rs): render-core.md
+XUMA_RENDER            gpu    the new render core renders (greenfield/render; vkback-bridge, xuma-gpu-vk lib.rs): render-core.md
 XUMA_RENDER_PROBE      debug  1 = the new render core reads back texels of the presented image every 60 presents (greenfield/render renderer.rs)
 XUMA_RT_COPY_FULL_BARRIER debug  1 = full barriers around every RT compacting copy (device-loss experiment; greenfield/render rt.rs)
 XUMA_SERIAL_SUBMIT     debug  1 = each submission of the new core completes before the next (device-loss investigation; greenfield/render renderer.rs)
@@ -247,3 +247,5 @@ XUMA_WARM_PROGRESS     external  1 = boxon xuma-warm prints progress lines for t
 XUMA_DUMP_DIR          path   where the new core writes frame dumps: each frame target and the presented image as PNG with channel statistics (debug; greenfield/render dump.rs)
 XUMA_DUMP_EVERY        debug  seconds between frame dumps (default 10; greenfield/render dump.rs)
 XUMA_TARGETLESS        ab     0 = the new core skips draws with no target bound (counted); the slowdown once they ran (greenfield/render front.rs)
+XUMA_DEBUG             debug  xuma-debug categories recorded from the start (comma list, or all; greenfield/debug, docs/xuma/xuma-debug.md)
+XUMA_DEBUG_DIR         path   xuma-debug's directory: control channel (ctl, log), ring dumps, captures on request (greenfield/debug)

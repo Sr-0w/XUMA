@@ -1,5 +1,5 @@
 //! Fingerprint of the translator's own source, for the shader cache key
-//! (`boxon-gpu-vk`'s `shader_cache`): a rebuilt executable whose translator did
+//! (`xuma-gpu-vk`'s `shader_cache`): a rebuilt executable whose translator did
 //! not change keeps its cached translations. Also lists every `BOXON_*`
 //! switch the translator reads, whose values join the key at run time.
 //! Reads only this crate's `src` folder, without its test modules (`*_tests.rs`, each checked to be

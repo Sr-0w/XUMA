@@ -9,7 +9,7 @@ pub(crate) const PLANE_STENCIL: u8 = 1;
 pub(crate) const PLANES: [u8; 2] = [PLANE_DEPTH, PLANE_STENCIL];
 
 /// The colour twin of one plane of a depth texture shaders write through unordered access
-/// (boxon-gpu-vk resource.rs `twin_texture`): Vulkan offers no storage depth images, so the title's
+/// (xuma-gpu-vk resource.rs `twin_texture`): Vulkan offers no storage depth images, so the title's
 /// unordered views show a colour image of the plane's bits (R32_SFLOAT for 32-bit depth, R16_UNORM
 /// for 16-bit, R8_UINT for a stencil plane), copied from and back to that plane through a buffer.
 /// The stencil plane has a twin of its own, as on the D3D12 path: the title's tiled lighting writes
@@ -75,7 +75,7 @@ impl VulkanBackend {
 
     /// The twin of plane `plane` of depth texture `id`, made on first use: an image of the plane's
     /// bits as colour, and a device-local buffer the copies go through. `None` for formats without
-    /// one. As boxon-gpu-vk `twin_texture` (resource.rs:442-475): R32 for a 32-bit depth plane, R16
+    /// one. As xuma-gpu-vk `twin_texture` (resource.rs:442-475): R32 for a 32-bit depth plane, R16
     /// for a 16-bit one, R8_UINT (its R8 typeless twin viewed as 62, `twin_uav`) for a stencil plane.
     /// Unlike the D3D12 path, the stencil plane is copied to and from the buffer by aspect, and the
     /// depth plane of D24S8 (D32_SFLOAT_S8_UINT here) is copied as well, not drawn by a pass: no
@@ -135,7 +135,7 @@ impl VulkanBackend {
                     let b = vk::ImageMemoryBarrier::default().image(image).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::GENERAL).dst_access_mask(vk::AccessFlags::MEMORY_WRITE).subresource_range(range);
                     dv.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
                 });
-                // Counted per plane (boxon-gpu-vk's `TWINS`), so a run shows which planes got one.
+                // Counted per plane (xuma-gpu-vk's `TWINS`), so a run shows which planes got one.
                 self.note(if plane == PLANE_STENCIL { "colour twin made: stencil plane" } else { "colour twin made: depth plane" }, || format!("{id:#x} {w}x{h} {:?} as {fmt:?}", img.fmt));
                 self.twins.insert((id, plane), DepthTwin { image, desc: d, mem, fmt, buf, regions, depth_newer: true, used: None, depth_at: 0, ever: false, twin_newer: false });
                 // Reads of the slots that show the texture act on its twin now (`slot_read_at`).
@@ -202,7 +202,7 @@ impl VulkanBackend {
 
     /// Brings one side of depth texture `id` and its twin up to date (`twin`: the twin, from the
     /// depth texture; else the depth texture, from the twin) if the other side is newer, with a copy
-    /// recorded now, before the op that uses it (boxon-gpu-vk `twin_copy` at `twin_use`).
+    /// recorded now, before the op that uses it (xuma-gpu-vk `twin_copy` at `twin_use`).
     pub(crate) fn twin_bring(&mut self, key: (u64, u8), twin: bool) {
         let id = key.0;
         let Some(t) = self.twins.get(&key) else { return };
@@ -238,7 +238,7 @@ impl VulkanBackend {
     /// Depth texture `id` is written (bound as the depth target, cleared): first given what shaders
     /// wrote into its twin (the D3D12 path's `twin_use` for the depth side), then the twin is behind.
     /// `written`: per plane (depth, stencil), whether the use writes it: a clear by its flags, a
-    /// depth target unless the DSV makes the plane read-only (boxon-gpu-vk draw.rs:4322 `depth_state`:
+    /// depth target unless the DSV makes the plane read-only (xuma-gpu-vk draw.rs:4322 `depth_state`:
     /// such a view's texture is only read). Both planes are brought back first either way.
     pub(crate) fn depth_written(&mut self, id: u64, written: [bool; 2]) {
         for p in PLANES {
@@ -256,7 +256,7 @@ impl VulkanBackend {
 
     /// A copy or resolve between `dst` and `src` is about to be recorded: both are brought up to
     /// date from their twins first, and the destination's twins are behind afterwards, as the D3D12
-    /// path's copies and resolves (boxon-gpu-vk list.rs:948-949 and 1318-1319, `twin_use(dst, false,
+    /// path's copies and resolves (xuma-gpu-vk list.rs:948-949 and 1318-1319, `twin_use(dst, false,
     /// true)` then `twin_use(src, false, false)`): a copy read a depth texture's stale contents when
     /// shaders had written its twin, and a copy into one left the twin showing the old contents.
     /// As the D3D12 path, the whole destination counts as written (both planes).

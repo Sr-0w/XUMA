@@ -2,13 +2,13 @@
 //!
 //! On the console `CopyPageMappingsBatchX` is a queue operation: it changes the GPU's page table
 //! after the work submitted to that queue before it, and before the work submitted after it
-//! (matching boxon-gpu-vk's queue-ordered CopyPageMappingsBatchX timeline semantics;
+//! (matching xuma-gpu-vk's queue-ordered CopyPageMappingsBatchX timeline semantics;
 //! learnings map-order.md). greenfield mapped at the
 //! title's call, while vkback still had earlier work of that queue in its decode, record or hold
 //! (live.rs `held`), so that work read the new mapping: a hole or another texture's pages.
 //!
 //! The protocol (one place for both sides' state, shared by vkback-bridge's calls and the renderer):
-//! - The PE side (boxon-gpu-vk `queue::copy_page_mappings`) records the call; under the event
+//! - The PE side (xuma-gpu-vk `queue::copy_page_mappings`) records the call; under the event
 //!   buffer's lock it registers the call's event sequence number here with its destination ranges
 //!   ([`register`]): `deferred` when it leaves the mapping to its remapper thread, otherwise it
 //!   maps at once and says so ([`applied`]).
@@ -17,7 +17,7 @@
 //!   every earlier submission went to the GPU (so umem's sparse-bind flush comes after them), and
 //!   the renderer records nothing more until the remapper says it is done: later work of every
 //!   queue sees the new mapping, earlier work the old.
-//! - The remapper thread (boxon-gpu-vk `maporder.rs`) takes released numbers (`OP_LIVE_REMAPS`),
+//! - The remapper thread (xuma-gpu-vk `maporder.rs`) takes released numbers (`OP_LIVE_REMAPS`),
 //!   maps, and reports them done with its next call.
 //!
 //! The counter (rule 32: counted and in the stats line): every title-memory address vkback resolves

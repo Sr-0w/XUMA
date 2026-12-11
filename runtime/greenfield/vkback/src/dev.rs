@@ -305,7 +305,7 @@ impl Dev {
 /// Every submission to the device queue goes here. With umem owning the device, it waits for the
 /// sparse binds queued before it and publishes the timeline value it signals, so umem's unbinds wait for
 /// it (`umem::Memory::queue_submit`, the port of vkd3d-proton's sparse flush on the queue timeline,
-/// command.c:26335-26385; boxon-gpu-vk tiles.rs keeps UpdateTileMappings on the queue for the same reason).
+/// command.c:26335-26385; xuma-gpu-vk tiles.rs keeps UpdateTileMappings on the queue for the same reason).
 pub fn submit_on(dev: &Device, queue: vk::Queue, mem: Option<&umem::Memory>, cbs: &[vk::CommandBuffer], signal: Option<(vk::Semaphore, u64)>, fence: vk::Fence) -> ash::prelude::VkResult<()> {
     let _q = queue_lock();
     match mem {

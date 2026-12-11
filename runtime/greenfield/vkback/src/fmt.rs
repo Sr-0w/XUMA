@@ -98,7 +98,7 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
     })
 }
 
-/// The linear twin of an sRGB format a storage view can name (boxon-gpu-vk resource.rs:636 `SRGB`:
+/// The linear twin of an sRGB format a storage view can name (xuma-gpu-vk resource.rs:636 `SRGB`:
 /// DXGI 29 -> 28, 91 -> 87, 93 -> 88).
 pub fn linear_of(f: F) -> Option<F> {
     match f {
@@ -198,7 +198,7 @@ pub fn is_integer(f: u32) -> bool {
 }
 
 /// Whether a DXGI format is an integer one, and if so whether signed: `Some(false)` UINT,
-/// `Some(true)` SINT, `None` otherwise (boxon-gpu-vk descriptor/host.rs `view_kind`).
+/// `Some(true)` SINT, `None` otherwise (xuma-gpu-vk descriptor/host.rs `view_kind`).
 pub fn integer_signed(f: u32) -> Option<bool> {
     match f {
         3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => Some(false),
@@ -208,13 +208,13 @@ pub fn integer_signed(f: u32) -> Option<bool> {
 }
 
 /// Stride table bits of a typed buffer view of an integer format, and of a signed one: copies of
-/// boxon-vkshader's `VIEW_INTEGER` and `VIEW_SIGNED` (vkback links boxon-vkshader only for tests;
+/// xuma-vkshader's `VIEW_INTEGER` and `VIEW_SIGNED` (vkback links xuma-vkshader only for tests;
 /// `view_kind_marks_integer_formats` fails when they drift).
 pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 
 /// The stride table's format-kind bits of a typed buffer view in DXGI format `f`
-/// (boxon-vkshader `VIEW_INTEGER`, `VIEW_SIGNED`; boxon-gpu-vk descriptor/host.rs `view_kind`): the
+/// (xuma-vkshader `VIEW_INTEGER`, `VIEW_SIGNED`; xuma-gpu-vk descriptor/host.rs `view_kind`): the
 /// translator's d16 typed accesses pass a UINT or SINT view's 16-bit integers as bits, zero- or
 /// sign-extending them on stores, instead of converting them as halves.
 pub fn view_kind(f: u32) -> u32 {
@@ -227,7 +227,7 @@ pub fn view_kind(f: u32) -> u32 {
 
 /// Integer colour formats (UINT or SINT channels). Vulkan offers no COLOR_ATTACHMENT_BLEND for them,
 /// so a pipeline must not blend into one (VUID-VkGraphicsPipelineCreateInfo-renderPass-06041). Agrees
-/// with `is_integer` (boxon-gpu-vk pipeline/host.rs:132 `integer_format`) on every typed DXGI format
+/// with `is_integer` (xuma-gpu-vk pipeline/host.rs:132 `integer_format`) on every typed DXGI format
 /// `dxgi` maps (test `vk_integer_agrees_with_the_dxgi_list`), and covers typeless and console formats
 /// that map to an integer format too.
 pub fn is_vk_integer(f: F) -> bool {
@@ -287,11 +287,11 @@ mod tests {
     }
 
     /// Typed buffer views of integer formats carry their kind in the stride table, signed ones
-    /// with VIEW_SIGNED (boxon-gpu-vk `integer_typed_buffer_views_are_marked_in_the_stride_table`).
+    /// with VIEW_SIGNED (xuma-gpu-vk `integer_typed_buffer_views_are_marked_in_the_stride_table`).
     #[test]
     fn view_kind_marks_integer_formats() {
-        assert_eq!(VIEW_INTEGER, boxon_vkshader::emit::VIEW_INTEGER);
-        assert_eq!(VIEW_SIGNED, boxon_vkshader::emit::VIEW_SIGNED);
+        assert_eq!(VIEW_INTEGER, xuma_vkshader::emit::VIEW_INTEGER);
+        assert_eq!(VIEW_SIGNED, xuma_vkshader::emit::VIEW_SIGNED);
         assert_eq!(view_kind(12), VIEW_INTEGER, "R16G16B16A16_UINT");
         assert_eq!(view_kind(57), VIEW_INTEGER, "R16_UINT");
         assert_eq!(view_kind(59), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");

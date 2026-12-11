@@ -1,5 +1,5 @@
 //! Render target and depth clears: the clear value per view format and clear rectangles, as
-//! vkd3d-proton (the D3D12 path hands both to it: boxon-gpu-vk list.rs:1369-1470 `clear_rtv`,
+//! vkd3d-proton (the D3D12 path hands both to it: xuma-gpu-vk list.rs:1369-1470 `clear_rtv`,
 //! `clear_dsv` call ClearRenderTargetView / ClearDepthStencilView with the title's rects).
 
 use crate::fmt;

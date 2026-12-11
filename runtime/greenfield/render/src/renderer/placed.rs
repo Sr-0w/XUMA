@@ -140,6 +140,9 @@ impl Renderer {
         self.placed.by_id.insert(id, (address, end, key, Vec::new()));
         self.placed.starts.insert(address, id);
         self.placed.stats.textures_made += 1;
+        if xuma_debug::on(xuma_debug::Cat::Placed) {
+            xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
+        }
         Some(id)
     }
 
@@ -160,11 +163,14 @@ impl Renderer {
         }
         self.gone(id);
         self.placed.stats.textures_ended += 1;
+        if xuma_debug::on(xuma_debug::Cat::Placed) {
+            xuma_debug::record(xuma_debug::Cat::Placed, "texture ended", id, address, self.serial);
+        }
     }
 }
 
 /// A resource description without the words the title leaves unset (its stack's garbage): two
-/// records of one texture differ there (boxon-gpu-vk `resource::without_filler`).
+/// records of one texture differ there (xuma-gpu-vk `resource::without_filler`).
 fn without_filler(r: &[u32; 14]) -> [u32; 14] {
     let mut k = *r;
     // Words 1 (alignment, high half) and 13 (after the flags) carry no texture fact.

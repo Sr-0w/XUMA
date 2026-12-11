@@ -1,4 +1,4 @@
-//! Descriptor bytes made aside: the port of boxon-gpu-vk's heap sync thread (descriptor/sync.rs
+//! Descriptor bytes made aside: the port of xuma-gpu-vk's heap sync thread (descriptor/sync.rs
 //! `begin_sync_heaps` / `SyncedHeaps`, `sync_aside`: the per-slot `HostHeap::make_at` work of a
 //! submission on a thread of its own, beside the preparing, waited for before the lists go to the
 //! queue).
@@ -25,7 +25,7 @@
 //! by the batch's older bytes for the same slot. Until 2026-11-28 a submission turned collecting
 //! off (`aside_send(false)`), and a setup flush in the middle of an Execute (the fill ring or the
 //! setup job full while textures stream in) left the rest of that Execute's slot writes to
-//! overtake the helper (audit A0: 619 jobs and 4,282 byte writes in 135 s). boxon-gpu-vk
+//! overtake the helper (audit A0: 619 jobs and 4,282 byte writes in 135 s). xuma-gpu-vk
 //! needs no such rule: its sync thread and its recording threads each make a host slot from the
 //! title's record as it is at that moment, under the slot's lock (`HostHeap::mirror`,
 //! descriptor/host.rs:3131, `self.made.lock(index)` at 3170), so whoever writes last writes the
@@ -33,9 +33,9 @@
 //! stream instead; joining the helper before each direct write would keep it too, but puts the
 //! helper's time back on the renderer in exactly the Executes that stream textures.
 //!
-//! Guards carried over from boxon-gpu-vk: the work is done before the submission that reads it
+//! Guards carried over from xuma-gpu-vk: the work is done before the submission that reads it
 //! (`SyncedHeaps::drop` waits for the round); nothing of the recording reads the bytes (as there:
-//! "nothing of the preparing looks at them"). Left out: boxon-gpu-vk's early rounds
+//! "nothing of the preparing looks at them"). Left out: xuma-gpu-vk's early rounds
 //! (`BOXON_HEAP_SYNC_EARLY`): vkback gets the slots with the Execute, there is nothing to make
 //! before it. Image descriptors are made on the renderer (the job holds their bytes): an image
 //! view is destroyed by the renderer, a job holding only its handle could outlive it.
@@ -100,8 +100,8 @@ pub(crate) enum Located {
 
 /// The kind a buffer view over memory umem does not back is counted as (one place for the
 /// renderer's `write_buffer` and the jobs made aside): readable memory (CPU-attribute allocations,
-/// which would need boxon-gpu-vk's shadow copy) or no memory at all (stale words, unfilled
-/// descriptors: boxon-gpu-vk `buffer_srv` finds no shadow and nulls them too; parity-4 7edb71ad).
+/// which would need xuma-gpu-vk's shadow copy) or no memory at all (stale words, unfilled
+/// descriptors: xuma-gpu-vk `buffer_srv` finds no shadow and nulls them too; parity-4 7edb71ad).
 pub(crate) fn uncommitted_kind(addr: u64) -> &'static str {
     if crate::live::peek_small(addr, &mut [0u8; 4]) {
         "buffer view over memory umem does not back (CPU memory, null)"
@@ -365,7 +365,7 @@ struct Shared {
 
 type Helper = Arc<(Mutex<Shared>, Condvar)>;
 
-/// A round of the helper a submission waits for (boxon-gpu-vk `SyncedHeaps`).
+/// A round of the helper a submission waits for (xuma-gpu-vk `SyncedHeaps`).
 pub(crate) struct Ticket(Helper, u64);
 
 /// C9-10: a slot scope begins at `at` (a position among the submission's command buffers); the

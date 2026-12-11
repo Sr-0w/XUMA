@@ -417,7 +417,7 @@ impl crate::VulkanBackend {
             .filter(|&(_, _, a)| !cards.by_addr.contains_key(&a) && !cards.held.contains_key(&a))
             .collect();
         cand.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
-        use boxon_vkshader::emit::stores::{BUFFER, IMAGE};
+        use xuma_vkshader::emit::stores::{BUFFER, IMAGE};
         let mut made: Vec<umem::cardcopy::CardFill> = vec![];
         let mut room_left = room;
         // Room by the coldest copies (not read in the last 8 frames) when the limit is reached.

@@ -1,4 +1,4 @@
-//! Console container -> boxon-vkshader (translate-dir, native) -> DXIL ->
+//! Console container -> xuma-vkshader (translate-dir, native) -> DXIL ->
 //! dxil-spirv (dxil-probe, the heap-lowering interface of greenfield/shaders).
 //! Results are kept by container hash in the translator key's database (shaderdb.rs: one SQLite
 //! file per `cache_folder` key, in the shader store), not as files: no run folder holds a cache.
@@ -46,23 +46,23 @@ pub struct Translated {
     /// (`vs_inputs`) when the shader is translated, so the renderer needs no container.
     pub inputs: Option<Vec<(String, u32, u32, u32)>>,
     /// Why lane branches the console runs for every lane stayed per lane in this translation
-    /// (translate-dir's meta `kept_per_lane`, boxon-vkshader `HostShader::kept_per_lane`): counted
+    /// (translate-dir's meta `kept_per_lane`, xuma-vkshader `HostShader::kept_per_lane`): counted
     /// when a pipeline is made with it (lib.rs, rule 32).
     pub kept_per_lane: Option<String>,
     /// Pass E (`BOXON_HW_RT=1`): root acceleration-structure slots of lifted ray queries
-    /// (translate-dir's meta `ray_queries.tlas`, boxon-vkshader `RayQueries::tlas_srvs`):
+    /// (translate-dir's meta `ray_queries.tlas`, xuma-vkshader `RayQueries::tlas_srvs`):
     /// `(tlas_root_slot, table_root_slot, table_dword)`. The TLAS slot is an 's' root; its push-block
     /// address is the host top level of the console structure whose address is in the descriptor at
     /// that dword of that table (`draw.rs` `push_one`).
     pub tlas: Vec<(u32, u32, u32)>,
-    /// Contract C9.5: the kinds of memory stores the program makes (boxon-vkshader
+    /// Contract C9.5: the kinds of memory stores the program makes (xuma-vkshader
     /// `HostShader::stores`, meta `stores`); None: a meta made before it (may store anywhere).
     pub stores: Option<u8>,
 }
 
 /// A program's wave sizes as dxil-spirv reports them (dxil-probe's `wave` and `hwave`, from
 /// `dxil_spv_converter_get_compute_wave_size_range` and `..._heuristic_{min,max}_wave_size`): the
-/// `[WaveSize]` range the DXIL declares (boxon-vkshader sets it where the console's lanes matter,
+/// `[WaveSize]` range the DXIL declares (xuma-vkshader sets it where the console's lanes matter,
 /// lower.rs `s.wave_size`) and dxil-spirv's suggestion (wave32 for groups of up to 32 threads with
 /// subgroup operations). vkd3d-proton picks the subgroup size from the same numbers
 /// (vkd3d-shader dxil.c:1713-1765, state.c:3195-3283); `pipejob::subgroup_size` mirrors it.
@@ -220,7 +220,7 @@ pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Pat
 ///
 /// The one place that names it (rule 3): the live renderer (vkback-bridge) and `vk-store
 /// warm` both call it, so a warmed cache is the one the run reads. translate-dir is a child that
-/// inherits this process's environment, and its `--fingerprint` is boxon-vkshader's
+/// inherits this process's environment, and its `--fingerprint` is xuma-vkshader's
 /// `emit::translation_fingerprint()`: the translator's source hash, the value of every `BOXON_*`
 /// switch its source reads (collected by its build.rs), and the host's settings as translate-dir
 /// sets them (the early depth test, the wave and heap facts). So a switch added to the

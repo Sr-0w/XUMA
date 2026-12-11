@@ -52,7 +52,7 @@ const CHUNK: u64 = 4 << 20;
 // The stride table's third part (the top-level table's keys, hwrt.rs `hwrt_publish_tops`) is written
 // by the GPU in command order, not through the store: it shares no block with the entries the
 // store carries (strides and view addresses), so no update writes the store's copy over it.
-const _: () = assert!(boxon_vkshader::emit::TLAS_KEYS as u64 % BLOCK == 0 && boxon_vkshader::emit::VIEW_ADDRESSES as u64 % BLOCK == 0);
+const _: () = assert!(xuma_vkshader::emit::TLAS_KEYS as u64 % BLOCK == 0 && xuma_vkshader::emit::VIEW_ADDRESSES as u64 % BLOCK == 0);
 
 /// A piece of a slot update in staging: `count` records at device address `addr`.
 #[derive(Clone, Copy, Debug)]

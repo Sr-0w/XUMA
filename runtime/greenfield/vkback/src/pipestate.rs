@@ -153,10 +153,10 @@ pub fn topology(t: u32) -> vk::PrimitiveTopology {
 /// The pipeline state as the host makes it, with what it leaves out (each noted once per kind):
 /// logic ops (not applied yet), ForcedSampleCount (ignored, as vkd3d-proton), conservative rasterization
 /// on a device without the extension, the depth bounds test on a device without the feature
-/// (`depth_bounds_ok`; as boxon-gpu-vk pipeline/host.rs:695-708 then: the draws pass at every depth),
+/// (`depth_bounds_ok`; as xuma-gpu-vk pipeline/host.rs:695-708 then: the draws pass at every depth),
 /// and blending on integer targets.
 ///
-/// Integer targets: as boxon-gpu-vk pipeline/host.rs:166-188 `host_blend`. The console ignores
+/// Integer targets: as xuma-gpu-vk pipeline/host.rs:166-188 `host_blend`. The console ignores
 /// blending there and the title leaves it on (an `R8_UINT` world target, eb5061cc); Vulkan forbids
 /// it (no COLOR_ATTACHMENT_BLEND), as D3D12 does. Guards carried over: only when an integer target
 /// blends; one description for all targets (no IndependentBlendEnable) becomes a copy per target,
@@ -180,7 +180,7 @@ pub fn host_state(g: &GraphicsState, depth_bounds_ok: bool, conservative_ok: boo
     let blends = |i: usize| g.blend[if g.independent_blend { i } else { 0 }].blend_enable;
     let off: Vec<usize> = (0..count).filter(|&i| integer(i) && blends(i)).collect();
     if !off.is_empty() {
-        notes.push(("blending off on an integer render target (boxon-gpu-vk host_blend)", format!("rt {off:?} formats {:?}", &g.rt_formats[..count])));
+        notes.push(("blending off on an integer render target (xuma-gpu-vk host_blend)", format!("rt {off:?} formats {:?}", &g.rt_formats[..count])));
         if !g.independent_blend {
             g.independent_blend = true;
             g.blend = [g.blend[0]; 8];
@@ -369,7 +369,7 @@ impl ListState {
             }
             // Depth writes and the stencil write mask, as vkd3d-proton: the pipeline's
             // (depthWriteEnable only with the depth test, state.c:3925-3930), off for a read-only plane of
-            // the bound DSV (dsv_plane_write_enable, command.c:15350 and 8481-8493). boxon-gpu-vk leaves this
+            // the bound DSV (dsv_plane_write_enable, command.c:15350 and 8481-8493). xuma-gpu-vk leaves this
             // to vkd3d and puts such a texture in DEPTH_READ (draw.rs:4322 `depth_state`). A graphics pipeline
             // always has its state (make_gfx needs it), so `None` does not reach a draw.
             let (ro_depth, ro_stencil) = self.dsv_read_only;
@@ -707,7 +707,7 @@ impl Counts {
 }
 
 /// What a SPIR-V module uses that the pipeline state depends on: fragment shader interlock
-/// (rasterizer ordered views, boxon-vkshader 389db9ef), and an output decorated `BuiltIn
+/// (rasterizer ordered views, xuma-vkshader 389db9ef), and an output decorated `BuiltIn
 /// SampleMask` (SV_Coverage written: vkd3d-proton turns alpha to coverage off then, state.c:5092).
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct SpirvUses {

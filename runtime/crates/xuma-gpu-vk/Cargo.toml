@@ -1,5 +1,5 @@
 [package]
-name = "boxon-gpu-vk"
+name = "xuma-gpu-vk"
 description = "D3D12.X command streams and GPU memory, translated onto host D3D12."
 version.workspace = true
 edition.workspace = true
@@ -14,7 +14,7 @@ tracing.workspace = true
 anyhow.workspace = true
 boxon-formats.workspace = true
 boxon-pipeline.workspace = true
-boxon-vkshader = { path = "../../greenfield/vkshader" }
+xuma-vkshader = { path = "../../greenfield/vkshader" }
 boxon-core.workspace = true
 
 [build-dependencies]

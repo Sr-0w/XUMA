@@ -1,5 +1,5 @@
 [package]
-name = "boxon-vkshader"
+name = "xuma-vkshader"
 description = "D3D12.X shader containers (DXBC/DXIL + precompiled GFX10) to host shaders (Boxon vkback ABI)."
 version = "0.1.0"
 edition = "2024"

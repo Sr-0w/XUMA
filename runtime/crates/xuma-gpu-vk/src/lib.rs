@@ -124,7 +124,7 @@ mod watch;
 pub use upload::gpu_memory_by as upload_gpu_memory_by;
 
 /// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`.
-pub const TITLE_ADDRESS_BITS: u32 = boxon_vkshader::emit::TITLE_ADDRESS_BITS;
+pub const TITLE_ADDRESS_BITS: u32 = xuma_vkshader::emit::TITLE_ADDRESS_BITS;
 
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {

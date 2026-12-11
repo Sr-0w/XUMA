@@ -107,10 +107,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
-    pub(crate) host: boxon_vkshader::emit::HostShader,
+    pub(crate) host: xuma_vkshader::emit::HostShader,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
-    pub(crate) used: Vec<boxon_vkshader::UsedResource>,
+    pub(crate) used: Vec<xuma_vkshader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
@@ -168,36 +168,36 @@ impl Shader {
 #[cfg(windows)]
 impl Shader {
     /// The console programs of the container; `None` if they are not known.
-    pub(crate) fn programs(&self) -> Option<Vec<boxon_vkshader::NativeProgram>> {
-        use boxon_vkshader::{Container, FourCC};
+    pub(crate) fn programs(&self) -> Option<Vec<xuma_vkshader::NativeProgram>> {
+        use xuma_vkshader::{Container, FourCC};
         let c = Container::parse(&self.container).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        boxon_vkshader::native_programs(part.data).ok()
+        xuma_vkshader::native_programs(part.data).ok()
     }
 }
 
 /// Tells the translator, once and before the first shader, the host vkback runs shaders on
-/// (`boxon_vkshader::emit::set_vkback_host`, the settings vkback's translate-dir uses too).
+/// (`xuma_vkshader::emit::set_vkback_host`, the settings vkback's translate-dir uses too).
 #[cfg(windows)]
 pub(crate) fn translator_settings() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(boxon_vkshader::emit::set_vkback_host);
+    ONCE.call_once(xuma_vkshader::emit::set_vkback_host);
 }
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use boxon_vkshader::{Container, FourCC, HwStage};
+    use xuma_vkshader::{Container, FourCC, HwStage};
     // The translation depends on the host's settings (a view index past the heap's null slot).
     translator_settings();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
-        Some(part) => boxon_vkshader::native_programs(part.data).map_err(|e| e.to_string())?,
+        Some(part) => xuma_vkshader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
-        boxon_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        xuma_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
     let used = programs
@@ -226,7 +226,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// `BOXON_BVH_BUILDER=1` (legacy D3D12 switch) is unused here.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use boxon_vkshader::{Container, FourCC};
+    use xuma_vkshader::{Container, FourCC};
     let [shader] = shaders else { return false };
     if shader.stage != "compute" {
         return false;
@@ -235,8 +235,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         return false;
     };
     c.part(FourCC::DXIL)
-        .and_then(|part| boxon_vkshader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(boxon_vkshader::spill::is_spilled))
+        .and_then(|part| xuma_vkshader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(xuma_vkshader::spill::is_spilled))
 }
 
 
@@ -256,8 +256,8 @@ pub(crate) fn is_builder(this: This) -> bool {
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
 #[cfg(windows)]
-fn stores(program: &boxon_vkshader::NativeProgram) -> bool {
-    use boxon_vkshader::gfx10::{Encoding, decode};
+fn stores(program: &xuma_vkshader::NativeProgram) -> bool {
+    use xuma_vkshader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
         return true;
     };

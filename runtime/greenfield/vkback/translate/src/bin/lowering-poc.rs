@@ -8,14 +8,14 @@
 //! through vkback's `tools_fingerprint`) stay as they are.
 use std::{fmt::Write as _, fs, path::PathBuf};
 
-use boxon_vkshader::emit::{self, census, stage_name, vkback_meta as meta};
+use xuma_vkshader::emit::{self, census, stage_name, vkback_meta as meta};
 
 /// A compute container's group size (as translate-dir's).
 fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
-    let c = boxon_vkshader::Container::parse(container).ok()?;
-    let part = c.part(boxon_vkshader::FourCC::DXIL).or(c.part(boxon_vkshader::FourCC::ACCC))?;
-    boxon_vkshader::native_programs(part.data).ok()?.iter().find_map(|p| match &p.io {
-        boxon_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+    let c = xuma_vkshader::Container::parse(container).ok()?;
+    let part = c.part(xuma_vkshader::FourCC::DXIL).or(c.part(xuma_vkshader::FourCC::ACCC))?;
+    xuma_vkshader::native_programs(part.data).ok()?.iter().find_map(|p| match &p.io {
+        xuma_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     })
 }

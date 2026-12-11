@@ -8,7 +8,7 @@
 //! on the host stands in between (no slot write, no slot scope), so the guarantee is checked
 //! here instead of assumed:
 //!
-//! * [`read`]: each slot a list call read through a table (boxon-gpu-vk `draw::State::bind`
+//! * [`read`]: each slot a list call read through a table (xuma-gpu-vk `draw::State::bind`
 //!   sends the words the title's memory held at the call), kept with the serial of the submission
 //!   its op goes with at the latest;
 //! * [`completed`]: when the timeline reaches that serial, **before** the completion is told to
@@ -24,7 +24,7 @@
 //! What it cannot see: slots a program picks by an index it computes (no call names them), and a
 //! record changed and changed back inside the window. And, with direct descriptors and the skip
 //! (`BOXON_DIRECT_SKIP=1`), the reads the PE side no longer sends: those of views the shaders
-//! read from the record alone and at whose read the renderer does nothing (boxon-gpu-vk
+//! read from the record alone and at whose read the renderer does nothing (xuma-gpu-vk
 //! `descriptor::read_is_sent`). Under `VKB_STRICT` and with `XUMA_C9_EVIDENCE=1` every read is
 //! sent, so that the check covers every record a call reads: the validation runs' form.
 //!

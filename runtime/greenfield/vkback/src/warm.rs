@@ -1,7 +1,7 @@
 //! Pipeline warm-up (live): the pipelines draws asked for in earlier runs are made again while the
 //! title boots and loads, as soon as it creates them, before a draw asks.
 //!
-//! Mirrors the D3D12 path's early list (boxon-gpu-vk `pipeline::library`, `wanted_early` /
+//! Mirrors the D3D12 path's early list (xuma-gpu-vk `pipeline::library`, `wanted_early` /
 //! `note_used`, decision 0007): the title creates some 84,000 pipelines while it loads and draws
 //! with a few thousand; the ones a draw used before are known by key, and when the title creates
 //! one of them its pipeline is started on the workers at once. A pipeline met for the first time

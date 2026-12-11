@@ -1,5 +1,5 @@
 //! Textures shaders write that the title's own CPU code then reads (the D3D12 path's
-//! `boxon-gpu-vk` texback.rs, 895c0b8f). On the console the CPU and the GPU share one
+//! `xuma-gpu-vk` texback.rs, 895c0b8f). On the console the CPU and the GPU share one
 //! memory: what a compute pass stores into a texture is in title memory, in the console's tiling,
 //! for the CPU to read. Here a texture is an image of ours (vkback's arena, DEVICE_LOCAL, RADV's
 //! optimal tiling), so its title memory keeps what it held before. Simulation passes write
@@ -17,7 +17,7 @@
 //! The bytes are in title memory once the list has run, before the fences behind it move: no CPU
 //! landing, no host copy (unlike the D3D12 path, whose title memory is ordinary memory: there the
 //! texels go to a readback buffer and are tiled by `boxon_formats::Layout::tile` on the CPU).
-//! Bytes of the allocation no run covers (padding) are left alone, where boxon-gpu-vk rewrites them
+//! Bytes of the allocation no run covers (padding) are left alone, where xuma-gpu-vk rewrites them
 //! with what it read just before.
 //!
 //! Linear maps need no pass: the console keeps the 64x64 f16, 128x128 f36 and the 256x256
@@ -26,7 +26,7 @@
 //! Only textures that are copies (own or arena memory: swizzled, or linear where the layouts do
 //! not fit) are re-tiled here (`texback_slot`).
 //!
-//! Guards carried over from boxon-gpu-vk: kinds by (width, height, DXGI format) of 2D single-sample
+//! Guards carried over from xuma-gpu-vk: kinds by (width, height, DXGI format) of 2D single-sample
 //! textures; one plane only (`title_texture`: depth/stencil formats have none here, those go
 //! through twins); a texture whose allocation changed (released/replaced/remapped tickets) is not
 //! written: here the job is rebuilt when the image or its GPU range changes and dropped with the
@@ -36,13 +36,13 @@
 //!
 //! shortcut (as the D3D12 path's): by kind, not by texture, so textures of these kinds the title
 //! never reads are written back too (~1 MB per such list), and a slot read counts as a write
-//! (the twins' rule). What would prove the kinds complete: boxon-gpu-vk's `BOXON_READ_WATCH` on a
+//! (the twins' rule). What would prove the kinds complete: xuma-gpu-vk's `BOXON_READ_WATCH` on a
 //! longer run than rw1.
 
 use crate::*;
 
 /// The kinds written back: (width, height, DXGI format). The D3D12 path's default
-/// (`"256x256f41,256x256f16,64x64f16,128x128f36"`, texback.rs `kinds`): those boxon-gpu-vk's read
+/// (`"256x256f41,256x256f16,64x64f16,128x128f36"`, texback.rs `kinds`): those xuma-gpu-vk's read
 /// watch found the title's CPU code reading (R32_FLOAT, R32G32_FLOAT, R16G16_UINT).
 const KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
 

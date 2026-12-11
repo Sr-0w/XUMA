@@ -559,12 +559,12 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 
 /// Contract C8.2 (one write path, docs/xuma/one-write-path.md): a kernel read into title memory
 /// `[at, at + len)` returned. Its bytes are reported to the derived registry now that they are
-/// there, by the publication of the pre-write entry the read began with (`boxon_gpu_vk::title_write`:
+/// there, by the publication of the pre-write entry the read began with (`xuma_gpu_vk::title_write`:
 /// synchronised by page, guards opened for the kernel). `len`: the bytes the read wrote (the count it returned); for a read that failed or is
 /// still pending, the whole request, since part of it may have been written.
 /// `pending`: an overlapped read that has not finished. Its bytes land after this report with
 /// nothing to tell when: a rule-32 error if an object is made from that memory.
-fn kernel_read_done(writing: boxon_gpu_vk::TitleWrite, at: usize, len: usize, pending: bool, what: &str) {
+fn kernel_read_done(writing: xuma_gpu_vk::TitleWrite, at: usize, len: usize, pending: bool, what: &str) {
     if len != 0 && pending && umem::derived::any_over(at as u64, len as u64) {
         crate::loud::fail("a kernel read into title memory still pending when its call returned, over memory a derived object is made from (its completion is not reported)", || {
             format!("{what} into {at:#x}, {len} bytes")
@@ -586,7 +586,7 @@ pub extern "system" fn ReadFile(
             format!("ReadFile into {:#x}, {len} bytes", buffer as usize)
         });
     }
-    let writing = boxon_gpu_vk::title_write(buffer as usize, len as usize, boxon_gpu_vk::TitleWriteBy::Kernel);
+    let writing = xuma_gpu_vk::title_write(buffer as usize, len as usize, xuma_gpu_vk::TitleWriteBy::Kernel);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
@@ -608,7 +608,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             format!("fread into {:#x}, {total} bytes", buffer as usize)
         });
     }
-    let writing = boxon_gpu_vk::title_write(buffer as usize, total, boxon_gpu_vk::TitleWriteBy::Kernel);
+    let writing = xuma_gpu_vk::title_write(buffer as usize, total, xuma_gpu_vk::TitleWriteBy::Kernel);
     let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(buffer, size, count, stream);
     // (Whole elements read, and the element a short read may have begun.)
     kernel_read_done(writing, buffer as usize, if n >= count { total } else { n.saturating_add(1).saturating_mul(size).min(total) }, false, "fread");

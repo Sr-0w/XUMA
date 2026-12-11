@@ -96,12 +96,12 @@ impl HostPolicy {
         let address = imp::resolve(dll, symbol)?;
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
-            let ours = boxon_gpu_vk::titlewrite::import(name, address);
-            let ours = boxon_gpu_vk::port_descriptors::import(name, ours);
+            let ours = xuma_gpu_vk::titlewrite::import(name, address);
+            let ours = xuma_gpu_vk::port_descriptors::import(name, ours);
             if ours != address {
                 return Some(ours);
             }
-            return Some(boxon_gpu_vk::timeline::import(name, address));
+            return Some(xuma_gpu_vk::timeline::import(name, address));
         }
         Some(address)
     }
@@ -185,7 +185,7 @@ mod tests {
             };
             let resolved = policy.resolve(dll, &sym).expect(name);
             let host_fn = function(dll, name).expect(name);
-            let expected = boxon_gpu_vk::port_descriptors::import(name, boxon_gpu_vk::titlewrite::import(name, host_fn));
+            let expected = xuma_gpu_vk::port_descriptors::import(name, xuma_gpu_vk::titlewrite::import(name, host_fn));
             assert_eq!(resolved, expected, "{dll}!{name}");
             assert_ne!(resolved, host_fn, "{dll}!{name} must route to port_descriptors");
         }
@@ -209,12 +209,12 @@ mod tests {
 
         // Verify WARN throttling caps at first 20 warnings, then powers of two.
         for i in 0..20u64 {
-            assert!(boxon_gpu_vk::port_descriptors::should_warn_missed(i), "{i}");
+            assert!(xuma_gpu_vk::port_descriptors::should_warn_missed(i), "{i}");
         }
-        assert!(!boxon_gpu_vk::port_descriptors::should_warn_missed(20));
-        assert!(boxon_gpu_vk::port_descriptors::should_warn_missed(32));
-        assert!(!boxon_gpu_vk::port_descriptors::should_warn_missed(33));
-        assert!(boxon_gpu_vk::port_descriptors::should_warn_missed(64));
+        assert!(!xuma_gpu_vk::port_descriptors::should_warn_missed(20));
+        assert!(xuma_gpu_vk::port_descriptors::should_warn_missed(32));
+        assert!(!xuma_gpu_vk::port_descriptors::should_warn_missed(33));
+        assert!(xuma_gpu_vk::port_descriptors::should_warn_missed(64));
     }
 
     #[test]

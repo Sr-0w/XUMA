@@ -1,4 +1,4 @@
-//! Renderer port 2 (`BOXON_PORT_DESCRIPTORS=1`, read in `boxon-gpu-vk`'s
+//! Renderer port 2 (`BOXON_PORT_DESCRIPTORS=1`, read in `xuma-gpu-vk`'s
 //! `port_descriptors`): instruments caller-supplied descriptor-copy stores so
 //! the Vulkan frontend knows which shader-visible descriptor heap slots were
 //! written.
@@ -12,7 +12,7 @@
 //! Zero target binary RVAs or `.text` byte slices live here; site descriptors
 //! are supplied by the caller (for example from an external `TitleProfile`).
 
-/// The cells the stubs read, `#[repr(C)]` in `boxon-gpu-vk`: the heap's first
+/// The cells the stubs read, `#[repr(C)]` in `xuma-gpu-vk`: the heap's first
 /// byte, its length in bytes (0: none, nothing is marked), the map of slots
 /// (a byte each), the map of chunks (a byte for 128 slots).
 pub const MARKS_LEN: usize = 32;
@@ -255,7 +255,7 @@ mod tests {
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Synthetic `Marks` matching `boxon-gpu-vk`'s `#[repr(C)]` layout.
+    /// Synthetic `Marks` matching `xuma-gpu-vk`'s `#[repr(C)]` layout.
     #[repr(C)]
     struct Marks {
         start: u64,

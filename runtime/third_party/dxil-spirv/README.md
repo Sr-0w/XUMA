@@ -4,7 +4,7 @@ XUMA translates DXIL to SPIR-V with [dxil-spirv](https://github.com/HansKristian
 (Hans-Kristian Arntzen for Valve Corporation; MIT licence: `LICENSE-MIT` here, upstream `LICENSE.MIT` at the commit in `BASE`, copyright notice kept), with our changes on top: `xuma.patch`
 against the upstream commit in `BASE` (submodules at that commit's pins). The change: the wide
 root space (`DXIL_SPV_OPTION_WIDE_ROOT_SPACE`: title memory by 64-bit address through one root,
-for buffer loads/stores, atomic binop and cmpxchg), used by `boxon-vkshader`'s by-address code
+for buffer loads/stores, atomic binop and cmpxchg), used by `xuma-vkshader`'s by-address code
 (CONTRACTS.md C2/C7); and every module declares `SignedZeroInfNanPreserve` (NaN, infinities and
 signed zeros kept, as on the console's GPU: found by the Vulkan test host, shader-harness.md).
 

@@ -4,7 +4,7 @@
 use super::*;
 
 impl Live {
-    /// boxon-gpu-vk `queue::release_held`: runs what queues hold as far as their waits are met
+    /// xuma-gpu-vk `queue::release_held`: runs what queues hold as far as their waits are met
     /// (`present_queue`: at a present, runs everything except independent async queue remaps), each
     /// queue's in order, until nothing moves.
     pub(crate) fn release(&mut self, present_queue: Option<u64>) {

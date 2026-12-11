@@ -1,4 +1,4 @@
-//! Cutting a list at its value waits into parts (boxon-gpu-vk `list::cut`), as indices into the
+//! Cutting a list at its value waits into parts (xuma-gpu-vk `list::cut`), as indices into the
 //! list's recording (`Cut`); moved out of live.rs (rule 4) when the parts stopped copying Recs.
 
 use super::{Rec, ValueWait};
@@ -69,7 +69,7 @@ impl Cut {
     }
 }
 
-/// boxon-gpu-vk `list::cut`: a list cut at its value waits into parts, each with the waits it
+/// xuma-gpu-vk `list::cut`: a list cut at its value waits into parts, each with the waits it
 /// starts behind. Each part is a list of its own: the list's reset, the state calls before the
 /// part (without their slot reads, done already), the part's calls, the list's close. A wait
 /// before any work joins the waits of the part it starts. A list without a reset and a close is
@@ -150,7 +150,7 @@ mod tests {
     }
 
     /// A list cut at a value wait: each part runs the reset, the state before it (without its slot
-    /// reads), its own calls and the close; the wait itself runs in no part (boxon-gpu-vk `list::cut`).
+    /// reads), its own calls and the close; the wait itself runs in no part (xuma-gpu-vk `list::cut`).
     #[test]
     fn a_wait_cuts_a_list_into_parts_by_index() {
         let draw = [0u8; 16];

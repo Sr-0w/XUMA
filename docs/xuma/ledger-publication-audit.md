@@ -245,7 +245,7 @@ No game run. On the RX 7800 XT, release builds:
    (`title_keeps` keeps the ledger right); that path cannot be run here and was not.
 5. **Pages on a section of their own** (past the pool, a rule-32 error already): xmem publishes
    them; umem does not map them. Unchanged.
-6. **boxon-gpu-vk's own range tables** (`title_umem_mapped`, `title_gpu_only_mapped`, sections.rs
+6. **xuma-gpu-vk's own range tables** (`title_umem_mapped`, `title_gpu_only_mapped`, sections.rs
    `views`) are told by xmem around the calls, as before: other tables of mapping facts (audit
    P0-1's remainder), outside this change.
 7. **A host failure** leaves the host's view apart from the books (loud); the books now agree

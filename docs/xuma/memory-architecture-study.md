@@ -2,7 +2,7 @@
 
 Independent audit of the memory system of the Vulkan branch (`vulkan/xmem-windows`, code read at
 57ba8795; c46d63b8 on top of it changes docs only). Scope: `runtime/greenfield/umem`,
-`runtime/greenfield/vkback`, `runtime/crates/boxon-gpu-vk`, `runtime/crates/boxon-hle/src/modules/vk_hle`,
+`runtime/greenfield/vkback`, `runtime/crates/xuma-gpu-vk`, `runtime/crates/boxon-hle/src/modules/vk_hle`,
 `runtime/crates/boxon-loader/src/crash.rs`, the vk130-vk141 run logs and the saved crash pages.
 Nothing from `docs/victory/`, the `nat*` runs or the D3D12 implementation is used as evidence.
 
@@ -92,7 +92,7 @@ How far to trust each statement:
 * xmem keeps views as multi-page entries. Unmapping part of one removes the whole view, hides it
   in the OS, then maps the remainders again (`xmem.rs:3096-3118` [V]); the re-map results are
   ignored. Threads that touch the gap are rescued by the fault handler, which waits up to 1 s for
-  the address to come back (`boxon-gpu-vk/src/watch.rs:2069-2117`) [R].
+  the address to come back (`xuma-gpu-vk/src/watch.rs:2069-2117`) [R].
 * A decommit inside a committed-whole reservation is a `write_bytes(0)` with the table lock
   dropped, the memory staying read-write (`xmem.rs:3301-3316` [V]).
 
@@ -130,7 +130,7 @@ How far to trust each statement:
 ### 1.6 Remap, decommit, free, reuse
 
 * `CopyPageMappings`: ops recorded at the call, released by the renderer at their queue position,
-  applied by the `vkback-remaps` thread through `xmem::map_alias` (`boxon-gpu-vk/src/maporder.rs:113-170`,
+  applied by the `vkback-remaps` thread through `xmem::map_alias` (`xuma-gpu-vk/src/maporder.rs:113-170`,
   `queue.rs:448-539`) [R]. It moves mappings, never bytes. Sources are resolved **at apply time**
   (`xmem.rs:1947` [V]). Between call and apply, CPU and GPU see the old mapping.
 * `XMemMapPhysicalPages`, scatter maps, unmaps and frees apply at the call (`xmem.rs:1781-1869`) [R].
@@ -147,7 +147,7 @@ How far to trust each statement:
   the same submission, so the fence covers them (`vkback/src/landing.rs:38-171`, `exact.rs:421-447`,
   `texback.rs`) [R]. The only host-thread writes into title memory are timestamps, DirectStorage,
   title `ReadFile`, the decommit memset and `CopyDescriptors`.
-* `Present` returns at once (`boxon-gpu-vk/src/queue.rs:280-345`); the title is slowed only past
+* `Present` returns at once (`xuma-gpu-vk/src/queue.rs:280-345`); the title is slowed only past
   1 GiB of pending events, and live `lag_limit` is `u64::MAX` (`greenfield/wine/vkback-bridge/src/lib.rs:529`
   [V], `638-641` [R]).
 
@@ -164,11 +164,11 @@ How far to trust each statement:
 All [R] unless marked.
 
 * Write watch: `VirtualProtect(PAGE_READONLY)` per 64 KiB block on each known view of the page,
-  with a vectored handler that reopens the block and notes it (`boxon-gpu-vk/src/watch.rs:1473-1566`,
+  with a vectored handler that reopens the block and notes it (`xuma-gpu-vk/src/watch.rs:1473-1566`,
   `2331-2403`) [R]. Pages with more than 64 views, our pool window and GPU-only views are not
   covered (`watch.rs:1453`, `watch/umemranges.rs:10-44`) [R].
 * Notes of writes are put at the head of the next batch that ends with a queue call, with the
-  sequence number of that batch's first event (`boxon-gpu-vk/src/vklive.rs:400-420`) [R].
+  sequence number of that batch's first event (`xuma-gpu-vk/src/vklive.rs:400-420`) [R].
 
 ## 2. Architectural violations
 
@@ -217,7 +217,7 @@ There is no record of a physical page's owner or state, so no transition can be 
 * **Frame- or time-based triggers** [R]: guard "rest" of 3 ms (`watch.rs:1041-1057`), texture
   eviction idle 4 frames / 5 s (`residency.rs:124-135`), source sweep 6 s (`srclife.rs:25`), fence
   poll of 200 µs up to 20 s (`fence.rs:163-169`), remap give-up after 5 s (`vkback/src/maporder.rs:113`),
-  `BOXON_REMAP_SYNC` give-up after 2 s (`boxon-gpu-vk/src/maporder.rs:72-101`), DirectStorage kernel-read
+  `BOXON_REMAP_SYNC` give-up after 2 s (`xuma-gpu-vk/src/maporder.rs:72-101`), DirectStorage kernel-read
   retries with sleeps (`dstorage.rs:1596-1616`). CONTRACTS.md names `COOL_FRAMES`; that symbol is
   no longer in the tree [R].
 * `bufheap.free` reuses at once; discipline is left to the caller (`bufheap.rs:82-87`) [R].
@@ -240,7 +240,7 @@ Other ordering faults [R]:
 * Only `CopyPageMappings` is in the event stream; `xmem.rs` contains no call that records a map,
   unmap or free as an event.
 * `CopyPageMappings` resolves its source by address at apply time and pins nothing
-  (`boxon-gpu-vk/src/queue.rs:376-385`, `xmem.rs:1947` [V]). vk140: one deferred remap took
+  (`xuma-gpu-vk/src/queue.rs:376-385`, `xmem.rs:1947` [V]). vk140: one deferred remap took
   5,915 ms from release to done [V, log].
 * WRITTEN notes have no position of their own; the texture watch resolves the backing when the
   note is processed.

@@ -55,12 +55,12 @@ pub fn vkback_meta(s: &HostShader, threads: Option<[u32; 3]>) -> String {
     o += &s.static_samplers.iter().map(|q| format!("{{\"filter\":{},\"address\":[{},{},{}],\"bias\":{},\"aniso\":{},\"cmp\":{},\"border\":{},\"min_lod\":{},\"max_lod\":{}}}", q.filter_for_host(true), q.address[0], q.address[1], q.address[2], q.mip_lod_bias, q.max_anisotropy, q.comparison, q.border, q.min_lod, q.max_lod)).collect::<Vec<_>>().join(",");
     o += "]";
     // A compute program's group size: a dispatch counted in threads (`DispatchX` flag 0x20) runs
-    // the groups that hold them, as boxon-gpu-vk's `dispatch_groups` does. Taken from the native
-    // programs as boxon-gpu-vk's `pipeline::translate` takes it.
+    // the groups that hold them, as xuma-gpu-vk's `dispatch_groups` does. Taken from the native
+    // programs as xuma-gpu-vk's `pipeline::translate` takes it.
     if let Some([x, y, z]) = threads {
         write!(o, ",\"threads\":[{x},{y},{z}]").unwrap();
     }
-    // Lane branches the console runs for every lane that stayed per lane, and why (boxon-vkshader
+    // Lane branches the console runs for every lane that stayed per lane, and why (xuma-vkshader
     // `HostShader::kept_per_lane`): vkback counts the pipeline (rule 32).
     if let Some(why) = s.kept_per_lane {
         write!(o, ",\"kept_per_lane\":{}", json_str(why)).unwrap();
@@ -68,7 +68,7 @@ pub fn vkback_meta(s: &HostShader, threads: Option<[u32; 3]>) -> String {
     // Contract C9.5: the kinds of memory stores the program makes (vkback: the op's writer set).
     write!(o, ",\"stores\":{}", s.stores).unwrap();
     // Pass E (`BOXON_HW_RT=1`): the traversal loops found and lifted to `RayQuery`, and the root
-    // acceleration-structure SRVs the host fills (boxon-vkshader `HostShader::ray_queries`):
+    // acceleration-structure SRVs the host fills (xuma-vkshader `HostShader::ray_queries`):
     // `[tlas_root_slot, table_root_slot, table_dword]`; the TLAS slot is also in `root_srvs`, so
     // dxil-probe gives it a push-block root address (OpConvertUToAccelerationStructureKHR).
     let q = &s.ray_queries;

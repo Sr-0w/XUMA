@@ -57,10 +57,10 @@ const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// Title addresses the GPU reaches lie below `1 << TITLE_TOP_BITS`: umem's title window, which
-/// shaders read by address (`boxon_vkshader::emit::TITLE_ADDRESS_BITS`, the one definition).
+/// shaders read by address (`xuma_vkshader::emit::TITLE_ADDRESS_BITS`, the one definition).
 /// Title memory above it is read as 0 by shaders that reach it by address; placed there it lost
 /// vehicle panels and faces (#218, when the D3D12 path's directory ended there).
-const TITLE_TOP_BITS: u32 = boxon_gpu_vk::TITLE_ADDRESS_BITS;
+const TITLE_TOP_BITS: u32 = xuma_gpu_vk::TITLE_ADDRESS_BITS;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -132,7 +132,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
-        // copy (`boxon_gpu_vk`, decision 0007); placeholders cannot be
+        // copy (`xuma_gpu_vk`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
@@ -200,10 +200,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
     }
     if !at.is_null() && !placeholder {
-        boxon_gpu_vk::title_memory_allocated(at as usize, size);
+        xuma_gpu_vk::title_memory_allocated(at as usize, size);
     } else if !at.is_null() {
         // Pages come to be there only by views the runtime maps (`BOXON_HOLES_TOLD`).
-        boxon_gpu_vk::title_placeholder_reserved(at as usize, size);
+        xuma_gpu_vk::title_placeholder_reserved(at as usize, size);
     }
     if whole && !at.is_null() {
         committed_whole().insert(at as usize, size);
@@ -724,7 +724,7 @@ impl Drop for Section {
                 })
             };
         }
-        boxon_gpu_vk::title_memory_section_gone(self.handle as usize);
+        xuma_gpu_vk::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -1160,7 +1160,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    boxon_gpu_vk::title_memory_section(handle as usize, size as u64, false);
+    xuma_gpu_vk::title_memory_section(handle as usize, size as u64, false);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1455,7 +1455,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 pub(crate) fn crash_note(at: usize) -> Option<String> {
     // Diagnostic for corruption G: a page-mapping copy still queued over this page, checked first so an
     // address with no page mapped yet (the copy not applied) is reported too.
-    let pending_seq = boxon_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
+    let pending_seq = xuma_gpu_vk::remap_pending_over((at & !(PAGE - 1)) as u64, PAGE as u64);
     let physical = PHYSICAL.try_lock().ok()?;
     let Some(slice) = physical.slice_at_try(at) else {
         // No physical page of the title's (no xmem view): committed memory, umem's, or nothing.
@@ -1500,7 +1500,7 @@ pub(crate) fn crash_note(at: usize) -> Option<String> {
             _ => "bytes n/a",
         };
         // G: the last shader that stored by address into the page at this address (BOXON_PAGE_USAGE runs).
-        let w = boxon_gpu_vk::last_gpu_writer(a as u64).map_or(String::new(), |id| format!("; last GPU store by shader {}", id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let w = xuma_gpu_vk::last_gpu_writer(a as u64).map_or(String::new(), |id| format!("; last GPU store by shader {}", id.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()));
         format!("{a:#x}{} [{title}; {os}{w}]", if gpu_only_space(a, PAGE) { "(gpu)" } else { "" })
     }).collect();
     list.sort();
@@ -1592,11 +1592,11 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 
 /// Our own write into `len` bytes of physical `pages` from `offset` is about to be made through a
 /// view of the runtime's own (a DirectStorage page list, whole or in part): the one pre-write
-/// entry (C8 step 5, boxon-gpu-vk watch/prewrite.rs), which synchronises by page before the
+/// entry (C8 step 5, xuma-gpu-vk watch/prewrite.rs), which synchronises by page before the
 /// bytes change. What it returns is published by the writer when the bytes are there.
-pub(crate) fn pages_write(pages: &[usize], offset: usize, len: usize) -> boxon_gpu_vk::TitleWrite {
+pub(crate) fn pages_write(pages: &[usize], offset: usize, len: usize) -> xuma_gpu_vk::TitleWrite {
     let numbers: Vec<u64> = pages.iter().map(|&p| p as u64).collect();
-    boxon_gpu_vk::title_write_pages(&numbers, offset, len)
+    xuma_gpu_vk::title_write_pages(&numbers, offset, len)
 }
 
 /// What the title's mapping calls cost since the last asking, for the
@@ -1745,7 +1745,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     let mut costed = Costed::begin(Some(n));
-    let _called = boxon_gpu_vk::timeline::span("the title's XMemMapPhysicalPages");
+    let _called = xuma_gpu_vk::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
@@ -1754,8 +1754,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`boxon_gpu_vk::title_memory_remapping`).
-    let _changing = boxon_gpu_vk::title_memory_remapping();
+    // into that gap (`xuma_gpu_vk::title_memory_remapping`).
+    let _changing = xuma_gpu_vk::title_memory_remapping();
     // Pages that show the pages asked for already, at these addresses:
     // nothing to do ("remap same", above `Physical`).
     if let Some(pages) = &pages
@@ -1764,8 +1764,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     {
         #[cfg(all(windows, feature = "diagnostics"))]
         {
-            boxon_gpu_vk::count_page_ops(0, n as u64);
-            boxon_gpu_vk::count_page_ops(1, n as u64);
+            xuma_gpu_vk::count_page_ops(0, n as u64);
+            xuma_gpu_vk::count_page_ops(1, n as u64);
         }
         return address;
     }
@@ -1860,7 +1860,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
-/// copies (`boxon_gpu_vk`, queue `CopyPageMappingsBatchX`):
+/// copies (`xuma_gpu_vk`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
@@ -1870,7 +1870,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _busy = Busy::begin();
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = boxon_gpu_vk::title_memory_remapping();
+    let _changing = xuma_gpu_vk::title_memory_remapping();
     // Every page of `to` shows what `from` shows there already: nothing to do
     // ("remap same", above `Physical`).
     if from != 0
@@ -1879,8 +1879,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     {
         #[cfg(all(windows, feature = "diagnostics"))]
         {
-            boxon_gpu_vk::count_page_ops(0, len.div_ceil(PAGE) as u64);
-            boxon_gpu_vk::count_page_ops(1, len.div_ceil(PAGE) as u64);
+            xuma_gpu_vk::count_page_ops(0, len.div_ceil(PAGE) as u64);
+            xuma_gpu_vk::count_page_ops(1, len.div_ceil(PAGE) as u64);
         }
         return true;
     }
@@ -2000,7 +2000,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             }
             ops.push(Op::new(to, slice.flatten()));
         }
-        let _changing = boxon_gpu_vk::title_memory_remapping();
+        let _changing = xuma_gpu_vk::title_memory_remapping();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -2053,7 +2053,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = boxon_gpu_vk::title_memory_remapping();
+        let _changing = xuma_gpu_vk::title_memory_remapping();
         ok &= change(&mut physical, ops);
     }
     ok
@@ -2079,7 +2079,7 @@ const GROUP: usize = 64;
 fn side_by_side() -> usize {
     // Diagnostics: 1 and 8 by turns.
     #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(on) = boxon_gpu_vk::switched("BOXON_MAP_THREADS") {
+    if let Some(on) = xuma_gpu_vk::switched("BOXON_MAP_THREADS") {
         return if on { 8 } else { 1 };
     }
     match asked_threads() {
@@ -2192,14 +2192,14 @@ impl Op {
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     #[cfg(all(windows, feature = "diagnostics"))]
-    boxon_gpu_vk::count_page_ops(0, ops.len() as u64);
+    xuma_gpu_vk::count_page_ops(0, ops.len() as u64);
     {
         // The page already shown at that address, as a view of its own: nothing changes, on the console
         // as here (same bytes, same mapping); no unmap and map again (each a GPU unbind and bind).
         let before = ops.len();
         ops.retain(|op| op.slice.as_ref().is_none_or(|want| !physical.shows(op.at, want)));
         #[cfg(all(windows, feature = "diagnostics"))]
-        boxon_gpu_vk::count_page_ops(1, (before - ops.len()) as u64);
+        xuma_gpu_vk::count_page_ops(1, (before - ops.len()) as u64);
         let _ = before;
     }
     for op in &mut ops {
@@ -2212,7 +2212,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     op.pool = slice.section.pool.is_some();
                     op.was = Some(slice);
                 }
-                boxon_gpu_vk::title_memory_unmapping(op.at, PAGE);
+                xuma_gpu_vk::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
             }
@@ -2270,7 +2270,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             let run_len = run.len() * PAGE;
             for op in &run {
-                boxon_gpu_vk::title_gpu_only_mapped(op.at, PAGE, false);
+                xuma_gpu_vk::title_gpu_only_mapped(op.at, PAGE, false);
             }
             super::viewspace::hidden(run_start, run_len);
             batch_ops.push(super::umem::gpu_only_unmap_op(run_start, run_len));
@@ -2296,7 +2296,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             let run_len = run.len() * PAGE;
             for op in &run {
                 if op.had {
-                    boxon_gpu_vk::title_gpu_only_mapped(op.at, PAGE, false);
+                    xuma_gpu_vk::title_gpu_only_mapped(op.at, PAGE, false);
                     super::viewspace::hidden(op.at, PAGE);
                 }
             }
@@ -2317,7 +2317,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         for run in pending_maps {
             if ok_batch {
                 for op in &run {
-                    boxon_gpu_vk::title_gpu_only_mapped(op.at, PAGE, true);
+                    xuma_gpu_vk::title_gpu_only_mapped(op.at, PAGE, true);
                 }
             } else if let Some(first) = run.first() {
                 tracing::warn!(address = format_args!("{:#x}", first.at), len = run.len() * PAGE, "pool pages not shown (GPU-only batched view)");
@@ -2341,7 +2341,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             let run_len = run.len() * PAGE;
             for op in &run {
-                boxon_gpu_vk::title_umem_mapped(op.at, PAGE, false);
+                xuma_gpu_vk::title_umem_mapped(op.at, PAGE, false);
             }
             super::viewspace::hidden(run_start, run_len);
             cpu_batch_ops.push(super::umem::pool_unmap_op(run_start, run_len));
@@ -2357,7 +2357,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 continue;
             }
             if op.had && op.pool {
-                boxon_gpu_vk::title_umem_mapped(op.at, PAGE, false);
+                xuma_gpu_vk::title_umem_mapped(op.at, PAGE, false);
                 super::viewspace::hidden(op.at, PAGE);
             } else {
                 // umem replaces the placeholder with its view (`MapViewOfFile3`).
@@ -2414,7 +2414,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 continue;
             }
             for op in run {
-                boxon_gpu_vk::title_umem_mapped(op.at, PAGE, true);
+                xuma_gpu_vk::title_umem_mapped(op.at, PAGE, true);
                 done.push((op, true));
             }
         }
@@ -2432,8 +2432,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some(slice) if done => {
                 // As in `map`.
                 physical.view_insert(op.at, PAGE, &slice);
-                boxon_gpu_vk::title_memory_remapped(op.at, PAGE);
-                boxon_gpu_vk::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                xuma_gpu_vk::title_memory_remapped(op.at, PAGE);
+                xuma_gpu_vk::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -2678,10 +2678,10 @@ fn map_runs_inner(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fai
             }
             for (at, len, slice) in runs {
                 physical.holes.remove(&at);
-                boxon_gpu_vk::title_gpu_only_mapped(at, len, true);
+                xuma_gpu_vk::title_gpu_only_mapped(at, len, true);
                 physical.view_insert(at, len, &slice);
-                boxon_gpu_vk::title_memory_remapped(at, len);
-                boxon_gpu_vk::title_memory_view(at, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                xuma_gpu_vk::title_memory_remapped(at, len);
+                xuma_gpu_vk::title_memory_view(at, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
             }
             return true;
         }
@@ -2705,10 +2705,10 @@ fn map_runs_inner(physical: &mut Physical, runs: Vec<(usize, usize, Slice)>, fai
                 return false;
             }
             for (at, len, slice) in &prepared {
-                boxon_gpu_vk::title_umem_mapped(*at, *len, true);
+                xuma_gpu_vk::title_umem_mapped(*at, *len, true);
                 physical.view_insert(*at, *len, slice);
-                boxon_gpu_vk::title_memory_remapped(*at, *len);
-                boxon_gpu_vk::title_memory_view(*at, *len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                xuma_gpu_vk::title_memory_remapped(*at, *len);
+                xuma_gpu_vk::title_memory_view(*at, *len, slice.section.handle as usize, (slice.index * PAGE) as u64);
             }
             return true;
         }
@@ -2746,9 +2746,9 @@ fn map_with(physical: &mut Physical, base: usize, len: usize, slice: Slice, reco
         physical.view_insert(base, len, &slice);
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
-    boxon_gpu_vk::title_memory_remapped(base, len);
+    xuma_gpu_vk::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    boxon_gpu_vk::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    xuma_gpu_vk::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     true
 }
 
@@ -2826,7 +2826,7 @@ fn show_pool(base: usize, len: usize, offset: u64, kept: bool) -> bool {
             let _ = super::umem::pool_hide(base, len); // what was mapped of it goes: loud in umem
             return false;
         }
-        boxon_gpu_vk::title_gpu_only_mapped(base, len, true);
+        xuma_gpu_vk::title_gpu_only_mapped(base, len, true);
         return true;
     }
     // Native Windows `umem` (`MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE)`)
@@ -2841,7 +2841,7 @@ fn show_pool(base: usize, len: usize, offset: u64, kept: bool) -> bool {
         let _ = super::umem::pool_hide(base, len); // what was mapped of it goes: loud in umem
         return false;
     }
-    boxon_gpu_vk::title_umem_mapped(base, len, true);
+    xuma_gpu_vk::title_umem_mapped(base, len, true);
     true
 }
 
@@ -2861,12 +2861,12 @@ fn pool_hide_cut(cut: (usize, usize)) -> bool {
 fn hide(at: usize, len: usize, pool: bool, cut: (usize, usize)) -> bool {
     if pool && gpu_only_space(at, len) {
         // A GPU-only view ([`show_pool`]): only umem's GPU mapping goes; the placeholder was never touched.
-        boxon_gpu_vk::title_gpu_only_mapped(at, len, false);
+        xuma_gpu_vk::title_gpu_only_mapped(at, len, false);
         super::viewspace::hidden(at, len);
         return pool_hide_cut(cut);
     }
     if pool {
-        boxon_gpu_vk::title_umem_mapped(at, len, false);
+        xuma_gpu_vk::title_umem_mapped(at, len, false);
         super::viewspace::hidden(at, len);
         // umem restores the placeholder (`UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)`).
         return pool_hide_cut(cut);
@@ -2911,7 +2911,7 @@ pub(crate) fn write_title(at: usize, data: &[u8]) -> bool {
     // C8 step 5: the one pre-write entry first (synchronised by page, guards opened), before the
     // bytes change, whatever the path they take below; published when they are there (the bytes
     // reported to the derived registry: an emulated GPU write is a write like any other, C8.2).
-    let write = boxon_gpu_vk::title_write(at, data.len(), boxon_gpu_vk::TitleWriteBy::Copy);
+    let write = xuma_gpu_vk::title_write(at, data.len(), xuma_gpu_vk::TitleWriteBy::Copy);
     let mut done = 0;
     let mut ok = true;
     while done < data.len() {
@@ -3024,9 +3024,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             };
             let split = at < base || at + size > end;
             if split {
-                boxon_gpu_vk::title_memory_splitting(at, size);
+                xuma_gpu_vk::title_memory_splitting(at, size);
             }
-            boxon_gpu_vk::title_memory_unmapping(at, size);
+            xuma_gpu_vk::title_memory_unmapping(at, size);
             let gone = counted(Call::Unmap, || hide(at, size, slice.section.pool.is_some(), cut(at, size)));
             if !gone {
                 host_failed("unmap: the view was not hidden (it stays recorded)", at, size);
@@ -3065,10 +3065,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         if at < base || at + size > end {
-            boxon_gpu_vk::title_memory_splitting(at, size);
+            xuma_gpu_vk::title_memory_splitting(at, size);
             overhangs.push((at, size, slice.clone()));
         }
-        boxon_gpu_vk::title_memory_unmapping(at, size);
+        xuma_gpu_vk::title_memory_unmapping(at, size);
         if slice.section.pool.is_some() {
             if gpu_only_space(at, size) {
                 gpu_pool.push((at, size, slice));
@@ -3095,7 +3095,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if !gpu_pool.is_empty() {
         let mut ops = Vec::new();
         for &(at, size, _) in &gpu_pool {
-            boxon_gpu_vk::title_gpu_only_mapped(at, size, false);
+            xuma_gpu_vk::title_gpu_only_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
@@ -3122,7 +3122,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if !cpu_pool.is_empty() {
         let mut ops = Vec::new();
         for &(at, size, _) in &cpu_pool {
-            boxon_gpu_vk::title_umem_mapped(at, size, false);
+            xuma_gpu_vk::title_umem_mapped(at, size, false);
             super::viewspace::hidden(at, size);
             push_unmap(&mut ops, at, size);
         }
@@ -3208,7 +3208,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    let (gpu_optimal, standard) = boxon_gpu_vk::console::current().title_memory();
+    let (gpu_optimal, standard) = xuma_gpu_vk::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
         title_used: counters.PagefileUsage,
@@ -3250,7 +3250,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let Some(size) = size.checked_next_multiple_of(2 * MIB) else {
         return 0;
     };
-    let standard = boxon_gpu_vk::console::current().title_memory().1;
+    let standard = xuma_gpu_vk::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
@@ -3292,7 +3292,7 @@ fn gpu_work_check(what: &'static str, base: usize, len: usize) {
     if QUEUE_ORDERED.with(|c| c.get()) > 0 {
         return;
     }
-    if let Some(state) = boxon_gpu_vk::gpu_work_over(base as u64, len as u64) {
+    if let Some(state) = xuma_gpu_vk::gpu_work_over(base as u64, len as u64) {
         // C0 (remediation step 2): the console changes page tables at the call and leaves it to the
         // title not to change pages its sent, unfinished work names; XUMA checks that discipline.
         umem::loud::fail("C0: the title changes pages its unfinished GPU work names", || format!("{what} {base:#x}+{len:#x}: {state}"));
@@ -3333,7 +3333,7 @@ pub(crate) extern "system" fn title_virtual_free(address: *mut c_void, size: usi
             // nothing for other addresses (`free_range` looks up blocks by their start).
             super::umem::free_range(address as usize, 0, true);
         }
-        boxon_gpu_vk::title_memory_freed(address as usize, size);
+        xuma_gpu_vk::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -3582,7 +3582,7 @@ mod tests {
         assert!(before.title_used > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
-        let standard = boxon_gpu_vk::console::current().title_memory().1;
+        let standard = xuma_gpu_vk::console::current().title_memory().1;
         assert_eq!(XMemTransferMemory(0, standard), 0, "over budget");
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
@@ -3792,7 +3792,7 @@ mod tests {
                 // (Once at least: the mapping thread may be done before this
                 // one's first turn.)
                 while reads == 0 || !stop.load(Ordering::Relaxed) {
-                    let _reading = boxon_gpu_vk::title_memory_reading();
+                    let _reading = xuma_gpu_vk::title_memory_reading();
                     // SAFETY: the page is mapped whenever no change of
                     // mapping is under way, and none is while `_reading`
                     // is held.

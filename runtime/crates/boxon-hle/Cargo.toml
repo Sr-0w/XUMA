@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 boxon-core.workspace = true
-boxon-gpu-vk = { workspace = true, features = ["vklive"] }
+xuma-gpu-vk = { workspace = true, features = ["vklive"] }
 boxon-loader.workspace = true
 boxon-pe.workspace = true
 boxon-formats.workspace = true
@@ -64,7 +64,7 @@ vkback-bridge = { path = "../../greenfield/vkback-bridge" }
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["boxon-gpu-vk/diagnostics", "boxon-loader/diagnostics", "dep:windows", "dep:windows-core"]
+diagnostics = ["xuma-gpu-vk/diagnostics", "boxon-loader/diagnostics", "dep:windows", "dep:windows-core"]
 
 [lints]
 workspace = true

@@ -49,7 +49,7 @@ use crate::HleModule;
 /// keeps the title's `XboxBvhBuilder.dll` behind ours while it may be needed.
 pub(crate) fn wrapping() -> Vec<&'static str> {
     let mut w = Vec::new();
-    if boxon_gpu_vk::hwrt::builder_allowed() {
+    if xuma_gpu_vk::hwrt::builder_allowed() {
         w.push("xboxbvhbuilder.dll");
     }
     w
@@ -85,7 +85,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xsystem::module());
     // Pass E (`BOXON_HW_RT=1`, off by default): the title's ray-tracing structure builder is
     // ours; with the switch off its own DLL loads and its builder programs run translated.
-    if boxon_gpu_vk::hwrt::requested() {
+    if xuma_gpu_vk::hwrt::requested() {
         all.push(vk_hle::xboxbvh::module());
     }
     all

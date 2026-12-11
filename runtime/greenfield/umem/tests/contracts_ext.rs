@@ -799,7 +799,7 @@ fn protection(at: usize) -> u32 {
 /// through its other view B, and the write is seen at A. So a write watch armed on one view of a
 /// page reports nothing of the writes through its other views: the watch has to arm every alias
 /// (the title's linear pool view and our own pool window included).
-/// umem has no write watch (it lives in boxon-gpu-vk `watch.rs`): the full T12 is specified in
+/// umem has no write watch (it lives in xuma-gpu-vk `watch.rs`): the full T12 is specified in
 /// the report (write through alias B of a page armed at A is reported; a write between the first
 /// fill and the arming is reported; a kernel write into a guarded block succeeds and is reported).
 #[cfg(windows)]

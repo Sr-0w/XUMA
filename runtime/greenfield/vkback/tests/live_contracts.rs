@@ -1,4 +1,4 @@
-//! The renderer behind the title's event stream (vkback live), fed the events boxon-gpu-vk records
+//! The renderer behind the title's event stream (vkback live), fed the events xuma-gpu-vk records
 //! (vicrec format: kind, sequence, length, payload): closure D5 and A1. A process of its own: the
 //! live loop starts threads (the watcher, the shader store) that keep umem's windows for the rest
 //! of the process, which no other test of it could then reserve.
@@ -26,7 +26,7 @@ fn live() -> vkback::live::Live {
     vkback::live::Live::new(be, Box::new(|_| {}))
 }
 
-/// One CALL event: `entry` (boxon-gpu-vk record.rs `Entry`) on object `this`, `args` encoded.
+/// One CALL event: `entry` (xuma-gpu-vk record.rs `Entry`) on object `this`, `args` encoded.
 fn call_event(seq: u64, entry: u16, this: u64, args: &[u8]) -> Vec<u8> {
     let mut payload = entry.to_le_bytes().to_vec();
     payload.extend_from_slice(&this.to_le_bytes());

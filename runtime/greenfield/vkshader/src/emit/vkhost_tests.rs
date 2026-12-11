@@ -6,9 +6,9 @@
 //! test's own check runs on each backend's result, labelled "vulkan" for this one: the same
 //! expectations on both.
 //!
-//! Where it lives: vkback depends on boxon-vkshader (the t255 tables, the record format), so
-//! boxon-vkshader's tests reach vkback through a dev-dependency, a cycle cargo allows for tests.
-//! Their boxon-vkshader is then a second copy of the crate, whose types are not vkback's: what
+//! Where it lives: vkback depends on xuma-vkshader (the t255 tables, the record format), so
+//! xuma-vkshader's tests reach vkback through a dev-dependency, a cycle cargo allows for tests.
+//! Their xuma-vkshader is then a second copy of the crate, whose types are not vkback's: what
 //! crosses is plain data, the DXIL and the translate-dir meta ([`super::vkback_meta`], the one
 //! writer of the interface a run reads), as in a run.
 //!

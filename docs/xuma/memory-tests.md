@@ -84,7 +84,7 @@ Also failing on this machine in the older `umem/tests/sparse_mode.rs`: three 487
 * Present (C6): the title's Present waits until the renderer published the end of frame N-2
   (`XUMA_PRESENT_DEPTH`, default 2, the console's depth still to verify) once a renderer registered
   itself for frame pacing (`umem::register_frame_pacing_renderer`). T13's model is to be ported to it.
-* Known, not ours: `boxon-gpu-vk` `list::tests::dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording`
+* Known, not ours: `xuma-gpu-vk` `list::tests::dispatch_mesh_and_dispatch_mesh_x_vtable_and_recording`
   fails in the full suite (also on the base) and passes alone: tests share the global draw counters;
   the test must be fixed to read its own counts.
 

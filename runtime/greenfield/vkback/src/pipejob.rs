@@ -981,7 +981,7 @@ mod wave_tests {
         assert_eq!(subgroup_size(w([0, 0, 0], [0, 32]), true), Some(32));
         // ... but only shaders with subgroup operations get a size (state.c:3195)
         assert_eq!(subgroup_size(w([0, 0, 0], [0, 32]), false), None);
-        // f22a76fc / df11dcd0: [WaveSize(32)] from boxon-vkshader
+        // f22a76fc / df11dcd0: [WaveSize(32)] from xuma-vkshader
         assert_eq!(subgroup_size(w([32, 0, 0], [0, 0]), true), Some(32));
         assert_eq!(subgroup_size(w([32, 0, 0], [0, 0]), false), Some(32));
         // 4a05640e (64 threads, ballots) and 4115dd63 (none): the driver's choice

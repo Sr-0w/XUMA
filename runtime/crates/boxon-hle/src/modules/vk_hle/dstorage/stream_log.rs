@@ -168,10 +168,10 @@ pub(crate) fn file_read<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// This worker's stages since the last call, which starts them again;
-/// `waits_before`: [`boxon_gpu_vk::lock_waits`] when the request started.
+/// `waits_before`: [`xuma_gpu_vk::lock_waits`] when the request started.
 pub(crate) fn take_stages(waits_before: [u64; 2]) -> Stages {
     let mut stages = CURRENT.with(|c| c.replace(Stages::default()));
-    let waits = boxon_gpu_vk::lock_waits();
+    let waits = xuma_gpu_vk::lock_waits();
     stages.ns[Stage::GuardWait as usize] = waits[0] - waits_before[0];
     stages.ns[Stage::LiveWait as usize] = waits[1] - waits_before[1];
     stages

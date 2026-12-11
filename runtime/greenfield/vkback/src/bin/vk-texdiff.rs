@@ -9,7 +9,7 @@
 //!   `gpu_fill_prepare` + detile.comp, which copies `detile_runs` runs word by word), the image's first
 //!   level (lib.rs `make_image`: `base_level` for placed textures) and levels below `hold_from`
 //!   cleared, vkback fmt.rs formats and viewdesc.rs `components`.
-//! - D3D12 path, mirrored here from its source (rule 9): boxon-gpu-vk resource.rs `texture_layout`
+//! - D3D12 path, mirrored here from its source (rule 9): xuma-gpu-vk resource.rs `texture_layout`
 //!   (:152), `fills` (:1559), `read_from` (:1324), `base_level` (:1336), `pc_format` (:245),
 //!   texture.rs `staging` (:1845) and `Staging::detile` (:1500: levels it does not hold are zeros)
 //!   over boxon-formats' detile; vkd3d-proton's DXGI to Vulkan table (utils.c:48-168) and view
@@ -30,16 +30,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use boxon_formats::texture as vf;
 
-/// The D3D12 path's decisions, mirrored from boxon-gpu-vk and vkd3d-proton (each with its source).
+/// The D3D12 path's decisions, mirrored from xuma-gpu-vk and vkd3d-proton (each with its source).
 mod d3d12 {
     use super::*;
 
-    /// boxon-gpu-vk resource.rs:1559 `fills`.
+    /// xuma-gpu-vk resource.rs:1559 `fills`.
     pub fn fills(d: &ResourceDesc) -> bool {
         d.dimension != 1 && d.flags & 7 == 0
     }
 
-    /// boxon-gpu-vk resource.rs:245 `pc_format`.
+    /// xuma-gpu-vk resource.rs:245 `pc_format`.
     pub fn pc_format(f: u32) -> u32 {
         match f {
             118 => 45,
@@ -49,7 +49,7 @@ mod d3d12 {
         }
     }
 
-    /// boxon-gpu-vk resource.rs:152 `texture_layout`.
+    /// xuma-gpu-vk resource.rs:152 `texture_layout`.
     pub fn texture_layout(desc: &ResourceDesc) -> Option<vf::Texture> {
         use vf::{Dimension, Swizzle, TextureDesc};
         let dimension = match desc.dimension {
@@ -80,7 +80,7 @@ mod d3d12 {
         .ok()
     }
 
-    /// boxon-gpu-vk resource.rs:1324 `read_from`.
+    /// xuma-gpu-vk resource.rs:1324 `read_from`.
     pub fn read_from(layout: &vf::Layout, first: u32) -> u32 {
         if layout.slices != 1 || layout.mips.is_empty() {
             return 0;
@@ -89,7 +89,7 @@ mod d3d12 {
         if layout.bytes_from(first) < layout.size { first } else { 0 }
     }
 
-    /// boxon-gpu-vk resource.rs:1336 `base_level`.
+    /// xuma-gpu-vk resource.rs:1336 `base_level`.
     pub fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         if first == 0 || !fills(desc) || desc.dimension != 3 || desc.depth_or_array != 1 || desc.mip_levels() <= 1 || desc.samples > 1 {
             return 0;
@@ -108,7 +108,7 @@ mod d3d12 {
         base
     }
 
-    /// What the host copy holds after boxon-gpu-vk texture.rs `staging` + `Staging::detile`, per
+    /// What the host copy holds after xuma-gpu-vk texture.rs `staging` + `Staging::detile`, per
     /// (mip, layer): tightly packed rows, `None` for levels below the host copy's first level.
     /// Err: the D3D12 path uploads nothing (its reason).
     pub fn contents(desc: &ResourceDesc, placed: bool, first: u32, tiled: &[u8]) -> Result<(u32, BTreeMap<(u32, u32), Vec<u8>>), &'static str> {
@@ -120,7 +120,7 @@ mod d3d12 {
         if layout.desc.swizzle.xor() {
             return Err("texture contents in an XOR mode not uploaded");
         }
-        // The host copy's first level: placed textures (boxon-gpu-vk `want_level`) only.
+        // The host copy's first level: placed textures (xuma-gpu-vk `want_level`) only.
         let level0 = if placed { base_level(desc, first) } else { 0 };
         let mips = desc.mip_levels();
         let first = read_from(layout, first).max(level0).min(mips - 1);
@@ -343,7 +343,7 @@ impl Backend for Collect {
     }
 }
 
-/// The first level a 2D SRV starts at (boxon-gpu-vk resource.rs:1312 `first_mip`: word 4 of a
+/// The first level a 2D SRV starts at (xuma-gpu-vk resource.rs:1312 `first_mip`: word 4 of a
 /// TEXTURE2D view).
 fn first_mip(srv: bool, d: &[u32; 10]) -> u32 {
     if srv && d[1] == 4 { d[4].min(15) } else { 0 }
@@ -476,7 +476,7 @@ fn main() {
             add(&mut classes, format!("{cls} (dxgi {} vk {:?} vs vkd3d {:?})", d.format, vk_img.map(ash::vk::Format::from_raw), dx_img.map(ash::vk::Format::from_raw)), name.clone());
         }
         // A render target the device cannot render in the title's format: the D3D12 path renders a
-        // stand-in (boxon-gpu-vk resource.rs:276 `target_format`: 67 -> 10, 86/115 -> 28 where refused).
+        // stand-in (xuma-gpu-vk resource.rs:276 `target_format`: 67 -> 10, 86/115 -> 28 where refused).
         if d.flags & 1 != 0 && matches!(d.format, 67) {
             add(&mut classes, format!("format: render target in a format RADV cannot render (dxgi {}), D3D12 path renders R16G16B16A16_FLOAT", d.format), name.clone());
         }

@@ -111,7 +111,7 @@ impl Memory {
                 // ResourceMinLODClamp of texture SRVs (VkImageViewMinLodCreateInfoEXT), as vkd3d-proton maps it
                 // (resource.c vkd3d_setup_texture_view): streamed textures clamp sampling above levels not loaded yet.
                 if has(ash::ext::image_view_min_lod::NAME) { exts.push(ash::ext::image_view_min_lod::NAME.as_ptr()); g2 = g2.push_next(&mut minlod); }
-                // Fragment shader interlock: rasterizer ordered views (`boxon-vkshader` makes the console's
+                // Fragment shader interlock: rasterizer ordered views (`xuma-vkshader` makes the console's
                 // ordered sections into them, the hair cards), as vkd3d-proton enables it (device.c:133, 1587) and
                 // reports ROVs with pixel and sample interlock (device.c:9306).
                 if has(ash::ext::fragment_shader_interlock::NAME) { exts.push(ash::ext::fragment_shader_interlock::NAME.as_ptr()); g2 = g2.push_next(&mut interlock); }

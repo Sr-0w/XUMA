@@ -1,5 +1,5 @@
 //! `VulkanBackend`: drives the frame replayer's `Backend` on Vulkan (RADV),
-//! with shaders from boxon-vkshader -> dxil-spirv (greenfield/shaders).
+//! with shaders from xuma-vkshader -> dxil-spirv (greenfield/shaders).
 //!
 //! Descriptors: three persistent update-after-bind sets (0: one bindless
 //! array per descriptor type, indexed by the title's descriptor slot number;
@@ -203,7 +203,7 @@ pub(crate) struct Img {
     pub(crate) mips: u32,
     pub(crate) depth: bool,
     /// The title's level that is the image's level 0: placed textures read from a level other than 0
-    /// get images of those levels only (`TextureInfo::base_level`, `held_from`), as boxon-gpu-vk's host
+    /// get images of those levels only (`TextureInfo::base_level`, `held_from`), as xuma-gpu-vk's host
     /// copies (resource.rs `base_level`, `Made::base`). 0 for every other image.
     pub(crate) base: u32,
     /// Its own number among images made (`imgview::next_epoch`): a handle may come back, an epoch never.
@@ -485,7 +485,7 @@ pub struct VulkanBackend {
     pub uncache: Vec<u64>,
     /// Slots to be written again from title memory at the next Execute (`Live`): the slots of an
     /// image that went under them (its pages changed, an image with more levels replaced it) and
-    /// retries come due. boxon-gpu-vk sends a slot only when the title writes it
+    /// retries come due. xuma-gpu-vk sends a slot only when the title writes it
     /// (`descriptor::sent`), so nothing else would send these again.
     pub retry_slots: Vec<u64>,
     /// Slots left null for a cause that can pass (`slotwrite::Exit::Retry`), and when each is
@@ -582,7 +582,7 @@ pub struct VulkanBackend {
     pub lost: bool,
     pub submits: u64,
     /// User word 0x106 (`USER_DISPATCH_THREADS_X`) of the dispatch being recorded: the threads
-    /// along X that run, 0 for all of every group (boxon-gpu-vk `host_word`, `dispatch`).
+    /// along X that run, 0 for all of every group (xuma-gpu-vk `host_word`, `dispatch`).
     threads_x: u32,
     pub(crate) watch: Option<u64>,
     pub(crate) snap: Option<(u64, Vec<u8>)>,
@@ -602,7 +602,7 @@ pub struct VulkanBackend {
     skip_pipes: HashSet<String>,
     /// `<shot>.probe`: the pixel history of the frame being probed (pixprobe.rs).
     pub(crate) probe: Option<pixprobe::Probe>,
-    /// Pipelines of the ray-tracing structure builder (boxon-gpu-vk's decision, `Call::PipelineBuilder`).
+    /// Pipelines of the ray-tracing structure builder (xuma-gpu-vk's decision, `Call::PipelineBuilder`).
     pub(crate) builders: HashSet<u64>,
     /// Compute shader hashes whose pipelines are dropped (VKB_NO_RTBUILD: the structure builder).
     pub skip_hashes: HashSet<String>,
@@ -668,7 +668,7 @@ pub struct VulkanBackend {
     making_n: u64,
     pipe_failed: HashMap<u64, String>,
     /// Pipelines the driver refused with the rectangle geometry stage: made again without it, as
-    /// boxon-gpu-vk pipeline/host.rs:838-845 does (`if made.is_err() && rect_gs.is_some()`).
+    /// xuma-gpu-vk pipeline/host.rs:838-845 does (`if made.is_err() && rect_gs.is_some()`).
     rect_refused: HashSet<u64>,
     /// Live: the compile hold and the game window's presenter (`pipewait`).
     hold: pipewait::Hold,
@@ -1836,7 +1836,7 @@ impl VulkanBackend {
         self.timeline
     }
 
-    /// Live: boxon-gpu-vk's decisions for pipeline `id` (`Call::PipelineBuilder`).
+    /// Live: xuma-gpu-vk's decisions for pipeline `id` (`Call::PipelineBuilder`).
     pub fn set_builder(&mut self, id: u64, builder: bool) {
         if builder {
             self.builders.insert(id);
@@ -1953,7 +1953,7 @@ impl VulkanBackend {
         let info = self.pipelines.get(&id).ok_or("pipeline object unknown")?.clone();
         // Live: shaders not translated yet are translated on background threads (translate-dir and
         // dxil-spirv are processes, 0.1-1 s each). A draw waits for them until they are done
-        // (pipewait.rs: no drops): boxon-gpu-vk translates on the worker that makes the pipeline
+        // (pipewait.rs: no drops): xuma-gpu-vk translates on the worker that makes the pipeline
         // (pipeline/host.rs:502-504 `s.translated()?` in `HostPipeline::new`) and `ready` drops past
         // `wait_budget` (pipeline/make.rs:352-401, 433-490); vkback does not drop (pipewait.rs).
         if self.live {
@@ -2233,16 +2233,16 @@ fn aspect_of(f: vk::Format, all: bool) -> vk::ImageAspectFlags {
     }
 }
 
-/// The t255 buffer's layout, as boxon-vkshader's `emit::shader` has it (checked against it in
+/// The t255 buffer's layout, as xuma-vkshader's `emit::shader` has it (checked against it in
 /// `tests::slot_tables_match_the_translator`): one stride dword per view heap slot, then from
 /// `VIEW_ADDRESSES` two dwords per slot, the title address of the buffer view there (0 for any
 /// other view). Shaders that pick a buffer view at a computed index and walk the memory behind it
 /// read its address from the second table. vkback had only the first (8 MiB): those reads went past
 /// the buffer's end.
 /// The layout is the translator's, imported (CONTRACTS.md C7: one definition).
-const SLOT_STRIDES_COUNT: u64 = boxon_vkshader::emit::SLOT_STRIDES_COUNT as u64;
-const VIEW_ADDRESSES: u64 = boxon_vkshader::emit::VIEW_ADDRESSES as u64;
-const SLOT_STRIDES_BYTES: u64 = boxon_vkshader::emit::SLOT_STRIDES_BYTES as u64;
+const SLOT_STRIDES_COUNT: u64 = xuma_vkshader::emit::SLOT_STRIDES_COUNT as u64;
+const VIEW_ADDRESSES: u64 = xuma_vkshader::emit::VIEW_ADDRESSES as u64;
+const SLOT_STRIDES_BYTES: u64 = xuma_vkshader::emit::SLOT_STRIDES_BYTES as u64;
 
 /// Why `view_range` has no range: the two causes end differently (`slotwrite::Exit`), and were one
 /// `None` counted as "view dimension not supported" until 2026-11-28 (audit A2).
@@ -2279,8 +2279,8 @@ impl Backend for VulkanBackend {
                 if flags & 1 == 0 {
                     return;
                 }
-                // Placed in title memory (`start`, only when boxon-gpu-vk's test says so:
-                // `objects::placed_heap_start`), else boxon-gpu-vk's own memory, whose address it
+                // Placed in title memory (`start`, only when xuma-gpu-vk's test says so:
+                // `objects::placed_heap_start`), else xuma-gpu-vk's own memory, whose address it
                 // notes with the creation.
                 if let Some(s) = start.or(obj.addresses.first().copied()) {
                     // A live heap whose range the new one overlaps (rule 32: two live heaps never
@@ -2357,7 +2357,7 @@ impl Backend for VulkanBackend {
     fn destroy_object(&mut self, id: Id) {
         // A shader-visible heap the title released no longer resolves slot addresses: a heap made
         // later over the same memory with another start must not find this one first
-        // (`slot_index`, the sampler lookup in slotwrite.rs). As boxon-gpu-vk's descriptor.rs
+        // (`slot_index`, the sampler lookup in slotwrite.rs). As xuma-gpu-vk's descriptor.rs
         // `Heap::drop`, which takes the heap out of SHADER_HEAPS (and fork 53126284e /
         // 47747d623, a released heap's state serving the next heap at its address). Counted.
         if let Some(h) = self.heaps.remove(&id) {
@@ -2526,7 +2526,7 @@ impl Backend for VulkanBackend {
     fn set_blend_factor(&mut self, f: Option<[f32; 4]>) {
         self.rec.list_state.blend_constants = f.unwrap_or([1.0; 4]);
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)` as boxon-gpu-vk's list.rs takes it: `x`
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)` as xuma-gpu-vk's list.rs takes it: `x`
     /// groups; one whose group count is in GPU memory (indirect) is dropped there too.
     fn dispatch_mesh_x(&mut self, groups: u32, _flags: u64, indirect: u64, _payload: u64) {
         if indirect != 0 {
@@ -2537,7 +2537,7 @@ impl Backend for VulkanBackend {
     }
 
     /// `DispatchMesh(x, y, z)`: the title's mesh programs are one-dimensional and take `x` groups only,
-    /// as boxon-gpu-vk's list.rs `dispatch_mesh` -> draw.rs `DispatchMesh(x, 1, 1)` (y and z counted when not 1,
+    /// as xuma-gpu-vk's list.rs `dispatch_mesh` -> draw.rs `DispatchMesh(x, 1, 1)` (y and z counted when not 1,
     /// there warned once); the indirect records likewise (clamp.comp, shore-jar).
     fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
         if y != 1 || z != 1 {
@@ -2556,7 +2556,7 @@ impl Backend for VulkanBackend {
         if max != 1 {
             self.fail("ExecuteIndirect with max != 1 (first record only)", || format!("max {max}"));
         }
-        // The count buffer, as boxon-gpu-vk's clamp reads it: a count of 0 runs the record empty.
+        // The count buffer, as xuma-gpu-vk's clamp reads it: a count of 0 runs the record empty.
         let count_range = (count != 0).then(|| self.buffers.get(&count).copied()).flatten();
         let count_address = if count != 0 {
             count_range.and_then(|(b, _)| self.tm.as_ref().and_then(|t| t.locate(b + count_offset))).map_or_else(|| {
@@ -2872,7 +2872,7 @@ impl Backend for VulkanBackend {
     }
 
     fn begin_list(&mut self, list: Id, _allocator: Id, pipeline: Id) {
-        // A list starts from the default state, as boxon-gpu-vk's `State::reset` (draw.rs:960,
+        // A list starts from the default state, as xuma-gpu-vk's `State::reset` (draw.rs:960,
         // `*self = State::default(); self.pipeline = pipeline`) and D3D12's Reset: no heaps,
         // roots, buffers or targets, the default viewports, topology, stencil reference and
         // blend factor (D3D12_DEFAULT_BLEND_FACTOR_* = 1.0), and the list's initial pipeline (0:
@@ -3176,7 +3176,7 @@ impl Drop for VulkanBackend {
 #[allow(dead_code)]
 fn _unused(_: Buf) {}
 
-/// boxon-gpu-vk `sampler::console`: the console's 27-word sampler description as the D3D12 13-word one.
+/// xuma-gpu-vk `sampler::console`: the console's 27-word sampler description as the D3D12 13-word one.
 fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
     let (mag, min, mip, mode) = (words[1], words[2], words[3], words[5]);
     let linear = |f: u32| u32::from(f == 1 || f == 3);
@@ -3188,7 +3188,7 @@ fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
         2 => 3,
         _ => u32::from(compares),
     };
-    // boxon-gpu-vk `sampler::Fields::host`: anisotropic with point mips (Vulkan has it, so its
+    // xuma-gpu-vk `sampler::Fields::host`: anisotropic with point mips (Vulkan has it, so its
     // `aniso_point_mip` is true here), LODs made finite, max at least min, and no mip filter
     // clamping sampling to the minimum LOD.
     let filter = if aniso { 0x54 | u32::from(mip == 2) } else { linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2) };
@@ -3200,7 +3200,7 @@ fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
     let max_lod = if mip == 0 { min_lod } else { lod(words[10], min_lod).max(min_lod) };
     let bias = f32::from_bits(words[11]);
     let bias = if bias.is_nan() { 0.0 } else { bias.clamp(-16.0, 15.99) };
-    // Address modes outside 1..=5 become clamp, as there (boxon-gpu-vk sampler.rs `address_mode`). The
+    // Address modes outside 1..=5 become clamp, as there (xuma-gpu-vk sampler.rs `address_mode`). The
     // console's encoding of these words is not proven (the reference's 1..=5 are D3D12's enum): a value
     // outside it is a rule-32 error, so a title that uses another encoding shows up at once.
     let address = |m: u32| {
@@ -3212,7 +3212,7 @@ fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
         }
     };
     if aniso && !(1..=16).contains(&words[13]) {
-        // boxon-gpu-vk `Fields::host` clamps to 1..=16 too; a log2 encoding would land here (rule 32).
+        // xuma-gpu-vk `Fields::host` clamps to 1..=16 too; a log2 encoding would land here (rule 32).
         umem::loud::fail("console sampler anisotropy outside 1..16 (clamped)", || format!("vkback: anisotropy word {}; sampler words {words:x?}", words[13]));
     }
     [
@@ -3232,7 +3232,7 @@ fn console_sampler(words: &[u32; 27]) -> [u32; 13] {
     ]
 }
 
-/// boxon-gpu-vk's `resource::pc_format`: the console's depth formats 118-120 as the PC's 45-47.
+/// xuma-gpu-vk's `resource::pc_format`: the console's depth formats 118-120 as the PC's 45-47.
 fn pc_format(format: u32) -> u32 {
     match format {
         118 => 45,
@@ -3266,17 +3266,17 @@ fn half_to_f32(h: u16) -> f32 {
 
 #[cfg(test)]
 mod t255_tests {
-    /// The t255 layout is the translator's (single source: boxon-vkshader `emit::shader`).
+    /// The t255 layout is the translator's (single source: xuma-vkshader `emit::shader`).
     #[test]
     fn slot_tables_match_the_translator() {
-        use boxon_vkshader::emit::{SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+        use xuma_vkshader::emit::{SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
         assert_eq!(super::SLOT_STRIDES_COUNT, u64::from(SLOT_STRIDES_COUNT));
         assert_eq!(super::VIEW_ADDRESSES, u64::from(VIEW_ADDRESSES));
         assert_eq!(super::SLOT_STRIDES_BYTES, u64::from(SLOT_STRIDES_BYTES));
-        assert_eq!(super::RAW_TWIN, boxon_vkshader::emit::VKBACK_RAW_VIEWS);
-        assert_eq!(super::VIEWS_AT, boxon_vkshader::emit::VIEWS_AT);
-        assert_eq!(super::VIEW_ENTRIES, boxon_vkshader::emit::VIEW_ENTRIES);
-        assert_eq!(super::VIRT_SLOTS, boxon_vkshader::emit::VIRT_SLOTS);
+        assert_eq!(super::RAW_TWIN, xuma_vkshader::emit::VKBACK_RAW_VIEWS);
+        assert_eq!(super::VIEWS_AT, xuma_vkshader::emit::VIEWS_AT);
+        assert_eq!(super::VIEW_ENTRIES, xuma_vkshader::emit::VIEW_ENTRIES);
+        assert_eq!(super::VIRT_SLOTS, xuma_vkshader::emit::VIRT_SLOTS);
     }
 }
 

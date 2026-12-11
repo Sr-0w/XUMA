@@ -113,7 +113,7 @@ Columns: **Known** = whether a project document records it (as a gap, an open it
 
 #### N-2 (P2). Memory ordering depends on a pacing parameter
 
-* **Where**: boxon-gpu-vk `queue.rs` `present_gate` (`XUMA_PRESENT_DEPTH`, default 2, 0 turns it
+* **Where**: xuma-gpu-vk `queue.rs` `present_gate` (`XUMA_PRESENT_DEPTH`, default 2, 0 turns it
   off; "the console's depth is still to verify"); logs: lag 0 to 10 MB.
 * **Mechanism**: the windows of P0-2 (now P1) and P1-1 are as wide as the renderer's lag. The only
   thing that keeps the lag small is the Present gate, a polled wait on an assumed depth. With the

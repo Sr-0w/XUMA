@@ -24,7 +24,7 @@ static ANSWERED: Condvar = Condvar::new();
 static TIMELINE: OnceLock<(ash::Device, vk::Semaphore)> = OnceLock::new();
 
 /// What a `SYNC` event says (PLAN.md "C8 CPU-store coherence", step 5: the one pre-write entry of
-/// the PE side, boxon-gpu-vk watch/prewrite.rs).
+/// the PE side, xuma-gpu-vk watch/prewrite.rs).
 pub mod what {
     /// A store of the title's is about to land through a guard (a write fault): the copies made
     /// from the pages are written back and stay open to the CPU until the guards report the

@@ -320,7 +320,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
         }
     };
     if r != -1 {
-        boxon_gpu_vk::bridge::close();
+        xuma_gpu_vk::bridge::close();
     }
     r
 }
@@ -329,7 +329,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
-        boxon_gpu_vk::bridge::close();
+        xuma_gpu_vk::bridge::close();
     }
     host::terminate_process(process, code)
 }
@@ -560,7 +560,7 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
-        boxon_gpu_vk::bridge::close();
+        xuma_gpu_vk::bridge::close();
         // SAFETY: see above.
         unsafe { crt_abort() }
     }

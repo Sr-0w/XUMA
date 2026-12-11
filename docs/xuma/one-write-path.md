@@ -24,7 +24,7 @@ an index from addresses to derived objects, and no writer has a private channel 
 | DirectStorage, address destination | `dstorage.rs` `work`, after the request ran, **whatever its result** | the destination range (`derived::wrote`) | the title's, at the write | done, not tested for the failed request (P1-5d) |
 | DirectStorage, page list | the same place, whatever the result | the pages by number (`derived::wrote_pages`); a page the ledger does not know is a rule-32 error | the title's | done, not tested |
 | Kernel read (`ReadFile`, `fread`) | `files.rs` `kernel_read_done`, when the call returned | the whole request (`derived::wrote`); a read still pending over memory an object is made from is a rule-32 error | the title's | done (boxon-hle test) |
-| HLE writes through `kernel_will_write` / `title_memory_written` (page windows, GPU-only views, homes) | boxon-gpu-vk `watch/live.rs` `live_wrote` | the range (`derived::wrote`) | the title's | done (boxon-gpu-vk test) |
+| HLE writes through `kernel_will_write` / `title_memory_written` (page windows, GPU-only views, homes) | xuma-gpu-vk `watch/live.rs` `live_wrote` | the range (`derived::wrote`) | the title's | done (xuma-gpu-vk test) |
 | The title's CPU stores | the page guards note the 64 KiB block; the note travels in the event stream (`WRITTEN`); `VulkanBackend::title_written` reports it | the block, as a write **by page** (`derived::wrote_at`, `Writer::TitlePage`) | the event the batch leads | done |
 | The renderer's own GPU writes into title memory (buffer copies, labels, read-backs, write-backs, exact-home write-backs) | `derived_gpu_wrote` | the range, `Writer::Gpu`, the writing copy excepted | the event being handled | unchanged |
 | Mapping changes | **not a write**: the ledger's transitions | identity | the transition's | done (P1-3) |
@@ -168,7 +168,7 @@ watch for lack of a fill key.
 
 ## 6. Mapping changes are not writes (P1-3)
 
-boxon-gpu-vk `title_memory_remapped` and `title_memory_unmapping` noted their range as written
+xuma-gpu-vk `title_memory_remapped` and `title_memory_unmapping` noted their range as written
 byte for byte; the registry fanned it out to every view of the pages and refilled copies at other
 addresses, GPU-written ones included. The notes are removed. Identity is the ledger's transitions,
 applied by the registry at the changed address only (C8.1).
@@ -181,7 +181,7 @@ applied by the registry at the changed address only (C8.1).
   `reports` counters; `watch_texture`'s backing pieces argument.
 * vkback `title_written_exact`, `parse_written_flagged`; `gpu_wrote`'s removal from the watch and
   of the fill key.
-* vicrec `WRITTEN_EXACT`; boxon-gpu-vk `LIVE_EXACT`, `live_note_exact`, `live_take_exact`,
+* vicrec `WRITTEN_EXACT`; xuma-gpu-vk `LIVE_EXACT`, `live_note_exact`, `live_take_exact`,
   `vicrec_exact_flag`, the exact pairs of the `WRITTEN` event: the event stream carries the guards'
   blocks only.
 * The exact notes of the map and unmap hooks.
@@ -200,7 +200,7 @@ Not done here:
   recorded (the renderer asks the title's side synchronously, or records the fill only once the
   arming is acknowledged in the stream); where the arming has to be put off (a remap under way) the
   block counts as written once when it is armed. It changes the guard request path between vkback
-  and boxon-gpu-vk (today a polled list fetched at each batch) and was left out of this time box.
+  and xuma-gpu-vk (today a polled list fetched at each batch) and was left out of this time box.
 * **Section 4.3**: synchronisation on access; the race of point 2; the kinds table.
 * **P1-5d has no test**: a failed DirectStorage request is reported (the report no longer depends
   on the result) but no test makes a request fail.
@@ -232,7 +232,7 @@ Requests to the ledger's owner (step 1), none of them needed for what is done he
 | P0-3, the authority's transitions | `a_copy_is_ahead_of_title_memory_from_a_gpu_write_to_the_next_sync` | vkback `texwatch.rs` |
 | P1-1 | `a_write_is_not_blocked_behind_a_transition_stamped_later` | umem `derived.rs` |
 | P1-2 | `a_copy_destination_keeps_receiving_writes_and_remaps` | vkback `tests/memory_contracts.rs` |
-| P1-3 | `a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy` (renderer), `a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes` (the hooks) | vkback `tests/memory_contracts.rs`, boxon-gpu-vk `watch.rs` |
+| P1-3 | `a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy` (renderer), `a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes` (the hooks) | vkback `tests/memory_contracts.rs`, xuma-gpu-vk `watch.rs` |
 | P1-4 | `a_guard_report_is_told_by_page_through_every_view` | umem `derived.rs` |
 | P1-5b | `a_kernel_read_is_reported_when_its_bytes_are_there` | boxon-hle `files.rs` |
 | P1-5c | `a_write_reported_at_a_position_reaches_the_views_of_that_position` | umem `derived.rs` |
@@ -250,9 +250,9 @@ Built and run on the branch (RX 7800 XT, no game run in progress at the time):
   before the base could be run for it.
 * `cargo test --release -p vkback --lib`: 191 passed, 3 ignored.
 * `cargo test --release -p vkback --test memory_contracts`: 17 passed, 1 ignored (T13, as before).
-* `cargo test --release -p boxon-gpu-vk --features vklive --lib a_mapping_change_is_not_a_write`:
+* `cargo test --release -p xuma-gpu-vk --features vklive --lib a_mapping_change_is_not_a_write`:
   passed. `cargo test --release -p boxon-hle --lib a_kernel_read`: passed. The other tests of these
-  two crates were **not run** (boxon-gpu-vk's tests do not compile without `--features vklive`, as
+  two crates were **not run** (xuma-gpu-vk's tests do not compile without `--features vklive`, as
   on the base).
 
 Before the change (the same tests on the base commit f9588a5c, with the base's entry points:
@@ -263,7 +263,7 @@ Before the change (the same tests on the base commit f9588a5c, with the base's e
 | `a_cpu_store_into_a_gpu_written_copys_memory_reaches_what_the_gpu_next_reads` | fails: 4,096 of 4,096 words are the older bytes | passes |
 | `a_cpu_store_over_gpu_writes_that_are_not_in_title_memory_is_a_rule_32_error` | fails at the counter (the base has neither the counter nor the error; the copy itself is kept on both) | passes |
 | `a_copy_destination_keeps_receiving_writes_and_remaps` | fails: 4,096 of 4,096 words are the GPU copy's after the exact write | passes |
-| `a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy` | passes (the test's title model never sent the hooks' notes; the hooks are tested in boxon-gpu-vk) | passes |
+| `a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy` | passes (the test's title model never sent the hooks' notes; the hooks are tested in xuma-gpu-vk) | passes |
 | `a_write_is_not_blocked_behind_a_transition_stamped_later` | fails: nothing told at event 5 | passes |
 | `a_write_reported_at_a_position_reaches_the_views_of_that_position` | fails: nothing told | passes |
 | `a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes`, `a_kernel_read_is_reported_when_its_bytes_are_there` | **not run on the base** (a game run started); by reading: the hooks called `live_note_exact`, and `ReadFile`/`fread` reported nothing after the read | pass |

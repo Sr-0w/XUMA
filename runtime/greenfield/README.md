@@ -4,7 +4,7 @@ The greenfield workspace (`umem`, `vkback`, `vkshader`, `vkback-bridge`, `frame`
 own Cargo workspace, used by the main workspace (boxon.exe) by path. Build and test on Windows:
 `cargo test --release -p vkback -p umem` (repository CLAUDE.md, "Working on XUMA").
 
-`vkback-bridge` is the in-process call bridge between the runtime (boxon-gpu-vk, boxon-hle) and
+`vkback-bridge` is the in-process call bridge between the runtime (xuma-gpu-vk, boxon-hle) and
 umem + vkback: one call code per operation and one argument block (`vkback-bridge/src/codes.rs`).
 
 > **History.** umem began as a native Linux library on RADV (amdgpu dma-buf buffer objects mapped
@@ -99,7 +99,7 @@ this loop, binds are synchronous), another reason to batch.
 ## Title memory by address for the translated shaders
 
 Since flatimpl (2026-11-29) there is no directory: shaders read title memory by address through the title window
-(window 0, `umem::Memory::title_window`), see `boxon-vkshader` `emit::shader` `TITLE_ADDRESS_BITS` and vkback
+(window 0, `umem::Memory::title_window`), see `xuma-vkshader` `emit::shader` `TITLE_ADDRESS_BITS` and vkback
 `flatviews.rs`. (Until then a t254 directory of 64 KiB pages named a numbered copy per buffer object, with
 read-only pages for the bounded-stores guard.)
 
@@ -117,9 +117,9 @@ Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_po
   is replaced by a private commit with PAGE_NOACCESS (`VirtualAlloc2 MEM_REPLACE_PLACEHOLDER`), umem `pool_view`s over it,
   then `VirtualProtect(PAGE_READWRITE)`; a fault in that gap waits for the change like before. Unmap: umem `unview`, then
   `VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)`. Wine (Proton Experimental 11) supports both. Windows calls
-  such views private memory, so `boxon-gpu-vk` is told (`title_umem_mapped`) to guard them like views.
-- Our own writes to pages (DirectStorage `write_physical` / `page_window`, `boxon-gpu-vk`'s writes "beside" a view through
-  `boxon_gpu_vk::title_memory_beside`) go through a window: a 64 GiB reservation where pool offset o is at window + o,
+  such views private memory, so `xuma-gpu-vk` is told (`title_umem_mapped`) to guard them like views.
+- Our own writes to pages (DirectStorage `write_physical` / `page_window`, `xuma-gpu-vk`'s writes "beside" a view through
+  `xuma_gpu_vk::title_memory_beside`) go through a window: a 64 GiB reservation where pool offset o is at window + o,
   pages `pool_view`ed there on first use.
 - GPU side: every pool view is bound into the windows at its title address (the pool window's own views too).
 - RAM: the title maps nearly all its physical pages into views at load (7.1 GB of chunks backed within 20 s), and a

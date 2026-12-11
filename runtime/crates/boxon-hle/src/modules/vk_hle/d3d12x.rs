@@ -1,11 +1,11 @@
 //! `d3d12_xs.dll`: virtual memory setup, device creation, root signature
 //! serialization. The device and everything it creates live in
-//! `boxon-gpu-vk`.
+//! `xuma-gpu-vk`.
 
 use std::ffi::c_void;
 
-use boxon_gpu_vk::device;
-use boxon_gpu_vk::object::{HRESULT, Iid, Object};
+use xuma_gpu_vk::device;
+use xuma_gpu_vk::object::{HRESULT, Iid, Object};
 
 use crate::{HleExport, HleModule};
 
@@ -19,15 +19,15 @@ extern "system" fn create_device(
 ) -> HRESULT {
     #[cfg(windows)]
     {
-        boxon_gpu_vk::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-        boxon_gpu_vk::resource::use_page_mapper(super::xmem::map_alias);
-        boxon_gpu_vk::resource::use_many_page_mapper(super::xmem::map_aliases);
-        boxon_gpu_vk::resource::use_identity_hash(super::xmem::identity_hash);
+        xuma_gpu_vk::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+        xuma_gpu_vk::resource::use_page_mapper(super::xmem::map_alias);
+        xuma_gpu_vk::resource::use_many_page_mapper(super::xmem::map_aliases);
+        xuma_gpu_vk::resource::use_identity_hash(super::xmem::identity_hash);
         // The GPU's writes the CPU emulates (timestamps) may land in GPU-only views (xmem `gpu_only_space`).
-        boxon_gpu_vk::resource::use_title_writer(super::xmem::write_title);
+        xuma_gpu_vk::resource::use_title_writer(super::xmem::write_title);
         // The lists' upload memory is the card's memory where the title's is (umem).
         if super::umem::enabled() {
-            boxon_gpu_vk::upload_gpu_memory_by(super::umem::commit_upload);
+            xuma_gpu_vk::upload_gpu_memory_by(super::umem::commit_upload);
         }
     }
     device::create(adapter, parameters, iid, out)
@@ -39,17 +39,17 @@ extern "system" fn create_device(
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        boxon_gpu_vk::shader_cache::precompile(container)
+        xuma_gpu_vk::shader_cache::precompile(container)
     }
 }
 
 /// Of the cached translations met since the start: those an earlier build
 /// of the translator made, those translated again, and those that came out
-/// different (`boxon_gpu_vk::shader_cache`).
+/// different (`xuma_gpu_vk::shader_cache`).
 pub fn stale_shaders() -> (u64, u64, u64) {
     #[cfg(windows)]
     {
-        boxon_gpu_vk::shader_cache::stale_counts()
+        xuma_gpu_vk::shader_cache::stale_counts()
     }
 }
 
@@ -58,7 +58,7 @@ pub fn stale_shaders() -> (u64, u64, u64) {
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        boxon_gpu_vk::shader_cache::precompile(container).map(|was_there| !was_there)
+        xuma_gpu_vk::shader_cache::precompile(container).map(|was_there| !was_there)
     }
 }
 
@@ -66,7 +66,7 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 /// across runs.
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
-    boxon_gpu_vk::shader_cache::use_shader_cache(dir);
+    xuma_gpu_vk::shader_cache::use_shader_cache(dir);
 }
 
 pub(crate) fn module() -> HleModule {
@@ -84,16 +84,16 @@ pub(crate) fn module() -> HleModule {
             },
             HleExport {
                 name: "D3D12SerializeRootSignature",
-                address: boxon_gpu_vk::root::serialize as *const () as usize,
+                address: xuma_gpu_vk::root::serialize as *const () as usize,
             },
             HleExport {
                 name: "D3D12SerializeVersionedRootSignature",
-                address: boxon_gpu_vk::root::serialize_versioned as *const () as usize,
+                address: xuma_gpu_vk::root::serialize_versioned as *const () as usize,
             },
             // The AMD upscaler's (Series S).
             HleExport {
                 name: "D3D12CreateRootSignatureDeserializer",
-                address: boxon_gpu_vk::root::create_deserializer as *const () as usize,
+                address: xuma_gpu_vk::root::create_deserializer as *const () as usize,
             },
             // A data import: the title reads the id at this address.
             HleExport {

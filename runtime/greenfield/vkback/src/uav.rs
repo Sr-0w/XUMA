@@ -1,11 +1,11 @@
-//! Unordered (storage) views of colour textures, as boxon-gpu-vk makes them
+//! Unordered (storage) views of colour textures, as xuma-gpu-vk makes them
 //! (descriptor/host.rs:4021-4060 `fits`, resource.rs:2556-2560).
 use crate::*;
 
 impl VulkanBackend {
     /// Whether an image the title allows unordered access to (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     /// needs `EXTENDED_USAGE` for its storage views: its own format cannot be stored to, but its linear
-    /// twin can (sRGB). boxon-gpu-vk makes such textures typeless with plain UNORM unordered views
+    /// twin can (sRGB). xuma-gpu-vk makes such textures typeless with plain UNORM unordered views
     /// (resource.rs:2556-2560), because D3D12 has no other way; Vulkan names it directly, as
     /// vkd3d-proton does (resource.c:1068-1070, `vkd3d_format_needs_extended_usage`): the image keeps
     /// its format, with STORAGE usage that only views in a storable format use.
@@ -20,7 +20,7 @@ impl VulkanBackend {
         unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, f) }.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
     }
 
-    /// The view an unordered view of a colour image `image_fmt` is made as, as boxon-gpu-vk's `fits`:
+    /// The view an unordered view of a colour image `image_fmt` is made as, as xuma-gpu-vk's `fits`:
     /// sRGB in its linear twin (descriptor/host.rs:4021-4027); `None` (a null slot, noted) for a format
     /// the device cannot store to (host.rs:4029-4039 `typed_store`: "the slot stays null, its writes
     /// dropped") or an image made without storage usage (a storage descriptor of it would be invalid;
@@ -30,7 +30,7 @@ impl VulkanBackend {
         let feats = |b: &Self, f| unsafe { b.d.instance.get_physical_device_format_properties(b.d.phys, f) }.optimal_tiling_features;
         if !feats(self, key.fmt).contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
             let f = key.fmt;
-            self.note("unordered view in a format the device cannot store to (null, as boxon-gpu-vk typed_store)", || format!("{f:?} of {image_fmt:?}"));
+            self.note("unordered view in a format the device cannot store to (null, as xuma-gpu-vk typed_store)", || format!("{f:?} of {image_fmt:?}"));
             return None;
         }
         let own = feats(self, image_fmt);

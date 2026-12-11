@@ -2,7 +2,7 @@
 //! through boxon-hle's own entry points (`XMemAllocatePhysicalPages`, `XMemMapPhysicalPages`,
 //! `XMemMapPhysicalPagesScatter`, `XMemFreePhysicalPages`, the page-mapping copies `map_alias` /
 //! `map_aliases`) on the path the game takes: umem up on a real device through the in-process bridge
-//! (`boxon_gpu_vk::bridge`, the transport the game uses), every physical allocation in
+//! (`xuma_gpu_vk::bridge`, the transport the game uses), every physical allocation in
 //! umem's page pool. Nothing here makes a mapping: the harness only reads the four views of the state
 //! and compares them.
 //!
@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualQuery,
 };
 
-use boxon_gpu_vk::bridge::codes;
+use xuma_gpu_vk::bridge::codes;
 
 pub const PAGE: usize = 64 << 10;
 /// XMem's 64 KiB page reservation (`PAGES_2M | PAGES_64K_BIT`, xmem.rs).
@@ -140,12 +140,12 @@ impl Harness {
     }
 }
 
-/// A call through the transport the game uses (`boxon_gpu_vk::bridge`).
+/// A call through the transport the game uses (`xuma_gpu_vk::bridge`).
 pub fn gpu_call(op: u32, a: &[u64]) -> i64 {
     let mut call = codes::Call::default();
     call.a[..a.len()].copy_from_slice(a);
     // SAFETY: the call block entry `op` expects.
-    let st = unsafe { boxon_gpu_vk::bridge::call(op, &mut call) };
+    let st = unsafe { xuma_gpu_vk::bridge::call(op, &mut call) };
     if st != 0 { -1 } else { call.ret }
 }
 

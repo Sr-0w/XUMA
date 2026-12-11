@@ -539,7 +539,7 @@ pub extern "system" fn CreateWindowExW(
     hook(hwnd);
     if !hwnd.is_null() && top_level {
         setup_top_level_chrome(hwnd);
-        boxon_gpu_vk::title_window_made(hwnd as usize);
+        xuma_gpu_vk::title_window_made(hwnd as usize);
     
     }
     hwnd
@@ -582,7 +582,7 @@ pub extern "system" fn CreateWindowExA(
         // SAFETY: `hwnd` was just created and `wide` is NUL-terminated UTF-16.
         unsafe { wm::SetWindowTextW(hwnd, wide.as_ptr()) };
         setup_top_level_chrome(hwnd);
-        boxon_gpu_vk::title_window_made(hwnd as usize);
+        xuma_gpu_vk::title_window_made(hwnd as usize);
     
     }
     hwnd
@@ -816,7 +816,7 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    boxon_gpu_vk::bridge::close();
+    xuma_gpu_vk::bridge::close();
 
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

@@ -50,18 +50,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxon-vkshader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "thiserror",
- "vkback",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -426,6 +414,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "windows-sys",
+ "xuma-debug",
 ]
 
 [[package]]
@@ -456,7 +445,6 @@ dependencies = [
  "ash",
  "blake3",
  "boxon-formats",
- "boxon-vkshader",
  "frame",
  "png",
  "rusqlite",
@@ -464,6 +452,7 @@ dependencies = [
  "umem",
  "vicrec",
  "windows-sys",
+ "xuma-vkshader",
 ]
 
 [[package]]
@@ -597,18 +586,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "xuma-debug"
+version = "0.1.0"
+
+[[package]]
 name = "xuma-render"
 version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
- "boxon-vkshader",
  "frame",
+ "png",
  "rusqlite",
  "serde_json",
  "umem",
  "vicrec",
  "windows-sys",
+ "xuma-debug",
+ "xuma-vkshader",
+]
+
+[[package]]
+name = "xuma-vkshader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "vkback",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]

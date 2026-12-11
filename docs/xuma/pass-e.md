@@ -53,7 +53,7 @@ no descriptor set, no change in the descriptor code (pass B's area).**
 `boxon-hle` `vk_hle/xboxbvh.rs` serves `xboxbvhbuilder.dll` with the DLL's 12 C++ exports,
 registered only with `BOXON_HW_RT=1` on the Vulkan backend (`modules::all`). The title's DLL
 is then never loaded and its 52 builder programs never run (no `Entry::PipelineBuilder`
-pipelines). `boxon-gpu-vk` `hwrt.rs` holds the DLL's ABI structures and records:
+pipelines). `xuma-gpu-vk` `hwrt.rs` holds the DLL's ABI structures and records:
 - `Entry::HwRtBuild` (50, a list call): one record of bytes (`encode_builds`, parsed by
   `frame::hwrt::parse_builds`) with every build of the call, each with its console dest and
   source, inputs, told size, the geometry descriptions as the title gave them (a null slot of
@@ -118,7 +118,7 @@ and the pushed address is the host top level's device address, or the empty top 
 | step | state |
 |---|---|
 | translator lifting + tests | done, b8535547; panic fix a561c58a |
-| switch in cache keys | done: `BOXON_HW_RT`, `BOXON_HW_RT_LIFT`, `BOXON_BVH_MISS` in vkshader's `translation_fingerprint` (build.rs collects them) and boxon-gpu-vk `shader_cache` |
+| switch in cache keys | done: `BOXON_HW_RT`, `BOXON_HW_RT_LIFT`, `BOXON_BVH_MISS` in vkshader's `translation_fingerprint` (build.rs collects them) and xuma-gpu-vk `shader_cache` |
 | translate-dir meta `ray_queries` + `ray_queries.tsv` | done |
 | HLE builder + list records | done, a37fb3e7 (`Entry::HwRtBuild` 50, `HwRtCopy` 51; frame `hwrt.rs` parser) |
 | vkback AS manager | done (compiles; not run in game) |
@@ -185,7 +185,7 @@ and the pushed address is the host top level's device address, or the empty top 
   - `vk_hle/xboxbvh.rs` forwards each of the 12 calls to the title's DLL as well as recording
     the host builds; the title's answers stand (prebuild sizes, postbuild writes, HRESULTs;
     our records then carry no postbuild answers);
-  - the decision (`boxon-gpu-vk` `hwrt::builder_forwarding`, once, at the builder's
+  - the decision (`xuma-gpu-vk` `hwrt::builder_forwarding`, once, at the builder's
     construction): `1` always, `0` never (then unlifted loops miss: not for validation),
     `auto` forwards unless this translator build is known to leave no software loop:
     `boxon translate --warm` writes `hwrt-complete-<build>.txt` in the shader cache folder

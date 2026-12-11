@@ -336,7 +336,7 @@ impl VulkanBackend {
                     // The null page (never mapped, here or on the console): the title's own null or stale
                     // view (a null base plus a first element, 0x7 / 0x9; constant and shader views alike,
                     // loud-fail n4 2026-11-29). The D3D12 path finds no copy there and nulls it too
-                    // (boxon-gpu-vk descriptor/host.rs `View::Constant` shadow::find ->
+                    // (xuma-gpu-vk descriptor/host.rs `View::Constant` shadow::find ->
                     // None): a note (rule 5), not a rule-32 error.
                     self.note(msg, || format!("{:#x} len {} {:?} view, slot {index}", key.addr, key.len, key.kind));
                 }

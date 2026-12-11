@@ -15,6 +15,9 @@ use super::{Intake, Renderer};
 impl Renderer {
     pub(super) fn execute(&mut self, intake: &Intake, queue: u64, lists: &[u64]) {
         self.counts.executes += 1;
+        if xuma_debug::on(xuma_debug::Cat::Exec) {
+            xuma_debug::record(xuma_debug::Cat::Exec, "execute", self.counts.executes, queue, lists.len() as u64);
+        }
         let recs: Vec<(u64, &crate::stream::ListRec)> = lists
             .iter()
             .filter_map(|&l| {
@@ -39,6 +42,9 @@ impl Renderer {
         }
         if let Some((i, k)) = cut {
             self.waits.held += 1;
+            if xuma_debug::on(xuma_debug::Cat::Wait) {
+                xuma_debug::record(xuma_debug::Cat::Wait, "cut at a value wait", queue, parts[i].0, k as u64);
+            }
             for (j, &(id, r, _)) in parts.iter().enumerate().skip(i) {
                 self.hold(queue, Held::Part { id, rec: Arc::new(r.clone()), from: if j == i { k } else { 0 } });
             }
@@ -176,6 +182,9 @@ impl Renderer {
                             }
                             self.submit_parts(&run);
                             progress = true;
+                            if xuma_debug::on(xuma_debug::Cat::Wait) {
+                                xuma_debug::record(xuma_debug::Cat::Wait, "released", self.held[qi].0, run.len() as u64, self.serial);
+                            }
                             match cut {
                                 None => {
                                     items.drain(..n);

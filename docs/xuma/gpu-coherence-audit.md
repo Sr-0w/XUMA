@@ -17,7 +17,7 @@ live/slots.rs, live/execpar.rs and execworker.rs for the sync carry, slotwrite.r
 bufview.rs, exact.rs, twin.rs, texback.rs, texwatch.rs, refresh.rs, derived.rs, placed.rs,
 srclife.rs, opwatch.rs, landing.rs, hwrt.rs, coherent.rs, draw.rs dispatch path, pipewait.rs),
 `runtime/greenfield/umem/src` (derived.rs, binds.rs header, lib.rs `locate*`),
-`runtime/crates/boxon-gpu-vk/src` (record.rs, descriptor/sync.rs, queue.rs, fence.rs headers),
+`runtime/crates/xuma-gpu-vk/src` (record.rs, descriptor/sync.rs, queue.rs, fence.rs headers),
 `docs/xuma/CONTRACTS.md`, `ARCHITECTURE.md`, `memory-derived.md`, `memory-interfaces.md`,
 `memory-ledger.md`, `memory-tests.md`.
 
@@ -413,7 +413,7 @@ them is a separate question that static analysis cannot answer.
   written for sparse buffers; what `Volatile` selects (P2-I).
 * Equivalence of the parallel recording path (execpar/execworker) with the serial one beyond the
   sync carry (its exact-copy path and unordered homes were read only in part).
-* The PE side (`boxon-gpu-vk`): which slot reads it leaves out (`DEDUPED`), whether a table read is
+* The PE side (`xuma-gpu-vk`): which slot reads it leaves out (`DEDUPED`), whether a table read is
   sent for every op.
 * Counters that would size the findings (`wait_stats`, `at_zero`, `copy_missing`, clamp notes,
   exact copies per epoch): they are in run logs, closed in phase 1.

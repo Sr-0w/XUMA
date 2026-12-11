@@ -104,7 +104,7 @@
   it at execution) and is counted as a rewrite. To settle first: the reference at the title's
   Execute, on its own thread.
 * Direct mode's C9.4 check now takes the words at the title's Execute as its reference (umem
-  `c9exec`, noted by boxon-gpu-vk `c9_check_execute` under `XUMA_C9_EVIDENCE=1`). vk464 (clean
+  `c9exec`, noted by xuma-gpu-vk `c9_check_execute` under `XUMA_C9_EVIDENCE=1`). vk464 (clean
   machine): 740 records filled between the call and the Execute (read as the console reads them,
   no longer errors), 2 changed after the Execute in 103 M compared, 1,285 "two records in one
   submission" (the console's GPU also reads the last one for both calls when both writes precede
@@ -403,9 +403,9 @@ deleted.** Details, acceptance table and runs: [pass-b.md](pass-b.md) "Second br
 * **Acceptance**: none of the audit's C1 criteria is measured; "0 slot reads" holds by
   construction for entries, constants and raw or structured buffers only.
 * Suites on the branch's last code commit, with vulkan/xmem-windows 7b2e565b merged
-  (CARGO_BUILD_JOBS=4, no game run): boxon-vkshader 373 passed, vkback 264 with policy,
+  (CARGO_BUILD_JOBS=4, no game run): xuma-vkshader 373 passed, vkback 264 with policy,
   `memory_contracts` and the new `direct_contracts` on the RX 7800 XT, umem 160, frame 19,
-  boxon-gpu-vk `--features vklive --lib` 148, boxon-hle 175; 0 failed.
+  xuma-gpu-vk `--features vklive --lib` 148, boxon-hle 175; 0 failed.
 * Offline (private `translate-dir`, the store's 25,889 containers, `BOXON_HW_RT=1`): 25,694
   translated and 195 refused without direct mode; the same with `BOXON_DIRECT_DESC=1`, identical
   failure lists. Item 2 changes no translation without direct mode (all 25,694 byte-identical
@@ -464,8 +464,8 @@ second branch".
 * After the merges of vulkan/xmem-windows (G1 942f9ab9, G2 9de58f8b), same tool and store: 25,694
   translated and 195 refused without direct mode, the same with it, identical failure lists (the
   translations themselves are G1's and G2's from here: not compared byte for byte any more).
-* Suites before the merge: boxon-vkshader 371 passed, vkback 261 (policy and `memory_contracts`
-  on the RX 7800 XT included), umem 160, frame 19, boxon-gpu-vk `--features vklive --lib` 147,
+* Suites before the merge: xuma-vkshader 371 passed, vkback 261 (policy and `memory_contracts`
+  on the RX 7800 XT included), umem 160, frame 19, xuma-gpu-vk `--features vklive --lib` 147,
   boxon-hle 175; 0 failed. After the merges of vulkan/xmem-windows
   (G1 942f9ab9, G2 9de58f8b): the same counts, 0 failed.
 **2026-12-08 04:20 (latest): where things stand.**
@@ -593,8 +593,8 @@ and the runs to make: [pass-b.md](pass-b.md) "Prerequisites and audit (2026-12-0
   25,694 translated, the same 195 refused (the two failure lists are identical; 631 s). No driver
   compile of the direct translations was made.
 * Suites on the branch's last code commit (CARGO_BUILD_JOBS=4, no game run on the machine): umem
-  160 passed, vkback 259 (policy and `memory_contracts` on the RX 7800 XT included), boxon-vkshader
-  369, frame 19, boxon-gpu-vk `--features vklive --lib` 147, boxon-hle 175; 0 failed. The four
+  160 passed, vkback 259 (policy and `memory_contracts` on the RX 7800 XT included), xuma-vkshader
+  369, frame 19, xuma-gpu-vk `--features vklive --lib` 147, boxon-hle 175; 0 failed. The four
   code commits were not built one by one, only the last tree.
 * Tests added: vkback `slotstable` (6), `direct` (1), arena piece counts, signatures,
   memory_contracts `c3_the_reserve_searches_only_when_a_copy_may_have_become_evictable`;
@@ -633,7 +633,7 @@ performance-architecture-audit.md (branch xuma/performance-audit).
   (`umem::derived::sync_written`, again at each registration of the copy: a GPU-written copy is
   watched before its memory is mapped) and resolves a synchronisation by page
   (`over_pages_at_position`); the `SYNC` event names page numbers and byte spans.
-* **Step 5, one pre-write entry** (boxon-gpu-vk `watch/prewrite.rs`): `title_write` (kernel or
+* **Step 5, one pre-write entry** (xuma-gpu-vk `watch/prewrite.rs`): `title_write` (kernel or
   copy), `title_write_pages`, `TitleWrite::published`, `store` for the fault handler. Found on the
   way: `live_reopen` and `came_back` opened blocks with no synchronisation; `write_title` (the
   queue's timestamps and fence values) reported no bytes; a copy synchronised for a kernel or
@@ -673,7 +673,7 @@ performance-architecture-audit.md (branch xuma/performance-audit).
   7. The descriptor-heap trackers (`track`) still see writes of ours: no stale descriptor after
      streaming (the after-bytes notice clears their clean bits and no longer opens the blocks).
 * Suites (CARGO_BUILD_JOBS=4, game runs going on on the machine): vkback 248 passed (policy and
-  `memory_contracts` on the RX 7800 XT included), boxon-gpu-vk `--features vklive --lib` 147,
+  `memory_contracts` on the RX 7800 XT included), xuma-gpu-vk `--features vklive --lib` 147,
   boxon-hle 175, umem 159. umem's `t9_concurrent_reader_during_a_transition` (a reader beside
   remaps: mapping code this branch does not touch) failed once in the first whole run ("reads of
   a stable neighbour faulted") and passed in the two whole runs and three single runs after it:

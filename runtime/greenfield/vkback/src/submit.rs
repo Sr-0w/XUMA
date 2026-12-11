@@ -211,7 +211,7 @@ impl VulkanBackend {
 
     /// Submits what `submit` held back (one submission for all of it).
     pub fn flush_held(&self) {
-        // The descriptor bytes made aside go first (`descjob`, boxon-gpu-vk `SyncedHeaps::drop`):
+        // The descriptor bytes made aside go first (`descjob`, xuma-gpu-vk `SyncedHeaps::drop`):
         // the submission thread waits for them; without it, the renderer. Writes made after
         // this are collected behind them, whether or not an Execute is under way (a setup flush
         // comes in the middle of one: descjob's order rule). With a submission to hand over, its

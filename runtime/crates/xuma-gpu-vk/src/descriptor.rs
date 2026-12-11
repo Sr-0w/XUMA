@@ -926,9 +926,9 @@ fn live_entry(i: u32, generation: u32, view: &View) {
     // (vkshader `VIRT_SLOTS`, host index `VIEWS_AT + i`): shaders read the slot's record and use it.
     // Samplers keep the sampler heap's slots (shaders index samplers by slot).
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
-    if direct_desc() && !sampler && i < boxon_vkshader::emit::VIEW_ENTRIES {
+    if direct_desc() && !sampler && i < xuma_vkshader::emit::VIEW_ENTRIES {
         entry_acts(i, view_acts_at_reads(view));
-        crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [VIEW_TAG, i, generation]);
+        crate::record::slot(xuma_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [VIEW_TAG, i, generation]);
     }
 }
 
@@ -946,7 +946,7 @@ fn view_acts_at_reads(view: &View) -> bool {
     let shader = |d: &[u32; 10]| match d[1] {
         1 => {
             let (stride, raw) = range::buffer_stride_raw(false, d);
-            !boxon_vkshader::emit::buffer_view_by_address(d[0], stride, raw)
+            !xuma_vkshader::emit::buffer_view_by_address(d[0], stride, raw)
         }
         11 => true,
         _ => false,
@@ -967,7 +967,7 @@ static ENTRY_ACTS: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool]>> = s
 
 #[cfg(all(windows, feature = "vklive"))]
 fn entry_acts(i: u32, acts: bool) {
-    let flags = ENTRY_ACTS.get_or_init(|| (0..boxon_vkshader::emit::VIEW_ENTRIES).map(|_| std::sync::atomic::AtomicBool::new(true)).collect());
+    let flags = ENTRY_ACTS.get_or_init(|| (0..xuma_vkshader::emit::VIEW_ENTRIES).map(|_| std::sync::atomic::AtomicBool::new(true)).collect());
     if let Some(f) = flags.get(i as usize) {
         f.store(acts, std::sync::atomic::Ordering::Release);
     }
@@ -1036,7 +1036,7 @@ fn live_forget(i: u32, generation: u32) {
 /// nothing from now on (null), as a slot naming no view.
 #[cfg(all(windows, feature = "vklive"))]
 pub(super) fn live_release(i: u32) {
-    if direct_desc() && i < boxon_vkshader::emit::VIEW_ENTRIES {
-        crate::record::slot(boxon_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [0, 0, 0]);
+    if direct_desc() && i < xuma_vkshader::emit::VIEW_ENTRIES {
+        crate::record::slot(xuma_vkshader::emit::VIRT_SLOTS + u64::from(i) * 32, [0, 0, 0]);
     }
 }

@@ -19,7 +19,7 @@
 //!
 //! Reference (rule 9): vkd3d-proton records each D3D12 list on its caller's thread into the
 //! allocator's own VkCommandPool (libs/vkd3d/command.c:3139 `d3d12_command_allocator_init`, pool at
-//! 3191); boxon-gpu-vk records each title list on the title's thread (host.rs:280 `HostList`). vkback
+//! 3191); xuma-gpu-vk records each title list on the title's thread (host.rs:280 `HostList`). vkback
 //! replays the title's calls at Execute, so its lists are recorded here instead: in order on the
 //! renderer (decisions), then into Vulkan on a pool of threads (emission). Objects a tape names stay
 //! alive until the timeline passes the serial of its submission, which comes after its replay (the

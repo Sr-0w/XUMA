@@ -82,11 +82,11 @@ pub(super) const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
 /// How many shapes a record can name. With direct descriptors (pass B item 2) a shader finds a
 /// placed buffer view's first element, bytes and stride in the host's shape rows
-/// (boxon-vkshader `VIEW_SHAPE_ROWS`): a shape past them is a view-table entry instead.
+/// (xuma-vkshader `VIEW_SHAPE_ROWS`): a shape past them is a view-table entry instead.
 fn shape_limit() -> usize {
     #[cfg(all(windows, feature = "vklive"))]
     if super::direct_desc() {
-        return SHAPES.min(boxon_vkshader::emit::VIEW_SHAPE_ROWS as usize);
+        return SHAPES.min(xuma_vkshader::emit::VIEW_SHAPE_ROWS as usize);
     }
     SHAPES
 }
@@ -95,9 +95,9 @@ fn shape_limit() -> usize {
 /// shader makes by address (`shape_by_address`): the heap sync does not send the slots of such
 /// records (no lock on that path: one flag per shape row).
 pub(super) static SHAPE_BY_ADDRESS: [std::sync::atomic::AtomicBool; 1 << 16] = [const { std::sync::atomic::AtomicBool::new(false) }; 1 << 16];
-const _: () = assert!(SHAPE_BY_ADDRESS.len() == boxon_vkshader::emit::VIEW_SHAPE_ROWS as usize);
+const _: () = assert!(SHAPE_BY_ADDRESS.len() == xuma_vkshader::emit::VIEW_SHAPE_ROWS as usize);
 
-/// Whether `shape` is a raw or structured buffer view (boxon-vkshader
+/// Whether `shape` is a raw or structured buffer view (xuma-vkshader
 /// `buffer_view_by_address`, the rule vkback's `direct::shape_by_address` applies to the same
 /// words): a buffer resource (dimension 1), not a ray-tracing structure's view (11), and the
 /// view's format, stride and raw flag as its description words hold them.
@@ -107,7 +107,7 @@ pub(super) fn shape_by_address((unordered, resource, rest): &Shape) -> bool {
     }
     let words: &[u32; 10] = rest[..10].try_into().expect("a shape has 14 view words");
     let (stride, raw) = super::range::buffer_stride_raw(*unordered, words);
-    boxon_vkshader::emit::buffer_view_by_address(rest[0], stride, raw)
+    xuma_vkshader::emit::buffer_view_by_address(rest[0], stride, raw)
 }
 
 /// A view of placed memory without its address: whether it is unordered
@@ -309,7 +309,7 @@ pub(super) fn words_for(view: View) -> [u32; 2] {
                     return words;
                 }
                 let mut v = views_write();
-                if (v.list.len() as u32) < boxon_vkshader::emit::VIEW_ENTRIES || !v.free.is_empty() {
+                if (v.list.len() as u32) < xuma_vkshader::emit::VIEW_ENTRIES || !v.free.is_empty() {
                     PLACED_ENTRIES.fetch_add(1, Relaxed);
                     return v.entry(key);
                 }

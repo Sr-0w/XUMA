@@ -3,7 +3,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use boxon_vkshader::{ir, structure::structure};
+use xuma_vkshader::{ir, structure::structure};
 
 fn program(masks: u32, run: usize) -> ir::Program {
     let mut words = Vec::new();

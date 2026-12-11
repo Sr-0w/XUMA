@@ -572,7 +572,7 @@ impl VulkanBackend {
         // prologue (vk363: 931,140 clamps put at their op for buffer stores alone, each ending the
         // render pass: 1.32 M attachment barriers). Stores by address and of unknown kind still
         // do. `XUMA_CLAMP_BUFFER_REACH=1`: the old rule (A/B).
-        use boxon_vkshader::emit::stores::{BUFFER, SCALAR};
+        use xuma_vkshader::emit::stores::{BUFFER, SCALAR};
         static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let old = *OLD.get_or_init(|| crate::envc!("XUMA_CLAMP_BUFFER_REACH").is_ok_and(|v| v == "1"));
         let m = if old { self.pro_stores } else { self.pro_stores & !(BUFFER | SCALAR) };
@@ -593,7 +593,7 @@ impl VulkanBackend {
     /// the prologue store to (`pro_stores`, the translator's reflection): which refinement of the
     /// rule would keep the shared prologue.
     pub(crate) fn count_clamp_split(&mut self) {
-        use boxon_vkshader::emit::stores::{BUFFER, GLOBAL, IMAGE, SCALAR, UNKNOWN};
+        use xuma_vkshader::emit::stores::{BUFFER, GLOBAL, IMAGE, SCALAR, UNKNOWN};
         self.sync_stats.clamp_splits += 1;
         let m = self.pro_stores;
         self.pf_count(match m {

@@ -1,7 +1,7 @@
 //! Contract C9.4, the reference a direct-mode record is checked against: the words a heap slot held
 //! at the title's Execute. The console's GPU reads a slot when it executes the work, so a record the
 //! title fills after recording a call and before its Execute is what the work reads, on the console
-//! as with direct descriptors. boxon-gpu-vk (`record::c9_check_execute`, on the title's thread, after
+//! as with direct descriptors. xuma-gpu-vk (`record::c9_check_execute`, on the title's thread, after
 //! the heaps are brought up to date) notes the slots whose words changed since the call; vkback
 //! (`slotstable.rs`) counts a record that differs at completion from both the call's and the Execute's
 //! words as rewritten under work in flight, and one equal to the Execute's as filled before it.

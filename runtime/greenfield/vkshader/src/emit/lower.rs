@@ -1668,7 +1668,7 @@ pub fn host_settings() -> [u32; 4] {
 /// The host vkback runs translated shaders on: waves of up to 64 lanes, RDNA's float behaviour,
 /// raw twins of the views 2^21 slots above the title's, and the null view slot below them. One
 /// definition for vkback's translate-dir and the PE side's translation of the same shaders
-/// (`boxon-gpu-vk`, for the descriptor slots a draw reads). These were the D3D12 host device's
+/// (`xuma-gpu-vk`, for the descriptor slots a draw reads). These were the D3D12 host device's
 /// probed values on the RX 9070 XT (host.rs, descriptor/host.rs `probe_view_limit`) until that
 /// device went (cleanup, 2026-11-29).
 pub fn set_vkback_host() {
@@ -8300,7 +8300,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Pass B: `count` dwords at byte `addr` of the constant buffer view a kind-1 record names
-    /// (boxon-gpu-vk `descriptor::views::constant_words`: `w0` = address bits 0-31, `w1` bits
+    /// (xuma-gpu-vk `descriptor::views::constant_words`: `w0` = address bits 0-31, `w1` bits
     /// 0-14 = address bits 32-46, bits 15-29 the size code: below 2^14 bytes, else
     /// `(code & 0x3fff) << 8`), read from title memory; a dword past the view's size reads 0, as a
     /// constant buffer read past its end does.
@@ -10292,7 +10292,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Pass B ([`super::shader::direct_desc`]): the two record words after the tag of the heap slot
-    /// the descriptor load `load` reads (boxon-gpu-vk `descriptor::record`: `[tag, w0, w1]`, the
+    /// the descriptor load `load` reads (xuma-gpu-vk `descriptor::record`: `[tag, w0, w1]`, the
     /// kind in `w1`'s top two bits), read from title memory at the slot's address, as the console
     /// reads its descriptor with `s_load` there. One scalar load when the address is uniform.
     fn slot_record3(&mut self, load: Site, first: u8) -> Result<(V, V, V), Why> {

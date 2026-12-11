@@ -135,7 +135,7 @@ synchronisation's fills included (`open to CPU stores`).
 Built and tested with no game run in progress except where said: `cargo build --release -p boxon`
 builds; vkback lib 192 passed, 3 ignored; `memory_contracts` 18 passed, 1 ignored (the instrument
 asserted through the production refresh path; this run overlapped the first seconds of a game run
-by mistake); boxon-gpu-vk watch tests 27 passed; boxon-hle `a_kernel_read_is_reported_when_its_
+by mistake); xuma-gpu-vk watch tests 27 passed; boxon-hle `a_kernel_read_is_reported_when_its_
 bytes_are_there` passed (the count read is what is reported). No game run was made with the
 branch: the instrument's numbers, the cause of the volume and the cost of the synchronisation on
 CPU access all wait for the run of section 6.

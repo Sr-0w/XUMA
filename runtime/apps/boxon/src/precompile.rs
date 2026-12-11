@@ -8,7 +8,7 @@
 //!    `<store>/rpf-containers/containers/<stage>-<hash>.bin` and seeded into the shader store
 //!    (`vk-store seed`), once per archive (its size and time in `source.txt`).
 //! 2. **The PE side's translations** (console code to DXIL with the console resources it reads,
-//!    `boxon-gpu-vk` `shader_cache`): each container, from the cache when it is there.
+//!    `xuma-gpu-vk` `shader_cache`): each container, from the cache when it is there.
 //! 3. **The renderer's translations** (DXIL to SPIR-V, `vk-store warm`: translate-dir, then
 //!    dxil-probe, into the translator key's database).
 //! 4. **Pipelines** (`vk-store bake-pipelines`: every pipeline the store recorded, which is every
@@ -215,7 +215,7 @@ fn steps(title_dir: &Path) -> Result<()> {
             });
             for (i, src) in sources.iter().enumerate() {
                 if let Some(bytes) = src.bytes()
-                    && let Ok(c) = boxon_vkshader::Container::parse(&bytes)
+                    && let Ok(c) = xuma_vkshader::Container::parse(&bytes)
                 {
                     crate::shader::export_container(&dir, &bytes, &c)?;
                 }
@@ -461,7 +461,7 @@ mod ui {
                 WM_TIMER => {
                     static DONE_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                     let done_for = DONE.load(Relaxed).then(|| DONE_AT.get_or_init(std::time::Instant::now).elapsed());
-                    if CLOSED.load(Relaxed) || done_for.is_some_and(|t| boxon_gpu_vk::PRESENTED.load(Relaxed) || t > LINGER) {
+                    if CLOSED.load(Relaxed) || done_for.is_some_and(|t| xuma_gpu_vk::PRESENTED.load(Relaxed) || t > LINGER) {
                         DestroyWindow(hwnd);
                     } else {
                         InvalidateRect(hwnd, std::ptr::null(), 0);

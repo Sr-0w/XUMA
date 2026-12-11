@@ -6,7 +6,7 @@
 //! (textures the title placed in its own memory without an object). The
 //! console tiling mode is the description's `layout` field (`0x100 | swizzle
 //! mode`, 1 = linear, 0 = the library's pick: standard 4 KiB, 64 KiB `R_X`
-//! for render targets, `Z_X` for depth), as `boxon-gpu-vk`'s
+//! for render targets, `Z_X` for depth), as `xuma-gpu-vk`'s
 //! `resource::texture_layout`; sizes and offsets come from the ported
 //! addrlib layout (`crate::tiling`), not estimates.
 //!
@@ -358,7 +358,7 @@ impl TextureInfo {
     /// the levels from [`tiling::Layout::read_from`] on, and the title memory they lie in
     /// ([`tiling::Layout::bytes_from`], a prefix: the smaller a level, the nearer the start). A
     /// streaming title holds only those levels; the memory of the larger ones is uncommitted or
-    /// holds the next texture (boxon-gpu-vk `resource::placed_bytes_from`, resource.rs, and the
+    /// holds the next texture (xuma-gpu-vk `resource::placed_bytes_from`, resource.rs, and the
     /// upload from `read_from` on, texture.rs:1877). Returns the first level kept (0: unchanged).
     /// Subresource offsets are packed again from 0.
     pub fn hold_from(&mut self, first: u32) -> u32 {
@@ -386,7 +386,7 @@ impl TextureInfo {
     /// The level a host image of this texture begins at for views that start at `first`: one a
     /// host image can have as its level 0 ([`tiling::Layout::read_from`], block-compressed formats
     /// in whole blocks). 0 for anything but single-layer, single-sample 2D textures with levels,
-    /// filled from title memory in a detilable mode. As boxon-gpu-vk `resource::base_level`
+    /// filled from title memory in a detilable mode. As xuma-gpu-vk `resource::base_level`
     /// (resource.rs:1336).
     pub fn base_level(&self, first: u32) -> u32 {
         if first == 0 || self.dimensions != 2 || self.layers != 1 || self.mips <= 1 || self.samples > 1 || !matches!(self.tiling, Tiling::Linear | Tiling::Swizzled(_)) || !matches!(self.source, Source::TitleMemory { .. }) {

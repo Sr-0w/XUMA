@@ -8,7 +8,7 @@ Method and limits. The chain is about 100,000 lines. I read in full or in large 
 `ledger.rs`, `inflight.rs`, `timeline.rs`, `binds.rs`, the registry core of `derived.rs`, the
 mapping/pool/free paths of `lib.rs` and `mapping.rs`, `homes.rs` (migration), `budget.rs`
 (`allocate_memory`), `loud.rs`; boxon-hle `xmem.rs` (allocation, free, map, unmap, alias, write
-paths), `umem.rs` (pool allocator); boxon-gpu-vk `maporder.rs`, `fence.rs`, `queue.rs` (signal,
+paths), `umem.rs` (pool allocator); xuma-gpu-vk `maporder.rs`, `fence.rs`, `queue.rs` (signal,
 present gate, page mappings), `vklive.rs` (fence watcher); vkback `submit.rs`, `maporder.rs`,
 `live.rs` (Execute path, remaps), `derived.rs` (`derived_reach`), `refresh.rs`, `hwrt.rs` (keeps,
 graves, placement); vkback-bridge (fence watcher, intake). Three areas (DirectStorage and write
@@ -38,7 +38,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 | Retirement of memory | umem `graveyard`, `retiring`, `dev_graveyard` | budget "retiring" bookings (separate release point) |
 | Derived objects and their validity | `umem::derived::Registry` (from ledger transitions + `wrote`) | vkback `TexWatch` (`by_title`, `by_dev`, dirty/forced/deferred), `placed_ids`, `srclife` sweeps, hwrt `map` |
 | Recorded / submitted / completed GPU work per page | nothing in production (`inflight.rs` is a diagnostic, off unless `XUMA_E4=1`) | |
-| Title stream position | boxon-gpu-vk `record::stream_position` (count of events sent), read through `ledger::stream_position()` | renderer `cur_seq` |
+| Title stream position | xuma-gpu-vk `record::stream_position` (count of events sent), read through `ledger::stream_position()` | renderer `cur_seq` |
 | Budget | `umem::budget::Accounts` (books) | umem `held/used` atomics + `can_grow`; vkback `residency.rs` lines; HLE constants |
 
 ### 1.2 Data flows
@@ -223,7 +223,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 
 #### P1-3. Mapping changes are also reported as exact content writes and fan out to every alias (verified, demonstrated; overwrite of a GPU-written copy plausible)
 
-* **Where**: boxon-gpu-vk `watch.rs` `title_memory_remapped` (2188-2192) and
+* **Where**: xuma-gpu-vk `watch.rs` `title_memory_remapped` (2188-2192) and
   `title_memory_unmapping` (2199-2201) call `live_note_exact`; umem `derived.rs` `wrote_except`
   (444-449: one pending content change per view of the page).
 * **Contract**: C8.1 (an alias made or removed elsewhere changes nothing at the other address),
@@ -252,7 +252,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 
 #### P1-5. Windows in which a write is never reported (single pass, demonstrated; (a) self-declared in code)
 
-* (a) **Fill-to-guard window**: boxon-gpu-vk `watch/live.rs` `live_guard` (226-282): the renderer
+* (a) **Fill-to-guard window**: xuma-gpu-vk `watch/live.rs` `live_guard` (226-282): the renderer
   fills from title memory when its GPU work runs; the guard is armed later by a separate op; a CPU
   write in between is lost "until the next write". With a remap under way arming is deferred a
   batch.
@@ -407,11 +407,11 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 
 #### P1-14. Queue-ordered page-mapping copies: source identity resolved at apply time, a 5 s give-up that lets the queue go on, failures logged once, and an adapter that applies unrelated transitions early (verified, demonstrated; consequence plausible)
 
-* **Where**: boxon-gpu-vk `maporder.rs` (header: "The source pool pages are read when the remap
+* **Where**: xuma-gpu-vk `maporder.rs` (header: "The source pool pages are read when the remap
   runs"; `SOURCE_IDS`/`BOXON_REMAP_IDCHECK` diagnostic, off by default, warn-only); `xmem.rs`
   `map_alias` (source from `physical.slice_at(from + k)` at apply); vkback `maporder.rs`
   `wait_done` (`WAIT_LIMIT` 5 s) and `live.rs:837-839` (log line "ERROR ... its queue goes on
-  without it", not `loud`); boxon-gpu-vk `queue.rs` `apply_page_mappings` (517-520: one
+  without it", not `loud`); xuma-gpu-vk `queue.rs` `apply_page_mappings` (517-520: one
   `tracing::warn!` per process on failure); umem `derived.rs` `apply_pending` (296-305, self-named
   ADAPTER).
 * **Contract**: C5, C0.

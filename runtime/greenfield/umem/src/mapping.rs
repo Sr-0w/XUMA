@@ -22,7 +22,7 @@
 //! returned; an unview leaves the lookup and queues its unbind before its munmap), and the sparse
 //! binds (queued at the same points, under the lock, `binds.rs`).
 //!
-//! Reference: no boxon-gpu-vk counterpart (the D3D12 path maps title memory through host sections; under
+//! Reference: no xuma-gpu-vk counterpart (the D3D12 path maps title memory through host sections; under
 //! Wine, where this was first written, the host's `virtual_mutex` was held through mmap: the
 //! behaviour this replaces). The D3D12 path's answer to the same contention was fewer calls (xmem.rs
 //! `Section::window`, one kept view instead of one per DirectStorage write).

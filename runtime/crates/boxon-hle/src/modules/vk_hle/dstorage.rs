@@ -738,9 +738,9 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let waits_before = if stream_log::on() { boxon_gpu_vk::lock_waits() } else { [0; 2] };
+        let waits_before = if stream_log::on() { xuma_gpu_vk::lock_waits() } else { [0; 2] };
         let traced = Traced::start(&job);
-        let reading = boxon_gpu_vk::timeline::span("streaming: a request");
+        let reading = xuma_gpu_vk::timeline::span("streaming: a request");
         kept::current(job.lane, job.seq);
         check_destination_identity(&job.request, &job.note);
         let result = execute(&job.request);
@@ -1533,8 +1533,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     };
     let note = Note::enqueued(&request);
     // Frame flight recorder (vkback frec.rs): requests and bytes of this frame.
-    boxon_gpu_vk::FRAME_IO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    boxon_gpu_vk::FRAME_IO[1].fetch_add(u64::from(request.destination_size), std::sync::atomic::Ordering::Relaxed);
+    xuma_gpu_vk::FRAME_IO[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    xuma_gpu_vk::FRAME_IO[1].fetch_add(u64::from(request.destination_size), std::sync::atomic::Ordering::Relaxed);
     // DS-1 (C4): a queued read holds its file until it is done or dropped (`release_source`).
     hold_source(&request);
     queue(this, Command::Read(Read { request, note }));
@@ -1645,7 +1645,7 @@ fn queue(this: QueueRef, command: Command) {
 /// the pages are mapped just before, also those under addresses without a
 /// list (memory only the CPU sees).
 extern "system" fn submit(this: QueueRef) {
-    let _called = boxon_gpu_vk::timeline::span("the title's DirectStorage Submit");
+    let _called = xuma_gpu_vk::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -1977,7 +1977,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         // (The destination was authorised for the kernel's write by the pre-write entry and is
         // left alone until its publication; opened again all the same before the next try.)
-        boxon_gpu_vk::title_write_reopen(out.as_ptr() as usize + done, out.len() - done);
+        xuma_gpu_vk::title_write_reopen(out.as_ptr() as usize + done, out.len() - done);
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
@@ -1998,7 +1998,7 @@ fn into_destination(
         // Diagnostic (corruption G, 2026-12-04): an address destination under a queue-ordered remap still
         // to come (maporder): the bytes go to the pages the address shows now, not those it will show.
         static UNDER: AtomicU64 = AtomicU64::new(0);
-        if let Some(seq) = boxon_gpu_vk::remap_pending_over(request.destination as u64, len as u64) {
+        if let Some(seq) = xuma_gpu_vk::remap_pending_over(request.destination as u64, len as u64) {
             let n = UNDER.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 20 || n.is_power_of_two() {
                 tracing::warn!(n, seq, at = format_args!("{:#x}", request.destination as u64), len, "dstorage: an address destination written before a pending page-mapping copy over it");
@@ -2027,7 +2027,7 @@ fn into_destination(
         // instead of faulting into the guard); a copy by this thread faults into the
         // guard as the title's writes do, so it needs no note that keeps the renderer
         // from guarding the range again meanwhile; its guarded blocks are opened
-        // ahead without one ([`boxon_gpu_vk::kernel_will_write`]: a lock-free look,
+        // ahead without one ([`xuma_gpu_vk::kernel_will_write`]: a lock-free look,
         // the guards' lock only when a block there is guarded).
         // Both take the guards' lock, which the renderer holds while it guards blocks
         // again: the workers waited 0.45 ms a request for it in the stream-in (dstor
@@ -2039,8 +2039,8 @@ fn into_destination(
         // guarded blocks opened (for the kernel's write until the publication; for the worker's
         // copy ahead, under one take of the guards' lock, instead of a fault into the guard per
         // block during the copy: dstor n1, 0.29 ms a request).
-        let by = if kernel { boxon_gpu_vk::TitleWriteBy::Kernel } else { boxon_gpu_vk::TitleWriteBy::Copy };
-        let writing = timed(Stage::Notice, || boxon_gpu_vk::title_write(request.destination as usize, len, by));
+        let by = if kernel { xuma_gpu_vk::TitleWriteBy::Kernel } else { xuma_gpu_vk::TitleWriteBy::Copy };
+        let writing = timed(Stage::Notice, || xuma_gpu_vk::title_write(request.destination as usize, len, by));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         // Pass A (umem homes): the file read below is the kernel's write into title memory, which a
@@ -3290,7 +3290,7 @@ mod tests {
         let plain = pattern(100);
         let start = PAGE - 40;
         SEEN.lock().unwrap().clear();
-        boxon_gpu_vk::see_pre_writes(Some(seen));
+        xuma_gpu_vk::see_pre_writes(Some(seen));
         let (queue, array) = (new_queue(1), status_array(1));
         let mut r = request(PAGE_DESTINATION | MEMORY_SOURCE, pages.as_mut_ptr().cast(), plain.len(), plain.as_ptr().cast(), 0, plain.len());
         r.page_offset = start as u64;
@@ -3298,7 +3298,7 @@ mod tests {
         enqueue_status(queue, array, 0);
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
-        boxon_gpu_vk::see_pre_writes(None);
+        xuma_gpu_vk::see_pre_writes(None);
         let seen: Vec<(usize, usize, u8)> = SEEN.lock().unwrap().iter().copied().filter(|&(at, _, _)| (one..one + 2 * PAGE).contains(&at) || (two..two + 2 * PAGE).contains(&at)).collect();
         for view in [one, two] {
             let covered: usize = seen.iter().filter(|&&(at, _, _)| (view..view + 2 * PAGE).contains(&at)).map(|&(at, len, _)| (at + len).min(view + start + 100).saturating_sub(at.max(view + start))).sum();

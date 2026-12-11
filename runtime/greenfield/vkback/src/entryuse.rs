@@ -2,7 +2,7 @@
 //! the shaders' texel reads used, measured on the GPU.
 //!
 //! Translated shaders set one bit per host index a sample, gather or load read its descriptor at
-//! (boxon-vkshader `emit_mark`, `MATTRACK_SAMPLED_AT`): with the material tracker's level 3
+//! (xuma-vkshader `emit_mark`, `MATTRACK_SAMPLED_AT`): with the material tracker's level 3
 //! (`XUMA_MATTRACK_SPV`) and, since pass B, with direct descriptors (`BOXON_DIRECT_DESC=1`), where
 //! the index is a view-table entry's own and no slot write tells the host which textures a frame
 //! uses. The bits are taken here once per present, for every consumer (the tracker, the budget):

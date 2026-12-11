@@ -1,6 +1,6 @@
 //! XUMA shader execution harness, level 1 (docs/xuma/shader-harness.md): runs one translated
 //! compute shader on the device exactly as a run makes and binds it, outside the game, and returns
-//! what it wrote. The translator's semantic tests (boxon-vkshader `emit/*_tests.rs`) use it through
+//! what it wrote. The translator's semantic tests (xuma-vkshader `emit/*_tests.rs`) use it through
 //! `emit::vkhost` to run their synthetic programs on the chain XUMA runs (DXIL -> dxil-probe ->
 //! SPIR-V -> this device), beside the D3D12 host they were written for.
 //!
@@ -45,7 +45,7 @@ pub const MEM_BASE: u32 = 1 << 20;
 /// Bytes of the past-the-window buffer (the count, the per-shader table, the page bitmaps, the
 /// last writers and the material tracker's level-3 watch and bitmap), as a run's (`flatviews.rs`).
 const PAST_BYTES: u64 = {
-    use boxon_vkshader::emit::{MATTRACK_SAMPLED_AT, MATTRACK_SAMPLED_BYTES};
+    use xuma_vkshader::emit::{MATTRACK_SAMPLED_AT, MATTRACK_SAMPLED_BYTES};
     (MATTRACK_SAMPLED_AT + MATTRACK_SAMPLED_BYTES) as u64
 };
 /// Where buffer views live in the title window: a run's buffer views are title memory, so their
@@ -53,7 +53,7 @@ const PAST_BYTES: u64 = {
 /// `memory` stays below.
 pub const VIEWS_AT: u64 = 8 << 20;
 /// The stride table (root SRV `t255`, vkshader `SLOT_STRIDES`) as vkback keeps it.
-const STRIDES_BYTES: u64 = boxon_vkshader::emit::SLOT_STRIDES_BYTES as u64;
+const STRIDES_BYTES: u64 = xuma_vkshader::emit::SLOT_STRIDES_BYTES as u64;
 /// An address of [`Dispatch::memory`] from here on is a byte of the stride table instead of title
 /// memory (`TABLE_AT + offset`): the entries a run's host keeps for view-table entries and for
 /// shapes of placed views (vkshader `VIEW_ADDRESSES`, `VIEW_SIZES`, `VIEW_SHAPES`), which a test
@@ -243,7 +243,7 @@ impl Host {
             for i in (0..4096).chain([RAW_TWIN - 1]) {
                 h.null_slot(i);
             }
-            let past_slot = MEM_BASE + boxon_vkshader::emit::FLAT_PAST;
+            let past_slot = MEM_BASE + xuma_vkshader::emit::FLAT_PAST;
             let blob = buf_blob(&h.dbx, &h.dsz, 4, h.past.addr, PAST_BYTES, vk::Format::UNDEFINED);
             for (b, i) in [(4, past_slot), (5, past_slot), (4, past_slot + RAW_TWIN), (5, past_slot + RAW_TWIN)] {
                 h.desc(b, i, &blob);
@@ -295,7 +295,7 @@ impl Host {
     /// (1 raw, the stride of a structured view, a typed view's bytes and `fmt::view_kind`; 0 none)
     /// and the view's title address (0 for a constant view or an image).
     fn stride_entry(&self, i: u32, entry: u32, addr: u64) {
-        use boxon_vkshader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+        use xuma_vkshader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
         if i >= SLOT_STRIDES_COUNT {
             return;
         }
@@ -430,7 +430,7 @@ impl Host {
         unsafe {
             std::ptr::write_bytes(self.window.ptr, 0, TITLE_WINDOW as usize);
             std::ptr::write_bytes(self.past.ptr, 0, PAST_BYTES as usize);
-            std::ptr::write_volatile(self.past.ptr.add(boxon_vkshader::emit::MATTRACK_WATCH_AT as usize).cast::<u32>(), self.watch.get());
+            std::ptr::write_volatile(self.past.ptr.add(xuma_vkshader::emit::MATTRACK_WATCH_AT as usize).cast::<u32>(), self.watch.get());
         }
         // The stride table entries the dispatch before this one was given.
         for (off, dwords) in self.tables_given.take() {
@@ -460,7 +460,7 @@ impl Host {
         for &(cl, slot) in &c.tr.roots {
             let Some(data) = x.roots.iter().find(|r| r.0 == (cl, slot)).map(|r| r.1) else {
                 // The host's own: the stride table vkback keeps (`draw.rs`), filled below from the views.
-                if (cl, u32::from(boxon_vkshader::emit::SLOT_STRIDES)) == ('s', slot) {
+                if (cl, u32::from(xuma_vkshader::emit::SLOT_STRIDES)) == ('s', slot) {
                     root_addr.push(self.strides.addr);
                     continue;
                 }
@@ -629,7 +629,7 @@ impl Host {
         // SAFETY: mapped readback memory.
         let past_window = unsafe { *self.past.ptr.cast::<u32>() };
         let word = |at: u32| unsafe { std::ptr::read_volatile(self.past.ptr.add(at as usize).cast::<u32>()) };
-        let (at, bytes) = (boxon_vkshader::emit::MATTRACK_SAMPLED_AT, boxon_vkshader::emit::MATTRACK_SAMPLED_BYTES);
+        let (at, bytes) = (xuma_vkshader::emit::MATTRACK_SAMPLED_AT, xuma_vkshader::emit::MATTRACK_SAMPLED_BYTES);
         let mut sampled = vec![];
         for w in 0..bytes / 4 {
             let mut v = word(at + 4 * w);
@@ -638,7 +638,7 @@ impl Host {
                 v &= v - 1;
             }
         }
-        let watch = boxon_vkshader::emit::MATTRACK_WATCH_AT;
+        let watch = xuma_vkshader::emit::MATTRACK_WATCH_AT;
         Ok(Ran { uavs, past_window, sampled, watch_hits: word(watch + 4), watch_shader: word(watch + 8) })
     }
 

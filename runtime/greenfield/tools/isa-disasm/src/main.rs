@@ -2,7 +2,7 @@
 //! translate-dir reads them) as `offset: instruction` lines in SP3 syntax, after `;` lines with the stage I/O
 //! (inputs, export patches), the root parameters and the resources the code uses. `--words` also prints each
 //! instruction's dwords (for hand-built test programs).
-use boxon_vkshader::{Container, FourCC, gfx10, native_programs};
+use xuma_vkshader::{Container, FourCC, gfx10, native_programs};
 
 fn main() {
     let words = std::env::args().any(|a| a == "--words");

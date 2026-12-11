@@ -1,21 +1,21 @@
 //! translate-dir IN_DIR OUT_DIR: every `<stage>-<hash>.bin` console container in IN_DIR is translated with
-//! boxon-vkshader; OUT/<STAGE>/<hash>.dxil + .meta.json (same schema as tools/extract_corpus.py) on success,
+//! xuma-vkshader; OUT/<STAGE>/<hash>.dxil + .meta.json (same schema as tools/extract_corpus.py) on success,
 //! OUT/failures.tsv (hash, stage, error) otherwise. Settings as the host sets them on an RX 9070 XT.
 //!
-//! translate-dir --fingerprint: boxon-vkshader's `emit::translation_fingerprint()` in hex, with this
+//! translate-dir --fingerprint: xuma-vkshader's `emit::translation_fingerprint()` in hex, with this
 //! tool's settings and the environment's switches applied: everything a translation made by this
 //! process environment depends on besides the container. vkback keys its shader cache on it
 //! (`shader::cache_folder`), so every switch the translator reads is in the key (audit A24).
 use std::{fmt::Write as _, fs, path::PathBuf};
 use rayon::prelude::*;
-use boxon_vkshader::emit::{self, stage_name, vkback_meta as meta};
+use xuma_vkshader::emit::{self, stage_name, vkback_meta as meta};
 
-/// A compute container's group size (boxon-gpu-vk `pipeline::translate`).
+/// A compute container's group size (xuma-gpu-vk `pipeline::translate`).
 fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
-    let c = boxon_vkshader::Container::parse(container).ok()?;
-    let part = c.part(boxon_vkshader::FourCC::DXIL).or(c.part(boxon_vkshader::FourCC::ACCC))?;
-    boxon_vkshader::native_programs(part.data).ok()?.iter().find_map(|p| match &p.io {
-        boxon_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+    let c = xuma_vkshader::Container::parse(container).ok()?;
+    let part = c.part(xuma_vkshader::FourCC::DXIL).or(c.part(xuma_vkshader::FourCC::ACCC))?;
+    xuma_vkshader::native_programs(part.data).ok()?.iter().find_map(|p| match &p.io {
+        xuma_vkshader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     })
 }
@@ -25,14 +25,14 @@ fn main() {
     let first = a.next().unwrap();
     if first == "--spilled" {
         // translate-dir --spilled IN_DIR: hashes of the compute containers whose programs read a spilled
-        // user-data table, i.e. the console's ray-tracing structure builder (boxon-gpu-vk's `of_builder`).
+        // user-data table, i.e. the console's ray-tracing structure builder (xuma-gpu-vk's `of_builder`).
         let inp = PathBuf::from(a.next().unwrap());
         for e in fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().to_string();
             let Some(hash) = name.strip_prefix("compute-").and_then(|n| n.strip_suffix(".bin")) else { continue };
             let Ok(bytes) = fs::read(e.path()) else { continue };
-            let Ok(c) = boxon_vkshader::Container::parse(&bytes) else { continue };
-            let spilled = c.part(boxon_vkshader::FourCC::DXIL).and_then(|part| boxon_vkshader::native_programs(part.data).ok()).is_some_and(|ps| ps.iter().any(boxon_vkshader::spill::is_spilled));
+            let Ok(c) = xuma_vkshader::Container::parse(&bytes) else { continue };
+            let spilled = c.part(xuma_vkshader::FourCC::DXIL).and_then(|part| xuma_vkshader::native_programs(part.data).ok()).is_some_and(|ps| ps.iter().any(xuma_vkshader::spill::is_spilled));
             if spilled {
                 println!("{hash}");
             }
@@ -42,7 +42,7 @@ fn main() {
     // vkback's host settings (one definition, shared with the PE side's translation).
     emit::set_vkback_host();
     // Pixel programs whose DB_SHADER_CONTROL has DEPTH_BEFORE_SHADER get the early depth-stencil
-    // test, as the console runs them (boxon-vkshader `early_depth`). Was
+    // test, as the console runs them (xuma-vkshader `early_depth`). Was
     // VKB_EARLY_DEPTH=1; on for good since validate1 (2026-11-28: hair seam artifact gone).
     emit::set_early_depth(true);
     if first == "--fingerprint" {

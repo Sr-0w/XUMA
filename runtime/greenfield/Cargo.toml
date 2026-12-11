@@ -2,7 +2,7 @@
 # (separate from the workspace that builds boxon.exe, which uses them by path).
 [workspace]
 resolver = "3"
-members = ["vicrec", "frame", "vkback", "umem", "vkshader", "vkback-bridge", "render"]
+members = ["vicrec", "frame", "vkback", "umem", "vkshader", "vkback-bridge", "render", "debug"]
 
 [profile.release]
 debug = false

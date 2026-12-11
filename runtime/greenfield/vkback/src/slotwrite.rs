@@ -228,7 +228,7 @@ impl VulkanBackend {
             if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale) {
                 if let Some(index) = self.slot_index(v.addr) {
                     // What a view write resets first (below), so the slot is null in every part:
-                    // as boxon-gpu-vk's `HostHeap::make_at` with no view kept (`null_for`, then
+                    // as xuma-gpu-vk's `HostHeap::make_at` with no view kept (`null_for`, then
                     // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
                     // left the slot's twin and stride entries, so a nulled slot that had shown a
                     // depth texture's twin still marked the twin written at every read.
@@ -238,7 +238,7 @@ impl VulkanBackend {
             }
             return Exit::Final("the words resolve to no view; live caches only resolved words (live/slots.rs), so the next read resolves them again");
         };
-        // The console's sampler description, as boxon-gpu-vk's sampler::console turns it into the
+        // The console's sampler description, as xuma-gpu-vk's sampler::console turns it into the
         // D3D12 form (filter, address x3, bias, anisotropy, comparison, border x4, min/max LOD).
         let console_sampler = if let View::ConsoleSampler(c) = view { Some(console_sampler(c)) } else { None };
         let view = match &console_sampler {
@@ -294,7 +294,7 @@ impl VulkanBackend {
             return Exit::Uncached;
         };
         // What the slot showed before this write (`supersede_placed`, the idle sweep, twins). A view
-        // that cannot be made below reads as null, not as the slot's previous view, as boxon-gpu-vk's
+        // that cannot be made below reads as null, not as the slot's previous view, as xuma-gpu-vk's
         // `HostHeap::make_at` (descriptor/host.rs: `if kept.is_none() { null_for(view, ..) }`).
         self.slot_reset(index);
         self.slot_writes.0 += 1;
@@ -387,7 +387,7 @@ impl VulkanBackend {
                 let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 // Words 0-9 are a plain D3D12 SRV/UAV description (words 10/11 the address), decoded
                 // through the same layout as a resource's buffer view, FirstElement included: as
-                // boxon-gpu-vk `buffer_range` / `unordered_range` (descriptor/host.rs:3500-3630), which
+                // xuma-gpu-vk `buffer_range` / `unordered_range` (descriptor/host.rs:3500-3630), which
                 // read `srv_desc(desc[..10])` / `uav_desc(..)` and start at base + FirstElement * element.
                 // The old "first-element field holds other bits" note was about word 3, the SRV
                 // padding word, read before the union offset was fixed (title-crash.md round 5).
@@ -411,7 +411,7 @@ impl VulkanBackend {
                 let address = view.placed_address().unwrap_or(0);
                 self.life.heap = v.addr - u64::from(index) * 32;
                 // Without the filler of the layout (words 1 and 13: what the title's stack held),
-                // as boxon-gpu-vk's `without_filler`: two views of one texture that differ only
+                // as xuma-gpu-vk's `without_filler`: two views of one texture that differ only
                 // there are one texture.
                 let mut key_words = *r;
                 key_words[1] = 0;
@@ -432,7 +432,7 @@ impl VulkanBackend {
                 };
                 // A view placed over a texture the GPU writes (an R9G9B9E5 view of an R32_UINT
                 // texture compute writes: the sky, the light probes) shows that texture, through
-                // a view of the other format, as boxon-gpu-vk's `alias_of` does; a texture filled
+                // a view of the other format, as xuma-gpu-vk's `alias_of` does; a texture filled
                 // from title memory, which nothing writes, read black.
                 let lat = crate::lat::on();
                 let ta = lat.then(crate::tick::Tick::now);
@@ -462,7 +462,7 @@ impl VulkanBackend {
                 }
                 let id = alias.unwrap_or(id);
                 if alias.is_none() {
-                    // The level the view starts at, as boxon-gpu-vk's `resource::first_mip`
+                    // The level the view starts at, as xuma-gpu-vk's `resource::first_mip`
                     // (resource.rs:1312): shader views of 2D textures (dimension 4) only.
                     let first = if !*unordered && d[1] == 4 { d[4].min(15) } else { 0 };
                     let filled = r[12] & 7 == 0;
@@ -605,7 +605,7 @@ impl VulkanBackend {
             let depth = img.depth;
             if depth && !srv {
                 // Unordered access to a depth texture: a view of the colour twin of the plane it
-                // names (`depth_twin`, boxon-gpu-vk `twin_uav`).
+                // names (`depth_twin`, xuma-gpu-vk `twin_uav`).
                 let plane = if viewdesc::uav_stencil(desc) { PLANE_STENCIL } else { PLANE_DEPTH };
                 match self.twin_view(resource, plane, key) {
                     Some(r) => {
@@ -1067,7 +1067,7 @@ impl VulkanBackend {
             self.texback_slot(index, None);
             self.exact.detach(index, self.hold_serial());
         }
-        // As boxon-gpu-vk's slot write: stride 0 and address 0 unless the new view is a buffer's
+        // As xuma-gpu-vk's slot write: stride 0 and address 0 unless the new view is a buffer's
         // (`write_buffer` writes those); only for slots that held a buffer view, the rest are 0.
         // Owed until the write ends (`write_slot`): a buffer view written over a buffer view
         // writes its own entries, and the zeros before them were two jobs per slot for nothing.

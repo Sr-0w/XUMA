@@ -1,11 +1,11 @@
-//! Pass E (`BOXON_HW_RT=1`): the records of the title's structure builds (boxon-gpu-vk
+//! Pass E (`BOXON_HW_RT=1`): the records of the title's structure builds (xuma-gpu-vk
 //! `hwrt.rs` `encode_builds`, the one definition of the layout), parsed for vkback's
 //! acceleration-structure manager (`vkback/src/hwrt.rs`).
 
-/// Version word the parser reads (boxon-gpu-vk `hwrt::BUILD_RECORD_VERSION`).
+/// Version word the parser reads (xuma-gpu-vk `hwrt::BUILD_RECORD_VERSION`).
 pub const VERSION: u32 = 1;
 
-/// A geometry slot the title left null (boxon-gpu-vk `hwrt::NULL_GEOMETRY_KIND`).
+/// A geometry slot the title left null (xuma-gpu-vk `hwrt::NULL_GEOMETRY_KIND`).
 pub const NULL_GEOMETRY: u32 = 0xffff;
 
 /// One geometry description as the title gave it (`D3D12_RAYTRACING_GEOMETRY_DESC`).
@@ -141,7 +141,7 @@ pub fn parse_builds(b: &[u8]) -> Result<Vec<Build>, String> {
     Ok(out)
 }
 
-/// The record of `builds`, in the layout boxon-gpu-vk `hwrt::encode_builds` writes (the one
+/// The record of `builds`, in the layout xuma-gpu-vk `hwrt::encode_builds` writes (the one
 /// definition of the layout; its test pins the same sizes): for the tests and tools on this side
 /// that drive the manager with builder records.
 pub fn encode_builds(builds: &[Build]) -> Vec<u8> {

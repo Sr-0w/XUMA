@@ -2,7 +2,7 @@
 //!
 //! Tier 1 (`vkback` live): PresentMode, Forced Anisotropic Filtering, Mip LOD Bias, Present
 //! Sharpening, Streaming Detile Budget (`VKB_REFRESH_MB`), and Mini-HUD (`Off`/`Compact`/`Detailed`).
-//! Tier 2 (`boxon-loader` / `boxon-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
+//! Tier 2 (`boxon-loader` / `xuma-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
 //! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`60`/`90`/`120`/`Uncapped`),
 //! plus `[Restart]` Output Resolution and Console Profile persisted to `~/.config/boxon/overlay.conf`.
 //! Tier 3 (`ExternalConfig`): optional, schema-driven atomic config editor for D3D12.X custom

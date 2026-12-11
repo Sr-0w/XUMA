@@ -3,7 +3,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_8bit_storage : require
 // Writes back what shaders changed in a copy of an unaligned unordered view (vkback `exact_write_back`,
-// as boxon-gpu-vk's `put_changed`): each byte of the copy that differs from the snapshot taken at the
+// as xuma-gpu-vk's `put_changed`): each byte of the copy that differs from the snapshot taken at the
 // copy-in goes to title memory; bytes nobody wrote are left alone, so the title's own CPU writes to the
 // same range (its objects next to stale view words) are not undone.
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer Bytes { uint8_t b[]; };

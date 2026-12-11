@@ -144,14 +144,14 @@ lands.
 | Heap RTAS | set 0 binding 7 = one SSBO of host top-level addresses (`tlas_addrs`); keys in t255 at `TLAS_KEYS`; `tlas_hash` shared by translator and hwrt.rs | layout test; to add: lookup integration test | implemented 2026-12-05 (translator, probe, vkback), built with the next re-bake |
 | Push block (256 B, VS 0.., PS 32.., root ordinals, user-word codes) | vkshader `emit/shader.rs` constants | to add: shared constants imported by vkback, VS block <= 32 words assert | user-word codes duplicated as hex literals in two `push_one` copies (B) |
 | Record format `[VIEW_TAG, w0, w1]`, kinds, generations | one module (vkshader or a `xuma-gpu` contract module) | to add | defined in 3 crates + asm literals (B) |
-| Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `TLAS_KEYS`, `PAGE_USAGE_AT`) | vkshader `emit/shader.rs`; vkback imports the t255 ones (boxon-vkshader is a normal dependency since 2026-12-05) | tests in vkback `lib.rs`/`flatviews.rs` (except PAGE_USAGE) | other mirrors still duplicated; `heap_slots` literal x3 (B); `with_dev` refuses a heap past `VIEWS_AT` (2026-12-09) |
+| Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `TLAS_KEYS`, `PAGE_USAGE_AT`) | vkshader `emit/shader.rs`; vkback imports the t255 ones (xuma-vkshader is a normal dependency since 2026-12-05) | tests in vkback `lib.rs`/`flatviews.rs` (except PAGE_USAGE) | other mirrors still duplicated; `heap_slots` literal x3 (B); `with_dev` refuses a heap past `VIEWS_AT` (2026-12-09) |
 | The view heap's null run: the `NULL_RUN` (4,096) slots below the null slot are null too, never written (`VIEW_ENTRIES` ends before them); a view index from a table at a constant offset is the table's slot clamped once to the run's first plus its place, with no clamp per descriptor (`xleff.md`) | vkshader `emit/shader.rs` `NULL_RUN`, `lower.rs` `table_index`; vkback `direct.rs` `VIEW_ENTRIES` from it | vkback `direct::tests::no_entry_takes_the_heaps_null_slot`; vkshader `a_tables_views_are_its_own_or_null_past_the_heap` (Vulkan test host) | the null fill (robustness2) makes the run null; nothing checks at run time that no write lands there |
 | Use marks of descriptors (one bit per host index below the raw twins, set by texel reads under the reading lanes' guard; `MATTRACK_SAMPLED_AT`) | vkshader `emit/shader.rs` (`use_marks`: the tracker's level 3 or direct descriptors); one taker, vkback `entryuse.rs` | `flatviews.rs` tests (layout), vkshader `mattrack_marks_*` and `direct_texel_reads_mark_the_host_index_they_used` on the Vulkan test host | a mark is after the fact (a frame late, one present lost in a race with the clear): no consumer may take "unmarked this present" for disuse; the budget does not act on it yet (pass-b.md) |
-| A constant buffer view named whole in its record (kind 1) read by address, bounded by the record's size | vkshader `lower.rs` `constant_dwords`, `constant_by_address`; record format: boxon-gpu-vk `descriptor/views.rs` `constant_words` | vkshader `direct_constants_named_whole_are_read_by_address_within_their_size` | the size code and the 47-bit address are decoded in three places (PE, `frame::views`, the lowering): the record-format row above |
-| A buffer view read by address from its record (pass B item 2): the view's address, bytes and stride from the record's kind; loads from the very byte, a dword inside the view or 0; stores only whole inside; `VIEW_SIZES` per view-table entry, `VIEW_SHAPES` a row per shape | vkshader `lower.rs` `direct_view`, `direct_memory`; the tables' layout `emit/shader.rs`; the rule "read by address alone" `buffer_view_by_address`; rows and sizes written by vkback `direct.rs` `shape_row`, `bufview.rs` | vkshader `direct_raw_buffers_are_read_and_written_by_address_from_their_records`, `direct_lanes_load_and_store_by_address_through_the_view_their_arm_chose` (Vulkan test host); vkback `direct::tests`, boxon-gpu-vk `raw_and_structured_buffer_shapes_are_read_by_address`; `t255_tests` | the description words are decoded on three sides (vkback `viewdesc`, the PE's windows layouts, the shape rows the shader reads): the two tests share their vectors, no single decoder; atomics and byte accesses by address have no GPU test |
+| A constant buffer view named whole in its record (kind 1) read by address, bounded by the record's size | vkshader `lower.rs` `constant_dwords`, `constant_by_address`; record format: xuma-gpu-vk `descriptor/views.rs` `constant_words` | vkshader `direct_constants_named_whole_are_read_by_address_within_their_size` | the size code and the 47-bit address are decoded in three places (PE, `frame::views`, the lowering): the record-format row above |
+| A buffer view read by address from its record (pass B item 2): the view's address, bytes and stride from the record's kind; loads from the very byte, a dword inside the view or 0; stores only whole inside; `VIEW_SIZES` per view-table entry, `VIEW_SHAPES` a row per shape | vkshader `lower.rs` `direct_view`, `direct_memory`; the tables' layout `emit/shader.rs`; the rule "read by address alone" `buffer_view_by_address`; rows and sizes written by vkback `direct.rs` `shape_row`, `bufview.rs` | vkshader `direct_raw_buffers_are_read_and_written_by_address_from_their_records`, `direct_lanes_load_and_store_by_address_through_the_view_their_arm_chose` (Vulkan test host); vkback `direct::tests`, xuma-gpu-vk `raw_and_structured_buffer_shapes_are_read_by_address`; `t255_tests` | the description words are decoded on three sides (vkback `viewdesc`, the PE's windows layouts, the shape rows the shader reads): the two tests share their vectors, no single decoder; atomics and byte accesses by address have no GPU test |
 | Switches that change translation (`DIRECT_DESC`, `HW_RT`, ...) | one reader (`xuma-core::env`) | to add: both sides read the same function | read differently on each side (translator accepts `VICTORY_`, renderer not): can disagree (B/E) |
 | Shader cache keys | one key (translation fingerprint) | — | PE-side `shader_cache.rs` keeps a hand-written switch list (B) |
-| VICREC event format | `vicrec` | to add: boxon-gpu-vk uses `vicrec` | 3 copies (record.rs, vicrec, vklive WRITTEN=9 and the WRITTEN_EXACT bit) |
+| VICREC event format | `vicrec` | to add: xuma-gpu-vk uses `vicrec` | 3 copies (record.rs, vicrec, vklive WRITTEN=9 and the WRITTEN_EXACT bit) |
 | dxil-spirv version | `runtime/third_party/dxil-spirv/` (xuma.patch on BASE, build script) | rebuild from the repo | (was outside the repo until 2026-12-05) |
 
 ## C8. Content version of title memory (proposed, M4 audit 2026-12-06)
@@ -223,7 +223,7 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
      as written only when its bytes changed outside those our own writes under way fill.
 * **Owner**: `umem::derived` (the registry: identity from the ledger's transitions, content from
   `wrote`). Consumers: vkback (`derived_reach`: copies, exact homes, RT structures), later RT
-  inputs. 8: `umem::pagesync` (the marks, in the ledger). 9 and 10: boxon-gpu-vk
+  inputs. 8: `umem::pagesync` (the marks, in the ledger). 9 and 10: xuma-gpu-vk
   `watch/prewrite.rs` (`title_write`, `title_write_pages`, `TitleWrite::published`, `store` for
   the fault handler) and `watch/live.rs` (the guards and the watch by bytes).
 * **Check**: `umem/src/derived.rs` tests (a write tells the objects made from its bytes and leaves
@@ -238,17 +238,17 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   8: `umem/src/pagesync.rs` tests (every view of a marked page owes the synchronisation, partial
   pages and page lists, a page marked until its last copy goes, early marks by position, marks
   ending with the page), `derived.rs`
-  `a_page_reaches_the_copies_made_from_it_through_every_view_of_the_position`; boxon-gpu-vk
+  `a_page_reaches_the_copies_made_from_it_through_every_view_of_the_position`; xuma-gpu-vk
   `the_synchronisation_of_a_write_is_owed_by_the_page_through_every_view`; on the GPU,
   `memory_contracts.rs` `a_cpu_store_through_another_view_of_a_gpu_written_copys_page_waits_and_is_merged`.
-  9: boxon-gpu-vk `a_mapping_change_is_not_a_write_and_a_write_of_ours_is_reported_once`,
+  9: xuma-gpu-vk `a_mapping_change_is_not_a_write_and_a_write_of_ours_is_reported_once`,
   `a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported`,
   `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`; boxon-hle
   `dstorage.rs` (a page-list destination announced at every view before its bytes change);
   `memory_contracts.rs` `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both`
   (bytes checked, with the unsynchronised control), vkback `texwatch.rs`
   `a_copy_is_open_for_an_exact_write_until_that_write_is_published`.
-  10: boxon-gpu-vk `a_view_mapped_over_a_guarded_page_is_no_store_and_is_guarded_at_once`,
+  10: xuma-gpu-vk `a_view_mapped_over_a_guarded_page_is_no_store_and_is_guarded_at_once`,
   `a_view_mapped_beside_a_guarded_one_is_guarded_with_it`,
   `a_view_that_cannot_be_guarded_is_watched_by_its_bytes`,
   `a_guarded_block_opened_by_a_mapping_change_is_told_only_if_stored_into`.

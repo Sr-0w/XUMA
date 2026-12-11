@@ -40,7 +40,7 @@ forward), not from a log line.
 | Stage | Where | What it does |
 |---|---|---|
 | Builder DLL served | `boxon-hle/src/modules/vk_hle/xboxbvh.rs` | 12 exports; with forwarding (`real()`, :32) each call also goes to the title's DLL |
-| Recording | `boxon-gpu-vk/src/hwrt.rs` | `Build` records in the title's list (`record_builds` :389), sizes told (`result_size` :291), copies (:481), rehydrations as builds from geometry (:459) |
+| Recording | `xuma-gpu-vk/src/hwrt.rs` | `Build` records in the title's list (`record_builds` :389), sizes told (`result_size` :291), copies (:481), rehydrations as builds from geometry (:459) |
 | Parsing | `greenfield/frame/src/hwrt.rs` | record to `Build` |
 | Host structures | `greenfield/vkback/src/hwrt.rs` | `map: console address -> Arc<HostAs>` (:212); prep compute (`shaders/hwrt_prep.comp`); builds; instance table; top-level table; compaction; graves |
 | Derived registration | `vkback/src/derived.rs`, `umem/src/derived.rs` | `Kind::RtStructure` over `[dest, dest + told)`, `Kind::RtInput` until the build's submission completed |
@@ -72,13 +72,13 @@ read other bytes on the console: a title that works on the console does not do i
   pages recorded at the build (`built_pages`, :260). Two definitions of identity in one module
   (address for resolution, pages for restoration): a C0 gap (one record, one owner).
 * **F1 (P0).** The registered span is `told` (hwrt.rs:807 `hwrt_dest(dest, told.max(1))`), and
-  `told` is `result_size` (boxon-gpu-vk hwrt.rs:279-294): an estimate with "room for the
+  `told` is `result_size` (xuma-gpu-vk hwrt.rs:279-294): an estimate with "room for the
   console's own node format ... and some more". It equals what the title allocated only for
   structures the title sized from our prebuild answer. It does not for:
   * rehydrated structures (the title's memory is its streamed chunk; `prebuild_info` ignores the
     stream description, :301);
   * every structure while the builder forwards (the title's DLL answers prebuild, xboxbvh.rs:95;
-    the record still carries our estimate, boxon-gpu-vk hwrt.rs:414-419);
+    the record still carries our estimate, xuma-gpu-vk hwrt.rs:414-419);
   * a copy's destination, registered with the **source's** span (hwrt.rs:1260), whatever the
     copy mode: a compacted copy is registered over the uncompacted estimate.
   The code already met this defect once: hwrt.rs:1178-1180 and audit P1-9
@@ -119,7 +119,7 @@ read other bytes on the console: a title that works on the console does not do i
   (lib.rs:1531-1553). Loud, as C9.7 asks; the error arrives one or more submissions later and
   names at most eight addresses a build.
 * The instance count is the description's (CPU). `XboxBatchedBuildDesc2::stream_desc`
-  (boxon-gpu-vk hwrt.rs:218) is never read or recorded, and the stream description of the
+  (xuma-gpu-vk hwrt.rs:218) is never read or recorded, and the stream description of the
   prebuild is ignored. What the title passes there is not known: **not verified**; a non-zero
   one must at least be counted (rule 8).
 * `RehydrateRaytracingAccelerationStructureX` (the CPU form) returns success and builds nothing
@@ -315,22 +315,22 @@ adapted adds a table of mapping facts outside the ledger.
 
 | Id | P | Finding | Evidence | Contract | Consequence | Correction |
 |---|---|---|---|---|---|---|
-| F1 | P0 | A structure is registered over an estimate of its size, and a copy over its source's estimate | vkback hwrt.rs:807, 1174-1191, 1260; boxon-gpu-vk hwrt.rs:279-294, 301, 414-419; umem derived.rs:408-412 | C0 (derived objects subscribe to the pages they are made from), C8.3 (by byte range) | Live structures forgotten when a neighbour's pages change: geometry missing from top levels (16 errors a run; ~22 instances a top level in vk201); or, where the estimate is short, a real change missed | Exact footprint from the owner of the size (4.2); delete A2 suspension and P2-H relocation once the count is 0 |
+| F1 | P0 | A structure is registered over an estimate of its size, and a copy over its source's estimate | vkback hwrt.rs:807, 1174-1191, 1260; xuma-gpu-vk hwrt.rs:279-294, 301, 414-419; umem derived.rs:408-412 | C0 (derived objects subscribe to the pages they are made from), C8.3 (by byte range) | Live structures forgotten when a neighbour's pages change: geometry missing from top levels (16 errors a run; ~22 instances a top level in vk201); or, where the estimate is short, a real change missed | Exact footprint from the owner of the size (4.2); delete A2 suspension and P2-H relocation once the count is 0 |
 | F2 | P0 | hwrt keeps its own page facts, read from the ledger out of stream position | vkback hwrt.rs:260, 1182, 1198, 1482-1487; lib.rs:1546 | C0 (no component keeps a mapping fact), C5 | `built_pages` and every restore decision compare the title's present, not the build's position; diagnostics mislead | One query in `umem::derived` that answers at the owner's position (`seen`, `views_at_position` exist); `shown_pages` and `built_pages` removed |
 | F3 | P1 | With forwarding, two structures per console structure and two builders | xboxbvh.rs:32-44, 102-126; intersect.rs:78-112; pass-e.md (35 loops) | C1, C9.3 (one authority), AGENTS.md rule 6 | Loops of one program trace different structures (host prep alters inputs, uncounted); title RAM ~1.5 GB and the builder's GPU time paid twice; console bytes owned by the title's builder (vk217) | Lift the 35 loops (4.5); until then count altered inputs and state the hybrid in every run's profile line |
-| F4 | P1 | Without forwarding an unlifted loop misses every node | intersect.rs:86-94; boxon-gpu-vk hwrt.rs:77-82 (a log line, not rule 32) | AGENTS.md rules 3 and 8 | A made-up result ("no hit") for 35 loops; not counted | rule-32 per dispatch of such a program, or refuse `BUILDER=0` while a software loop exists |
+| F4 | P1 | Without forwarding an unlifted loop misses every node | intersect.rs:86-94; xuma-gpu-vk hwrt.rs:77-82 (a log line, not rule 32) | AGENTS.md rules 3 and 8 | A made-up result ("no hit") for 35 loops; not counted | rule-32 per dispatch of such a program, or refuse `BUILDER=0` while a software loop exists |
 | F5 | P1 | A write of a structure's console bytes by another writer does not end it | vkback derived.rs:420-422 | C8.2-C8.4, 1.2 (b) | Host structures outlive their console structure: VRAM held; a stale entry in the instance table | An exact title-side write (`Writer::Title`) over the footprint ends the structure, at its position; the builder's own writes are excepted as the structure's |
-| F6 | P1 | The title is told XUMA's estimate, the same before and after compaction; prebuild ignores the stream description | boxon-gpu-vk hwrt.rs:285-294, 301-319; vkback hwrt.rs:871-883 | AGENTS.md rule 1 (translate the behaviour), C7 (a convention without an owner) | The title's structure arena fills differently than on the console (no compaction saving): which structures it builds may differ. Not measured | Decide and write the size contract (4.3); measure the title's arena occupancy against the console's formula |
+| F6 | P1 | The title is told XUMA's estimate, the same before and after compaction; prebuild ignores the stream description | xuma-gpu-vk hwrt.rs:285-294, 301-319; vkback hwrt.rs:871-883 | AGENTS.md rule 1 (translate the behaviour), C7 (a convention without an owner) | The title's structure arena fills differently than on the console (no compaction saving): which structures it builds may differ. Not measured | Decide and write the size contract (4.3); measure the title's arena occupancy against the console's formula |
 | F7 | P1 | No test builds a structure or traces a ray on the GPU | CONTRACTS.md table ("BLAS/TLAS build, publish, query hit/miss: to add"); pass-e.md "No vkback test runs a build" | C7, PLAN (tests before runs) | Every RT regression is found in a game run | Section 6 |
-| F8 | P2 | The CPU rehydrate and the validation export return success and do nothing; `stream_desc` of builds is dropped | xboxbvh.rs:152-165; boxon-gpu-vk hwrt.rs:218, 451 | rules 3, 8 | Silent if the title uses them | Count each; rule-32 on a CPU rehydrate with no host structure at its destination; Ghidra for what the stream description carries |
+| F8 | P2 | The CPU rehydrate and the validation export return success and do nothing; `stream_desc` of builds is dropped | xboxbvh.rs:152-165; xuma-gpu-vk hwrt.rs:218, 451 | rules 3, 8 | Silent if the title uses them | Count each; rule-32 on a CPU rehydrate with no host structure at its destination; Ghidra for what the stream description carries |
 | F9 | P2 | A refit in place of a structure that a clone aliases changes the clone | vkback hwrt.rs:1114-1118 | console copy semantics | Wrong geometry in the clone, only with `BOXON_HW_RT_REFIT=1` | A clone that is still aliased is copied on the GPU before the source is refitted (or the refit builds anew) |
 | F10 | P2 | The instance table is rebuilt at every bottom-level placement, rebuilds in place included | vkback hwrt.rs:919-937, 1166-1168 | cost only | CPU time and a 16-byte-a-structure upload a frame; `keeps` clones | Bump `version` only when a table row changes (key or device address) |
 | F11 | P2 | A rebuild at a registered destination keeps the first build's span | vkback hwrt.rs:1175-1177 | C0 | Footprint stale after a larger rebuild | Register again when the footprint differs |
 | F12 | P2 | Inputs altered by the prep are not counted | hwrt_prep.comp `sane_triangle`, `sane_position`, quant24 header test | rule 8 | Triangles dropped silently; differs from the console builder's result on the same data (not known what the console does) | Count on the GPU as unresolved instances are; Ghidra/console semantics for degenerate and far vertices |
 | F13 | P3 | Top-level table entries are never released | vkback hwrt.rs:522-540 | C4 | Table full after 4,095 distinct top-level addresses (loud) | Release an entry when its top level is forgotten and the serial passed |
 | F14 | P3 | `barrier_all` three to five times a build call | vkback hwrt.rs:829-866 | C9.6 | GPU stalls around RT work | Dependencies for the stages and accesses involved only (with C9's queue-order module) |
-| F15 | P3 | Switch names and readers | umem lib.rs:1825, boxon-gpu-vk hwrt.rs:30-42, vkshader emit/mod.rs:325 | C7 (already listed) | Sides can disagree | One reader, `XUMA_` names, with the C7 cleanup |
-| F16 | P3 | The decision to forward is read from note files of earlier runs | boxon-gpu-vk hwrt.rs:134-155 | measuring rules (comparable runs) | Two runs of one build can differ in profile | The decision is a translation fact (reflection of the store), printed in the run's first lines |
+| F15 | P3 | Switch names and readers | umem lib.rs:1825, xuma-gpu-vk hwrt.rs:30-42, vkshader emit/mod.rs:325 | C7 (already listed) | Sides can disagree | One reader, `XUMA_` names, with the C7 cleanup |
+| F16 | P3 | The decision to forward is read from note files of earlier runs | xuma-gpu-vk hwrt.rs:134-155 | measuring rules (comparable runs) | Two runs of one build can differ in profile | The decision is a translation fact (reflection of the store), printed in the run's first lines |
 
 ## 4. Target RT architecture
 
@@ -371,7 +371,7 @@ real change.
 
 ### 4.3 Sizes told to the title (corrects F6)
 
-One owner (boxon-gpu-vk `hwrt.rs`), one written rule in CONTRACTS.md C7. Proposed rule: the title
+One owner (xuma-gpu-vk `hwrt.rs`), one written rule in CONTRACTS.md C7. Proposed rule: the title
 is told **the console builder's own sizes**, by calling the title's DLL prebuild (a CPU
 function; the wrapper of xboxbvh.rs already can), so that the title's arena, budget and caps
 behave as on the console; the host structure's size is XUMA's business. Compacted size: the
@@ -434,7 +434,7 @@ still needed for F1's short-estimate side. No run is repeated without that new m
 ## 6. Synthetic integration tests (game-independent, production entry points)
 
 All on `VulkanBackend` through the `memory_contracts.rs` rig (hardware RT device, as E2's test)
-or the live event harness, with builder records made by `boxon_gpu_vk::hwrt::encode_builds`, the
+or the live event harness, with builder records made by `xuma_gpu_vk::hwrt::encode_builds`, the
 ledger driven through its own calls, and results read from a compute program using the lifted
 query path (set 0 binding 7 and the root slot) where a ray is traced. No `cfg(test)` behaviour
 switch; no test weakens an invariant.

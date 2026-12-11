@@ -63,7 +63,7 @@ as device addresses, then user words; host words 0x100/0x103/0x106/0x107/0x108 f
 0x104/0x105 refused: no title address means anything in a level-1 program). The past-the-window
 counter sits at `MEM_BASE + FLAT_PAST` and a dispatch that counts any access fails.
 
-boxon-vkshader's tests reach it through `emit::vkhost_tests`: a test's builder runs twice, once as
+xuma-vkshader's tests reach it through `emit::vkhost_tests`: a test's builder runs twice, once as
 before (D3D12 host) and once under `lower::with_vkback_host` (`set_vkback_host`'s settings for the
 test thread only: wave 64, RDNA float forms, raw views at 2^21, null slot 2^21 - 1; a setting the
 test made itself stays). The D3D12-style bindings (`Dispatch`, `Root`, `View`, `D3D12_SAMPLER_DESC`)
@@ -71,11 +71,11 @@ are mapped to the Vulkan host's (root parameter index -> root view class and slo
 `root_signature_for` orders them; user words matched by root, slot and dword), and the test's own
 check runs on the result labelled `vulkan`: same expectations on both chains.
 
-**Where it lives, and why.** vkback depends on boxon-vkshader (C7 tables, record format), so
-boxon-vkshader dev-depends on vkback (`[target.'cfg(windows)'.dev-dependencies]`); cargo allows the
-cycle for tests. The tests' boxon-vkshader is a second copy of the crate whose types are not
+**Where it lives, and why.** vkback depends on xuma-vkshader (C7 tables, record format), so
+xuma-vkshader dev-depends on vkback (`[target.'cfg(windows)'.dev-dependencies]`); cargo allows the
+cycle for tests. The tests' xuma-vkshader is a second copy of the crate whose types are not
 vkback's, so only plain data crosses: the DXIL and the meta. The meta writer moved from translate-dir
-into boxon-vkshader (`emit::vkback_meta`, `emit/meta.rs`, unchanged) so translate-dir and the tests
+into xuma-vkshader (`emit::vkback_meta`, `emit/meta.rs`, unchanged) so translate-dir and the tests
 use one definition of the interface a run reads (C7).
 
 **Switches.** `XUMA_SHADER_HOSTS` (`d3d12`, `vulkan`, comma list; default both). `XUMA_DXIL_PROBE`

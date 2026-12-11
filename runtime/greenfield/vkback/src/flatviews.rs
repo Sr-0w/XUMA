@@ -1,4 +1,4 @@
-//! Title memory by address (boxon-vkshader `emit::shader` `TITLE_ADDRESS_BITS`, `TITLE_SPACE`).
+//! Title memory by address (xuma-vkshader `emit::shader` `TITLE_ADDRESS_BITS`, `TITLE_SPACE`).
 //!
 //! Since 2026-12-04 (lead: true BDA) shaders reach the window through one root whose base is the
 //! window's device address, a constant of each host shader (dxil-spirv's wide root space): no
@@ -18,7 +18,7 @@
 //! This replaces the t254 directory (title page -> copy number and offset), the copies' views (one
 //! per umem chunk, rewritten as chunks came and went), the u253 missing-page notes and the
 //! bounded-stores guard (flatimpl, 2026-11-29; learnings flatva.md and flatimpl.md). Mirror note
-//! (rule 9): boxon-gpu-vk's `memory.rs` kept host copies of title memory with a directory because
+//! (rule 9): xuma-gpu-vk's `memory.rs` kept host copies of title memory with a directory because
 //! D3D12 had no title-address view of its memory; the console's GPU reads the title's addresses
 //! directly, which the window does too. A page nothing is bound to reads zeros and drops writes
 //! (residencyNonResidentStrict, measured in flatva).
@@ -27,26 +27,26 @@ use crate::VulkanBackend;
 use ash::vk;
 
 /// Title bytes per view (2 GiB): a view's byte offset is a 32-bit number and a view is at most
-/// 4 GiB long (boxon-vkshader `FLAT_SLICE_BITS`; `tests::flat_views_match_the_translator`).
+/// 4 GiB long (xuma-vkshader `FLAT_SLICE_BITS`; `tests::flat_views_match_the_translator`).
 pub(crate) const FLAT_SLICE_BITS: u32 = 31;
 /// Views over the title window.
 pub(crate) const FLAT_VIEWS: u32 = 1 << (umem::TITLE_ADDRESS_BITS - FLAT_SLICE_BITS);
-/// Slot (after `mem_base`) of the past-the-window count (boxon-vkshader `FLAT_PAST`).
+/// Slot (after `mem_base`) of the past-the-window count (xuma-vkshader `FLAT_PAST`).
 pub(crate) const FLAT_PAST: u32 = FLAT_VIEWS + 1;
-/// The count's per-shader table (boxon-vkshader `FLAT_PAST_TABLE`, `FLAT_PAST_ENTRIES`): from this byte,
+/// The count's per-shader table (xuma-vkshader `FLAT_PAST_TABLE`, `FLAT_PAST_ENTRIES`): from this byte,
 /// entries of four dwords by container id: count, id, a recent address (low, high).
 pub(crate) const FLAT_PAST_TABLE: u32 = 64;
 pub(crate) const FLAT_PAST_ENTRIES: u32 = 1024;
 /// Presents between two reports of the count (one line each, so the log stays small).
 const PAST_EVERY: u64 = 150;
-/// With the diagnostic page bitmap after the table (boxon-vkshader `PAGE_USAGE_AT`, `PAGE_USAGE_BYTES`).
+/// With the diagnostic page bitmap after the table (xuma-vkshader `PAGE_USAGE_AT`, `PAGE_USAGE_BYTES`).
 /// Two bitmaps: pages read by address, then pages written by address (G investigation).
 /// Then the last writer of each page (a shader's container id, one dword per 64 KiB page).
 const FLAT_PAST_BYTES: u64 = RT_PARITY_AT + RT_PARITY_BYTES;
 const PAGE_WRITER_BYTES: u64 = 4 << (umem::TITLE_ADDRESS_BITS - 16);
 pub(crate) const PAGE_USAGE_AT: u64 = FLAT_PAST_TABLE as u64 + FLAT_PAST_ENTRIES as u64 * 16;
 pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3);
-/// The material tracker's level 3 (`XUMA_MATTRACK_SPV=1` translations; boxon-vkshader
+/// The material tracker's level 3 (`XUMA_MATTRACK_SPV=1` translations; xuma-vkshader
 /// `MATTRACK_WATCH_AT`, `MATTRACK_SAMPLED_AT`, `MATTRACK_SAMPLED_BYTES`): after the last writers, a
 /// watch header of four dwords (the host index watched, u32::MAX for none; its hits; the last
 /// sampling shader's container id; unused), then one bit per host heap index below the raw twins
@@ -54,7 +54,7 @@ pub(crate) const PAGE_USAGE_BYTES: u64 = 1 << (umem::TITLE_ADDRESS_BITS - 16 - 3
 pub(crate) const SAMPLED_WATCH_AT: u64 = PAGE_USAGE_AT + 2 * PAGE_USAGE_BYTES + PAGE_WRITER_BYTES;
 pub(crate) const SAMPLED_AT: u64 = SAMPLED_WATCH_AT + 16;
 pub(crate) const SAMPLED_BYTES: u64 = (crate::RAW_TWIN as u64) / 8;
-/// XUMA_RT_PARITY (G2; boxon-vkshader `RT_PARITY_AT`, `rt_parity_word`): after the material
+/// XUMA_RT_PARITY (G2; xuma-vkshader `RT_PARITY_AT`, `rt_parity_word`): after the material
 /// tracker's bits, one entry of `RT_PARITY_WORDS` dwords per (program, lifted loop).
 pub(crate) const RT_PARITY_AT: u64 = SAMPLED_AT + SAMPLED_BYTES;
 const RT_PARITY_ENTRIES: usize = 4096;
@@ -164,9 +164,9 @@ impl VulkanBackend {
     /// errors, once per loop; numeric (T or barycentric bits of the same hit), ties (another hit
     /// at the same T), console walks stopped early and structures the host had not are counted. A loop no lane reached is not listed (not validated).
     pub(crate) fn rt_parity_report(&mut self, present: u64) -> Vec<String> {
-        use boxon_vkshader::emit::rt_parity_word as w;
+        use xuma_vkshader::emit::rt_parity_word as w;
         static SEEN: std::sync::Mutex<Option<(Vec<[u32; RT_PARITY_WORDS]>, std::collections::HashSet<(u32, u32)>)>> = std::sync::Mutex::new(None);
-        if present % PAST_EVERY != 0 || !boxon_vkshader::emit::rt_parity() {
+        if present % PAST_EVERY != 0 || !xuma_vkshader::emit::rt_parity() {
             return vec![];
         }
         let Some(p) = self.flat_past.as_ref().map(|b| b.ptr as *const u32) else { return vec![] };
@@ -259,7 +259,7 @@ mod tests {
     /// One address scheme, one set of facts (rule 3): the translator's, umem's and these agree.
     #[test]
     fn flat_views_match_the_translator() {
-        use boxon_vkshader::emit as e;
+        use xuma_vkshader::emit as e;
         assert_eq!(umem::TITLE_ADDRESS_BITS, e::TITLE_ADDRESS_BITS);
         assert_eq!(FLAT_SLICE_BITS, e::FLAT_SLICE_BITS);
         assert_eq!(FLAT_VIEWS, e::FLAT_VIEWS);
@@ -272,7 +272,7 @@ mod tests {
     /// the watch header are where the translations mark them, inside the buffer.
     #[test]
     fn mattrack_marks_match_the_translator() {
-        use boxon_vkshader::emit as e;
+        use xuma_vkshader::emit as e;
         assert_eq!(PAGE_USAGE_AT, u64::from(e::PAGE_USAGE_AT));
         assert_eq!(PAGE_USAGE_BYTES, u64::from(e::PAGE_USAGE_BYTES));
         assert_eq!(PAGE_WRITER_BYTES, u64::from(e::PAGE_WRITER_BYTES));
@@ -291,14 +291,14 @@ mod tests {
             let rest = &probe[at..];
             rest[rest.find('=').expect("=") + 1..rest.find(';').expect(";")].trim().parse().expect("a number")
         };
-        assert_eq!(space("TITLE_SPACE"), boxon_vkshader::emit::TITLE_SPACE);
-        assert_eq!(space("RT_POSITIONS_SPACE"), boxon_vkshader::emit::RT_POSITIONS_SPACE);
+        assert_eq!(space("TITLE_SPACE"), xuma_vkshader::emit::TITLE_SPACE);
+        assert_eq!(space("RT_POSITIONS_SPACE"), xuma_vkshader::emit::RT_POSITIONS_SPACE);
     }
 
     /// XUMA_RT_PARITY's table is where the translations count into it, inside the buffer.
     #[test]
     fn rt_parity_table_matches_the_translator() {
-        use boxon_vkshader::emit as e;
+        use xuma_vkshader::emit as e;
         assert_eq!(RT_PARITY_AT, u64::from(e::RT_PARITY_AT));
         assert_eq!(RT_PARITY_ENTRIES, e::RT_PARITY_ENTRIES as usize);
         assert_eq!(RT_PARITY_WORDS, e::RT_PARITY_WORDS as usize);

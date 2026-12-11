@@ -3,12 +3,12 @@
 //! The title's DLL builds and refits its ray-tracing structures with 52 compute programs in the
 //! console's node format, which the title's traversal loops then walk. With the switch on, its
 //! 12 exports are ours: each build, rehydration and copy is recorded into the title's command
-//! list (boxon-gpu-vk `hwrt.rs`) and replayed by vkback as `VK_KHR_acceleration_structure`
+//! list (xuma-gpu-vk `hwrt.rs`) and replayed by vkback as `VK_KHR_acceleration_structure`
 //! builds; the translator lifts the traversal loops to `RayQuery` over those host structures
-//! (boxon-vkshader `emit/rayquery.rs`). Registered only with the switch (`modules::all`), so
+//! (xuma-vkshader `emit/rayquery.rs`). Registered only with the switch (`modules::all`), so
 //! with it off the title loads its own DLL as before.
 //!
-//! The hybrid builder (`BOXON_HW_RT_BUILDER`, boxon-gpu-vk `hwrt::builder_forwarding`): where
+//! The hybrid builder (`BOXON_HW_RT_BUILDER`, xuma-gpu-vk `hwrt::builder_forwarding`): where
 //! a translated program keeps a traversal loop on the software walk, the title's own DLL is
 //! kept loaded behind this module (`modules::wrapping`, the app maps it) and every call is
 //! forwarded to it as well, so the console structures are written as without the switch and
@@ -21,7 +21,7 @@
 
 use std::ffi::c_void;
 
-use boxon_gpu_vk::hwrt::{self, XboxBatchedBuildDesc2, XboxBuildDesc, XboxBuildInputs, XboxPostbuildDesc, XboxPrebuildInfo};
+use xuma_gpu_vk::hwrt::{self, XboxBatchedBuildDesc2, XboxBuildDesc, XboxBuildInputs, XboxPostbuildDesc, XboxPrebuildInfo};
 
 use crate::{HleExport, HleModule};
 

@@ -17,8 +17,8 @@ boxon-core = { path = "crates/boxon-core" }
 boxon-pe = { path = "crates/boxon-pe" }
 boxon-loader = { path = "crates/boxon-loader" }
 boxon-hle = { path = "crates/boxon-hle" }
-boxon-gpu-vk = { path = "crates/boxon-gpu-vk" }
-boxon-vkshader = { path = "greenfield/vkshader" }
+xuma-gpu-vk = { path = "crates/xuma-gpu-vk" }
+xuma-vkshader = { path = "greenfield/vkshader" }
 boxon-formats = { path = "crates/boxon-formats" }
 boxon-pipeline = { path = "crates/boxon-pipeline" }
 boxon-game = { path = "crates/boxon-game" }

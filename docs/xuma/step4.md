@@ -19,7 +19,7 @@ filled twice. That is the cost the earlier attempt had (every new range counted 
 What is built instead closes the window by order, with no second fill:
 
 * When both sides share a process (native Windows), the title's side gives the renderer its
-  entry for guard requests (`OP_LIVE_ARM`, at the client's start; boxon-gpu-vk
+  entry for guard requests (`OP_LIVE_ARM`, at the client's start; xuma-gpu-vk
   `watch::live_arm_now`). `TexWatch::publish` then calls it at once, on the renderer's thread,
   instead of queueing: the guard is up when `watch_texture` returns. The fill of that copy is
   submitted after that, so every store before the guard is in what the fill reads, and every
@@ -42,13 +42,13 @@ shows the contention.
 Tests:
 * vkback `texwatch::tests::guard_requests_are_taken_at_once_when_the_pe_side_shares_the_process`:
   with the entry set, a publish hands every request over in order and nothing waits in the queue.
-* boxon-gpu-vk `watch::tests::a_guard_asked_by_the_renderer_is_up_at_once_or_told_as_written_when_put_off`:
+* xuma-gpu-vk `watch::tests::a_guard_asked_by_the_renderer_is_up_at_once_or_told_as_written_when_put_off`:
   the guard is up when the request returns; during a remapping it is put off, then up after the
   next batch and told as written once; a block guarded at once is not told.
 * Neither has a form on the base (the entry did not exist: there the request waits for a batch).
 
 Results (no game run in progress): boxon builds; vkback lib 193 passed, 3 ignored;
-`memory_contracts` 19 passed, 1 ignored; boxon-gpu-vk watch tests 28 passed.
+`memory_contracts` 19 passed, 1 ignored; xuma-gpu-vk watch tests 28 passed.
 
 ## 2. P1-10 and P1-11: not started
 

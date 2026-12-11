@@ -149,8 +149,8 @@ impl ViewTable {
         Some((u, d.words::<14>()?, d.words::<14>()?))
     }
 
-    /// Applies a live view-table event (`Call::ViewEntry`, `ViewShape`, `ViewForget`; boxon-gpu-vk
-    /// sends them under its table's lock, so applied in stream order the table is boxon-gpu-vk's
+    /// Applies a live view-table event (`Call::ViewEntry`, `ViewShape`, `ViewForget`; xuma-gpu-vk
+    /// sends them under its table's lock, so applied in stream order the table is xuma-gpu-vk's
     /// at that point and [`ViewTable::resolve`] answers as its `view_at` does). False for other
     /// calls and for events that do not parse.
     pub fn apply(&mut self, call: &crate::decode::Call<'_>) -> bool {
@@ -337,7 +337,7 @@ mod tests {
         b
     }
 
-    /// The live table events, applied in order, resolve as boxon-gpu-vk's `view_at` does.
+    /// The live table events, applied in order, resolve as xuma-gpu-vk's `view_at` does.
     #[test]
     fn table_events_resolve_like_view_at() {
         let mut t = ViewTable::default();

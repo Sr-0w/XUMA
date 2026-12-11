@@ -19,7 +19,7 @@ pub mod spill;
 pub mod structure;
 
 /// The version of what the translator makes, part of the key of every
-/// cached translation (`boxon-gpu-vk`'s `shader_cache`): **bump it with any
+/// cached translation (`xuma-gpu-vk`'s `shader_cache`): **bump it with any
 /// change that changes the translation of a shader** (its DXIL or what the
 /// host binds for it). Changes that do not (speed, diagnostics, tests,
 /// shaders that did not translate before) leave it, and every shader

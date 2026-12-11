@@ -1,4 +1,4 @@
-//! Live present into the title's own window: boxon-gpu-vk (vklive) hands over the title's HWND
+//! Live present into the title's own window: xuma-gpu-vk (vklive) hands over the title's HWND
 //! (`OP_LIVE_WINDOW`, [`set_game_window`]), and a swapchain on the shared device shows the title's
 //! present source in it (`win32.rs`).
 use crate::dev::Dev;

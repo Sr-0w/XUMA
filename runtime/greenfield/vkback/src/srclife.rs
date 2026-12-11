@@ -7,7 +7,7 @@
 //!   (tex-letgo.md); past both heaps' limits it is made on the card and the books say the overrun
 //!   aloud (residency.rs, audit P1-11).
 //! - **Source gone**: the title streams a placed texture out by unmapping its first page and
-//!   sometimes maps it back soon at the same place (5b6d24c76, boxon-gpu-vk resource.rs
+//!   sometimes maps it back soon at the same place (5b6d24c76, xuma-gpu-vk resource.rs
 //!   `streamed_out_candidate`, `STREAMED_OUT_IDLE_MS` = 6 s). A copy whose first page has been unmapped for
 //!   [`GONE_MS`] goes whatever the card's use: unnamed ones as the budget's reclaimer evicts (made again from title
 //!   memory if a slot names them later), and named ones too: their slots read null (vkback's neutral descriptor)
@@ -22,14 +22,14 @@ use ash::vk;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// How long a copy's first page must have been unmapped before the copy goes: boxon-gpu-vk's
+/// How long a copy's first page must have been unmapped before the copy goes: xuma-gpu-vk's
 /// `STREAMED_OUT_IDLE_MS` (5b6d24c76: 3 s made 17k copies again against 9k at 6 s).
 pub(crate) const GONE_MS: u64 = 6000;
 
 /// Pages kept in `Life::gap_seen` at most (diagnostic; emptied past it, counted).
 pub(crate) const GAP_PAGES_MAX: usize = 1 << 20;
 
-/// Copies looked at per present (the table is walked in parts, as boxon-gpu-vk's sweep does: `PART`).
+/// Copies looked at per present (the table is walked in parts, as xuma-gpu-vk's sweep does: `PART`).
 const PART: usize = 512;
 
 // Both were A/B switches, removed in the merge (rule 28): `VKB_TEXTURE_SPILL` (off: refused past the VRAM line;

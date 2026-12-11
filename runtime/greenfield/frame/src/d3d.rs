@@ -238,7 +238,7 @@ pub struct ResourceDesc {
 impl ResourceDesc {
     pub const SIZE: usize = 56;
 
-    /// Mip levels of a texture: `MipLevels`, the full chain for 0 (D3D12 semantics, as boxon-gpu-vk
+    /// Mip levels of a texture: `MipLevels`, the full chain for 0 (D3D12 semantics, as xuma-gpu-vk
     /// resource.rs `mip_count`). Every user of a texture's level count goes through this.
     pub fn mip_levels(&self) -> u32 {
         match self.mips {

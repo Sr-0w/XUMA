@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use boxon_vkshader::{ResourceType, RootType, UsedResource};
+use xuma_vkshader::{ResourceType, RootType, UsedResource};
 
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -631,7 +631,7 @@ pub(crate) enum PlanItem {
     Direct { slot: u8, offset: u32 },
     /// Constant-buffer table `slot`: the last entry the stage uses, and its entries picked by
     /// root constants.
-    Constants { slot: u8, used: Option<u32>, indexed: Vec<boxon_vkshader::resource::RootIndexedView> },
+    Constants { slot: u8, used: Option<u32>, indexed: Vec<xuma_vkshader::resource::RootIndexedView> },
     /// The entry at `dword` of table `slot`, whose address a host word takes.
     User { slot: u8, dword: u32 },
 }
@@ -658,7 +658,7 @@ impl ReadPlan {
             }
             for u in &t.host.user_data {
                 if let RootType::Other(kind) = u.root
-                    && (kind == boxon_vkshader::emit::USER_VIEW_ADDRESS || kind == boxon_vkshader::emit::USER_VIEW_ADDRESS + 1)
+                    && (kind == xuma_vkshader::emit::USER_VIEW_ADDRESS || kind == xuma_vkshader::emit::USER_VIEW_ADDRESS + 1)
                 {
                     items.push(PlanItem::User { slot: u.slot, dword: u.dword });
                 }

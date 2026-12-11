@@ -10,6 +10,20 @@
   * A structural gain is taken when it is found, whichever pass it belongs to.
   * Work that a planned redesign will replace soon is not polished first.
 
+## Now (2026-12-11 night): xuma-render to the picture, with xuma-debug built in
+
+Lead directive: diagnostics are a permanent XUMA component (`xuma-debug.md`), built with the
+renderer, never changing its semantics when off. Order:
+
+1. xuma-debug foundations: asynchronous captures (the blocking dumps crashed the title: xr41,
+   xr45), event ring with dumps on device loss, panic and the first invariant violation, control
+   channel (`XUMA_DEBUG_DIR/ctl`).
+2. Black loading images: descriptor tracing per draw (which views the loading screen's draws read,
+   null ones flagged).
+3. Placed views (703ee4b) validated in the 3D: materials, lighting, exposure (frame captures).
+4. Then parity, STRICT, performance (30 fps), vkback removal, as below; each new subsystem reports
+   through xuma-debug from its first line.
+
 ## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
 
 **Order now (xuma-render, 2026-12-11 evening):**
@@ -465,14 +479,14 @@ before performance. Audit instrumentation (`XUMA_C8_TRACE`, origin masks) stays 
 
 Checklist (in order):
 1. [x] Baseline (vk219-vk222: origin masks, all errors counted by origin, refusals 0): origin bit mask in every WRITTEN note (top 16 bits of the address,
-   boxon-gpu-vk watch/live.rs `origin`), PE-side refusals (`SYNCS[2]`) exposed, instrumented run:
+   xuma-gpu-vk watch/live.rs `origin`), PE-side refusals (`SYNCS[2]`) exposed, instrumented run:
    the real distribution of C8 origins. (STRICT aborts at the first rule-32: the distribution is
    taken non-STRICT, then STRICT confirms the first one.)
 2. [x] DirectStorage silent corruption of 0058feec: synchronisation before destination bytes
    change, never after. Address destinations, GPU-only destinations and page lists (whole and in
    part) pass the pre-write entry before their bytes (step 5); the notice after the bytes neither
    synchronises nor opens a guard. Data-integrity tests with bytes checked: page-list
-   destinations and partial writes (boxon-gpu-vk
+   destinations and partial writes (xuma-gpu-vk
    `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`, boxon-hle dstorage
    page-list test), aliases (`a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported`),
    pages holding newer GPU data (vkback `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both`,
@@ -486,11 +500,11 @@ Checklist (in order):
    address of the event's position; before, through the writer's address only: a
    synchronisation asked through another view reached no copy). The guards' view lookups are the
    ledger's too. Tests: aliases, partial pages, page lists, a page with newer GPU data (umem
-   `pagesync.rs`, boxon-gpu-vk, vkback `memory_contracts.rs` on the GPU).
+   `pagesync.rs`, xuma-gpu-vk, vkback `memory_contracts.rs` on the GPU).
 4. [x] Protection lifetime (65fb0ad7: marks at the Execute with its position, cleared by an acknowledgement of a later one; kernel + other view 39 -> 19): early mark at the Execute, kept until the renderer acknowledges that
    execution position; marks carry a generation/position so an older acknowledgement cannot clear
    a newer protection. (Since step 3 the early marks are the pages', in the ledger.)
-5. [x] One CPU write path (2026-12-07): the one pre-write entry, boxon-gpu-vk
+5. [x] One CPU write path (2026-12-07): the one pre-write entry, xuma-gpu-vk
    `watch/prewrite.rs`, with its four steps kept apart (intent and synchronisation by page;
    authorisation; the modification; publication: the bytes reported once and the renderer told
    the write is over). Every writer passes it: stores that fault (guarded block, a block opened

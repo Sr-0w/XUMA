@@ -22,7 +22,7 @@
 //!   longer than that is stuck (`translations_pending`, `rect_stage`): its pipelines are not waited
 //!   for (pipewait.rs `Being::Stuck`), counted ([`STUCK_JOBS`], once per job) and noted.
 //!
-//! Reference (rule 9): boxon-gpu-vk translates on the worker that makes the pipeline
+//! Reference (rule 9): xuma-gpu-vk translates on the worker that makes the pipeline
 //! (pipeline/host.rs `HostPipeline::new`, `s.translated()?`) and runs that make under
 //! `catch_unwind` twice: pipeline/make.rs:87-98 ("a panic in a translation or in the host's
 //! compiler is this pipeline's failure, not the worker's ... whoever waits for it is woken") and
@@ -31,7 +31,7 @@
 //! not. The reference's draws stop waiting at `wait_budget` (make.rs:281, 436) and are left out;
 //! vkback waits where the reference drops (pipewait.rs says why), so its deadline is `STUCK`.
 //!
-//! Why a fixed pool: as boxon-gpu-vk translates on its fixed set of `boxon-pipelines` threads. A
+//! Why a fixed pool: as xuma-gpu-vk translates on its fixed set of `boxon-pipelines` threads. A
 //! thread (and so a translate-dir and a dxil-probe process) per shader made 1,000 and more
 //! processes at once at the world switch, about 6 GB of RAM within seconds (live4-w6..w9: memguard
 //! ended the runs).
@@ -143,7 +143,7 @@ fn pool() -> &'static Pool {
 }
 
 /// Queues `job` (known by `key`, "" for none) on the pool: at the back, or first in line when a
-/// draw waits for it (`front`), as boxon-gpu-vk pipeline/make.rs queues requested pipelines before
+/// draw waits for it (`front`), as xuma-gpu-vk pipeline/make.rs queues requested pipelines before
 /// early ones (`start(p, REQUESTED)` against `start(p, EARLY)`).
 pub(crate) fn queue(key: String, front: bool, job: Box<dyn FnOnce() + Send>) {
     let p = pool();
@@ -281,18 +281,18 @@ impl VulkanBackend {
         Ok(pending)
     }
 
-    /// The geometry stage of a pipeline made for rectangle lists (topology type 19), as boxon-gpu-vk's
-    /// pipeline/host.rs gives one (`rect_gs`, from `boxon_vkshader::emit::rect_list_gs`): it
+    /// The geometry stage of a pipeline made for rectangle lists (topology type 19), as xuma-gpu-vk's
+    /// pipeline/host.rs gives one (`rect_gs`, from `xuma_vkshader::emit::rect_list_gs`): it
     /// completes each rectangle from the three vertices the vertex shader made, so direct, indexed
     /// and indirect rectangles all draw whole. `Ok(None)`: no rectangle pipeline, or the stage
-    /// could not be made (the draws fall back as boxon-gpu-vk's `draw` does without one, noted).
+    /// could not be made (the draws fall back as xuma-gpu-vk's `draw` does without one, noted).
     /// Live: read from the database or made on the translation threads (the renderer asks memory,
     /// `Tools::rect_ready`); a draw (`wait`) waits for it as for the pipeline, as
-    /// boxon-gpu-vk makes it inside the pipeline make its draw waits for (pipeline/host.rs:756-763
+    /// xuma-gpu-vk makes it inside the pipeline make its draw waits for (pipeline/host.rs:756-763
     /// in `HostPipeline::new`, waited in pipeline/make.rs `ready`); without a wait, or past it,
     /// the pipeline is being made (`Being::RectStage`).
     pub(crate) fn rect_stage(&mut self, info: &PipelineInfo, wait: bool) -> Result<Option<Arc<Vec<u32>>>, NotMade> {
-        // The console's primitive topology type of rectangle pipelines (boxon-gpu-vk pipeline/host.rs
+        // The console's primitive topology type of rectangle pipelines (xuma-gpu-vk pipeline/host.rs
         // `const RECTANGLES: i32 = 19`, its guard `g.topology.0 == RECTANGLES`); their draws use
         // primitive topology 17.
         const RECT_PIPELINE: u32 = 19;

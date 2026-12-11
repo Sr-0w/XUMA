@@ -1,5 +1,5 @@
 //! The bridge's call codes and argument block: one definition, used by the bridge
-//! ([`crate::dispatch`]) and its callers in the same process (boxon-gpu-vk, boxon-hle).
+//! ([`crate::dispatch`]) and its callers in the same process (xuma-gpu-vk, boxon-hle).
 //! Every call takes a pointer to one [`Call`]: six inputs, six outputs, a return value
 //! (0 = ok, 1 = "nothing to do" where noted, negative = error; see [`OP_LAST_ERROR`]).
 

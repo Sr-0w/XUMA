@@ -4,13 +4,13 @@
 //!
 //! A destination umem does not back is a rule-32 error (counted, `VKB_STRICT` aborts), not landed by
 //! the CPU any more. That path (a host ring, rows copied into title memory by the PE side's fence
-//! thread after the list, as boxon-gpu-vk's `read_back` / `defer_read_back` / `defer_write`) served
+//! thread after the list, as xuma-gpu-vk's `read_back` / `defer_read_back` / `defer_write`) served
 //! the title allocator's CPU-attribute blocks; since XMemAllocDefault's GPU memory types are umem's
 //! (memtimeline a38e5551b) it had no user in test runs (t4: 0 landings), and was
 //! removed (memtimeline, coordinator decision 2026-11-29). If a hit comes: find which allocation the
 //! title hands the GPU outside umem (boxon-hle memoutside line) and make it umem's.
 //!
-//! Guards carried over from boxon-gpu-vk `read_back`: a texture subresource into a placed footprint
+//! Guards carried over from xuma-gpu-vk `read_back`: a texture subresource into a placed footprint
 //! only; the destination must hold every row (`footprint_span` / `locate_span`); the twin and title
 //! writes of the source come first (`twin_copy_use`, `ensure_image` in the caller). Left out: the
 //! refusal of destination corners other than (0, 0, 0): vkback offsets into the footprint as D3D12
@@ -87,7 +87,7 @@ impl VulkanBackend {
         self.fail("texture readback into memory umem does not back (dropped)", || format!("{} {tl}", what()));
     }
 
-    /// ResolveQueryData as the D3D12 path does it (boxon-gpu-vk list.rs `resolve_queries`): plausible
+    /// ResolveQueryData as the D3D12 path does it (xuma-gpu-vk list.rs `resolve_queries`): plausible
     /// results, not measured ones. Occlusion counts say a million samples passed, binary occlusion says
     /// visible, timestamps are the GPU clock now (`gpu_clock`, set by the caller; the PE side writes
     /// the clock again at completion, `stamps`), pipeline statistics are zero. Written on the GPU in
@@ -145,7 +145,7 @@ impl VulkanBackend {
 
     /// A list's bottom-of-pipe write of a label in title memory: after everything recorded before it.
     /// Into memory umem does not back: a rule-32 error (module doc). A write into a fence's value on the
-    /// PE heap (fork 85c425a97, boxon-gpu-vk fence.rs `written`) would come here: none in 150 runs.
+    /// PE heap (fork 85c425a97, xuma-gpu-vk fence.rs `written`) would come here: none in 150 runs.
     pub(crate) fn write_label(&mut self, address: u64, value: u64, bits: u8) {
         let Some(cb) = self.cb else { return };
         let n: u64 = if bits == 64 { 8 } else { 4 };

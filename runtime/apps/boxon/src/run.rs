@@ -21,7 +21,7 @@ pub fn run(
     // A target binary that relaunched itself: the old process must be gone first.
     boxon_hle::modules::lifecycle::wait_for_previous();
     #[cfg(windows)]
-    boxon_loader::before_threads_end(boxon_gpu_vk::bridge::close);
+    boxon_loader::before_threads_end(xuma_gpu_vk::bridge::close);
 
     let cfg = boxon_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
@@ -186,7 +186,7 @@ pub fn run(
         }
     }
     // Frame rate (`BOXON_FRAME_INTERVAL_MS`, off without it or overlay `fps_limit`):
-    // our frame clock ticks at that interval (`boxon-gpu`/`boxon-gpu-vk`), and
+    // our frame clock ticks at that interval (`boxon-gpu`/`xuma-gpu-vk`), and
     // profile-supplied frame-rate reads receive the matching rate (`BOXON_TITLE_FPS`
     // overrides it; `off` leaves the target alone).
     let fr_spec = profile

@@ -7,7 +7,7 @@
 //! description it points at copied now (the title may reuse that memory once the call returns).
 //! vkback replays them as `VK_KHR_acceleration_structure` builds keyed by the console
 //! destination address (`greenfield/vkback/src/hwrt.rs`), and lifted ray queries
-//! (`boxon-vkshader` `emit/rayquery.rs`) read the host structures.
+//! (`xuma-vkshader` `emit/rayquery.rs`) read the host structures.
 //!
 //! The sizes the title is told (prebuild, postbuild) only place the title's own allocations:
 //! nothing of the title's structure memory is read or written on this path (the host holds the
@@ -26,14 +26,14 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// `BOXON_HW_RT=1`: pass E (the title's structure builder replaced, structures built by the
-/// host, traversal loops lifted to `RayQuery`: boxon-vkshader `emit::hw_rt`, the same variable).
+/// host, traversal loops lifted to `RayQuery`: xuma-vkshader `emit::hw_rt`, the same variable).
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !boxon_core::env::var("BOXON_HW_RT").is_some_and(|v| v == "0");
         if on {
             tracing::info!(
-                lift = boxon_vkshader::emit::hw_rt_lift(),
+                lift = xuma_vkshader::emit::hw_rt_lift(),
                 "BOXON_HW_RT=1: the title's XboxBvhBuilder is ours (host acceleration structures, ray queries lifted)"
             );
         }
@@ -55,9 +55,9 @@ static SOFTWARE_PROGRAMS: AtomicU64 = AtomicU64::new(0);
 /// software walk is counted and, unless the title's builder runs (`BOXON_HW_RT_BUILDER=1`), is a
 /// rule-32 error: its rays would read console structures nobody writes (RT audit F4; never a
 /// silent fallback). vkback's translations are checked the same way when it reads their meta.
-pub(crate) fn note_translation(container: &[u8], shader: &boxon_vkshader::emit::HostShader) {
+pub(crate) fn note_translation(container: &[u8], shader: &xuma_vkshader::emit::HostShader) {
     let q = &shader.ray_queries;
-    if !boxon_vkshader::emit::hw_rt() || q.found() <= q.lifted() {
+    if !xuma_vkshader::emit::hw_rt() || q.found() <= q.lifted() {
         return;
     }
     let hash: [u8; 16] = blake3::hash(container).as_bytes()[..16].try_into().unwrap();
@@ -93,7 +93,7 @@ pub fn software_programs() -> u64 {
 /// module and forwards every call): `BOXON_HW_RT=1` and `BOXON_HW_RT_BUILDER=1`, a diagnostic
 /// for A/B comparisons only. Off by default: every traversal loop is lifted to a ray query over
 /// the host's structures, and nothing reads the console structures (vk260, 2026-12-08: the same
-/// picture, GPU -10 ms). The translator reads the same switch (boxon-vkshader
+/// picture, GPU -10 ms). The translator reads the same switch (xuma-vkshader
 /// `intersect::hw_rt_builder`).
 pub fn builder_forwarding() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

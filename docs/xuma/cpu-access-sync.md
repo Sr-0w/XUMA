@@ -49,7 +49,7 @@ merge.
    GPU-written description at `watch_texture`; any copy at its first GPU write, `gpu_writes`): a
    guard request with the `SYNC` bit (`texwatch.rs`), taken by the PE side with the others. The PE
    side keeps them per block (`watch/live.rs` `SYNCED`, lock-free for the fault handler; the other
-   views of such a block's pages in `SYNC_COVER`). **done** (boxon-gpu-vk test for the marks).
+   views of such a block's pages in `SYNC_COVER`). **done** (xuma-gpu-vk test for the marks).
 2. **The fault.** The write-fault handler (`watch.rs` `on_write`), before it opens a guarded block
    or makes the store beside it, calls `live::sync_before_store`. For a marked block the thread
    sends a `SYNC` event (address, length, token) in the event stream, behind everything sent so
@@ -137,7 +137,7 @@ least once, at the price of one error at the first transition), not a timeout.
 |---|---|---|
 | The store waits for the write-back, is merged, the open window follows GPU writes, no rule-32 error | `a_cpu_store_over_gpu_writes_waits_for_the_write_back_and_is_merged` (vkback `tests/memory_contracts.rs`, through `sync_cpu_access`, the entry the live loop calls) | passes; no form on the base (the entry did not exist: there the same store is the rule-32 error of `a_cpu_store_over_gpu_writes_that_are_not_in_title_memory_is_a_rule_32_error`, which still passes for a store that was not synchronised) |
 | Token answered once | `cpusync::tests::a_token_is_answered_once_and_a_stop_releases_the_rest` | passes |
-| The marks of the PE side | `the_blocks_of_gpu_written_copies_are_marked_for_synchronisation` (boxon-gpu-vk) | see section 6 |
+| The marks of the PE side | `the_blocks_of_gpu_written_copies_are_marked_for_synchronisation` (xuma-gpu-vk) | see section 6 |
 | The sync requests of the watch | `a_copy_is_ahead_of_title_memory_from_a_gpu_write_to_the_next_sync` (vkback `texwatch.rs`, extended) | passes |
 
 Not tested by anything but a run: the fault handler's call, the event's way through the PE side's
@@ -147,7 +147,7 @@ buffers and the decoder, the bridge's wait.
 
 On the branch (no game run in progress at the time): `cargo build --release -p boxon` builds;
 umem lib 92 passed; vkback lib 192 passed, 3 ignored; `memory_contracts` 18 passed, 1 ignored (T13).
-The boxon-gpu-vk watch tests (27, with the test of the marks) pass (`--features vklive`). No game
+The xuma-gpu-vk watch tests (27, with the test of the marks) pass (`--features vklive`). No game
 run was made with this branch.
 
 The validation run recommended:

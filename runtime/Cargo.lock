@@ -116,11 +116,9 @@ dependencies = [
  "blake3",
  "boxon-core",
  "boxon-game",
- "boxon-gpu-vk",
  "boxon-hle",
  "boxon-loader",
  "boxon-pe",
- "boxon-vkshader",
  "clap",
  "frame",
  "memchr",
@@ -129,6 +127,8 @@ dependencies = [
  "vkback-bridge",
  "walkdir",
  "windows-sys",
+ "xuma-gpu-vk",
+ "xuma-vkshader",
 ]
 
 [[package]]
@@ -178,31 +178,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxon-gpu-vk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "boxon-core",
- "boxon-formats",
- "boxon-pipeline",
- "boxon-vkshader",
- "tempfile",
- "tracing",
- "umem",
- "vkback-bridge",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
 name = "boxon-hle"
 version = "0.1.0"
 dependencies = [
  "boxon-core",
  "boxon-formats",
- "boxon-gpu-vk",
  "boxon-loader",
  "boxon-pe",
  "miniz_oxide 0.9.1",
@@ -214,6 +194,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys",
+ "xuma-gpu-vk",
  "zlib-rs",
 ]
 
@@ -259,16 +240,6 @@ dependencies = [
  "boxon-formats",
  "boxon-hle",
  "clap",
-]
-
-[[package]]
-name = "boxon-vkshader"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "thiserror",
- "windows-sys",
- "zlib-rs",
 ]
 
 [[package]]
@@ -998,6 +969,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "windows-sys",
+ "xuma-debug",
 ]
 
 [[package]]
@@ -1040,7 +1012,6 @@ dependencies = [
  "ash",
  "blake3",
  "boxon-formats",
- "boxon-vkshader",
  "frame",
  "png",
  "rusqlite",
@@ -1048,6 +1019,7 @@ dependencies = [
  "umem",
  "vicrec",
  "windows-sys",
+ "xuma-vkshader",
 ]
 
 [[package]]
@@ -1215,18 +1187,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "xuma-debug"
+version = "0.1.0"
+
+[[package]]
+name = "xuma-gpu-vk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "boxon-core",
+ "boxon-formats",
+ "boxon-pipeline",
+ "tempfile",
+ "tracing",
+ "umem",
+ "vkback-bridge",
+ "windows",
+ "windows-sys",
+ "xuma-vkshader",
+ "zlib-rs",
+]
+
+[[package]]
 name = "xuma-render"
 version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
- "boxon-vkshader",
  "frame",
+ "png",
  "rusqlite",
  "serde_json",
  "umem",
  "vicrec",
  "windows-sys",
+ "xuma-debug",
+ "xuma-vkshader",
+]
+
+[[package]]
+name = "xuma-vkshader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]

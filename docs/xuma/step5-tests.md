@@ -12,7 +12,7 @@ test run waited for them to end; one compile overlapped the start of the first o
 * **The gate is gone.** boxon-hle `umem::enabled()` returned `false` under `cfg!(test)`, so every
   xmem test took the section path production uses only as the fallback of P1-12. It is removed: tests
   bring umem up exactly as the game does (the first physical allocation calls `OP_INIT` through
-  `boxon_gpu_vk::unixgate`, the in-process bridge on Windows, which makes umem's `Memory` on a real
+  `xuma_gpu_vk::unixgate`, the in-process bridge on Windows, which makes umem's `Memory` on a real
   device, its bind sender and its pool). No test-only branch replaces it. The xmem unit tests now run
   on the pool path; `physical_pages_are_umems_pool_pages` fails if a page is section-backed or umem
   does not map the view.
@@ -64,7 +64,7 @@ reached the pool path from the HLE entry points.
 | `p1_12_freed_pages_are_recycled_page_by_page` | P1-12: 1024 pages, free the odd ones, 512 single allocations take the freed pool pages | **fails, defect D4**: 0 of 512 take a freed page; 255 take a new 64 MiB range each, 257 are left on sections |
 | `p1_12_an_allocation_past_the_pool_is_refused_or_loud` | P1-12: past the pool's offsets (256 single-page calls) the call is refused or rule-32 | **fails, defect D4**: call 256 succeeds on a section, no rule-32 error |
 | `pool_chunks_are_accounted_and_vram_spills_at_its_cap` | umem's existing books under pressure: a chunk shown for the CPU is held as GTT and released with its allocation; write-combined chunks go to VRAM up to the 3.5 GiB cap, the next spills (counted) and every page keeps its bytes on CPU and GPU | **pass** (VRAM 0 -> 3584 MiB over 56 chunks, spill at chunk 56) |
-| boxon-gpu-vk `queue::tests::t13_present_returns_within_the_swap_depth` | T13 on the real gate (`present_gate`) instead of vkback's model: a title that never waits stays within the swap depth of a renderer publishing completed frames | **pass** (before: only the ignored model existed) |
+| xuma-gpu-vk `queue::tests::t13_present_returns_within_the_swap_depth` | T13 on the real gate (`present_gate`) instead of vkback's model: a title that never waits stays within the swap depth of a renderer publishing completed frames | **pass** (before: only the ignored model existed) |
 
 ## 3. Defects found (implementation, not tests)
 
@@ -106,11 +106,11 @@ authority is being built on `xuma/step4`); the tests stay failing until then.
 | T4 `t4_remap_inside_the_submit_window` | pass | |
 | T4 `t4_submit_race` | ignored | stricter than the console contract: a pure bind of an unmapped address takes effect at once, as the console translates at execution; the ordered cases are T4's other test (E4: 0 such patterns in game). Justified, kept |
 | `t2_probe_where_the_order_breaks` | ignored | a probe that prints and asserts nothing (diagnostic) |
-| T9, T10 (both), T11 (both), T12 umem part | pass | T12's boxon-gpu-vk watch part is still specified only (gap) |
+| T9, T10 (both), T11 (both), T12 umem part | pass | T12's xuma-gpu-vk watch part is still specified only (gap) |
 | umem lib (94, with `osfault`) | pass | |
 | T5, T6, C8 (`vkback/tests/memory_contracts.rs`) | pass | 19 passed |
 | T8.1-T8.4 (`dstorage/contract_tests.rs`) | pass | |
-| T13 model (`memory_contracts.rs`) | ignored | kept as the specification on a model of the Present of before M3; the real gate now has its own test (boxon-gpu-vk queue.rs), whose run is below |
+| T13 model (`memory_contracts.rs`) | ignored | kept as the specification on a model of the Present of before M3; the real gate now has its own test (xuma-gpu-vk queue.rs), whose run is below |
 
 Runs of this branch (all pass unless said):
 * umem lib: 94 passed. `contracts`: 4 passed (T1, T2, T3, T7). `contracts_ext`: 7 passed, 2 ignored
@@ -119,11 +119,11 @@ Runs of this branch (all pass unless said):
   the C8 tests of CONTRACTS.md and one-write-path.md section 9), 1 ignored (T13 model).
 * boxon-hle lib (now on the pool path): 158 passed, 3 ignored (two benchmarks, one DualSense device
   test), T8.1-T8.4 among them.
-* boxon-gpu-vk (`--features vklive`): `t13_present_returns_within_the_swap_depth` passes (depth 2,
+* xuma-gpu-vk (`--features vklive`): `t13_present_returns_within_the_swap_depth` passes (depth 2,
   200 frames, 2 ms per frame); `release_tests` passes. That release test and T13 publish the
   process-wide completed frame (`umem::set_gpu_done_frame`, which only grows): the release test now
   takes its frame numbers above what was published, and both hold `FRAME_TESTS` (test fix, no
-  production change). The rest of boxon-gpu-vk's tests were not run here.
+  production change). The rest of xuma-gpu-vk's tests were not run here.
 * Not run: `umem/tests/sparse_mode.rs` and the other older umem probes (known failures listed in
   memory-tests.md, outside T1-T13).
 
@@ -150,7 +150,7 @@ Runs of this branch (all pass unless said):
   (every path the rig can drive fills the copy before its use), and the descriptor republication of a
   dropped placed texture (`retry_slots`) has no test. Both need the vkback rig with a write reported
   between a copy's refill and its use inside one Execute; not written here.
-* **Other `cfg(test)` behaviour switches** outside the pool path, left as they are: boxon-gpu-vk
+* **Other `cfg(test)` behaviour switches** outside the pool path, left as they are: xuma-gpu-vk
   `watch.rs` `rest()` (the guards' rest time set by the test), `titlewrite.rs` (an off-by-default
   diagnostic turned on in its tests).
 * **No GPU, no test**: these tests need the GPU, as the game does; on a machine without one they

@@ -190,7 +190,7 @@ compute loop of 5,000 passes gives the full sum with the switch and not without 
 Built and run in a window without measured runs (own target directories; heavy jobs under a
 watchdog that stops them when `BENCH.lock` appears).
 
-* **Tests.** `cargo test --release -p boxon-vkshader`: 381 passed, 0 failed, 8 ignored (D3D12
+* **Tests.** `cargo test --release -p xuma-vkshader`: 381 passed, 0 failed, 8 ignored (D3D12
   hardware, WARP and Vulkan hosts), the two new tests among them. `cargo test --release -p
   vkback`: 280 passed, 0 failed.
 * **Identity.** With `XUMA_LOWER=53` the new translator writes xleff's DXIL byte for byte on its
@@ -390,7 +390,7 @@ on the 37; guards, branches and joins the rest (and most of a5dcdb5a's).
 
 ### Validation
 
-* `cargo test --release -p boxon-vkshader`: 383 passed, 0 failed, 8 ignored, with CARE in the
+* `cargo test --release -p xuma-vkshader`: 383 passed, 0 failed, 8 ignored, with CARE in the
   default (every host test of the suite now runs through it); `-p vkback`: 225 passed. New:
   `a_function_restricted_to_its_care_set_is_the_function_there` (4,000 random pairs of functions
   of six atoms, every valuation; no new atom; never larger) and
@@ -640,7 +640,7 @@ choices move, program by program. (`XUMA_LOWER=2037` is the default with it: -0.
   refused on both sides. DXIL bytes: compute -1.72 % (1,863 of 2,734 changed), vertex -1.22 %
   (413 of 2,192), mesh +0.08 % (1,333 of 8,765), pixel +0.34 % (6,873 of 12,059): the idiom and
   the minimum are more DXIL than a plain product for one instruction of the card either way.
-* Tests: `cargo test --release -p boxon-vkshader` 386 passed, 0 failed, 8 ignored (new: `legacy_multiply_by_a_converted_integer_is_plus_zero_for_a_zero_factor`,
+* Tests: `cargo test --release -p xuma-vkshader` 386 passed, 0 failed, 8 ignored (new: `legacy_multiply_by_a_converted_integer_is_plus_zero_for_a_zero_factor`,
   `constant_buffer_dwords_at_computed_addresses_are_the_views_dwords`,
   `a_reordered_function_is_the_function`).
 * Not checked: the title's programs on the GPU, the picture, pixel programs' driver code.

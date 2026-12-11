@@ -3,7 +3,7 @@
 //! instance descriptions lie there).
 //!
 //! The console's GPU addresses have 40 bits, and a translated shader that
-//! reads by address has no more (`boxon_vkshader`'s `Lower::memory`): memory
+//! reads by address has no more (`xuma_vkshader`'s `Lower::memory`): memory
 //! from the process heap lies above 2^40 and was read at another address, as
 //! zeros. So this memory is taken in blocks of 64 KiB out of arenas in
 //! [4 GiB, 2^37), as upstream places it (there
@@ -122,7 +122,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut _,
-        HighestEndingAddress: ((1usize << boxon_vkshader::emit::TITLE_ADDRESS_BITS) - 1) as *mut _,
+        HighestEndingAddress: ((1usize << xuma_vkshader::emit::TITLE_ADDRESS_BITS) - 1) as *mut _,
         Alignment: 0,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();

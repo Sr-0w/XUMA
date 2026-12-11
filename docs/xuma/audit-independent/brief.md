@@ -35,7 +35,7 @@ as stated by the project (contract text and owner only).
   registry, in-flight tracking, budget, homes);
 * `runtime/crates/boxon-hle/src/modules/vk_hle/` (the title's memory calls: xmem, umem glue,
   DirectStorage);
-* `runtime/crates/boxon-gpu-vk/` (the title's GPU command stream, queues, Present, descriptors,
+* `runtime/crates/xuma-gpu-vk/` (the title's GPU command stream, queues, Present, descriptors,
   page-mapping copies);
 * `runtime/greenfield/vkback/` (the Vulkan renderer: recording, submission, timeline, textures and
   their fills/refreshes/watch, in-place images, descriptors/slots, arena, RT structures, write-back,

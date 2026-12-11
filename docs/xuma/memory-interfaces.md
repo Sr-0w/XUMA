@@ -94,7 +94,7 @@ One account for all GPU-visible memory XUMA holds, tagged by owner:
   (now). Retiring bytes stay booked and count against the limits.
 * Limits: per heap, the VK_EXT_memory_budget budget less what others than our books use on the heap
   (read at registration, at each report and again before refusing); the console profile
-  (`budget::set_console_profile`, from `boxon_gpu_vk::console::set`: GPU-optimal + standard title
+  (`budget::set_console_profile`, from `xuma_gpu_vk::console::set`: GPU-optimal + standard title
   memory) bounds the title accounts. `BudgetError { limit: Heap | Profile }`: `retry()` after an
   eviction, or `overrun()` (keeps the memory, rule-32 error "budget: an allocation passes its memory
   limit", counted in the report). The allocation wrapper's callers cannot evict: they overrun.

@@ -3,7 +3,7 @@
 //! Port of vkd3d-proton's `d3d12_command_queue_flush_sparse` (libs/vkd3d/command.c:26335-26385):
 //! a sparse bind waits on the queue's submission timeline for the work submitted before it and
 //! signals the timeline, and later submissions wait for that signal, so a mapping change
-//! never lands under a running read. The D3D12 path's counterpart is boxon-gpu-vk tiles.rs:
+//! never lands under a running read. The D3D12 path's counterpart is xuma-gpu-vk tiles.rs:
 //! `UpdateTileMappings` goes on the queue, "so the mapping is ahead of the copy on the queue".
 //!
 //! Here: each flush is one `vkQueueBindSparse` on umem's sparse queue. It waits for

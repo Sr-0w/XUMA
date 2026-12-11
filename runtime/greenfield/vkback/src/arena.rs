@@ -89,7 +89,7 @@ impl Block {
 /// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in stream-in runs,
 /// ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
 /// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
-/// placement is the same first fit by address (boxon-gpu-vk pool.rs `Ranges::take`). It was the A/B switch
+/// placement is the same first fit by address (xuma-gpu-vk pool.rs `Ranges::take`). It was the A/B switch
 /// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
 /// 927-970 ms per 45 s of stream-in, learnings image-create.md).
 
@@ -128,7 +128,7 @@ pub struct Arena {
 /// stream-in, "img:    of which a new arena block in GTT"), and the spare block was
 /// made on the renderer inside the image creation that asked for it. Now the spare is asked of this
 /// thread and taken (`adopt`) at a later `alloc`. Mirror:
-/// boxon-gpu-vk pool.rs grows its 64 MiB blocks inline in `Ranges::take`'s caller (no thread); vkd3d-proton
+/// xuma-gpu-vk pool.rs grows its 64 MiB blocks inline in `Ranges::take`'s caller (no thread); vkd3d-proton
 /// allocates heaps at the application's CreateHeap, which the title calls off its render thread. Making
 /// them ahead off the renderer is the console-like order (the title's memory exists before a descriptor
 /// names it).

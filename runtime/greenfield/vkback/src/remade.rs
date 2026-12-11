@@ -3,7 +3,7 @@
 //! - level: slots of an image replaced by one with more levels nulled (placed.rs `hold_lower`);
 //! - retry: slots written again at an Execute (`take_retry_slots`: an image that went under its
 //!   slots, level growth, causes that can pass).
-//! Port of the measurement in boxon-gpu-vk 4679615a (upstream, descriptor/host.rs `VIEWS_REMADE`,
+//! Port of the measurement in xuma-gpu-vk 4679615a (upstream, descriptor/host.rs `VIEWS_REMADE`,
 //! `texture_views_remade`). Until 2026-12-06 the count also said how many were made with a
 //! submission in flight (167,702 of 186,484 in run vk171): such a rewrite changed the descriptor
 //! buffer under work that read it. It no longer can: every slot write reaches the device's buffers

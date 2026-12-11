@@ -52,7 +52,7 @@ impl VulkanBackend {
     /// program gets when it takes the address of the view at this slot (user words 0x101/0x102 and
     /// the stride table's address entries), as for a buffer view (`write_buffer`).
     ///
-    /// Mirrors boxon-gpu-vk `descriptor/host.rs` `view_address` (9a9091d1): a shader or
+    /// Mirrors xuma-gpu-vk `descriptor/host.rs` `view_address` (9a9091d1): a shader or
     /// placed shader view of dimension 11 gives words 4-5, `None` (0) when they are 0; any other
     /// view its buffer range's start. Before, such a view fell to the texture path with resource 0:
     /// a null image view and address 0, so the programs walked title address 0.
@@ -103,7 +103,7 @@ impl VulkanBackend {
         }
         // The stride table first: a slot that ends up null below must not keep the previous view's
         // entry (vk18: a null CBV kept 0x80000008, sending its reads down the typed-buffer path).
-        // boxon-gpu-vk `write_view_address`: a buffer view's title address (where it begins), 0 for a
+        // xuma-gpu-vk `write_view_address`: a buffer view's title address (where it begins), 0 for a
         // constant view. Written here where the view is nulled or copied below, else by its job.
         let st = self.strides.as_ref().map(|b| b.buf).filter(|_| u64::from(index) < SLOT_STRIDES_COUNT);
         let va = if cbv { 0 } else { addr };

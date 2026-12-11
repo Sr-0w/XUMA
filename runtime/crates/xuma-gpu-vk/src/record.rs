@@ -619,7 +619,7 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
     Some(Unit(()))
 }
 
-/// Live (`BOXON_VKBACK`): a change of boxon-gpu-vk's view table, sent while the caller holds
+/// Live (`BOXON_VKBACK`): a change of xuma-gpu-vk's view table, sent while the caller holds
 /// the table's lock, so the event stream's order is the table's: the renderer applies them in
 /// order and resolves a slot's words as `descriptor::view_at` does at that point.
 pub(crate) fn view_table(entry: Entry, args: &[&dyn Arg]) {

@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_buffer_reference : require
 // Console rect lists: three vertices name a rectangle, v1 the corner between the other two; the
-// hardware adds the fourth at v0 + v2 - v1 (boxon-gpu-vk primitive.rs). The title's triangles are
+// hardware adds the fourth at v0 + v2 - v1 (xuma-gpu-vk primitive.rs). The title's triangles are
 // (v0, v1, v2) and (v0, v2, v3); as a 4-vertex strip that is v1, v2, v0, v3 (Vulkan's second strip
 // triangle is (b, d, c), so both keep the title's winding).
 // Writes that strip to a scratch buffer (32-bit float words of v3: v0 + v2 - v1; other words: v0's).

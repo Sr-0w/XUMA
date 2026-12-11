@@ -1,4 +1,4 @@
-//! Live configuration bridge shared across `boxon-hle`, `boxon-gpu-vk`, and `boxon-loader`.
+//! Live configuration bridge shared across `boxon-hle`, `xuma-gpu-vk`, and `boxon-loader`.
 //!
 //! Holds lock-free atomics for overlay open state (zero-cost relaxed check in `gameinput.rs`),
 //! live render scale, live FPS limit / frame pacing interval, and `overlay.conf` startup defaults.

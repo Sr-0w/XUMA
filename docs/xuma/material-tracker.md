@@ -60,7 +60,7 @@ Addresses are recycled by the title, so no identity uses an address alone.
 Three distinct states. They are never merged in the report.
 
 * **Bound.** A slot that the draw's tables name, at the moment of the draw, shows the texture.
-  * The PE side sends, with each draw, the slots its shaders read through tables (boxon-gpu-vk
+  * The PE side sends, with each draw, the slots its shaders read through tables (xuma-gpu-vk
     `draw::State::reads`: every used table entry), and drops a slot it already sent in the same
     list with the same words.
   * vkback learns, per pipeline, where in its root tables those reads fall: a *footprint* of
@@ -328,7 +328,7 @@ emits.
 2. **To the ledger's owner.** Commit regions in the ledger (memory-derived.md request 3). Until
    then, geometry in the title's virtual allocations is identified by address. The run line counts
    how often.
-3. **To the PE side (boxon-gpu-vk).** A per-draw "table footprint" message once per pipeline
+3. **To the PE side (xuma-gpu-vk).** A per-draw "table footprint" message once per pipeline
    (the used table entries, with resource kinds) would replace the learned footprint and tell
    image positions from buffers without guessing. The PE side has it (`t.used`). This changes the
    event format.

@@ -1,0 +1,70 @@
+# xuma-debug: diagnostics as an architectural component
+
+Lead, 2026-12-11: diagnostics are a permanent part of XUMA, at the level of umem and the memory
+ledger, not a pile of temporary probes. The renderer is still being built: the infrastructure goes
+in now, and every new subsystem reports through it from its first line.
+
+What prompted it: one afternoon of frame dumps and contents audits found what days of blind runs
+had not (the null placed-texture descriptors behind the black scene, the empty materials, the
+exposure running to white). The old corruption G showed its consequences seconds after its cause;
+the aim is to reach the **first violation of an invariant**, not the symptom.
+
+## Principles
+
+1. **Never change the renderer's semantics.** With every diagnostic off, the renderer does exactly
+   what it does without xuma-debug. Passive diagnostics (traces, rings, counters, captures that
+   copy) never alter what the title sees; their only effect may be time, and even that is bounded
+   (captures are asynchronous: no queue wait, no encoding on the renderer's thread). The first
+   capture implementation blocked the renderer for seconds per dump and the title's 10 s frame
+   watchdog crashed it (xr41, xr45): such a diagnostic is a defect.
+2. **Invasive diagnostics are labelled.** A visualisation that replaces the picture (wireframe,
+   overdraw, magenta for invalid textures, debug views of targets) is flagged `INVASIVE` in its
+   switch, in the HUD badge and in every capture it produces.
+3. **Near-zero cost when off.** A disabled category costs one relaxed atomic load at the call
+   site (`xuma_debug::on(Cat::X)`); records are built only behind it. No allocation, no lock.
+4. **Facts and inferences are kept apart.** The title's draw calls, resources, descriptors,
+   memory and queue operations are facts. A render target's role (G-buffer albedo, normals,
+   lighting), a mesh's LOD, an object's bounding box are **inferences** (from formats, sizes,
+   usage order, shader inputs): every report says which it is, and an inference names its rule.
+5. **First violation first.** Every invariant check (rule 32, umem's loud failures, the RT book
+   audit, the derived registry's checks, validation-layer messages) records into the ring; the
+   first violation of a run triggers a ring dump and a capture of the state around it, once.
+6. **Modular and independent.** Each category and each tool is enabled on its own, at start
+   (environment) or during the run (control channel).
+
+## Components
+
+| Component | What it is | State |
+|---|---|---|
+| Event ring | Per-category records (time, stream position, timeline value, object ids, a short payload) in a fixed circular buffer; dumped on crash, device loss, first violation, or on request | foundation now |
+| Control channel | `XUMA_DEBUG_DIR/ctl`: lines written by a CLI or a script (`capture`, `on <cat>`, `off <cat>`, `viz <mode>`, `select <resource>`), polled at each Present; results and captures written beside it | foundation now |
+| Captures | Asynchronous readbacks of render targets, compute outputs, presented image, sampled textures: copies recorded in the submission, a worker waits for the timeline, decodes, writes PNG + statistics (min/max/mean, NaN, Inf), within a memory cap | now (replaces the blocking dumps) |
+| Contents audit | Texture contents vs title memory (fingerprints at fill and at capture; empty, stale, unreadable; copies in, fills) | built (dump.rs, audit.rs) |
+| Resource tracing | Lifetimes of images, placed textures, buffers, RT structures: made, filled, registered, invalidated (cause), ended; per resource on request (`select`) | next |
+| Descriptor tracing | Which descriptors each draw/dispatch read (translated-shader instrumentation into a GPU buffer), null or invalid ones flagged | next (the black loading screens need it) |
+| Command and sync tracing | Executes, cuts and holds at value waits, fence waits, signals, presents, with timeline values; GPU breadcrumbs (built: `VKB_BREADCRUMB`) | partial (counters, breadcrumbs) |
+| Crash and device-lost dumps | On device loss (built: fault report, in-flight submissions, breadcrumbs), panic, title exception: the ring, the in-flight work, the last captures | foundation now |
+| Visualisation modes (INVASIVE) | Present a chosen target or a debug view: depth, normals (inferred), G-buffer targets (inferred roles), render target by id, invalid textures magenta, wireframe, overdraw, bounding boxes (inferred), LOD colour (inferred), BLAS/TLAS and ray hits | later, by need |
+| Overlays | CPU/GPU time, memory (umem budget), streaming, synchronisation (holds, waits), on the HUD | later |
+| In-game panel | Developer Options in the game window | at the end |
+
+## Control channel
+
+`XUMA_DEBUG_DIR` (a directory) enables the channel. Every Present, the renderer reads `ctl` if it
+changed, applies each line, and appends the outcome to `log`. Commands:
+
+* `capture [label]`: an asynchronous capture of the next frame;
+* `on <category>` / `off <category>`: event ring categories (`exec`, `wait`, `fill`, `placed`,
+  `rt`, `mem`, `present`, `violation`);
+* `ring`: dump the ring now;
+* later: `viz <mode>`, `select <resource>`, `overlay <name>`.
+
+A run script can drive it with no human: `echo capture boat > $XUMA_DEBUG_DIR/ctl`.
+
+## Roadmap (in PLAN.md)
+
+1. Now: asynchronous captures; ring with dumps on device loss, panic and first violation;
+   control channel; the existing dump, audit and texture check moved onto it.
+2. Next, driven by the current problems: descriptor tracing per draw (black loading screens),
+   resource lifetime tracing (placed textures, refills), sync tracing (holds, waits).
+3. Then visualisation modes and overlays, each when a problem needs it; the in-game panel last.

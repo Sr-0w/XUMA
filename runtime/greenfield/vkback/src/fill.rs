@@ -30,7 +30,7 @@ pub(crate) enum Prepared {
 /// first fills without contents): the texture showed an older fill, or for a first fill the arena memory's last
 /// tenant, until every page was there, while the title streams a texture's small levels first and clamps its views
 /// to them (ResourceMinLODClamp). On: the pages that are mapped are read and the others read as zeros, as
-/// boxon-gpu-vk fills a partly mapped texture (texture.rs `Staging::fill`: "the pages that are there, zeros for the
+/// xuma-gpu-vk fills a partly mapped texture (texture.rs `Staging::fill`: "the pages that are there, zeros for the
 /// others", zeros from one shared buffer in card memory, a36df7d2a), and read again when its memory is reported
 /// written or after `texwatch::PARTIAL_EVERY` presents. A refill none of whose memory is mapped (streamed out)
 /// keeps its last contents. Off: refused whole, as before. Kept as a switch at the merge into greenfield/main
@@ -355,7 +355,7 @@ impl VulkanBackend {
     /// A refill that found the 256 MiB fill ring full waited on the renderer for the GPU to finish the oldest
     /// fills (up to 50 ms a batch, 80-190 ms per 5 s in stream-in runs; learnings
     /// stream-spikes.md). A refill has contents already (its last fill), so it is put off to the next
-    /// `refresh_dirty`, as boxon-gpu-vk leaves textures past its per-pass budget for the next pass (upstream
+    /// `refresh_dirty`, as xuma-gpu-vk leaves textures past its per-pass budget for the next pass (upstream
     /// descriptor/host.rs:689 `due`, `max` per pass, the rest stays due). First fills still wait (no contents
     /// to keep). It was the A/B switch `VKB_FILL_DEFER`, removed in the merge (rule 28; kept under rule 26:
     /// ring waits 0-171 against 276-291 ms per 45 s of stream-in, no frame change in that scene).
@@ -830,7 +830,7 @@ impl VulkanBackend {
     /// (`footprint_span`: a copy past its run would read another object's bytes, so a cut one is
     /// not copied, counted; spans review #11). Memory umem does not back at all is a rule-32 error:
     /// the CPU staging that served the title allocator's CPU-attribute blocks (the hair's width
-    /// table, 64x320 R32_FLOAT, textures-5; boxon-gpu-vk's footprint uploads) had no user once
+    /// table, 64x320 R32_FLOAT, textures-5; xuma-gpu-vk's footprint uploads) had no user once
     /// XMemAllocDefault's GPU memory types were umem's (memtimeline) and was
     /// removed (landing.rs module doc). `None`: not copied, counted.
     #[allow(clippy::too_many_arguments)]

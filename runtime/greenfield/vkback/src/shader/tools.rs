@@ -662,7 +662,7 @@ impl Tools {
                 found = Some(d.path());
             }
         }
-        found.ok_or_else(|| format!("boxon-vkshader failed on {name}: {}", std::fs::read_to_string(tmp_out.join("failures.tsv")).unwrap_or_default()))
+        found.ok_or_else(|| format!("xuma-vkshader failed on {name}: {}", std::fs::read_to_string(tmp_out.join("failures.tsv")).unwrap_or_default()))
     }
 
     fn make_in(&self, stage: &str, hash: &str, dir: &Path) -> Result<Made, String> {
@@ -726,7 +726,7 @@ impl Tools {
 }
 
 impl Tools {
-    /// The DXIL boxon-vkshader makes of console shader `hash` (stage `stage`): kept in the
+    /// The DXIL xuma-vkshader makes of console shader `hash` (stage `stage`): kept in the
     /// database (primary, then read-only legacy) when the shader was translated, else made again
     /// from its container.
     fn dxil(&self, stage: &str, hash: &str) -> Result<Vec<u8>, String> {
@@ -767,8 +767,8 @@ impl Tools {
         lk(&self.mem.rect).get(&format!("{vs}-{}", ps.unwrap_or("none"))).cloned()
     }
 
-    /// The geometry stage boxon-gpu-vk gives a pipeline made for rectangle lists (topology type 19,
-    /// pipeline/host.rs `rect_gs`): boxon-vkshader's `rect_list_gs` over the translated vertex and
+    /// The geometry stage xuma-gpu-vk gives a pipeline made for rectangle lists (topology type 19,
+    /// pipeline/host.rs `rect_gs`): xuma-vkshader's `rect_list_gs` over the translated vertex and
     /// pixel shaders' DXIL (the `rect-gs` tool beside translate-dir), through dxil-spirv like any
     /// stage. It completes each rectangle from the three vertices the vertex shader made, for
     /// every kind of draw. From memory, else the database (primary, then read-only legacy), else

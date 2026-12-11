@@ -1,5 +1,5 @@
 //! Live driver: the title's GPU calls as they happen (the recorder's event
-//! stream, handed over in batches by boxon-gpu-vk through the bridge), replayed on
+//! stream, handed over in batches by xuma-gpu-vk through the bridge), replayed on
 //! [`VulkanBackend`] the way [`frame::replay::Replayer`] replays a capture.
 //!
 //! Differences to the capture replay, all because the title is running:
@@ -8,9 +8,9 @@
 //!   records come with the calls that read them; textures are read from this process's memory
 //!   (`process_vm_readv` on ourselves, so an unmapped address is an error,
 //!   not a crash).
-//! - The view table is boxon-gpu-vk's own: its changes come as events (`ViewEntry`,
+//! - The view table is xuma-gpu-vk's own: its changes come as events (`ViewEntry`,
 //!   `ViewShape`, `ViewForget`), sent under its lock, so in stream order [`ViewTable`]
-//!   resolves a slot's words as boxon-gpu-vk's `view_at` does at that point.
+//!   resolves a slot's words as xuma-gpu-vk's `view_at` does at that point.
 //! - Shader containers come in the pipelines' CREATE events; they are kept in memory
 //!   for the translator and handed to the shader store's writer as they arrive.
 //! - Lists that would run while the driver lags behind the title (more than
@@ -56,7 +56,7 @@ fn container_queue(job: Box<dyn FnOnce() + Send>) {
     let _ = umem::lockwait::lock(&tx).unwrap_or_else(|p| p.into_inner()).send(job);
 }
 
-/// The mark on a slot read the PE side left out (boxon-gpu-vk `record::DEDUPED`).
+/// The mark on a slot read the PE side left out (xuma-gpu-vk `record::DEDUPED`).
 pub(crate) const DEDUPED: u64 = 1 << 63;
 
 /// A list call's arguments: inline up to 40 bytes (most calls), so a stored call is no heap
@@ -100,7 +100,7 @@ struct Rec {
     targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
 }
 
-/// A list's wait for a memory value (`WaitValue`, `WaitValue64`), as boxon-gpu-vk's `ValueWait`.
+/// A list's wait for a memory value (`WaitValue`, `WaitValue64`), as xuma-gpu-vk's `ValueWait`.
 #[derive(Clone, Copy, Debug)]
 struct ValueWait {
     address: u64,
@@ -110,7 +110,7 @@ struct ValueWait {
 }
 
 impl ValueWait {
-    /// boxon-gpu-vk `ValueWait::holds_for`: comparison codes 1 never .. 7 greater-or-equal, any
+    /// xuma-gpu-vk `ValueWait::holds_for`: comparison codes 1 never .. 7 greater-or-equal, any
     /// other code counts as met.
     fn holds_for(&self, v: u64) -> bool {
         let (v, r) = if self.wide { (v, self.value) } else { (v & 0xFFFF_FFFF, self.value & 0xFFFF_FFFF) };
@@ -127,7 +127,7 @@ impl ValueWait {
     }
 }
 
-/// What a queue holds behind a wait not yet met (boxon-gpu-vk `queue::Held`): parts of lists cut at
+/// What a queue holds behind a wait not yet met (xuma-gpu-vk `queue::Held`): parts of lists cut at
 /// their value waits, signals and fence waits, in the order the queue was given them.
 enum Held {
     Part { list: u64, src: std::sync::Arc<ClosedList>, cut: Cut, gate: Vec<ValueWait> },
@@ -175,7 +175,7 @@ pub struct LiveStats {
 pub struct Live {
     pub be: VulkanBackend,
     objects: ObjectTable,
-    /// boxon-gpu-vk's view table, from its events.
+    /// xuma-gpu-vk's view table, from its events.
     table: ViewTable,
     /// The list stage (liststage.rs) while it runs on this thread (`batch`); `take_decoder` moves it
     /// to a thread of its own, which then feeds `run`.
@@ -579,7 +579,7 @@ impl Live {
                         self.objects.create(e.seq, &c);
                         self.known.remove(&c.made);
                         // A descriptor heap goes to the backend when it is made, not at its first bind:
-                        // boxon-gpu-vk sends the slots the title writes from its creation on
+                        // xuma-gpu-vk sends the slots the title writes from its creation on
                         // (`descriptor::sent`), and the backend refuses a slot of a heap it does not know
                         // (51 such writes in heapsync/hs1, the heap's creations).
                         if let Create::DescriptorHeap { .. } = &c.create {
@@ -727,7 +727,7 @@ impl Live {
                 self.be.reader_open();
                 self.obj(this, seq);
                 self.be.slots_execute(seq);
-                // The slots boxon-gpu-vk brought its host heaps up to date with before the
+                // The slots xuma-gpu-vk brought its host heaps up to date with before the
                 // submission (`resync_title_writes`, slots picked by index: no table read names
                 // them), as the D3D12 path's sync_heaps does.
                 // Stage M4: every object derived from title pages that changed before this event
@@ -757,7 +757,7 @@ impl Live {
                 }
                 let t = crate::tick::Tick::now();
                 if !drop && (self.held.get(&this).is_some_and(|h| !h.is_empty()) || self.lists_wait(recs)) {
-                    // boxon-gpu-vk `submit_cut`: the lists are given to the queue part by part,
+                    // xuma-gpu-vk `submit_cut`: the lists are given to the queue part by part,
                     // each part behind the value waits it starts at.
                     self.wait_stats.0 += 1;
                     if self.wait_stats.0 <= 4 {
@@ -814,14 +814,14 @@ impl Live {
             Call::Wait { fence, value } => {
                 self.obj(*fence, seq);
                 self.be.wait(this, *fence, *value);
-                // boxon-gpu-vk `queue::wait`: what the queue is given next is held until the fence
+                // xuma-gpu-vk `queue::wait`: what the queue is given next is held until the fence
                 // gets there.
                 if self.held.get(&this).is_some_and(|h| !h.is_empty()) || self.fence_values.get(fence).copied().unwrap_or(0) < *value {
                     self.held.entry(this).or_default().push_back(Held::Wait { fence: *fence, value: *value });
                 }
             }
             Call::CopyPageMappingsRanges { .. } => {
-                // boxon-gpu-vk `queue::copy_page_mappings`: what the queue holds runs first; the queue
+                // xuma-gpu-vk `queue::copy_page_mappings`: what the queue holds runs first; the queue
                 // holds what comes after it until it is mapped (`release`, `remap_front`).
                 self.held.entry(this).or_default().push_back(Held::Remap { seq, released: None });
                 self.release(None);
@@ -833,7 +833,7 @@ impl Live {
                 self.release(None);
             }
             Call::Present { resources, .. } => {
-                // boxon-gpu-vk: what a queue still holds at a present runs now, whatever it waits
+                // xuma-gpu-vk: what a queue still holds at a present runs now, whatever it waits
                 // for (a wait is not kept across frames).
                 let t0 = crate::tick::Tick::now();
                 self.release(Some(this));
@@ -843,7 +843,7 @@ impl Live {
                 // thread (`queue_call`); the renderer does not wait for it.
                 self.be.flush_held();
                 // The frame's setup work goes too: its end is then a serial already submitted, so the
-                // title's Present, paced on it (C6, boxon-gpu-vk `present_gate`), never waits for work
+                // title's Present, paced on it (C6, xuma-gpu-vk `present_gate`), never waits for work
                 // only a later frame would submit (vk146: ten 10 s waits).
                 self.be.flush_setup();
                 self.stats.presents += 1;
@@ -952,7 +952,7 @@ impl Live {
         let mut raw = [0u8; 8];
         // A value nothing can read (not CPU-mapped and not in umem's mappings, `peek_small` reads both) is
         // an address the title gave that resolves to nothing: rule 32, loud (it was silently "met" until
-        // wait-audit). It still counts as met, as boxon-gpu-vk does, so the queue goes on rather than hang.
+        // wait-audit). It still counts as met, as xuma-gpu-vk does, so the queue goes on rather than hang.
         if !peek_small(w.address, &mut raw[..n]) {
             self.value_unreadable.set(self.value_unreadable.get() + 1);
             let a = w.address;
@@ -1224,7 +1224,7 @@ impl Live {
                     }
                     self.be.barrier_groups(&groups)
                 }
-                // boxon-gpu-vk record.rs records every BarrierGroups call as BarrierGroupsFull; a pointer-only
+                // xuma-gpu-vk record.rs records every BarrierGroups call as BarrierGroupsFull; a pointer-only
                 // record reaching the live path means its barriers are lost (rule 32).
                 Call::BarrierGroups { count } => self.be.fail("BarrierGroups record without its groups (barriers not run)", || format!("list {list:#x} seq {} count {count}", c.seq)),
                 Call::Heaps(h) => {

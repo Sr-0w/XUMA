@@ -1,4 +1,4 @@
-//! The in-process bridge between the runtime (boxon-gpu-vk, boxon-hle) and umem + vkback:
+//! The in-process bridge between the runtime (xuma-gpu-vk, boxon-hle) and umem + vkback:
 //! umem with its own Vulkan device, and vkback rendering the title's GPU calls live on that same
 //! device (`OP_LIVE_EVENTS`, a renderer thread; see `vkback::live`). Callers reach it through
 //! [`dispatch`] with a call code and a [`Call`] block ([`codes`]: one definition for both sides).
@@ -763,11 +763,11 @@ extern "C" fn live_sync(args: *mut c_void) -> i32 {
     0
 }
 
-/// boxon-gpu-vk's entry for guard requests taken at once (`OP_LIVE_ARM`).
+/// xuma-gpu-vk's entry for guard requests taken at once (`OP_LIVE_ARM`).
 extern "C" fn live_arm(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     if c.a[0] != 0 {
-        // SAFETY: boxon-gpu-vk passes the address of a function of that type, in this process.
+        // SAFETY: xuma-gpu-vk passes the address of a function of that type, in this process.
         vkback::texwatch::set_arm_now(unsafe { std::mem::transmute::<usize, extern "C" fn(*const u64, usize)>(c.a[0] as usize) });
     }
     c.ret = 0;
@@ -792,7 +792,7 @@ extern "C" fn live_overlay(args: *mut c_void) -> i32 {
     0
 }
 
-/// boxon-gpu-vk's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
+/// xuma-gpu-vk's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
 extern "C" fn live_frame(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     // The id of the title's presenting thread (this call runs on it).
@@ -883,7 +883,7 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
             let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 let done = f.done;
-                // Timestamps of completed work first, then the fences behind it: boxon-gpu-vk writes
+                // Timestamps of completed work first, then the fences behind it: xuma-gpu-vk writes
                 // them (as the D3D12 path does when a list has run, with its clocks) before it moves
                 // the fences that follow in `ready`. A stamp is the pair (DONE_STAMP_GPU or
                 // DONE_STAMP_SYSTEM, address).

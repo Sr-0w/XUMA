@@ -15,7 +15,7 @@
 //!   how many name a structure whose header is none, by memory region (the streamed structures lie
 //!   in other regions than the ones built at run time), with the twelve named most; every 64th
 //!   frame `t` lines list them all;
-//! - `A`/`S`: a size the builder is asked for (program [`SIZE`]; boxon-gpu-vk memory.rs `asks_size`
+//! - `A`/`S`: a size the builder is asked for (program [`SIZE`]; xuma-gpu-vk memory.rs `asks_size`
 //!   knows it by shape) with what its target held then, and the frame at
 //!   which title memory has another value.
 //!

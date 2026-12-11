@@ -215,14 +215,14 @@ pub enum Stale {
     Empty = 0,
     /// An older fill: a refill was refused (part of its memory not mapped).
     Old = 1,
-    /// Filled from the pages that are mapped, zeros for the others (boxon-gpu-vk's partly mapped
+    /// Filled from the pages that are mapped, zeros for the others (xuma-gpu-vk's partly mapped
     /// texture, texture.rs `fill`): right where the title can read it, read again as pages come.
     Partial = 2,
 }
 
 /// Presents between two reads of a partly mapped texture while no write to it is reported, as
-/// boxon-gpu-vk's `PARTIAL_EVERY` (texture.rs: 30). A write report brings it to the next present
-/// (`Backoff::hurry`, boxon-gpu-vk's `BOXON_PARTIAL_WRITTEN=1`).
+/// xuma-gpu-vk's `PARTIAL_EVERY` (texture.rs: 30). A write report brings it to the next present
+/// (`Backoff::hurry`, xuma-gpu-vk's `BOXON_PARTIAL_WRITTEN=1`).
 pub const PARTIAL_EVERY: u64 = 30;
 
 /// The order in which a refresh takes the dirty textures a slot names (`ids`, with their forced

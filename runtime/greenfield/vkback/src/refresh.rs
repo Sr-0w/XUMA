@@ -86,7 +86,7 @@ impl VulkanBackend {
     /// this position, is told at the next `derived_reach`. Until 2026-12-06 the texture watch
     /// matched these itself against indexes of its own and dropped those over GPU-written copies.
     pub fn title_written(&mut self, ranges: &[(u64, u64)]) {
-        // (The top 16 bits of each address: why the PE side noted the range, boxon-gpu-vk
+        // (The top 16 bits of each address: why the PE side noted the range, xuma-gpu-vk
         // watch/live.rs `origin`; kept per block for the C8 error, `derived_store_conflict`.)
         let ranges: Vec<(u64, u64)> = ranges.iter().map(|&(a, l)| {
             let o = (a >> 48) as u16;

@@ -56,7 +56,7 @@ flowchart LR
     subgraph Boxon["boxon.exe"]
         L["Loader<br/><sub>boxon-loader</sub>"]
         H["Platform services<br/><sub>boxon-hle: OS, GDK, XAsync,<br/>storage, input, audio</sub>"]
-        G["GPU front end<br/><sub>boxon-gpu-vk: command lists,<br/>heaps, fences</sub>"]
+        G["GPU front end<br/><sub>xuma-gpu-vk: command lists,<br/>heaps, fences</sub>"]
     end
 
     subgraph Renderer["vkback, the Vulkan renderer"]
@@ -199,7 +199,7 @@ cd runtime && GLSLC=<path to glslc.exe> cargo build --release -p boxon
 cd runtime/greenfield/vkback/translate && cargo build --release
 
 # tests (renderer, ledger, shader translation; some run on the GPU)
-cd runtime/greenfield && GLSLC=<path to glslc.exe> cargo test --release -p vkback -p umem -p boxon-vkshader
+cd runtime/greenfield && GLSLC=<path to glslc.exe> cargo test --release -p vkback -p umem -p xuma-vkshader
 
 # repository policy (nothing proprietary may be committed)
 cd runtime && cargo test -p xtask

@@ -35,7 +35,7 @@ Rules:
   new allocation and mapped at the same address within one batch reads as unchanged; the ledger
   reuses numbers only after 2^21 pages were allocated.)
 * **Positions.** `Transition::stream` is the number of events the title had sent at the change;
-  events are numbered from 0 (boxon-gpu-vk `vklive::write*`: an event's number is the counter before
+  events are numbered from 0 (xuma-gpu-vk `vklive::write*`: an event's number is the counter before
   it), so the events before a change at `S` are `0..S` and event `S` is the first one after it. A
   transition at `S` is applied when the owner handles event `S` or a later one: an object is valid
   for the work of events below `S` and invalid from event `S` on. A

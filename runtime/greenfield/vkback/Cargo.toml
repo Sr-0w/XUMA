@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 # The translator's conventions (t255 tables, the top-level table, record format), imported, not
 # copied (docs/xuma/CONTRACTS.md C7).
-boxon-vkshader = { path = "../vkshader" }
+xuma-vkshader = { path = "../vkshader" }
 frame = { path = "../frame" }
 # The tex-diff differential (src/bin/vk-texdiff.rs) mirrors the D3D12 path over boxon-formats.
 boxon-formats = { path = "../../crates/boxon-formats" }

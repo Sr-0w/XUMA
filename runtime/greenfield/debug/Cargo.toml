@@ -1,0 +1,10 @@
+[package]
+name = "xuma-debug"
+version = "0.1.0"
+edition = "2024"
+description = "XUMA's diagnostics infrastructure: event ring, first-violation trigger, control channel (docs/xuma/xuma-debug.md)"
+
+[lib]
+name = "xuma_debug"
+
+[dependencies]

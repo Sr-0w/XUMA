@@ -86,10 +86,15 @@ fn report(tag: &str, kind: &str, detail: impl FnOnce() -> String, at: &'static L
     };
     let strict = strict();
     if n > FULL && !strict {
+        // Counted only; still in the diagnostics history.
+        xuma_debug::record(xuma_debug::Cat::Violation, "loud (counted)", n, 0, 0);
         return n;
     }
     let th = std::thread::current();
     let line = format!("{tag} {kind}: {} [at {}:{}, thread {}, hit {n}{}]", detail(), at.file(), at.line(), th.name().unwrap_or("?"), if n == FULL { "; later hits of this kind are counted only" } else { "" });
+    // The diagnostics history: the first violation of the run fires its captures and ring dump,
+    // before a strict abort ends the process.
+    xuma_debug::violation(kind, &line);
     if strict {
         abort(&line);
     }

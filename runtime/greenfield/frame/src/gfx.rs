@@ -8,7 +8,7 @@
 //! `DepthBoundsTestEnable` (u32, from subobject 21 `DEPTH_STENCIL1`), then the title's own
 //! render target formats (8 x u32 + count u32) and depth format (u32).
 //!
-//! The formats in the middle are the PE side's host formats: boxon-gpu-vk `pc_format` (D16S8,
+//! The formats in the middle are the PE side's host formats: xuma-gpu-vk `pc_format` (D16S8,
 //! 118-120, becomes D24S8, 45-47) and `target_format` (86/115 -> 28, 67 -> 10 on a host that
 //! cannot render to them). vkback makes its images in the title's formats, so `rt_formats` and
 //! `depth_format` are the title's own and the host ones are kept apart (`host_rt_formats`,

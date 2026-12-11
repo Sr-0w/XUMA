@@ -332,7 +332,7 @@ fn direct_skip() -> bool {
 /// A record the shaders reach directly: tag, kind 0 (view-table entry) inside the virtual range
 /// (vkshader `heap_index`, vkback `direct_entry`).
 fn direct_entry(w: [u32; 3]) -> bool {
-    w[0] == crate::descriptor::VIEW_TAG && w[2] >> super::views::KIND_SHIFT == 0 && w[1] < boxon_vkshader::emit::VIEW_ENTRIES
+    w[0] == crate::descriptor::VIEW_TAG && w[2] >> super::views::KIND_SHIFT == 0 && w[1] < xuma_vkshader::emit::VIEW_ENTRIES
 }
 
 /// Pass B (`BOXON_DIRECT_DESC=1 BOXON_DIRECT_SKIP=1`): a record the shaders read themselves, for

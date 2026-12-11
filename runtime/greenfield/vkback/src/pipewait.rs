@@ -41,8 +41,8 @@
 //! from zero.
 //!
 //! Deviation from the reference (rule 9): the D3D12 path draws frames with those draws left out
-//! (boxon-gpu-vk pipeline/make.rs `ready`, half a second per frame) and shows its count in a GDI
-//! popup beside the swap chain (06a07fa8, crates/boxon-gpu-vk/src/overlay.rs,
+//! (xuma-gpu-vk pipeline/make.rs `ready`, half a second per frame) and shows its count in a GDI
+//! popup beside the swap chain (06a07fa8, crates/xuma-gpu-vk/src/overlay.rs,
 //! "building shaders done/total"). That is the drop class above; vkback owns the present, so it
 //! waits instead and keeps the window alive itself. The popup's lesson is kept: a few pipelines may
 //! never finish, hence [`STUCK`].

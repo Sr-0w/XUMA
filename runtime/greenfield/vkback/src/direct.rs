@@ -7,15 +7,15 @@ use crate::RAW_TWIN;
 /// Pass B (vkshader `VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`; checked by `t255_tests`): host index of
 /// view-table entry 0, how many entries fit, and the virtual slots' address range.
 pub const VIEWS_AT: u32 = 0x14_0000;
-pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT - 1 - boxon_vkshader::emit::NULL_RUN;
+pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT - 1 - xuma_vkshader::emit::NULL_RUN;
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
 
 /// Pass B item 2 (vkshader `VIEW_SIZES`, `VIEW_SHAPES`, `VIEW_SHAPE_ROWS`): the t255 buffer's
 /// tables a shader reads a buffer view by address with: the bytes of each view-table entry's
 /// buffer view, and a row per shape of views of placed memory.
-pub(crate) const VIEW_SIZES: u64 = boxon_vkshader::emit::VIEW_SIZES as u64;
-pub(crate) const VIEW_SHAPES: u64 = boxon_vkshader::emit::VIEW_SHAPES as u64;
-pub(crate) const VIEW_SHAPE_ROWS: u32 = boxon_vkshader::emit::VIEW_SHAPE_ROWS;
+pub(crate) const VIEW_SIZES: u64 = xuma_vkshader::emit::VIEW_SIZES as u64;
+pub(crate) const VIEW_SHAPES: u64 = xuma_vkshader::emit::VIEW_SHAPES as u64;
+pub(crate) const VIEW_SHAPE_ROWS: u32 = xuma_vkshader::emit::VIEW_SHAPE_ROWS;
 
 /// Where in the t255 buffer the bytes of the buffer view at host index `index` are kept: a
 /// view-table entry's own index only (title slots have no size entry: their buffer views are
@@ -70,7 +70,7 @@ pub fn shape_by_address(shape: &frame::views::Shape) -> bool {
     }
     let words: &[u32; 10] = rest[..10].try_into().expect("a shape has 14 view words");
     let (_, _, stride, raw) = crate::viewdesc::buffer(!shape.0, words);
-    boxon_vkshader::emit::buffer_view_by_address(rest[0], stride, raw)
+    xuma_vkshader::emit::buffer_view_by_address(rest[0], stride, raw)
 }
 
 /// Pass B item 2: whether a slot's record names a buffer view a direct shader reads by address
@@ -147,9 +147,9 @@ mod tests {
     #[test]
     fn no_entry_takes_the_heaps_null_slot() {
         let null_slot = RAW_TWIN - 1;
-        let run = boxon_vkshader::emit::NULL_RUN;
-        assert_eq!(boxon_vkshader::emit::VKBACK_RAW_VIEWS - 1, null_slot);
-        assert_eq!(boxon_vkshader::emit::VIEW_ENTRIES, VIEW_ENTRIES, "one null run for the renderer and the PE side");
+        let run = xuma_vkshader::emit::NULL_RUN;
+        assert_eq!(xuma_vkshader::emit::VKBACK_RAW_VIEWS - 1, null_slot);
+        assert_eq!(xuma_vkshader::emit::VIEW_ENTRIES, VIEW_ENTRIES, "one null run for the renderer and the PE side");
         assert_eq!(VIEWS_AT + VIEW_ENTRIES, null_slot - run, "the entries end where the null run starts");
         assert!((null_slot - run..=null_slot).all(|i| !entry_index(i)));
         assert!(entry_index(null_slot - run - 1) && entry_index(VIEWS_AT) && !entry_index(VIEWS_AT - 1) && !entry_index(RAW_TWIN));
@@ -180,7 +180,7 @@ mod tests {
 
     /// Pass B item 2: a shape's row is what a placed buffer view's slot write makes of the same
     /// words (first element, bytes bounded by the resource, stride word), and only raw and
-    /// structured views are read by address alone. The same vectors as boxon-gpu-vk's
+    /// structured views are read by address alone. The same vectors as xuma-gpu-vk's
     /// `descriptor::views` test of its own decoding of the rule.
     #[test]
     fn a_shapes_row_and_its_kind_follow_the_views_description() {

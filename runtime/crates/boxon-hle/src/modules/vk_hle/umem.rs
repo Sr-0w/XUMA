@@ -2,15 +2,15 @@
 //!
 //! The runtime's GPU-attribute allocations are umem blocks over the committed range, at the same
 //! address. umem (with its own Vulkan device) runs in this process; it is reached through the
-//! in-process bridge (`boxon_gpu_vk::bridge`, `vkback-bridge`).
+//! in-process bridge (`xuma_gpu_vk::bridge`, `vkback-bridge`).
 //!
 //! Environment:
 //! - Placement by the title's attributes (umem's kinds; was `UMEM_PLACE=auto`, see [`TITLE_VRAM_MAX`]).
 //! - 8 GiB per allocation and 16 GiB in all: what
 //!   is not taken stays ordinary memory.
 //!
-//! Write watching: umem's mappings are not in the kernel's write watch, so `boxon-gpu-vk` is told
-//! ([`boxon_gpu_vk::title_umem_mapped`]) to guard these ranges like views (read-only blocks and
+//! Write watching: umem's mappings are not in the kernel's write watch, so `xuma-gpu-vk` is told
+//! ([`xuma_gpu_vk::title_umem_mapped`]) to guard these ranges like views (read-only blocks and
 //! a fault handler) and not to ask `GetWriteWatch`.
 //!
 //! The physical page pool (always with umem): one umem pool (offset
@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// The bridge's call codes and argument block: one definition for both sides.
-use boxon_gpu_vk::bridge::codes;
+use xuma_gpu_vk::bridge::codes;
 use codes::{
     Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
     OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW, OP_C0_CHECK,
@@ -139,11 +139,11 @@ fn load() -> Option<Client> {
     // against vk34 16.0 fps, geometry.md, round 4).
     init.a[1] = TITLE_VRAM_MAX;
     // SAFETY: `init` outlives the synchronous call.
-    let st = unsafe { boxon_gpu_vk::bridge::call(OP_INIT, &mut init) };
+    let st = unsafe { xuma_gpu_vk::bridge::call(OP_INIT, &mut init) };
     if st != 0 || init.ret != 0 {
         tracing::warn!(
             "{}",
-            boxon_gpu_vk::bridge::format_init_error(st, init.ret, &last_error(&c))
+            xuma_gpu_vk::bridge::format_init_error(st, init.ret, &last_error(&c))
         );
         return None;
     }
@@ -193,7 +193,7 @@ fn call(_up: &Client, op: u32, a: &[u64]) -> Call {
     let mut call = Call::default();
     call.a[..a.len()].copy_from_slice(a);
     // SAFETY: the callers pass what entry `op` takes; `call` outlives the call.
-    let st = unsafe { boxon_gpu_vk::bridge::call(op, &mut call) };
+    let st = unsafe { xuma_gpu_vk::bridge::call(op, &mut call) };
     if st != 0 {
         call.ret = -0x1000_0000 - i64::from(st);
     }
@@ -355,9 +355,9 @@ pub(crate) fn commit_range(attributes: u32, host: u32, readwrite: bool, at: usiz
             let e = c.entry((attributes, prot as u32)).or_default();
             e.0 += 1;
             e.1 += len64;
-            boxon_gpu_vk::title_umem_mapped(at, len, true);
+            xuma_gpu_vk::title_umem_mapped(at, len, true);
             // What the guards knew of the range is stale.
-            boxon_gpu_vk::title_memory_remapped(at, len);
+            xuma_gpu_vk::title_memory_remapped(at, len);
             true
         }
         1 => {
@@ -398,7 +398,7 @@ pub(crate) fn backs(at: usize) -> bool {
 /// allocation). Called before the host does it: a release gives the buffer object back, a decommit of
 /// part of one only drops the mapping of that part.
 /// Memory of ours the title's lists hand out and its shaders read at the same address
-/// (`boxon_gpu_vk`'s upload arenas, committed read-write by the caller): GPU memory like the
+/// (`xuma_gpu_vk`'s upload arenas, committed read-write by the caller): GPU memory like the
 /// title's cached GPU allocations (attributes 0x2004: GTT, host cached; the CPU writes it and the
 /// card reads it). False: it stays ordinary memory.
 pub(crate) fn commit_upload(at: usize, len: usize) -> bool {
@@ -416,8 +416,8 @@ pub(crate) fn free_range(at: usize, len: usize, release: bool) {
         if let Some(b) = m.remove(&at) {
             drop(m);
             // Told first: after the release the address may be other memory's.
-            boxon_gpu_vk::title_memory_unmapping(at, b.len);
-            boxon_gpu_vk::title_umem_mapped(at, b.len, false);
+            xuma_gpu_vk::title_memory_unmapping(at, b.len);
+            xuma_gpu_vk::title_umem_mapped(at, b.len, false);
             let r = call(c, OP_DECOMMIT, &[b.block]);
             if r.ret != 0 {
                 ERRORS.fetch_add(1, Ordering::Relaxed);

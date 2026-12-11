@@ -25,7 +25,7 @@ Audit-vk27 B said "changed-slot tracking, cost proportional to slots written". M
 
 Map of today's path (Explore agent, file:line in the session; summary):
 * A heap slot does **not** hold a console V#/T#/S#: `Create*View` writes a 12-byte record
-  `[VIEW_TAG, w0, w1]` (`boxon-gpu-vk/src/descriptor.rs` `record`), and the title copies records
+  `[VIEW_TAG, w0, w1]` (`xuma-gpu-vk/src/descriptor.rs` `record`), and the title copies records
   into its shader-visible heaps with plain stores. `w1 >> 30` is the record kind
   (`descriptor/views.rs`): **0 TABLE** (`w0` = view-table entry `i`, deduplicated by view in
   `views.index`), **1 CONSTANT** (CBV named whole: 47-bit address + 15-bit size code inline),
@@ -121,7 +121,7 @@ loss of vk110-vk127. Paths below are relative to `runtime/`.
   with its new words by work recorded with the old ones. The slot path does not have this: it
   shows each op the words of its call (C9.4, slot scopes).
 * **The check.** The slots each list call read through a table (the words at the call, as
-  boxon-gpu-vk `draw::State::bind` sends them) are kept with the serial their op is submitted
+  xuma-gpu-vk `draw::State::bind` sends them) are kept with the serial their op is submitted
   with at the latest (`live/slots.rs:403`). When the timeline reaches that serial, before the
   completion is told to the title (`greenfield/wine/vkback-bridge/src/lib.rs:921`: the fences
   behind it move afterwards, so a write of the title after it has learnt of the completion is
@@ -170,7 +170,7 @@ slot writer for entry indices, the PE's entry events.
 | A constant buffer view's address past 40 bits | **Found** (wrong data, not a fault): the record carries 47 bits, `memory` keeps 40: the high bits were dropped and the low 40 read. Fixed: such an address is past the window (zeros) | `lower.rs` `constant_by_address` |
 | The record read inside a slot | **Found**: a load of a descriptor's second half read "the record" at the slot's byte 16: no tag, so the title slot's own host descriptor was used, which the skip no longer writes (null). Fixed: the record is read at the slot's start | `lower.rs:9458` |
 | A per-lane descriptor | **Found**: `fetched_index` kept the title's slot index (null with the skip). Fixed: each lane's record, as `heap_index` | `lower.rs:9360` |
-| A view-table entry forgotten while in flight | Covered since C4: a freed entry cools until the frame after its release is done on the GPU (`Views::release_cooled`), its virtual slot is nulled then, and the null reaches the device with a later submission's slot update. A stale record that still names the entry then shows nothing; after the entry's reuse it shows the new view: detected at the call (stability check, third kind), not prevented | boxon-gpu-vk `descriptor/views.rs` |
+| A view-table entry forgotten while in flight | Covered since C4: a freed entry cools until the frame after its release is done on the GPU (`Views::release_cooled`), its virtual slot is nulled then, and the null reaches the device with a later submission's slot update. A stale record that still names the entry then shows nothing; after the entry's reuse it shows the new view: detected at the call (stability check, third kind), not prevented | xuma-gpu-vk `descriptor/views.rs` |
 | The virtual slot range | **Found** (three host defects, none a GPU fault): an entry written again was read as title memory at 0x7e00... and dropped (null for the run); the slot cache's flat range went to the virtual range (the larger one), every title slot on the paged path; and with the skip the view-address words of a table (`USER_VIEW_ADDRESS`, the TLAS lookup) were answered from the title slot's old address | `live/slots.rs:356`, `:422`, `live/execpar.rs:702`, `slotwrite.rs:107` |
 | A title slot given to an entry | **Found**: with the skip, an image an earlier record showed at the slot stayed "shown" (never evictable), its hooks armed. Fixed: `slot_given_to_entry` | `slotwrite.rs:123`, `live/slots.rs:589` |
 | Raw twins, t255 strides | Written for an entry index by the same writer as a title slot's; indices bounded as above | `vkback/src/bufview.rs` |
@@ -224,7 +224,7 @@ Not done (the remaining work of the audit's C1 "Solution", in dependency order):
    entry, as `BOXON_PAGE_USAGE` does per page), or the draws' reflection. Not designed further
    here: it decides what the budget evicts and needs the lead's choice.
 5. **Deletions**, once 1-4 are validated by runs: `sync_heaps`' page comparison and the heap
-   page guards (boxon-gpu-vk `descriptor/sync.rs`, `watch.rs`), SLOTS events for shader reads
+   page guards (xuma-gpu-vk `descriptor/sync.rs`, `watch.rs`), SLOTS events for shader reads
    (`record.rs`), the slot cache and `slot_reads` at the Execute (`live/slots.rs`,
    `slotcache.rs`), per-slot `descjob` work, `exact.rs`, `slotstore` shrunk to the entry tables;
    `PARALLEL_SLOTS_MIN`, `BOXON_DIRECT_SKIP`, the dedupe. Then direct is the only path.
@@ -279,7 +279,7 @@ dword that holds the byte. Item 1's first form read unaligned constant buffer vi
 off; `exact_dwords` is the fix and the reason exact copies are not needed for these views.
 Host: `greenfield/vkback/src/direct.rs` (`shape_row`, `shape_by_address`, `record_by_address`),
 `bufview.rs` (`write_shape_row`, the size entry, no exact copy), `descjob.rs` (the store's keys),
-`live/slots.rs` and `live/execpar.rs` (the skip). PE: `crates/boxon-gpu-vk/src/descriptor/
+`live/slots.rs` and `live/execpar.rs` (the skip). PE: `crates/xuma-gpu-vk/src/descriptor/
 views.rs` (`shape_limit`, `SHAPE_BY_ADDRESS`), `sync.rs` (`read_directly`), `sent.rs`
 (`host_view`). One rule for "read by address alone" on both sides: vkshader
 `buffer_view_by_address`.

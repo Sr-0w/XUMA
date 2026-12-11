@@ -18,7 +18,7 @@ impl crate::VulkanBackend {
         }
         for tr in trs {
             // C9.5: a program that may store (unknown counts as may).
-            self.pro_stores |= tr.stores.unwrap_or(boxon_vkshader::emit::stores::UNKNOWN);
+            self.pro_stores |= tr.stores.unwrap_or(xuma_vkshader::emit::stores::UNKNOWN);
             for (c, slot) in &tr.roots {
                 if *c == 'u' {
                     if let Some(a) = self.rec.root_view(stage, *slot) {
@@ -110,7 +110,7 @@ impl crate::VulkanBackend {
                     k @ (0x101 | 0x102) => {
                         let t = self.rec.root_table(stage, u.slot).unwrap_or(0);
                         let a = self.view_addr.get(t + u64::from(u.dword) * 4);
-                        // Address 0 handed to a shader: it reads title address 0 (boxon-gpu-vk
+                        // Address 0 handed to a shader: it reads title address 0 (xuma-gpu-vk
                         // `host_word` gives 0 too, and warns).
                         if a == 0 && k == 0x101 {
                             let pipe = self.rec.cur_pipeline;
@@ -130,7 +130,7 @@ impl crate::VulkanBackend {
                             let pipe = self.rec.cur_pipeline;
                             if set.is_some() {
                                 // The title bound root view 0 itself: the console's program gets the same 0 (no
-                                // guess of ours; the D3D12 path passes it as is, boxon-gpu-vk draw.rs), so a note (rule 5), not a rule-32
+                                // guess of ours; the D3D12 path passes it as is, xuma-gpu-vk draw.rs), so a note (rule 5), not a rule-32
                                 // error. In streamed test runs every hit was this (loud-fail n2, 2026-11-29).
                                 self.note("root view address 0 bound by the title (user word 0x104)", || format!("pipeline {pipe:#x} slot {}", u.slot));
                             } else {
@@ -181,7 +181,7 @@ impl crate::VulkanBackend {
         let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats, fixed) =
             (built.trs.clone(), built.pipeline, built.layout, built.rect_gs, built.vb_slots.clone(), built.vb_floats, built.fixed.clone());
         // Rectangles (topology 17) without the geometry stage that completes them (`rect_stage`):
-        // as boxon-gpu-vk's `draw` without one. Direct ones are expanded below; indexed ones are not
+        // as xuma-gpu-vk's `draw` without one. Direct ones are expanded below; indexed ones are not
         // drawn (draw.rs `draw_indexed`: "indexed rectangles not drawn"); indirect ones are drawn as
         // their first triangle when the pipeline has no per-vertex inputs, else not at all
         // (draw.rs `indirect`, `made_rects`).
@@ -386,7 +386,7 @@ impl crate::VulkanBackend {
             // ones once ran with none bound in the command buffer (GE1 page faults at address 0,
             // port2 vk2-vk9) or with an earlier draw's.
             if matches!(call, DrawCall::Indexed { .. } | DrawCall::Indirect { kind: IndirectKind::DrawIndexed, .. }) {
-                // Bound with the view's size, cut at its buffer object run (counted in `span`), as boxon-gpu-vk's
+                // Bound with the view's size, cut at its buffer object run (counted in `span`), as xuma-gpu-vk's
                 // draw.rs:392 (`SizeInBytes: v.size`) and vkd3d-proton's command.c:9201 (vkCmdBindIndexBuffer2KHR):
                 // indices past it read 0 (robustness2), not the object's next bytes (spans review #6).
                 let iv = self.rec.index_view.and_then(|v| self.read_span(v.address, u64::from(v.size), "index buffer past its buffer object run").map(|l| (l, v)));
@@ -498,7 +498,7 @@ impl crate::VulkanBackend {
             self.rt_dispatch(id, direct);
         }
         // Counted in threads: whole groups of them, and the program told how many of the last
-        // one run (boxon-gpu-vk draw.rs `dispatch`, `dispatch_groups`).
+        // one run (xuma-gpu-vk draw.rs `dispatch`, `dispatch_groups`).
         let mut direct = direct;
         if let Some(threads) = self.rec.counted_threads.take() {
             let Some(size) = tr.first().and_then(|t| t.threads) else {
@@ -544,7 +544,7 @@ impl crate::VulkanBackend {
         self.sync_op(|| format!("dispatch pipeline {p:#x} {direct:?}"));
     }
 
-    /// `DispatchX(x, y, z, flags)`: flag 0x20 counts threads, not groups (boxon-gpu-vk draw.rs
+    /// `DispatchX(x, y, z, flags)`: flag 0x20 counts threads, not groups (xuma-gpu-vk draw.rs
     /// `THREAD_DIMENSIONS`); the other flags mean nothing to the host.
     pub fn dispatch_x(&mut self, x: u32, y: u32, z: u32, flags: u32) {
         const THREAD_DIMENSIONS: u32 = 0x20;

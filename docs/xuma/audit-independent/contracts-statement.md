@@ -59,7 +59,7 @@ The contracts the implementation is meant to satisfy, as stated by the project: 
 * Heap RTAS: one owner, set 0 binding 7 = one SSBO of host top-level addresses (`tlas_addrs`); keys in t255 at `TLAS_KEYS`; `tlas_hash` shared by translator and hwrt.rs
 * Push block (256 B, VS 0.., PS 32.., root ordinals, user-word codes): one owner, vkshader `emit/shader.rs` constants
 * Record format `[VIEW_TAG, w0, w1]`, kinds, generations: one owner, one module (vkshader or a `xuma-gpu` contract module)
-* Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `TLAS_KEYS`, `PAGE_USAGE_AT`): one owner, vkshader `emit/shader.rs`; vkback imports the t255 ones (boxon-vkshader is a normal dependency since 2026-12-05)
+* Magic tables (`VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`, `RAW_TWIN`, `SLOT_STRIDES`, `VIEW_ADDRESSES`, `TLAS_KEYS`, `PAGE_USAGE_AT`): one owner, vkshader `emit/shader.rs`; vkback imports the t255 ones (xuma-vkshader is a normal dependency since 2026-12-05)
 * Switches that change translation (`DIRECT_DESC`, `HW_RT`, ...): one owner, one reader (`xuma-core::env`)
 * Shader cache keys: one owner, one key (translation fingerprint)
 * VICREC event format: one owner, `vicrec`

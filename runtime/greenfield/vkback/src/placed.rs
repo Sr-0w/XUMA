@@ -1,18 +1,18 @@
 //! Placed textures (views of title memory without a resource object): which ones are stale when a
 //! new one is made, the levels each is filled from, and the GPU-written texture a view placed over
-//! it shows. Mirrors boxon-gpu-vk's `descriptor::host::Spans` and `resource::placed_bytes_from`.
+//! it shows. Mirrors xuma-gpu-vk's `descriptor::host::Spans` and `resource::placed_bytes_from`.
 
 use crate::{fmt, ResourceDesc, VulkanBackend, GPU_FILLED, GPU_UNFILLED};
 use frame::backend::Backend;
 use ash::vk;
 
-/// The first bytes of a placed texture that are its own (boxon-gpu-vk `HEAD`).
+/// The first bytes of a placed texture that are its own (xuma-gpu-vk `HEAD`).
 const HEAD: u64 = 4096;
 
 /// Whether one of two placed spans starts inside the other's head: its first [`HEAD`] bytes, or all
 /// of it where it is shorter than that. The title packs its smallest textures back to back (colour
 /// tables of 256 bytes, sixteen to a 4 KiB block): they start well within [`HEAD`] of one another
-/// and share no byte, so none of them makes another stale. Port of boxon-gpu-vk `heads_meet`
+/// and share no byte, so none of them makes another stale. Port of xuma-gpu-vk `heads_meet`
 /// (71add4c99, CristianCiubancan; descriptor/host.rs `Spans::note` under `Rule::Start`).
 fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
     let (low, low_end, high) = if a <= b { (a, a_end, b) } else { (b, b_end, a) };
@@ -21,7 +21,7 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
 
 impl VulkanBackend {
     /// The texture the GPU writes at `address` that a view placed there with description `rd`
-    /// shows: same size, levels and layers, texels of the same width (boxon-gpu-vk `alias_of`).
+    /// shows: same size, levels and layers, texels of the same width (xuma-gpu-vk `alias_of`).
     pub(crate) fn alias_at(&self, address: u64, rd: &ResourceDesc) -> Option<u64> {
         if rd.flags & 7 != 0 {
             return None;
@@ -42,7 +42,7 @@ impl VulkanBackend {
     }
 
     /// A placed texture `id` was made at `address`: the placed textures it cannot be there with are
-    /// stale, their slots null and their images retired. As boxon-gpu-vk's `Spans::note` under its
+    /// stale, their slots null and their images retired. As xuma-gpu-vk's `Spans::note` under its
     /// default `Rule::Start` (descriptor/host.rs:663, 600-630): only those that start within the 4 KiB
     /// block of the smallest levels (`HEAD`) around `address`, at the same address only with another
     /// length. A texture whose larger levels the title never loaded has the next texture where they
@@ -52,7 +52,7 @@ impl VulkanBackend {
     ///
     /// The superseded texture's slots (`heap`: the start of the heap being written) are nulled and
     /// handed to Live (`superseded`), which takes their words out of its cache and remembers them:
-    /// as boxon-gpu-vk's `unmake` (descriptor/host.rs:2456-2472: `quick_is(index, 0)`,
+    /// as xuma-gpu-vk's `unmake` (descriptor/host.rs:2456-2472: `quick_is(index, 0)`,
     /// `made.set(index, 0)`), after which the next `mirror` of the same record makes the slot
     /// again. With its guard: there, a record read at the heap sync (not by a draw) only waits for
     /// its texture's first use (`waiting_texture`, host.rs:3196-3204), a draw's table read makes it
@@ -63,7 +63,7 @@ impl VulkanBackend {
     /// cached and the slot null for as long as the title wrote the same words (audit A2: a
     /// texture streamed out and in again at its old place with its old description).
     pub(crate) fn supersede_placed(&mut self, id: u64, address: u64, desc: [u32; 14], heap: u64) {
-        // Address 0 is no memory: textures "placed" there replace nothing (boxon-gpu-vk keeps one
+        // Address 0 is no memory: textures "placed" there replace nothing (xuma-gpu-vk keeps one
         // resource per description at 0, `resource::texture_at`). By the start rule they all went
         // stale at each other's creation, targets included (t5: 31,175 images made at 0).
         if address == 0 {
@@ -148,7 +148,7 @@ impl VulkanBackend {
 
     /// Image `img` and its `views` go once the GPU is past them, but not while a slot's descriptor
     /// still shows it (`why` counts those): it is kept until the last such slot is written again
-    /// (`show_image`). As boxon-gpu-vk, where a host slot holds a reference to the resource it views
+    /// (`show_image`). As xuma-gpu-vk, where a host slot holds a reference to the resource it views
     /// (descriptor/host.rs:2836 `keep`, released by the next write or `unmake`), so a destroyed or
     /// superseded resource lives on behind the slots that still show it. Freed at once, those slots
     /// read freed arena memory that may hold another texture by then (t10/t11: 19-47 images, 66-126
@@ -178,7 +178,7 @@ impl VulkanBackend {
     /// A view of placed texture `id` starts at level `first`: the levels it is filled and watched
     /// from (`held_from`, `TextureInfo::hold_from`) go down to it if they started higher, and an
     /// image made already is filled again with them. `filled`: a texture filled from title memory
-    /// (not one the GPU writes). As boxon-gpu-vk: a host copy with more levels replaces the one a
+    /// (not one the GPU writes). As xuma-gpu-vk: a host copy with more levels replaces the one a
     /// view starting lower cannot use (resource.rs `REPLACED`, texture.rs:1877 `read_from`).
     /// `heap`, `index`: the start of the heap being written and the slot.
     pub(crate) fn hold_lower(&mut self, id: u64, first: u32, filled: bool, heap: u64, index: u32) {
@@ -205,7 +205,7 @@ impl VulkanBackend {
                 let want = self.tex.as_mut().and_then(|p| p(&k)).map_or(0, |(info, _)| info.base_level(first));
                 if want < img.base {
                     // The image lacks levels this view reads: it goes, and the caller makes one with
-                    // them (boxon-gpu-vk replaces a host copy by one with more levels, resource.rs
+                    // them (xuma-gpu-vk replaces a host copy by one with more levels, resource.rs
                     // `REPLACED`). Its other slots read null until written again from title memory
                     // at the next Execute (`retry_slots`), by the heap being written now: slots of
                     // one texture in another heap stay null until the title writes them with other
@@ -273,7 +273,7 @@ impl VulkanBackend {
 mod tests {
     use super::heads_meet;
 
-    /// The shapes of boxon-gpu-vk's `small_neighbours_stay` (71add4c99): 256-byte colour tables back
+    /// The shapes of xuma-gpu-vk's `small_neighbours_stay` (71add4c99): 256-byte colour tables back
     /// to back do not meet; one starting inside another's bytes does; a large texture's head is its
     /// first 4 KiB.
     #[test]
