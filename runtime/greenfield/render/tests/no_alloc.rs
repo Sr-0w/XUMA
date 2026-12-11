@@ -38,6 +38,9 @@ fn allocs() -> u64 {
     ALLOCS.load(Ordering::Relaxed)
 }
 
+/// The counter is process-wide: the tests that read it run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A list of `draws` draws, each with its push constants, a barrier every 16.
 fn fill(pool: &mut TapePool, draws: u32) -> xuma_render::tape::Tape {
     let mut t = pool.take();
@@ -67,6 +70,7 @@ impl DescriptorWriter for Null {
 
 #[test]
 fn warm_paths_do_not_allocate() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Tapes: the first list warms the pool's tape; the second of the same shape allocates nothing.
     let mut pool = TapePool::default();
     let t = fill(&mut pool, 10_000);
@@ -91,4 +95,60 @@ fn warm_paths_do_not_allocate() {
         assert_eq!(cache.inline_slot(inline, ViewRef::Constant { address: 0x10_0000, size: 256 }, v, &mut w), Lookup::Slot(1000));
     }
     assert_eq!(allocs() - before, 0, "reading views already made allocated");
+}
+
+mod list {
+    use super::{allocs, SERIAL};
+    use ash::vk;
+    use ash::vk::Handle;
+    use frame::decode::Call;
+    use xuma_render::entries::BufferRes;
+    use xuma_render::front::{Catalog, ListBuilder, PipelineEntry};
+    use xuma_render::push::{PushCtx, PushProgram, StageInterface};
+    use xuma_render::tape::TapePool;
+
+    struct Cat(PipelineEntry);
+    impl Catalog for Cat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            (id == 1).then_some(&self.0)
+        }
+        fn view_heap_start(&self, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn buffer(&self, _: u64) -> Option<BufferRes> {
+            None
+        }
+        fn locate(&self, _: u64, _: u64) -> Option<(vk::Buffer, u64)> {
+            None
+        }
+        fn push_ctx(&self) -> PushCtx {
+            PushCtx::default()
+        }
+    }
+
+    /// Rules 1 and 2 on the list builder: a warm builder turns 10,000 dispatches with changing
+    /// constants into a tape without one allocation.
+    #[test]
+    fn a_warm_list_builder_does_not_allocate() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[('s', 255)], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let cat = Cat(PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1] });
+        let consts: Vec<Call<'static>> = (0..10_000u32).map(|i| Call::ComputeConstant { slot: 0, value: i, offset: 0 }).collect();
+        let dispatch = Call::Dispatch { x: 8, y: 8, z: 1 };
+        let mut pool = TapePool::default();
+        let mut b = ListBuilder::default();
+        for round in 0..2 {
+            b.begin(pool.take(), 1);
+            let before = allocs();
+            for c in &consts {
+                b.call(c, &cat);
+                b.call(&dispatch, &cat);
+            }
+            let n = allocs() - before;
+            if round == 1 {
+                assert_eq!(n, 0, "a warm builder allocated while taking 10,000 dispatches");
+            }
+            pool.give(b.finish());
+        }
+    }
 }

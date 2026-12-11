@@ -127,7 +127,13 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
      view type, raw twins, tables) and is written in place in mapped memory, with no host copy and
      no gather before submissions. `xr-heap-probe` on the 7900 XT: a 384 MB heap made and nulled
      in 88 ms, and every binding checked against the driver's own descriptors.
-  2. **The `Backend` front.** Title calls become tapes per list: state tracking per list
+  2. **The front (started).** Done: the push program compiled once per pipeline (`push.rs`),
+     the list builder (`front.rs`) with the compute path complete (pipeline bound on change,
+     push block written on change, dispatch), barriers (`barrier.rs`: only where the title puts
+     them, global over memory, every shader stage), and buffer copies. Checked: one bind and ten
+     pushes for a hundred dispatches; a warm builder takes 10,000 dispatches without allocating.
+     Graphics calls are counted, waiting for the image and pass steps. Rest of the step, as first
+     planned: Title calls become tapes per list: state tracking per list
      (pipeline, root constants, tables and views as push constants, targets, viewports), passes
      opened and closed from target changes, and barriers from the title's barrier calls. Each list
      keeps its own state only.

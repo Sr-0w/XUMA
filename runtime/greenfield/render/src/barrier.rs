@@ -1,0 +1,120 @@
+//! The title's barriers as Vulkan barriers.
+//!
+//! A barrier exists where the title put one: those are the real dependencies (design rule 4).
+//! What it covers is decided by how the translated shaders reach memory: they read and write the
+//! title's buffers by address through one window, whatever resource a barrier names. So a title
+//! buffer transition is a **global memory** barrier, and a state that means "a shader reads it"
+//! covers every shader stage, not only the one the state names. (Narrowing the stages to the
+//! state's own once brought back a crash of garbage reads: 4016f2b, reverted e2cbd4d.)
+
+use ash::vk;
+
+use crate::tape::MemBarrier;
+
+type S = vk::PipelineStageFlags2;
+type A = vk::AccessFlags2;
+
+const SHADERS: S = S::from_raw(
+    S::VERTEX_SHADER.as_raw()
+        | S::FRAGMENT_SHADER.as_raw()
+        | S::COMPUTE_SHADER.as_raw()
+        | S::TASK_SHADER_EXT.as_raw()
+        | S::MESH_SHADER_EXT.as_raw()
+        | S::GEOMETRY_SHADER.as_raw(),
+);
+
+/// The stages and accesses a D3D12 resource state stands for (unknown bits, and `COMMON`, stand
+/// for everything).
+pub fn state_scope(state: u32) -> (S, A) {
+    if state == 0 {
+        return (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+    }
+    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x40_0000 | 0x100_0000;
+    if state & !KNOWN != 0 {
+        return (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+    }
+    let (mut s, mut a) = (S::empty(), A::empty());
+    let mut add = |bit: u32, st: S, ac: A| {
+        if state & bit != 0 {
+            s |= st;
+            a |= ac;
+        }
+    };
+    // Vertex and constant buffers, index buffer: read by shaders by address too.
+    add(0x1, S::VERTEX_INPUT | SHADERS, A::MEMORY_READ);
+    add(0x2, S::INDEX_INPUT | SHADERS, A::MEMORY_READ);
+    add(0x4, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE);
+    add(0x8, SHADERS, A::MEMORY_READ | A::MEMORY_WRITE);
+    add(0x10, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS, A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    add(0x20, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS | SHADERS, A::DEPTH_STENCIL_ATTACHMENT_READ | A::MEMORY_READ);
+    add(0x40 | 0x80, SHADERS, A::MEMORY_READ);
+    add(0x100, SHADERS, A::MEMORY_READ | A::MEMORY_WRITE);
+    add(0x200, S::DRAW_INDIRECT | SHADERS, A::INDIRECT_COMMAND_READ | A::MEMORY_READ);
+    add(0x400 | 0x1000, S::ALL_TRANSFER, A::TRANSFER_WRITE);
+    add(0x800 | 0x2000, S::ALL_TRANSFER, A::TRANSFER_READ);
+    add(0x40_0000, S::ACCELERATION_STRUCTURE_BUILD_KHR | SHADERS, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR | A::MEMORY_READ);
+    add(0x100_0000, S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR, A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR);
+    (s, a)
+}
+
+/// The barrier a transition from `before` to `after` needs: the writes of `before` made visible
+/// to the accesses of `after`.
+pub fn transition(before: u32, after: u32) -> MemBarrier {
+    let (ss, sa) = state_scope(before);
+    let (ds, da) = state_scope(after);
+    MemBarrier { src_stage: ss, src_access: sa & writes(), dst_stage: ds, dst_access: da }
+}
+
+/// A UAV barrier: shader writes before, shader reads and writes after.
+pub fn uav() -> MemBarrier {
+    MemBarrier { src_stage: SHADERS, src_access: A::MEMORY_WRITE | A::SHADER_STORAGE_WRITE, dst_stage: SHADERS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }
+}
+
+/// The accesses that are writes (the only ones a barrier's source side has to make available).
+fn writes() -> A {
+    A::MEMORY_WRITE
+        | A::SHADER_STORAGE_WRITE
+        | A::COLOR_ATTACHMENT_WRITE
+        | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+        | A::TRANSFER_WRITE
+        | A::ACCELERATION_STRUCTURE_WRITE_KHR
+}
+
+/// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title
+/// barrier call, not one per transition it lists).
+pub fn merge(into: &mut Option<MemBarrier>, b: MemBarrier) {
+    match into {
+        Some(m) => {
+            m.src_stage |= b.src_stage;
+            m.src_access |= b.src_access;
+            m.dst_stage |= b.dst_stage;
+            m.dst_access |= b.dst_access;
+        }
+        None => *into = Some(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shader_read_state_covers_every_shader_stage() {
+        let (s, _) = state_scope(0x80);
+        assert!(s.contains(S::VERTEX_SHADER | S::COMPUTE_SHADER | S::FRAGMENT_SHADER));
+    }
+
+    #[test]
+    fn unknown_bits_and_common_cover_everything() {
+        assert_eq!(state_scope(0).0, S::ALL_COMMANDS);
+        assert_eq!(state_scope(0x8000_0000).0, S::ALL_COMMANDS);
+    }
+
+    #[test]
+    fn a_transition_makes_only_writes_available() {
+        let b = transition(0x8, 0x80);
+        assert!(!b.src_access.contains(A::MEMORY_READ));
+        assert!(b.src_access.contains(A::MEMORY_WRITE));
+        assert!(b.dst_access.contains(A::MEMORY_READ));
+    }
+}
