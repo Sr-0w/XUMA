@@ -71,6 +71,10 @@ pub struct Counts {
     pub setup_us: u64,
     pub record_us: u64,
     pub queue_us: u64,
+    /// Of those: images made, copies registered (registry and guards), fills recorded.
+    pub image_make_us: u64,
+    pub register_us: u64,
+    pub fill_us: u64,
     pub gpu_behind_max: u64,
     pub gpu_behind_last: u64,
     pub executes: u64,
@@ -507,7 +511,10 @@ impl Renderer {
             frame::texture::Source::TitleMemory { address, tiled_bytes } if d.flags & 7 == 0 => Some((address, tiled_bytes)),
             _ => None,
         };
-        if self.images.make(&self.g, id, info).is_err() {
+        let t_make = std::time::Instant::now();
+        let made = self.images.make(&self.g, id, info);
+        self.counts.image_make_us += t_make.elapsed().as_micros() as u64;
+        if made.is_err() {
             self.counts.images_failed += 1;
         } else if let Some(i) = self.images.get(id) {
             let aspect = match (i.depth, i.stencil) {
@@ -517,7 +524,9 @@ impl Renderer {
             };
             self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format });
             if let Some(range) = from_title {
+                let t_reg = std::time::Instant::now();
                 self.register(id, range);
+                self.counts.register_us += t_reg.elapsed().as_micros() as u64;
             }
         }
     }
@@ -1035,7 +1044,7 @@ impl Renderer {
         for img in fills {
             if let Some(id) = self.images.id_of(img) {
                 if let Some(i) = self.images.get(id) {
-                    self.fills.fill(&self.g, &mut setup, i, value);
+                    { let t_fill = std::time::Instant::now(); self.fills.fill(&self.g, &mut setup, i, value); self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
                 }
                 self.refill.retain(|&r| r != id);
                 self.print_fill(id);
@@ -1048,7 +1057,7 @@ impl Renderer {
         self.reach();
         for id in std::mem::take(&mut self.refill) {
             if let Some(i) = self.images.get(id) {
-                self.fills.fill(&self.g, &mut setup, i, value);
+                { let t_fill = std::time::Instant::now(); self.fills.fill(&self.g, &mut setup, i, value); self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
             }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
