@@ -47,6 +47,8 @@ pub struct Fills {
     pub stats: FillStats,
     /// Textures left unfilled by reason: count and the first one's shape.
     unfilled: HashMap<&'static str, (u64, String)>,
+    /// XOR-mode textures filled, by (mode, resource flags): count and the first one's shape.
+    xor_filled: HashMap<(u32, u32), (u64, String)>,
 }
 
 impl Fills {
@@ -61,7 +63,7 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), stats: FillStats::default(), unfilled: HashMap::new() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
         }
     }
 
@@ -113,6 +115,14 @@ impl Fills {
         self.unfilled.iter().filter(|(w, _)| w.starts_with("depth in an XOR") || w.starts_with("multisampled")).map(|(_, (n, _))| *n).sum()
     }
 
+    /// The XOR-mode textures filled from title memory, by mode and resource flags (render target 1,
+    /// depth 2, unordered access 4): count and the first one's shape.
+    pub fn xor_filled(&self) -> Vec<String> {
+        let mut v: Vec<_> = self.xor_filled.iter().collect();
+        v.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+        v.iter().map(|((m, f), (n, first))| format!("mode {m} flags {f:#x}: {n} (first {first})")).collect()
+    }
+
     /// The unfilled textures by reason: (reason, count, first one).
     pub fn unfilled(&self) -> Vec<(&'static str, u64, String)> {
         let mut v: Vec<_> = self.unfilled.iter().map(|(&k, (n, s))| (k, *n, s.clone())).collect();
@@ -145,6 +155,13 @@ impl Fills {
             return false;
         }
         let Some((runs, count)) = self.runs(g, info) else { return false };
+        if let Tiling::Xor(mode) = info.tiling {
+            let e = self.xor_filled.entry((mode, info.desc.flags)).or_insert((0, String::new()));
+            e.0 += 1;
+            if e.1.is_empty() {
+                e.1 = format!("{}x{}x{} fmt {} mips {}", info.width, info.height, info.layers.max(info.depth), info.format, info.mips);
+            }
+        }
         let Ok(staging) = g.buffer(umem::budget::Account::Staging, info.contents_bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, Place::Device) else {
             self.stats.no_contents += 1;
             return false;

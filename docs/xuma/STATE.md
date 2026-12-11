@@ -1,5 +1,15 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-11 night: device losses resolved; every XOR mode addressed
+
+* Device losses: root cause = compaction-only RT records never recorded (front condition);
+  fixed 61e9d7c; xr30 592 s with both compactions, 200k executes, no loss (render-core.md).
+* Textures: every 2D XOR swizzle mode (incl. the variable-block `VAR_R_X`, the default choice on
+  the Series X) addressed with mips, slices and BC (2341f57), regression tests from reference
+  layouts.
+* Next: the black 3D and loading images (aliased textures written by the GPU, value waits on the
+  GPU, unknown targets), then parity, STRICT, performance.
+
 ## 2026-12-11 afternoon: xuma-render reaches the 3D; ExecuteIndirect whole; cache warmed as boxon
 
 * xr7 (timestamps fixed): the title passes its intro and reaches the 3D (first time the GPU fans

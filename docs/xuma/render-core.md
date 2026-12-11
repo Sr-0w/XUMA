@@ -273,3 +273,21 @@ Written for the core, not ported from vkback's `hwrt` (lead: and complete what t
   BottomLevel, Offline, Compressed, Dehydrated, version; size (n + 1) x 64 bytes; 64-byte leaves;
   128-byte instances with the bottom-level pointer >> 8). Next: host structures from bottom
   levels the title loads already built; a translator bench for the 296 heuristic lifted loops.
+
+### 2026-12-11 night, device losses resolved; every XOR mode addressed
+
+* **Root cause of the device losses (xr19-xr28):** a title's compacting copy of a bottom level,
+  alone in an RT record (no build, no inputs, no top-level table), never entered the tape: the
+  front recorded RT work only when `inputs`, `builds` or `table` was non-empty. The destination
+  was named and published, never written, and top-level builds that read it faulted. Fixed
+  (61e9d7c: any non-empty record is recorded; test `a_compacting_copy_alone_is_recorded`). xr30:
+  592 s, 200,654 executes, both compactions on, no loss (before: every such run lost the device).
+  Real defects found on the way and kept fixed: copy barriers in the wrong stage, the reader value
+  reserved before each submission, structures forgotten only on identity change, AABB inputs
+  through the inputs pass, sync-validation fixes.
+* **XOR swizzle modes (2341f57):** every 2D pipe/bank XOR mode (`_X`, `_T`, `VAR_*_X`) is now
+  addressed with mips, array slices and block compression: one equation per console, mode and
+  element size (100 tables from addrlib, the slice index is an input), the variable block being
+  16 KiB per pipe (512 KiB on the Series X). Reference sizes and offsets of the console's layouts
+  are regression tests (frame tiling). Before, only `SW_64KB_R_X` single-mip single-slice was
+  addressed: XOR mip chains, arrays and the variable-block mode stayed unfilled.

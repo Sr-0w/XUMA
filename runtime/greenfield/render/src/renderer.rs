@@ -166,6 +166,10 @@ pub struct Renderer {
     derived_of: FxMap<u64, (umem::derived::DerivedId, (u64, u64))>,
     /// Images to fill again (their title memory changed) before the next lists.
     refill: Vec<u64>,
+    /// Value waits at their Execute (diagnostic, wait census): met by a write earlier in the same
+    /// submission, by a GPU write of an earlier one, by title memory now; not met; and the first
+    /// unmet ones (queue, address, op, value, memory).
+    waits: WaitCensus,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
     sampler_heap: Option<u64>,
@@ -297,6 +301,7 @@ impl Renderer {
             derived: FxMap::default(),
             derived_of: FxMap::default(),
             refill: Vec::new(),
+            waits: WaitCensus::default(),
             pending_by: FxMap::default(),
             sampler_heap: None,
             sampler_words: vec![[0; 3]; crate::heap::SAMPLERS as usize],
@@ -534,6 +539,51 @@ impl Renderer {
                 self.refill.push(id);
             }
             self.counts.refills += 1;
+        }
+    }
+
+    /// Classifies the value waits of an Execute ([`WaitCensus`]); remembers its label writes.
+    fn census_waits(&mut self, intake: &Intake, queue: u64, lists: &[u64]) {
+        let mut local: HashMap<u64, u64> = HashMap::new();
+        for &l in lists {
+            let Some(r) = intake.list(l) else { continue };
+            for c in &r.calls {
+                let Ok(rec) = decode::decode_call(c.entry, l, r.args(c)) else { continue };
+                match rec.call {
+                    Call::Write32 { address, value, b: 0, .. } => {
+                        local.insert(address, u64::from(value));
+                    }
+                    Call::Write64 { address, value, b: 0, .. } => {
+                        local.insert(address, value);
+                    }
+                    Call::WaitValue { address, op, value } | Call::WaitValue64 { address, op, value } => {
+                        let wide = matches!(rec.call, Call::WaitValue64 { .. });
+                        let holds = |v: u64| wait_holds(op, value, v, wide);
+                        if local.get(&address).is_some_and(|&v| holds(v)) {
+                            self.waits.local += 1;
+                        } else if self.waits.labels.get(&address).is_some_and(|&v| holds(v)) {
+                            self.waits.earlier_gpu += 1;
+                        } else {
+                            let mut raw = [0u8; 8];
+                            let n = if wide { 8 } else { 4 };
+                            if !crate::selfread::read(address, &mut raw[..n]) {
+                                self.waits.unreadable += 1;
+                            } else if holds(u64::from_le_bytes(raw)) {
+                                self.waits.memory += 1;
+                            } else {
+                                self.waits.unmet += 1;
+                                if self.waits.samples.len() < 6 {
+                                    self.waits.samples.push(format!("queue {queue:#x} {address:#x} op {op} value {value:#x} memory {:#x}", u64::from_le_bytes(raw)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (a, v) in local {
+            self.waits.labels.insert(a, v);
         }
     }
 
@@ -845,8 +895,9 @@ impl Renderer {
         Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
     }
 
-    fn execute(&mut self, intake: &Intake, _queue: u64, lists: &[u64]) {
+    fn execute(&mut self, intake: &Intake, queue: u64, lists: &[u64]) {
         self.counts.executes += 1;
+        self.census_waits(intake, queue, lists);
         self.take_made();
         let value = self.serial + 1;
         // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals
@@ -1204,12 +1255,19 @@ impl Renderer {
         let total: u64 = ignored.iter().map(|x| x.1).sum();
         let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {}\nxuma-render: IGNORED {total}{}{}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} unreadable {} unmet {} (first: {}) | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
             self.first_indirect_error.as_deref().unwrap_or("none"),
             self.fills.unfilled().iter().map(|(w, n, first)| format!("{w}: {n} (first {first})")).collect::<Vec<_>>().join("; "),
+            self.waits.local,
+            self.waits.earlier_gpu,
+            self.waits.memory,
+            self.waits.unreadable,
+            self.waits.unmet,
+            self.waits.samples.join("; "),
+            self.fills.xor_filled().join("; "),
             if total > 0 { ": " } else { " (every operation run)" },
             list.join(", "),
             self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
@@ -1328,4 +1386,33 @@ fn hex16(code: &[u8]) -> String {
 #[allow(dead_code)]
 fn is_view(v: &View) -> bool {
     !matches!(v, View::Sampler(_) | View::ConsoleSampler(_))
+}
+
+/// Value waits classified at their Execute (see [`Renderer::census_waits`]).
+#[derive(Default)]
+struct WaitCensus {
+    local: u64,
+    earlier_gpu: u64,
+    memory: u64,
+    unreadable: u64,
+    unmet: u64,
+    samples: Vec<String>,
+    /// The last value each label address was given by a GPU write of an earlier submission.
+    labels: HashMap<u64, u64>,
+}
+
+/// Whether a value wait's condition holds for `v`: comparison codes 1 never .. 7 greater or equal
+/// (D3D12 console wait compares), other codes met; 32-bit waits compare the low words.
+fn wait_holds(op: u32, value: u64, v: u64, wide: bool) -> bool {
+    let (v, r) = if wide { (v, value) } else { (v & 0xFFFF_FFFF, value & 0xFFFF_FFFF) };
+    match op {
+        1 => false,
+        2 => v < r,
+        3 => v == r,
+        4 => v <= r,
+        5 => v > r,
+        6 => v != r,
+        7 => v >= r,
+        _ => true,
+    }
 }
