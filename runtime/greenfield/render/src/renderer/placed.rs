@@ -9,11 +9,14 @@
 //!   lookups), and the record's entry in the placed table the translated shaders probe
 //!   (`PLACED_KEYS`).
 //!
-//! A texture ends when another texture's description is placed over its memory (the title reused
-//! it): its records leave the table at once, their slots and the image after the GPU completed the
-//! work submitted so far.
-
-use std::collections::BTreeMap;
+//! Ends (docs/xuma/streaming.md section 4): **a placement ends nothing**: two descriptions over the
+//! same bytes are two copies of those bytes, both kept correct by the derived registry (a write or
+//! an identity change of the pages refills each). A texture ends only under pressure: when the
+//! inline arena is three quarters full, the textures none of whose records the title named for
+//! [`IDLE_PRESENTS`] Presents end, oldest first, down to [`LOW_WATER`]; a record named again is
+//! made again. Its records leave the table at once; their slots and the image go once the GPU
+//! completed the work submitted so far. Still to do: the content rule of section 4 (a write over
+//! bytes another description is placed on ends the copy that is behind).
 
 use frame::views::{ResolvedRef, VIEW_TAG};
 use vkshader::emit::{placed_hash, PLACED_PROBES, PLACED_TABLE_ENTRIES};
@@ -29,10 +32,11 @@ const PLACED_ID: u64 = 1 << 63;
 pub(super) struct Placed {
     /// Texture key (address, resource description) -> texture id.
     textures: std::collections::HashMap<(u64, [u32; 14]), u64>,
-    /// Texture id -> (address, end, key, its records).
-    by_id: std::collections::HashMap<u64, (u64, u64, (u64, [u32; 14]), Vec<(u32, u32)>)>,
-    /// Address -> texture id (start of each live texture's bytes).
-    starts: BTreeMap<u64, u64>,
+    /// Texture id -> (address, end, key, its records, the Present count when a record of it was
+    /// last named).
+    by_id: std::collections::HashMap<u64, (u64, u64, (u64, [u32; 14]), Vec<(u32, u32)>, u64)>,
+    /// Record (w0, w1) -> its texture id.
+    record_texture: std::collections::HashMap<(u32, u32), u64>,
     /// Record (w0, w1) -> placed table entry.
     entries: std::collections::HashMap<(u32, u32), u32>,
     /// Placed table entry -> record.
@@ -48,6 +52,9 @@ pub(super) struct PlacedStats {
     pub views_made: u64,
     pub textures_made: u64,
     pub textures_ended: u64,
+    /// Ends under pressure (idle textures), and the pressure checks that found none to end.
+    pub evicted: u64,
+    pub pressure_none_idle: u64,
     pub buffers: u64,
     /// Rule 32: a record whose view could not be made, or whose table probes were all taken.
     pub not_made: u64,
@@ -67,6 +74,11 @@ impl Renderer {
     pub(super) fn placed_view(&mut self, w0: u32, w1: u32) {
         self.placed.stats.records += 1;
         if self.placed.entries.contains_key(&(w0, w1)) {
+            if let Some(id) = self.placed.record_texture.get(&(w0, w1)).copied() {
+                if let Some(t) = self.placed.by_id.get_mut(&id) {
+                    t.4 = self.presents;
+                }
+            }
             return;
         }
         let (unordered, resource, rest, address) = match self.table.resolve_ref([VIEW_TAG, w0, w1]) {
@@ -118,7 +130,9 @@ impl Renderer {
         self.placed.taken.insert(e, (w0, w1));
         if let Some(t) = self.placed.by_id.get_mut(&id) {
             t.3.push((w0, w1));
+            t.4 = self.presents;
         }
+        self.placed.record_texture.insert((w0, w1), id);
         self.placed.stats.views_made += 1;
     }
 
@@ -132,20 +146,12 @@ impl Renderer {
         let desc = frame::d3d::ResourceDesc::parse(&b)?;
         let info = frame::texture::TextureInfo::build(frame::texture::TexKey::Placed { address, desc: *resource }, desc, Some(address), None, 0)?;
         let end = address + info.tiled_bytes.unwrap_or(1).max(1);
-        // The title placed another texture over these bytes: the ones there end.
-        // (Textures start below `end`; one starting more than 1 GiB below cannot reach `address`.)
-        let lowest = address.saturating_sub(1 << 30);
-        let over: Vec<u64> = self.placed.starts.range(lowest..end).filter_map(|(_, &id)| self.placed.by_id.get(&id).filter(|t| t.1 > address).map(|_| id)).collect();
-        for id in over {
-            self.end_placed(id);
-        }
         self.placed.next += 1;
         let id = PLACED_ID | self.placed.next;
         self.resource_inner(id, desc, Some(address));
         self.images.get(id)?;
         self.placed.textures.insert(key, id);
-        self.placed.by_id.insert(id, (address, end, key, Vec::new()));
-        self.placed.starts.insert(address, id);
+        self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents));
         self.placed.stats.textures_made += 1;
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
@@ -156,8 +162,9 @@ impl Renderer {
     /// Ends placed texture `id`: its records leave the table now; their slots and the image go
     /// once the GPU completed the work submitted so far.
     fn end_placed(&mut self, id: u64) {
-        let Some((address, _, key, records)) = self.placed.by_id.remove(&id) else { return };
+        let Some((address, _, key, records, _)) = self.placed.by_id.remove(&id) else { return };
         for r in records {
+            self.placed.record_texture.remove(&r);
             if let Some(e) = self.placed.entries.remove(&r) {
                 self.placed.taken.remove(&e);
                 self.heap.set_placed(e, 0, 0, 0);
@@ -165,13 +172,40 @@ impl Renderer {
             self.views.release_placed([VIEW_TAG, r.0, r.1], self.serial);
         }
         self.placed.textures.remove(&key);
-        if self.placed.starts.get(&address) == Some(&id) {
-            self.placed.starts.remove(&address);
-        }
         self.gone(id);
         self.placed.stats.textures_ended += 1;
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture ended", id, address, self.serial);
+        }
+    }
+}
+
+/// Presents without a record named before a placed texture may end under pressure.
+const IDLE_PRESENTS: u64 = 600;
+/// The inline arena's use above which idle placed textures end, and the use they end down to.
+const HIGH_WATER: usize = 49_152;
+const LOW_WATER: usize = 39_321;
+
+impl Renderer {
+    /// At each Present: under pressure (the inline arena three quarters full), the placed textures
+    /// idle the longest end, down to [`LOW_WATER`].
+    pub(super) fn placed_pressure(&mut self) {
+        if self.views.inline_views() < HIGH_WATER {
+            return;
+        }
+        let now = self.presents;
+        let mut idle: Vec<(u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_PRESENTS).map(|(&id, t)| (t.4, id)).collect();
+        if idle.is_empty() {
+            self.placed.stats.pressure_none_idle += 1;
+            return;
+        }
+        idle.sort_unstable();
+        for (_, id) in idle {
+            if self.views.inline_views() <= LOW_WATER {
+                break;
+            }
+            self.end_placed(id);
+            self.placed.stats.evicted += 1;
         }
     }
 }

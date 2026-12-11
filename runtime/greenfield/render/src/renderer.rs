@@ -1217,6 +1217,7 @@ impl Renderer {
     /// The title's present: its first resource's image blitted to the window, after the frame.
     fn present(&mut self, resources: &[u64]) {
         self.debug_at_present();
+        self.placed_pressure();
         if self.dumper.as_ref().is_some_and(|d| d.due()) {
             self.audit_textures();
             self.dump_pick_textures();

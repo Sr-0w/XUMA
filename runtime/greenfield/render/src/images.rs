@@ -44,7 +44,8 @@ pub struct ViewKey {
 
 pub struct Image {
     pub image: vk::Image,
-    pub memory: vk::DeviceMemory,
+    /// Its memory: a range of a shared block, or its own allocation.
+    mem: Mem,
     pub format: vk::Format,
     pub depth: bool,
     pub stencil: bool,
@@ -72,13 +73,90 @@ pub struct ImageStats {
 
 struct Gone {
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    mem: Mem,
     views: Vec<vk::ImageView>,
+}
+
+/// An image's memory: `(block, offset, bytes taken)` of a shared block, or its own allocation.
+#[derive(Clone, Copy)]
+enum Mem {
+    Block(usize, u64, u64),
+    Own(vk::DeviceMemory),
+}
+
+impl Mem {
+    fn release(self, g: &Gpu, blocks: &mut Blocks) {
+        match self {
+            Mem::Block(b, at, take) => blocks.free(g, b, at, take),
+            Mem::Own(m) => umem::budget::free_memory(&g.dev, m),
+        }
+    }
+}
+
+/// Images up to this size share blocks; larger ones get their own allocation.
+const SHARED_MAX: u64 = 64 << 20;
+/// Bytes of a shared block.
+const BLOCK: u64 = 256 << 20;
+
+/// Shared blocks of device memory for images (one `vkAllocateMemory` per block, not per image:
+/// the title places thousands of textures, and each allocation is a kernel call, which held the
+/// renderer's thread for seconds: xr46). First fit in each block's free list (`rt::FreeList`,
+/// fuzz-tested).
+#[derive(Default)]
+struct Blocks {
+    blocks: Vec<Option<(vk::DeviceMemory, u32, crate::rt::FreeList)>>,
+}
+
+impl Blocks {
+    /// `size` bytes aligned to `align` in a block of memory type `ty` (a new block when none has
+    /// room): the block, its memory, the aligned offset, and the range to give back.
+    fn alloc(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
+        let align = align.max(1);
+        let take = size + align - 1;
+        for (b, slot) in self.blocks.iter_mut().enumerate() {
+            if let Some((mem, t, list)) = slot {
+                if *t == ty {
+                    if let Some(at) = list.alloc(take) {
+                        return Some((b, *mem, at.next_multiple_of(align), (at, take)));
+                    }
+                }
+            }
+        }
+        let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(ty);
+        let mem = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy).ok()?;
+        let mut list = crate::rt::FreeList::new(BLOCK);
+        let at = list.alloc(take)?;
+        let b = match self.blocks.iter().position(Option::is_none) {
+            Some(b) => b,
+            None => {
+                self.blocks.push(None);
+                self.blocks.len() - 1
+            }
+        };
+        self.blocks[b] = Some((mem, ty, list));
+        Some((b, mem, at.next_multiple_of(align), (at, take)))
+    }
+
+    /// Gives a range back; a block left empty goes back to the device unless it is the last of
+    /// its memory type.
+    fn free(&mut self, g: &Gpu, b: usize, at: u64, take: u64) {
+        let Some(Some((mem, ty, list))) = self.blocks.get_mut(b) else { return };
+        if !list.free(at, take) {
+            umem::loud::invariant("xuma-render: an image's memory range given back twice or out of its block", || format!("block {b}, at {at:#x}, {take:#x} bytes"));
+            return;
+        }
+        let (mem, ty) = (*mem, *ty);
+        if list.is_empty() && self.blocks.iter().filter(|s| s.as_ref().is_some_and(|x| x.1 == ty)).count() > 1 {
+            self.blocks[b] = None;
+            umem::budget::free_memory(&g.dev, mem);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Images {
     by_id: HashMap<u64, Image, BuildHasherDefault<Fx>>,
+    blocks: Blocks,
     retiring: RetireQueue<Gone>,
     pub stats: ImageStats,
 }
@@ -174,24 +252,37 @@ impl Images {
                 g.dev.destroy_image(image, None);
                 return Err("no device-local memory type for an image".into());
             };
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
-            let memory = match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
-                Ok(m) => m,
-                Err(e) => {
-                    g.dev.destroy_image(image, None);
-                    return Err(format!("image memory {} B: {e}", req.size));
+            // Textures share blocks; render targets, depth and large images get their own
+            // allocation (the driver's preference for attachments).
+            let attachment = usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
+            let (mem, memory, offset) = if !attachment && req.size <= SHARED_MAX {
+                match self.blocks.alloc(g, ty_index, req.size, req.alignment) {
+                    Some((b, memory, offset, (at, take))) => (Mem::Block(b, at, take), memory, offset),
+                    None => {
+                        g.dev.destroy_image(image, None);
+                        return Err(format!("image memory {} B: no block", req.size));
+                    }
+                }
+            } else {
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
+                match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
+                    Ok(m) => (Mem::Own(m), m, 0),
+                    Err(e) => {
+                        g.dev.destroy_image(image, None);
+                        return Err(format!("image memory {} B: {e}", req.size));
+                    }
                 }
             };
-            if let Err(e) = g.dev.bind_image_memory(image, memory, 0) {
+            if let Err(e) = g.dev.bind_image_memory(image, memory, offset) {
                 g.dev.destroy_image(image, None);
-                umem::budget::free_memory(&g.dev, memory);
+                mem.release(g, &mut self.blocks);
                 return Err(format!("bind image memory: {e}"));
             }
             let mips = info.mips.max(1);
-            if let Some(old) = self.by_id.insert(id, Image { image, memory, format, depth, stencil, ty, extent, mips, layers: layers.max(1), samples, info, fresh: true, views: Vec::new() }) {
+            if let Some(old) = self.by_id.insert(id, Image { image, mem, format, depth, stencil, ty, extent, mips, layers: layers.max(1), samples, info, fresh: true, views: Vec::new() }) {
                 // The id was made again without a GONE between: the old image goes after the GPU.
-                self.retiring.push(0, Gone { image: old.image, memory: old.memory, views: old.views.into_iter().map(|v| v.1).collect() });
+                self.retiring.push(0, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
             }
         }
         self.stats.made += 1;
@@ -240,20 +331,21 @@ impl Images {
     /// The title let image `id` go; work up to timeline value `last_use` may still read it.
     pub fn gone(&mut self, id: u64, last_use: u64) {
         if let Some(img) = self.by_id.remove(&id) {
-            self.retiring.push(last_use, Gone { image: img.image, memory: img.memory, views: img.views.into_iter().map(|v| v.1).collect() });
+            self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views: img.views.into_iter().map(|v| v.1).collect() });
         }
     }
 
     /// Destroys the images the GPU is done with.
     pub fn completed(&mut self, g: &Gpu, done: u64) {
         let stats = &mut self.stats;
+        let blocks = &mut self.blocks;
         self.retiring.drain(done, |x| {
             // SAFETY: no submitted work reads it any more (retire order).
             unsafe {
                 x.views.iter().for_each(|&v| g.dev.destroy_image_view(v, None));
                 g.dev.destroy_image(x.image, None);
             }
-            umem::budget::free_memory(&g.dev, x.memory);
+            x.mem.release(g, blocks);
             stats.destroyed += 1;
         });
     }
