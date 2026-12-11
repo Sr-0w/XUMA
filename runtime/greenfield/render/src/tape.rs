@@ -187,16 +187,14 @@ impl Tape {
     }
 
     /// Records the tape into `cb` (begun by the caller). `db`: the device's descriptor buffer
-    /// functions, for [`Op::DescriptorOffsets`].
+    /// functions, for [`Op::DescriptorOffsets`]. `scratch`: the recording thread's own (kept in
+    /// its worker context), so a warm worker records without allocating.
     ///
     /// # Safety
     /// `cb` is in the recording state and used by this thread only; every handle in the tape is
     /// alive until the command buffer completes.
-    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, cb: vk::CommandBuffer) {
-        // Built once per pass, reused: no allocation per op.
-        let mut colors: Vec<vk::RenderingAttachmentInfo<'_>> = Vec::new();
-        let mut mems: Vec<vk::MemoryBarrier2<'_>> = Vec::new();
-        let mut imgs: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
+    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, cb: vk::CommandBuffer, scratch: &mut Scratch) {
+        let Scratch { colors, mems, imgs } = scratch;
         for op in &self.ops {
             // SAFETY: the caller's contract; each call's arguments come from this tape.
             unsafe {
@@ -260,6 +258,49 @@ impl Tape {
                 }
             }
         }
+    }
+}
+
+/// A recording thread's scratch: the Vulkan structures built per pass and per barrier, kept
+/// across tapes so that recording does not allocate once warm.
+#[derive(Default)]
+pub struct Scratch {
+    colors: Vec<vk::RenderingAttachmentInfo<'static>>,
+    mems: Vec<vk::MemoryBarrier2<'static>>,
+    imgs: Vec<vk::ImageMemoryBarrier2<'static>>,
+}
+
+// SAFETY: the structures are built with no `p_next` chain and no borrowed array (every pointer in
+// them is null), and they are cleared before each use; the scratch belongs to one thread at a time.
+unsafe impl Send for Scratch {}
+
+/// Tapes handed back after their command buffer was recorded, reused with their capacity: a
+/// list of the same shape as one before it fills its tape without allocating.
+#[derive(Default)]
+pub struct TapePool {
+    free: Vec<Tape>,
+}
+
+impl TapePool {
+    /// An empty tape (a reused one when there is one).
+    #[inline]
+    pub fn take(&mut self) -> Tape {
+        self.free.pop().unwrap_or_default()
+    }
+
+    /// `tape` is recorded and not needed any more.
+    #[inline]
+    pub fn give(&mut self, mut tape: Tape) {
+        tape.clear();
+        self.free.push(tape);
+    }
+
+    pub fn len(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.free.is_empty()
     }
 }
 

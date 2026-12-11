@@ -54,9 +54,39 @@ makes constant and placed views as table entries too, so no shader reads a view 
 In the old direct mode, those by-address reads were the GPU cost (about 50x the by-address
 operations) and the hang.
 
+## Design rules (lead, 2026-12-11)
+
+The core must not rebuild the descriptor mirror's cost inside the command tapes; that would only
+move the bottleneck. Four rules hold from the design on, each with its mechanism and its check:
+
+1. **No allocation per draw.** Tapes come from a pool and keep their capacity (`TapePool`).
+   Payloads go to side vectors and ops are `Copy`. The Vulkan structures built at replay live in
+   the worker's `Scratch`. *Checked:* `tests/no_alloc.rs`, with a counting allocator: 10,000
+   draws into a warm tape and 100,000 reads of views already made allocate nothing.
+2. **No repeated resolution of what did not change.** A view is resolved when its entry changes,
+   never at a draw (`ViewCache`). The front keeps per list what is bound (pipeline, push words,
+   descriptor offsets, pass) and writes an op only when it changes. Title buffer addresses are
+   device addresses through umem's window, a fixed offset with no lookup. Images are resolved at
+   their creation and kept by id in a dense table. A draw writes its own op and nothing else.
+3. **No global lock on the workers' critical path.** A worker takes list indices from one atomic
+   counter. It records from its own tape into its own command pool, with its own scratch, and
+   files its output in its own index (no other thread touches it). The view cache belongs to the
+   front thread only. The only shared lock is taken once per round at its start and end, never
+   per list or per draw.
+4. **Synchronisation from the real dependencies.**
+   * Barriers come from the title's barrier calls and from each resource's last writer, with
+     exact stages and accesses (no blanket `ALL_COMMANDS`).
+   * A title wait is a GPU-side timeline wait on the exact value it names, never a CPU hold
+     released at a present.
+   * Sparse binds: the old path makes every reader submission wait for **all** bind batches
+     prepared so far, and every unbind batch wait for the latest reader (umem `submit_wait`,
+     `prepare`). That is a global dependency. The core orders by range instead: a submission
+     waits for the batches that mapped what it reads, and an unbind waits for the readers of that
+     range only.
+
 ## State
 
-* Built and tested (14 unit tests): `retire`, `arena`, `views` (entries once, inline content
+* Built and tested (14 unit tests and the allocation test): `retire`, `arena`, `views` (entries once, inline content
   cache with GPU-safe reuse), `tape` (ops and replay into a command buffer), `workers`
   (persistent pool, ordered outputs, panic isolation), `order`.
 * Not built yet, in order:
