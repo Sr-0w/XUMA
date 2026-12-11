@@ -1263,6 +1263,25 @@ impl Renderer {
         };
         let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
         let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        if self.dumper.as_ref().is_some_and(|d| d.due()) {
+            // 48 textures copied from title memory, spread over the registry.
+            let ids: Vec<u64> = self.derived_of.keys().copied().collect();
+            let step = (ids.len() / 48).max(1);
+            let mut texs = Vec::new();
+            for &id in ids.iter().step_by(step).take(48) {
+                if let Some(i) = self.images.get(id) {
+                    if i.samples == vk::SampleCountFlags::TYPE_1 && i.ty == vk::ImageType::TYPE_2D {
+                        // A small mip: a streaming title gives memory to the small ones first.
+                        let mip = i.mips.saturating_sub(1).min(2);
+                        let extent = vk::Extent2D { width: (i.extent.width >> mip).max(1), height: (i.extent.height >> mip).max(1) };
+                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id });
+                    }
+                }
+            }
+            if let Some(d) = self.dumper.as_mut() {
+                d.textures = texs;
+            }
+        }
         if let Some(d) = self.dumper.as_mut() {
             if d.due() {
                 let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0] };

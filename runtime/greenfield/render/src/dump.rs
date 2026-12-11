@@ -36,6 +36,9 @@ pub struct Dumper {
     count: u32,
     /// The current frame's targets, in first-use order.
     pub frame: Vec<Shot>,
+    /// Textures filled from title memory to check at the next dump (their raw bytes: the share
+    /// of all-zero 16-byte words).
+    pub textures: Vec<Shot>,
 }
 
 /// At most this many targets per dump (the first used).
@@ -46,7 +49,7 @@ impl Dumper {
         let dir = PathBuf::from(std::env::var_os("XUMA_DUMP_DIR")?);
         let every = std::env::var("XUMA_DUMP_EVERY").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
         let _ = std::fs::create_dir_all(&dir);
-        Some(Dumper { dir, every: Duration::from_secs_f64(every.max(0.5)), last: Instant::now(), count: 0, frame: Vec::new() })
+        Some(Dumper { dir, every: Duration::from_secs_f64(every.max(0.5)), last: Instant::now(), count: 0, frame: Vec::new(), textures: Vec::new() })
     }
 
     /// A target the frame uses (kept once, in first-use order).
@@ -120,14 +123,87 @@ impl Dumper {
             let _ = write_png(&self.dir.join(format!("{name}.png")), s.extent.width, s.extent.height, &rgb);
             index.push_str(&format!("{name}: {stats}\n"));
         }
+        index.push_str(&self.texture_check(g, queue, pool, stamp));
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("index.txt")) {
             let _ = f.write_all(index.as_bytes());
         }
+    }
+
+    /// Reads back the chosen mip of the textures in [`Dumper::textures`] and says, per texture, the share
+    /// of its 16-byte words that are all zero (an empty texture: its contents never arrived).
+    fn texture_check(&mut self, g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, stamp: u32) -> String {
+        let texs = std::mem::take(&mut self.textures);
+        let mut jobs = Vec::new();
+        for s in &texs {
+            let size = match block_bytes(s.format) {
+                Some(b) => u64::from(s.extent.width.div_ceil(4)) * u64::from(s.extent.height.div_ceil(4)) * u64::from(b),
+                None => match texel_bytes(s.format, s.depth) {
+                    Some(b) => u64::from(s.extent.width) * u64::from(s.extent.height) * u64::from(b),
+                    None => continue,
+                },
+            };
+            if let Ok(b) = g.buffer(umem::budget::Account::Other("xuma frame dump"), size.max(16), vk::BufferUsageFlags::TRANSFER_DST, Place::Upload) {
+                jobs.push((*s, b, size));
+            }
+        }
+        // SAFETY: as in `dump`.
+        unsafe {
+            let Ok(cbs) = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) else { return String::new() };
+            let cb = cbs[0];
+            let _ = g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
+            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
+            for (s, buf, _) in &jobs {
+                let region = vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: if s.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR }, mip_level: s.mip, base_array_layer: 0, layer_count: 1 },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 },
+                };
+                g.dev.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
+            }
+            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ);
+            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
+            let _ = g.dev.end_command_buffer(cb);
+            let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+            if g.dev.queue_submit(queue, &[si], vk::Fence::null()).is_ok() {
+                let _ = g.dev.queue_wait_idle(queue);
+            }
+            g.dev.free_command_buffers(pool, &[cb]);
+        }
+        let mut out = String::new();
+        let (mut empty, mut total) = (0, 0);
+        for (s, buf, size) in jobs {
+            // SAFETY: mapped, `size` bytes written by the finished copy.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.ptr, size as usize) };
+            let words = bytes.chunks_exact(16).count().max(1);
+            let zero = bytes.chunks_exact(16).filter(|w| w.iter().all(|&b| b == 0)).count();
+            g.destroy(buf);
+            total += 1;
+            if zero == words {
+                empty += 1;
+            }
+            out.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64));
+        }
+        out.push_str(&format!("{stamp:04}-tex summary: {empty} of {total} sampled textures entirely zero\n"));
+        out
     }
 }
 
 /// Bytes per texel read back (the depth aspect alone for depth formats); `None` for formats this
 /// dump does not decode.
+/// Bytes per 4x4 block of a block-compressed format.
+fn block_bytes(f: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    Some(match f {
+        F::BC1_RGB_UNORM_BLOCK | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => 8,
+        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK | F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK | F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK | F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => 16,
+        _ => return None,
+    })
+}
+
 fn texel_bytes(f: vk::Format, depth: bool) -> Option<u32> {
     use vk::Format as F;
     if depth {
