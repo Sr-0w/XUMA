@@ -50,6 +50,9 @@ const IFMT_MESHLET: u32 = 53;
 const VFMT_QUANT24: u32 = 16;
 /// Compacted-size query slots.
 const QUERIES: u32 = 4096;
+/// Elements a geometry may have (vertices, triangles, boxes): past it the title's count is not a
+/// geometry's (refused, counted).
+const MAX_ELEMENTS: u64 = 1 << 24;
 /// Rounds a bottom level stays unchanged before it is compacted in place of itself.
 const COMPACT_AFTER: u64 = 64;
 
@@ -62,6 +65,7 @@ mod mode {
     pub const QUANT24: u32 = 4;
     pub const TRANSFORM: u32 = 5;
     pub const INSTANCES: u32 = 6;
+    pub const AABBS: u32 = 7;
 }
 
 /// How the positions of a console vertex format are read (encoding in the low byte, components
@@ -202,10 +206,65 @@ struct Host {
     compacted_from: bool,
 }
 
+/// One chunk's free space: sorted, coalesced ranges (pure, tested alone).
+#[derive(Debug)]
+pub struct FreeList {
+    size: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl FreeList {
+    pub fn new(size: u64) -> FreeList {
+        FreeList { size, ranges: vec![(0, size)] }
+    }
+
+    /// First fit; `None` when no range holds `size`.
+    pub fn alloc(&mut self, size: u64) -> Option<u64> {
+        let k = self.ranges.iter().position(|&(_, n)| n >= size)?;
+        let (at, n) = self.ranges[k];
+        if n == size {
+            self.ranges.remove(k);
+        } else {
+            self.ranges[k] = (at + size, n - size);
+        }
+        Some(at)
+    }
+
+    /// Gives `[at, at + size)` back. A range not wholly allocated (a double free, or past the
+    /// chunk) is refused: false.
+    pub fn free(&mut self, at: u64, size: u64) -> bool {
+        if size == 0 || at + size > self.size {
+            return false;
+        }
+        let k = self.ranges.partition_point(|&(a, _)| a < at);
+        let overlaps_prev = k > 0 && self.ranges[k - 1].0 + self.ranges[k - 1].1 > at;
+        let overlaps_next = k < self.ranges.len() && self.ranges[k].0 < at + size;
+        if overlaps_prev || overlaps_next {
+            return false;
+        }
+        self.ranges.insert(k, (at, size));
+        if k + 1 < self.ranges.len() && self.ranges[k].0 + self.ranges[k].1 == self.ranges[k + 1].0 {
+            self.ranges[k].1 += self.ranges[k + 1].1;
+            self.ranges.remove(k + 1);
+        }
+        if k > 0 && self.ranges[k - 1].0 + self.ranges[k - 1].1 == self.ranges[k].0 {
+            self.ranges[k - 1].1 += self.ranges[k].1;
+            self.ranges.remove(k);
+        }
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.len() == 1 && self.ranges[0] == (0, self.size)
+    }
+}
+
 /// Device memory for structures: chunks with first-fit free lists.
 struct AsHeap {
-    chunks: Vec<Option<(Buffer, Vec<(u64, u64)>)>>,
+    chunks: Vec<Option<(Buffer, FreeList)>>,
     chunk: u64,
+    /// Frees refused by the free list (double frees): rule 32 in STRICT.
+    bad_frees: u64,
 }
 
 impl AsHeap {
@@ -213,19 +272,14 @@ impl AsHeap {
         let size = size.next_multiple_of(256);
         for (i, c) in self.chunks.iter_mut().enumerate() {
             let Some((_, free)) = c else { continue };
-            if let Some(k) = free.iter().position(|&(_, n)| n >= size) {
-                let (at, n) = free[k];
-                if n == size {
-                    free.remove(k);
-                } else {
-                    free[k] = (at + size, n - size);
-                }
+            if let Some(at) = free.alloc(size) {
                 return Ok((i, at));
             }
         }
         let n = size.max(self.chunk);
         let b = g.buffer(umem::budget::Account::Other("xuma rt structures"), n, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, Place::Device)?;
-        let free = if n > size { vec![(size, n - size)] } else { vec![] };
+        let mut free = FreeList::new(b.size);
+        let at = free.alloc(size).expect("a fresh chunk holds its first structure");
         let i = match self.chunks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -234,7 +288,7 @@ impl AsHeap {
             }
         };
         self.chunks[i] = Some((b, free));
-        Ok((i, 0))
+        Ok((i, at))
     }
 
     fn buffer(&self, chunk: usize) -> vk::Buffer {
@@ -243,16 +297,10 @@ impl AsHeap {
 
     fn free(&mut self, chunk: usize, at: u64, size: u64) {
         let size = size.next_multiple_of(256);
-        let Some((_, free)) = self.chunks[chunk].as_mut() else { return };
-        let k = free.partition_point(|&(a, _)| a < at);
-        free.insert(k, (at, size));
-        if k + 1 < free.len() && free[k].0 + free[k].1 == free[k + 1].0 {
-            free[k].1 += free[k + 1].1;
-            free.remove(k + 1);
-        }
-        if k > 0 && free[k - 1].0 + free[k - 1].1 == free[k].0 {
-            free[k - 1].1 += free[k].1;
-            free.remove(k);
+        let ok = self.chunks.get_mut(chunk).and_then(Option::as_mut).is_some_and(|(_, f)| f.free(at, size));
+        if !ok {
+            self.bad_frees += 1;
+            umem::loud::fail("xuma-render RT: a structure's storage freed twice or outside its chunk", || format!("chunk {chunk} at {at:#x} size {size:#x}"));
         }
     }
 
@@ -262,8 +310,7 @@ impl AsHeap {
         let mut spare = if pressure { 0 } else { 1 };
         let mut given = 0;
         for c in &mut self.chunks {
-            let empty = c.as_ref().is_some_and(|(b, f)| f.len() == 1 && f[0] == (0, b.size));
-            if !empty {
+            if !c.as_ref().is_some_and(|(_, f)| f.is_empty()) {
                 continue;
             }
             if spare > 0 {
@@ -422,7 +469,7 @@ impl Rt {
             accel,
             inputs_pipeline,
             inputs_layout,
-            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20 },
+            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0 },
             ring: Ring::new("xuma rt inputs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Device, 32 << 20),
             upload: Ring::new("xuma rt jobs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 4 << 20),
             scratch_align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
@@ -755,14 +802,19 @@ impl Rt {
                 },
                 (1, true) => {
                     let (n, start, stride) = x.aabbs();
-                    if n == 0 || start == 0 || start % 8 != 0 || stride < 24 || stride % 8 != 0 || n > u64::from(u32::MAX) {
+                    if n == 0 || start == 0 || start % 8 != 0 || stride < 24 || stride % 8 != 0 || n > MAX_ELEMENTS {
                         if n != 0 {
                             self.stats.geometries_refused += 1;
                         }
                         geoms.push(empty(true));
                         counts.push(0);
                     } else {
-                        geoms.push(Geom::Aabbs { flags, data: start + bias, stride });
+                        // Copied out of title memory by the inputs pass: the build reads only
+                        // our memory (a count or stride past the title's range reads zeros there,
+                        // not an unbound page).
+                        let data = self.lease(g, n * 24, 16).map_err(|e| (None, e))?;
+                        call.jobs.push(Job { src: start + bias, dst: data, count: n as u32, limit: stride as u32, mode: mode::AABBS, ..Default::default() });
+                        geoms.push(Geom::Aabbs { flags, data, stride: 24 });
                         counts.push(n as u32);
                     }
                 }
@@ -812,6 +864,10 @@ impl Rt {
             return Ok(None);
         };
         if vcount == 0 || tris == 0 || x.vertex_buffer() == 0 || (icount > 0 && x.index_buffer() == 0) {
+            return Ok(None);
+        }
+        if u64::from(vcount) > MAX_ELEMENTS || u64::from(tris) > MAX_ELEMENTS {
+            self.stats.geometries_refused += 1;
             return Ok(None);
         }
         let stride = (x.vertex_stride() & 0x7FFF) as u32;
@@ -1219,5 +1275,45 @@ impl RtRecord {
                 barrier(S::COPY, A::TRANSFER_WRITE, S::ALL_COMMANDS, A::SHADER_READ | A::MEMORY_READ);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FreeList;
+
+    /// Random allocations and frees: no two live ranges overlap, every free of a live range is
+    /// taken, a double free is refused, and the list is empty once all is given back.
+    #[test]
+    fn the_free_list_never_hands_out_a_byte_twice() {
+        let size = 1u64 << 20;
+        let mut f = FreeList::new(size);
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for step in 0..200_000 {
+            if live.is_empty() || rnd() % 3 != 0 {
+                let n = (rnd() % 64 + 1) * 256;
+                if let Some(at) = f.alloc(n) {
+                    assert!(at + n <= size);
+                    assert!(live.iter().all(|&(a, m)| at + n <= a || a + m <= at), "step {step}: {at:#x}+{n:#x} overlaps a live range");
+                    live.push((at, n));
+                }
+            } else {
+                let i = (rnd() as usize) % live.len();
+                let (at, n) = live.swap_remove(i);
+                assert!(f.free(at, n), "step {step}: a live range refused");
+                assert!(!f.free(at, n), "step {step}: a double free taken");
+            }
+        }
+        for (at, n) in live.drain(..) {
+            assert!(f.free(at, n));
+        }
+        assert!(f.is_empty());
     }
 }

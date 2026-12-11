@@ -8,6 +8,8 @@
 //   3  a vertex of a format the console builder takes -> float3 (object space)
 //   4  a vertex of the console's quantised 24-24-16 positions (header 32 bytes before) -> float3
 //   5  one word of a 3x4 transform, copied to its 16-byte aligned place
+//   7  a procedural AABB (6 floats at `limit` stride) copied to a packed 24-byte place: the build
+//      never reads title memory itself
 //   6  a top-level instance: the console's 64-byte description with its bottom-level address
 //      made the host structure's (a sorted table of console address, host address; none: 0,
 //      an inactive instance)
@@ -226,6 +228,12 @@ void main() {
         put3(dst, e, quantised(src, e, limit));
     } else if (mode == 5u) {
         Words(dst).w[e] = word_at(src + uint64_t(e) * 4u);
+    } else if (mode == 7u) {
+        uint64_t at = src + uint64_t(e) * uint64_t(limit);
+        Words d = Words(dst + uint64_t(e) * 24u);
+        for (uint k = 0u; k < 6u; k++) {
+            d.w[k] = word_at(at + uint64_t(k) * 4u);
+        }
     } else {
         // D3D12_RAYTRACING_INSTANCE_DESC and VkAccelerationStructureInstanceKHR share their
         // layout and flag bits: the words as they are, the structure's address made the host's.
