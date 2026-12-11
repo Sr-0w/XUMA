@@ -42,6 +42,8 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
     let mut state_q = src.prepare("SELECT blob FROM states WHERE hash = ?1").map_err(|e| e.to_string())?;
     let mut tr_q = tr.prepare("SELECT s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base WHERE s.hash = ?1 AND s.base = ?2").map_err(|e| e.to_string())?;
     let mut rect_q = tr.prepare("SELECT spirv FROM rectgs WHERE tool = ?1 AND vs = ?2 AND ps = ?3").map_err(|e| e.to_string())?;
+    // `XUMA_WARM_PROGRESS=1`: progress lines for the loading screen (`progress 1 <done> <total>`).
+    let progress = std::env::var_os("XUMA_WARM_PROGRESS").is_some_and(|v| v == "1");
     let t0 = Instant::now();
     let (mut asked, mut untranslated, mut made, mut hits, mut cold, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut first_error: Option<String> = None;
@@ -112,7 +114,10 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
                 take(r, &mut made, &mut hits, &mut cold, &mut failed, &mut first_error);
             }
         }
-        if n % 5000 == 0 {
+        if progress && n % 200 == 0 {
+            println!("progress 1 {n} {}", lines.len());
+        }
+        if !progress && n % 5000 == 0 {
             println!("xuma-warm: {n}/{} recorded: {made} made ({hits} from the cache, {cold} cold), {failed} failed, {untranslated} untranslated, {:.0} s", lines.len(), t0.elapsed().as_secs_f64());
         }
     }
@@ -134,5 +139,21 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
     if failed > 0 || untranslated > 0 {
         return Err(format!("{failed} pipelines failed, {untranslated} untranslated"));
     }
+    // What this warm covered: the loading screen skips the step while it still holds.
+    let _ = std::fs::write(store.join("xuma-render-warm.txt"), stamp(lines.len(), db));
     Ok(())
+}
+
+/// The warm's marker: the recorded pipelines and the translations database it covered.
+pub fn stamp(pipelines: usize, db: &Path) -> String {
+    format!("{pipelines} {}", db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// Whether the cache already covers the store's recorded pipelines with `db` (and its parts are
+/// on disk).
+pub fn current(store: &Path, db: &Path) -> bool {
+    let Ok(src) = rusqlite::Connection::open_with_flags(store.join("source.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return false };
+    let Ok(n) = src.query_row("SELECT COUNT(*) FROM pipelines", [], |r| r.get::<_, i64>(0)) else { return false };
+    let parts = (0..CACHE_PARTS).all(|k| crate::pipelines::cache_file(k).is_some_and(|p| p.is_file()));
+    parts && std::fs::read_to_string(store.join("xuma-render-warm.txt")).ok().as_deref() == Some(stamp(n as usize, db).as_str())
 }

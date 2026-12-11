@@ -557,6 +557,12 @@ pub fn xuma_translations() -> (Option<std::path::PathBuf>, Option<std::path::Pat
     (store, db, translate_dir)
 }
 
+/// Whether the render core's pipeline cache covers every recorded pipeline already.
+pub fn xuma_warm_current() -> bool {
+    let (store, db, _) = xuma_translations();
+    matches!((store, db), (Some(s), Some(d)) if xuma_render::warm::current(&s, &d))
+}
+
 /// `boxon xuma-warm`: every recorded pipeline made into the render core's pipeline cache, under
 /// this executable's name (the AMD driver keys its cache entries by executable). Later `xuma warm`.
 pub fn xuma_warm() -> Result<(), String> {

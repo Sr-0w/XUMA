@@ -133,6 +133,16 @@ fn main() -> Result<()> {
     }
     // `boxon xuma-warm`: the render core's pipeline cache warmed under this executable's name
     // (the AMD driver keys its cache by executable). Later `xuma warm`.
+    // The loading screen's child does the work; a plain `boxon xuma-warm` shows the screen.
+    if warm && std::env::var_os("XUMA_WARM_CHILD").is_none() {
+        match precompile::xuma_warm_gui() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("xuma-warm: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if warm {
         match vkback_bridge::xuma_warm() {
             Ok(()) => std::process::exit(0),

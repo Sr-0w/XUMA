@@ -72,6 +72,91 @@ fn tool(name: &str) -> Result<PathBuf> {
     dirs.iter().map(|d| d.join(&bin)).find(|p| p.is_file()).with_context(|| format!("precompile: {bin} not found (looked in {dirs:?}); the run stops rather than compile shaders in game"))
 }
 
+/// The run renders with the new core (`XUMA_RENDER=1`): its pipelines are warmed instead of
+/// vkback's (whose layouts it does not use).
+fn xuma_render() -> bool {
+    std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1")
+}
+
+/// `boxon xuma-warm` (later `xuma warm`) with the loading screen: the render core's pipeline cache
+/// warmed by a child `boxon xuma-warm` (this executable's name: the driver keys its cache by it),
+/// its progress on the screen.
+pub fn xuma_warm_gui() -> Result<()> {
+    let t0 = Instant::now();
+    *STEPS.lock().unwrap() = vec![Step { name: "Render core pipelines (xuma-render cache)", ..Default::default() }];
+    #[cfg(windows)]
+    let ui = std::thread::Builder::new().name("precompile-ui".into()).spawn(ui::window)?;
+    let r = warm_child(0, true);
+    #[cfg(windows)]
+    {
+        CLOSED.store(true, Relaxed);
+        let _ = ui.join();
+    }
+    let summary = r?;
+    println!("xuma-warm      {summary}");
+    println!("xuma-warm      done in {:.1} s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Runs `boxon xuma-warm` as a child (`XUMA_WARM_CHILD=1`), its progress on step `ui`; `force`
+/// warms even when the marker says the cache is current.
+fn warm_child(ui: usize, force: bool) -> Result<String> {
+    use std::io::BufRead;
+    if !force && vkback_bridge::xuma_warm_current() {
+        set(ui, |s| {
+            s.done = 1;
+            s.total = 1;
+            s.finished = true;
+            s.note = "already in the cache".into();
+        });
+        return Ok("render core pipelines already in the cache".into());
+    }
+    set(ui, |s| s.note = "opening the Vulkan device".into());
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .arg("xuma-warm")
+        .env("XUMA_WARM_CHILD", "1")
+        .env("XUMA_WARM_PROGRESS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let err_reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut b);
+        b
+    });
+    let mut summary = String::new();
+    for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if let ["progress", _, done, total] = w[..] {
+            let (done, total) = (done.parse().unwrap_or(0), total.parse().unwrap_or(0));
+            set(ui, |s| {
+                s.done = done;
+                s.total = total;
+                s.note = "compiling into the render core's pipeline cache".into();
+            });
+        } else if line.starts_with("xuma-warm: done") || line.starts_with("xuma-warm: cache part") {
+            if !summary.is_empty() {
+                summary.push_str("\n");
+            }
+            summary.push_str(&line);
+        }
+    }
+    let status = child.wait()?;
+    let err = err_reader.join().unwrap_or_default();
+    if !status.success() {
+        bail!("xuma-warm failed: {}", String::from_utf8_lossy(&err).lines().filter(|l| !l.contains("umem: window")).last().unwrap_or(""));
+    }
+    set(ui, |s| {
+        s.done = s.total.max(1);
+        s.total = s.total.max(1);
+        s.finished = true;
+        s.note = "all compiled".into();
+    });
+    Ok(summary)
+}
+
 /// Runs the four steps with the loading screen up. Returns once everything is compiled.
 pub fn run(title_dir: &Path) -> Result<()> {
     if std::env::var_os("BOXON_PRECOMPILE").is_some_and(|v| v == "0") {
@@ -83,7 +168,7 @@ pub fn run(title_dir: &Path) -> Result<()> {
         Step { name: "Extracting the game's shaders", ..Default::default() },
         Step { name: "Title interface (console code → DXIL)", ..Default::default() },
         Step { name: "Host shaders (DXIL → SPIR-V)", ..Default::default() },
-        Step { name: "Pipelines (driver compile)", ..Default::default() },
+        Step { name: if xuma_render() { "Render core pipelines (xuma-render cache)" } else { "Pipelines (driver compile)" }, ..Default::default() },
     ];
     #[cfg(windows)]
     let ui = std::thread::Builder::new().name("precompile-ui".into()).spawn(ui::window)?;
@@ -247,6 +332,11 @@ precompile     ");
         s.finished = true;
         s.note = "all translated".into();
     });
+    if xuma_render() {
+        let summary = warm_child(3, false)?;
+        println!("precompile     {summary}");
+        return Ok(());
+    }
     set(3, |s| s.note = "opening the Vulkan device".into());
     let bake = store_step(&["bake-pipelines"], &[(3, 3, "compiling into the VkPipelineCache")])?;
     println!("precompile     {bake}");
