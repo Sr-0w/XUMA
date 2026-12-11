@@ -133,56 +133,152 @@ Limits, declared:
 
 ## Open items
 
-1. **The in-flight book is not fed by the render core.** `umem::inflight::note` and `seal` are
-   called by the old renderer only; the render core calls `retire` alone. The title side's check
-   that the title does not change pages its unfinished GPU work names (`xuma_gpu_vk` lib.rs,
-   `gpu_work_check`, C0) therefore sees nothing under `XUMA_RENDER=1`. The front (`front.rs`,
-   where a list's accesses to title memory are set up) must note them and `submit` must seal with
-   its serial; or the check is dropped with the old renderer, said in CONTRACTS.md. The main
-   agent's files.
-2. **Hold logic as a pure scheduler.** `execute` / `runnable` / `release` decide queue order from
-   value waits, fence waits, signals and presents, inside `Renderer`. Separated behind a small
-   executor trait (read a value, submit parts, signal, present), it can be checked exhaustively
-   against a model of the console's queue semantics (every interleaving of two or three queues
-   on a small stream). Not done: it rewrites a file the main agent changes daily.
-3. **Legacy in umem, candidates to delete with the old renderer.** No use in the render core,
+1. **Legacy in umem, candidates to delete with the old renderer.** No use in the render core,
    the bridge or the title side (by search): `cardcopy.rs`, `replica.rs`, `mattrack.rs`
    (about 2,400 lines with `inplace.rs`), `derived::apply_pending` (the queue-ordered-copy
-   adapter) and the kinds `WriteBack`, `BufferView`, `ExactHome`, `CardCopy`, `Replica`. Used by
-   the title side too, so to be judged with it: `pagesync.rs` (the guards' synchronisation
-   marks) with the registry's `sync_written` / `over_pages_at_position`, and `inplace.rs`.
-   `texpath.rs` stays (the render core reports to it). Nothing was deleted here: vkback still
-   compiles against all of it.
-4. **D1** has no test (it needs 2^21 live pages).
-5. **GPU tests not run** after these changes: `umem/tests/contracts.rs`, `contracts_ext.rs`,
-   `publication.rs`, `sparse_mode.rs`, `gpu.rs`, `budget.rs`; vkback's `memory_contracts.rs`; the
-   runtime's `xmem_pool.rs`. None of their paths changed except through the ledger's refusals
-   (D4, D6) and the registry's write matching (D9).
-6. **Boxon names.** `xmem.rs` was changed in `crates/boxon-hle` (one call site). The crate's
-   rename to XUMA is not done here: it touches every crate of the runtime workspace and the two
-   other agents' branches; to do in one commit on main when both branches are in.
+   adapter: transitions of a queue-ordered copy carry the copy's event now, pass 2) and the kinds
+   `WriteBack`, `BufferView`, `ExactHome`, `CardCopy`, `Replica`. Used by the title side too, so
+   to be judged with it: `pagesync.rs` with the registry's `sync_written` /
+   `over_pages_at_position`, and `inplace.rs`. `texpath.rs` stays. Nothing was deleted: vkback
+   still compiles against all of it.
+2. **D1** has no test (it needs 2^21 live pages).
+3. **Boxon names.** `xmem.rs` (`crates/boxon-hle`) and `maporder.rs` (`crates/xuma-gpu-vk`) were
+   changed by one call site each. The rename of `boxon-hle` to XUMA is not done here: it touches
+   every crate of the runtime workspace and both other branches; to do in one commit on main.
+4. **The C0 checks in a run.** Both halves are rule-32 errors a run will list if the title breaks
+   its rule or if a class of access is noted that the title does not treat as a use (the
+   inventory of the first non-STRICT run decides: `pages_changed_under_sent_work` in the
+   renderer's report, and the two `C0:` kinds). Not run here: no game run is mine.
+5. **The renderer loop itself** (events in, `Renderer` out) has no CPU-only harness: the
+   scheduler is model-checked, the host's four functions (`renderer/hold.rs`, 60 lines) are not.
 
 ## What the main agent integrates
 
-Commits of `xuma/memory-conformance`, in order (rebased on main at 454aeb6):
-1. `umem: conformance suite, the page ledger against a model; five ledger defects fixed`
-   (umem `ledger.rs`, xmem's `view_insert`, the suite).
-2. `umem: the derived registry against a model; four defects fixed, writes by physical page, a
-   batch front` (umem `derived.rs`, `regbatch.rs`).
-3. `umem: a settled batch returns each copy's range with its registration`.
-4. `xuma-render: copies registered and guarded by the batch, over holes` (`renderer/copies.rs`,
-   `renderer.rs`). **To measure in the next run:** `register_us` in the renderer's report at a
-   scene load (it was the per-texture guard call and registry locks), and that the rule-32 kind
-   `derived: an object registered over title pages nobody knows` is gone for texture copies.
-5. `xuma-render: label writes answer waits only while in flight; held queues polled between
-   events` (`renderer/hold.rs`, `renderer.rs`, `vkback-bridge/src/lib.rs`).
-6. `umem: conformance of the budget, the in-flight book and the process's books under threads`.
+Pass 1 is in main (ae2dd64). Pass 2, commits of `xuma/memory-conformance` on top of it, in order:
+1. `umem: the in-flight book checks work recorded after the title changed its pages` (umem
+   `ledger.rs`, `inflight.rs`, the suite). Stands alone.
+2. `umem: queue-ordered changes carry their own event` (umem `ledger.rs`, `derived.rs`,
+   `crates/xuma-gpu-vk/src/maporder.rs`, the suite). Stands alone.
+3. `xuma-render: the queues' scheduler, pure and checked against a model of the console's queue
+   semantics` (`render/src/sched.rs`, `sched_tests.rs`, `lib.rs`). New files only.
+4. `xuma-render: the renderer on the scheduler; the in-flight book fed` (`renderer/hold.rs`,
+   `renderer.rs`, `renderer/diag.rs`, `parallel.rs`, `rt.rs`, `bin/xr-rt-probe.rs`,
+   `vkback-bridge/src/lib.rs`). Needs 1 and 3.
+5. The docs (this file, CONTRACTS.md C0).
 
-1, 2, 3 and 6 touch umem and the suite only and can go first. 4 and 5 are the call-site changes
-in the render core; each stands alone on top of 1-3. No coordination with the shader branch is
-needed (nothing in `vkshader` or the translator's conventions changed).
+To look at in the next run: the rule-32 kinds `C0: the title changed pages its sent GPU work
+names, before the work was recorded` and `C0: the title changes pages its unfinished GPU work
+names` (expected: none, if the title keeps the console's rule; any hit is a finding to read, not
+to silence), the report's wait counters (`in flight` replaces `earlier GPU`), and that streamed
+textures mapped by queue-ordered copies are filled again right after the copy's event (item 2).
+No coordination with the shader branch.
 
-Call-site contract of the batch, for any later owner: `add` when the copy is made; `settle`
-before the fills of the copies added are recorded, and again after re-adding copies whose
-registration ended while they stay in use (no window without a registration); `cancel` at a
-copy's end, and if it answers false, `unregister` + `release_guard`.
+## Pass 2 (2026-12-12): the in-flight book, the scheduler, the GPU tests
+
+### The in-flight page book under the render core (C0)
+
+**Is the check a contract worth keeping?** Yes, rebuilt. Evidence, from the code:
+* XUMA is safe when the title keeps the console's rule (it waits for its fences before it takes
+  away pages its sent work names): fences are answered only when the GPU completed the work
+  before them (`on_signal` at the last submission's serial, the bridge's watcher).
+* XUMA is **not** safe when the title breaks it, in one window: umem keeps pages bound for work
+  recorded or submitted (`reader_reserve`, `binds.rs`), not for work it has not seen. Work sent
+  and not recorded yet (the renderer behind the title; a queue held behind a wait, recorded many
+  Executes later) reads the window after the unbind.
+* The old book (`note` at record time, `over` asked at the title's call) saw only the safe half:
+  work already recorded. The unsafe half was invisible by construction, and under the render
+  core nothing was noted at all.
+
+So the contract stays as a check, in two halves, both on the ledger's facts (CONTRACTS.md C0):
+*changed after recording* (the title's call asks `inflight::over`), and *changed before recording*
+(each note carries the position its work was sent at; at the seal the ledger's per-address history,
+`Ledger::changed_after`, says which noted pages the title took away or replaced since).
+
+What feeds it in the render core:
+| Access | Where | Position |
+|---|---|---|
+| a list's buffers (vertex, index, indirect arguments and counts), labels, copies between title addresses, timestamps and resolves | `Tables::locate` (the one place the front resolves a title address): `note_here` | the list's Execute, set per list on the recording thread (`parallel.rs`: `inflight::recording(sent)`) |
+| RT build inputs (vertices, indices, transforms, boxes, instances) | `rt.rs` `plan_build`: `note_at`, by the bytes each job reads for certain | the part's Execute (`plan_rt(.., sent)`) |
+| held parts | the same, when they are recorded | the Execute that sent them (`sched::Run::sent`) |
+| the seal | `Renderer::submit`, after `vkQueueSubmit`, with the submission's timeline value | |
+| completion | the renderer's `retire`, and the bridge's fence watcher **before** it answers a fence | |
+
+Not noted, on purpose: texture fills (the renderer's own reads for its copies: not work the title
+sent; the derived registry follows their pages, C8) and the Present's submission (it reads no
+title memory). Not seen: addresses a shader computes from data.
+
+Defects found on the way:
+| # | Defect | Root cause | Test | Fix |
+|---|---|---|---|---|
+| D15 | The title's fence could be answered while the book still held the work behind it: a title that frees right after its fence met `C0: the title changes pages its unfinished GPU work names` for nothing | the book was retired by the renderer at its next submission; the fence is answered by the watcher thread as soon as the timeline moved | by reading (two threads of the bridge) | the watcher retires the book before it answers a fence |
+| D16 | The changes of a queue-ordered page-mapping copy were stamped with the events sent when the remapper applied them, not with the copy's own event: the copies over the destination were invalidated (and filled again) only when the renderer reached that later position, and the work that follows the copy read as sent before the change | the ledger stamps with the stream position at the call; the remapper runs long after the title sent the copy | `derived_generated_runs_match_the_model` (queue-ordered steps), the ledger's history check | `ledger::stamped_at(seq, ..)` around the remapper's application (`xuma-gpu-vk` `maporder.rs`); the registry applies a change stamped below earlier ones as soon as its position is reached, unless an earlier change of its address or page still waits |
+
+Conformance: `sync_tests.rs` `work_recorded_after_the_title_changed_its_pages_is_told_at_the_seal`
+(a generated title and work recorded at once, some events behind, or 200-600 steps later as a held
+queue's is: the pages told are exactly those the title took away or replaced since the work was
+sent); `ledger_tests.rs` checks `changed_after` for every address at five positions after every
+generated call, queue-ordered stamps included.
+
+Cost: the ledger keeps three changes per address that ever changed (56 bytes); a note is one hash
+insert per page on the recording thread (as the old renderer's); a seal is one round of the
+ledger's lock per submission and one lookup per page noted.
+
+### The scheduler (`render/src/sched.rs`)
+
+The hold logic is a pure module now: `Sched<W, P>` (queues, fences, label writes in flight, the
+census), generic over the list type (`Work`: its label writes and value waits) and the host
+(`Host`: read title memory, the GPU's progress, submit runs, answer a Signal, Present, say a queue
+was given up). `renderer/hold.rs` is the renderer as that host (172 lines: the list adapters and
+the six host functions).
+
+Checked against a model of the console's queue semantics (`render/src/sched_tests.rs`):
+* **exhaustively**: every stream of two queues with up to two events each (11 kinds of event:
+  lists with value waits before and after label writes, a wait behind a write that does not meet
+  it, two lists, an empty list, a Signal, two fence waits, a Present), in every interleaving, with
+  one event of the title's CPU, the GPU or the owner (a store of three values, a CPU fence signal,
+  a completion, a poll) at every place: more than 300,000 streams; every stream of three queues
+  with one event each, every order, two such events: more than 1,000,000 streams;
+* **generated**: 2,000 longer streams over three queues and two addresses, with a limit of 6
+  Executes so that queues are given up.
+
+The model follows what the title sent and the serial order the scheduler chose, and checks at
+every step: each queue's calls, Signals and Presents run once, in the order sent, with the
+position they were sent at; a value wait that runs holds for the value its address has at that
+point of the serial order (label writes submitted before it, over title memory); a fence wait
+passed was reached; **whenever the scheduler stops, no queue is held on a wait that is met**
+(deadlock freedom under the console's rules: what the console could run is not held, so a stream
+the console finishes is finished); a queue is given up only when its first wait stayed unmet past
+the limit.
+
+Defects of the hold logic the model found (all in the code it replaces):
+| # | Defect | Test | Fix |
+|---|---|---|---|
+| D17 | A value wait behind a label write of the same submission, or of a submission in flight, that does **not** meet it was looked up in title memory, which may hold an older value that does: the list ran before its producer | `a_wait_behind_a_write_that_does_not_meet_it_holds`, the exhaustive runs | the wait reads the value of its place in the serial order: such a write holds the queue |
+| D18 | A queue was given up `HOLD_LIMIT` Executes after it first held something, even when it moved from wait to wait all along: a queue never empty for 4096 Executes had its waits taken as met | `a_queue_that_keeps_moving_is_not_given_up` | the limit counts from the queue's last move |
+| D19 | A queue past the limit was given up before its wait was looked at: a wait answered just then ran as given up, and every later wait of the queue with it | the generated runs (`given up after 0 Executes`) | only a queue that cannot move is given up |
+| D20 | A list without calls held behind a wait never left the queue (nothing to submit read as "cannot move") | the exhaustive runs (the empty list of the alphabet) | parts without a call left go |
+| D21 | A Signal, a fence Wait or a Present arriving on a held queue did not look at the held work again: a wait met meanwhile (a store of the title's CPU) stayed held until another event | the exhaustive runs (`queue is held though its next item could run`) | every event ends with a release |
+
+### GPU tests rerun (agent windows, the GPU lock held)
+
+| Suite | Before pass 2's changes | After them |
+|---|---|---|
+| umem `contracts` / `contracts_ext` / `publication` / `sparse_mode` / `gpu` / `budget` | 4 / 7 (2 ignored) / 2 / 17 (1 ignored) / 12 / 2 passed | the same, all passed |
+| umem `cardcopy` / `replica` / `mattrack` | 6 / 3 / 6 passed | not rerun |
+| vkback `memory_contracts` | 46 passed, 1 ignored (T13's model) | 46 passed, 1 ignored |
+| boxon-hle `xmem_pool` | 6 passed | 6 passed |
+| vkback `policy`; xuma-render lib (the scheduler's checks among them) | | 7 passed; 57 passed |
+
+### Coordination (pass 2): files of other owners touched
+
+* `render/src/sched.rs`, `render/src/sched_tests.rs` (new), `render/src/lib.rs` (one line).
+* `render/src/renderer/hold.rs` (rewritten on the scheduler), `render/src/renderer.rs`
+  (the `waits` / `held` / `fences` fields become `sched`; the Signal, Wait, Present, FenceSignal
+  and Written arms call it; `submit_parts(parts, sent)`; the label loop after `submit` is the
+  scheduler's; `Tables::locate` notes; `submit` seals; one counter in `ignored`),
+  `render/src/renderer/diag.rs` (the report's wait counters), `render/src/parallel.rs`
+  (`ListJob::sent`), `render/src/rt.rs` (`plan_build(.., sent, ..)` notes its inputs),
+  `render/src/bin/xr-rt-probe.rs` (the new argument).
+* `vkback-bridge/src/lib.rs`: the watcher retires the in-flight book before a fence.
+* `crates/xuma-gpu-vk/src/maporder.rs`: `stamped_at` around the remapper's application.
+Not touched: `renderer/census.rs`, `renderer/placed.rs`, `images.rs`, `fill.rs`.

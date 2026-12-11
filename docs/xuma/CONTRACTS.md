@@ -49,6 +49,37 @@ lands.
   publication step, `umem::observe_publications`; it fails on the order before),
   `the_kept_parts_of_a_split_view_never_leave_the_books`; umem `publication.rs`.
 
+* **Unfinished GPU work and the title's page changes (2026-12-12,
+  [memory-conformance.md](memory-conformance.md)).** On the console the GPU translates when it
+  executes: the title must not take away or replace a page that work it sent, and that has not
+  completed, names; it waits for its fences first. XUMA answers the title's fences only when the
+  GPU completed the work before them, so a title that keeps its rule is safe here as there. A
+  title that breaks it is **not** made safe: umem keeps pages bound for work recorded or
+  submitted (the reader's timeline, `binds.rs`), never for work the renderer has not recorded yet
+  (it is behind the title, or the queue is held behind a wait). The contract is therefore kept as
+  a **check, in two halves, on the ledger's facts**:
+  * *changed after recording*: at the title's hide, release or decommit (xmem
+    `gpu_work_check`), `umem::inflight::over` says whether recorded or submitted work names the
+    pages: `C0: the title changes pages its unfinished GPU work names`. The book follows the
+    timeline before a fence is answered (the fence watcher retires it), so a title that waited
+    for its fence never meets it;
+  * *changed before recording*: every access to title memory the renderer sets up for a list
+    (its buffers, labels, copies, timestamps, RT build inputs) is noted with the position of the
+    stream its Execute was sent at (`note_here` / `note_at`); at the submission's seal, the
+    ledger (`Ledger::changed_after`: the last changes of each address with their positions) says
+    which of those pages the title took away or replaced since: `C0: the title changed pages its
+    sent GPU work names, before the work was recorded`. A page that shows what it showed then,
+    one that appeared under the work, one hidden and shown again are no error.
+
+  Not noted: the renderer's own reads of title memory for its copies (texture fills): they are
+  not work the title sent; their pages are followed by the derived registry (C8), which fills a
+  copy again when its memory changes. Not seen: addresses a shader computes from data.
+  **Owner**: umem (`inflight.rs`, `ledger.rs`); the render core feeds it (`Tables::locate`,
+  `parallel.rs`, `rt.rs`, `submit`). **Check**: umem conformance
+  `work_recorded_after_the_title_changed_its_pages_is_told_at_the_seal` (work recorded at once,
+  behind, or held), `inflight_pages_follow_recorded_submitted_completed`; the ledger's history
+  against its model at every step of the ledger's generated runs.
+
 ## C1. Physical identity of title memory
 * **Contract**: every title page has exactly one physical identity (a umem pool page); every view
   of it (CPU address, GPU window address, image bound in place, descriptor, derived structure)
