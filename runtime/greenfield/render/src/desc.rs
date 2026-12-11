@@ -1,0 +1,182 @@
+//! The title's view descriptions as the stream carries them: the words of a
+//! `D3D12_SHADER_RESOURCE_VIEW_DESC` / `D3D12_UNORDERED_ACCESS_VIEW_DESC` (ten dwords), and DXGI
+//! formats. Laid out by the API the title builds against (an Xbox contract), decoded here.
+//!
+//! SRV: `Format`, `ViewDimension`, `Shader4ComponentMapping`, then the union at dword 4 (it holds
+//! 64-bit fields, so it is 8-byte aligned). UAV: `Format`, `ViewDimension`, the union at dword 2.
+//! Buffer SRV union: `FirstElement` (u64), `NumElements`, `StructureByteStride`, `Flags`.
+//! Buffer UAV union: `FirstElement` (u64), `NumElements`, `StructureByteStride`,
+//! `CounterOffsetInBytes` (u64), `Flags`.
+
+use ash::vk;
+
+/// `D3D12_SRV_DIMENSION_BUFFER` / `D3D12_UAV_DIMENSION_BUFFER`.
+pub const DIM_BUFFER: u32 = 1;
+/// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`.
+pub const DIM_STRUCTURE: u32 = 11;
+/// `D3D12_BUFFER_SRV_FLAG_RAW` / `D3D12_BUFFER_UAV_FLAG_RAW`.
+const FLAG_RAW: u32 = 1;
+const SRV_UNION: usize = 4;
+const UAV_UNION: usize = 2;
+
+/// A buffer view's elements: first, count, structure stride, raw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferRange {
+    pub first: u64,
+    pub count: u64,
+    pub stride: u32,
+    pub raw: bool,
+}
+
+/// The buffer part of a view description (`srv`: an SRV's layout, else a UAV's).
+pub fn buffer(srv: bool, d: &[u32; 10]) -> BufferRange {
+    let (o, flags) = if srv { (SRV_UNION, SRV_UNION + 4) } else { (UAV_UNION, UAV_UNION + 6) };
+    BufferRange { first: u64::from(d[o]) | u64::from(d[o + 1]) << 32, count: u64::from(d[o + 2]), stride: d[o + 3], raw: d[flags] & FLAG_RAW != 0 }
+}
+
+/// A ray-tracing structure view's location (its structure's address).
+pub fn structure(d: &[u32; 10]) -> u64 {
+    u64::from(d[SRV_UNION]) | u64::from(d[SRV_UNION + 1]) << 32
+}
+
+/// `R32_TYPELESS`: read raw, whatever the flag says.
+pub const DXGI_R32_TYPELESS: u32 = 39;
+
+/// The stride-table flags of an integer format (the translator's `VIEW_INTEGER`, `VIEW_SIGNED`).
+pub fn integer_bits(format: u32) -> u32 {
+    use vkshader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match buffer_format(format) {
+        Some(f) if f.signed => VIEW_INTEGER | VIEW_SIGNED,
+        Some(f) if f.integer => VIEW_INTEGER,
+        _ => 0,
+    }
+}
+
+/// A DXGI format a buffer view can be typed with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferFormat {
+    pub vk: vk::Format,
+    pub bytes: u32,
+    pub integer: bool,
+    pub signed: bool,
+}
+
+/// The texel form of a typed buffer view of DXGI format `f` (typeless formats read as unsigned
+/// integers). `None` for formats no texel buffer takes.
+pub fn buffer_format(f: u32) -> Option<BufferFormat> {
+    use vk::Format as F;
+    let (vk, bytes, integer, signed) = match f {
+        1 | 3 => (F::R32G32B32A32_UINT, 16, true, false),
+        2 => (F::R32G32B32A32_SFLOAT, 16, false, false),
+        4 => (F::R32G32B32A32_SINT, 16, true, true),
+        5 | 7 => (F::R32G32B32_UINT, 12, true, false),
+        6 => (F::R32G32B32_SFLOAT, 12, false, false),
+        8 => (F::R32G32B32_SINT, 12, true, true),
+        9 | 12 => (F::R16G16B16A16_UINT, 8, true, false),
+        10 => (F::R16G16B16A16_SFLOAT, 8, false, false),
+        11 => (F::R16G16B16A16_UNORM, 8, false, false),
+        13 => (F::R16G16B16A16_SNORM, 8, false, false),
+        14 => (F::R16G16B16A16_SINT, 8, true, true),
+        15 | 17 => (F::R32G32_UINT, 8, true, false),
+        16 => (F::R32G32_SFLOAT, 8, false, false),
+        18 => (F::R32G32_SINT, 8, true, true),
+        23 | 25 => (F::A2B10G10R10_UINT_PACK32, 4, true, false),
+        24 => (F::A2B10G10R10_UNORM_PACK32, 4, false, false),
+        26 => (F::B10G11R11_UFLOAT_PACK32, 4, false, false),
+        27 | 30 => (F::R8G8B8A8_UINT, 4, true, false),
+        28 | 29 => (F::R8G8B8A8_UNORM, 4, false, false),
+        31 => (F::R8G8B8A8_SNORM, 4, false, false),
+        32 => (F::R8G8B8A8_SINT, 4, true, true),
+        33 | 36 => (F::R16G16_UINT, 4, true, false),
+        34 => (F::R16G16_SFLOAT, 4, false, false),
+        35 => (F::R16G16_UNORM, 4, false, false),
+        37 => (F::R16G16_SNORM, 4, false, false),
+        38 => (F::R16G16_SINT, 4, true, true),
+        39 | 42 => (F::R32_UINT, 4, true, false),
+        40 | 41 => (F::R32_SFLOAT, 4, false, false),
+        43 => (F::R32_SINT, 4, true, true),
+        48 | 50 => (F::R8G8_UINT, 2, true, false),
+        49 => (F::R8G8_UNORM, 2, false, false),
+        51 => (F::R8G8_SNORM, 2, false, false),
+        52 => (F::R8G8_SINT, 2, true, true),
+        53 | 57 => (F::R16_UINT, 2, true, false),
+        54 => (F::R16_SFLOAT, 2, false, false),
+        55 | 56 => (F::R16_UNORM, 2, false, false),
+        58 => (F::R16_SNORM, 2, false, false),
+        59 => (F::R16_SINT, 2, true, true),
+        60 | 62 => (F::R8_UINT, 1, true, false),
+        61 => (F::R8_UNORM, 1, false, false),
+        63 => (F::R8_SNORM, 1, false, false),
+        64 => (F::R8_SINT, 1, true, true),
+        87 | 88 | 91 => (F::B8G8R8A8_UNORM, 4, false, false),
+        _ => return None,
+    };
+    Some(BufferFormat { vk, bytes, integer, signed })
+}
+
+/// How a buffer view is read: by raw dwords, as structures of `stride` bytes, or typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Raw,
+    Structured(u32),
+    Typed(BufferFormat),
+}
+
+impl Access {
+    /// The access of a buffer view of format `format` and range `r`; `None` for a typed view of a
+    /// format no texel buffer takes.
+    pub fn of(format: u32, r: &BufferRange) -> Option<Access> {
+        if r.raw || format == DXGI_R32_TYPELESS {
+            Some(Access::Raw)
+        } else if format == 0 && r.stride != 0 {
+            Some(Access::Structured(r.stride))
+        } else {
+            buffer_format(format).map(Access::Typed)
+        }
+    }
+
+    /// Bytes per element.
+    pub fn element(&self) -> u64 {
+        match *self {
+            Access::Raw => 4,
+            Access::Structured(s) => u64::from(s),
+            Access::Typed(f) => u64::from(f.bytes),
+        }
+    }
+
+    /// The stride table's word: 1 for raw, the stride for structured, bytes and integer flags
+    /// for typed (the translator's `SLOT_STRIDES` dword).
+    pub fn stride_word(&self, format: u32) -> u32 {
+        match *self {
+            Access::Raw => 1,
+            Access::Structured(s) => s,
+            Access::Typed(f) => f.bytes | integer_bits(format),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srv_and_uav_buffer_unions_sit_where_the_api_puts_them() {
+        // SRV: format, dimension, mapping, padding, then first (u64), count, stride, flags.
+        let srv = [0, DIM_BUFFER, 0x1688, 0, 10, 0, 100, 16, 0, 0];
+        assert_eq!(buffer(true, &srv), BufferRange { first: 10, count: 100, stride: 16, raw: false });
+        // UAV: format, dimension, then first (u64), count, stride, counter offset (u64), flags.
+        let uav = [39, DIM_BUFFER, 4, 0, 64, 0, 0, 0, FLAG_RAW, 0];
+        assert_eq!(buffer(false, &uav), BufferRange { first: 4, count: 64, stride: 0, raw: true });
+    }
+
+    #[test]
+    fn access_and_stride_words() {
+        let r = BufferRange { first: 0, count: 1, stride: 0, raw: false };
+        assert_eq!(Access::of(DXGI_R32_TYPELESS, &r), Some(Access::Raw));
+        assert_eq!(Access::of(0, &BufferRange { stride: 48, ..r }).map(|a| a.stride_word(0)), Some(48));
+        let t = Access::of(42, &r).unwrap();
+        assert_eq!(t.element(), 4);
+        assert_eq!(t.stride_word(42), 4 | vkshader::emit::VIEW_INTEGER);
+        assert_eq!(Access::of(9999, &r), None);
+    }
+}

@@ -77,6 +77,33 @@ fn main() {
     };
     check("a CBV has no title address in the tables", stride == 0 && addr == 0);
 
+    // The chain the stream drives: a view-table entry naming a buffer resource, through the view
+    // cache and the entry writer, lands as the heap descriptor of the resource's window address.
+    {
+        use frame::views::{View, ViewTable, VIEW_TAG};
+        use xuma_render::entries::{BufferRes, EntryStats, EntryWriter, Resources};
+        use xuma_render::views::{Lookup, ViewCache};
+        let bias = g.mem.device_bias();
+        let mut res = Resources::default();
+        res.buffer_made(77, BufferRes { address: 0x40_0000, size: 1 << 16 });
+        let mut table = ViewTable::default();
+        // A raw SRV of the buffer from element 16 (64 bytes in), 256 elements.
+        let srv = [39, 1, 0x1688, 0, 16, 0, 256, 0, 1, 0];
+        table.entries.push((View::Shader { resource: 77, desc: Some(srv) }, 3));
+        let mut cache = ViewCache::new(VIEWS_AT, 1 << 16, RAW_TWIN - 1 - 4096 - 1024, 1024);
+        let mut stats = EntryStats::default();
+        let mut w = EntryWriter { gpu: &g, heap: &heap, res: &res, bias, align: 4, stats: &mut stats };
+        cache.entry_changed(0, 3, &table.entries[0].0, &mut w);
+        let got = cache.slot_of([VIEW_TAG, 0, 3], &table, 1, &mut w);
+        check("the entry's slot is VIEWS_AT", got == Lookup::Slot(VIEWS_AT));
+        let want = driver(vk::DescriptorType::STORAGE_BUFFER, 0x40_0000 + 64 + bias, 1024, ssbo_size);
+        check("the entry's descriptor views the title window at the view's bytes", at(4, VIEWS_AT, ssbo_size) == want);
+        check("one buffer made, nothing pending", stats.buffers == 1 && stats.resource_missing == 0);
+        // A stale generation reads null and writes nothing.
+        let mut w = EntryWriter { gpu: &g, heap: &heap, res: &res, bias, align: 4, stats: &mut stats };
+        check("a stale record reads null", cache.slot_of([VIEW_TAG, 0, 2], &table, 2, &mut w) == Lookup::Null);
+    }
+
     g.destroy(target);
     heap.destroy(&g);
     println!("{} failure(s)", failures);
