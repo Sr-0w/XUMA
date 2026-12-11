@@ -24,6 +24,9 @@ use vicrec::Entry;
 use crate::entries::{BufferRes, EntryStats, EntryWriter, Resources};
 use crate::fill::Fills;
 use crate::front::{Catalog, PipelineEntry, TargetInfo};
+
+mod hold;
+use hold::{Held, WaitCensus};
 use crate::gpu::Gpu;
 use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
 use crate::images::Images;
@@ -170,6 +173,11 @@ pub struct Renderer {
     /// submission, by a GPU write of an earlier one, by title memory now; not met; and the first
     /// unmet ones (queue, address, op, value, memory).
     waits: WaitCensus,
+    /// Per queue: what is held behind a wait not met yet, in order, and the Execute count when
+    /// it started holding.
+    held: Vec<(u64, std::collections::VecDeque<Held>, u64)>,
+    /// Each fence's value reached by the work placed so far (its start, Signals placed, CPU signals).
+    fences: HashMap<u64, u64>,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
     sampler_heap: Option<u64>,
@@ -302,6 +310,8 @@ impl Renderer {
             derived_of: FxMap::default(),
             refill: Vec::new(),
             waits: WaitCensus::default(),
+            held: Vec::new(),
+            fences: HashMap::new(),
             pending_by: FxMap::default(),
             sampler_heap: None,
             sampler_words: vec![[0; 3]; crate::heap::SAMPLERS as usize],
@@ -355,6 +365,9 @@ impl Renderer {
                     .collect();
                 umem::derived::wrote_all_at(&r, seq, umem::derived::Writer::TitlePage);
                 self.counts.written += r.len() as u64;
+                if !self.held.is_empty() {
+                    self.release();
+                }
             }
         }
     }
@@ -387,6 +400,9 @@ impl Renderer {
                 let d = desc.unwrap_or(&[]);
                 let (stride, n) = (frame::rd::u32_at(d, 0), frame::rd::u32_at(d, 4) as usize);
                 self.t.signatures.insert(made, crate::front::Signature::parse(stride, args.unwrap_or(&[]), n));
+            }
+            Create::Fence { initial, .. } => {
+                self.fences.insert(made, initial);
             }
             Create::Heap { .. } => {
                 if let Some(a) = first {
@@ -542,51 +558,6 @@ impl Renderer {
         }
     }
 
-    /// Classifies the value waits of an Execute ([`WaitCensus`]); remembers its label writes.
-    fn census_waits(&mut self, intake: &Intake, queue: u64, lists: &[u64]) {
-        let mut local: HashMap<u64, u64> = HashMap::new();
-        for &l in lists {
-            let Some(r) = intake.list(l) else { continue };
-            for c in &r.calls {
-                let Ok(rec) = decode::decode_call(c.entry, l, r.args(c)) else { continue };
-                match rec.call {
-                    Call::Write32 { address, value, b: 0, .. } => {
-                        local.insert(address, u64::from(value));
-                    }
-                    Call::Write64 { address, value, b: 0, .. } => {
-                        local.insert(address, value);
-                    }
-                    Call::WaitValue { address, op, value } | Call::WaitValue64 { address, op, value } => {
-                        let wide = matches!(rec.call, Call::WaitValue64 { .. });
-                        let holds = |v: u64| wait_holds(op, value, v, wide);
-                        if local.get(&address).is_some_and(|&v| holds(v)) {
-                            self.waits.local += 1;
-                        } else if self.waits.labels.get(&address).is_some_and(|&v| holds(v)) {
-                            self.waits.earlier_gpu += 1;
-                        } else {
-                            let mut raw = [0u8; 8];
-                            let n = if wide { 8 } else { 4 };
-                            if !crate::selfread::read(address, &mut raw[..n]) {
-                                self.waits.unreadable += 1;
-                            } else if holds(u64::from_le_bytes(raw)) {
-                                self.waits.memory += 1;
-                            } else {
-                                self.waits.unmet += 1;
-                                if self.waits.samples.len() < 6 {
-                                    self.waits.samples.push(format!("queue {queue:#x} {address:#x} op {op} value {value:#x} memory {:#x}", u64::from_le_bytes(raw)));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (a, v) in local {
-            self.waits.labels.insert(a, v);
-        }
-    }
-
     fn gone(&mut self, id: u64) {
         if let Some((d, range)) = self.derived_of.remove(&id) {
             umem::derived::unregister(d);
@@ -651,13 +622,34 @@ impl Renderer {
             return;
         }
         match rec.call {
+            // A queue's operations keep their place behind its held work.
             Call::Signal { fence, value } => {
-                if let Some(f) = self.on_signal.as_mut() {
-                    f(self.serial, fence, value);
+                if self.queue_held(this) {
+                    self.hold(this, Held::Signal { fence, value });
+                } else {
+                    self.signal(fence, value);
+                    self.release();
                 }
             }
-            Call::Present { resources, .. } => self.present(&resources),
-            Call::Wait { .. } | Call::FenceSignal { .. } => {}
+            Call::Present { resources, .. } => {
+                if self.queue_held(this) {
+                    self.hold(this, Held::Present { resources });
+                } else {
+                    self.present(&resources);
+                }
+            }
+            // A GPU wait for a fence: met by a Signal already placed (or the fence's start or a
+            // CPU signal), else the queue holds until it is.
+            Call::Wait { fence, value } => {
+                if self.queue_held(this) || !self.fences.get(&fence).is_some_and(|&r| r >= value) {
+                    self.hold(this, Held::Wait { fence, value });
+                }
+            }
+            Call::FenceSignal { value } => {
+                let r = self.fences.entry(this).or_insert(0);
+                *r = (*r).max(value);
+                self.release();
+            }
             // Covered elsewhere: a view's descriptor comes from its view-table event, not from the
             // call that made it; a pipeline builder names a pipeline the creation already gave.
             Call::CreateCbv { .. }
@@ -774,11 +766,11 @@ impl Renderer {
 
     /// Waits until every pipeline the Execute's lists set is made or failed: no draw or dispatch
     /// is left out because its pipeline was still being built.
-    fn wait_pipelines(&mut self, intake: &Intake, lists: &[u64]) {
+    fn wait_pipelines(&mut self, lists: &[&crate::stream::ListRec]) {
         let t0 = std::time::Instant::now();
         let mut waited = false;
         loop {
-            let pending = lists.iter().filter_map(|&l| intake.list(l)).any(|r| {
+            let pending = lists.iter().any(|r| {
                 r.calls.iter().any(|c| {
                     if c.entry != Entry::SetPipeline as u16 && c.entry != Entry::ListReset as u16 {
                         return false;
@@ -826,13 +818,18 @@ impl Renderer {
 
     /// Plans the RT builds and copies of the list at position `pos` (front thread, list order:
     /// the identity map moves as the title's calls do).
-    fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec) {
+    fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec, range: std::ops::Range<usize>) {
         let Some(rt) = self.rt.as_mut() else { return };
         let bias = self.g.mem.device_bias();
         let mut ordinal = 0u32;
         let mut noguard = |_: &[(u64, u64)]| {};
-        for c in &list.calls {
+        for (k, c) in list.calls.iter().enumerate() {
             if c.entry != Entry::HwRtBuild as u16 && c.entry != Entry::HwRtCopy as u16 {
+                continue;
+            }
+            // Ordinals count from the list's start (the builder's do); only the part's are planned.
+            if !range.contains(&k) {
+                ordinal += 1;
                 continue;
             }
             let guard: &mut dyn FnMut(&[(u64, u64)]) = match self.on_guard.as_mut() {
@@ -895,9 +892,8 @@ impl Renderer {
         Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
     }
 
-    fn execute(&mut self, intake: &Intake, queue: u64, lists: &[u64]) {
-        self.counts.executes += 1;
-        self.census_waits(intake, queue, lists);
+    /// Builds and submits `parts` (list, recording, calls) as one submission.
+    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)]) {
         self.take_made();
         let value = self.serial + 1;
         // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals
@@ -911,13 +907,12 @@ impl Renderer {
             r.round(&self.g, value, done_now);
         }
         self.t.rt.clear();
-        for (pos, &l) in lists.iter().enumerate() {
-            if let Some(r) = intake.list(l) {
-                self.prepare(r);
-                self.plan_rt(pos as u32, l, r);
-            }
+        for (pos, (l, r, range)) in parts.iter().enumerate() {
+            self.prepare(r);
+            self.plan_rt(pos as u32, *l, r, range.clone());
         }
-        self.wait_pipelines(intake, lists);
+        let recs: Vec<&crate::stream::ListRec> = parts.iter().map(|p| p.1).collect();
+        self.wait_pipelines(&recs);
         self.sync_samplers();
         // Setup: the empty top level once, the top levels forgotten pointed at it; new images to
         // GENERAL, then their fills.
@@ -973,16 +968,7 @@ impl Renderer {
             }
         }
         // The lists built and recorded on the workers (the front works too), in parallel.
-        let refs: Vec<(u64, &crate::stream::ListRec)> = lists
-            .iter()
-            .filter_map(|&l| {
-                let r = intake.list(l);
-                if r.is_none() {
-                    self.counts.lists_unknown += 1;
-                }
-                r.map(|r| (l, r))
-            })
-            .collect();
+        let refs: Vec<(u64, &crate::stream::ListRec, std::ops::Range<usize>)> = parts.to_vec();
         let n = refs.len();
         let tapes: Vec<Tape> = (0..n).map(|_| self.tapes.take()).collect();
         // SAFETY: a timeline query on a live semaphore.
@@ -1039,9 +1025,26 @@ impl Renderer {
         }
         let summary = format!(
             "{} lists, {} draws, {} dispatches, {} indirect ({} generated), {} copies, {} fills in setup, rt {} builds {} compactions ({} geometries, {} AABB, max {} primitives, max {} instances)",
-            lists.len(), ex.draws, ex.dispatches, ex.indirect, ex.generated, ex.copies, setup.ops.iter().filter(|o| matches!(o, crate::tape::Op::CopyToImage { .. } | crate::tape::Op::Dispatch { .. })).count(), rt_builds, rt_compactions, geoms, aabbs, max_prims, max_inst
+            parts.len(), ex.draws, ex.dispatches, ex.indirect, ex.generated, ex.copies, setup.ops.iter().filter(|o| matches!(o, crate::tape::Op::CopyToImage { .. } | crate::tape::Op::Dispatch { .. })).count(), rt_builds, rt_compactions, geoms, aabbs, max_prims, max_inst
         );
         self.submit(setup, cbs, value, summary);
+        // The label writes these parts carry ran before anything submitted later (one queue).
+        for (id, r, range) in parts {
+            for c in &r.calls[range.clone()] {
+                if c.entry != Entry::Write32 as u16 && c.entry != Entry::Write64 as u16 {
+                    continue;
+                }
+                match decode::decode_call(c.entry, *id, r.args(c)).map(|d| d.call) {
+                    Ok(Call::Write32 { address, value, b: 0, .. }) => {
+                        self.waits.labels.insert(address, u64::from(value));
+                    }
+                    Ok(Call::Write64 { address, value, b: 0, .. }) => {
+                        self.waits.labels.insert(address, value);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The device was lost: said once, with the GPU's own fault report and what the submissions in
@@ -1255,7 +1258,7 @@ impl Renderer {
         let total: u64 = ignored.iter().map(|x| x.1).sum();
         let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} unreadable {} unmet {} (first: {}) | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
@@ -1264,9 +1267,11 @@ impl Renderer {
             self.waits.local,
             self.waits.earlier_gpu,
             self.waits.memory,
+            self.waits.held,
             self.waits.unreadable,
-            self.waits.unmet,
-            self.waits.samples.join("; "),
+            self.waits.given_up,
+            self.waits.queues_given_up,
+            self.held.iter().map(|(_, v, _)| v.len()).sum::<usize>(),
             self.fills.xor_filled().join("; "),
             if total > 0 { ": " } else { " (every operation run)" },
             list.join(", "),
@@ -1306,7 +1311,8 @@ impl Renderer {
             ("ops_unknown_buffer", l.unknown_buffer),
             ("list_calls_pending", l.other_pending),
             ("label_stamps_pending", l.label_stamps_pending),
-            ("value_waits_not_on_gpu", l.value_waits),
+            ("value_waits_unreadable", self.waits.unreadable),
+            ("value_waits_given_up", self.waits.given_up),
             ("indirect_refused", l.indirect_refused),
             ("indirect_failed", l.indirect_failed),
             ("rt_builds_pending", l.rt_builds_pending),
@@ -1388,31 +1394,3 @@ fn is_view(v: &View) -> bool {
     !matches!(v, View::Sampler(_) | View::ConsoleSampler(_))
 }
 
-/// Value waits classified at their Execute (see [`Renderer::census_waits`]).
-#[derive(Default)]
-struct WaitCensus {
-    local: u64,
-    earlier_gpu: u64,
-    memory: u64,
-    unreadable: u64,
-    unmet: u64,
-    samples: Vec<String>,
-    /// The last value each label address was given by a GPU write of an earlier submission.
-    labels: HashMap<u64, u64>,
-}
-
-/// Whether a value wait's condition holds for `v`: comparison codes 1 never .. 7 greater or equal
-/// (D3D12 console wait compares), other codes met; 32-bit waits compare the low words.
-fn wait_holds(op: u32, value: u64, v: u64, wide: bool) -> bool {
-    let (v, r) = if wide { (v, value) } else { (v & 0xFFFF_FFFF, value & 0xFFFF_FFFF) };
-    match op {
-        1 => false,
-        2 => v < r,
-        3 => v == r,
-        4 => v <= r,
-        5 => v > r,
-        6 => v != r,
-        7 => v >= r,
-        _ => true,
-    }
-}

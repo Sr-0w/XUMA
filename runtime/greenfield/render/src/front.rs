@@ -133,7 +133,6 @@ pub struct ListStats {
     pub other_pending: u64,
     pub labels: u64,
     pub label_stamps_pending: u64,
-    pub value_waits: u64,
     pub indirect: u64,
     /// ExecuteIndirect calls refused whole (an argument type or signature the core cannot run).
     pub indirect_refused: u64,
@@ -169,7 +168,6 @@ impl ListStats {
         self.other_pending += o.other_pending;
         self.labels += o.labels;
         self.label_stamps_pending += o.label_stamps_pending;
-        self.value_waits += o.value_waits;
         self.indirect += o.indirect;
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
@@ -324,6 +322,18 @@ impl ListBuilder {
         self.stamps.clear();
         self.stats = ListStats::default();
         self.indirect_error = None;
+    }
+
+    /// Goes on into `tape` with the state the calls so far made: for a list's part after a cut
+    /// at a value wait, its earlier calls are built into a scratch tape first (state only) and
+    /// what they produced is dropped. Returns the scratch tape.
+    pub fn resume(&mut self, tape: Tape) -> Tape {
+        self.end_pass();
+        self.gpu_writes.clear();
+        self.stamps.clear();
+        self.stats = ListStats::default();
+        self.indirect_error = None;
+        std::mem::replace(&mut self.tape, tape)
     }
 
     /// One call of the list.
@@ -509,9 +519,9 @@ impl ListBuilder {
             }
             // The queries' results are made at their resolve (`resolve_queries`).
             Call::QueryMark { .. } => {}
-            // Ordered by the stream on one queue for now: counted (the GPU-side wait comes with the
-            // queues' step).
-            Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.stats.value_waits += 1,
+            // Value waits are kept before the list is built: the renderer cuts a list at a wait not
+            // met and holds the rest of its queue until it is (renderer.rs `runnable`).
+            Call::WaitValue { .. } | Call::WaitValue64 { .. } => {}
             Call::ListClose => self.end_pass(),
             // The console's extended copies are recorded beside the plain call, which carries
             // everything they run (frame decode): nothing more to do.

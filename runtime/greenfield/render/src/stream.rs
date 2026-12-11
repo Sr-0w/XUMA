@@ -34,7 +34,7 @@ pub struct Rec {
 }
 
 /// A list's recording.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct ListRec {
     pub calls: Vec<Rec>,
     pub bytes: Vec<u8>,
