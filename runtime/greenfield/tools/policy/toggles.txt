@@ -238,4 +238,5 @@ XUMA_RENDER_PRIORITY   ab     1 = the renderer's critical threads at above norma
 XUMA_SERIES            option   the run's place in a series shown on the mini HUD, "3/4" (vkback present/menu.rs)
 XUMA_RENDER            gpu    the new render core renders (greenfield/render; vkback-bridge, boxon-gpu-vk lib.rs): render-core.md
 XUMA_RENDER_PROBE      debug  1 = the new render core reads back texels of the presented image every 60 presents (greenfield/render renderer.rs)
+XUMA_RT_COMPACT        ab     0 = no RT compaction, title = the title's compacting copies only, own = ours only: device-loss A/B (greenfield/render rt.rs)
 XUMA_WARM_PROGRESS     external  1 = boxon xuma-warm prints progress lines for the loading screen (set by the precompile on its child; greenfield/render warm.rs)

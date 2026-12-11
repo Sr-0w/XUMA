@@ -339,6 +339,7 @@ pub struct Rt {
     forgotten_at: std::collections::HashSet<u64>,
     built_at: std::collections::HashSet<u64>,
     pub stats: RtStats,
+    compacting_own: bool,
     /// The first reason a build or copy was refused (the report says it).
     pub first_error: Option<String>,
     value: u64,
@@ -434,6 +435,7 @@ impl Rt {
             forgotten_at: std::collections::HashSet::new(),
             built_at: std::collections::HashSet::new(),
             stats: RtStats::default(),
+            compacting_own: false,
             first_error: None,
             value: 0,
             done: 0,
@@ -910,6 +912,11 @@ impl Rt {
     /// the copy's source and destination; `None` while the size is not known yet.
     #[allow(clippy::type_complexity)]
     fn compacted(&mut self, g: &Gpu, s: Sid) -> Result<Option<(Sid, vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>, String> {
+        // `XUMA_RT_COMPACT` (A/B): `0` none (a compacting copy names the source), `title` only
+        // the title's compacting copies, `own` only ours; default both.
+        if !compaction_allowed(self.compacting_own) {
+            return Ok(None);
+        }
         let Some(size) = self.hosts[&s].compacted else { return Ok(None) };
         let c = self.create(g, size, false, true)?;
         let (from, to) = (self.hosts[&s].accel, self.hosts[&c].accel);
@@ -917,10 +924,11 @@ impl Rt {
         Ok(Some((c, from, to)))
     }
 
-    /// The front's own maintenance for the next setup: bottom levels unchanged long enough
+    /// The front's own maintenance for the next setup (`compacting_own` set while it runs): bottom levels unchanged long enough
     /// compacted in place of themselves (every address naming one names the compacted copy).
     pub fn maintenance(&mut self, g: &Gpu) -> RtRecord {
         let mut rec = RtRecord::default();
+        self.compacting_own = true;
         for s in std::mem::take(&mut self.due) {
             if !self.hosts.contains_key(&s) || self.book.slot(s).names == 0 {
                 continue;
@@ -935,6 +943,7 @@ impl Rt {
                 Err(e) => self.refuse(|| format!("own compaction: {e}")),
             }
         }
+        self.compacting_own = false;
         rec
     }
 
@@ -1040,6 +1049,17 @@ impl Rt {
     }
 }
 
+/// Whether a compaction (ours: `own`) may be made (`XUMA_RT_COMPACT`, A/B).
+fn compaction_allowed(own: bool) -> bool {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match MODE.get_or_init(|| std::env::var("XUMA_RT_COMPACT").unwrap_or_default()).as_str() {
+        "0" => false,
+        "title" => !own,
+        "own" => own,
+        _ => true,
+    }
+}
+
 impl RtRecord {
     /// Records the call, each step behind the barrier its readers need.
     ///
@@ -1091,7 +1111,7 @@ impl RtRecord {
                 let ranges: Vec<Vec<vk::AccelerationStructureBuildRangeInfoKHR>> = builds.iter().map(|b| b.counts.iter().map(|&n| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n)).collect()).collect();
                 let range_refs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = ranges.iter().map(Vec::as_slice).collect();
                 ctx.accel.cmd_build_acceleration_structures(cb, &infos, &range_refs);
-                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ACCELERATION_STRUCTURE_COPY_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
                 // Compacted sizes of the bottom levels just built.
                 for b in builds.iter().filter(|b| b.query.is_some()) {
                     let q = b.query.unwrap();
@@ -1100,11 +1120,15 @@ impl RtRecord {
                 }
             }
             if !self.compactions.is_empty() {
-                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_COPY_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
+                // Copies of structures run in the build stage (core Vulkan: the copy stage is
+                // VK_KHR_ray_tracing_maintenance1's, not enabled; a barrier naming it synchronised
+                // nothing and two compactions raced the builds that read them: xr10-xr12's device
+                // losses, found by the validation layer in xr15).
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_WRITE_KHR | A::MEMORY_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
                 for &(src, dst) in &self.compactions {
                     ctx.accel.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(src).dst(dst).mode(vk::CopyAccelerationStructureModeKHR::COMPACT));
                 }
-                barrier(S::ACCELERATION_STRUCTURE_COPY_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
             }
             if !self.table.is_empty() {
                 barrier(S::ALL_COMMANDS, A::MEMORY_READ, S::COPY, A::TRANSFER_WRITE);

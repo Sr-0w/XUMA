@@ -330,7 +330,7 @@ impl Generated {
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
                 .dst_stage_mask(dgc::PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT | vk::PipelineStageFlags2::DRAW_INDIRECT)
-                .dst_access_mask(dgc::ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_READ)];
+                .dst_access_mask(dgc::ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | vk::AccessFlags2::INDIRECT_COMMAND_READ)];
             dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
         }
     }
