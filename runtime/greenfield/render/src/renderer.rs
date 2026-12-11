@@ -1353,9 +1353,12 @@ impl Renderer {
             ("rect_stages_missing", c.rect_stages_missing),
             ("views_unaligned_null", e.unaligned_null),
             ("views_format_null", e.format_null),
-            ("views_textures_pending", e.textures_pending),
-            ("views_samplers_pending", e.samplers_pending),
-            ("views_resource_missing", e.resource_missing),
+            // View-table entries whose view is not made now (their resource is missing or its
+            // image failed): a state. The attempts (`textures_pending`, `resource_missing` in the
+            // entry counters) also count views made later, and sampler entries are served by the
+            // sampler heap's sync (`samplers_pending` counted every one of them): as sums in
+            // this list they could never return to zero.
+            ("view_entries_waiting_now", self.views.pending_entries().count() as u64),
             ("images_refused_format", i.refused_format),
             ("images_refused_view", i.refused_view),
             ("images_min_lod_ignored", i.min_lod_ignored),

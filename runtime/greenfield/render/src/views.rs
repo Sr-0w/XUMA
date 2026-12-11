@@ -154,6 +154,10 @@ impl ViewCache {
         if w.write(slot, ViewRef::Entry(view)) {
             *self.made_mut(i) = generation;
             self.stats.entries_written += 1;
+            // No longer waiting (an earlier generation of it was).
+            if !self.pending.is_empty() {
+                self.pending.retain(|&p| p != i);
+            }
         } else {
             // Not makeable yet: null now, made when its resource appears (`retry_pending`).
             w.null(slot);
@@ -208,6 +212,10 @@ impl ViewCache {
     /// The title let entry `i` go (or moved its generation on without a view): its slot reads null.
     pub fn entry_forgotten(&mut self, i: u32, w: &mut impl DescriptorWriter) {
         let Some(slot) = self.entry_slot(i) else { return };
+        // A forgotten entry waits for nothing.
+        if !self.pending.is_empty() {
+            self.pending.retain(|&p| p != i);
+        }
         if *self.made_mut(i) != NONE {
             w.null(slot);
             *self.made_mut(i) = NONE;
@@ -239,6 +247,9 @@ impl ViewCache {
                 if w.write(slot, ViewRef::Entry(view)) {
                     *self.made_mut(i) = words[2];
                     self.stats.entries_written += 1;
+                    if !self.pending.is_empty() {
+                        self.pending.retain(|&p| p != i);
+                    }
                     Lookup::Slot(slot)
                 } else {
                     self.stats.not_now += 1;
@@ -379,6 +390,23 @@ mod tests {
         // The same generation again: nothing.
         c.entry_changed(3, 5, &t.entries[3].0, &mut w);
         assert_eq!(w.writes.len(), 1);
+    }
+
+    /// The entries waiting for their resource are a state: an entry made later, or forgotten,
+    /// waits no more.
+    #[test]
+    fn waiting_entries_are_those_not_made_now() {
+        let mut c = ViewCache::new(1000, 100, 2000, 10);
+        let mut w = Rec { refuse: true, ..Default::default() };
+        let v = View::Shader { resource: 7, desc: None };
+        c.entry_changed(3, 1, &v, &mut w);
+        c.entry_changed(4, 1, &v, &mut w);
+        assert_eq!(c.pending_entries().count(), 2);
+        // Entry 3's next generation is made; entry 4 is forgotten.
+        w.refuse = false;
+        c.entry_changed(3, 2, &v, &mut w);
+        c.entry_forgotten(4, &mut w);
+        assert_eq!(c.pending_entries().count(), 0);
     }
 
     #[test]
