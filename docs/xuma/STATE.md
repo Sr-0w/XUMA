@@ -1,5 +1,30 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-11 (night), `main`: where our shaders wait, measured.**
+* Per program at the boat, by console hash (our gpuprof over 269 frames against LarpCity's
+  `LARP_CARD_TIMES`): f22a76fc 3.15 ms (LarpCity < 0.12, hand-written there), 3592426e 1.71 (same),
+  6d7fe774 1.51 / 0.41, a5dcdb5a 1.48 / 0.28, 776d835d 1.33 / 0.55, 940c2635 0.83 / 0.15, df11dcd0
+  0.75 / 0.29, 34fb51b8 0.74 / 0.13; our top 30 programs 19.9 ms a frame, theirs about 2.6 ms.
+  LarpCity's heavy compute programs use as many registers as ours (RGP: 144 VGPRs, occupancy 10),
+  so register pressure is not the difference.
+* RGP instruction timing of f22a76fc (vk450, `VKB_NAME_PIPELINES=1`, `--rgp-instruction-tracing`):
+  95.7 % of its time is `s_waitcnt`; about half of it after `global_load_b128/b96/b32` (reads of
+  title memory by address, 4,000-23,000 cycles each), a quarter after the BVH node test, the rest
+  after descriptor buffer loads (10,000-33,000 cycles). VALU 3 %, SALU 2 %. The shaders wait on
+  title memory across PCIe (the pool lives in the PC's memory); LarpCity keeps the title's
+  geometry whole in VRAM (b0d219e). vk453 measures the window rebinding of card copies
+  (`UMEM_CARD_REBIND=1`, 4 GB), which also covers reads by address.
+* **Not PCIe**: the title page pool made in VRAM for a run (vk455, a measurement switch since
+  removed; the census showed 20 GB of CPU views over VRAM/WC chunks) changed no program's GPU time
+  (f22a76fc 3.16 / 3.15 ms, a5dcdb5a 1.65 / 1.48, serialised total 79.1 / 78.8 ms). The waits of
+  4,000-23,000 cycles are not the bus. Pointer: the replicas of vk427 (ordinary VRAM buffers at their
+  own address) did help a5dcdb5a (1.48 -> 1.22) and 6d7fe774 (1.35 -> 1.01), where the pool in VRAM
+  (read through the sparse title window, bound in 64 KiB pieces) did not: next, the cost of reads
+  through the sparse window itself (translation misses on scattered reads), against reads of the
+  same bytes from an ordinary buffer.
+* Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
+  runs after 0 in 20); vk451/vk452 after the revert: no crash.
+
 **2026-12-10 (night), `main`: where the frame time goes, measured against LarpCity on the same path.**
 * LarpCity 1.3.1-amd-rc.3 at the boat: 38 fps, ~4,000 draws a frame (as ours), 3.7 ms CPU a frame,
   GPU 89-92 % busy at 2.5 GHz and ~200 W, VRAM 11.2 GB. XUMA (vk434/vk435): 16.4-16.5 fps, P95
