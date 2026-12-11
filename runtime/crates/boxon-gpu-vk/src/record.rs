@@ -1179,6 +1179,8 @@ pub(crate) fn c9_check_execute(lists: &[u64]) {
             let now: [u32; 3] = std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()));
             if now != words {
                 changed += 1;
+                // What the work of this Execute reads (C9.4's reference in direct mode).
+                umem::c9exec::note(handle & !DEDUPED, now);
             }
         }
     }

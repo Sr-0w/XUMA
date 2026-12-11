@@ -84,6 +84,8 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending { batches: VecDeque::new(), 
 /// could not be read, slots a batch read with two different records, stale entries read, ns spent
 /// comparing, reads dropped for want of a completion.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Records changed since the call that held the Execute's words at completion (`Found::before_execute`).
+static BEFORE_EXECUTE: AtomicU64 = AtomicU64::new(0);
 
 /// The counters ([`COUNTS`]).
 pub fn counts() -> [u64; 8] {
@@ -98,9 +100,9 @@ pub fn report() -> Option<String> {
     }
     let c = counts();
     Some(format!(
-        "  C9.4 records read by calls ({}): kept {}, compared at their submission's completion {}, changed since the call {}, read with two records in one submission {}, page not readable {}, stale entries read {}, dropped {}; comparing {:.1} ms so far",
-        if mode == Mode::Direct { "direct: a change is a rule-32 error" } else { "slot path: evidence" },
-        c[0], c[1], c[2], c[4], c[3], c[5], c[7], c[6] as f64 / 1e6
+        "  C9.4 records read by calls ({}): kept {}, compared at their submission's completion {}, changed since the call {} (filled before the Execute, read as the console reads them: {}), read with two records in one submission {}, page not readable {}, stale entries read {}, dropped {}; comparing {:.1} ms so far",
+        if mode == Mode::Direct { "direct: a change after the Execute is a rule-32 error" } else { "slot path: evidence" },
+        c[0], c[1], c[2], BEFORE_EXECUTE.load(Relaxed), c[4], c[3], c[5], c[7], c[6] as f64 / 1e6
     ))
 }
 
@@ -188,6 +190,7 @@ fn completed_in(pending: &Mutex<Pending>, mode: Mode, serial: u64, read_page: &d
         COUNTS[2].fetch_add(found.changed.0, Relaxed);
         COUNTS[3].fetch_add(found.unreadable, Relaxed);
         COUNTS[4].fetch_add(found.twice.0, Relaxed);
+        BEFORE_EXECUTE.fetch_add(found.before_execute, Relaxed);
         if mode != Mode::Direct {
             continue;
         }
@@ -213,6 +216,8 @@ struct Found {
     /// How many, and the first: (slot, words at the call, words now).
     changed: (u64, (u64, [u32; 3], [u32; 3])),
     unreadable: u64,
+    /// Records the title filled after the call and before its Execute (not errors).
+    before_execute: u64,
     /// Slots the batch read with two different records, and the first: (slot, first, second).
     twice: (u64, (u64, [u32; 3], [u32; 3])),
 }
@@ -265,6 +270,12 @@ fn compare(reads: &mut Vec<(u64, [u32; 3])>, read_page: &dyn Fn(u64, &mut [u8]) 
         f.compared += 1;
         let now: [u32; 3] = std::array::from_fn(|k| u32::from_le_bytes(now[4 * k..4 * k + 4].try_into().unwrap()));
         if now != last {
+            // Filled after the call and before the title's Execute (umem c9exec): the work read
+            // these words, as the console's GPU does.
+            if umem::c9exec::at_execute(addr) == Some(now) {
+                f.before_execute += 1;
+                continue;
+            }
             if f.changed.0 == 0 {
                 f.changed.1 = (addr, last, now);
             }

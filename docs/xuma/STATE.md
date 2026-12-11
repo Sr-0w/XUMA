@@ -47,6 +47,15 @@
   a record the title fills after recording and before its Execute is legal (the console's GPU reads
   it at execution) and is counted as a rewrite. To settle first: the reference at the title's
   Execute, on its own thread.
+* Direct mode's C9.4 check now takes the words at the title's Execute as its reference (umem
+  `c9exec`, noted by boxon-gpu-vk `c9_check_execute` under `XUMA_C9_EVIDENCE=1`). vk464 (clean
+  machine): 740 records filled between the call and the Execute (read as the console reads them,
+  no longer errors), 2 changed after the Execute in 103 M compared, 1,285 "two records in one
+  submission" (the console's GPU also reads the last one for both calls when both writes precede
+  the Execute: the slot path is the one that differs). One device loss with every breadcrumbed
+  draw and dispatch finished: the fault is in unmarked work (prologues, copies, binds, present).
+  Note: a crashed run can leave its boxon.exe alive holding VRAM (vk463 ran with half the budget);
+  check for it before a run.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 

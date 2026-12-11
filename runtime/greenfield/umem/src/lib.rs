@@ -7,6 +7,7 @@
 
 pub mod budget;
 pub mod objnames;
+pub mod c9exec;
 pub mod freelist;
 pub mod derived;
 pub mod texpath;
