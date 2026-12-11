@@ -42,6 +42,11 @@ pub(super) enum Tol {
     Ulp(u32),
     /// As `Ulp(0)`, or two zeros of any sign, or two normal floats within this relative difference.
     Rel(f32),
+    /// As `Ulp(0)`, or two finite floats within this absolute difference.
+    Abs(f32),
+    /// As `Ulp(0)`, or two finite floats within this many steps of a 16-bit float of their size
+    /// (2^-10 of the power of two below them; 2^-24 under 2^-14, the denormal halves' step).
+    HalfSteps(u32),
     /// Not compared (a word the case leaves to the implementation).
     Free,
 }
@@ -61,6 +66,16 @@ pub(super) fn same(tol: Tol, a: u32, b: u32) -> bool {
         Tol::Bits => a == b,
         Tol::Free => true,
         Tol::Ulp(n) => a == b || is_nan(a) && is_nan(b) || n > 0 && !is_nan(a) && !is_nan(b) && (rank(a) - rank(b)).unsigned_abs() <= u64::from(n),
+        Tol::Abs(eps) => same(Tol::Ulp(0), a, b) || {
+            let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+            x.is_finite() && y.is_finite() && (x - y).abs() <= eps
+        },
+        Tol::HalfSteps(n) => same(Tol::Ulp(0), a, b) || {
+            let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+            let size = x.abs().max(y.abs());
+            let exponent = ((size.to_bits() >> 23) as i32 - 127).max(-14);
+            x.is_finite() && y.is_finite() && (x - y).abs() <= n as f32 * 2f32.powi(exponent - 10)
+        },
         Tol::Rel(eps) => {
             let (x, y) = (f32::from_bits(a), f32::from_bits(b));
             same(Tol::Ulp(0), a, b) || x == 0.0 && y == 0.0 || x.is_normal() && y.is_normal() && (x - y).abs() <= eps * x.abs().max(y.abs())
@@ -268,13 +283,13 @@ fn constants(variant: u32) -> [u32; 8] {
     [variant, 5, 0.75f32.to_bits(), (-1.5f32).to_bits(), 11, 22, 33, 44]
 }
 
-struct Tools {
-    console: Option<PathBuf>,
-    pc: Option<PathBuf>,
-    fixtures: Option<PathBuf>,
+pub(super) struct Tools {
+    pub console: Option<PathBuf>,
+    pub pc: Option<PathBuf>,
+    pub fixtures: Option<PathBuf>,
 }
 
-fn tools() -> Tools {
+pub(super) fn tools() -> Tools {
     let exists = |p: PathBuf| p.exists().then_some(p);
     Tools {
         console: crate::env_var_os("BOXON_CONSOLE_DXC").map(PathBuf::from).and_then(exists),
@@ -305,7 +320,7 @@ fn stem(family: &str, case: &Case) -> String {
 
 /// A case's container from `side`'s compiler (`console` or `pc`): the fixture, else compiled now
 /// (and stored as the fixture). `Err`: neither, or the compiler's message.
-fn container(t: &Tools, family: &str, case: &Case, side: &str) -> Result<Vec<u8>, String> {
+pub(super) fn container(t: &Tools, family: &str, case: &Case, side: &str) -> Result<Vec<u8>, String> {
     let (text, flags) = (source(case), flags(case));
     let mut h = blake3::Hasher::new();
     h.update(text.as_bytes());
@@ -375,7 +390,7 @@ fn container(t: &Tools, family: &str, case: &Case, side: &str) -> Result<Vec<u8>
 }
 
 /// The console instructions of a container (names, sorted, once each) and their count.
-fn opcodes(container: &[u8]) -> (BTreeSet<&'static str>, usize) {
+pub(super) fn opcodes(container: &[u8]) -> (BTreeSet<&'static str>, usize) {
     let mut names = BTreeSet::new();
     let mut count = 0;
     let progs = crate::Container::parse(container).ok().and_then(|c| c.part(crate::FourCC::DXIL).map(|p| crate::native_programs(p.data)));
@@ -523,9 +538,9 @@ fn our_roots(s: &HostShader, k: &[u32; 8], data: &Data, views: &[View], strides:
 pub(super) enum Verdict {
     /// Every word within the tolerance of the hardware reference.
     Equal,
-    /// Not of the hardware reference's, but within the tolerance of WARP's: the two PC
-    /// implementations differ there and ours is one of them.
-    EqualWarp,
+    /// Every word within the tolerance of the hardware reference or of WARP's; this many are
+    /// WARP's alone (the two PC implementations differ there).
+    EqualEither(usize),
     /// Words outside the tolerance: how many, and the first (`variant`, UAV, word, ours, reference).
     Mismatch(usize, String),
     /// The translator refused the program, or the backend its pipeline or dispatch.
@@ -568,13 +583,16 @@ fn describe(case: &Case, variant: u32, uav: usize, word: usize, ours: u32, their
     }
 }
 
-/// Words of `ours` outside the case's tolerance of `theirs`: how many, the first, and how many per
-/// slot (by label; "other" for the words no slot names).
-fn differences(case: &Case, variant: u32, ours: &[Vec<u32>], theirs: &[Vec<u32>], input: &[u32]) -> (usize, Option<String>, std::collections::BTreeMap<String, usize>) {
+/// Words of `ours` outside the case's tolerance of `theirs` (and, with `other`, of that second
+/// reference's too): how many, the first, and how many per slot (by label; the UAV for the words
+/// no slot names).
+fn differences(case: &Case, variant: u32, ours: &[Vec<u32>], theirs: &[Vec<u32>], other: Option<&[Vec<u32>]>, input: &[u32]) -> (usize, Option<String>, std::collections::BTreeMap<String, usize>) {
     let (mut count, mut first, mut by) = (0, None, std::collections::BTreeMap::new());
     for (uav, (o, t)) in ours.iter().zip(theirs).enumerate() {
         for (word, (&a, &b)) in o.iter().zip(t).enumerate() {
-            if !same(tol_of(case, uav, word), a, b) {
+            let tol = tol_of(case, uav, word);
+            let second = other.and_then(|x| x.get(uav)?.get(word).copied());
+            if !same(tol, a, b) && second.is_none_or(|c| !same(tol, a, c)) {
                 count += 1;
                 first.get_or_insert_with(|| describe(case, variant, uav, word, a, b, input));
                 let label = if uav == 0 { case.slots.get(word % SLOTS).map_or_else(|| format!("slot {}", word % SLOTS), |s| s.0.clone()) } else { format!("uav {uav}") };
@@ -657,7 +675,7 @@ impl Runner {
             };
             let warp_ref = self.warp.as_ref().filter(|_| !case.wave).and_then(|w| reference(w, v).map_err(|e| eprintln!("{}: WARP reference: {e}", out.name)).ok());
             if let Some(w) = &warp_ref {
-                out.refs_differ += differences(case, v, w, &hw_ref, &inputs(v)).0;
+                out.refs_differ += differences(case, v, w, &hw_ref, None, &inputs(v)).0;
             }
             out.words += hw_ref.iter().map(Vec::len).sum::<usize>();
             refs.push((v, hw_ref, warp_ref));
@@ -677,7 +695,11 @@ impl Runner {
             }
         };
         let judge = |run: &dyn Fn(u32, &Data, &[View]) -> Result<Vec<Vec<u32>>, String>| -> Verdict {
-            let (mut hw_bad, mut warp_bad, mut first, mut warp_all) = (0, 0, None, true);
+            // A word is right when it is within tolerance of the hardware reference, or of WARP's
+            // where the case has one: the two PC implementations differ in places (the hardware
+            // driver folds `0 - a` into a negation and unordered comparisons into ordered ones;
+            // WARP keeps 32-bit denormals), and the console's code agrees with one or the other.
+            let (mut hw_bad, mut bad, mut first) = (0, 0, None);
             let mut by = std::collections::BTreeMap::<String, usize>::new();
             for (v, hw_ref, warp_ref) in &refs {
                 let data = Data::new(*v);
@@ -686,25 +708,22 @@ impl Runner {
                     Ok(o) => o,
                     Err(e) => return Verdict::Refused(e),
                 };
-                let (n, f, slots) = differences(case, *v, &ours, hw_ref, &data.input);
-                hw_bad += n;
+                hw_bad += differences(case, *v, &ours, hw_ref, None, &data.input).0;
+                let (n, f, slots) = differences(case, *v, &ours, hw_ref, warp_ref.as_deref(), &data.input);
+                bad += n;
                 for (label, n) in slots {
                     *by.entry(label).or_default() += n;
                 }
                 if first.is_none() {
                     first = f;
                 }
-                match warp_ref {
-                    Some(w) => warp_bad += differences(case, *v, &ours, w, &data.input).0,
-                    None => warp_all = false,
-                }
             }
-            match (hw_bad, warp_bad) {
+            match (hw_bad, bad) {
                 (0, _) => Verdict::Equal,
-                (_, 0) if warp_all => Verdict::EqualWarp,
+                (_, 0) => Verdict::EqualEither(hw_bad),
                 _ => {
                     let by: Vec<String> = by.iter().map(|(l, n)| format!("`{l}` {n}")).collect();
-                    Verdict::Mismatch(hw_bad, format!("{}; by slot: {}", first.unwrap_or_default(), by.join(", ")))
+                    Verdict::Mismatch(bad, format!("{}; by slot: {}", first.unwrap_or_default(), by.join(", ")))
                 }
             }
         };
@@ -752,15 +771,25 @@ impl Runner {
     }
 }
 
-/// Cases known to fail, by `family/name`, with the reason (an open translation error, a limit of
-/// the test hosts): they are reported and do not fail the run; one that passes does (the entry is
-/// stale). Each is listed in docs/xuma/shader-conformance.md.
-pub(super) const KNOWN: &[(&str, &str)] = &[];
+/// Cases known to fail, by `family/name` and backend (`d3d12`, `vulkan` or `both`), with the
+/// reason (an open translation error, a limit of the test hosts): they are reported and do not
+/// fail the run; one that passes does (the entry is stale). Each is listed in
+/// docs/xuma/shader-conformance.md.
+pub(super) const KNOWN: &[(&str, &str, &str)] = &[
+    // The D3D12 host's lowering takes a structured view's record count from a raw view (bytes
+    // over the stride) and the D3D12 test host binds a structured one: 64 records read as 4.
+    // The chain a run uses (Vulkan) is right.
+    ("mem/structured and typed loads", "d3d12", "the D3D12 test host's structured views"),
+    ("mem/size of typed and structured buffers", "d3d12", "the D3D12 test host's structured views"),
+    // The console compiler's product prefix (a parallel-prefix network with lane permutes and
+    // lane writes) is not followed by the whole-wave simulation: refused, not mistranslated.
+    ("wave/prefix products", "both", "the product prefix's network is not simulated"),
+];
 
 fn report_line(o: &Outcome) -> String {
     let v = |v: &Verdict| match v {
         Verdict::Equal => "equal".to_owned(),
-        Verdict::EqualWarp => "equal-warp".to_owned(),
+        Verdict::EqualEither(n) => format!("equal ({n} words as WARP)"),
         Verdict::Mismatch(n, first) => format!("MISMATCH {n} words; {first}"),
         Verdict::Refused(e) => format!("REFUSED {}", e.replace(['\n', '\t'], " ")),
         Verdict::NotRun => "not-run".to_owned(),
@@ -812,7 +841,7 @@ fn run_family(family: &str, cases: Vec<Case>) {
         if let Some(r) = &mut report {
             let _ = writeln!(r, "{line}");
         }
-        let known = KNOWN.iter().find(|k| k.0 == full).map(|k| k.1);
+        let known = KNOWN.iter().find(|k| k.0 == full);
         if let Some(why) = &o.setup {
             if why.starts_with("no fixture") {
                 no_fixture += 1;
@@ -824,14 +853,25 @@ fn run_family(family: &str, cases: Vec<Case>) {
         }
         ran += 1;
         let bad = |v: &Verdict| matches!(v, Verdict::Mismatch(..) | Verdict::Refused(_));
-        let failed = bad(&o.d3d12) || bad(&o.vulkan);
         let cols: Vec<&str> = line.split('\t').collect();
         eprintln!("{full}: {} instructions, {} words; d3d12 {}; vulkan {}; warp {}{}", o.insts, o.words, cols[5], cols[6], cols[7].split(';').next().unwrap_or_default(), if o.refs_differ > 0 { format!("; the PC references differ in {} words", o.refs_differ) } else { String::new() });
-        match (failed, known) {
-            (true, Some(why)) => eprintln!("{full}: known ({why})"),
-            (true, None) => failures.push(format!("{full}: d3d12 {}; vulkan {}", cols[5], cols[6])),
-            (false, Some(_)) => failures.push(format!("{full}: passes, yet listed in KNOWN")),
-            (false, None) => passed += 1,
+        // What fails that no entry of KNOWN covers; and an entry nothing fails under.
+        let covered = |backend: &str| known.is_some_and(|k| k.1 == backend || k.1 == "both");
+        let unknown: Vec<String> = [("d3d12", &o.d3d12, cols[5]), ("vulkan", &o.vulkan, cols[6])].iter().filter(|(b, v, _)| bad(v) && !covered(b)).map(|(b, _, text)| format!("{b} {text}")).collect();
+        let stale = known.is_some_and(|k| match k.1 {
+            "d3d12" => !bad(&o.d3d12),
+            "vulkan" => !bad(&o.vulkan),
+            _ => !bad(&o.d3d12) && !bad(&o.vulkan),
+        });
+        if let Some(k) = known.filter(|_| !stale) {
+            eprintln!("{full}: known ({}: {})", k.1, k.2);
+        }
+        if !unknown.is_empty() {
+            failures.push(format!("{full}: {}", unknown.join("; ")));
+        } else if stale && !matches!((&o.d3d12, &o.vulkan), (Verdict::NotRun, _) | (_, Verdict::NotRun)) {
+            failures.push(format!("{full}: passes, yet listed in KNOWN"));
+        } else if known.is_none() {
+            passed += 1;
         }
     }
     eprintln!("{family}: {ran} cases run, {passed} pass, {no_fixture} without fixture, {} fail", failures.len());
@@ -849,6 +889,10 @@ fn the_tolerances_compare_as_documented() {
     assert!(!same(Tol::Ulp(4), 0x7F80_0000, 0x7FC0_0000), "an infinity is no NaN");
     assert!(same(Tol::Rel(1e-3), 1000.0f32.to_bits(), 1000.5f32.to_bits()) && !same(Tol::Rel(1e-3), 1000.0f32.to_bits(), 1002.0f32.to_bits()));
     assert!(!same(Tol::Rel(1e-3), 0, 1), "a denormal is not within a relative difference of zero");
+    assert!(same(Tol::Abs(1e-4), 0.5f32.to_bits(), 0.50005f32.to_bits()) && !same(Tol::Abs(1e-4), 0.5f32.to_bits(), 0.5002f32.to_bits()));
+    // 1 and the next half above it (1 + 2^-10); two steps are not one.
+    assert!(same(Tol::HalfSteps(1), 1.0f32.to_bits(), 1.000_976_6f32.to_bits()) && !same(Tol::HalfSteps(1), 1.0f32.to_bits(), 1.001_953_1f32.to_bits()));
+    assert!(same(Tol::HalfSteps(1), 0, 5.9604645e-8f32.to_bits()) && !same(Tol::HalfSteps(1), 0, 1.5e-7f32.to_bits()), "the denormal halves' step");
 }
 
 #[test]
@@ -870,6 +914,10 @@ fn tol(word: &str) -> Result<Tol, String> {
         w => {
             if let Some(n) = w.strip_prefix("ulp") {
                 Tol::Ulp(n.parse().map_err(|_| format!("tolerance `{w}`"))?)
+            } else if let Some(n) = w.strip_prefix("half") {
+                Tol::HalfSteps(n.parse().map_err(|_| format!("tolerance `{w}`"))?)
+            } else if let Some(e) = w.strip_prefix("abs") {
+                Tol::Abs(e.parse().map_err(|_| format!("tolerance `{w}`"))?)
             } else if let Some(e) = w.strip_prefix("rel") {
                 Tol::Rel(e.parse().map_err(|_| format!("tolerance `{w}`"))?)
             } else {
@@ -892,7 +940,7 @@ fn tol(word: &str) -> Result<Tol, String> {
 /// * `hlsl` ... `end`: the program given whole (declarations and `CS { ... }`), instead of
 ///   `pre`/`f`/`u`.
 ///
-/// Tolerances: `bits`, `ulp<n>`, `rel<eps>`, `free` ([`Tol`]).
+/// Tolerances: `bits`, `ulp<n>`, `rel<eps>`, `abs<eps>`, `half<n>`, `free` ([`Tol`]).
 pub(super) fn parse(text: &str) -> Result<Vec<Case>, String> {
     let mut cases: Vec<Case> = Vec::new();
     // Per case: the statements and the outputs of the generated form.
@@ -1026,73 +1074,8 @@ fn the_corpus_translates() {
         }
     }
     eprintln!("{done} cases translate; refused: {refused:#?}");
-    let unknown: Vec<&String> = refused.iter().filter(|r| !KNOWN.iter().any(|k| r.starts_with(&format!("{}:", k.0)))).collect();
+    let unknown: Vec<&String> = refused.iter().filter(|r| !KNOWN.iter().any(|k| k.1 == "both" && r.starts_with(&format!("{}:", k.0)))).collect();
     assert!(unknown.is_empty(), "{unknown:#?}");
-}
-
-/// A tool: the console instructions of a store of title programs (`XUMA_CENSUS_STORE`, else the
-/// local shader store, opened read-only) against those of the corpus's fixtures: per instruction
-/// name, how many the store has in how many containers, and how many cases of the corpus have it.
-/// Written as a TSV to `XUMA_CONF_CENSUS`; the summary on stderr.
-#[test]
-#[ignore = "a tool: reads the local shader store"]
-fn the_corpus_against_a_store() {
-    use std::collections::BTreeMap;
-    let dir = std::env::var_os("XUMA_CENSUS_STORE")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/boxon/shader-store")))
-        .expect("a store");
-    // name -> (instructions, containers)
-    let mut store: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
-    let mut containers = 0usize;
-    vkback::shaderdb::with_readonly(&dir.join("source.sqlite"), vkback::shaderdb::Kind::Source, |db| {
-        for (stage, hash, _) in db.containers()? {
-            let Some(bytes) = db.container(&stage, &hash)? else { continue };
-            containers += 1;
-            let mut here: BTreeMap<&'static str, usize> = BTreeMap::new();
-            let progs = crate::Container::parse(&bytes).ok().and_then(|c| c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)).map(|p| crate::native_programs(p.data)));
-            for p in progs.into_iter().flatten().flatten() {
-                for name in crate::gfx10::decode(&p.code).into_iter().flatten().filter_map(|i| i.name()) {
-                    *here.entry(name).or_default() += 1;
-                }
-            }
-            for (name, n) in here {
-                let e = store.entry(name).or_default();
-                e.0 += n;
-                e.1 += 1;
-            }
-        }
-        Ok(())
-    })
-    .expect("the store's source database");
-    let t = Tools { console: None, pc: None, fixtures: tools().fixtures };
-    let mut corpus_ops: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for (family, cases) in corpus() {
-        for case in &cases {
-            if let Ok(c) = container(&t, &family, case, "console") {
-                for name in opcodes(&c).0 {
-                    *corpus_ops.entry(name).or_default() += 1;
-                }
-            }
-        }
-    }
-    let total: usize = store.values().map(|v| v.0).sum();
-    let covered: usize = store.iter().filter(|(n, _)| corpus_ops.contains_key(*n)).map(|(_, v)| v.0).sum();
-    let names = store.keys().filter(|n| corpus_ops.contains_key(*n)).count();
-    eprintln!("{containers} containers, {} instruction names, {total} instructions; the corpus has {names} of the names, {:.2}% of the instructions; {} names of the corpus are not in the store", store.len(), 100.0 * covered as f64 / total.max(1) as f64, corpus_ops.keys().filter(|n| !store.contains_key(*n)).count());
-    let mut rows: Vec<(&str, usize, usize, usize)> = store.iter().map(|(n, v)| (*n, v.0, v.1, corpus_ops.get(n).copied().unwrap_or(0))).collect();
-    rows.extend(corpus_ops.iter().filter(|(n, _)| !store.contains_key(*n)).map(|(n, c)| (*n, 0, 0, *c)));
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    if let Some(path) = std::env::var_os("XUMA_CONF_CENSUS") {
-        let mut out = String::from("instruction\tin the store\tcontainers\tcases of the corpus\n");
-        for (n, i, c, k) in &rows {
-            out.push_str(&format!("{n}\t{i}\t{c}\t{k}\n"));
-        }
-        std::fs::write(path, out).expect("the census file");
-    }
-    for (n, i, c, _) in rows.iter().filter(|r| r.3 == 0).take(40) {
-        eprintln!("not in the corpus: {n} ({i} instructions, {c} containers)");
-    }
 }
 
 /// The corpus parses, and its names are unique (they name the fixtures).
