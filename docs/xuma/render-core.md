@@ -234,3 +234,27 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
 * **IGNORED.** The report sums every operation not run as asked (pending views, refused or failed
   ExecuteIndirect, ops without pipeline, target or buffer, list calls not handled, value waits not
   on the GPU, host words not served, fills without contents, ...). No result counts until it is 0.
+
+### 2026-12-11, hardware RT of the core (3d578f5)
+
+Written for the core, not ported from vkback's `hwrt` (lead: and complete what that one lacked):
+* **Plan on the front, record on the workers.** `Rt::plan_build` / `plan_copy` run in list order
+  in `prepare` (the identity map has one owner); a worker records the `RtRecord` at its place.
+* **Inputs in one dispatch** (`shaders/rt_inputs.comp`): a jobs table, one invocation per
+  element; indices 16/32/meshlet, every console vertex format (24-24-16 included), transforms,
+  instances resolved against the sorted bottom-level table (rows named marked in a bitmap).
+* **Fidelity for the lifted queries** (g2-ray-queries.md step 3): bottom levels with
+  `ALLOW_DATA_ACCESS` (position fetch gives the title's vertices in its order, object space),
+  geometry and primitive indices kept (empty geometries hold their place), instance words as the
+  title wrote them. The interior lighting gap (STATE vk89) is to be measured against the console
+  video once scenes reach interiors.
+* **Books** (`rt_book.rs`, unit-tested): ownership by counts (names, holds by live top levels,
+  last use); a top level keeps its snapshot until its build completed, then only the bottom
+  levels its instances named; entries released once the GPU passed their empty publication (no
+  F13); builds prepared whole before naming (a failed one names nothing).
+* **Compaction**: compacted-size queries; the title's compacting copy and our own in-place
+  compaction (unchanged for 64 rounds) by `COMPACT` copies; postbuild answers stay the console's.
+* **Memory**: chunks with free lists; empty chunks given back under VRAM pressure.
+* **Checks**: `xr-rt-probe` (ray hit with the title's indices and vertices; narrowing; a ray
+  through a compacted copy); unresolved instances are rule 32 in STRICT; refusals in IGNORED.
+* Not yet: refits (updates are built whole: correct, slower), measured against vkback's numbers.

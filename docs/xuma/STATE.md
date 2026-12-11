@@ -13,6 +13,11 @@
   Execute waits); pipeline cache in 8 parts warmed by `boxon xuma-warm` (AMD keys its cache by
   executable; ~1.43 GiB per cache); an IGNORED line in the report.
 * Rule (lead): no result is valid while IGNORED > 0. Later `boxon xuma-warm` becomes `xuma warm`.
+* Evening: xr8 (DGC, warmed cache: 1,035,826 generated ExecuteIndirect, 0 cold pipelines, video
+  right) stuck on a white fade: the title waits on hardware RT the core did not have. Built the
+  core's own RT (3d578f5: plan/record split, one-dispatch inputs, books by counts with narrowing,
+  entry recycling, real compaction, VRAM trim, STRICT checks; xr-rt-probe passes), the console
+  single dispatch, CopyMemory, Sync. xr9 runs it.
 
 ## 2026-12-11 day: render core rewrite started (`xuma-render`, render-core.md)
 
