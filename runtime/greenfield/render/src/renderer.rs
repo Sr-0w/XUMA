@@ -973,6 +973,9 @@ impl Renderer {
         self.t.rt.clear();
         for (pos, (l, r, range)) in parts.iter().enumerate() {
             self.prepare(r);
+            if self.dumper.as_ref().is_some_and(|d| d.due()) {
+                self.trace_draws(*l, r);
+            }
             self.plan_rt(pos as u32, *l, r, range.clone());
         }
         let recs: Vec<&crate::stream::ListRec> = parts.iter().map(|p| p.1).collect();

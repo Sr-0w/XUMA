@@ -55,6 +55,13 @@ pub(super) struct PlacedStats {
     pub bad_shape: u64,
 }
 
+impl Placed {
+    /// Whether the placed record `(w0, w1)` has its entry in the placed table (diagnostics).
+    pub(super) fn has_record(&self, w0: u32, w1: u32) -> bool {
+        self.entries.contains_key(&(w0, w1))
+    }
+}
+
 impl Renderer {
     /// The title named the placed record `(w0, w1)`: its texture and view made if they are not.
     pub(super) fn placed_view(&mut self, w0: u32, w1: u32) {

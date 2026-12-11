@@ -131,6 +131,76 @@ impl Renderer {
             }
     }
 
+    /// With a capture due: the descriptor trace of a list's draws. For each draw, the records of
+    /// the first 8 slots of each bound graphics table, read where the title keeps them, and what
+    /// each one names on the host: an entry (its descriptor made at that generation or not), a
+    /// view of placed memory (in the placed table or MISSING: the shader reads a null), a constant
+    /// buffer (read by address), or no record. Facts only: the slot's role in the shader is not
+    /// known here.
+    pub(super) fn trace_draws(&mut self, list_id: u64, list: &crate::stream::ListRec) {
+        use frame::views::VIEW_TAG;
+        const SLOTS: u64 = 8;
+        const MAX_LINES: usize = 400;
+        let mut tables: std::collections::BTreeMap<u32, u64> = Default::default();
+        let mut pipeline = 0u64;
+        let mut draw = 0u32;
+        let mut lines = Vec::new();
+        for c in &list.calls {
+            let Ok(rec) = decode::decode_call(c.entry, list_id, list.args(c)) else { continue };
+            match rec.call {
+                Call::GraphicsTable { slot, handle } => {
+                    tables.insert(slot, handle);
+                }
+                Call::SetPipeline(p) => pipeline = p,
+                Call::Draw { .. } | Call::DrawIndexed { .. } => {
+                    draw += 1;
+                    let mut parts = Vec::new();
+                    for (&slot, &handle) in &tables {
+                        let mut names = Vec::new();
+                        for k in 0..SLOTS {
+                            let mut b = [0u8; 12];
+                            if !crate::selfread::read(handle + 32 * k, &mut b) {
+                                names.push("unreadable".to_owned());
+                                continue;
+                            }
+                            let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                            let (tag, w0, w1) = (w(0), w(1), w(2));
+                            names.push(if tag != VIEW_TAG {
+                                if tag == 0 && w0 == 0 && w1 == 0 { "zero".to_owned() } else { format!("raw {tag:#x}") }
+                            } else {
+                                match w1 >> 30 {
+                                    0 => match self.views.entry_generation(w0) {
+                                        Some(g) if g == w1 => format!("entry {w0}"),
+                                        Some(g) => format!("entry {w0} STALE (host gen {g:#x}, record {w1:#x})"),
+                                        None => format!("entry {w0} NOT MADE"),
+                                    },
+                                    1 => "constant".to_owned(),
+                                    2 => {
+                                        if self.placed.has_record(w0, w1) {
+                                            "placed".to_owned()
+                                        } else {
+                                            format!("placed MISSING ({w0:#x} {w1:#x})")
+                                        }
+                                    }
+                                    _ => format!("record kind {}", w1 >> 30),
+                                }
+                            });
+                        }
+                        parts.push(format!("t{slot}@{handle:#x}[{}]", names.join(", ")));
+                    }
+                    if lines.len() < MAX_LINES {
+                        lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x}: {}", parts.join(" ")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(d) = self.dumper.as_mut() {
+            let room = MAX_LINES.saturating_sub(d.trace.len());
+            d.trace.extend(lines.into_iter().take(room));
+        }
+    }
+
     /// With dumps, at a dump: 48 textures copied from title memory to check.
     pub(super) fn dump_pick_textures(&mut self) {
             // 48 textures copied from title memory, spread over the registry.

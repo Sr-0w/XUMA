@@ -74,6 +74,8 @@ pub struct Dumper {
     pub frame: Vec<Shot>,
     /// Textures filled from title memory to check at the next capture.
     pub textures: Vec<Shot>,
+    /// The descriptor trace of the captured frame's draws (renderer diag.rs), written with it.
+    pub trace: Vec<String>,
     worker: Option<std::sync::mpsc::Sender<(Pending, u64)>>,
 }
 
@@ -91,7 +93,7 @@ impl Dumper {
             None => (xuma_debug::dir()?.join("captures"), f64::INFINITY),
         };
         let _ = std::fs::create_dir_all(&dir);
-        Some(Dumper { dir, every: Duration::try_from_secs_f64(every.max(0.5)).unwrap_or(Duration::MAX), last: Instant::now(), count: 0, asked: false, frame: Vec::new(), textures: Vec::new(), worker: None })
+        Some(Dumper { dir, every: Duration::try_from_secs_f64(every.max(0.5)).unwrap_or(Duration::MAX), last: Instant::now(), count: 0, asked: false, frame: Vec::new(), textures: Vec::new(), trace: Vec::new(), worker: None })
     }
 
     /// The worker that finishes captures: waits for each one's timeline value on `timeline`.
@@ -142,6 +144,9 @@ impl Dumper {
         shots.extend(present.map(|p| (p, Kind::Target { present: true })));
         shots.extend(std::mem::take(&mut self.textures).into_iter().map(|s| (s, Kind::Texture)));
         let mut index = String::new();
+        for t in std::mem::take(&mut self.trace) {
+            index.push_str(&format!("{stamp:04}-draw {t}\n"));
+        }
         let mut jobs = Vec::new();
         let mut total = 0u64;
         for (k, (s, kind)) in shots.into_iter().enumerate() {

@@ -168,6 +168,11 @@ impl ViewCache {
     }
 
     /// Whether entry `i` waits for its resource.
+    /// The generation whose descriptor entry `i`'s slot holds, if any (diagnostics).
+    pub fn entry_generation(&self, i: u32) -> Option<u32> {
+        self.entry_made.get(i as usize).copied().filter(|&g| g != NONE)
+    }
+
     pub fn is_pending(&self, i: u32) -> bool {
         self.pending.contains(&i)
     }
