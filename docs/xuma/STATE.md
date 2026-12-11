@@ -63,6 +63,12 @@
   the same place in every direct run (presents 4266-4543: umem's binds wait 10 s for the reader,
   C6 queue waits given up at presents, then the title's watchdog ends at +0x23cf683), with or
   without the skip, and no breadcrumbed draw or dispatch left unfinished.
+* The title's cached GPU memory (0x22004 chunks, 2.3 GB, GTT cached) moved to VRAM for a run
+  (vk466, measurement switch since removed): the card overflowed to write-combined GTT and the GPU
+  hung at 109 s (umem binds wait 10 s, then the title's watchdog at +0x23cf683), as direct mode does
+  (vk461 at 119 s, vk460/vk464 at presents ~4290). Every change of where or how title memory is read
+  has met this hang: the sparse binds' ordering against the reader under such changes is the next
+  thing to examine (binds.rs 715, C6 waits given up at presents).
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 
