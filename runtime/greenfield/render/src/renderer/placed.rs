@@ -58,6 +58,11 @@ pub(super) struct Placed {
     taken: std::collections::HashMap<u32, (u32, u32)>,
     next: u64,
     pub(super) stats: PlacedStats,
+    /// The first failure of each kind (for the report).
+    pub(super) first_fail: Option<String>,
+    pub(super) first_fail_texture: Option<String>,
+    pub(super) first_fail_image: Option<String>,
+    pub(super) first_fail_view: Option<String>,
 }
 
 /// Counters.
@@ -80,6 +85,12 @@ pub(super) struct PlacedStats {
     pub not_made: u64,
     pub table_full: u64,
     pub bad_shape: u64,
+    /// Why views were not made: description not parsed, no texture from it, image refused, no
+    /// arena slot or descriptor.
+    pub fail_parse: u64,
+    pub fail_texture: u64,
+    pub fail_image: u64,
+    pub fail_view: u64,
 }
 
 impl Placed {
@@ -153,6 +164,8 @@ impl Renderer {
         let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
         let Some(slot) = self.views.placed_slot(arena_key, crate::views::ViewRef::Entry(&view), &mut w) else {
             self.placed.stats.not_made += 1;
+            self.placed.stats.fail_view += 1;
+            self.placed.first_fail_view.get_or_insert_with(|| format!("view {desc:x?} of texture {id:#x}, arena {} used", self.views.inline_views()));
             return;
         };
         if self.placed.views.insert(vkey, arena_key).is_none() {
@@ -185,13 +198,25 @@ impl Renderer {
         for (i, w) in resource.iter().enumerate() {
             b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        let desc = frame::d3d::ResourceDesc::parse(&b)?;
-        let info = frame::texture::TextureInfo::build(frame::texture::TexKey::Placed { address, desc: *resource }, desc, Some(address), None, 0)?;
+        let Some(desc) = frame::d3d::ResourceDesc::parse(&b) else {
+            self.placed.stats.fail_parse += 1;
+            self.placed.first_fail.get_or_insert_with(|| format!("parse: resource {resource:x?} at {address:#x}"));
+            return None;
+        };
+        let Some(info) = frame::texture::TextureInfo::build(frame::texture::TexKey::Placed { address, desc: *resource }, desc, Some(address), None, 0) else {
+            self.placed.stats.fail_texture += 1;
+            self.placed.first_fail_texture.get_or_insert_with(|| format!("{desc:?} at {address:#x}"));
+            return None;
+        };
         let end = address + info.tiled_bytes.unwrap_or(1).max(1);
         self.placed.next += 1;
         let id = PLACED_ID | self.placed.next;
         self.resource_inner(id, desc, Some(address));
-        self.images.get(id)?;
+        if self.images.get(id).is_none() {
+            self.placed.stats.fail_image += 1;
+            self.placed.first_fail_image.get_or_insert_with(|| format!("{desc:?} at {address:#x}"));
+            return None;
+        }
         self.placed.textures.insert(key, id);
         self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents, Vec::new()));
         self.placed.starts.entry(address).or_default().push(id);
