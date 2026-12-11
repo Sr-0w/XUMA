@@ -135,6 +135,8 @@ pub struct ListStats {
     pub value_waits: u64,
     pub indirect: u64,
     pub indirect_pending: u64,
+    /// The list calls left out, a bit per entry number (below 64).
+    pub other_entries: u64,
 }
 
 impl ListStats {
@@ -158,6 +160,7 @@ impl ListStats {
         self.value_waits += o.value_waits;
         self.indirect += o.indirect;
         self.indirect_pending += o.indirect_pending;
+        self.other_entries |= o.other_entries;
     }
 }
 
@@ -451,7 +454,14 @@ impl ListBuilder {
             // queues' step).
             Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.stats.value_waits += 1,
             Call::ListClose => self.end_pass(),
-            _ => self.stats.other_pending += 1,
+            // The list's initial pipeline is taken at `begin`.
+            Call::ListReset { .. } => {}
+            other => {
+                self.stats.other_pending += 1;
+                if let Some(e) = list_entry(other) {
+                    self.stats.other_entries |= 1 << e;
+                }
+            }
         }
     }
 
@@ -468,8 +478,10 @@ impl ListBuilder {
             self.stats.binds += 1;
         }
         if self.offsets_for != p.layout {
-            // Sets 0 and 1: the resource and sampler descriptor buffers, from their starts.
+            // Sets 0 and 1: the resource and sampler descriptor buffers, from their starts; set 2:
+            // the pipeline's static samplers, embedded in its layout.
             self.tape.descriptor_offsets(point, p.layout, 0, &[0, 0]);
+            self.tape.op(Op::EmbeddedSamplers { point, layout: p.layout, set: 2 });
             self.offsets_for = p.layout;
         }
         Some(p)
@@ -913,6 +925,27 @@ impl ListBuilder {
             self.tape.op(Op::ClearColor { image: t.image, value: unsafe { v.color }, range });
         }
     }
+}
+
+/// The entry number of a list call (for the left-out mask).
+fn list_entry(c: &Call<'_>) -> Option<u32> {
+    use vicrec::Entry as E;
+    Some(match c {
+        Call::Resolve { .. } => E::Resolve,
+        Call::CopyMemory { .. } => E::CopyMemory,
+        Call::QueryMark { .. } => E::QueryMark,
+        Call::ResolveQueries { .. } => E::ResolveQueries,
+        Call::DispatchX(_) => E::DispatchX,
+        Call::Sync { .. } => E::Sync,
+        Call::AllocateUpload { .. } => E::AllocateUpload,
+        Call::CopyTextureRegionX(_) => E::CopyTextureRegionX,
+        Call::CopyResourceX(_) => E::CopyResourceX,
+        Call::ListResetX(_) => E::ListResetX,
+        Call::ListReset { .. } => E::ListReset,
+        Call::HwRtBuild(_) => E::HwRtBuild,
+        Call::HwRtCopy { .. } => E::HwRtCopy,
+        _ => return None,
+    } as u32)
 }
 
 /// The tape attachment of a target (loaded and stored: the title's contents carry over).

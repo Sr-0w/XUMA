@@ -98,6 +98,8 @@ pub struct ViewCache {
     entry_made: Vec<u32>,
     inline: FxMap<[u32; 3], Inline>,
     arena: SlotArena,
+    /// Entries whose view could not be made yet (`retry_pending`).
+    pending: Vec<u32>,
     /// Counters (rule 5): entries written, inline views made, inline lookups that found theirs.
     pub stats: Stats,
 }
@@ -126,6 +128,7 @@ impl ViewCache {
             entry_made: Vec::new(),
             inline: FxMap::default(),
             arena: SlotArena::new(inline_base, inline_count),
+            pending: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -148,10 +151,33 @@ impl ViewCache {
             *self.made_mut(i) = generation;
             self.stats.entries_written += 1;
         } else {
-            // Not makeable yet: null now, made at the record's next use (`slot_of`).
+            // Not makeable yet: null now, made when its resource appears (`retry_pending`).
             w.null(slot);
             *self.made_mut(i) = NONE;
             self.stats.not_now += 1;
+            if !self.pending.contains(&i) {
+                self.pending.push(i);
+            }
+        }
+    }
+
+    /// Entries whose view could not be made at their event (its resource not there yet), by entry:
+    /// the generation to make. The front retries them when resources appear (`retry_pending`).
+    pub fn pending_entries(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pending.iter().copied()
+    }
+
+    /// Makes again the entries left pending whose generation `table` still has.
+    pub fn retry_pending(&mut self, table: &frame::views::ViewTable, w: &mut impl DescriptorWriter) {
+        let pending = std::mem::take(&mut self.pending);
+        for i in pending {
+            match table.entries.get(i as usize) {
+                Some((view, generation)) => {
+                    let (view, generation) = (view.clone(), *generation);
+                    self.entry_changed(i, generation, &view, w);
+                }
+                None => {}
+            }
         }
     }
 

@@ -313,6 +313,15 @@ impl Renderer {
     }
 
     fn resource(&mut self, id: u64, d: frame::d3d::ResourceDesc, address: Option<u64>) {
+        self.resource_inner(id, d, address);
+        // Views made before their resource: made now.
+        if self.views.pending_entries().next().is_some() {
+            let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
+            self.views.retry_pending(&self.table, &mut w);
+        }
+    }
+
+    fn resource_inner(&mut self, id: u64, d: frame::d3d::ResourceDesc, address: Option<u64>) {
         if d.is_buffer() {
             if let Some(a) = address {
                 self.t.res.buffer_made(id, BufferRes { address: a, size: d.width });

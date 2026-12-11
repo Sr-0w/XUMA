@@ -72,6 +72,8 @@ pub enum Op {
     /// Descriptor buffer offsets of sets `first..` of `layout` (a span of `offsets`; buffer
     /// indices 0, 1, ... in order).
     DescriptorOffsets { point: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, offsets: Span },
+    /// The embedded immutable samplers of set `set` of `layout` (the pipelines' static samplers).
+    EmbeddedSamplers { point: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32 },
     BeginPass(u32),
     EndPass,
     /// Viewports and scissors with their count (the pipelines take both as dynamic state).
@@ -273,6 +275,7 @@ impl Tape {
                         let indices: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
                         db.cmd_set_descriptor_buffer_offsets(cb, point, layout, first, &indices[..o.len()], o);
                     }
+                    Op::EmbeddedSamplers { point, layout, set } => db.cmd_bind_descriptor_buffer_embedded_samplers(cb, point, layout, set),
                     Op::BeginPass(n) => {
                         let p = &self.passes[n as usize];
                         colors.clear();
