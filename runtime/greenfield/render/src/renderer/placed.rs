@@ -36,7 +36,7 @@ use crate::entries::EntryWriter;
 const PLACED_VIEW_TAG: u32 = u32::from_le_bytes(*b"xPLV");
 
 /// The texture ids of placed textures (above every title object id).
-const PLACED_ID: u64 = 1 << 63;
+pub(super) const PLACED_ID: u64 = 1 << 63;
 
 /// A placed texture's key: its address, resource description and the title's level its image
 /// starts at (renderer/held.rs).
@@ -114,7 +114,12 @@ impl Placed {
 impl Renderer {
     /// The census saw placed record `(w0, w1)`: its texture marked named; false when it has none.
     pub(super) fn placed_mark_named(&mut self, w0: u32, w1: u32) -> bool {
-        let Some(&id) = self.placed.record_texture.get(&(w0, w1)) else { return false };
+        // (A record served by a texture the GPU writes has an entry and no placed texture of its
+        // own: named, and so is that texture when it is a placed one.)
+        let Some(&id) = self.placed.record_texture.get(&(w0, w1)) else {
+            self.alias_named(w0, w1);
+            return self.placed.entries.contains_key(&(w0, w1));
+        };
         if let Some(t) = self.placed.by_id.get_mut(&id) {
             t.4 = self.presents;
         }
@@ -125,10 +130,9 @@ impl Renderer {
     pub(super) fn placed_view(&mut self, w0: u32, w1: u32) {
         self.placed.stats.records += 1;
         if self.placed.entries.contains_key(&(w0, w1)) {
-            if let Some(id) = self.placed.record_texture.get(&(w0, w1)).copied() {
-                if let Some(t) = self.placed.by_id.get_mut(&id) {
-                    t.4 = self.presents;
-                }
+            match self.placed.record_texture.get(&(w0, w1)).copied() {
+                Some(id) => self.placed_touch(id),
+                None => self.alias_named(w0, w1),
             }
             return;
         }
@@ -142,6 +146,10 @@ impl Renderer {
         // Buffer views are read by address in the shaders (the shape rows).
         if resource[0] == crate::desc::DIM_BUFFER {
             self.placed.stats.buffers += 1;
+            return;
+        }
+        // Over a texture the GPU writes: a view of that texture (alias.rs).
+        if self.placed_alias(w0, w1, unordered, &resource, &rest, address) {
             return;
         }
         // The level the view starts at: the title holds the texture from there on (held.rs). A
@@ -194,15 +202,9 @@ impl Renderer {
             }
         }
         // Its entry in the placed table.
-        let first = placed_hash(w0, w1);
-        let Some(e) = (0..PLACED_PROBES).map(|p| (first + p) & (PLACED_TABLE_ENTRIES - 1)).find(|e| !self.placed.taken.contains_key(e)) else {
-            self.placed.stats.table_full += 1;
-            umem::loud::fail("xuma-render: the placed view table has no free entry within its probes", || format!("record {w0:#x} {w1:#x}"));
+        if !self.placed_table_put(w0, w1, slot) {
             return;
-        };
-        self.heap.set_placed(e, w0, w1, slot);
-        self.placed.entries.insert((w0, w1), e);
-        self.placed.taken.insert(e, (w0, w1));
+        }
         if let Some(t) = self.placed.by_id.get_mut(&id) {
             t.3.push((w0, w1));
             t.4 = self.presents;
@@ -222,6 +224,49 @@ impl Renderer {
             return None;
         };
         Some(super::held::base_of(address, resource, desc, first))
+    }
+
+    /// Placed texture `id` was named now (it does not end as idle or unnamed).
+    pub(super) fn placed_touch(&mut self, id: u64) {
+        if let Some(t) = self.placed.by_id.get_mut(&id) {
+            t.4 = self.presents;
+        }
+    }
+
+    /// Ends the placed textures made from title memory (not GPU-written) that start at `address`
+    /// and whose description `same` accepts: a texture the GPU writes was made there, and their
+    /// records are to show it (alias.rs); named again, they are made as its views.
+    pub(super) fn placed_end_at(&mut self, address: u64, same: impl Fn(&frame::d3d::ResourceDesc) -> bool) {
+        let Some(ids) = self.placed.starts.get(&address).cloned() else { return };
+        for id in ids {
+            let Some(t) = self.placed.by_id.get(&id) else { continue };
+            if parse_resource(&t.2.1).is_some_and(|d| d.flags & 7 == 0 && same(&d)) {
+                self.end_placed(id);
+            }
+        }
+    }
+
+    /// Puts record `(w0, w1)` in the placed table, naming the descriptor at heap index `slot`.
+    /// False (rule 32, counted) when every entry its lookup probes is taken.
+    pub(super) fn placed_table_put(&mut self, w0: u32, w1: u32, slot: u32) -> bool {
+        let first = placed_hash(w0, w1);
+        let Some(e) = (0..PLACED_PROBES).map(|p| (first + p) & (PLACED_TABLE_ENTRIES - 1)).find(|e| !self.placed.taken.contains_key(e)) else {
+            self.placed.stats.table_full += 1;
+            umem::loud::fail("xuma-render: the placed view table has no free entry within its probes", || format!("record {w0:#x} {w1:#x}"));
+            return false;
+        };
+        self.heap.set_placed(e, w0, w1, slot);
+        self.placed.entries.insert((w0, w1), e);
+        self.placed.taken.insert(e, (w0, w1));
+        true
+    }
+
+    /// Takes record `(w0, w1)` out of the placed table (its descriptor is the caller's to release).
+    pub(super) fn placed_table_take(&mut self, w0: u32, w1: u32) {
+        if let Some(e) = self.placed.entries.remove(&(w0, w1)) {
+            self.placed.taken.remove(&e);
+            self.heap.set_placed(e, 0, 0, 0);
+        }
     }
 
     /// Makes the image of placed texture `key` at `address` for a view from level `first`. `None`
@@ -369,7 +414,7 @@ impl Renderer {
 }
 
 /// The resource description of a placed record's 14 words.
-fn parse_resource(resource: &[u32; 14]) -> Option<frame::d3d::ResourceDesc> {
+pub(super) fn parse_resource(resource: &[u32; 14]) -> Option<frame::d3d::ResourceDesc> {
     let mut b = [0u8; 56];
     for (i, w) in resource.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());

@@ -25,6 +25,7 @@ use crate::entries::{BufferRes, EntryStats, EntryWriter, Resources};
 use crate::fill::Fills;
 use crate::front::{Catalog, PipelineEntry, TargetInfo};
 
+mod alias;
 mod census;
 mod diag;
 mod copies;
@@ -202,6 +203,8 @@ pub struct Renderer {
     dumper: Option<crate::dump::Dumper>,
     /// Views of placed memory: their textures and table entries (renderer/placed.rs).
     placed: placed::Placed,
+    /// Placed views over textures the GPU writes (renderer/alias.rs).
+    aliases: alias::Aliases,
     /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
     census: census::Census,
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
@@ -355,6 +358,7 @@ impl Renderer {
             targets_missing: HashMap::new(),
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
+            aliases: alias::Aliases::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
             fill_prints: FxMap::default(),
@@ -545,6 +549,8 @@ impl Renderer {
                 _ => vk::ImageAspectFlags::COLOR,
             };
             self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format });
+            // Written by the GPU: what views placed at its address show (alias.rs).
+            self.written_made(id, &d, address);
             if let Some(range) = from_title {
                 let t_reg = std::time::Instant::now();
                 self.register(id, range);
@@ -601,6 +607,7 @@ impl Renderer {
             }
         }
         self.t.res.gone(id);
+        self.written_gone(id);
         if let Some(a) = self.span_of.remove(&id) {
             if self.texture_spans.get(&a).is_some_and(|v| v.1 == id) {
                 self.texture_spans.remove(&a);
@@ -1343,6 +1350,8 @@ impl Renderer {
             ("rt_geometries_refused", self.rt.as_ref().map_or(0, |r| r.stats.geometries_refused)),
             ("rt_table_full", self.rt.as_ref().map_or(0, |r| r.stats.table_full)),
             ("rt_instances_unresolved", self.rt.as_ref().map_or(0, |r| r.stats.instances_unresolved)),
+            ("placed_views_over_written_mismatched", self.aliases.stats.mismatched),
+            ("placed_alias_views_not_made", self.aliases.stats.not_made),
         ]
     }
 
