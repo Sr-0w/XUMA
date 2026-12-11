@@ -92,6 +92,8 @@ pub(super) struct PlacedStats {
     pub evicted_for_room: u64,
     pub pressure_none_idle: u64,
     pub buffers: u64,
+    /// Records of a texture view of no memory (address 0): the null view, nothing made.
+    pub null_views: u64,
     /// Rule 32: a record whose view could not be made, or whose table probes were all taken.
     pub not_made: u64,
     pub table_full: u64,
@@ -146,6 +148,14 @@ impl Renderer {
         // Buffer views are read by address in the shaders (the shape rows).
         if resource[0] == crate::desc::DIM_BUFFER {
             self.placed.stats.buffers += 1;
+            return;
+        }
+        // A view of no memory (address 0) of a texture the GPU does not write is the title's null
+        // view with a shape: it reads zero, which is what a record absent from the placed table
+        // reads (the null descriptor). No texture is made for it: an image of that shape would
+        // hold whatever its memory held (it has no contents to fill it from).
+        if null_view(address, &resource) {
+            self.placed.stats.null_views += 1;
             return;
         }
         // Over a texture the GPU writes: a view of that texture (alias.rs).
@@ -413,6 +423,13 @@ impl Renderer {
     }
 }
 
+/// Whether a placed texture view at `address` of description words `resource` is a view of no
+/// memory: address 0 and a description the GPU does not write (render target, depth, unordered
+/// access: flags word 12).
+fn null_view(address: u64, resource: &[u32; 14]) -> bool {
+    address == 0 && resource[12] & 7 == 0
+}
+
 /// The resource description of a placed record's 14 words.
 pub(super) fn parse_resource(resource: &[u32; 14]) -> Option<frame::d3d::ResourceDesc> {
     let mut b = [0u8; 56];
@@ -424,6 +441,24 @@ pub(super) fn parse_resource(resource: &[u32; 14]) -> Option<frame::d3d::Resourc
 
 /// A resource description without the words the title leaves unset (its stack's garbage): two
 /// records of one texture differ there (xuma-gpu-vk `resource::without_filler`).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_of_no_memory_is_the_null_view_unless_the_gpu_writes_it() {
+        let mut r = [0u32; 14];
+        r[0] = 3;
+        assert!(null_view(0, &r));
+        assert!(!null_view(0x1000, &r));
+        // An unordered access texture "at 0" is the host's own.
+        r[12] = 4;
+        assert!(!null_view(0, &r));
+        // The flags word is where the description's parser reads it.
+        assert_eq!(parse_resource(&r).unwrap().flags, 4);
+    }
+}
+
 fn without_filler(r: &[u32; 14]) -> [u32; 14] {
     let mut k = *r;
     // Words 1 (alignment, high half) and 13 (after the flags) carry no texture fact.
