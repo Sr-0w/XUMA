@@ -95,3 +95,91 @@ Changes in files other agents own, each in a commit of its own, minimal and sepa
 
 * xmem (`crates/boxon-hle/src/modules/vk_hle/xmem.rs`): `view_insert` follows `show_extent`'s new
   return value (one line).
+
+## Guarantees the suite gives (and their limits)
+
+* **Ledger.** For every generated sequence of calls: one page per backing; a refused call
+  changes nothing; every transition is recorded once, in order, with the page's generation and
+  birth; a freed page stays until its last view goes; title numbers stay below the title's 21
+  bits and never name two live pages.
+* **Registry.** At every position of the owner: an object is told `Mapping` exactly when one of
+  its addresses stopped showing the physical page of its registration (numbers and backings
+  reused included); no write of an object's bytes reported after its registration goes untold,
+  whatever address the writer used and whatever the views did in between; nothing is told that no
+  write reached.
+* **Batch front.** One guard call per settle, before the registrations; a copy that ended before
+  its settle is neither registered nor guarded; a settled copy behaves as one registered alone.
+* **Reuse after the GPU.** Budget bytes released behind a timeline value stay booked until the
+  timeline passed it; in-flight pages are recorded, submitted, then nothing.
+* **Threads.** The lock order registry -> ledger holds under two title threads, a writer and the
+  renderer; both books keep their invariants.
+
+Limits, declared:
+* The suite is CPU only. umem's GPU-side mechanisms (sparse binds and their ordering, the title
+  window, chunk retirement in `binds.rs`, the OS views in `os_win.rs`) are covered by the older
+  GPU tests (`umem/tests/contracts*.rs`, `sparse_mode.rs`, `publication.rs`, memory-tests.md), not
+  here; they were not run in this work (the GPU belonged to the game runs).
+* The registry's model takes the stream positions as the ledger stamps them; whether the title
+  side counts its events as the renderer numbers them is the title side's contract (xuma-gpu-vk
+  `record.rs`), not checked here.
+* A copy registered while a remap of its address is pending is labelled with the page of the
+  renderer's position and filled from what the CPU sees now (the later page); it is filled again
+  when the position reaches the remap. Between the two, work of the earlier events samples the
+  later bytes: inherent to reading title memory late (`pending_over` tells an owner that wants to
+  decline); not changed here.
+* The render core's hold logic (`renderer/hold.rs`) is tested only in its pure parts (`Labels`,
+  the compares). A model-checked scheduler needs the hold logic separated from the renderer
+  (open item 2).
+
+## Open items
+
+1. **The in-flight book is not fed by the render core.** `umem::inflight::note` and `seal` are
+   called by the old renderer only; the render core calls `retire` alone. The title side's check
+   that the title does not change pages its unfinished GPU work names (`xuma_gpu_vk` lib.rs,
+   `gpu_work_check`, C0) therefore sees nothing under `XUMA_RENDER=1`. The front (`front.rs`,
+   where a list's accesses to title memory are set up) must note them and `submit` must seal with
+   its serial; or the check is dropped with the old renderer, said in CONTRACTS.md. The main
+   agent's files.
+2. **Hold logic as a pure scheduler.** `execute` / `runnable` / `release` decide queue order from
+   value waits, fence waits, signals and presents, inside `Renderer`. Separated behind a small
+   executor trait (read a value, submit parts, signal, present), it can be checked exhaustively
+   against a model of the console's queue semantics (every interleaving of two or three queues
+   on a small stream). Not done: it rewrites a file the main agent changes daily.
+3. **Legacy in umem, to delete with the old renderer** (no caller in the render core):
+   `derived::apply_pending` (the queue-ordered-copy adapter), `pagesync.rs` and the registry's
+   `sync_written` / `over_pages_at_position`, `cardcopy.rs`, `replica.rs`, `inplace.rs`,
+   `mattrack.rs`, `texpath.rs`, `Kind::{InPlaceImage, WriteBack, BufferView, ExactHome, CardCopy,
+   Replica}`. About 4,800 lines of `umem/src`. They compile only because vkback uses them.
+4. **D1** has no test (it needs 2^21 live pages).
+5. **GPU tests not run** after these changes: `umem/tests/contracts.rs`, `contracts_ext.rs`,
+   `publication.rs`, `sparse_mode.rs`, `gpu.rs`, `budget.rs`; vkback's `memory_contracts.rs`; the
+   runtime's `xmem_pool.rs`. None of their paths changed except through the ledger's refusals
+   (D4, D6) and the registry's write matching (D9).
+6. **Boxon names.** `xmem.rs` was changed in `crates/boxon-hle` (one call site). The crate's
+   rename to XUMA is not done here: it touches every crate of the runtime workspace and the two
+   other agents' branches; to do in one commit on main when both branches are in.
+
+## What the main agent integrates
+
+Commits of `xuma/memory-conformance`, in order (rebased on main at 454aeb6):
+1. `umem: conformance suite, the page ledger against a model; five ledger defects fixed`
+   (umem `ledger.rs`, xmem's `view_insert`, the suite).
+2. `umem: the derived registry against a model; four defects fixed, writes by physical page, a
+   batch front` (umem `derived.rs`, `regbatch.rs`).
+3. `umem: a settled batch returns each copy's range with its registration`.
+4. `xuma-render: copies registered and guarded by the batch, over holes` (`renderer/copies.rs`,
+   `renderer.rs`). **To measure in the next run:** `register_us` in the renderer's report at a
+   scene load (it was the per-texture guard call and registry locks), and that the rule-32 kind
+   `derived: an object registered over title pages nobody knows` is gone for texture copies.
+5. `xuma-render: label writes answer waits only while in flight; held queues polled between
+   events` (`renderer/hold.rs`, `renderer.rs`, `vkback-bridge/src/lib.rs`).
+6. `umem: conformance of the budget, the in-flight book and the process's books under threads`.
+
+1, 2, 3 and 6 touch umem and the suite only and can go first. 4 and 5 are the call-site changes
+in the render core; each stands alone on top of 1-3. No coordination with the shader branch is
+needed (nothing in `vkshader` or the translator's conventions changed).
+
+Call-site contract of the batch, for any later owner: `add` when the copy is made; `settle`
+before the fills of the copies added are recorded, and again after re-adding copies whose
+registration ended while they stay in use (no window without a registration); `cancel` at a
+copy's end, and if it answers false, `unregister` + `release_guard`.
