@@ -849,6 +849,11 @@ impl Renderer {
         self.counts.executes += 1;
         self.take_made();
         let value = self.serial + 1;
+        // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals
+        // at most `value`; title memory dying meanwhile keeps its pages until the timeline passed
+        // it. Reserved once at start only, umem unbound pages this submission still read (the
+        // device losses of xr10-xr24; GPU-AV, which waits for each submission, hid them in xr25).
+        self.g.mem.reader_reserve(value);
         // SAFETY: a timeline query on a live semaphore.
         let done_now = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         if let Some(r) = self.rt.as_mut() {
@@ -965,9 +970,25 @@ impl Renderer {
         // What this submission holds, said if the device is lost while it is in flight.
         let rt_builds: usize = self.t.rt.values().map(|r| r.builds.len()).sum();
         let rt_compactions: usize = self.t.rt.values().map(|r| r.compactions.len()).sum();
+        let (mut geoms, mut aabbs, mut max_prims, mut max_inst) = (0usize, 0usize, 0u32, 0u32);
+        for r in self.t.rt.values() {
+            for b in &r.builds {
+                for (g, &n) in b.geoms.iter().zip(&b.counts) {
+                    match g {
+                        crate::rt::Geom::Instances { .. } => max_inst = max_inst.max(n),
+                        crate::rt::Geom::Aabbs { .. } => {
+                            aabbs += 1;
+                            max_prims = max_prims.max(n);
+                        }
+                        crate::rt::Geom::Triangles { .. } => max_prims = max_prims.max(n),
+                    }
+                    geoms += 1;
+                }
+            }
+        }
         let summary = format!(
-            "{} lists, {} draws, {} dispatches, {} indirect ({} generated), {} copies, {} fills in setup, rt {} builds {} compactions",
-            lists.len(), ex.draws, ex.dispatches, ex.indirect, ex.generated, ex.copies, setup.ops.iter().filter(|o| matches!(o, crate::tape::Op::CopyToImage { .. } | crate::tape::Op::Dispatch { .. })).count(), rt_builds, rt_compactions
+            "{} lists, {} draws, {} dispatches, {} indirect ({} generated), {} copies, {} fills in setup, rt {} builds {} compactions ({} geometries, {} AABB, max {} primitives, max {} instances)",
+            lists.len(), ex.draws, ex.dispatches, ex.indirect, ex.generated, ex.copies, setup.ops.iter().filter(|o| matches!(o, crate::tape::Op::CopyToImage { .. } | crate::tape::Op::Dispatch { .. })).count(), rt_builds, rt_compactions, geoms, aabbs, max_prims, max_inst
         );
         self.submit(setup, cbs, value, summary);
     }
@@ -1062,6 +1083,7 @@ impl Renderer {
         let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
         let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let value = self.serial + 1;
+        self.g.mem.reader_reserve(value);
         // SAFETY: one command buffer recorded and submitted on this thread.
         unsafe {
             let Ok(cbs) = self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) else { return };
