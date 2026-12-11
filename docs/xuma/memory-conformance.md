@@ -37,6 +37,21 @@ cargo test --release -p umem --test conformance
 | D3 | A page the title freed, hidden and shown again at its address between two positions, left the objects made from it valid (reachable without number reuse: the generated runs on a fresh ledger hit it) | only the last change of an address in a batch was looked at; the `Freed` before it was lost | `a_freed_page_shown_again_at_its_address_is_a_change`, the generated runs | the pages freed in the batch are kept; an address that shows one changed |
 | D8 | `backings_at_position` answered `None` (or another page's backing) for a page that left the ledger after the owner's position | the backing was looked up by number in the ledger as it is now | `the_backing_of_the_position_is_that_of_a_page_gone_since`, the generated runs (every seed) | the pending change carries the backing |
 | D9 | **A reported write was not told to an object** made from the page through a view that was hidden when the write was reported and shown again (same page) before the owner's next position: the copy kept old bytes for good | a write was expanded, at its report, to the addresses showing the page then; objects were matched by address | `a_write_reaches_the_object_at_a_view_hidden_and_shown_again`, the generated runs | a write names the physical page (birth) and the offset; objects are found by the page they were made from when the write is applied (`by_page`), at any address. Holes (no page): by address, as before |
+| D10 | (render core) A copy registered again after an identity change asked its guard a second time; the guard layer counts ranges per block, the one release at the copy's end left the blocks guarded for good (every later store there faulted and was reported to nobody) | `reach` called `register`, which arms | by reading; the batch's arm list is checked by `batched_registrations_and_guards_match_the_model` | the re-registration goes through the batch without a guard request |
+| D11 | (render core) A queue held behind a value wait stayed held until the title's next event: a store by the title's CPU sends none, and the title may itself be waiting for that queue | held work was looked at again only when an event arrived (`rx.recv()`) | by reading (no CPU-only harness of the renderer loop) | `Renderer::holding` / `poll_held`; the loop polls every millisecond while a queue is held |
+| D12 | (render core) A GPU label write answered value waits for good: a wait placed after the title's CPU had stored another value at the address read as met by the old GPU write | `WaitCensus::labels` kept the last submitted value of each address for ever | `renderer::hold::tests::a_label_write_answers_waits_only_while_in_flight` | `Labels`: a write answers only while its submission is in flight; once completed, title memory is read |
+
+**Placed textures "registered over pages nobody knows".** Not an ordering defect of the ledger:
+the record is named in stream order (`ViewPlaced`, at the title's call), the transitions carry the
+stream position of the mapping, and the rule-32 detail says "page shown after the position": the
+title names a view of an address before it maps the pages (a view is an address on the console;
+its streamed textures are views of reserved address space, backed later). The defect was the
+caller's: the render core registered its copies strictly. They are registered **over holes** now,
+as the old renderer's copies were ("at its fill, over holes", memory-derived.md 2): the copy is
+told `Mapping` when the pages appear at the renderer's position and is filled again then. What the
+suite checks of it: a registration behind a pending `Shown` snapshots "nothing", and the advance
+that reaches the `Shown` invalidates it (`derived_generated_runs_match_the_model`, registrations
+behind pending changes: more than 100 per run).
 
 New in the ledger: `Page::born` and `Transition::born`, a page's birth (a count no other page
 has). Numbers are given out again once the title's 21 bits ran out (after 2^21 pages allocated,
@@ -62,6 +77,16 @@ know "the same page" compares births.
   renderer past the title's frame watchdog). See "What the main agent integrates".
 
 ## Coordination
+
+Changes in files other agents own, each in a commit of its own, minimal and separable:
+* `render/src/renderer/copies.rs` (new) and `render/src/renderer.rs`: the copies' registration
+  moved out of `renderer.rs` (`register`, `reach`, new `settle_copies`) and onto the batch:
+  `register` adds to `Renderer::copies`; `settle_copies` runs in `submit_parts_inner` right before
+  the fresh images' fills and at the end of `reach`; `gone` cancels a copy that was not settled,
+  else unregisters it and queues the guard's release. `renderer.rs` was over the 1500-line policy
+  limit on main (1504); it is 1471 now.
+* `render/src/renderer/hold.rs`, `renderer.rs` (three lines), `vkback-bridge/src/lib.rs` (the
+  render core's loop): `Labels`, `holding`, `poll_held` (D11, D12).
 
 * xmem (`crates/boxon-hle/src/modules/vk_hle/xmem.rs`): `view_insert` follows `show_extent`'s new
   return value (one line).

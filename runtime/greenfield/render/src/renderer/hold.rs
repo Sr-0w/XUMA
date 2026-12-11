@@ -80,6 +80,10 @@ impl Renderer {
     fn runnable<'a>(&mut self, parts: &[(u64, &'a crate::stream::ListRec, usize)], force: bool) -> (Vec<(u64, &'a crate::stream::ListRec, std::ops::Range<usize>)>, Option<(usize, usize)>) {
         let mut local: HashMap<u64, u64> = HashMap::new();
         let mut run = Vec::new();
+        // What the GPU completed: a label write of a completed submission is in title memory.
+        // SAFETY: a timeline query on a live semaphore.
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        self.waits.labels.retire(done);
         for (i, &(id, r, from)) in parts.iter().enumerate() {
             for (k, c) in r.calls.iter().enumerate().skip(from) {
                 let e = c.entry;
@@ -101,7 +105,7 @@ impl Renderer {
                             self.waits.given_up += 1;
                         } else if local.get(&address).is_some_and(|&v| holds(v)) {
                             self.waits.local += 1;
-                        } else if self.waits.labels.get(&address).is_some_and(|&v| holds(v)) {
+                        } else if self.waits.labels.in_flight(address).is_some_and(holds) {
                             self.waits.earlier_gpu += 1;
                         } else {
                             let mut raw = [0u8; 8];
@@ -211,6 +215,22 @@ impl Renderer {
         }
     }
 
+    /// Whether a queue is held behind a wait.
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Held work looked at again without a new event: a value wait is also answered by a store
+    /// of the title's CPU, which sends nothing (on the console the queue goes on as soon as the
+    /// memory holds the value). The owner calls this while [`Self::holding`], between events;
+    /// without it a queue held behind such a wait stayed held until the next event of the
+    /// title, which may itself wait for that queue.
+    pub fn poll_held(&mut self) {
+        if !self.held.is_empty() {
+            self.release();
+        }
+    }
+
     /// A queue's Signal at its place: the title's fence answered when the GPU reaches the last
     /// submission (`on_signal`); fence waits behind it may go on.
     pub(super) fn signal(&mut self, fence: u64, value: u64) {
@@ -234,8 +254,38 @@ pub(super) struct WaitCensus {
     pub(super) unreadable: u64,
     pub(super) given_up: u64,
     pub(super) queues_given_up: u64,
-    /// The last value each label address was given by a submitted GPU write.
-    pub(super) labels: HashMap<u64, u64>,
+    /// The label writes submitted and not completed.
+    pub(super) labels: Labels,
+}
+
+/// The GPU label writes in flight: the last value each address was given by a write submitted
+/// and not completed yet, which title memory does not hold yet (one queue: it runs before
+/// anything submitted later). Once its submission completed, the value is in title memory, and
+/// title memory is what a later wait reads: it also holds what the title's CPU stored there
+/// since. (Kept past completion, a label answered waits for good: a wait placed after the
+/// title's CPU had stored another value there read as met by the old GPU write.)
+#[derive(Default)]
+pub(super) struct Labels {
+    /// Address -> (value, the serial its submission signals).
+    last: HashMap<u64, (u64, u64)>,
+}
+
+impl Labels {
+    /// A GPU write of `value` at `address`, in the submission signalling `serial`.
+    pub(super) fn wrote(&mut self, address: u64, value: u64, serial: u64) {
+        self.last.insert(address, (value, serial));
+    }
+
+    /// The GPU completed the submissions up to `done`: their writes are in title memory.
+    pub(super) fn retire(&mut self, done: u64) {
+        self.last.retain(|_, l| l.1 > done);
+    }
+
+    /// The value a write in flight gives `address` (`None`: none in flight: title memory holds
+    /// the value).
+    pub(super) fn in_flight(&self, address: u64) -> Option<u64> {
+        self.last.get(&address).map(|l| l.0)
+    }
 }
 
 /// What a queue holds behind a wait not met yet (vkback's `Held`): a list's calls from `from`, a
@@ -264,5 +314,37 @@ fn wait_holds(op: u32, value: u64, v: u64, wide: bool) -> bool {
         6 => v != r,
         7 => v >= r,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A label write answers waits while its submission is in flight; once it completed, title
+    /// memory does (the write is there, and so is a later store of the title's CPU).
+    #[test]
+    fn a_label_write_answers_waits_only_while_in_flight() {
+        let mut l = Labels::default();
+        l.wrote(0x1000, 7, 3);
+        l.wrote(0x2000, 9, 4);
+        l.retire(2);
+        assert_eq!((l.in_flight(0x1000), l.in_flight(0x2000)), (Some(7), Some(9)));
+        l.retire(3);
+        assert_eq!((l.in_flight(0x1000), l.in_flight(0x2000)), (None, Some(9)), "submission 3 completed: memory holds its write");
+        // A later write of the same address replaces the one in flight.
+        l.wrote(0x2000, 11, 6);
+        l.retire(5);
+        assert_eq!(l.in_flight(0x2000), Some(11));
+        l.retire(6);
+        assert_eq!(l.in_flight(0x2000), None);
+    }
+
+    #[test]
+    fn value_wait_compares() {
+        assert!(wait_holds(7, 5, 5, false) && wait_holds(7, 5, 6, true) && !wait_holds(7, 5, 4, true));
+        assert!(wait_holds(3, 0x1_0000_0005, 5, false), "a 32-bit wait compares the low words");
+        assert!(!wait_holds(3, 0x1_0000_0005, 5, true));
+        assert!(!wait_holds(1, 0, 0, true) && wait_holds(6, 1, 2, true) && wait_holds(2, 2, 1, true) && wait_holds(4, 2, 2, true) && wait_holds(5, 2, 3, true));
     }
 }

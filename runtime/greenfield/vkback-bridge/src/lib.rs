@@ -617,7 +617,29 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
     std::thread::Builder::new().name("xuma-fences".into()).spawn(move || watcher(dev, timeline)).ok();
     log_line("xuma-render: up; the title's fences are answered from its timeline");
     let mut last_report = std::time::Instant::now();
-    while let Ok(data) = rx.recv() {
+    loop {
+        // A queue held behind a value wait is looked at again between events: the title's CPU
+        // may store the value and send nothing (it may itself wait for that queue).
+        let data = if r.holding() {
+            match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(d) => d,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.poll_held())).is_err() {
+                        log_line("xuma-render: panicked while releasing held work; it stops (the title goes on)");
+                        STOPPED.store(true, Relaxed);
+                        vkback::maporder::stop();
+                        return;
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(d) => d,
+                Err(_) => break,
+            }
+        };
         let t0 = std::time::Instant::now();
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.batch(&data))).is_ok();
         BUSY_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);

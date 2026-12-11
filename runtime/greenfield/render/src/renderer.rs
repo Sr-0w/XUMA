@@ -1064,6 +1064,7 @@ impl Renderer {
         self.submit(setup, cbs, value, summary);
         self.counts.queue_us += t_q.elapsed().as_micros() as u64;
         // The label writes these parts carry ran before anything submitted later (one queue).
+        let serial = value;
         for (id, r, range) in parts {
             for c in &r.calls[range.clone()] {
                 if c.entry != Entry::Write32 as u16 && c.entry != Entry::Write64 as u16 {
@@ -1071,10 +1072,10 @@ impl Renderer {
                 }
                 match decode::decode_call(c.entry, *id, r.args(c)).map(|d| d.call) {
                     Ok(Call::Write32 { address, value, b: 0, .. }) => {
-                        self.waits.labels.insert(address, u64::from(value));
+                        self.waits.labels.wrote(address, u64::from(value), serial);
                     }
                     Ok(Call::Write64 { address, value, b: 0, .. }) => {
-                        self.waits.labels.insert(address, value);
+                        self.waits.labels.wrote(address, value, serial);
                     }
                     _ => {}
                 }
