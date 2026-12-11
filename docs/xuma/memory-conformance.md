@@ -145,11 +145,14 @@ Limits, declared:
    executor trait (read a value, submit parts, signal, present), it can be checked exhaustively
    against a model of the console's queue semantics (every interleaving of two or three queues
    on a small stream). Not done: it rewrites a file the main agent changes daily.
-3. **Legacy in umem, to delete with the old renderer** (no caller in the render core):
-   `derived::apply_pending` (the queue-ordered-copy adapter), `pagesync.rs` and the registry's
-   `sync_written` / `over_pages_at_position`, `cardcopy.rs`, `replica.rs`, `inplace.rs`,
-   `mattrack.rs`, `texpath.rs`, `Kind::{InPlaceImage, WriteBack, BufferView, ExactHome, CardCopy,
-   Replica}`. About 4,800 lines of `umem/src`. They compile only because vkback uses them.
+3. **Legacy in umem, candidates to delete with the old renderer.** No use in the render core,
+   the bridge or the title side (by search): `cardcopy.rs`, `replica.rs`, `mattrack.rs`
+   (about 2,400 lines with `inplace.rs`), `derived::apply_pending` (the queue-ordered-copy
+   adapter) and the kinds `WriteBack`, `BufferView`, `ExactHome`, `CardCopy`, `Replica`. Used by
+   the title side too, so to be judged with it: `pagesync.rs` (the guards' synchronisation
+   marks) with the registry's `sync_written` / `over_pages_at_position`, and `inplace.rs`.
+   `texpath.rs` stays (the render core reports to it). Nothing was deleted here: vkback still
+   compiles against all of it.
 4. **D1** has no test (it needs 2^21 live pages).
 5. **GPU tests not run** after these changes: `umem/tests/contracts.rs`, `contracts_ext.rs`,
    `publication.rs`, `sparse_mode.rs`, `gpu.rs`, `budget.rs`; vkback's `memory_contracts.rs`; the
