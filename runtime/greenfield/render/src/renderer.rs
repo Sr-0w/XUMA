@@ -178,6 +178,9 @@ pub struct Renderer {
     held: Vec<(u64, std::collections::VecDeque<Held>, u64)>,
     /// Each fence's value reached by the work placed so far (its start, Signals placed, CPU signals).
     fences: HashMap<u64, u64>,
+    /// Render targets not made, by reason: count, first (resource, description).
+    targets_missing: HashMap<&'static str, (u64, String)>,
+    target_fail_first: Option<String>,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
     sampler_heap: Option<u64>,
@@ -312,6 +315,8 @@ impl Renderer {
             waits: WaitCensus::default(),
             held: Vec::new(),
             fences: HashMap::new(),
+            targets_missing: HashMap::new(),
+            target_fail_first: None,
             pending_by: FxMap::default(),
             sampler_heap: None,
             sampler_words: vec![[0; 3]; crate::heap::SAMPLERS as usize],
@@ -863,7 +868,11 @@ impl Renderer {
 
     /// An attachment view of image `resource` from its RTV/DSV description words.
     fn make_target(&mut self, resource: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
-        let img = self.images.get(resource)?;
+        let Some(img) = self.images.get(resource) else {
+            let known = self.t.res.buffer(resource).is_some();
+            self.target_missing(if known { "a buffer" } else { "no image" }, resource, d);
+            return None;
+        };
         let (image, extent0, mips, layers, img_depth, img_stencil, format) = (img.image, img.extent, img.mips, img.layers, img.depth, img.stencil, img.format);
         // RTV/DSV: format, dimension, then (DSV: flags) the union; a texture 2D: mip slice, an array:
         // mip slice, first slice, size.
@@ -887,9 +896,26 @@ impl Renderer {
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if img_depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT });
         let ci = vk::ImageViewCreateInfo::default().image(image).view_type(ty).format(view_format).subresource_range(range).push_next(&mut usage);
         // SAFETY: object creation on a live device; the image is alive (kept until its GONE).
-        let view = unsafe { self.g.dev.create_image_view(&ci, None) }.ok()?;
+        let view = match unsafe { self.g.dev.create_image_view(&ci, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                let why = format!("view {e:?}: image {format:?} view {view_format:?} mip {mip} layers {first}+{count}");
+                self.target_missing("view failed", resource, d);
+                self.target_fail_first.get_or_insert(why);
+                return None;
+            }
+        };
         let extent = vk::Extent2D { width: (extent0.width >> mip).max(1), height: (extent0.height >> mip).max(1) };
         Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
+    }
+
+    /// A render target that could not be made: counted by reason, the first of each kept.
+    fn target_missing(&mut self, why: &'static str, resource: u64, d: &[u32; 6]) {
+        let e = self.targets_missing.entry(why).or_insert((0, String::new()));
+        e.0 += 1;
+        if e.1.is_empty() {
+            e.1 = format!("resource {resource:#x} desc {d:x?}");
+        }
     }
 
     /// Builds and submits `parts` (list, recording, calls) as one submission.
@@ -1258,7 +1284,7 @@ impl Renderer {
         let total: u64 = ignored.iter().map(|x| x.1).sum();
         let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
@@ -1272,6 +1298,8 @@ impl Renderer {
             self.waits.given_up,
             self.waits.queues_given_up,
             self.held.iter().map(|(_, v, _)| v.len()).sum::<usize>(),
+            self.targets_missing.iter().map(|(w, (n, f))| format!("{w}: {n} (first {f})")).collect::<Vec<_>>().join("; "),
+            self.target_fail_first.as_deref().unwrap_or(""),
             self.fills.xor_filled().join("; "),
             if total > 0 { ": " } else { " (every operation run)" },
             list.join(", "),
@@ -1306,6 +1334,7 @@ impl Renderer {
             ("fills_runs_failed", f.runs_failed),
             ("fills_depth_skipped", f.depth_skipped),
             ("draws_unknown_target", l.unknown_target),
+            ("target_slots_no_record", l.target_no_record),
             ("draws_graphics_pending", l.graphics_pending),
             ("ops_unknown_pipeline", l.unknown_pipeline),
             ("ops_unknown_buffer", l.unknown_buffer),

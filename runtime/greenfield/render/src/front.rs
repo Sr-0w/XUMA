@@ -127,6 +127,11 @@ pub struct ListStats {
     pub passes: u64,
     pub clears: u64,
     pub unknown_target: u64,
+    /// Draws with no colour or depth target bound (D3D12 allows it: UAV-only output), drawn in
+    /// a pass without attachments (informative).
+    pub draws_no_targets: u64,
+    /// Target slots with no record in the list (a handle the title never wrote a view to).
+    pub target_no_record: u64,
     pub graphics_pending: u64,
     pub unknown_pipeline: u64,
     pub unknown_buffer: u64,
@@ -162,6 +167,8 @@ impl ListStats {
         self.passes += o.passes;
         self.clears += o.clears;
         self.unknown_target += o.unknown_target;
+        self.draws_no_targets += o.draws_no_targets;
+        self.target_no_record += o.target_no_record;
         self.graphics_pending += o.graphics_pending;
         self.unknown_pipeline += o.unknown_pipeline;
         self.unknown_buffer += o.unknown_buffer;
@@ -995,7 +1002,10 @@ impl ListBuilder {
     /// The list's targets from their records (`depth`: the depth target's slot, if any).
     fn targets(&mut self, handles: &[u64], depth: Option<u64>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<TargetInfo> {
-            let r = list.and_then(|l| l.target(h))?;
+            let Some(r) = list.and_then(|l| l.target(h)) else {
+                stats.target_no_record += 1;
+                return None;
+            };
             let t = cat.target(r.resource, &r.desc, is_depth);
             if t.is_none() {
                 stats.unknown_target += 1;
@@ -1024,7 +1034,18 @@ impl ListBuilder {
             e.width = e.width.min(t.extent.width);
             e.height = e.height.min(t.extent.height);
         }
-        if e.width == u32::MAX { vk::Extent2D { width: 1, height: 1 } } else { e }
+        if e.width != u32::MAX {
+            return e;
+        }
+        // No attachment (D3D12 draws with no target bound, writing UAVs only): the viewports'
+        // reach, within the largest framebuffer every device takes.
+        let mut w = 1.0f32;
+        let mut h = 1.0f32;
+        for v in &self.gfx.viewports[..self.gfx.viewport_count] {
+            w = w.max(v.x + v.w);
+            h = h.max(v.y + v.h);
+        }
+        vk::Extent2D { width: (w.ceil() as u32).clamp(1, 16384), height: (h.ceil() as u32).clamp(1, 16384) }
     }
 
     /// Opens the pass over the current targets when none is open.
@@ -1044,9 +1065,10 @@ impl ListBuilder {
     /// Everything a draw needs in the tape: the pass, the pipeline, the push block, the dynamic
     /// state that changed, the vertex and index buffers. False (counted) when it cannot draw.
     fn ready_to_draw(&mut self, cat: &dyn Catalog, vertices: bool, indexed: bool) -> bool {
+        // No target bound: drawn in a pass without attachments over the viewports (counted, not
+        // ignored).
         if self.gfx.color_count == 0 && self.gfx.depth.is_none() {
-            self.stats.unknown_target += 1;
-            return false;
+            self.stats.draws_no_targets += 1;
         }
         self.begin_pass();
         let Some(p) = self.bind(cat, vk::PipelineBindPoint::GRAPHICS) else { return false };
@@ -1385,6 +1407,8 @@ mod tests {
         b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, None);
         assert_eq!(b.stats.barriers, 1);
         assert_eq!(b.finish().mem_barriers.len(), 1);
-        assert_eq!((b.stats.unknown_pipeline, b.stats.unknown_buffer, b.stats.unknown_target), (1, 1, 1), "a draw without targets is counted");
+        // The draw without targets is drawn (a pass without attachments), counted, and its unknown
+        // pipeline counted like the dispatch's.
+        assert_eq!((b.stats.unknown_pipeline, b.stats.unknown_buffer, b.stats.draws_no_targets), (2, 1, 1), "a draw without targets is counted");
     }
 }
