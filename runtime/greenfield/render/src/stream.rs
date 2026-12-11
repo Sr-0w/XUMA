@@ -17,7 +17,7 @@ use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
 use frame::views::TargetRecord;
-use vicrec::event::{CALL, CREATE, GONE, MEMORY};
+use vicrec::event::{CALL, CREATE, GONE, MEMORY, WRITTEN};
 use vicrec::Entry;
 
 use crate::views::Fx;
@@ -71,6 +71,9 @@ pub enum Item<'a> {
     Gone { id: u64, seq: u64 },
     /// A queue, device or view-table call (not a list's): its entry, object and arguments.
     Call { entry: u16, this: u64, args: &'a [u8], seq: u64 },
+    /// The page guards saw the title store in these ranges: (address with the guard's origin in
+    /// its top 16 bits, length) pairs.
+    Written { ranges: &'a [u8], seq: u64 },
     /// `ExecuteCommandLists` on queue `queue`: the recordings of `lists` (None: a list never
     /// recorded or not closed, counted).
     Execute { queue: u64, lists: &'a [u64], seq: u64 },
@@ -159,6 +162,7 @@ impl Intake {
                     };
                     f(self, item);
                 }
+                WRITTEN => f(self, Item::Written { ranges: payload, seq }),
                 GONE if payload.len() >= 8 => {
                     let id = u64::from_le_bytes(payload[..8].try_into().expect("8 bytes"));
                     self.list_gone(id);

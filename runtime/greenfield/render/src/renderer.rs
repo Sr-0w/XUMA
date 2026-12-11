@@ -41,6 +41,9 @@ const INLINE_VIEWS: u32 = 1 << 16;
 
 /// Called with (timeline value, title fence, fence value) for each Signal.
 pub type OnSignal = Box<dyn FnMut(u64, u64, u64) + Send>;
+/// Called with page-guard requests: (title address, length, or length with bit 63 set to stop).
+/// The PE side guards those ranges and reports the title's stores in them (`WRITTEN` events).
+pub type OnGuard = Box<dyn FnMut(&[(u64, u64)]) + Send>;
 /// Called with a submission's timeline value and the timestamps its lists wrote (address, kind,
 /// count, stride), before `OnSubmit` for it.
 pub type OnStamps = Box<dyn FnMut(u64, Vec<(u64, u8, u32, u64)>) + Send>;
@@ -70,6 +73,7 @@ pub struct Counts {
     pub refills: u64,
     pub samplers: u64,
     pub rect_stages_missing: u64,
+    pub written: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -154,6 +158,7 @@ pub struct Renderer {
     pub on_submit: Option<OnSubmit>,
     pub on_remap: Option<OnRemap>,
     pub on_stamps: Option<OnStamps>,
+    pub on_guard: Option<OnGuard>,
     /// The timestamps of the lists being submitted.
     stamps: Vec<(u64, u8, u32, u64)>,
 }
@@ -258,6 +263,7 @@ impl Renderer {
             on_submit: None,
             on_remap: None,
             on_stamps: None,
+            on_guard: None,
             stamps: Vec::new(),
         })
     }
@@ -281,13 +287,23 @@ impl Renderer {
 
     fn item(&mut self, intake: &Intake, item: Item<'_>) {
         self.position = match &item {
-            Item::Create { seq, .. } | Item::Gone { seq, .. } | Item::Call { seq, .. } | Item::Execute { seq, .. } => *seq,
+            Item::Create { seq, .. } | Item::Gone { seq, .. } | Item::Call { seq, .. } | Item::Execute { seq, .. } | Item::Written { seq, .. } => *seq,
         };
         match item {
             Item::Create { entry, this, made, addresses, args, .. } => self.create(entry, this, made, addresses, args),
             Item::Gone { id, .. } => self.gone(id),
             Item::Call { entry, this, args, seq } => self.call(entry, this, args, seq),
             Item::Execute { queue, lists, .. } => self.execute(intake, queue, lists),
+            Item::Written { ranges, seq } => {
+                // The title's stores into guarded memory, told to the derived registry at their
+                // position (C8): the copies over them are filled again before later work.
+                let r: Vec<(u64, u64)> = ranges
+                    .chunks_exact(16)
+                    .map(|c| (frame::rd::u64_at(c, 0) & ((1 << 48) - 1), frame::rd::u64_at(c, 8)))
+                    .collect();
+                umem::derived::wrote_all_at(&r, seq, umem::derived::Writer::TitlePage);
+                self.counts.written += r.len() as u64;
+            }
         }
     }
 
@@ -424,8 +440,12 @@ impl Renderer {
         }
     }
 
-    /// Image `id` registered as a copy of title `range` at the renderer's position.
+    /// Image `id` registered as a copy of title `range` at the renderer's position, its range
+    /// guarded (the title's stores there come back as `WRITTEN` events).
     fn register(&mut self, id: u64, range: (u64, u64)) {
+        if let Some(f) = self.on_guard.as_mut() {
+            f(&[range]);
+        }
         let d = umem::derived::register_at(self.position, &[(umem::derived::Kind::TextureCopy, range, false)])[0];
         self.derived.insert(d, id);
         self.derived_of.insert(id, (d, range));
@@ -452,9 +472,12 @@ impl Renderer {
     }
 
     fn gone(&mut self, id: u64) {
-        if let Some((d, _)) = self.derived_of.remove(&id) {
+        if let Some((d, range)) = self.derived_of.remove(&id) {
             umem::derived::unregister(d);
             self.derived.remove(&d);
+            if let Some(f) = self.on_guard.as_mut() {
+                f(&[(range.0, range.1 | 1 << 63)]);
+            }
         }
         self.t.res.gone(id);
         self.images.gone(id, self.serial);

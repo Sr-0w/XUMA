@@ -46,6 +46,22 @@ pub fn set_arm_now(arm: extern "C" fn(*const u64, usize)) {
     let _ = ARM_NOW.set(arm);
 }
 
+/// Guard requests from another renderer (the new render core, `XUMA_RENDER=1`): (title address,
+/// length, or length | [`UNGUARD`] to stop), handed to the PE side as `publish` hands them.
+pub fn request_guards(requests: &[(u64, u64)]) {
+    if requests.is_empty() {
+        return;
+    }
+    let Some(arm) = ARM_NOW.get() else {
+        umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()).extend_from_slice(requests);
+        return;
+    };
+    let mut all = std::mem::take(&mut *umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner()));
+    all.extend_from_slice(requests);
+    let flat: Vec<u64> = all.iter().flat_map(|&(a, n)| [a, n]).collect();
+    arm(flat.as_ptr(), all.len());
+}
+
 /// Takes up to `max` requests.
 pub fn take_requests(max: usize) -> Vec<(u64, u64)> {
     let mut r = umem::lockwait::lock(&GUARD_REQUESTS).unwrap_or_else(|e| e.into_inner());

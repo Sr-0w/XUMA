@@ -568,6 +568,8 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         }
     };
     r.set_translate_dir(&translate_dir);
+    // Page guards over the texture copies (the PE side reports the title's stores there).
+    r.on_guard = Some(Box::new(|v| vkback::texwatch::request_guards(v)));
     r.on_stamps = Some(Box::new(|serial, stamps| {
         fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).stamps.extend(stamps.into_iter().map(|s| (serial, s)));
     }));
