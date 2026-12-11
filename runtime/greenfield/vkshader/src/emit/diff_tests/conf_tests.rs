@@ -19,7 +19,7 @@
 //! Switches: `XUMA_CONF_ONLY` (substring of `family/name`), `XUMA_CONF_LOCK` (a file: while it
 //! exists no case starts), `XUMA_CONF_REPORT` (a TSV the run
 //! appends one line per case and backend to), `XUMA_CONF_KEEP` (a folder: each case's source,
-//! containers and translated DXIL), `XUMA_SHADER_HOSTS` (as the other GPU tests).
+//! containers and translated DXIL), `XUMA_CONF_GPU=0` (the translation runs on WARP only), `XUMA_SHADER_HOSTS` (as the other GPU tests).
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -40,7 +40,7 @@ pub(super) enum Tol {
     /// The same bits, or two NaNs (their payloads are nobody's contract), or two floats at most
     /// this many representable values apart. `Ulp(0)` keeps the sign of a zero.
     Ulp(u32),
-    /// As `Ulp(0)`, or two normal floats within this relative difference.
+    /// As `Ulp(0)`, or two zeros of any sign, or two normal floats within this relative difference.
     Rel(f32),
     /// Not compared (a word the case leaves to the implementation).
     Free,
@@ -63,7 +63,7 @@ pub(super) fn same(tol: Tol, a: u32, b: u32) -> bool {
         Tol::Ulp(n) => a == b || is_nan(a) && is_nan(b) || n > 0 && !is_nan(a) && !is_nan(b) && (rank(a) - rank(b)).unsigned_abs() <= u64::from(n),
         Tol::Rel(eps) => {
             let (x, y) = (f32::from_bits(a), f32::from_bits(b));
-            same(Tol::Ulp(0), a, b) || x.is_normal() && y.is_normal() && (x - y).abs() <= eps * x.abs().max(y.abs())
+            same(Tol::Ulp(0), a, b) || x == 0.0 && y == 0.0 || x.is_normal() && y.is_normal() && (x - y).abs() <= eps * x.abs().max(y.abs())
         }
     }
 }
@@ -84,16 +84,19 @@ pub(super) struct Case {
     pub flags: Vec<String>,
     /// The result depends on which threads share a wave: the PC program is not run on WARP.
     pub wave: bool,
+    /// The root signature has four more root constants (`kx`), 20 user-data dwords: the console
+    /// keeps the constants and the tables in registers and spills the two root views.
+    pub spill: bool,
 }
 
 impl Case {
     pub(super) fn new(name: impl Into<String>, src: impl Into<String>) -> Self {
-        Case { name: name.into(), src: src.into(), slots: Vec::new(), rest: Tol::Bits, variants: vec![0, 1, 2], flags: Vec::new(), wave: false }
+        Case { name: name.into(), src: src.into(), slots: Vec::new(), rest: Tol::Bits, variants: vec![0, 1, 2], flags: Vec::new(), wave: false, spill: false }
     }
 }
 
 /// The root signature every case has (console and PC compile).
-const RS: &str = "RootConstants(num32BitConstants=4, b0), \
+const RS: &str = "RootConstants(num32BitConstants=CONSTANTS, b0), \
     DescriptorTable(SRV(t0, numDescriptors=10)), DescriptorTable(Sampler(s0, numDescriptors=3)), \
     DescriptorTable(UAV(u0, numDescriptors=5)), CBV(b1), SRV(t15), \
     StaticSampler(s3, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU=TEXTURE_ADDRESS_MIRROR, \
@@ -114,14 +117,25 @@ pub(super) const SLOTS: usize = 16;
 /// What every case sees. Thread `N` (0..255, `CS`: 8x8 threads, 2x2 groups) reads its four input
 /// dwords `FA`, `FB` (floats), `IA`, `IB` (integers) from `in0` and writes `OUT(slot, dword)`.
 const PRELUDE: &str = r#"
-cbuffer K : register(b0) { uint2 ku; float2 kf; };
-// (A case may declare its own views of the same registers, arrays among them: `ByteAddressBuffer
-// ins[2] : register(t0)`, `Texture2D<float4> texs[2] : register(t2)`, `RWByteAddressBuffer
-// outs[2] : register(u0)`.)
+cbuffer K : register(b0) { uint2 ku; float2 kf; KX };
+// (With `-DOWN_INS`, `-DOWN_TEXS`, `-DOWN_SMPS`, `-DOWN_OUTS` a pair of views is one array: `ins`,
+// `texs`, `smps`, `outs`, for cases that pick a view at a computed index.)
+#ifdef OWN_INS
+ByteAddressBuffer ins[2] : register(t0);
+#define in0 ins[0]
+#define in1 ins[1]
+#else
 ByteAddressBuffer in0 : register(t0);
 ByteAddressBuffer in1 : register(t1);
+#endif
+#ifdef OWN_TEXS
+Texture2D<float4> texs[2] : register(t2);
+#define tex texs[0]
+#define tex2 texs[1]
+#else
 Texture2D<float4> tex : register(t2);
 Texture2D<float4> tex2 : register(t3);
+#endif
 Buffer<float4> typed : register(t4);
 struct S { float a; uint b; float2 c; };
 StructuredBuffer<S> structured : register(t5);
@@ -129,13 +143,25 @@ TextureCube<float4> cubet : register(t6);
 Buffer<uint4> in_u8x4 : register(t7);
 Buffer<float4> in_unorm8x4 : register(t8);
 Buffer<float> in_half : register(t9);
+#ifdef OWN_SMPS
+SamplerState smps[2] : register(s0);
+#define smp_point smps[0]
+#define smp_linear smps[1]
+#else
 SamplerState smp_point : register(s0);
 SamplerState smp_linear : register(s1);
+#endif
 SamplerComparisonState smp_cmp : register(s2);
 SamplerState smp_static : register(s3);
 SamplerComparisonState smp_static_cmp : register(s4);
+#ifdef OWN_OUTS
+RWByteAddressBuffer outs[2] : register(u0);
+#define out0 outs[0]
+#define out1 outs[1]
+#else
 RWByteAddressBuffer out0 : register(u0);
 RWByteAddressBuffer out1 : register(u1);
+#endif
 RWTexture2D<float4> outt : register(u2);
 RWTexture2D<uint> ut : register(u3);
 RWBuffer<half4> hb : register(u4);
@@ -150,7 +176,7 @@ ByteAddressBuffer rootraw : register(t15);
 #define IB in0.Load(16 * N + 12)
 #define OUT(slot, v) out0.Store(64 * N + 4 * (slot), v)
 #define CS [RootSignature(RS)] [numthreads(8, 8, 1)] \
-    void cs(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, \
+    void cs(uint3 grp : SV_GroupID, uint3 thr : SV_GroupThreadID, \
             uint3 d : SV_DispatchThreadID, uint i : SV_GroupIndex)
 "#;
 
@@ -234,11 +260,12 @@ pub(super) fn inputs(variant: u32) -> Vec<u32> {
     out
 }
 
-/// The root constants: `ku` = (the variant, 5), `kf` = (0.75, -1.5). (Four dwords: with the three
+/// The root constants: `ku` = (the variant, 5), `kf` = (0.75, -1.5), and for a `spill` case `kx` =
+/// (11, 22, 33, 44). (Four dwords without `kx`: with the three
 /// tables and the two root views the root signature fills the console's 16 user-data registers
 /// exactly; the `spill` family has the larger ones.)
-fn constants(variant: u32) -> [u32; 4] {
-    [variant, 5, 0.75f32.to_bits(), (-1.5f32).to_bits()]
+fn constants(variant: u32) -> [u32; 8] {
+    [variant, 5, 0.75f32.to_bits(), (-1.5f32).to_bits(), 11, 22, 33, 44]
 }
 
 struct Tools {
@@ -258,7 +285,8 @@ fn tools() -> Tools {
 
 /// The text both compilers read.
 fn source(case: &Case) -> String {
-    format!("#define RS \"{RS}\"\n{PRELUDE}\n{}\n", case.src)
+    let (constants, kx) = if case.spill { ("8", "uint4 kx;") } else { ("4", "") };
+    format!("#define KX {kx}\n#define RS \"{}\"\n{PRELUDE}\n{}\n", RS.replace("CONSTANTS", constants), case.src)
 }
 
 /// The flags both compilers get.
@@ -282,6 +310,8 @@ fn container(t: &Tools, family: &str, case: &Case, side: &str) -> Result<Vec<u8>
     let mut h = blake3::Hasher::new();
     h.update(text.as_bytes());
     h.update(flags.join(" ").as_bytes());
+    // (The compilers' own versions are not in the key: fixtures are regenerated by emptying the
+    // folder when the console compiler changes.)
     let key = &h.finalize().to_hex()[..16];
     let name = format!("{}.{key}.{side}.cso", stem(family, case));
     let fixture = t.fixtures.as_ref().map(|d| d.join(&name));
@@ -361,7 +391,7 @@ fn opcodes(container: &[u8]) -> (BTreeSet<&'static str>, usize) {
 }
 
 /// The console's user-data words of a translated program.
-fn user_data(s: &HostShader, k: &[u32; 4]) -> Result<Vec<u32>, String> {
+fn user_data(s: &HostShader, k: &[u32; 8]) -> Result<Vec<u32>, String> {
     let mut data = vec![0; (s.user_data_dwords() as usize).max(1)];
     for u in &s.user_data {
         data[u.index as usize] = match (u.root, u.slot) {
@@ -470,7 +500,7 @@ fn stride_table(views: &[View]) -> Vec<u32> {
 /// The root arguments of a translated program: its user data, then its root views in root
 /// parameter order (the CBV `b1` is the title's parameter 4, the SRV `t15` its 5, the stride
 /// table the translator's own 255).
-fn our_roots(s: &HostShader, k: &[u32; 4], data: &Data, views: &[View], strides: bool) -> Result<Vec<(u32, Root)>, String> {
+fn our_roots(s: &HostShader, k: &[u32; 8], data: &Data, views: &[View], strides: bool) -> Result<Vec<(u32, Root)>, String> {
     let mut roots = vec![(0, Root::Constants(user_data(s, k)?))];
     let mut root_views: Vec<(u8, bool)> = s.root_cbvs.iter().map(|&r| (r, false)).chain(s.root_srvs.iter().map(|&r| (r, true))).collect();
     root_views.sort_unstable();
@@ -512,6 +542,8 @@ pub(super) struct Outcome {
     pub insts: usize,
     /// Words compared per backend run.
     pub words: usize,
+    /// Ours (the D3D12 lowering) on WARP, where WARP takes the program.
+    pub warp: Verdict,
     pub d3d12: Verdict,
     pub vulkan: Verdict,
     /// Words where the two PC references differ from each other under the case's tolerance.
@@ -566,7 +598,7 @@ impl Runner {
     }
 
     fn run(&self, family: &str, case: &Case) -> Outcome {
-        let mut out = Outcome { name: format!("{family}/{}", case.name), ops: BTreeSet::new(), insts: 0, words: 0, d3d12: Verdict::NotRun, vulkan: Verdict::NotRun, refs_differ: 0, setup: None };
+        let mut out = Outcome { name: format!("{family}/{}", case.name), ops: BTreeSet::new(), insts: 0, words: 0, warp: Verdict::NotRun, d3d12: Verdict::NotRun, vulkan: Verdict::NotRun, refs_differ: 0, setup: None };
         let console = match container(&self.tools, family, case, "console") {
             Ok(c) => c,
             Err(e) => {
@@ -605,7 +637,7 @@ impl Runner {
             let views = data.views();
             let table = |sampler, index| Root::Table { sampler, index };
             let roots = vec![
-                (0, Root::Constants(constants(variant).to_vec())),
+                (0, Root::Constants(constants(variant)[..if case.spill { 8 } else { 4 }].to_vec())),
                 (1, table(false, SRV_AT)),
                 (2, table(true, 1)),
                 (3, table(false, UAV_AT)),
@@ -676,6 +708,27 @@ impl Runner {
                 }
             }
         };
+        // Ours on WARP first, where it runs there: a translation that never ends, or that the
+        // device does not survive, must not reach the GPU other work shares (a device lost there
+        // is lost for every process). The line before it names the case if the process has to be
+        // stopped.
+        if let Some(w) = self.warp.as_ref().filter(|_| d3d12_on()) {
+            if let Ok((root, pso)) = w.compute_pipeline(&shader.d3d12) {
+                eprintln!("{}: ours on WARP", out.name);
+                out.warp = judge(&|v, data, views| {
+                    let roots = our_roots(&shader.d3d12, &constants(v), data, views, true)?;
+                    w.dispatch(&root, &pso, &Dispatch { roots, views, samplers: &samplers(), groups: [2, 2, 1] })
+                });
+                if let Verdict::Refused(e) = &out.warp {
+                    out.d3d12 = Verdict::Refused(format!("not run on the GPU: on WARP: {e}"));
+                    out.vulkan = out.d3d12.clone();
+                    return out;
+                }
+            }
+        }
+        if std::env::var("XUMA_CONF_GPU").is_ok_and(|v| v == "0") {
+            return out;
+        }
         if d3d12_on() {
             out.d3d12 = match hw.compute_pipeline(&shader.d3d12) {
                 Ok((root, pso)) => judge(&|v, data, views| {
@@ -713,7 +766,7 @@ fn report_line(o: &Outcome) -> String {
         Verdict::NotRun => "not-run".to_owned(),
     };
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         o.name,
         o.setup.as_deref().unwrap_or("ok").replace(['\n', '\t'], " "),
         o.insts,
@@ -721,6 +774,7 @@ fn report_line(o: &Outcome) -> String {
         o.refs_differ,
         v(&o.d3d12),
         v(&o.vulkan),
+        v(&o.warp),
         o.ops.iter().copied().collect::<Vec<_>>().join(",")
     )
 }
@@ -772,7 +826,7 @@ fn run_family(family: &str, cases: Vec<Case>) {
         let bad = |v: &Verdict| matches!(v, Verdict::Mismatch(..) | Verdict::Refused(_));
         let failed = bad(&o.d3d12) || bad(&o.vulkan);
         let cols: Vec<&str> = line.split('\t').collect();
-        eprintln!("{full}: {} instructions, {} words; d3d12 {}; vulkan {}{}", o.insts, o.words, cols[5], cols[6], if o.refs_differ > 0 { format!("; the PC references differ in {} words", o.refs_differ) } else { String::new() });
+        eprintln!("{full}: {} instructions, {} words; d3d12 {}; vulkan {}; warp {}{}", o.insts, o.words, cols[5], cols[6], cols[7].split(';').next().unwrap_or_default(), if o.refs_differ > 0 { format!("; the PC references differ in {} words", o.refs_differ) } else { String::new() });
         match (failed, known) {
             (true, Some(why)) => eprintln!("{full}: known ({why})"),
             (true, None) => failures.push(format!("{full}: d3d12 {}; vulkan {}", cols[5], cols[6])),
@@ -829,6 +883,7 @@ fn tol(word: &str) -> Result<Tol, String> {
 /// * `# ...`: a comment (outside `hlsl` blocks);
 /// * `case <name>`: a new case; then, for it:
 /// * `flags <compiler flags>`, `variants <n> ...` ([`inputs`]), `wave` ([`Case::wave`]),
+///   `spill` ([`Case::spill`]),
 ///   `rest <tol>` (every word no slot names);
 /// * `pre <hlsl>`: statements before the outputs (several lines add up);
 /// * `f <tol> <expr>`: the next `OUT` slot is this float expression's bits;
@@ -863,6 +918,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Case>, String> {
             "flags" => case.flags = rest.split_whitespace().map(str::to_owned).collect(),
             "variants" => case.variants = rest.split_whitespace().map(|v| v.parse().map_err(|_| at(format!("variant `{v}`")))).collect::<Result<_, _>>()?,
             "wave" => case.wave = true,
+            "spill" => case.spill = true,
             "rest" => case.rest = tol(rest).map_err(at)?,
             "pre" => {
                 form.0.push_str("    ");
@@ -972,6 +1028,71 @@ fn the_corpus_translates() {
     eprintln!("{done} cases translate; refused: {refused:#?}");
     let unknown: Vec<&String> = refused.iter().filter(|r| !KNOWN.iter().any(|k| r.starts_with(&format!("{}:", k.0)))).collect();
     assert!(unknown.is_empty(), "{unknown:#?}");
+}
+
+/// A tool: the console instructions of a store of title programs (`XUMA_CENSUS_STORE`, else the
+/// local shader store, opened read-only) against those of the corpus's fixtures: per instruction
+/// name, how many the store has in how many containers, and how many cases of the corpus have it.
+/// Written as a TSV to `XUMA_CONF_CENSUS`; the summary on stderr.
+#[test]
+#[ignore = "a tool: reads the local shader store"]
+fn the_corpus_against_a_store() {
+    use std::collections::BTreeMap;
+    let dir = std::env::var_os("XUMA_CENSUS_STORE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/boxon/shader-store")))
+        .expect("a store");
+    // name -> (instructions, containers)
+    let mut store: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut containers = 0usize;
+    vkback::shaderdb::with_readonly(&dir.join("source.sqlite"), vkback::shaderdb::Kind::Source, |db| {
+        for (stage, hash, _) in db.containers()? {
+            let Some(bytes) = db.container(&stage, &hash)? else { continue };
+            containers += 1;
+            let mut here: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let progs = crate::Container::parse(&bytes).ok().and_then(|c| c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)).map(|p| crate::native_programs(p.data)));
+            for p in progs.into_iter().flatten().flatten() {
+                for name in crate::gfx10::decode(&p.code).into_iter().flatten().filter_map(|i| i.name()) {
+                    *here.entry(name).or_default() += 1;
+                }
+            }
+            for (name, n) in here {
+                let e = store.entry(name).or_default();
+                e.0 += n;
+                e.1 += 1;
+            }
+        }
+        Ok(())
+    })
+    .expect("the store's source database");
+    let t = Tools { console: None, pc: None, fixtures: tools().fixtures };
+    let mut corpus_ops: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for (family, cases) in corpus() {
+        for case in &cases {
+            if let Ok(c) = container(&t, &family, case, "console") {
+                for name in opcodes(&c).0 {
+                    *corpus_ops.entry(name).or_default() += 1;
+                }
+            }
+        }
+    }
+    let total: usize = store.values().map(|v| v.0).sum();
+    let covered: usize = store.iter().filter(|(n, _)| corpus_ops.contains_key(*n)).map(|(_, v)| v.0).sum();
+    let names = store.keys().filter(|n| corpus_ops.contains_key(*n)).count();
+    eprintln!("{containers} containers, {} instruction names, {total} instructions; the corpus has {names} of the names, {:.2}% of the instructions; {} names of the corpus are not in the store", store.len(), 100.0 * covered as f64 / total.max(1) as f64, corpus_ops.keys().filter(|n| !store.contains_key(*n)).count());
+    let mut rows: Vec<(&str, usize, usize, usize)> = store.iter().map(|(n, v)| (*n, v.0, v.1, corpus_ops.get(n).copied().unwrap_or(0))).collect();
+    rows.extend(corpus_ops.iter().filter(|(n, _)| !store.contains_key(*n)).map(|(n, c)| (*n, 0, 0, *c)));
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    if let Some(path) = std::env::var_os("XUMA_CONF_CENSUS") {
+        let mut out = String::from("instruction\tin the store\tcontainers\tcases of the corpus\n");
+        for (n, i, c, k) in &rows {
+            out.push_str(&format!("{n}\t{i}\t{c}\t{k}\n"));
+        }
+        std::fs::write(path, out).expect("the census file");
+    }
+    for (n, i, c, _) in rows.iter().filter(|r| r.3 == 0).take(40) {
+        eprintln!("not in the corpus: {n} ({i} instructions, {c} containers)");
+    }
 }
 
 /// The corpus parses, and its names are unique (they name the fixtures).
