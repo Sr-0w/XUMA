@@ -600,12 +600,14 @@ name = "xuma-render"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "blake3",
  "boxon-vkshader",
  "frame",
  "rusqlite",
  "serde_json",
  "umem",
  "vicrec",
+ "windows-sys",
 ]
 
 [[package]]

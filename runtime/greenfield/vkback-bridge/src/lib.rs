@@ -377,6 +377,9 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     umem::set_warn_sink(Box::new(|s: &str| log_line(s)));
+    if std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1") {
+        return renderer_xuma(rx, m);
+    }
     vkback::hotkey::set_sink(Box::new(|s: &str| log_line(s)));
     let dir = env_path("VKB_LIVE_DIR", std::env::temp_dir().join("vkback-live"));
     let _ = std::fs::create_dir_all(&dir);
@@ -532,6 +535,68 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
                 QUEUED.fetch_sub(d.len() as u64, Relaxed);
             }
             return;
+        }
+    }
+}
+
+/// The new render core (`XUMA_RENDER=1`, docs/xuma/render-core.md): the title's batches straight
+/// into `xuma_render::renderer::Renderer` on this thread; the title's fences answered from its
+/// timeline by the same watcher as vkback's.
+fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memory>) {
+    log_line("xuma-render: the new render core renders this run (XUMA_RENDER=1)");
+    // The translations database of the translator build in use (as vkback finds it).
+    let store = vkback::shaderstore::dir();
+    let db_base = store.as_deref().map(vkback::shaderstore::db_base);
+    let translate_dir = std::env::var_os("VKB_TRANSLATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("translate-dir").unwrap_or_else(|| vkback::shader::default_tool_path("translate-dir")));
+    let probe = std::env::var_os("VKB_DXIL_PROBE").map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("dxil-probe").unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe")));
+    let db = match (db_base, vkback::shader::cache_folder(&translate_dir, &probe)) {
+        (Some(base), Ok((folder, _))) => Some(vkback::shaderdb::tr_path(&base, &folder)),
+        _ => None,
+    };
+    log_line(&format!("xuma-render: translations {}", db.as_ref().map_or("none".into(), |p| p.display().to_string())));
+    let mut r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xuma_render::renderer::Renderer::new(m.clone(), db.as_deref()))) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            log_line(&format!("xuma-render: did not start: {e}"));
+            STOPPED.store(true, Relaxed);
+            return;
+        }
+        Err(_) => {
+            log_line("xuma-render: panicked while starting");
+            STOPPED.store(true, Relaxed);
+            return;
+        }
+    };
+    r.on_submit = Some(Box::new(|serial| {
+        fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).submits.push_back((serial, std::time::Instant::now()));
+        fence_state().1.notify_all();
+    }));
+    r.on_signal = Some(Box::new(|serial, fence, value| {
+        SIGNALS.fetch_add(1, Relaxed);
+        fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).signals.push_back((serial, fence, value));
+        fence_state().1.notify_all();
+    }));
+    let (dev, timeline) = (r.g.dev.clone(), r.timeline());
+    std::thread::Builder::new().name("xuma-fences".into()).spawn(move || watcher(dev, timeline)).ok();
+    log_line("xuma-render: up; the title's fences are answered from its timeline");
+    let mut last_report = std::time::Instant::now();
+    while let Ok(data) = rx.recv() {
+        let t0 = std::time::Instant::now();
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.batch(&data))).is_ok();
+        BUSY_US.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+        QUEUED.fetch_sub(data.len() as u64, Relaxed);
+        HANDLED.fetch_add(1, Relaxed);
+        if !ok {
+            log_line("xuma-render: panicked on a batch; it stops (the title goes on)");
+            STOPPED.store(true, Relaxed);
+            while let Ok(d) = rx.recv() {
+                QUEUED.fetch_sub(d.len() as u64, Relaxed);
+            }
+            return;
+        }
+        if last_report.elapsed() >= std::time::Duration::from_secs(5) {
+            log_line(&r.report());
+            last_report = std::time::Instant::now();
         }
     }
 }
@@ -704,6 +769,7 @@ extern "C" fn live_window(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     log_line(&format!("vkback live: the title's window {:#x} (client {}x{})", c.a[0], c.a[1], c.a[2]));
     vkback::present::set_game_window(c.a[0]);
+    xuma_render::present::set_window(c.a[0]);
     c.ret = 0;
     0
 }

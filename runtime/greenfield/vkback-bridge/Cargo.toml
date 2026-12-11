@@ -12,4 +12,6 @@ crate-type = ["rlib"]
 ash = "=0.38.0"
 umem = { path = "../umem" }
 vkback = { path = "../vkback" }
+# The new render core (XUMA_RENDER=1; vkback stays the default and the reference until parity).
+xuma-render = { path = "../render" }
 windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }

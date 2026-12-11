@@ -17,7 +17,12 @@ umem = { path = "../umem" }
 ash = "=0.38.0"
 # The translator's meta (JSON) and its database (the probes read translations).
 serde_json = "1"
+# The shader store's content address of a container (BLAKE3, first 16 bytes).
+blake3 = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

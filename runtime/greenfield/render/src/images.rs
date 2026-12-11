@@ -178,6 +178,11 @@ impl Images {
         Ok(())
     }
 
+    /// The id of the image with Vulkan handle `image`.
+    pub fn id_of(&self, image: vk::Image) -> Option<u64> {
+        self.by_id.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id)
+    }
+
     /// The images made since the last call, for their move to `GENERAL` (whole image).
     pub fn take_new(&mut self, out: &mut Vec<(vk::Image, vk::ImageAspectFlags)>) {
         for img in self.by_id.values_mut().filter(|i| i.fresh) {

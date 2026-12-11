@@ -1,0 +1,612 @@
+//! The render core assembled: the title's stream in, command buffers out, in the title's order.
+//!
+//! The front thread owns every table: objects (resources, images, heaps, pipelines), the view
+//! cache and the heap. It handles the stream's items in order:
+//! * creations and the view-table events update the tables (a view's descriptor is written when
+//!   its entry changes, never per slot read);
+//! * an Execute builds its lists' tapes and records one command buffer: first the setup (new
+//!   images to `GENERAL`, texture fills), then each list's tape. The command buffer is submitted
+//!   with the next timeline value, after umem's binds so far (the reader contract);
+//! * a Signal maps the queue's last timeline value to the title's fence value, answered when the
+//!   GPU reaches it (`on_signal`, the bridge's fence watcher).
+//!
+//! What is not handled yet is counted by kind and reported (`report`), never dropped silently.
+
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::sync::Arc;
+
+use ash::vk;
+use frame::decode::{self, Call, Create};
+use frame::views::{View, ViewTable};
+use vicrec::Entry;
+
+use crate::entries::{BufferRes, EntryStats, EntryWriter, Resources};
+use crate::fill::Fills;
+use crate::front::{Catalog, ListBuilder, PipelineEntry, TargetInfo};
+use crate::gpu::Gpu;
+use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
+use crate::images::Images;
+use crate::pipelines::Pipelines;
+use crate::push::PushCtx;
+use crate::sampler::SamplerLimits;
+use crate::stream::{Intake, Item};
+use crate::tape::{Scratch, Tape, TapePool};
+use crate::views::{Fx, ViewCache};
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+
+/// Inline views' arena: below the null run at the top of the shaders' heap.
+const INLINE_VIEWS: u32 = 1 << 16;
+
+/// Called with (timeline value, title fence, fence value) for each Signal.
+pub type OnSignal = Box<dyn FnMut(u64, u64, u64) + Send>;
+/// Called with each submission's timeline value.
+pub type OnSubmit = Box<dyn FnMut(u64) + Send>;
+
+/// Counts of what the renderer did and left out (rule 5).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub executes: u64,
+    pub lists: u64,
+    pub lists_unknown: u64,
+    pub submits: u64,
+    pub creates_failed: u64,
+    pub pipelines_made: u64,
+    pub pipelines_failed: u64,
+    pub pipelines_untranslated: u64,
+    pub images_failed: u64,
+    pub calls_undecoded: u64,
+    pub calls_pending: u64,
+}
+
+/// A title pipeline as created: its shaders (stage, container hash) and graphics state.
+struct PipelineSource {
+    shaders: Vec<(String, String)>,
+    graphics: Option<Box<frame::gfx::GraphicsState>>,
+}
+
+/// What the lists read while they are built: written by the front between Executes only, read
+/// by the builders (`Catalog`), shared by reference with no lock.
+pub struct Tables {
+    mem: Arc<umem::Memory>,
+    entries: FxMap<u64, PipelineEntry>,
+    view_heaps: FxMap<u64, u64>,
+    res: Resources,
+    targets: FxMap<(u64, [u32; 6], bool), TargetInfo>,
+    zero: u64,
+    tables: u64,
+}
+
+pub struct Renderer {
+    pub g: Arc<Gpu>,
+    t: Tables,
+    heap: Heap,
+    table: ViewTable,
+    views: ViewCache,
+    images: Images,
+    fills: Fills,
+    pipes: Pipelines,
+    sources: FxMap<u64, PipelineSource>,
+    heaps: FxMap<u64, u64>,
+    intake: Intake,
+    tapes: TapePool,
+    builder: ListBuilder,
+    scratch: Scratch,
+    translations: Option<rusqlite::Connection>,
+    /// The zero buffer root views never set read (its address is `t.zero`), kept alive here.
+    _zero: crate::gpu::Buffer,
+    presenter: crate::present::Presenter,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    timeline: vk::Semaphore,
+    serial: u64,
+    mesh: ash::ext::mesh_shader::Device,
+    in_flight: std::collections::VecDeque<(u64, vk::CommandBuffer)>,
+    pub entry_stats: EntryStats,
+    pub counts: Counts,
+    pub on_signal: Option<OnSignal>,
+    pub on_submit: Option<OnSubmit>,
+}
+
+impl Renderer {
+    /// The renderer on umem's device; `translations`: the translator's database to read.
+    pub fn new(mem: Arc<umem::Memory>, translations: Option<&std::path::Path>) -> Result<Renderer, String> {
+        let g = Arc::new(Gpu::new(mem.clone()));
+        let heap = Heap::new(&g)?;
+        let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+        let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
+        let fills = Fills::new(&g)?;
+        let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
+        // SAFETY: the mapped zero buffer is not read by the GPU yet.
+        unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };
+        let translations = translations.and_then(|p| rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok());
+        let inline_base = RAW_TWIN - 1 - crate::heap::NULL_RUN - INLINE_VIEWS;
+        let views = ViewCache::new(VIEWS_AT, inline_base - VIEWS_AT, inline_base, INLINE_VIEWS);
+        // SAFETY: object creation on a live device.
+        let (queue, pool, timeline) = unsafe {
+            let queue = g.dev.get_device_queue(g.family, 0);
+            let pool = g
+                .dev
+                .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
+                .map_err(|e| format!("command pool: {e}"))?;
+            let mut tl = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let timeline = g.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None).map_err(|e| format!("timeline: {e}"))?;
+            (queue, pool, timeline)
+        };
+        // umem's unbinds wait for the reader timeline at the last value submitted (the contract
+        // every reader of title memory keeps): this timeline is the reader.
+        mem.set_reader_timeline(timeline);
+        mem.reader_reserve(1);
+        let mesh = ash::ext::mesh_shader::Device::new(&g.instance, &g.dev);
+        let g_ref = g.clone();
+        let t = Tables {
+            mem: mem.clone(),
+            entries: FxMap::default(),
+            view_heaps: FxMap::default(),
+            res: Resources::default(),
+            targets: FxMap::default(),
+            zero: zero.addr,
+            tables: heap.tables.addr,
+        };
+        Ok(Renderer {
+            g,
+            t,
+            heap,
+            table: ViewTable::default(),
+            views,
+            images: Images::default(),
+            fills,
+            pipes,
+            sources: FxMap::default(),
+            heaps: FxMap::default(),
+            intake: Intake::default(),
+            tapes: TapePool::default(),
+            builder: ListBuilder::default(),
+            scratch: Scratch::default(),
+            translations,
+            presenter: crate::present::Presenter::new(&g_ref),
+            _zero: zero,
+            queue,
+            pool,
+            timeline,
+            serial: 0,
+            mesh,
+            in_flight: std::collections::VecDeque::new(),
+            entry_stats: EntryStats::default(),
+            counts: Counts::default(),
+            on_signal: None,
+            on_submit: None,
+        })
+    }
+
+    pub fn timeline(&self) -> vk::Semaphore {
+        self.timeline
+    }
+
+    /// One batch of the title's stream.
+    pub fn batch(&mut self, bytes: &[u8]) {
+        let mut intake = std::mem::take(&mut self.intake);
+        intake.batch(bytes, |intake, item| self.item(intake, item));
+        self.intake = intake;
+    }
+
+    fn item(&mut self, intake: &Intake, item: Item<'_>) {
+        match item {
+            Item::Create { entry, this, made, addresses, args, .. } => self.create(entry, this, made, addresses, args),
+            Item::Gone { id, .. } => self.gone(id),
+            Item::Call { entry, this, args, .. } => self.call(entry, this, args),
+            Item::Execute { queue, lists, .. } => self.execute(intake, queue, lists),
+        }
+    }
+
+    fn create(&mut self, entry: u16, this: u64, made: u64, addresses: &[u8], args: &[u8]) {
+        let Ok(c) = decode::decode_create(entry, this, made, addresses, args) else {
+            self.counts.creates_failed += 1;
+            return;
+        };
+        if made == 0 {
+            return;
+        }
+        let first = c.addresses.first().copied();
+        match c.create {
+            Create::DescriptorHeap { desc } => {
+                let d = desc.unwrap_or(&[]);
+                let kind = frame::rd::u32_at(d, 0);
+                if let Some(start) = frame::objects::placed_heap_start(d).or(first) {
+                    if kind == 0 {
+                        self.t.view_heaps.insert(made, start);
+                    }
+                }
+            }
+            Create::Heap { .. } => {
+                if let Some(a) = first {
+                    self.heaps.insert(made, a);
+                }
+            }
+            Create::Committed { desc: Some(d), .. } | Create::Committed3 { desc: Some(d), .. } => self.resource(made, d, first),
+            Create::AtAddress { address, desc: Some(d), .. } => self.resource(made, d, Some(address)),
+            Create::Placed { heap, offset, desc: Some(d), .. } => {
+                let at = self.heaps.get(&heap).map(|h| h + offset);
+                self.resource(made, d, at);
+            }
+            Create::Pipeline { shaders, graphics } => {
+                let list = shaders.iter().map(|(stage, code)| ((*stage).to_owned(), hex16(code))).collect();
+                let graphics = graphics.and_then(frame::gfx::GraphicsState::parse).map(Box::new);
+                self.sources.insert(made, PipelineSource { shaders: list, graphics });
+                self.t.entries.remove(&made);
+            }
+            _ => {}
+        }
+    }
+
+    fn resource(&mut self, id: u64, d: frame::d3d::ResourceDesc, address: Option<u64>) {
+        if d.is_buffer() {
+            if let Some(a) = address {
+                self.t.res.buffer_made(id, BufferRes { address: a, size: d.width });
+            }
+            return;
+        }
+        let key = frame::texture::TexKey::Object(id);
+        let Some(info) = frame::texture::TextureInfo::build(key, d, address, None, 0) else { return };
+        if self.images.make(&self.g, id, info).is_err() {
+            self.counts.images_failed += 1;
+        }
+    }
+
+    fn gone(&mut self, id: u64) {
+        self.t.res.gone(id);
+        self.images.gone(id, self.serial);
+        self.t.entries.remove(&id);
+        self.sources.remove(&id);
+        self.t.view_heaps.remove(&id);
+        self.t.targets.retain(|k, _| k.0 != id);
+    }
+
+    fn call(&mut self, entry: u16, this: u64, args: &[u8]) {
+        let Ok(rec) = decode::decode_call(entry, this, args) else {
+            self.counts.calls_undecoded += 1;
+            return;
+        };
+        if self.table.apply(&rec.call) {
+            match rec.call {
+                Call::ViewEntry { i, generation, .. } => {
+                    if let Some((view, g)) = self.table.entries.get(i as usize).cloned() {
+                        if g == generation {
+                            let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
+                            self.views.entry_changed(i, generation, &view, &mut w);
+                        }
+                    }
+                }
+                Call::ViewForget { i, .. } => {
+                    let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
+                    self.views.entry_forgotten(i, &mut w);
+                }
+                Call::ViewShape { number, .. } => {
+                    if let Some(shape) = self.table.shapes.get(number as usize) {
+                        self.heap.set_shape_row(number, shape_row(shape));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match rec.call {
+            Call::Signal { fence, value } => {
+                if let Some(f) = self.on_signal.as_mut() {
+                    f(self.serial, fence, value);
+                }
+            }
+            Call::Present { resources, .. } => self.present(&resources),
+            Call::Wait { .. } | Call::FenceSignal { .. } => {}
+            _ => self.counts.calls_pending += 1,
+        }
+    }
+
+    /// The pipeline `id`, made on first use from its translations.
+    fn pipeline(&mut self, id: u64) {
+        if self.t.entries.contains_key(&id) {
+            return;
+        }
+        let Some(src) = self.sources.get(&id) else { return };
+        let Some(db) = self.translations.as_ref() else { return };
+        let mut stages = Vec::with_capacity(src.shaders.len());
+        for (stage, hash) in &src.shaders {
+            let base = if stage == "pixel" || stage == "PS" { 32 } else { 0 };
+            let row: Option<(Vec<u8>, Vec<u8>)> = db
+                .query_row("SELECT s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base WHERE s.hash = ?1 AND s.base = ?2", rusqlite::params![hash, base], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok();
+            match row.and_then(|(m, c)| crate::translation::parse(&m, &c, base).ok()) {
+                Some(t) => stages.push(t),
+                None => {
+                    self.counts.pipelines_untranslated += 1;
+                    return;
+                }
+            }
+        }
+        let made = match &src.graphics {
+            Some(g) => {
+                let refs: Vec<_> = stages.iter().collect();
+                self.pipes.graphics(&self.g.dev, &refs, g)
+            }
+            None if stages.len() == 1 => self.pipes.compute(&self.g.dev, &stages[0]),
+            None => Err("a pipeline without state of several stages".into()),
+        };
+        match made {
+            Ok(p) => {
+                self.t.entries.insert(id, p);
+                self.counts.pipelines_made += 1;
+            }
+            Err(_) => self.counts.pipelines_failed += 1,
+        }
+    }
+
+    /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
+    fn prepare(&mut self, list: &crate::stream::ListRec) {
+        for c in &list.calls {
+            if c.entry == Entry::SetPipeline as u16 || c.entry == Entry::ListReset as u16 {
+                let a = list.args(c);
+                let id = if c.entry == Entry::SetPipeline as u16 { frame::rd::u64_at(a, 0) } else { frame::rd::u64_at(a, 8) };
+                if id != 0 {
+                    self.pipeline(id);
+                }
+            }
+        }
+        for (_, r) in &list.targets {
+            let depth = r.tag == frame::views::DSV_TAG;
+            let key = (r.resource, r.desc, depth);
+            if self.t.targets.contains_key(&key) {
+                continue;
+            }
+            if let Some(t) = self.make_target(r.resource, &r.desc, depth) {
+                self.t.targets.insert(key, t);
+            }
+        }
+    }
+
+    /// An attachment view of image `resource` from its RTV/DSV description words.
+    fn make_target(&mut self, resource: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+        let img = self.images.get(resource)?;
+        let (image, extent0, mips, layers, img_depth, img_stencil, format) = (img.image, img.extent, img.mips, img.layers, img.depth, img.stencil, img.format);
+        // RTV/DSV: format, dimension, then (DSV: flags) the union; a texture 2D: mip slice, an array:
+        // mip slice, first slice, size.
+        let (u, dim) = if depth { (3usize, d[1]) } else { (2usize, d[1]) };
+        let (mip, first, count) = match dim {
+            3 | 5 | 7 => (if dim == 7 { 0 } else { d[u] }, if dim == 7 { d[u] } else { d[u + 1] }, if dim == 7 { d[u + 1] } else { d[u + 2] }),
+            8 => (d[u], d[u + 1], d[u + 2]),
+            _ => (d[u.min(5)], 0, 1),
+        };
+        let mip = mip.min(mips.saturating_sub(1));
+        let first = first.min(layers.saturating_sub(1));
+        let count = if count == 0 || count == u32::MAX { layers - first } else { count.min(layers - first) };
+        let aspect = if img_depth {
+            if img_stencil { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH }
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
+        let view_format = if img_depth || d[0] == 0 { format } else { frame::vkformat::vk_format(d[0]).filter(|m| m.vk != 0).map_or(format, |m| vk::Format::from_raw(m.vk as i32)) };
+        let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: first, layer_count: count.max(1) };
+        let ty = if count > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if img_depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT });
+        let ci = vk::ImageViewCreateInfo::default().image(image).view_type(ty).format(view_format).subresource_range(range).push_next(&mut usage);
+        // SAFETY: object creation on a live device; the image is alive (kept until its GONE).
+        let view = unsafe { self.g.dev.create_image_view(&ci, None) }.ok()?;
+        let extent = vk::Extent2D { width: (extent0.width >> mip).max(1), height: (extent0.height >> mip).max(1) };
+        Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil })
+    }
+
+    fn execute(&mut self, intake: &Intake, _queue: u64, lists: &[u64]) {
+        self.counts.executes += 1;
+        for &l in lists {
+            if let Some(r) = intake.list(l) {
+                self.prepare(r);
+            }
+        }
+        let value = self.serial + 1;
+        // Setup: new images to GENERAL, then their fills.
+        let mut setup = self.tapes.take();
+        let mut fresh = Vec::new();
+        self.images.take_new(&mut fresh);
+        let mut fills = Vec::new();
+        for &(image, aspect) in &fresh {
+            let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+            setup.barrier(
+                &[],
+                &[crate::tape::ImageBarrier {
+                    mem: crate::tape::MemBarrier { src_stage: vk::PipelineStageFlags2::NONE, src_access: vk::AccessFlags2::NONE, dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE },
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::GENERAL,
+                    image,
+                    range,
+                }],
+            );
+            fills.push(image);
+        }
+        for img in fills {
+            if let Some(id) = self.images.id_of(img) {
+                if let Some(i) = self.images.get(id) {
+                    self.fills.fill(&self.g, &mut setup, i, value);
+                }
+            }
+        }
+        let mut tapes = Vec::with_capacity(lists.len());
+        for &l in lists {
+            let Some(r) = intake.list(l) else {
+                self.counts.lists_unknown += 1;
+                continue;
+            };
+            let initial = r.calls.first().filter(|c| c.entry == Entry::ListReset as u16).map_or(0, |c| frame::rd::u64_at(r.args(c), 8));
+            self.builder.begin(self.tapes.take(), initial);
+            for c in &r.calls {
+                match decode::decode_call(c.entry, l, r.args(c)) {
+                    Ok(rec) => self.builder.call(&rec.call, &self.t, Some(r)),
+                    Err(_) => self.counts.calls_undecoded += 1,
+                }
+            }
+            tapes.push(self.builder.finish());
+            self.counts.lists += 1;
+        }
+        self.submit(setup, tapes, value);
+    }
+
+    fn submit(&mut self, setup: Tape, tapes: Vec<Tape>, value: u64) {
+        // SAFETY: one command buffer recorded on this thread from tapes whose handles are alive
+        // until it completes (images and views go through the retire queues).
+        unsafe {
+            let cb = match self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) {
+                Ok(v) => v[0],
+                Err(_) => return,
+            };
+            let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
+            setup.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut self.scratch);
+            for t in &tapes {
+                t.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut self.scratch);
+            }
+            let _ = self.g.dev.end_command_buffer(cb);
+            let w = self.g.mem.submit_wait(Some((self.timeline, value)));
+            let (ws, wv) = match w {
+                Some((s, v)) => (vec![s], vec![v]),
+                None => (vec![], vec![]),
+            };
+            let st = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+            let sig = [self.timeline];
+            let sv = [value];
+            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+            let cbs = [cb];
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&sig).push_next(&mut tsi);
+            if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
+                self.serial = value;
+                self.counts.submits += 1;
+                self.in_flight.push_back((value, cb));
+                if let Some(f) = self.on_submit.as_mut() {
+                    f(value);
+                }
+            }
+        }
+        self.tapes.give(setup);
+        for t in tapes {
+            self.tapes.give(t);
+        }
+        self.retire();
+    }
+
+    /// The title's present: its first resource's image blitted to the window, after the frame.
+    fn present(&mut self, resources: &[u64]) {
+        let Some(img) = resources.first().and_then(|&r| self.images.get(r)) else {
+            self.presenter.stats.no_image += 1;
+            return;
+        };
+        let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
+        let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        let value = self.serial + 1;
+        // SAFETY: one command buffer recorded and submitted on this thread.
+        unsafe {
+            let Ok(cbs) = self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) else { return };
+            let cb = cbs[0];
+            let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            let shown = self.presenter.record(&self.g, cb, src, extent, aspect);
+            let _ = self.g.dev.end_command_buffer(cb);
+            let mut waits = vec![];
+            let mut wvals = vec![];
+            let mut signals = vec![self.timeline];
+            let mut svals = vec![value];
+            if let Some(s) = &shown {
+                waits.push(s.acquire);
+                wvals.push(0);
+                signals.push(s.done);
+                svals.push(0);
+            }
+            let st = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+            let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wvals).signal_semaphore_values(&svals);
+            let cbs = [cb];
+            let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&waits).wait_dst_stage_mask(&st).signal_semaphores(&signals).push_next(&mut tsi);
+            if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
+                self.serial = value;
+                self.in_flight.push_back((value, cb));
+                if let Some(s) = &shown {
+                    self.presenter.finish(self.queue, s);
+                }
+                if let Some(f) = self.on_submit.as_mut() {
+                    f(value);
+                }
+            }
+        }
+        self.retire();
+    }
+
+    /// Frees what the GPU is done with.
+    fn retire(&mut self) {
+        // SAFETY: a timeline query on a live semaphore.
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        while let Some(&(v, cb)) = self.in_flight.front() {
+            if v > done {
+                break;
+            }
+            // SAFETY: the command buffer completed.
+            unsafe { self.g.dev.free_command_buffers(self.pool, &[cb]) };
+            self.in_flight.pop_front();
+        }
+        self.images.completed(&self.g, done);
+        self.fills.completed(&self.g, done);
+        self.views.sweep(done.saturating_sub(64), done);
+    }
+
+    /// One line of what was done and left out.
+    pub fn report(&self) -> String {
+        format!(
+            "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}",
+            self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.builder.stats, self.presenter.stats
+        )
+    }
+}
+
+impl Catalog for Tables {
+    fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+        self.entries.get(&id)
+    }
+    fn view_heap_start(&self, id: u64) -> Option<u64> {
+        self.view_heaps.get(&id).copied()
+    }
+    fn buffer(&self, id: u64) -> Option<BufferRes> {
+        self.res.buffer(id)
+    }
+    fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+        let l = self.mem.locate_span(address as usize, len)?;
+        Some((l.buffer, l.offset))
+    }
+    fn push_ctx(&self) -> PushCtx {
+        PushCtx { bias: self.mem.device_bias(), zero: self.zero, tables: self.tables, heap_start: 0, memory_base: 0, threads_x: 0 }
+    }
+    fn target(&self, resource: u64, desc: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+        self.targets.get(&(resource, *desc, depth)).copied()
+    }
+}
+
+/// A placed shape's row in the tables (the translator's `VIEW_SHAPES`): first element offset
+/// (low, high), bytes, stride word; zeros for a shape that is no buffer view.
+fn shape_row(shape: &frame::views::Shape) -> [u32; 4] {
+    let (unordered, resource, rest) = shape;
+    if resource[0] != crate::desc::DIM_BUFFER || rest[1] == crate::desc::DIM_STRUCTURE {
+        return [0; 4];
+    }
+    let rsize = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let words: &[u32; 10] = rest[..10].try_into().expect("a shape has 14 view words");
+    let r = crate::desc::buffer(!*unordered, words);
+    let Some(access) = crate::desc::Access::of(rest[0], &r) else { return [0; 4] };
+    let e = access.element();
+    let off = r.first.saturating_mul(e);
+    let len = r.count.saturating_mul(e).min(rsize.saturating_sub(off));
+    [off as u32, (off >> 32) as u32, len.min(u64::from(u32::MAX & !3)) as u32, access.stride_word(rest[0])]
+}
+
+/// The store's content address of a container: the first 16 bytes of its BLAKE3 hash, in hex.
+fn hex16(code: &[u8]) -> String {
+    let h = blake3::hash(code);
+    h.as_bytes()[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[allow(dead_code)]
+fn is_view(v: &View) -> bool {
+    !matches!(v, View::Sampler(_) | View::ConsoleSampler(_))
+}
