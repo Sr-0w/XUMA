@@ -151,8 +151,23 @@ impl World {
         self.position = self.position.max(position);
         self.reg.advance(&mut self.pair.real, position);
         let mut touched: HashSet<u64> = HashSet::new();
-        while self.history.front().is_some_and(|h| h.0 <= self.position) {
-            let (_, t, backing) = self.history.pop_front().expect("front");
+        // A change applies once the position reached it and every earlier change of its address
+        // and of its page applied (changes are mostly stamped in order; a queue-ordered one is
+        // stamped with its own event, below changes made before it).
+        let (mut waiting_addrs, mut waiting_pages): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
+        let mut kept = VecDeque::new();
+        let mut due = Vec::new();
+        for h in std::mem::take(&mut self.history) {
+            if h.0 <= self.position && !waiting_addrs.contains(&h.1.addr) && !waiting_pages.contains(&h.1.birth) {
+                due.push(h);
+            } else {
+                waiting_addrs.insert(h.1.addr);
+                waiting_pages.insert(h.1.birth);
+                kept.push_back(h);
+            }
+        }
+        self.history = kept;
+        for (_, t, backing) in due {
             touched.insert(t.addr);
             match t.kind {
                 TransitionKind::Shown => {
@@ -442,10 +457,22 @@ impl World {
         const KINDS: [Kind; 5] = [Kind::TextureCopy, Kind::TextureCopy, Kind::InPlaceImage, Kind::RtStructure, Kind::RtInput];
         let ids: Vec<DerivedId> = self.objects.keys().copied().collect();
         Ok(match r.below(100) {
-            0..=41 => {
+            0..=38 => {
                 let op = self.pair.generate(r);
                 self.title(&op)?;
                 format!("title: {op:x?}")
+            }
+            39..=41 => {
+                // A queue-ordered change: applied now, stamped with the event the title sent it
+                // at, somewhere between the owner's position and the events sent so far.
+                let now = Self::stream();
+                let at = self.position + r.below(now - self.position + 1);
+                let op = self.pair.generate(r);
+                STREAM.with(|s| s.set(at));
+                let done = self.title(&op);
+                STREAM.with(|s| s.set(now));
+                done?;
+                format!("title: {op:x?} queue-ordered, at event {at} of {now}")
             }
             42..=43 => {
                 // The title's page recycler, in one stretch of its stream: a page leaves and

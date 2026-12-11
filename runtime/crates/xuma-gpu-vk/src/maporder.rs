@@ -153,7 +153,10 @@ fn start_remapper() {
                             if idcheck() {
                                 check_sources(seq, &ops);
                             }
-                            crate::queue::apply_page_mappings(pool, &ops);
+                            // The copy is event `seq` of the title's stream: its changes are
+                            // the ledger's at that position (the work of later events sees
+                            // them), not at the events sent by now.
+                            umem::ledger::stamped_at(seq, || crate::queue::apply_page_mappings(pool, &ops));
                             PENDING_DESTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
                         }
                         // Rule 32: our own bookkeeping; loud.

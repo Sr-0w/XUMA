@@ -145,7 +145,10 @@ impl History {
         // The same page shown again where it was hidden at the same stream position: no change
         // of the address any event can see (the title's aliases come and go every frame, and a
         // map call hides and shows).
-        if born != 0 && n > 0 && self.changes[n - 1] == (stream, 0) && (if n > 1 { self.changes[n - 2].1 } else { self.before }) == born {
+        // (Only when the change that showed the page is not stamped above this position: a
+        // queue-ordered change is stamped below changes made before it, and the pair then says
+        // from where the page counts as shown.)
+        if born != 0 && n > 0 && self.changes[n - 1] == (stream, 0) && (if n > 1 { self.changes[n - 2].1 == born && self.changes[n - 2].0 <= stream } else { self.before == born }) {
             self.len -= 1;
             return;
         }
@@ -229,7 +232,33 @@ pub fn last_seq() -> u64 {
 /// stamped `stream` = S came after the first S events (numbered 0..S): it applies to work from event S
 /// on (memory-interfaces.md 2).
 pub fn stream_position() -> u64 {
+    if let Some(at) = STAMP.with(|s| s.get()) {
+        return at;
+    }
     STREAM.get().map_or(0, |f| f())
+}
+
+std::thread_local! {
+    /// The position this thread's changes are stamped with instead of the stream's ([`stamped_at`]).
+    static STAMP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the changes this thread makes stamped as made at event `position` of the
+/// title's stream: a **queue-ordered** change (a page-mapping copy the title put on a queue) is
+/// applied when the renderer reaches its event, long after the title sent it, and belongs to
+/// that event: the work of later events sees it, whatever the title sent meanwhile. (Stamped
+/// with the events sent when it was applied, it invalidated the copies over its destination only
+/// when the renderer reached that later position, and read as a change made after the work that
+/// follows the copy was sent.)
+pub fn stamped_at<R>(position: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STAMP.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(STAMP.with(|s| s.replace(Some(position))));
+    f()
 }
 
 /// The title's event stream position, as the GPU side counts it (xuma-gpu-vk registers it once):

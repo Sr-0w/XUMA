@@ -174,6 +174,9 @@ struct Pending {
     except: u64,
     /// A write: who made it.
     by: Writer,
+    /// A transition stamped below one taken in before it (a queue-ordered change, stamped with
+    /// its own event: `ledger::stamped_at`).
+    early: bool,
 }
 
 /// A transition of the ledger, as a pending change keeps it.
@@ -216,6 +219,10 @@ pub struct Registry {
     /// (thousands of transitions while it streams).
     pending_at: HashMap<u64, VecDeque<PageChange>>,
     pending_of: HashMap<u64, VecDeque<(u64, ledger::TransitionKind)>>,
+    /// The highest stream position of the transitions taken in, and how many pending ones are
+    /// stamped below one taken in before them (`Pending::early`).
+    newest: u64,
+    early: usize,
     /// Reported writes not yet reached by the owner's position, apart from the transitions: a
     /// write is applied as soon as the position reaches its own stream position, whatever
     /// transition, stamped later, was recorded before it (audit P1-1: in one FIFO a write at event
@@ -301,17 +308,26 @@ impl Registry {
         let change = PageChange { number: t.number, gen: t.gen, born: t.born, backing: t.backing, kind: t.kind };
         self.pending_at.entry(t.addr).or_default().push_back(change);
         self.pending_of.entry(t.born).or_default().push_back((t.addr, t.kind));
-        self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some(change), content: false, born: 0, except: 0, by: Writer::Title });
+        let early = t.stream < self.newest;
+        self.newest = self.newest.max(t.stream);
+        self.early += usize::from(early);
+        self.pending.push_back(Pending { seq: t.seq, stream: t.stream, addr: t.addr, len: PAGE, page: Some(change), content: false, born: 0, except: 0, by: Writer::Title, early });
     }
 
     /// The first pending change leaves (it is the first of its address and of its page too).
     fn pop_pending(&mut self) -> Option<Pending> {
         let p = self.pending.pop_front()?;
+        self.left(&p);
+        Some(p)
+    }
+
+    /// A pending transition leaves the indexes (it is the first of its address and of its page).
+    fn left(&mut self, p: &Pending) {
         if let Some(c) = p.page {
             self.pending_at.pop(p.addr);
             self.pending_of.pop(c.born);
         }
-        Some(p)
+        self.early -= usize::from(p.early);
     }
 
     /// What `addr` (page-aligned) showed at the owner's position: the ledger's answer now, undone by
@@ -426,6 +442,26 @@ impl Registry {
         let mut batch = Vec::new();
         while self.pending.front().is_some_and(|p| p.stream <= self.position) {
             batch.extend(self.pop_pending());
+        }
+        // Changes stamped below earlier ones (queue-ordered: they belong to their own event):
+        // each goes as soon as the position reached it, unless an earlier change of its address
+        // or of its page still waits (what an address shows and where a page is shown change in
+        // the order the changes were made).
+        if self.early > 0 {
+            let (mut addrs, mut pages): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
+            let mut kept = VecDeque::with_capacity(self.pending.len());
+            for p in std::mem::take(&mut self.pending) {
+                let born = p.page.map_or(0, |c| c.born);
+                if p.stream <= self.position && !addrs.contains(&p.addr) && !pages.contains(&born) {
+                    self.left(&p);
+                    batch.push(p);
+                } else {
+                    addrs.insert(p.addr);
+                    pages.insert(born);
+                    kept.push_back(p);
+                }
+            }
+            self.pending = kept;
         }
         // Every reported write the position reached, wherever it stands among the transitions.
         let position = self.position;
@@ -696,7 +732,7 @@ impl Registry {
             } else {
                 ledger.shown_at(at).map_or(0, |(_, p)| p.born)
             };
-            self.writes.push(Pending { seq, stream, addr: if born != 0 { at - page } else { at }, len: n, page: None, content: true, born, except, by });
+            self.writes.push(Pending { seq, stream, addr: if born != 0 { at - page } else { at }, len: n, page: None, content: true, born, except, by, early: false });
             at += n;
         }
     }
@@ -713,7 +749,7 @@ impl Registry {
             let (i, within) = ((at / PAGE) as usize, at % PAGE);
             let n = (PAGE - within).min(end - at);
             match numbers.get(i).and_then(|&number| ledger.page(number)) {
-                Some(p) => self.writes.push(Pending { seq, stream, addr: within, len: n, page: None, content: true, born: p.born, except, by }),
+                Some(p) => self.writes.push(Pending { seq, stream, addr: within, len: n, page: None, content: true, born: p.born, except, by, early: false }),
                 None => unknown += 1,
             }
             at += n;
