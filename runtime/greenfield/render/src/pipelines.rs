@@ -59,18 +59,80 @@ fn static_key(s: &[Option<SamplerDesc>; STATIC_SAMPLERS]) -> StaticKey {
 /// The default static sampler (a stage that declares a sampler the title did not describe).
 const DEFAULT_SAMPLER: SamplerDesc = SamplerDesc { filter: 0x15, address: [1, 1, 1], bias: 0.0, aniso: 1, cmp: 8, border: 0, border_rgba: None, min_lod: 0.0, max_lod: f32::MAX };
 
+/// The pipeline cache in parts: the AMD Windows driver hands back at most ~1.43 GiB from one
+/// `vkGetPipelineCacheData` (STATE.md vk24-vk25, 2026-12-04: a cache past that saved only part of
+/// what it held, and the run compiled thousands again). Each pipeline goes to the part its shaders
+/// name ([`cache_part`]), the same when warming and in a run; each part is a file of its own.
+pub const CACHE_PARTS: usize = 8;
+
+/// Part `k` of the render core's pipeline cache on disk, beside the shader store's databases.
+pub fn cache_file(k: usize) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(std::path::PathBuf::from(home).join(format!(".local/share/boxon/shader-store/xuma-render-s{k}.pcache")))
+}
+
+/// The cache part of a pipeline made of these shaders ((stage, translation hash) as recorded).
+pub fn cache_part<'a>(shaders: impl IntoIterator<Item = (&'a str, &'a str)>) -> usize {
+    let mut h = blake3::Hasher::new();
+    for (stage, hash) in shaders {
+        h.update(stage.as_bytes());
+        h.update(hash.as_bytes());
+    }
+    h.finalize().as_bytes()[0] as usize % CACHE_PARTS
+}
+
 pub struct Pipelines {
     heap_sets: [vk::DescriptorSetLayout; 2],
     limits: SamplerLimits,
     statics: HashMap<StaticKey, StaticSet>,
-    pub(crate) cache: vk::PipelineCache,
+    /// The cache parts ([`CACHE_PARTS`]).
+    pub(crate) caches: Vec<vk::PipelineCache>,
+    /// Bytes read from the cache files at start.
+    pub cache_loaded: u64,
 }
 
 impl Pipelines {
     pub fn new(dev: &ash::Device, heap_sets: [vk::DescriptorSetLayout; 2], limits: SamplerLimits) -> Result<Self, String> {
-        // SAFETY: object creation on a live device.
-        let cache = unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }.map_err(|e| format!("pipeline cache: {e}"))?;
-        Ok(Self { heap_sets, limits, statics: HashMap::new(), cache })
+        // The cache `xr-warm` wrote (every recorded pipeline, as the core makes it): a pipeline the
+        // driver finds there is made in well under a millisecond. The driver checks the header
+        // (vendor, device, driver UUID) and starts empty on a mismatch.
+        let mut caches = Vec::with_capacity(CACHE_PARTS);
+        let mut cache_loaded = 0;
+        for k in 0..CACHE_PARTS {
+            let data = cache_file(k).and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+            // SAFETY: object creation on a live device; the data lives across the call.
+            let cache = unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&data), None) }
+                .map(|c| {
+                    cache_loaded += data.len() as u64;
+                    c
+                })
+                .or_else(|_| unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
+                .map_err(|e| format!("pipeline cache: {e}"))?;
+            caches.push(cache);
+        }
+        Ok(Self { heap_sets, limits, statics: HashMap::new(), caches, cache_loaded })
+    }
+
+    /// The cache part of a pipeline made of `shaders` (Vulkan synchronises a cache: builds on any
+    /// thread share it).
+    pub fn cache_for<'a>(&self, shaders: impl IntoIterator<Item = (&'a str, &'a str)>) -> vk::PipelineCache {
+        self.caches[cache_part(shaders)]
+    }
+
+    /// Writes every part to its [`cache_file`] (whole, through a temporary file): (part, bytes).
+    /// A part near the driver's limit is said: its data would come back cut.
+    pub fn save_cache(&self, dev: &ash::Device) -> Result<Vec<(usize, u64)>, String> {
+        let mut out = Vec::new();
+        for (k, &c) in self.caches.iter().enumerate() {
+            let path = cache_file(k).ok_or("no home folder for the pipeline cache")?;
+            // SAFETY: a query on a live cache.
+            let data = unsafe { dev.get_pipeline_cache_data(c) }.map_err(|e| format!("pipeline cache data: {e}"))?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, &data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            out.push((k, data.len() as u64));
+        }
+        Ok(out)
     }
 
     /// The pipeline layout for these static samplers (made once per distinct set).
@@ -118,7 +180,7 @@ impl Pipelines {
             return Err(format!("a compute pipeline from a {:?} stage", t.stage));
         }
         let layout = self.layout(dev, &t.static_samplers)?;
-        build_compute(dev, self.cache, layout, t)
+        build_compute(dev, self.caches[0], layout, t)
     }
     /// Destroys every layout and sampler made (no pipeline may be used any more).
     pub fn destroy(&mut self, dev: &ash::Device) {
@@ -129,7 +191,7 @@ impl Pipelines {
                 dev.destroy_descriptor_set_layout(s.layout, None);
                 s.samplers.iter().for_each(|&x| dev.destroy_sampler(x, None));
             }
-            dev.destroy_pipeline_cache(self.cache, None);
+            self.caches.drain(..).for_each(|c| dev.destroy_pipeline_cache(c, None));
         }
     }
 }
@@ -149,10 +211,13 @@ pub fn build_compute(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::Pi
             if t.wave.is_some() {
                 stage = stage.push_next(&mut size);
             }
-            let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout);
+            let mut fb = vk::PipelineCreationFeedback::default();
+            let mut fbi = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
+            let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout).push_next(&mut fbi);
             let r = dev.create_compute_pipelines(cache, &[ci], None);
+            let cached = fb.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
             dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached })
         }
 }

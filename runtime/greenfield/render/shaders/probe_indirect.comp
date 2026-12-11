@@ -1,0 +1,26 @@
+#version 460
+// xr-indirect-probe's dispatch: what one ExecuteIndirect command handed it. The push block as the
+// core lays it out: a root view's device address (words 0-1), a root constant (word 2), the
+// dispatch's threads in x (word 3). Thread 0 writes (constant, threads in x, groups in x) at the
+// constant's index of the root view's buffer.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant) uniform P {
+    uint64_t view;
+    uint constant;
+    uint threads_x;
+} p;
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) {
+        Words b = Words(p.view);
+        b.w[3u * p.constant] = p.constant;
+        b.w[3u * p.constant + 1u] = p.threads_x;
+        b.w[3u * p.constant + 2u] = gl_NumWorkGroups.x;
+    }
+}

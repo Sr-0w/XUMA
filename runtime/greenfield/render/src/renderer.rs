@@ -74,6 +74,14 @@ pub struct Counts {
     pub samplers: u64,
     pub rect_stages_missing: u64,
     pub written: u64,
+    /// Pipelines the driver found in the cache, and those compiled cold (creation feedback).
+    pub pipelines_cache_hits: u64,
+    pub pipelines_cold: u64,
+    /// Pipelines with host words the push program cannot fill yet (0x101/0x102).
+    pub pipelines_unserved_words: u64,
+    /// Executes that waited for their pipelines, and the time they waited.
+    pub pipeline_waits: u64,
+    pub pipeline_wait_us: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -121,6 +129,8 @@ pub struct Renderer {
     waiting_for: FxMap<u64, Vec<u32>>,
     /// The first pipeline build error (the report).
     first_pipeline_error: Option<String>,
+    first_indirect_error: Option<String>,
+    pipelines_failed_ids: std::collections::HashSet<u64>,
     /// The `rect-gs` tool's build (its rectangle stages in the translations database are keyed by it).
     rect_tool: Option<String>,
     /// Diagnostics (`XUMA_RENDER_PROBE=1`): pixels of the presented image read back every 60 presents.
@@ -171,7 +181,10 @@ impl Renderer {
         let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
         let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
         let fills = Fills::new(&g)?;
-        let compiler = crate::compile::Compiler::new(g.dev.clone(), pipes.cache(), 4).map_err(|e| format!("compile threads: {e}"))?;
+        // Pipeline builds: the cores the workers leave. A draw never waits for its pipeline in a
+        // later Execute: the Execute that needs it waits here (`wait_pipelines`).
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(2);
+        let compiler = crate::compile::Compiler::new(g.dev.clone(), threads).map_err(|e| format!("compile threads: {e}"))?;
         let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };
@@ -239,6 +252,8 @@ impl Renderer {
             rect_tool: None,
             waiting_for: FxMap::default(),
             first_pipeline_error: None,
+            first_indirect_error: None,
+            pipelines_failed_ids: std::collections::HashSet::new(),
             _zero: zero,
             queue,
             pool,
@@ -353,6 +368,7 @@ impl Renderer {
                 self.sources.insert(made, PipelineSource { shaders: list, graphics });
                 self.t.entries.remove(&made);
                 self.compiler.forget(made);
+                self.pipelines_failed_ids.remove(&made);
             }
             _ => {}
         }
@@ -613,7 +629,8 @@ impl Renderer {
         match layout {
             Ok(layout) => {
                 let graphics = src.graphics.clone();
-                self.compiler.request(crate::compile::Job { id, layout, stages, graphics });
+                let cache = self.pipes.cache_for(src.shaders.iter().map(|(s, h)| (s.as_str(), h.as_str())));
+                self.compiler.request(crate::compile::Job { id, cache, layout, stages, graphics });
             }
             Err(_) => self.counts.pipelines_failed += 1,
         }
@@ -621,17 +638,59 @@ impl Renderer {
 
     /// The pipelines the compile threads made since the last Execute.
     fn take_made(&mut self) {
-        let (entries, counts, first) = (&mut self.t.entries, &mut self.counts, &mut self.first_pipeline_error);
-        self.compiler.ready(|id, r| match r {
+        let (entries, counts, first, failed) = (&mut self.t.entries, &mut self.counts, &mut self.first_pipeline_error, &mut self.pipelines_failed_ids);
+        self.compiler.ready(|id, r| Self::made(entries, counts, first, failed, id, r));
+    }
+
+    fn made(entries: &mut FxMap<u64, PipelineEntry>, counts: &mut Counts, first: &mut Option<String>, failed: &mut std::collections::HashSet<u64>, id: u64, r: Result<PipelineEntry, String>) {
+        match r {
             Ok(p) => {
-                entries.insert(id, p);
                 counts.pipelines_made += 1;
+                if p.cached {
+                    counts.pipelines_cache_hits += 1;
+                } else {
+                    counts.pipelines_cold += 1;
+                }
+                if !p.push.unsupported.is_empty() {
+                    counts.pipelines_unserved_words += 1;
+                }
+                entries.insert(id, p);
             }
             Err(e) => {
                 counts.pipelines_failed += 1;
+                failed.insert(id);
                 first.get_or_insert_with(|| format!("pipeline {id:#x}: {e}"));
             }
-        });
+        }
+    }
+
+    /// Waits until every pipeline the Execute's lists set is made or failed: no draw or dispatch
+    /// is left out because its pipeline was still being built.
+    fn wait_pipelines(&mut self, intake: &Intake, lists: &[u64]) {
+        let t0 = std::time::Instant::now();
+        let mut waited = false;
+        loop {
+            let pending = lists.iter().filter_map(|&l| intake.list(l)).any(|r| {
+                r.calls.iter().any(|c| {
+                    if c.entry != Entry::SetPipeline as u16 && c.entry != Entry::ListReset as u16 {
+                        return false;
+                    }
+                    let a = r.args(c);
+                    let id = if c.entry == Entry::SetPipeline as u16 { frame::rd::u64_at(a, 0) } else { frame::rd::u64_at(a, 8) };
+                    id != 0 && self.compiler.asked(id) && !self.t.entries.contains_key(&id) && !self.pipelines_failed_ids.contains(&id)
+                })
+            });
+            if !pending {
+                break;
+            }
+            let Some((id, r)) = self.compiler.wait_one() else { break };
+            waited = true;
+            Self::made(&mut self.t.entries, &mut self.counts, &mut self.first_pipeline_error, &mut self.pipelines_failed_ids, id, r);
+        }
+        if waited {
+            self.counts.pipeline_waits += 1;
+            self.counts.pipeline_wait_us += t0.elapsed().as_micros() as u64;
+        }
     }
 
     /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
@@ -696,6 +755,7 @@ impl Renderer {
                 self.prepare(r);
             }
         }
+        self.wait_pipelines(intake, lists);
         let value = self.serial + 1;
         self.sync_samplers();
         // Setup: new images to GENERAL, then their fills.
@@ -762,6 +822,9 @@ impl Renderer {
             self.counts.calls_undecoded += b.undecoded;
             self.list_stats.add(&b.stats);
             self.stamps.extend_from_slice(&b.stamps);
+            if self.first_indirect_error.is_none() {
+                self.first_indirect_error = b.indirect_error;
+            }
             if b.cb != vk::CommandBuffer::null() {
                 cbs.push(b.cb);
             }
@@ -780,7 +843,7 @@ impl Renderer {
             };
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
             self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
-            setup.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut self.scratch);
+            setup.record(&self.g.dev, &self.g.db, &self.mesh, None, cb, &mut self.scratch);
             let _ = self.g.dev.end_command_buffer(cb);
             let w = self.g.mem.submit_wait(Some((self.timeline, value)));
             let (ws, wv) = match w {
@@ -922,13 +985,57 @@ impl Renderer {
         let mut top: Vec<(u16, u64)> = self.pending_by.iter().map(|(&e, &n)| (e, n)).collect();
         top.sort_by_key(|x| std::cmp::Reverse(x.1));
         let top: Vec<String> = top.iter().take(8).map(|(e, n)| format!("{:?} {n}", Entry::from_u16(*e).map_or_else(|| format!("#{e}"), |x| format!("{x:?}")))).collect();
+        let ignored = self.ignored();
+        let total: u64 = ignored.iter().map(|x| x.1).sum();
+        let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
+            self.first_indirect_error.as_deref().unwrap_or("none"),
+            if total > 0 { ": " } else { " (every operation run)" },
+            list.join(", "),
             self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
         )
+    }
+
+    /// Every operation the core did not run as the title asked, by kind. No visual or performance
+    /// result counts while any is above zero.
+    pub fn ignored(&self) -> Vec<(&'static str, u64)> {
+        let (c, e, i, f, l) = (&self.counts, &self.entry_stats, &self.images.stats, &self.fills.stats, &self.list_stats);
+        vec![
+            ("lists_unknown", c.lists_unknown),
+            ("lists_failed", c.lists_failed),
+            ("creates_failed", c.creates_failed),
+            ("pipelines_failed", c.pipelines_failed),
+            ("pipelines_untranslated", c.pipelines_untranslated),
+            ("pipelines_with_unserved_host_words", c.pipelines_unserved_words),
+            ("images_failed", c.images_failed),
+            ("calls_undecoded", c.calls_undecoded),
+            ("calls_pending", c.calls_pending),
+            ("rect_stages_missing", c.rect_stages_missing),
+            ("views_unaligned_null", e.unaligned_null),
+            ("views_format_null", e.format_null),
+            ("views_textures_pending", e.textures_pending),
+            ("views_samplers_pending", e.samplers_pending),
+            ("views_resource_missing", e.resource_missing),
+            ("images_refused_format", i.refused_format),
+            ("images_refused_view", i.refused_view),
+            ("images_min_lod_ignored", i.min_lod_ignored),
+            ("fills_no_contents", f.no_contents),
+            ("fills_runs_failed", f.runs_failed),
+            ("fills_depth_skipped", f.depth_skipped),
+            ("draws_unknown_target", l.unknown_target),
+            ("draws_graphics_pending", l.graphics_pending),
+            ("ops_unknown_pipeline", l.unknown_pipeline),
+            ("ops_unknown_buffer", l.unknown_buffer),
+            ("list_calls_pending", l.other_pending),
+            ("label_stamps_pending", l.label_stamps_pending),
+            ("value_waits_not_on_gpu", l.value_waits),
+            ("indirect_refused", l.indirect_refused),
+            ("indirect_failed", l.indirect_failed),
+        ]
     }
 
     fn report_counts(&self) -> String {

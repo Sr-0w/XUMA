@@ -1,0 +1,138 @@
+//! Warming the pipeline cache: every pipeline the title recorded (the store's source database),
+//! made exactly as a run makes it (the same translations database, layouts, rectangle stages,
+//! create infos and cache part), on every core, then the cache parts written to disk.
+//!
+//! Runs as `boxon xuma-warm` (later `xuma warm`): the AMD Windows driver keys its pipeline cache
+//! entries by the executable's name (STATE.md vk25), so a cache warmed by another executable is
+//! not the run's. A pipeline the run finds in the cache takes well under a millisecond; a cold one
+//! about a second, and the Execute that needs it waits for it.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::compile::{Compiler, Job};
+use crate::gpu::Gpu;
+use crate::heap::Heap;
+use crate::pipelines::{CACHE_PARTS, Pipelines, STATIC_SAMPLERS, Translation};
+use crate::sampler::SamplerLimits;
+use crate::translation;
+
+/// The driver's limit on one part's data (~1.43 GiB, STATE.md vk24): a part near it is said aloud.
+const PART_LIMIT: u64 = 1_400 << 20;
+
+/// Warms every recorded pipeline of `store` with the translations of `db` (`translate_dir` names
+/// the rectangle stages' tool).
+pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path) -> Result<(), String> {
+    let rect_tool = std::fs::read(translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX))).ok().map(|b| blake3::hash(&b).to_hex()[..16].to_owned());
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let src = rusqlite::Connection::open_with_flags(store.join("source.sqlite"), flags).map_err(|e| format!("source database: {e}"))?;
+    let tr = rusqlite::Connection::open_with_flags(db, flags).map_err(|e| format!("translations database {}: {e}", db.display()))?;
+    println!("xuma-warm: source {}, translations {}, rect-gs {}", store.join("source.sqlite").display(), db.display(), rect_tool.as_deref().unwrap_or("unknown"));
+
+    let g = Arc::new(Gpu::new(mem));
+    let heap = Heap::new(&g)?;
+    let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+    let mut pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
+    println!("xuma-warm: cache read at start: {} MiB in {CACHE_PARTS} parts", pipes.cache_loaded >> 20);
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(1).max(1);
+    let mut compiler = Compiler::new(g.dev.clone(), threads).map_err(|e| format!("compile threads: {e}"))?;
+
+    let lines: Vec<String> = src.prepare("SELECT line FROM pipelines").and_then(|mut q| q.query_map([], |r| r.get(0)).map(|it| it.filter_map(Result::ok).collect())).map_err(|e| format!("pipelines: {e}"))?;
+    let mut state_q = src.prepare("SELECT blob FROM states WHERE hash = ?1").map_err(|e| e.to_string())?;
+    let mut tr_q = tr.prepare("SELECT s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base WHERE s.hash = ?1 AND s.base = ?2").map_err(|e| e.to_string())?;
+    let mut rect_q = tr.prepare("SELECT spirv FROM rectgs WHERE tool = ?1 AND vs = ?2 AND ps = ?3").map_err(|e| e.to_string())?;
+    let t0 = Instant::now();
+    let (mut asked, mut untranslated, mut made, mut hits, mut cold, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut first_error: Option<String> = None;
+    let mut made_pipes = Vec::new();
+    let mut take = |r: Result<crate::front::PipelineEntry, String>, made: &mut usize, hits: &mut usize, cold: &mut usize, failed: &mut usize, first: &mut Option<String>| match r {
+        Ok(p) => {
+            *made += 1;
+            if p.cached { *hits += 1 } else { *cold += 1 }
+            made_pipes.push(p.pipeline);
+        }
+        Err(e) => {
+            *failed += 1;
+            first.get_or_insert(e);
+        }
+    };
+    for (n, line) in lines.iter().enumerate() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let shaders: Vec<(String, String)> = v["shaders"].as_array().into_iter().flatten().filter_map(|s| Some((s[0].as_str()?.to_owned(), s[1].as_str()?.to_owned()))).collect();
+        let graphics = v["state"].as_str().and_then(|h| state_q.query_row([h], |r| r.get::<_, Vec<u8>>(0)).ok()).and_then(|b| frame::gfx::GraphicsState::parse(&b)).map(Box::new);
+        let mut stages = Vec::new();
+        for (stage, hash) in &shaders {
+            let base = if stage == "pixel" || stage == "PS" { 32 } else { 0 };
+            if let Some(t) = tr_q.query_row(rusqlite::params![hash, base], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))).ok().and_then(|(m, c)| translation::parse(&m, &c, base).ok()) {
+                stages.push(t);
+            }
+        }
+        if stages.len() != shaders.len() || (graphics.is_none() && stages.len() != 1) {
+            untranslated += 1;
+            continue;
+        }
+        // The rectangle stage, as `Renderer::pipeline` adds it.
+        if graphics.as_ref().is_some_and(|g| g.topology == 19) {
+            let of = |st: &str| shaders.iter().find(|(s, _)| s == st).map(|(_, h)| h.clone());
+            let gs: Option<Vec<u8>> = match (rect_tool.as_ref(), of("vertex")) {
+                (Some(tool), Some(vs)) => rect_q.query_row(rusqlite::params![tool, vs, of("pixel").unwrap_or_else(|| "none".into())], |r| r.get(0)).ok(),
+                _ => None,
+            };
+            if let Some(b) = gs.filter(|b| b.len() % 4 == 0 && b.len() >= 20) {
+                stages.push(Translation {
+                    spirv: b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                    stage: ash::vk::ShaderStageFlags::GEOMETRY,
+                    push_base: 0,
+                    roots: Vec::new(),
+                    user_words: Vec::new(),
+                    user_dwords: 0,
+                    static_samplers: [None; STATIC_SAMPLERS],
+                    threads: [1, 1, 1],
+                    wave: None,
+                    inputs: Vec::new(),
+                });
+            }
+        }
+        let refs: Vec<&Translation> = stages.iter().collect();
+        let layout = match pipes.layout_for(&g.dev, &refs) {
+            Ok(l) => l,
+            Err(e) => {
+                failed += 1;
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
+        let cache = pipes.cache_for(shaders.iter().map(|(s, h)| (s.as_str(), h.as_str())));
+        compiler.request(Job { id: n as u64, cache, layout, stages, graphics });
+        asked += 1;
+        // A short queue: the pipelines made are taken as they come.
+        while compiler.in_flight > threads * 4 {
+            if let Some((_, r)) = compiler.wait_one() {
+                take(r, &mut made, &mut hits, &mut cold, &mut failed, &mut first_error);
+            }
+        }
+        if n % 5000 == 0 {
+            println!("xuma-warm: {n}/{} recorded: {made} made ({hits} from the cache, {cold} cold), {failed} failed, {untranslated} untranslated, {:.0} s", lines.len(), t0.elapsed().as_secs_f64());
+        }
+    }
+    while let Some((_, r)) = compiler.wait_one() {
+        take(r, &mut made, &mut hits, &mut cold, &mut failed, &mut first_error);
+    }
+    println!(
+        "xuma-warm: done: {asked} asked, {made} made ({hits} from the cache, {cold} cold), {failed} failed, {untranslated} untranslated, in {:.0} s; first error: {}",
+        t0.elapsed().as_secs_f64(),
+        first_error.as_deref().unwrap_or("none")
+    );
+    let parts = pipes.save_cache(&g.dev)?;
+    for (k, bytes) in &parts {
+        let warn = if *bytes >= PART_LIMIT { " (near the driver's limit: its data may come back cut)" } else { "" };
+        println!("xuma-warm: cache part {k}: {} MiB{warn}", bytes >> 20);
+    }
+    // SAFETY: nothing uses the pipelines.
+    unsafe { made_pipes.iter().for_each(|&p| g.dev.destroy_pipeline(p, None)) };
+    if failed > 0 || untranslated > 0 {
+        return Err(format!("{failed} pipelines failed, {untranslated} untranslated"));
+    }
+    Ok(())
+}

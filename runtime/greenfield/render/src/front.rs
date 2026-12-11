@@ -29,6 +29,10 @@ pub struct PipelineEntry {
     pub vertex_slots: u16,
     /// Graphics: the title's strip cut value is set (primitive restart on strip topologies).
     pub restart: bool,
+    /// The pipeline's shader stages.
+    pub stages: vk::ShaderStageFlags,
+    /// The driver found it in the pipeline cache (creation feedback): no cold compile.
+    pub cached: bool,
 }
 
 /// A render target or depth attachment the front made from a target record. Two are the same
@@ -85,42 +89,7 @@ impl ImageRef {
     }
 }
 
-/// A command signature: the bytes per command and its arguments' types
-/// (`D3D12_INDIRECT_ARGUMENT_TYPE`: 0 draw, 1 draw indexed, 2 dispatch, 3 vertex buffer, 4 index
-/// buffer, 5 constant, 6 CBV, 7 SRV, 8 UAV, 9 rays, 10 mesh dispatch).
-#[derive(Clone, Debug, Default)]
-pub struct Signature {
-    pub stride: u32,
-    pub args: Vec<u32>,
-    /// The byte offset of the draw or dispatch arguments (the last argument) in each command,
-    /// after the per-command state changes before them.
-    pub draw_offset: u32,
-}
-
-impl Signature {
-    /// From the `D3D12_INDIRECT_ARGUMENT_DESC`s (16 bytes each: type, then the union: a constant's
-    /// root index, destination offset and count of dwords at +4, +8, +12).
-    pub fn parse(stride: u32, descs: &[u8], n: usize) -> Signature {
-        let each = if n == 0 { 16 } else { (descs.len() / n).max(4) };
-        let mut args = Vec::with_capacity(n);
-        let mut offset = 0u32;
-        for i in 0..n {
-            let d = descs.get(i * each..).unwrap_or(&[]);
-            let w = |k: usize| d.get(k..k + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            let t = w(0);
-            args.push(t);
-            if i + 1 < n {
-                offset += match t {
-                    5 => 4 * w(12),
-                    3 | 4 => 16,
-                    6..=8 => 8,
-                    _ => 0,
-                };
-            }
-        }
-        Signature { stride, args, draw_offset: offset }
-    }
-}
+pub use crate::indirect::Signature;
 
 /// What lists read of the renderer's state.
 pub trait Catalog: Sync {
@@ -162,8 +131,12 @@ pub struct ListStats {
     pub label_stamps_pending: u64,
     pub value_waits: u64,
     pub indirect: u64,
-    pub indirect_pending: u64,
-    pub indirect_state_ignored: u64,
+    /// ExecuteIndirect calls refused whole (an argument type or signature the core cannot run).
+    pub indirect_refused: u64,
+    /// ExecuteIndirect calls whose generated commands could not be prepared (memory, layout).
+    pub indirect_failed: u64,
+    /// ExecuteIndirect calls run through device-generated commands.
+    pub generated: u64,
     /// The list calls left out, a bit per entry number (below 64).
     pub other_entries: u64,
 }
@@ -188,8 +161,9 @@ impl ListStats {
         self.label_stamps_pending += o.label_stamps_pending;
         self.value_waits += o.value_waits;
         self.indirect += o.indirect;
-        self.indirect_pending += o.indirect_pending;
-        self.indirect_state_ignored += o.indirect_state_ignored;
+        self.indirect_refused += o.indirect_refused;
+        self.indirect_failed += o.indirect_failed;
+        self.generated += o.generated;
         self.other_entries |= o.other_entries;
     }
 }
@@ -211,6 +185,11 @@ pub struct ListBuilder {
     /// writes the clock there again once the list has run (as the D3D12 path does).
     pub stamps: Vec<(u64, u8, u32, u64)>,
     pub stats: ListStats,
+    /// The worker's device-generated commands (None only in tests: ExecuteIndirect beyond plain
+    /// draws is then refused).
+    pub dgc: Option<crate::indirect::Dgc>,
+    /// The first reason an ExecuteIndirect was refused or failed in this list.
+    pub indirect_error: Option<String>,
 }
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
@@ -287,6 +266,8 @@ impl Default for ListBuilder {
             gfx: Gfx::default(),
             stamps: Vec::new(),
             stats: ListStats::default(),
+            dgc: None,
+            indirect_error: None,
         }
     }
 }
@@ -316,6 +297,7 @@ impl ListBuilder {
         self.gfx = Gfx::default();
         self.stamps.clear();
         self.stats = ListStats::default();
+        self.indirect_error = None;
     }
 
     /// One call of the list.
@@ -586,75 +568,139 @@ impl ListBuilder {
         }
     }
 
-    /// `ExecuteIndirect` of a signature with one draw, indexed draw, dispatch or mesh dispatch
-    /// argument: the GPU reads the commands and their count from the title's buffers.
+    /// `ExecuteIndirect`: `max` commands of signature `sig` at `args` + `offset`, their number
+    /// read at `count` + `count_offset` when there is a count buffer (min(count, max)).
+    ///
+    /// A signature of only a draw or indexed draw is read by the GPU as it is (the native
+    /// indirect draws, the count from the buffer). Every other signature (state changes per
+    /// command, mesh dispatches, dispatches with a count, more than one command, or a shader that
+    /// reads its threads in x) runs through device-generated commands, each command with its own
+    /// state ([`crate::indirect`]). Nothing is run in part: a signature the core cannot run is
+    /// refused whole and counted.
     #[allow(clippy::too_many_arguments)]
     fn indirect(&mut self, sig: u64, max: u32, args: u64, offset: u64, count: u64, count_offset: u64, cat: &dyn Catalog) {
         let Some(s) = cat.signature(sig) else {
-            self.stats.indirect_pending += 1;
+            self.stats.indirect_refused += 1;
             return;
         };
-        // The draw or dispatch is the last argument; the ones before it change state per command
-        // (root constants, views, vertex and index buffers): not applied yet, counted.
-        let Some(&kind) = s.args.last() else {
-            self.stats.indirect_pending += 1;
+        if !s.refused.is_empty() {
+            self.stats.indirect_refused += 1;
+            self.note_indirect(|| format!("signature {sig:#x}: argument types {:?} not run", s.refused));
             return;
-        };
-        let stride = s.stride;
-        if s.args.len() > 1 {
-            self.stats.indirect_state_ignored += 1;
         }
-        let offset = offset + u64::from(s.draw_offset);
+        let Some((kind, run_at)) = s.run() else {
+            self.stats.indirect_refused += 1;
+            return;
+        };
+        if max == 0 {
+            return;
+        }
         let Some(a) = cat.buffer(args) else {
             self.stats.unknown_buffer += 1;
             return;
         };
-        let len = u64::from(stride) * u64::from(max.max(1));
+        // The commands' bytes: `max - 1` strides, then the last command up to its run's end.
+        let len = u64::from(s.stride) * u64::from(max - 1) + u64::from(s.record_bytes());
         let Some((ab, ao)) = cat.locate(a.address + offset, len) else {
             self.stats.unknown_buffer += 1;
             return;
         };
-        // No count buffer: exactly `max` commands (a count of `max` read from a constant place would
-        // need a buffer; dispatches take the plain indirect call).
-        let counted = (count != 0).then(|| cat.buffer(count).and_then(|c| cat.locate(c.address + count_offset, 4))).flatten();
+        let counted = (count != 0).then(|| cat.buffer(count).and_then(|c| cat.locate(c.address + count_offset, 4).map(|l| (l, c.address + count_offset)))).flatten();
         if count != 0 && counted.is_none() {
             self.stats.unknown_buffer += 1;
             return;
         }
-        match kind {
-            0 | 1 | 10 => {
-                if !self.ready_to_draw(cat, kind != 10, kind == 1) {
-                    return;
-                }
-                let (cb, co) = counted.unwrap_or((vk::Buffer::null(), 0));
-                if counted.is_none() {
-                    let op = match kind {
-                        0 => Op::DrawIndirect { buffer: ab, offset: ao, count: max, stride },
-                        1 => Op::DrawIndexedIndirect { buffer: ab, offset: ao, count: max, stride },
-                        _ => {
-                            self.stats.indirect_pending += 1;
-                            return;
-                        }
-                    };
-                    self.tape.op(op);
-                } else {
-                    let op = match kind {
-                        0 => Op::DrawIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
-                        1 => Op::DrawIndexedIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
-                        _ => Op::DrawMeshIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
-                    };
-                    self.tape.op(op);
-                }
-                self.stats.indirect += 1;
+        let compute = kind == crate::indirect::ty::DISPATCH;
+        let point = if compute { vk::PipelineBindPoint::COMPUTE } else { vk::PipelineBindPoint::GRAPHICS };
+        let Some(p) = cat.pipeline(self.pipeline).filter(|p| p.point == point) else {
+            self.stats.unknown_pipeline += 1;
+            return;
+        };
+        // The native draws: only the draw, read by the GPU as the title wrote it.
+        if s.plain() && (kind == crate::indirect::ty::DRAW || kind == crate::indirect::ty::DRAW_INDEXED) {
+            if !self.ready_to_draw(cat, true, kind == crate::indirect::ty::DRAW_INDEXED) {
+                return;
             }
-            2 if counted.is_none() && max == 1 => {
-                self.end_pass();
-                let Some(p) = self.bind(cat, vk::PipelineBindPoint::COMPUTE) else { return };
-                self.push(p, true, 0, cat);
-                self.tape.op(Op::DispatchIndirect { buffer: ab, offset: ao });
-                self.stats.indirect += 1;
+            let (ao, stride) = (ao + u64::from(run_at), s.stride);
+            let op = match (kind, counted) {
+                (crate::indirect::ty::DRAW, None) => Op::DrawIndirect { buffer: ab, offset: ao, count: max, stride },
+                (_, None) => Op::DrawIndexedIndirect { buffer: ab, offset: ao, count: max, stride },
+                (crate::indirect::ty::DRAW, Some(((cb, co), _))) => Op::DrawIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
+                (_, Some(((cb, co), _))) => Op::DrawIndexedIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
+            };
+            self.tape.op(op);
+            self.stats.indirect += 1;
+            return;
+        }
+        // One dispatch whose shader does not read its threads in x: the native indirect dispatch.
+        if s.plain() && compute && max == 1 && counted.is_none() && !p.push.reads_threads_x() {
+            self.end_pass();
+            let Some(p) = self.bind(cat, point) else { return };
+            self.push(p, true, 0, cat);
+            self.tape.op(Op::DispatchIndirect { buffer: ab, offset: ao + u64::from(run_at) });
+            self.stats.indirect += 1;
+            return;
+        }
+        // Device-generated commands.
+        let Some(d) = self.dgc.as_mut() else {
+            self.stats.indirect_refused += 1;
+            return;
+        };
+        let mut ctx = cat.push_ctx();
+        ctx.heap_start = self.heap_start;
+        let mut base = [0u32; PUSH_WORDS];
+        p.push.fill(if compute { &self.compute } else { &self.graphics }, &ctx, &mut base);
+        let prog = match crate::indirect::program(s, &p.push, &base, p.threads[0]) {
+            Ok(x) => x,
+            Err(e) => {
+                self.stats.indirect_refused += 1;
+                self.note_indirect(|| e);
+                return;
             }
-            _ => self.stats.indirect_pending += 1,
+        };
+        let args_device = a.address + offset + ctx.bias;
+        let count_device = counted.map_or(0, |(_, title)| title + ctx.bias);
+        let generated = match d.prepare(&prog, s.stride, max, args_device, count_device, p.pipeline, p.layout, p.stages, ctx.bias, ctx.zero) {
+            Ok(g) => g,
+            Err(e) => {
+                self.stats.indirect_failed += 1;
+                self.note_indirect(|| e);
+                return;
+            }
+        };
+        let (pass_pipeline, pass_layout) = (d.pass_pipeline, d.pass_layout);
+        // The rewrite runs outside any pass; it binds its own compute pipeline and push block.
+        self.end_pass();
+        let at = self.tape.generated.len() as u32;
+        self.tape.generated.push(generated);
+        self.tape.op(Op::IndirectPass { at, pipeline: pass_pipeline, layout: pass_layout });
+        self.bound = pass_pipeline;
+        self.offsets_for = vk::PipelineLayout::null();
+        self.last_push_layout = vk::PipelineLayout::null();
+        // The title's pipeline and state; the commands' own push words, vertex and index
+        // buffers come from the generated stream.
+        if compute {
+            let Some(p) = self.bind(cat, point) else { return };
+            self.push(p, true, 0, cat);
+        } else if !self.ready_to_draw(cat, kind != crate::indirect::ty::DISPATCH_MESH, kind == crate::indirect::ty::DRAW_INDEXED && !s.sets_index()) {
+            // (Counted by `ready_to_draw`; the rewrite already recorded writes only its own stream.)
+            return;
+        }
+        self.tape.op(Op::IndirectExecute(at));
+        self.stats.indirect += 1;
+        self.stats.generated += 1;
+        // After generated commands the state their tokens set is undefined (Vulkan): the list's
+        // own push block, vertex and index buffers go into the tape again before the next draw.
+        self.last_push_layout = vk::PipelineLayout::null();
+        if prog.push_len > 0 || !prog.vertex.is_empty() || prog.index {
+            self.gfx.dirty |= D_VERTEX | D_INDEX;
+        }
+    }
+
+    /// The first reason an ExecuteIndirect was refused or failed (the report says it).
+    fn note_indirect(&mut self, why: impl FnOnce() -> String) {
+        if self.indirect_error.is_none() {
+            self.indirect_error = Some(why());
         }
     }
 
@@ -1096,7 +1142,7 @@ mod tests {
 
     fn cat() -> Cat {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0), (1, 1, 2, 0)], user_dwords: 2 }]).unwrap();
-        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false } }
+        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached: true } }
     }
 
     #[test]
@@ -1164,7 +1210,7 @@ mod tests {
     #[test]
     fn a_draw_loop_opens_one_pass_and_sets_state_once() {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false } };
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
         let mut b = ListBuilder::default();

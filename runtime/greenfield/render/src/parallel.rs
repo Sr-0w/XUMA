@@ -35,10 +35,13 @@ pub struct Worker {
 unsafe impl Send for Worker {}
 
 impl Worker {
-    pub fn new(g: &Gpu) -> Result<Worker, String> {
+    pub fn new(g: &Arc<Gpu>) -> Result<Worker, String> {
         // SAFETY: object creation on a live device.
         let pool = unsafe { g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("worker pool: {e}"))?;
-        Ok(Worker { builder: ListBuilder::default(), scratch: Scratch::default(), pool, in_flight: VecDeque::new() })
+        let mut builder = ListBuilder::default();
+        // ExecuteIndirect's signatures need device-generated commands: no worker without them.
+        builder.dgc = Some(crate::indirect::Dgc::new(g)?);
+        Ok(Worker { builder, scratch: Scratch::default(), pool, in_flight: VecDeque::new() })
     }
 
     /// Frees the command buffers the GPU completed (timeline value `done`).
@@ -62,6 +65,8 @@ pub struct Built {
     pub undecoded: u64,
     /// The list's timestamps (`ListBuilder::stamps`).
     pub stamps: Vec<(u64, u8, u32, u64)>,
+    /// The first reason an ExecuteIndirect of the list was refused or failed.
+    pub indirect_error: Option<String>,
 }
 
 /// One round: the lists of an Execute.
@@ -118,6 +123,9 @@ impl Job for ListJob {
 
     fn run(&self, w: &mut Worker, i: usize) -> Built {
         w.retire(&self.g, self.done);
+        if let Some(d) = w.builder.dgc.as_mut() {
+            d.round(self.value, self.done);
+        }
         // SAFETY: alive for the round (`ListJob::new`).
         let (tables, (id, list)) = unsafe { (&*self.tables, (self.lists[i].0, &*self.lists[i].1)) };
         let tape = self.tapes[i].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -132,6 +140,7 @@ impl Job for ListJob {
         }
         let stats = w.builder.stats;
         let stamps = std::mem::take(&mut w.builder.stamps);
+        let indirect_error = w.builder.indirect_error.take();
         let tape = w.builder.finish();
         // SAFETY: a command buffer of this worker's pool, recorded on this thread from a tape whose
         // handles stay alive until it completes.
@@ -141,7 +150,7 @@ impl Job for ListJob {
                     let cb = v[0];
                     let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
                     self.g.db.cmd_bind_descriptor_buffers(cb, &self.bindings);
-                    tape.record(&self.g.dev, &self.g.db, &self.mesh, cb, &mut w.scratch);
+                    tape.record(&self.g.dev, &self.g.db, &self.mesh, w.builder.dgc.as_ref().map(|d| &d.f), cb, &mut w.scratch);
                     let _ = self.g.dev.end_command_buffer(cb);
                     w.in_flight.push_back((self.value, cb));
                     cb
@@ -149,6 +158,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded, stamps }
+        Built { tape, cb, stats, undecoded, stamps, indirect_error }
     }
 }

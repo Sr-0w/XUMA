@@ -23,6 +23,8 @@ pub struct Buffer {
     pub ptr: *mut u8,
     pub size: u64,
     pub addr: vk::DeviceAddress,
+    /// Its memory type.
+    pub ty: u32,
 }
 
 // SAFETY: a handle, a device address and a pointer to mapped memory; whoever writes through the
@@ -94,18 +96,30 @@ impl Gpu {
 
     /// A buffer charged to `account`, with a device address.
     pub fn buffer(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, place: Place) -> Result<Buffer, String> {
+        self.buffer_with(account, size, usage, vk::BufferUsageFlags2KHR::empty(), place, u32::MAX)
+    }
+
+    /// [`Gpu::buffer`] with usages only `VkBufferUsageFlags2` has (`extra`, through
+    /// `VkBufferUsageFlags2CreateInfo`), in a memory type of `type_bits` as well as the buffer's.
+    pub fn buffer_with(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, extra: vk::BufferUsageFlags2KHR, place: Place, type_bits: u32) -> Result<Buffer, String> {
         let e = |x: vk::Result| format!("vulkan: {x}");
         let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         // SAFETY: object creation on a live device; every handle made here is destroyed on failure.
         unsafe {
-            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(e)?;
+            let mut usage2 = vk::BufferUsageFlags2CreateInfoKHR::default().usage(vk::BufferUsageFlags2KHR::from_raw(u64::from(usage.as_raw())) | extra);
+            let mut ci = vk::BufferCreateInfo::default().size(size.max(4)).usage(usage);
+            if !extra.is_empty() {
+                ci = ci.push_next(&mut usage2);
+            }
+            let buf = self.dev.create_buffer(&ci, None).map_err(e)?;
             let req = self.dev.get_buffer_memory_requirements(buf);
+            let bits = req.memory_type_bits & type_bits;
             type F = vk::MemoryPropertyFlags;
             let ty = match place {
-                Place::Device => self.memory_type(req.memory_type_bits, F::DEVICE_LOCAL),
+                Place::Device => self.memory_type(bits, F::DEVICE_LOCAL).or_else(|| self.memory_type(bits, F::empty())),
                 Place::Upload => self
-                    .memory_type(req.memory_type_bits, F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT)
-                    .or_else(|| self.memory_type(req.memory_type_bits, F::HOST_VISIBLE | F::HOST_COHERENT)),
+                    .memory_type(bits, F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT)
+                    .or_else(|| self.memory_type(bits, F::HOST_VISIBLE | F::HOST_COHERENT)),
             };
             let Some(ty) = ty else {
                 self.dev.destroy_buffer(buf, None);
@@ -138,7 +152,7 @@ impl Gpu {
                 std::ptr::null_mut()
             };
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
-            Ok(Buffer { buf, mem, ptr, size, addr })
+            Ok(Buffer { buf, mem, ptr, size, addr, ty })
         }
     }
 

@@ -117,6 +117,11 @@ pub enum Op {
     UpdateBytes { buffer: vk::Buffer, offset: u64, bytes: Span },
     /// A small write of the GPU into a buffer (a title label: 4 or 8 bytes).
     Update { buffer: vk::Buffer, offset: u64, data: [u8; 8], len: u8 },
+    /// ExecuteIndirect through device-generated commands (`generated[at]`): the rewrite pass
+    /// (with its pipeline and layout), then, once the title's pipeline and state are bound, the
+    /// execution.
+    IndirectPass { at: u32, pipeline: vk::Pipeline, layout: vk::PipelineLayout },
+    IndirectExecute(u32),
 }
 
 /// A list's commands and their payloads.
@@ -136,6 +141,7 @@ pub struct Tape {
     pub clears: Vec<(vk::ClearAttachment, vk::ClearRect)>,
     pub passes: Vec<Pass>,
     pub attachments: Vec<Attachment>,
+    pub generated: Vec<crate::indirect::Generated>,
 }
 
 // SAFETY: every field is plain data: Vulkan handles are integers and the structures kept here
@@ -168,6 +174,7 @@ impl Tape {
         self.clears.clear();
         self.passes.clear();
         self.attachments.clear();
+        self.generated.clear();
     }
 
     #[inline]
@@ -270,7 +277,7 @@ impl Tape {
     /// # Safety
     /// `cb` is in the recording state and used by this thread only; every handle in the tape is
     /// alive until the command buffer completes.
-    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, cb: vk::CommandBuffer, scratch: &mut Scratch) {
+    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, dgc: Option<&umem::vkext_dgc::Device>, cb: vk::CommandBuffer, scratch: &mut Scratch) {
         let Scratch { colors, mems, imgs } = scratch;
         for op in &self.ops {
             // SAFETY: the caller's contract; each call's arguments come from this tape.
@@ -373,6 +380,14 @@ impl Tape {
                     Op::CopyToImage { src, dst, regions } => dev.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_regions, regions)),
                     Op::CopyFromImage { src, dst, regions } => dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, dst, Span::of(&self.image_regions, regions)),
                     Op::CopyImage { src, dst, regions } => dev.cmd_copy_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_copies, regions)),
+                    Op::IndirectPass { at, pipeline, layout } => self.generated[at as usize].record_pass(dev, cb, pipeline, layout),
+                    // A tape with generated commands is only made by a builder that has them
+                    // (`ListBuilder::dgc`), and recorded by the same worker.
+                    Op::IndirectExecute(at) => {
+                        if let Some(f) = dgc {
+                            self.generated[at as usize].record_execute(f, cb);
+                        }
+                    }
                 }
             }
         }

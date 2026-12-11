@@ -126,9 +126,21 @@ fn main() -> Result<()> {
     // records and index the view-table entries themselves, which they do only when translated with
     // direct descriptors (`BOXON_DIRECT_DESC`, part of the translation keys). Without it every
     // descriptor they read is null: a black picture (xr2-xr4).
-    if std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1") && std::env::var_os("BOXON_DIRECT_DESC").is_none() {
+    let warm = std::env::args().nth(1).as_deref() == Some("xuma-warm");
+    if (warm || std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1")) && std::env::var_os("BOXON_DIRECT_DESC").is_none() {
         // SAFETY: the first thing the process does, before any other thread exists.
         unsafe { std::env::set_var("BOXON_DIRECT_DESC", "1") };
+    }
+    // `boxon xuma-warm`: the render core's pipeline cache warmed under this executable's name
+    // (the AMD driver keys its cache by executable). Later `xuma warm`.
+    if warm {
+        match vkback_bridge::xuma_warm() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("xuma-warm: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     // `boxon vk-store ...`: the store's tool under this executable's name (precompile.rs).
     if std::env::args().nth(1).as_deref() == Some("vk-store") {

@@ -222,7 +222,7 @@ impl Pipelines {
     /// A graphics pipeline from its stages (vertex or mesh/task, pixel, ...) and the title's state.
     pub fn graphics(&mut self, dev: &ash::Device, stages: &[&Translation], g: &GraphicsState) -> Result<PipelineEntry, String> {
         let layout = self.layout_for(dev, stages)?;
-        build_graphics(dev, self.cache, layout, stages, g)
+        build_graphics(dev, self.caches[0], layout, stages, g)
     }
 
     /// The pipeline layout of `stages` (made once per distinct set of static samplers): one set 2
@@ -233,10 +233,6 @@ impl Pipelines {
         self.layout(dev, &statics)
     }
 
-    /// The pipeline cache (Vulkan synchronises it: builds on any thread share it).
-    pub fn cache(&self) -> vk::PipelineCache {
-        self.cache
-    }
 }
 
 /// A graphics pipeline built with `layout` (any thread; `Pipelines::layout_for` made the layout).
@@ -345,13 +341,18 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
                 .dynamic_state(&dy)
                 .layout(layout)
                 .push_next(&mut rendering);
+            let mut fb = vk::PipelineCreationFeedback::default();
+            let mut fbi = vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut fb);
+            ci = ci.push_next(&mut fbi);
             if !mesh {
                 ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
             }
             let r = dev.create_graphics_pipelines(cache, &[ci], None);
+            let cached = fb.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
             modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
             let pipeline = r.map_err(|(_, e)| format!("graphics pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0 })
+            let stage_flags = stages.iter().fold(vk::ShaderStageFlags::empty(), |a, t| a | t.stage);
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0, stages: stage_flags, cached })
         }
     }
 }

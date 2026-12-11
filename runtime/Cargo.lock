@@ -126,6 +126,7 @@ dependencies = [
  "memchr",
  "umem",
  "vkback",
+ "vkback-bridge",
  "walkdir",
  "windows-sys",
 ]

@@ -11,6 +11,8 @@ publish.workspace = true
 # `boxon vk-store`: the shader store's tool in this executable (the driver's pipeline cache is per
 # executable name: the precompile's bake must run as boxon.exe).
 vkback = { path = "../../greenfield/vkback" }
+# `boxon xuma-warm`: the render core's pipeline cache, warmed as boxon.exe.
+vkback-bridge = { path = "../../greenfield/vkback-bridge" }
 frame = { path = "../../greenfield/frame" }
 umem = { path = "../../greenfield/umem" }
 ash = "=0.38.0"

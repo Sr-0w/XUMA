@@ -170,6 +170,17 @@ impl Memory {
                 // The GPU's own account of a device loss (faulting addresses, VK_EXT_device_fault): `fault_report`.
                 let mut fault_f = vk::PhysicalDeviceFaultFeaturesEXT::default();
                 if has(ash::ext::device_fault::NAME) { exts.push(ash::ext::device_fault::NAME.as_ptr()); g2 = g2.push_next(&mut fault_f); }
+                // Device-generated commands: ExecuteIndirect's multi-argument signatures (per-command
+                // root constants and views, vertex and index buffers before the draw or dispatch).
+                // (Bindings generated from Khronos' registry, `vkext_dgc`: ash 0.38 predates the
+                // extension; its structure goes into the chain by hand.)
+                let mut dgc_f = crate::vkext_dgc::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT::default();
+                let dgc = has(crate::vkext_dgc::NAME);
+                if dgc {
+                    exts.push(crate::vkext_dgc::NAME.as_ptr());
+                    dgc_f.p_next = g2.p_next;
+                    g2.p_next = (&mut dgc_f as *mut crate::vkext_dgc::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT).cast();
+                }
                 // GPU breadcrumbs (`VKB_BREADCRUMB=1`, diagnostics; vkback crumbs.rs): markers written
                 // at the start and end of each draw/dispatch name the ops in flight at a device loss.
                 if breadcrumbs_requested() && has(ash::amd::buffer_marker::NAME) {
@@ -178,6 +189,7 @@ impl Memory {
                 }
                 if report { exts.push(ash::ext::device_memory_report::NAME.as_ptr()); g2 = g2.push_next(&mut report_f); }
                 instance.get_physical_device_features2(pdev, &mut g2);
+                DEVICE_GENERATED_COMMANDS.store(dgc && dgc_f.device_generated_commands == vk::TRUE, std::sync::atomic::Ordering::Relaxed);
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }

@@ -1,0 +1,75 @@
+#version 460
+// ExecuteIndirect's commands rewritten for device-generated commands (src/indirect.rs).
+//
+// Each title command (a record of the signature's stride) becomes a Vulkan one of `out_words`
+// words: the push block, vertex and index buffer views, then the draw or dispatch arguments. The
+// program gives, per output word, its source: the base block (the list's roots at the call), a
+// raw word of the title's record, a title address made a device address (0: the zero buffer), or
+// a raw word times the base value (a dispatch's threads in x: its groups times the group size).
+// One invocation writes one word of one command; invocation 0 writes the
+// number of commands to run, min(the title's count, max).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+
+layout(push_constant) uniform P {
+    uint64_t program;   // per output word: (op, base) pairs
+    uint64_t args;      // the title's first command
+    uint64_t count;     // the title's count, or 0 (then `max` commands)
+    uint64_t outp;      // the rewritten commands
+    uint64_t out_count; // the number of commands to run
+    uint64_t bias;      // device address of title address 0
+    uint64_t zero;      // the zero buffer
+    uint max;
+    uint in_stride;
+    uint out_words;
+    uint row;           // invocations per row of the dispatch grid
+} p;
+
+const uint OP_BASE = 0u;
+const uint OP_RAW = 1u;
+const uint OP_ADDR_LO = 2u;
+const uint OP_ADDR_HI = 3u;
+const uint OP_MUL = 4u;
+
+uint commands() {
+    if (p.count == 0ul) {
+        return p.max;
+    }
+    return min(Words(p.count).w[0], p.max);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * p.row;
+    uint n = commands();
+    if (gid == 0u) {
+        Words(p.out_count).w[0] = n;
+    }
+    uint cmd = gid / p.out_words;
+    uint word = gid - cmd * p.out_words;
+    if (cmd >= n) {
+        return;
+    }
+    Words prog = Words(p.program);
+    uint op = prog.w[2u * word];
+    uint kind = op & 15u;
+    uint src = op >> 4;
+    uint64_t rec = p.args + uint64_t(cmd) * uint64_t(p.in_stride) + uint64_t(src);
+    uint v;
+    if (kind == OP_BASE) {
+        v = prog.w[2u * word + 1u];
+    } else if (kind == OP_RAW) {
+        v = Words(rec).w[0];
+    } else if (kind == OP_ADDR_LO || kind == OP_ADDR_HI) {
+        Words r = Words(rec);
+        uint64_t a = uint64_t(r.w[0]) | (uint64_t(r.w[1]) << 32);
+        uint64_t d = a == 0ul ? p.zero : a + p.bias;
+        v = kind == OP_ADDR_LO ? uint(d) : uint(d >> 32);
+    } else {
+        v = Words(rec).w[0] * prog.w[2u * word + 1u];
+    }
+    Words(p.outp + uint64_t(cmd) * uint64_t(p.out_words) * 4ul).w[word] = v;
+}

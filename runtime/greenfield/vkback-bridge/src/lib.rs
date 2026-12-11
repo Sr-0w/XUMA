@@ -542,9 +542,10 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
 /// The new render core (`XUMA_RENDER=1`, docs/xuma/render-core.md): the title's batches straight
 /// into `xuma_render::renderer::Renderer` on this thread; the title's fences answered from its
 /// timeline by the same watcher as vkback's.
-fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memory>) {
-    log_line("xuma-render: the new render core renders this run (XUMA_RENDER=1)");
-    // The translations database of the translator build in use (as vkback finds it).
+/// The render core's inputs: the shader store, the translations database of the translator
+/// build in use (as vkback finds it; the key includes the direct-descriptor mode), and the
+/// translator's folder. The run and `boxon xuma-warm` take the same.
+pub fn xuma_translations() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>, std::path::PathBuf) {
     let store = vkback::shaderstore::dir();
     let db_base = store.as_deref().map(vkback::shaderstore::db_base);
     let translate_dir = std::env::var_os("VKB_TRANSLATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("translate-dir").unwrap_or_else(|| vkback::shader::default_tool_path("translate-dir")));
@@ -553,6 +554,22 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         (Some(base), Ok((folder, _))) => Some(vkback::shaderdb::tr_path(&base, &folder)),
         _ => None,
     };
+    (store, db, translate_dir)
+}
+
+/// `boxon xuma-warm`: every recorded pipeline made into the render core's pipeline cache, under
+/// this executable's name (the AMD driver keys its cache entries by executable). Later `xuma warm`.
+pub fn xuma_warm() -> Result<(), String> {
+    let (store, db, translate_dir) = xuma_translations();
+    let store = store.ok_or("no shader store")?;
+    let db = db.ok_or("no translations database for this translator build")?;
+    let mem = Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).map_err(|e| format!("umem device: {e:?}"))?;
+    xuma_render::warm::run(std::sync::Arc::new(mem), &store, &db, &translate_dir)
+}
+
+fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memory>) {
+    log_line("xuma-render: the new render core renders this run (XUMA_RENDER=1)");
+    let (_, db, translate_dir) = xuma_translations();
     log_line(&format!("xuma-render: translations {}", db.as_ref().map_or("none".into(), |p| p.display().to_string())));
     let mut r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xuma_render::renderer::Renderer::new(m.clone(), db.as_deref()))) {
         Ok(Ok(r)) => r,

@@ -6,6 +6,8 @@
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
 pub mod budget;
+/// `VK_EXT_device_generated_commands`, generated from Khronos vk.xml (`tools/gen_vk_ext.py`).
+pub mod vkext_dgc;
 pub mod objnames;
 pub mod c9exec;
 pub mod freelist;
@@ -1525,6 +1527,13 @@ pub fn gpu_done_frame() -> u64 {
 }
 
 static BUFFER_MARKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static DEVICE_GENERATED_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device was made with `VK_EXT_device_generated_commands` (full-feature devices that
+/// have it).
+pub fn device_generated_commands() -> bool {
+    DEVICE_GENERATED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// `VKB_BREADCRUMB=1`: GPU breadcrumbs (diagnostics, off by default). Read once.
 pub fn breadcrumbs_requested() -> bool {

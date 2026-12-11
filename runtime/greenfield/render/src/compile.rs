@@ -20,6 +20,8 @@ use crate::pipelines::Translation;
 /// One pipeline to build.
 pub struct Job {
     pub id: u64,
+    /// The cache part the pipeline is made with (`Pipelines::cache_for`).
+    pub cache: vk::PipelineCache,
     pub layout: vk::PipelineLayout,
     pub stages: Vec<Translation>,
     pub graphics: Option<Box<GraphicsState>>,
@@ -34,7 +36,7 @@ pub struct Compiler {
 
 impl Compiler {
     /// `threads` compile threads on `dev`, sharing `cache`.
-    pub fn new(dev: ash::Device, cache: vk::PipelineCache, threads: usize) -> std::io::Result<Compiler> {
+    pub fn new(dev: ash::Device, threads: usize) -> std::io::Result<Compiler> {
         let (tx, jobs) = channel::<Job>();
         let (done, rx) = channel();
         let jobs = Arc::new(Mutex::new(jobs));
@@ -48,8 +50,8 @@ impl Compiler {
                     };
                     let refs: Vec<&Translation> = job.stages.iter().collect();
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.graphics {
-                        Some(g) => crate::gfx::build_graphics(&dev, cache, job.layout, &refs, g),
-                        None => crate::pipelines::build_compute(&dev, cache, job.layout, refs[0]),
+                        Some(g) => crate::gfx::build_graphics(&dev, job.cache, job.layout, &refs, g),
+                        None => crate::pipelines::build_compute(&dev, job.cache, job.layout, refs[0]),
                     }))
                     .unwrap_or_else(|_| Err("the pipeline build panicked".into()));
                     if done.send((job.id, made)).is_err() {
@@ -78,6 +80,16 @@ impl Compiler {
             self.in_flight -= 1;
             f(id, r);
         }
+    }
+
+    /// Waits for the next pipeline made (None when nothing is on its way).
+    pub fn wait_one(&mut self) -> Option<(u64, Result<PipelineEntry, String>)> {
+        if self.in_flight == 0 {
+            return None;
+        }
+        let r = self.rx.recv().ok()?;
+        self.in_flight -= 1;
+        Some(r)
     }
 
     /// The title let pipeline `id` go: asked for again if made again.

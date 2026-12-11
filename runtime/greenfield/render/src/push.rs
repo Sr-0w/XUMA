@@ -121,6 +121,16 @@ impl PushProgram {
         Ok(p)
     }
 
+    /// The (destination word, source) pairs.
+    pub fn words(&self) -> &[(u8, Src)] {
+        &self.words
+    }
+
+    /// Whether a word is the dispatch's threads in x.
+    pub fn reads_threads_x(&self) -> bool {
+        self.words.iter().any(|&(_, s)| s == Src::ThreadsX)
+    }
+
     /// Fills the block from `roots` and `ctx`; the words past `len` are left as they are.
     #[inline]
     pub fn fill(&self, roots: &Roots, ctx: &PushCtx, out: &mut [u32; PUSH_WORDS]) {
