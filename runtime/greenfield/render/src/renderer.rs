@@ -27,6 +27,7 @@ use crate::front::{Catalog, PipelineEntry, TargetInfo};
 
 mod census;
 mod diag;
+mod copies;
 mod hold;
 mod placed;
 mod targets;
@@ -186,6 +187,9 @@ pub struct Renderer {
     /// and image -> (registration, title range).
     derived: FxMap<umem::derived::DerivedId, u64>,
     derived_of: FxMap<u64, (umem::derived::DerivedId, (u64, u64))>,
+    /// Copies made since the last settle: registered and guarded by the batch, once per Execute,
+    /// ahead of their fills (umem `regbatch`; docs/xuma/streaming.md sections 2 and 5).
+    copies: umem::regbatch::Batch<u64>,
     /// Images to fill again (their title memory changed) before the next lists.
     refill: Vec<u64>,
     /// Value waits at their Execute (diagnostic, wait census): met by a write earlier in the same
@@ -347,6 +351,7 @@ impl Renderer {
             entry_stats: EntryStats::default(),
             derived: FxMap::default(),
             derived_of: FxMap::default(),
+            copies: umem::regbatch::Batch::new(),
             refill: Vec::new(),
             waits: WaitCensus::default(),
             held: Vec::new(),
@@ -576,59 +581,14 @@ impl Renderer {
         }
     }
 
-    /// Image `id` registered as a copy of title `range` at the renderer's position, its range
-    /// guarded (the title's stores there come back as `WRITTEN` events).
-    fn register(&mut self, id: u64, range: (u64, u64)) {
-        if let Some(f) = self.on_guard.as_mut() {
-            f(&[range]);
-        }
-        let d = umem::derived::register_at(self.position, &[(umem::derived::Kind::TextureCopy, range, false)])[0];
-        self.derived.insert(d, id);
-        self.derived_of.insert(id, (d, range));
-    }
-
-    /// The registry at this position: the copies whose memory changed are filled again before the
-    /// work that follows; one whose pages were mapped elsewhere is registered again too.
-    fn reach(&mut self) {
-        umem::derived::advance(self.position);
-        for inv in umem::derived::take_invalidated() {
-            if let (Some(rt), Some(guard)) = (self.rt.as_mut(), self.on_guard.as_mut()) {
-                if rt.invalidated(inv.id, inv.cause, &mut **guard) {
-                    continue;
-                }
-            } else if let Some(rt) = self.rt.as_mut() {
-                if rt.invalidated(inv.id, inv.cause, &mut |_| {}) {
-                    continue;
-                }
-            }
-            let Some(&id) = self.derived.get(&inv.id) else { continue };
-            // A placed texture written while contested or unnamed ends (renderer/placed.rs).
-            if inv.cause != umem::derived::Cause::Mapping && id & (1 << 63) != 0 && self.placed_written(id) {
-                continue;
-            }
-            if xuma_debug::on(xuma_debug::Cat::Mem) {
-                xuma_debug::record(xuma_debug::Cat::Mem, "copy invalidated", id, inv.cause as u64, self.position);
-            }
-            if inv.cause == umem::derived::Cause::Mapping {
-                umem::derived::unregister(inv.id);
-                self.derived.remove(&inv.id);
-                if let Some((_, range)) = self.derived_of.remove(&id) {
-                    self.register(id, range);
-                }
-            }
-            if !self.refill.contains(&id) {
-                self.refill.push(id);
-            }
-            self.counts.refills += 1;
-        }
-    }
-
     fn gone(&mut self, id: u64) {
-        if let Some((d, range)) = self.derived_of.remove(&id) {
-            umem::derived::unregister(d);
-            self.derived.remove(&d);
-            if let Some(f) = self.on_guard.as_mut() {
-                f(&[(range.0, range.1 | 1 << 63)]);
+        // A copy that ended before its settle was never registered or guarded; a settled one
+        // is unregistered now and its guard released with the next settle's arm.
+        if !self.copies.cancel(&id) {
+            if let Some((d, range)) = self.derived_of.remove(&id) {
+                umem::derived::unregister(d);
+                self.derived.remove(&d);
+                self.copies.release_guard(range);
             }
         }
         self.t.res.gone(id);
@@ -995,6 +955,8 @@ impl Renderer {
                 setup.op(crate::tape::Op::Rt(0));
             }
         }
+        // The copies made since the last Execute: registered and guarded before their fills.
+        self.settle_copies();
         let mut fresh = Vec::new();
         self.images.take_new(&mut fresh);
         let mut fills = Vec::new();
