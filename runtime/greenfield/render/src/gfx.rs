@@ -159,6 +159,9 @@ pub fn topology(t: u32) -> Option<vk::PrimitiveTopology> {
         3 => P::LINE_STRIP,
         4 => P::TRIANGLE_LIST,
         5 => P::TRIANGLE_STRIP,
+        // The console's rectangle list: three vertices a rectangle, completed by the pipeline's
+        // geometry stage (`rect-gs`); without it each rectangle draws as its first triangle.
+        17 => P::TRIANGLE_LIST,
         10 => P::LINE_LIST_WITH_ADJACENCY,
         11 => P::LINE_STRIP_WITH_ADJACENCY,
         12 => P::TRIANGLE_LIST_WITH_ADJACENCY,

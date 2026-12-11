@@ -66,6 +66,7 @@ pub struct Counts {
     pub remaps: u64,
     pub refills: u64,
     pub samplers: u64,
+    pub rect_stages_missing: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -109,6 +110,8 @@ pub struct Renderer {
     /// The zero buffer root views never set read (its address is `t.zero`), kept alive here.
     _zero: crate::gpu::Buffer,
     presenter: crate::present::Presenter,
+    /// The `rect-gs` tool's build (its rectangle stages in the translations database are keyed by it).
+    rect_tool: Option<String>,
     /// Diagnostics (`XUMA_RENDER_PROBE=1`): pixels of the presented image read back every 60 presents.
     probe: Option<crate::gpu::Buffer>,
     pub probe_line: Option<String>,
@@ -218,6 +221,7 @@ impl Renderer {
             presenter: crate::present::Presenter::new(&g_ref),
             probe: std::env::var_os("XUMA_RENDER_PROBE").filter(|v| v == "1").and_then(|_| g_ref.buffer(umem::budget::Account::Staging, 4096, vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Upload).ok()),
             probe_line: None,
+            rect_tool: None,
             _zero: zero,
             queue,
             pool,
@@ -242,6 +246,12 @@ impl Renderer {
             on_submit: None,
             on_remap: None,
         })
+    }
+
+    /// The translator's folder: the `rect-gs` tool beside `translate-dir` keys the rectangle stages.
+    pub fn set_translate_dir(&mut self, translate_dir: &std::path::Path) {
+        let p = translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
+        self.rect_tool = std::fs::read(p).ok().map(|b| blake3::hash(&b).to_hex()[..16].to_owned());
     }
 
     pub fn timeline(&self) -> vk::Semaphore {
@@ -522,6 +532,34 @@ impl Renderer {
                     self.counts.pipelines_untranslated += 1;
                     return;
                 }
+            }
+        }
+        // A rectangle pipeline (the console's topology type 19) gets the geometry stage that
+        // completes each rectangle from its three vertices, made for its vertex and pixel shaders.
+        const RECT_PIPELINE: u32 = 19;
+        if src.graphics.as_ref().is_some_and(|g| g.topology == RECT_PIPELINE) {
+            let hash_of = |st: &str| src.shaders.iter().find(|(s, _)| s == st).map(|(_, h)| h.clone());
+            let gs: Option<Vec<u8>> = match (self.rect_tool.as_ref(), hash_of("vertex")) {
+                (Some(tool), Some(vs)) => {
+                    let ps = hash_of("pixel").unwrap_or_else(|| "none".into());
+                    db.query_row("SELECT spirv FROM rectgs WHERE tool = ?1 AND vs = ?2 AND ps = ?3", rusqlite::params![tool, vs, ps], |r| r.get(0)).ok()
+                }
+                _ => None,
+            };
+            match gs {
+                Some(b) if b.len() % 4 == 0 && b.len() >= 20 => stages.push(crate::pipelines::Translation {
+                    spirv: b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                    stage: vk::ShaderStageFlags::GEOMETRY,
+                    push_base: 0,
+                    roots: Vec::new(),
+                    user_words: Vec::new(),
+                    user_dwords: 0,
+                    static_samplers: [None; crate::pipelines::STATIC_SAMPLERS],
+                    threads: [1, 1, 1],
+                    wave: None,
+                    inputs: Vec::new(),
+                }),
+                _ => self.counts.rect_stages_missing += 1,
             }
         }
         let refs: Vec<&crate::pipelines::Translation> = stages.iter().collect();
