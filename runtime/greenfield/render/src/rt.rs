@@ -297,6 +297,9 @@ pub struct RtStats {
     pub compactions_own: u64,
     pub compacted_saved: u64,
     pub compactions_repeated: u64,
+    pub compactions_repeated_made: u64,
+    /// Content changes at structures' addresses (kept: see `Rt::invalidated`).
+    pub dest_writes: u64,
     pub compactions_bad_size: u64,
     pub entries_released: u64,
     pub bytes_given_back: u64,
@@ -609,22 +612,33 @@ impl Rt {
             }
             umem::derived::unregister(id);
             self.derived.remove(&id);
-            guard(&[(dest, s | 1 << 63)]);
         }
         let id = umem::derived::register_at(position, &[(umem::derived::Kind::RtStructure, (dest, span), false)])[0];
         self.derived.insert(id, dest);
         self.derived_of.insert(dest, (id, span));
-        guard(&[(dest, span)]);
+        // No page guards: stores there do not change the structure (see `invalidated`).
+        let _ = guard;
     }
 
     /// A derived invalidation: the console structure it names is forgotten (true when it was one
     /// of ours); a top level's entry points at the empty top level before the next lists.
-    pub fn invalidated(&mut self, id: umem::derived::DerivedId, guard: &mut dyn FnMut(&[(u64, u64)])) -> bool {
+    pub fn invalidated(&mut self, id: umem::derived::DerivedId, cause: umem::derived::Cause, guard: &mut dyn FnMut(&[(u64, u64)])) -> bool {
+        if !self.derived.contains_key(&id) {
+            return false;
+        }
+        // Only a new identity ends a structure: the host structure is made from the build's
+        // inputs, not from the console bytes at its address (nothing of ours writes those). Bytes
+        // written there (a store into the same 64 KiB block, a neighbour's data) leave it as the
+        // title built it: forgetting it on those dropped bottom levels the title's top levels
+        // still named (xr20: 632,587 unresolved instances, every key "forgotten").
+        if cause != umem::derived::Cause::Mapping {
+            self.stats.dest_writes += 1;
+            return true;
+        }
         let Some(dest) = self.derived.remove(&id) else { return false };
         umem::derived::unregister(id);
-        if let Some((_, span)) = self.derived_of.remove(&dest) {
-            guard(&[(dest, span | 1 << 63)]);
-        }
+        self.derived_of.remove(&dest);
+        let _ = guard;
         if self.book.named(dest).is_some() {
             if self.forgotten_at.len() < 1 << 20 {
                 self.forgotten_at.insert(dest);
@@ -925,9 +939,12 @@ impl Rt {
         // One compacted copy per structure: a second compaction of the same source (the title's,
         // then ours of what stays named at the source) lost the device in every run that made
         // both (xr10-xr18; each kind alone ran clean). The source is the title's to let go.
-        if self.hosts[&s].compacted_from && !std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
-            self.stats.compactions_repeated += 1;
-            return Ok(None);
+        if self.hosts[&s].compacted_from {
+            if !std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
+                self.stats.compactions_repeated += 1;
+                return Ok(None);
+            }
+            self.stats.compactions_repeated_made += 1;
         }
         // The size the query gave: above zero and at most the structure's own.
         if size == 0 || size > self.hosts[&s].storage.2 {
@@ -1007,6 +1024,9 @@ impl Rt {
             self.stats.narrowed += 1;
         }
         let released = self.book.collect(done);
+        for s in released.structures {
+            self.destroy(s);
+        }
         // `XUMA_RT_AUDIT=1` (debug), and STRICT: the books' counts recomputed every round.
         if umem::loud::strict() || std::env::var("XUMA_RT_AUDIT").is_ok_and(|v| v == "1") {
             let mut bad = self.book.audit();
@@ -1024,9 +1044,6 @@ impl Rt {
             if !bad.is_empty() {
                 umem::loud::fail("xuma-render RT: the books' counts disagree with what holds them", || format!("round {}: {}", self.round, bad.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
             }
-        }
-        for s in released.structures {
-            self.destroy(s);
         }
         for k in released.snapshots {
             if let Some((b, _)) = self.snapshot_buffers.remove(&k) {
