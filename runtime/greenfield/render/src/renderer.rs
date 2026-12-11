@@ -815,6 +815,27 @@ impl Renderer {
 
     /// Before a list is built: its pipelines made, its targets' views made (the build only reads).
     fn prepare(&mut self, list: &crate::stream::ListRec) {
+        // With dumps: the textures the list's barriers name (what its passes, compute too, write).
+        if self.dumper.is_some() {
+            for c in &list.calls {
+                if c.entry != Entry::Barrier as u16 {
+                    continue;
+                }
+                let Ok(rec) = decode::decode_call(c.entry, 0, list.args(c)) else { continue };
+                let Call::Barrier(bars) = rec.call else { continue };
+                for b in bars {
+                    let r = match b {
+                        frame::d3d::ResBarrier::Transition { resource, .. } | frame::d3d::ResBarrier::Uav { resource } => resource,
+                        _ => continue,
+                    };
+                    if let (Some(img), Some(d)) = (self.images.get(r), self.dumper.as_mut()) {
+                        if img.samples == vk::SampleCountFlags::TYPE_1 && img.ty == vk::ImageType::TYPE_2D {
+                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r });
+                        }
+                    }
+                }
+            }
+        }
         for c in &list.calls {
             if c.entry == Entry::SetPipeline as u16 || c.entry == Entry::ListReset as u16 {
                 let a = list.args(c);

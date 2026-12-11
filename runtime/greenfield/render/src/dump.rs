@@ -1,5 +1,6 @@
 //! Frame dumps (debug, `XUMA_DUMP_DIR`): every `XUMA_DUMP_EVERY` seconds (default 10), at a
-//! Present, each render target the frame's lists used, in first-use order, and the presented
+//! Present, each render target the frame's lists used and each texture its barriers named (the
+//! images compute passes write), in first-use order, and the presented
 //! image are read back and written as PNG, with per-channel statistics (minimum, maximum, mean,
 //! NaN and infinite counts) in `index.txt`. For checking each stage of a frame: geometry,
 //! materials, lighting, post-processing.
@@ -38,7 +39,7 @@ pub struct Dumper {
 }
 
 /// At most this many targets per dump (the first used).
-const MAX_SHOTS: usize = 40;
+const MAX_SHOTS: usize = 120;
 
 impl Dumper {
     pub fn from_env() -> Option<Dumper> {
