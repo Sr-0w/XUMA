@@ -43,6 +43,10 @@ const INLINE_VIEWS: u32 = 1 << 16;
 pub type OnSignal = Box<dyn FnMut(u64, u64, u64) + Send>;
 /// Called with each submission's timeline value.
 pub type OnSubmit = Box<dyn FnMut(u64) + Send>;
+/// Called with a page-mapping copy's event sequence number when the render queue reaches it, every
+/// earlier submission already queued (the map-order protocol: the remap happens there, and the
+/// work built after it sees the new mapping). Returns once the remap is done.
+pub type OnRemap = Box<dyn FnMut(u64) + Send>;
 
 /// Counts of what the renderer did and left out (rule 5).
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,6 +63,7 @@ pub struct Counts {
     pub images_failed: u64,
     pub calls_undecoded: u64,
     pub calls_pending: u64,
+    pub remaps: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -112,6 +117,7 @@ pub struct Renderer {
     pub counts: Counts,
     pub on_signal: Option<OnSignal>,
     pub on_submit: Option<OnSubmit>,
+    pub on_remap: Option<OnRemap>,
 }
 
 impl Renderer {
@@ -191,6 +197,7 @@ impl Renderer {
             counts: Counts::default(),
             on_signal: None,
             on_submit: None,
+            on_remap: None,
         })
     }
 
@@ -209,7 +216,7 @@ impl Renderer {
         match item {
             Item::Create { entry, this, made, addresses, args, .. } => self.create(entry, this, made, addresses, args),
             Item::Gone { id, .. } => self.gone(id),
-            Item::Call { entry, this, args, .. } => self.call(entry, this, args),
+            Item::Call { entry, this, args, seq } => self.call(entry, this, args, seq),
             Item::Execute { queue, lists, .. } => self.execute(intake, queue, lists),
         }
     }
@@ -294,7 +301,14 @@ impl Renderer {
         self.t.targets.retain(|k, _| k.0 != id);
     }
 
-    fn call(&mut self, entry: u16, this: u64, args: &[u8]) {
+    fn call(&mut self, entry: u16, this: u64, args: &[u8], seq: u64) {
+        if entry == Entry::CopyPageMappings as u16 || entry == Entry::CopyPageMappingsRanges as u16 {
+            self.counts.remaps += 1;
+            if let Some(f) = self.on_remap.as_mut() {
+                f(seq);
+            }
+            return;
+        }
         let Ok(rec) = decode::decode_call(entry, this, args) else {
             self.counts.calls_undecoded += 1;
             return;

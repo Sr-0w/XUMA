@@ -576,6 +576,14 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).signals.push_back((serial, fence, value));
         fence_state().1.notify_all();
     }));
+    // Page mappings in queue order (vkback maporder.rs, the protocol shared with the PE side):
+    // released to the remapper when the render queue reaches them, waited for before what follows.
+    r.on_remap = Some(Box::new(|seq| {
+        if vkback::maporder::is_deferred(seq) && !vkback::maporder::release_and_wait(seq) {
+            log_line(&format!("xuma-render: ERROR page-mapping copy {seq} not done after 5 s; the queue goes on without it (map-order)"));
+        }
+        vkback::maporder::reached(seq);
+    }));
     let (dev, timeline) = (r.g.dev.clone(), r.timeline());
     std::thread::Builder::new().name("xuma-fences".into()).spawn(move || watcher(dev, timeline)).ok();
     log_line("xuma-render: up; the title's fences are answered from its timeline");
@@ -589,6 +597,7 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         if !ok {
             log_line("xuma-render: panicked on a batch; it stops (the title goes on)");
             STOPPED.store(true, Relaxed);
+            vkback::maporder::stop();
             while let Ok(d) = rx.recv() {
                 QUEUED.fetch_sub(d.len() as u64, Relaxed);
             }
