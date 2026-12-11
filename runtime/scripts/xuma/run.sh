@@ -1,6 +1,6 @@
 #!/bin/bash
 # run.sh TAG SECONDS: one XUMA run (Vulkan backend). Output in $XUMA_RUNS_DIR/TAG: out.log, err.log, a screen
-# every XUMA_SHOT_SECS s (default 10; sN.png, N s after launch), exit.txt, commit.txt (committed memory before/after), stack dumps on a stall.
+# every XUMA_SHOT_SECS s (default 2; sN.png, N s after launch), exit.txt, commit.txt (committed memory before/after), stack dumps on a stall.
 # Fullscreen; Enter every 20 s for the first 5 min; the reference save restored first.
 # Required: XUMA_RUNS_DIR, XUMA_TITLE_EXE (the title's executable). Optional: XUMA_SAVE_DIR (the title's save folder
 # the runtime uses) + XUMA_BENCH_SAVE (the reference save: saves/ and storage/), BOXON_EXE, RGD=1 (arm RGD).
@@ -24,7 +24,7 @@ if [ -n "$RGD" ]; then
   for i in $(seq 1 120); do grep -q "Monitoring for GPU crashes" $D/rgdcli.txt 2>/dev/null && break; sleep 1; done
 fi
 KEYS=$(seq 20 20 300 | sed 's/$/:Enter/' | paste -sd,)
-SHOT=${XUMA_SHOT_SECS:-10}
+SHOT=${XUMA_SHOT_SECS:-2}
 ( for i in $(seq 1 $((SECS/SHOT))); do sleep $SHOT; tasklist | grep -q boxon.exe || break; ffmpeg -loglevel quiet -f gdigrab -offset_x 0 -offset_y 0 -video_size 2560x1440 -i desktop -frames:v 1 -vf scale=1280:720 -y $D/s$((i*SHOT)).png; done ) &
 if [ -n "$XUMA_SAVE_DIR" ] && [ -d "$XUMA_BENCH_SAVE/saves" ]; then
   rm -rf "$XUMA_SAVE_DIR/saves" "$XUMA_SAVE_DIR/storage" && cp -a "$XUMA_BENCH_SAVE/saves" "$XUMA_BENCH_SAVE/storage" "$XUMA_SAVE_DIR/" && echo "save restored from $XUMA_BENCH_SAVE"

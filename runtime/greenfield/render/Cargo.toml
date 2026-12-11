@@ -20,6 +20,8 @@ serde_json = "1"
 # The shader store's content address of a container (BLAKE3, first 16 bytes).
 blake3 = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
+# Frame dumps (debug, dump.rs).
+png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_UI_WindowsAndMessaging"] }

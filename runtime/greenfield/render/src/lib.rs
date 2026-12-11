@@ -26,6 +26,7 @@ pub mod clock;
 pub mod compile;
 pub mod crumbs;
 pub mod desc;
+pub mod dump;
 pub mod entries;
 pub mod fill;
 pub mod front;

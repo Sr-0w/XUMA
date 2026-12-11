@@ -180,6 +180,8 @@ pub struct Renderer {
     fences: HashMap<u64, u64>,
     /// Render targets not made, by reason: count, first (resource, description).
     targets_missing: HashMap<&'static str, (u64, String)>,
+    /// Frame dumps (`XUMA_DUMP_DIR`, dump.rs).
+    dumper: Option<crate::dump::Dumper>,
     target_fail_first: Option<String>,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
@@ -316,6 +318,7 @@ impl Renderer {
             held: Vec::new(),
             fences: HashMap::new(),
             targets_missing: HashMap::new(),
+            dumper: crate::dump::Dumper::from_env(),
             target_fail_first: None,
             pending_by: FxMap::default(),
             sampler_heap: None,
@@ -812,11 +815,13 @@ impl Renderer {
         for (_, r) in &list.targets {
             let depth = r.tag == frame::views::DSV_TAG;
             let key = (r.resource, r.desc, depth);
-            if self.t.targets.contains_key(&key) {
-                continue;
+            if !self.t.targets.contains_key(&key) {
+                if let Some(t) = self.make_target(r.resource, &r.desc, depth) {
+                    self.t.targets.insert(key, t);
+                }
             }
-            if let Some(t) = self.make_target(r.resource, &r.desc, depth) {
-                self.t.targets.insert(key, t);
+            if let (Some(d), Some(t), Some(img)) = (self.dumper.as_mut(), self.t.targets.get(&key), self.images.get(r.resource)) {
+                d.note(crate::dump::Shot { image: t.image, format: img.format, extent: t.extent, mip: t.range.base_mip_level, layer: t.range.base_array_layer, depth: t.depth, resource: r.resource });
             }
         }
     }
@@ -1167,6 +1172,14 @@ impl Renderer {
         };
         let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
         let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        if let Some(d) = self.dumper.as_mut() {
+            if d.due() {
+                let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0] };
+                d.dump(&self.g, self.queue, self.pool, Some(shot));
+            } else {
+                d.frame.clear();
+            }
+        }
         let value = self.serial + 1;
         self.g.mem.reader_reserve(value);
         // SAFETY: one command buffer recorded and submitted on this thread.
