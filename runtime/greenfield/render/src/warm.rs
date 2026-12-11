@@ -47,12 +47,15 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
     let t0 = Instant::now();
     let (mut asked, mut untranslated, mut made, mut hits, mut cold, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut first_error: Option<String> = None;
-    let mut made_pipes = Vec::new();
-    let mut take = |r: Result<crate::front::PipelineEntry, String>, made: &mut usize, hits: &mut usize, cold: &mut usize, failed: &mut usize, first: &mut Option<String>| match r {
+    // Each pipeline is let go as soon as it is counted: the cache keeps its data, and 88k live
+    // pipelines held ~19 GB and slowed the warm to a crawl (2026-12-11).
+    let dev = g.dev.clone();
+    let take = |r: Result<crate::front::PipelineEntry, String>, made: &mut usize, hits: &mut usize, cold: &mut usize, failed: &mut usize, first: &mut Option<String>| match r {
         Ok(p) => {
             *made += 1;
             if p.cached { *hits += 1 } else { *cold += 1 }
-            made_pipes.push(p.pipeline);
+            // SAFETY: nothing uses the pipeline; it was only made for the cache.
+            unsafe { dev.destroy_pipeline(p.pipeline, None) };
         }
         Err(e) => {
             *failed += 1;
@@ -134,8 +137,6 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
         let warn = if *bytes >= PART_LIMIT { " (near the driver's limit: its data may come back cut)" } else { "" };
         println!("xuma-warm: cache part {k}: {} MiB{warn}", bytes >> 20);
     }
-    // SAFETY: nothing uses the pipelines.
-    unsafe { made_pipes.iter().for_each(|&p| g.dev.destroy_pipeline(p, None)) };
     if failed > 0 || untranslated > 0 {
         return Err(format!("{failed} pipelines failed, {untranslated} untranslated"));
     }
