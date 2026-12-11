@@ -17,6 +17,9 @@ use frame::views::VIEW_TAG;
 
 use super::Renderer;
 
+/// Presents before a record whose view could not be made is tried again.
+const RETRY_PRESENTS: u64 = 600;
+
 /// Records made per Present at most (the rest at the next ones).
 const MAKE_PER_PRESENT: usize = 4096;
 
@@ -28,6 +31,10 @@ pub(super) struct Census {
     latest: Arc<Mutex<(u64, Arc<HashSet<(u32, u32)>>)>>,
     taken: u64,
     started: bool,
+    /// Records the census found whose view could not be made, and the Present of the attempt:
+    /// tried again only after [`RETRY_PRESENTS`] (stale records left in heap slots name shapes or
+    /// memory that make no texture; retrying each census held the renderer: 640,719 attempts, xr53).
+    failed: std::collections::HashMap<(u32, u32), u64>,
     pub(super) stats: CensusStats,
 }
 
@@ -36,6 +43,7 @@ pub(super) struct CensusStats {
     pub censuses: u64,
     pub records_seen: u64,
     pub made_from_census: u64,
+    pub failed_records: u64,
 }
 
 impl Census {
@@ -96,15 +104,27 @@ impl Renderer {
         let Some(seen) = self.census.take() else { return };
         self.census.stats.censuses += 1;
         self.census.stats.records_seen = seen.len() as u64;
+        // Records no longer in any heap leave the failed set.
+        self.census.failed.retain(|r, _| seen.contains(r));
+        self.census.stats.failed_records = self.census.failed.len() as u64;
         let mut made = 0;
         for &(w0, w1) in seen.iter() {
             if self.placed_mark_named(w0, w1) {
                 continue;
             }
-            if made < MAKE_PER_PRESENT {
-                self.placed_view(w0, w1);
-                made += 1;
-                self.census.stats.made_from_census += 1;
+            if made >= MAKE_PER_PRESENT {
+                continue;
+            }
+            if self.census.failed.get(&(w0, w1)).is_some_and(|&p| self.presents.saturating_sub(p) < RETRY_PRESENTS) {
+                continue;
+            }
+            self.placed_view(w0, w1);
+            made += 1;
+            self.census.stats.made_from_census += 1;
+            if self.placed_mark_named(w0, w1) {
+                self.census.failed.remove(&(w0, w1));
+            } else {
+                self.census.failed.insert((w0, w1), self.presents);
             }
         }
     }
