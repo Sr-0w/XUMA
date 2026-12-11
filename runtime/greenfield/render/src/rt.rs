@@ -198,6 +198,8 @@ struct Host {
     compact: bool,
     /// A top level's bitmap of the snapshot rows its instances named (host pointer, words).
     bits: Option<(*const u32, u32)>,
+    /// A compacted copy was made from it: never compacted again.
+    compacted_from: bool,
 }
 
 /// Device memory for structures: chunks with first-fit free lists.
@@ -294,6 +296,8 @@ pub struct RtStats {
     pub compactions_deferred: u64,
     pub compactions_own: u64,
     pub compacted_saved: u64,
+    pub compactions_repeated: u64,
+    pub compactions_bad_size: u64,
     pub entries_released: u64,
     pub bytes_given_back: u64,
     /// Refused (IGNORED): builds that could not be made, copies of unknown structures or
@@ -487,7 +491,7 @@ impl Rt {
     fn create(&mut self, g: &Gpu, size: u64, top: bool, compact: bool) -> Result<Sid, String> {
         let (accel, addr, storage) = self.make(g, size, top)?;
         let s = self.book.create(top, self.value);
-        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None });
+        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None, compacted_from: false });
         self.stats.structures += 1;
         Ok(s)
     }
@@ -918,7 +922,22 @@ impl Rt {
             return Ok(None);
         }
         let Some(size) = self.hosts[&s].compacted else { return Ok(None) };
+        // One compacted copy per structure: a second compaction of the same source (the title's,
+        // then ours of what stays named at the source) lost the device in every run that made
+        // both (xr10-xr18; each kind alone ran clean). The source is the title's to let go.
+        if self.hosts[&s].compacted_from && !std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
+            self.stats.compactions_repeated += 1;
+            return Ok(None);
+        }
+        // The size the query gave: above zero and at most the structure's own.
+        if size == 0 || size > self.hosts[&s].storage.2 {
+            self.stats.compactions_bad_size += 1;
+            let own = self.hosts[&s].storage.2;
+            self.refuse(|| format!("compacted size {size} for a structure of {own}"));
+            return Ok(None);
+        }
         let c = self.create(g, size, false, true)?;
+        self.hosts.get_mut(&s).unwrap().compacted_from = true;
         let (from, to) = (self.hosts[&s].accel, self.hosts[&c].accel);
         self.stats.compacted_saved += self.hosts[&s].storage.2.saturating_sub(size);
         Ok(Some((c, from, to)))
@@ -988,6 +1007,24 @@ impl Rt {
             self.stats.narrowed += 1;
         }
         let released = self.book.collect(done);
+        // `XUMA_RT_AUDIT=1` (debug), and STRICT: the books' counts recomputed every round.
+        if umem::loud::strict() || std::env::var("XUMA_RT_AUDIT").is_ok_and(|v| v == "1") {
+            let mut bad = self.book.audit();
+            // The books and the Vulkan side agree: a live slot has its structure, and back.
+            for s in self.hosts.keys() {
+                if !self.book.is_live(*s) {
+                    bad.push(format!("structure {s} alive on the card, not in the books"));
+                }
+            }
+            for s in self.book.live_ids() {
+                if !self.hosts.contains_key(&s) {
+                    bad.push(format!("structure {s} in the books, not on the card"));
+                }
+            }
+            if !bad.is_empty() {
+                umem::loud::fail("xuma-render RT: the books' counts disagree with what holds them", || format!("round {}: {}", self.round, bad.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
+            }
+        }
         for s in released.structures {
             self.destroy(s);
         }
@@ -1032,6 +1069,15 @@ impl Rt {
                 let below = i.checked_sub(1).map(|j| bottoms[j]);
                 let above = bottoms.get(i).copied();
                 let past = if self.forgotten_at.contains(&key) { "forgotten" } else if self.built_at.contains(&key) { "built, not named now" } else { "never built" };
+                // The console header there (a structure the title loaded already built holds one:
+                // version word first; XDXR_VERSION_BLAS_2007 = 0x80000003, packed 0x80020006).
+                let mut hdr = [0u8; 16];
+                let past = if crate::selfread::read(key, &mut hdr) {
+                    let w: Vec<u32> = hdr.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    format!("{past}, header {:08x} {:08x} {:08x} {:08x}", w[0], w[1], w[2], w[3])
+                } else {
+                    format!("{past}, unreadable")
+                };
                 format!("{key:#x} {past} (below {:?}, above {:?})", below.map(|b| format!("{b:#x} -{:#x}", key - b)), above.map(|a| format!("{a:#x} +{:#x}", a - key)))
             })
             .collect::<Vec<_>>()
@@ -1124,9 +1170,17 @@ impl RtRecord {
                 // VK_KHR_ray_tracing_maintenance1's, not enabled; a barrier naming it synchronised
                 // nothing and two compactions raced the builds that read them: xr10-xr12's device
                 // losses, found by the validation layer in xr15).
-                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_WRITE_KHR | A::MEMORY_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
+                let full = std::env::var("XUMA_RT_COPY_FULL_BARRIER").is_ok_and(|v| v == "1");
+                if full {
+                    barrier(S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+                } else {
+                    barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_WRITE_KHR | A::MEMORY_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
+                }
                 for &(src, dst) in &self.compactions {
                     ctx.accel.cmd_copy_acceleration_structure(cb, &vk::CopyAccelerationStructureInfoKHR::default().src(src).dst(dst).mode(vk::CopyAccelerationStructureModeKHR::COMPACT));
+                    if full {
+                        barrier(S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+                    }
                 }
                 barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_COMMANDS, A::ACCELERATION_STRUCTURE_READ_KHR | A::SHADER_READ);
             }

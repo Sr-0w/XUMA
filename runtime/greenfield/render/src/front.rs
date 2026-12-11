@@ -1129,11 +1129,17 @@ impl ListBuilder {
         self.end_pass();
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.range };
         // SAFETY: plain union reads of the value this clear made for its own aspect.
+        // The clear writes after what came before and before what follows: a pass loading the
+        // image after it read it unsynchronised (read after write, sync validation in xr17).
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::CLEAR, dst_access: A::TRANSFER_WRITE }], &[]);
         if depth {
             self.tape.op(Op::ClearDepth { image: t.image, value: unsafe { v.depth_stencil }, range });
         } else {
             self.tape.op(Op::ClearColor { image: t.image, value: unsafe { v.color }, range });
         }
+        self.tape.barrier(&[MemBarrier { src_stage: S::CLEAR, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
     }
 }
 

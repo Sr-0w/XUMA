@@ -104,6 +104,14 @@ impl Book {
         self.slots[s as usize].as_mut().expect("a live structure")
     }
 
+    pub fn is_live(&self, s: Sid) -> bool {
+        self.slots.get(s as usize).is_some_and(Option::is_some)
+    }
+
+    pub fn live_ids(&self) -> Vec<Sid> {
+        self.slots.iter().enumerate().filter(|(_, x)| x.is_some()).map(|(i, _)| i as Sid).collect()
+    }
+
     pub fn live(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
@@ -327,6 +335,62 @@ impl Book {
         out
     }
 
+    /// The counts recomputed from what holds them, against the stored ones: every difference
+    /// (structure, what, stored, recomputed), and references to structures no longer alive.
+    pub fn audit(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let n = self.slots.len();
+        let (mut names, mut held) = (vec![0u32; n], vec![0u32; n]);
+        let alive = |s: Sid| self.slots.get(s as usize).is_some_and(Option::is_some);
+        for (&a, &s) in &self.map {
+            if !alive(s) {
+                out.push(format!("address {a:#x} names dead structure {s}"));
+                continue;
+            }
+            names[s as usize] += 1;
+        }
+        for (k, snap) in &self.snapshots {
+            for &s in &snap.uniq {
+                if !alive(s) {
+                    out.push(format!("snapshot {k} holds dead structure {s}"));
+                    continue;
+                }
+                held[s as usize] += 1;
+            }
+        }
+        for (i, sl) in self.slots.iter().enumerate() {
+            let Some(sl) = sl else { continue };
+            match &sl.keeps {
+                Keeps::Named(v) => {
+                    for &x in v {
+                        if !alive(x) {
+                            out.push(format!("top level {i} keeps dead structure {x}"));
+                            continue;
+                        }
+                        held[x as usize] += 1;
+                    }
+                }
+                Keeps::Snapshot(k) if !self.snapshots.contains_key(k) => out.push(format!("top level {i} keeps released snapshot {k}")),
+                _ => {}
+            }
+        }
+        for (i, sl) in self.slots.iter().enumerate() {
+            let Some(sl) = sl else { continue };
+            if sl.names != names[i] {
+                out.push(format!("structure {i}: names {} stored, {} counted", sl.names, names[i]));
+            }
+            if sl.held != held[i] {
+                out.push(format!("structure {i}: held {} stored, {} counted", sl.held, held[i]));
+            }
+        }
+        for &g in &self.graves {
+            if !alive(g) {
+                out.push(format!("grave of dead structure {g}"));
+            }
+        }
+        out
+    }
+
     /// Every address naming `from` names `to` instead (a compacted copy took its place).
     pub fn replace(&mut self, from: Sid, to: Sid, value: u64) {
         let dests: Vec<u64> = self.map.iter().filter(|(_, s)| **s == from).map(|(d, _)| *d).collect();
@@ -433,6 +497,27 @@ mod tests {
             assert!(b.entry(d << 20, (1..9u32).map(|e| e)).is_some());
         }
         assert_eq!(b.entry(9 << 20, (1..9u32).map(|e| e)), None);
+    }
+
+    #[test]
+    fn the_audit_finds_nothing_after_every_test_sequence() {
+        let mut b = Book::new(4096);
+        let x = b.create(false, 1);
+        b.name(0xa000, x, 1);
+        b.name(0xb000, x, 1);
+        let (k, _) = b.snapshot(2, |_, _| vec![0xc000]);
+        let t = b.create(true, 2);
+        b.built_from(t, k);
+        b.name(0x7000, t, 2);
+        let c = b.create(false, 3);
+        b.replace(x, c, 3);
+        assert_eq!(b.audit(), Vec::<String>::new());
+        b.narrow(t, &[0, 1]);
+        b.collect(3);
+        assert_eq!(b.audit(), Vec::<String>::new());
+        b.forget(0x7000, 4);
+        b.collect(4);
+        assert_eq!(b.audit(), Vec::<String>::new());
     }
 
     #[test]

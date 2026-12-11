@@ -159,6 +159,53 @@ fn main() {
     let round2 = w[0] == 1 && w[2] == 0 && w[3] == 1 && w[4] == 0x123 && got2 == [a, b, c];
     println!("round 2: narrowed {} (before: {narrowed}), compacted copy {compacted} (saved {} B), hit through the compacted copy {round2}, stats {:?}", rt.stats.narrowed, rt.stats.compacted_saved, rt.stats);
     ok &= narrowed >= 1 && compacted && round2 && rt.stats.instances_unresolved == 0;
+
+    // Round 3 (`XUMA_RT_COMPACT_REPEAT=1`): the same source compacted a second time, into a third
+    // address, traced through a third top level: the driver alone, outside the title.
+    if std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
+        let again = 0x7_0050_0000u64;
+        let copy3 = rt.plan_copy(&g, again, blas_dest, 1, 3, &mut noguard);
+        let mut d3 = d.clone();
+        d3[56..64].copy_from_slice(&again.to_le_bytes());
+        // SAFETY: the third record of the instance buffer, read by nothing in flight.
+        unsafe { inst.write(128, &d3) };
+        let top3 = Build { dest: 0x7_0060_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 128, told: 4096, ..Default::default() };
+        let rec3 = rt.plan_build(&g, &[top3], 0, 3, &mut noguard);
+        let entry3 = rec3.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the third top level");
+        // SAFETY: as round 1.
+        unsafe {
+            out.write(0, &[0u8; 64]);
+            let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
+            let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
+            g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+            copy3.record(&g.dev, &ctx, cb);
+            rec3.record(&g.dev, &ctx, cb);
+            let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
+            let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).expect("layout");
+            let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).expect("module");
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let pipe = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| e).expect("pipeline")[0];
+            let mut pc = [0u8; 20];
+            pc[..8].copy_from_slice(&rt.table_buffer.addr.to_le_bytes());
+            pc[8..16].copy_from_slice(&out.addr.to_le_bytes());
+            pc[16..20].copy_from_slice(&entry3.to_le_bytes());
+            g.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            g.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            g.dev.cmd_dispatch(cb, 1, 1, 1);
+            let b = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+            g.dev.end_command_buffer(cb).expect("end");
+            let fence = g.dev.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
+            let r = g.dev.queue_submit(g.dev.get_device_queue(g.family, 0), &[vk::SubmitInfo::default().command_buffers(&[cb])], fence);
+            let w = r.and_then(|_| g.dev.wait_for_fences(&[fence], true, 5_000_000_000));
+            println!("round 3 (second compaction of one source): submit and wait {w:?}, copies {}", copy3.compactions.len());
+            let w3 = std::slice::from_raw_parts(out.ptr.cast::<u32>(), 16);
+            let ok3 = w.is_ok() && copy3.compactions.len() == 1 && w3[0] == 1 && w3[3] == 1 && w3[4] == 0x123;
+            println!("round 3: {}", if ok3 { "the second compacted copy traced right" } else { "FAILED" });
+            ok &= ok3;
+        }
+    }
     println!("{}", if ok { "xr-rt-probe: every check passed" } else { "xr-rt-probe: FAILED" });
     std::process::exit(if ok { 0 } else { 1 });
 }

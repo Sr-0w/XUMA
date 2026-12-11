@@ -177,7 +177,9 @@ impl Fills {
             })
             .collect();
         tape.copy_to_image(staging.buf, img.image, &regions);
-        tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ }], &[]);
+        // Reads and writes after it (a second fill of the same image in one setup writes after
+        // this one: write after write, found by sync validation in xr17).
+        tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
         self.stats.fills += 1;
         self.stats.bytes += info.contents_bytes;
         self.staging.push(use_value, staging);

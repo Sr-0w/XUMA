@@ -231,9 +231,14 @@ void main() {
         // layout and flag bits: the words as they are, the structure's address made the host's.
         uint64_t at = src + uint64_t(e) * 64u;
         Words d = Words(dst + uint64_t(e) * 64u);
-        for (uint k = 0u; k < 14u; k++) {
+        for (uint k = 0u; k < 13u; k++) {
             d.w[k] = word_at(at + uint64_t(k) * 4u);
         }
+        // Contribution (24 bits) and flags: the four D3D12 flags are Vulkan's bit for bit; the
+        // console's builder hints (0x40, 0x80, 0xC0) have no Vulkan meaning
+        // (those bits are other extensions' there) and are dropped.
+        uint w13 = word_at(at + 52u);
+        d.w[13] = (w13 & 0x00FFFFFFu) | (((w13 >> 24) & 0x0Fu) << 24);
         uint64_t key = uint64_t(word_at(at + 56u)) | (uint64_t(word_at(at + 60u)) << 32);
         uint row = key == 0ul ? limit : row_of(aux, limit, key);
         uint64_t host = 0ul;
