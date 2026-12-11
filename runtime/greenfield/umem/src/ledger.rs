@@ -110,6 +110,55 @@ pub enum TransitionKind {
     Freed,
 }
 
+/// What the title did to an address after a position of its stream ([`Ledger::changed_after`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The address showed the page born `was` at the position; it shows `now` (0: nothing)
+    /// since the change at stream position `at`.
+    Changed { was: u64, now: u64, at: u64 },
+    /// More changes than the history keeps happened after the position: not known.
+    Unknown,
+}
+
+/// Changes of an address kept ([`Ledger::changed_after`] answers exactly for a position that
+/// has no more than this many changes of the address after it).
+pub const HISTORY: usize = 3;
+
+/// The last changes of what one address shows: (stream position, the birth of the page shown
+/// from then on; 0: nothing), oldest first, and what it showed before them.
+#[derive(Clone, Copy, Debug, Default)]
+struct History {
+    before: u64,
+    /// The stream position of the last change that left the history (0: none did).
+    dropped: u64,
+    changes: [(u64, u64); HISTORY],
+    len: u8,
+}
+
+impl History {
+    fn now(&self) -> u64 {
+        if self.len == 0 { self.before } else { self.changes[self.len as usize - 1].1 }
+    }
+
+    fn push(&mut self, stream: u64, born: u64) {
+        let n = self.len as usize;
+        // The same page shown again where it was hidden at the same stream position: no change
+        // of the address any event can see (the title's aliases come and go every frame, and a
+        // map call hides and shows).
+        if born != 0 && n > 0 && self.changes[n - 1] == (stream, 0) && (if n > 1 { self.changes[n - 2].1 } else { self.before }) == born {
+            self.len -= 1;
+            return;
+        }
+        if n == HISTORY {
+            (self.before, self.dropped) = (self.changes[0].1, self.changes[0].0);
+            self.changes.copy_within(1.., 0);
+            self.len -= 1;
+        }
+        self.changes[self.len as usize] = (stream, born);
+        self.len += 1;
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     OutOfNumbers,
@@ -159,6 +208,9 @@ pub struct Ledger {
     /// DS-2 (C0): write leases: pages a DirectStorage request will write, from the title's Submit to
     /// its report (count per page number). Hiding or freeing a leased page is a rule-32 error.
     leases: HashMap<u64, u32>,
+    /// What each address showed lately, by stream position ([`Self::changed_after`]): the C0
+    /// check of work recorded after the title's later changes (inflight.rs).
+    history: HashMap<u64, History>,
     /// C8 step 3: the synchronisation marks of the pages (pagesync.rs), kept with them: a page that
     /// leaves the ledger loses its marks (`drop_page`).
     pub(crate) sync: crate::pagesync::Marks,
@@ -401,9 +453,15 @@ impl Ledger {
     fn record(&mut self, addr: u64, number: u64, backing: Backing, gen: u32, kind: TransitionKind) {
         self.seq += 1;
         LAST_SEQ.store(self.seq, std::sync::atomic::Ordering::Release);
+        let stream = stream_position();
+        let born = self.pages.get(&number).map_or(0, |p| p.born);
+        match kind {
+            TransitionKind::Shown => self.history.entry(addr).or_default().push(stream, born),
+            TransitionKind::Hidden => self.history.entry(addr).or_default().push(stream, 0),
+            // (The page stays where it is, with its bytes, until its last view goes.)
+            TransitionKind::Freed => {}
+        }
         if self.watching {
-            let stream = stream_position();
-            let born = self.pages.get(&number).map_or(0, |p| p.born);
             self.transitions.push(Transition { seq: self.seq, stream, addr, number, backing, gen, born, kind });
         }
     }
@@ -554,6 +612,28 @@ impl Ledger {
     /// The page number of a backing.
     pub fn number_of(&self, backing: Backing) -> Option<u64> {
         self.by_backing.get(&backing).copied()
+    }
+
+    /// Whether the title took away or replaced, after event `position` of its stream was sent,
+    /// the page `addr` (any byte of it) showed for that event: `None` when the address shows now
+    /// the page it showed then, or showed nothing then (a page that appears under work sent
+    /// earlier is not a page taken from it). A change at stream position S applies to the work
+    /// of events S and later (memory-interfaces.md 2).
+    pub fn changed_after(&self, addr: u64, position: u64) -> Option<Change> {
+        let h = self.history.get(&(addr & !(PAGE - 1)))?;
+        let changes = &h.changes[..h.len as usize];
+        let was = match changes.iter().rev().find(|c| c.0 <= position) {
+            Some(c) => c.1,
+            None if position < h.dropped => return Some(Change::Unknown),
+            None => h.before,
+        };
+        let now = h.now();
+        if was == 0 || was == now {
+            return None;
+        }
+        // The first change after the position that took the page away.
+        let at = changes.iter().find(|c| c.0 > position).map_or(0, |c| c.0);
+        Some(Change::Changed { was, now, at })
     }
 
     /// The page number and backing shown at title address `addr` (any byte of the page).

@@ -101,11 +101,107 @@ fn budget_generated_charges_match_the_model() {
     }
 }
 
-/// The in-flight book against its states (one process-wide book: one test). `BASE` is this
-/// test's own range of title addresses.
+/// The in-flight book is the process's: its tests run one at a time.
+static BOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Work recorded after it was sent (C0): the title sends work that names pages (an Execute at a
+/// position of its stream), goes on mapping, unmapping, recycling and freeing, and the renderer
+/// records the work later: at once, some events behind, or much later (a queue held behind a
+/// wait). At the seal, the pages the title took away or replaced between the two are told,
+/// exactly: not a page that shows what it showed when the work was sent, not a page that
+/// appeared under it, not a page hidden and shown again.
+#[test]
+fn work_recorded_after_the_title_changed_its_pages_is_told_at_the_seal() {
+    use crate::ledger_tests::{Pair, A, ADDRS, STREAM};
+    use umem::ledger::{Change, Ledger, HISTORY, PAGE};
+    let _one = BOOK.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut told, mut clean, mut held_told) = (0u64, 0u64, 0u64);
+    for seed in seeds(&[0x1, 0xc0, 0x2026_1212, 0x51de_ca11]) {
+        STREAM.with(|s| s.set(0));
+        let mut r = Rng::new(seed);
+        let mut p = Pair::new(Ledger::new());
+        // Work sent and not recorded yet: (position sent, ranges, recorded after this step).
+        let mut sent: Vec<(u64, Vec<(u64, u64)>, u64)> = Vec::new();
+        let mut serial = retire_floor();
+        for step in 0..steps(15_000) {
+            let fail = |what: String| -> ! { panic!("in-flight conformance: seed {seed:#x} step {step}: {what}\nrerun: XUMA_CONFORMANCE_SEED={seed:#x} cargo test --release -p umem --test conformance work_recorded") };
+            match r.below(10) {
+                0..=5 => {
+                    let op = p.generate(&mut r);
+                    if let Err(e) = p.apply(&op) {
+                        fail(e);
+                    }
+                }
+                6 => STREAM.with(|s| s.set(s.get() + 1 + r.below(3))),
+                _ => {
+                    // An Execute: the event's number is the count of events sent before it.
+                    let position = STREAM.with(|s| s.replace(s.get() + 1));
+                    let ranges = (0..1 + r.below(3)).map(|_| (A + r.below(ADDRS) * PAGE + r.below(PAGE), 1 + r.below(2 * PAGE))).collect();
+                    let wait = match r.below(8) {
+                        0 => 200 + r.below(400),
+                        1..=3 => r.below(30),
+                        _ => 0,
+                    };
+                    sent.push((position, ranges, step + wait));
+                }
+            }
+            // The renderer records what is due (in the order sent: a queue runs in order) and
+            // submits it.
+            let due = sent.iter().take_while(|w| w.2 <= step).count();
+            if due == 0 {
+                continue;
+            }
+            let mut expected: Vec<u64> = Vec::new();
+            let mut unknown_allowed: Vec<u64> = Vec::new();
+            let mut held = false;
+            for (position, ranges, _) in sent.drain(..due) {
+                held |= STREAM.with(|s| s.get()) > position + 50;
+                for (addr, len) in ranges {
+                    umem::inflight::note_at(addr, len, position);
+                    for page in (addr / PAGE..(addr + len).div_ceil(PAGE)).map(|k| k * PAGE) {
+                        let all = p.shown.get(&page).map_or(&[][..], |v| &v[..]);
+                        let was = all.iter().rev().find(|c| c.0 <= position).map_or(0, |c| c.1);
+                        let now = all.last().map_or(0, |c| c.1);
+                        if was != 0 && was != now {
+                            expected.push(page);
+                        }
+                        if all.iter().filter(|c| c.0 > position).count() > HISTORY {
+                            unknown_allowed.push(page);
+                        }
+                    }
+                }
+            }
+            serial += 1;
+            let late = umem::inflight::seal_on(serial, &p.real);
+            umem::inflight::retire(serial);
+            let mut got: Vec<u64> = late.iter().map(|l| l.addr).collect();
+            got.sort_unstable();
+            expected.sort_unstable();
+            expected.dedup();
+            // (A page noted by two pieces of work is checked for the earlier one; a page whose
+            // history ran out is not told.)
+            let missing: Vec<u64> = expected.iter().filter(|a| !got.contains(a) && !unknown_allowed.contains(a)).copied().collect();
+            let extra: Vec<u64> = got.iter().filter(|a| !expected.contains(a)).copied().collect();
+            if !missing.is_empty() || !extra.is_empty() {
+                fail(format!("pages the title changed under sent work not told: {missing:x?}; told though unchanged: {extra:x?}; told: {late:x?}"));
+            }
+            if late.iter().any(|l| matches!(l.change, Change::Unknown)) {
+                fail("an unknown change told as a change".into());
+            }
+            told += got.len() as u64;
+            clean += u64::from(got.is_empty());
+            held_told += u64::from(held && !got.is_empty());
+        }
+    }
+    assert!(told > 200 && clean > 200 && held_told > 20, "{told} pages told, {clean} clean batches, {held_told} held batches with a change");
+}
+
+/// The in-flight book against its states (one process-wide book: one test at a time). `BASE` is
+/// this test's own range of title addresses.
 #[test]
 fn inflight_pages_follow_recorded_submitted_completed() {
     use umem::inflight::{note, over, retire, seal, Over};
+    let _one = BOOK.lock().unwrap_or_else(|p| p.into_inner());
     const PAGE: u64 = 64 << 10;
     const BASE: u64 = 0x5a00_0000_0000;
     for seed in seeds(&[0x1, 0x1f, 0x2026_1211]) {

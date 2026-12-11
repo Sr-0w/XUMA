@@ -62,6 +62,9 @@ pub struct Pair {
     /// False when another consumer takes the ledger's transitions (the derived registry under
     /// test): they are not compared here then.
     pub take_transitions: bool,
+    /// Every change of what each address showed: (stream position, the birth of the page shown
+    /// from then on; 0: nothing), in order.
+    pub shown: std::collections::HashMap<u64, Vec<(u64, u64)>>,
 }
 
 impl Pair {
@@ -69,7 +72,7 @@ impl Pair {
         stream_source();
         let mut real = real;
         real.watch_transitions();
-        Pair { real, model: Model::default(), seq: 0, take_transitions: true }
+        Pair { real, model: Model::default(), seq: 0, take_transitions: true, shown: Default::default() }
     }
 
     pub fn numbers(&self) -> Vec<u64> {
@@ -202,6 +205,13 @@ impl Pair {
             }
         }
         self.seq += model.len() as u64;
+        for t in &model {
+            match t.kind {
+                umem::ledger::TransitionKind::Shown => self.shown.entry(t.addr).or_default().push((stream, t.birth)),
+                umem::ledger::TransitionKind::Hidden => self.shown.entry(t.addr).or_default().push((stream, 0)),
+                umem::ledger::TransitionKind::Freed => {}
+            }
+        }
         if l.seq() != self.seq {
             return Err(format!("seq {} after {} transitions", l.seq(), self.seq));
         }
@@ -221,7 +231,7 @@ impl Pair {
         for (&n, p) in &m.pages {
             let Some(q) = l.page(n) else { return Err(format!("page {n:#x} of the model is not in the ledger")) };
             let state = if p.freed { State::FreedShown } else { State::Owned };
-            if (q.backing, q.state, q.gen, &q.views) != (p.backing, state, p.gen, &p.views) {
+            if (q.backing, q.state, q.gen, q.born, &q.views) != (p.backing, state, p.gen, p.birth, &p.views) {
                 return Err(format!("page {n:#x}: {q:?}, the model holds {p:?}"));
             }
             if l.number_of(p.backing) != Some(n) {
@@ -233,6 +243,24 @@ impl Pair {
                 let a = base + i * PAGE;
                 if l.shown_at(a + 0x123).map(|(n, _)| n) != m.shown(a).map(|(n, _)| n) {
                     return Err(format!("{a:#x} shows {:?}, the model {:?}", l.shown_at(a).map(|(n, _)| n), m.shown(a).map(|(n, _)| n)));
+                }
+            }
+        }
+        // What the title did to each address after each position of its stream.
+        for base in [A, C] {
+            for i in 0..ADDRS {
+                let a = base + i * PAGE;
+                let all = self.shown.get(&a).map_or(&[][..], |v| &v[..]);
+                for position in [0, stream / 2, stream.saturating_sub(2), stream.saturating_sub(1), stream] {
+                    let was = all.iter().rev().find(|c| c.0 <= position).map_or(0, |c| c.1);
+                    let now = all.last().map_or(0, |c| c.1);
+                    let later = all.iter().filter(|c| c.0 > position).count();
+                    match l.changed_after(a + 0x40, position) {
+                        Some(umem::ledger::Change::Unknown) if later > umem::ledger::HISTORY => {}
+                        Some(umem::ledger::Change::Changed { was: w, now: n, at }) if w == was && n == now && was != 0 && was != now && at > position => {}
+                        None if was == 0 || was == now => {}
+                        got => return Err(format!("changed_after({a:#x}, {position}) = {got:?}; the address showed {was:#x} then, {now:#x} now, {later} changes since")),
+                    }
                 }
             }
         }
