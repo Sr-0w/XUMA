@@ -9,14 +9,20 @@
 //!   lookups), and the record's entry in the placed table the translated shaders probe
 //!   (`PLACED_KEYS`).
 //!
-//! Ends (docs/xuma/streaming.md section 4): **a placement ends nothing**: two descriptions over the
-//! same bytes are two copies of those bytes, both kept correct by the derived registry (a write or
-//! an identity change of the pages refills each). A texture ends only under pressure: when the
-//! inline arena is three quarters full, the textures none of whose records the title named for
-//! [`IDLE_PRESENTS`] Presents end, oldest first, down to [`LOW_WATER`]; a record named again is
-//! made again. Its records leave the table at once; their slots and the image go once the GPU
-//! completed the work submitted so far. Still to do: the content rule of section 4 (a write over
-//! bytes another description is placed on ends the copy that is behind).
+//! Ends (docs/xuma/streaming.md section 4):
+//! * **a placement ends nothing**: two descriptions over the same bytes are two copies of those
+//!   bytes, both kept correct by the derived registry;
+//! * **a written copy that is contested or unnamed ends**: when the title writes bytes a placed
+//!   texture was made from (the registry's content invalidation) and another placed texture lies
+//!   over those bytes (the title reused the memory), or none of its records was named for
+//!   [`IDLE_WRITTEN`] Presents, it ends instead of being filled again (refilling would show the new
+//!   texture's bytes through the old description, and keeps dead copies: 16 GB of them in xr51);
+//!   otherwise it is filled again (more levels streamed into it);
+//! * **pressure**: when the inline arena is three quarters full, or umem's VRAM room falls below
+//!   [`ROOM_LOW`], the textures idle the longest end.
+//!
+//! A record named again after its texture ended is made again. An ended texture's records leave
+//! the table at once; their slots and the image go once the GPU completed the work submitted so far.
 
 use frame::views::{ResolvedRef, VIEW_TAG};
 use vkshader::emit::{placed_hash, PLACED_PROBES, PLACED_TABLE_ENTRIES};
@@ -42,6 +48,8 @@ pub(super) struct Placed {
     /// inline arena. Records naming the same view share its slot.
     views: std::collections::HashMap<(u64, [u32; 10], bool), [u32; 3]>,
     next_view: u64,
+    /// Start address -> the placed textures starting there (overlap queries).
+    starts: std::collections::BTreeMap<u64, Vec<u64>>,
     /// Record (w0, w1) -> its texture id.
     record_texture: std::collections::HashMap<(u32, u32), u64>,
     /// Record (w0, w1) -> placed table entry.
@@ -61,6 +69,11 @@ pub(super) struct PlacedStats {
     pub textures_ended: u64,
     /// Ends under pressure (idle textures), and the pressure checks that found none to end.
     pub evicted: u64,
+    /// Ends on a write: contested (another placed texture over its bytes) or unnamed.
+    pub ended_contested: u64,
+    pub ended_unnamed: u64,
+    /// Ends for VRAM room.
+    pub evicted_for_room: u64,
     pub pressure_none_idle: u64,
     pub buffers: u64,
     /// Rule 32: a record whose view could not be made, or whose table probes were all taken.
@@ -172,6 +185,7 @@ impl Renderer {
         self.images.get(id)?;
         self.placed.textures.insert(key, id);
         self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents, Vec::new()));
+        self.placed.starts.entry(address).or_default().push(id);
         self.placed.stats.textures_made += 1;
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
@@ -196,11 +210,45 @@ impl Renderer {
             }
         }
         self.placed.textures.remove(&key);
+        if let Some(v) = self.placed.starts.get_mut(&address) {
+            v.retain(|&x| x != id);
+            if v.is_empty() {
+                self.placed.starts.remove(&address);
+            }
+        }
         self.gone(id);
         self.placed.stats.textures_ended += 1;
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture ended", id, address, self.serial);
         }
+    }
+}
+
+/// Presents without a record named after which a written placed texture ends.
+const IDLE_WRITTEN: u64 = 60;
+/// umem's VRAM room under which idle placed textures end, and the room they end up to.
+const ROOM_LOW: i64 = 1 << 30;
+const ROOM_TARGET: i64 = 2 << 30;
+/// The longest placed texture (an overlap query looks this far below an address).
+const LONGEST: u64 = 1 << 30;
+
+impl Renderer {
+    /// The title wrote bytes placed texture `id` was made from: true when it ended (contested or
+    /// unnamed), false when it is to be filled again.
+    pub(super) fn placed_written(&mut self, id: u64) -> bool {
+        let Some(&(address, end, _, _, seen, _)) = self.placed.by_id.get(&id) else { return false };
+        let contested = self.placed.starts.range(address.saturating_sub(LONGEST)..end).flat_map(|(_, v)| v.iter()).any(|&o| o != id && self.placed.by_id.get(&o).is_some_and(|t| t.1 > address && t.0 < end));
+        let unnamed = self.presents.saturating_sub(seen) >= IDLE_WRITTEN;
+        if !(contested || unnamed) {
+            return false;
+        }
+        if contested {
+            self.placed.stats.ended_contested += 1;
+        } else {
+            self.placed.stats.ended_unnamed += 1;
+        }
+        self.end_placed(id);
+        true
     }
 }
 
@@ -214,6 +262,23 @@ impl Renderer {
     /// At each Present: under pressure (the inline arena three quarters full), the placed textures
     /// idle the longest end, down to [`LOW_WATER`].
     pub(super) fn placed_pressure(&mut self) {
+        // VRAM room (umem's budget): the textures idle the longest end, by their bytes, until the
+        // room they free reaches the target (memory comes back once the GPU passed them).
+        let room = umem::budget::for_device(self.g.dev.handle()).map_or(i64::MAX, |a| a.room(umem::Kind::Vram));
+        if room < ROOM_LOW {
+            let now = self.presents;
+            let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
+            idle.sort_unstable();
+            let mut freed: i64 = 0;
+            for (_, id, bytes) in idle {
+                if room + freed >= ROOM_TARGET {
+                    break;
+                }
+                self.end_placed(id);
+                self.placed.stats.evicted_for_room += 1;
+                freed += bytes as i64;
+            }
+        }
         if self.views.inline_views() < HIGH_WATER {
             return;
         }

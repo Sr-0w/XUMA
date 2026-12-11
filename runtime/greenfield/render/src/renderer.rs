@@ -595,6 +595,10 @@ impl Renderer {
                 }
             }
             let Some(&id) = self.derived.get(&inv.id) else { continue };
+            // A placed texture written while contested or unnamed ends (renderer/placed.rs).
+            if inv.cause != umem::derived::Cause::Mapping && id & (1 << 63) != 0 && self.placed_written(id) {
+                continue;
+            }
             if xuma_debug::on(xuma_debug::Cat::Mem) {
                 xuma_debug::record(xuma_debug::Cat::Mem, "copy invalidated", id, inv.cause as u64, self.position);
             }
