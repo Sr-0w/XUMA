@@ -1,5 +1,26 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-11 late night: the black scene's causes, xuma-debug built in
+
+* **Found with frame captures (now xuma-debug):** meshes, depth and shadow maps were right; the
+  albedo was black and every lighting and post target zero; auto-exposure then ran to white. The
+  title's streamed textures are views of placed memory whose records the shaders read from title
+  slots, which the new core never wrote (it reads no slots): every streamed texture sampled null.
+  Implemented (703ee4b): the title side tells each placed record, the renderer makes the texture
+  once per content, pins its view in the inline arena and puts the record in a GPU table the
+  translated shaders probe (translator 12).
+* **Placed ends:** an overlap rule ended two thirds of the placed textures while draws still named
+  them (descriptor trace: 718 missing records); replaced by streaming.md section 4 (a placement
+  ends nothing; idle textures end only under arena pressure). Still to do: the content rule
+  (a write over contested bytes ends the copy behind).
+* **Crashes in title code (write to 0):** the title's 10 s frame watchdog after the renderer
+  stalled: blocking captures first (made asynchronous), then one vkAllocateMemory per texture
+  (textures now share 256 MiB blocks).
+* **xuma-debug** (docs/xuma/xuma-debug.md): event ring, violations (umem's loud failures) with
+  first-violation capture and ring dump, control channel, asynchronous captures, contents audit,
+  per-draw descriptor trace. Also: value waits held at their place (c27b5bb), targetless draws
+  drawn, every XOR swizzle mode and the console driver's default modes (oracle-checked).
+
 ## 2026-12-11 night: device losses resolved; every XOR mode addressed
 
 * Device losses: root cause = compaction-only RT records never recorded (front condition);
