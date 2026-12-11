@@ -27,7 +27,29 @@ pub struct PipelineEntry {
     pub threads: [u32; 3],
     /// Graphics: the vertex buffer slots the pipeline reads (bit per slot).
     pub vertex_slots: u16,
+    /// Graphics: the title's strip cut value is set (primitive restart on strip topologies).
+    pub restart: bool,
 }
+
+/// A render target or depth attachment the front made from a target record. Two are the same
+/// attachment when they are the same view (a view is one image's one range).
+#[derive(Clone, Copy, Debug)]
+pub struct TargetInfo {
+    pub view: vk::ImageView,
+    pub image: vk::Image,
+    pub extent: vk::Extent2D,
+    /// The view's subresources (for a clear outside a pass).
+    pub range: vk::ImageSubresourceRange,
+    pub depth: bool,
+    pub stencil: bool,
+}
+
+impl PartialEq for TargetInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view
+    }
+}
+impl Eq for TargetInfo {}
 
 /// What lists read of the renderer's state.
 pub trait Catalog: Sync {
@@ -39,6 +61,9 @@ pub trait Catalog: Sync {
     fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)>;
     /// The block's values that are not the list's (bias, zero buffer, tables).
     fn push_ctx(&self) -> PushCtx;
+    /// The attachment of a target record (resource and its six description words), made by the
+    /// front before the lists are built.
+    fn target(&self, resource: u64, desc: &[u32; 6], depth: bool) -> Option<TargetInfo>;
 }
 
 /// What a list left out, counted (rule 5): calls this build does not handle yet, and references
@@ -50,6 +75,10 @@ pub struct ListStats {
     pub copies: u64,
     pub pushes: u64,
     pub binds: u64,
+    pub draws: u64,
+    pub passes: u64,
+    pub clears: u64,
+    pub unknown_target: u64,
     pub graphics_pending: u64,
     pub unknown_pipeline: u64,
     pub unknown_buffer: u64,
@@ -68,7 +97,66 @@ pub struct ListBuilder {
     last_push: [u32; PUSH_WORDS],
     last_push_len: u8,
     last_push_layout: vk::PipelineLayout,
+    gfx: Gfx,
     pub stats: ListStats,
+}
+
+/// A list's graphics state: what the title set, and what of it the tape already has.
+#[derive(Clone, Copy)]
+struct Gfx {
+    topology: u32,
+    viewports: [frame::d3d::Viewport; 16],
+    viewport_count: usize,
+    scissors: [frame::d3d::Rect; 16],
+    scissor_count: usize,
+    stencil_ref: u32,
+    blend: [f32; 4],
+    bounds: (f32, f32),
+    index: Option<frame::d3d::IndexView>,
+    vertex: [Option<frame::d3d::VertexView>; 16],
+    colors: [Option<TargetInfo>; 8],
+    color_count: usize,
+    depth: Option<TargetInfo>,
+    pass_open: bool,
+    /// What changed since the tape last got it.
+    dirty: u32,
+    /// The restart value the tape has (None: not set yet).
+    restart: Option<bool>,
+}
+
+const D_RECTS: u32 = 1;
+const D_TOPOLOGY: u32 = 2;
+const D_STENCIL: u32 = 4;
+const D_BLEND: u32 = 8;
+const D_BOUNDS: u32 = 16;
+const D_VERTEX: u32 = 32;
+const D_INDEX: u32 = 64;
+const D_TARGETS: u32 = 128;
+const D_ALL: u32 = 255;
+
+impl Default for Gfx {
+    fn default() -> Self {
+        let vp = frame::d3d::Viewport { x: 0.0, y: 0.0, w: 0.0, h: 0.0, min_depth: 0.0, max_depth: 1.0 };
+        let rc = frame::d3d::Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        Self {
+            topology: 4,
+            viewports: [vp; 16],
+            viewport_count: 0,
+            scissors: [rc; 16],
+            scissor_count: 0,
+            stencil_ref: 0,
+            blend: [1.0; 4],
+            bounds: (0.0, 1.0),
+            index: None,
+            vertex: [None; 16],
+            colors: [None; 8],
+            color_count: 0,
+            depth: None,
+            pass_open: false,
+            dirty: D_ALL,
+            restart: None,
+        }
+    }
 }
 
 impl Default for ListBuilder {
@@ -84,6 +172,7 @@ impl Default for ListBuilder {
             last_push: [0; PUSH_WORDS],
             last_push_len: 0,
             last_push_layout: vk::PipelineLayout::null(),
+            gfx: Gfx::default(),
             stats: ListStats::default(),
         }
     }
@@ -111,11 +200,12 @@ impl ListBuilder {
         self.offsets_for = vk::PipelineLayout::null();
         self.last_push_len = 0;
         self.last_push_layout = vk::PipelineLayout::null();
+        self.gfx = Gfx::default();
         self.stats = ListStats::default();
     }
 
     /// One call of the list.
-    pub fn call(&mut self, call: &Call<'_>, cat: &dyn Catalog) {
+    pub fn call(&mut self, call: &Call<'_>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let mut w = [0u32; crate::push::ROOT_DWORDS];
         match call {
             Call::SetPipeline(id) => self.pipeline = *id,
@@ -150,21 +240,95 @@ impl ListBuilder {
             Call::GraphicsView { slot, address } => {
                 self.graphics.set_view(*slot, *address);
             }
-            Call::Dispatch { x, y, z } => self.dispatch(*x, *y, *z, cat),
-            Call::Barrier(list) => self.barrier(list),
-            Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat),
-            Call::Draw { .. }
-            | Call::DrawIndexed { .. }
-            | Call::DispatchMesh { .. }
-            | Call::DispatchMeshX { .. }
-            | Call::Targets { .. }
-            | Call::ClearRtv { .. }
-            | Call::ClearDsv { .. } => self.stats.graphics_pending += 1,
-            Call::Viewports(_) | Call::Scissors(_) | Call::Topology(_) | Call::StencilRef(_) | Call::BlendFactor(_) | Call::DepthBounds { .. } => {
-                // Graphics state: the graphics step.
+            Call::Dispatch { x, y, z } => {
+                self.end_pass();
+                self.dispatch(*x, *y, *z, cat)
             }
-            Call::IndexBuffer(_) | Call::VertexBuffers { .. } => {}
-            Call::ListClose => {}
+            Call::Barrier(b) => {
+                self.end_pass();
+                self.barrier(b)
+            }
+            Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
+                self.end_pass();
+                self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat)
+            }
+            Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
+                if self.ready_to_draw(cat, true, false) {
+                    self.tape.op(Op::Draw { vertices: *vertex_count, instances: *instance_count, first_vertex: *start_vertex, first_instance: *start_instance });
+                    self.stats.draws += 1;
+                }
+            }
+            Call::DrawIndexed { index_count, instance_count, start_index, base_vertex, start_instance } => {
+                if self.ready_to_draw(cat, true, true) {
+                    self.tape.op(Op::DrawIndexed { indices: *index_count, instances: *instance_count, first_index: *start_index, vertex_offset: *base_vertex, first_instance: *start_instance });
+                    self.stats.draws += 1;
+                }
+            }
+            Call::DispatchMesh { x, y, z } => {
+                if self.ready_to_draw(cat, false, false) {
+                    self.tape.op(Op::DrawMesh { x: *x, y: *y, z: *z });
+                    self.stats.draws += 1;
+                }
+            }
+            Call::Targets { handles, depth, .. } => self.targets(handles, *depth, cat, list),
+            Call::ClearRtv { handle, color, rects } => self.clear(*handle, false, |_| (vk::ClearValue { color: vk::ClearColorValue { float32: *color } }, vk::ImageAspectFlags::COLOR), rects, cat, list),
+            Call::ClearDsv { handle, flags, depth, stencil, rects } => {
+                let (f, d, st) = (*flags, *depth, *stencil);
+                self.clear(*handle, true, |t: &TargetInfo| {
+                    let mut a = vk::ImageAspectFlags::empty();
+                    if f & 1 != 0 {
+                        a |= vk::ImageAspectFlags::DEPTH;
+                    }
+                    if f & 2 != 0 && t.stencil {
+                        a |= vk::ImageAspectFlags::STENCIL;
+                    }
+                    (vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: d, stencil: u32::from(st) } }, a)
+                }, rects, cat, list)
+            }
+            Call::Viewports(v) => {
+                let n = v.len().min(16);
+                self.gfx.viewports[..n].copy_from_slice(&v[..n]);
+                self.gfx.viewport_count = n;
+                self.gfx.dirty |= D_RECTS;
+            }
+            Call::Scissors(r) => {
+                let n = r.len().min(16);
+                self.gfx.scissors[..n].copy_from_slice(&r[..n]);
+                self.gfx.scissor_count = n;
+                self.gfx.dirty |= D_RECTS;
+            }
+            Call::Topology(t) => {
+                if self.gfx.topology != *t {
+                    self.gfx.topology = *t;
+                    self.gfx.dirty |= D_TOPOLOGY;
+                }
+            }
+            Call::StencilRef(r) => {
+                self.gfx.stencil_ref = *r;
+                self.gfx.dirty |= D_STENCIL;
+            }
+            Call::BlendFactor(f) => {
+                self.gfx.blend = f.unwrap_or([1.0; 4]);
+                self.gfx.dirty |= D_BLEND;
+            }
+            Call::DepthBounds { min, max } => {
+                self.gfx.bounds = (*min, *max);
+                self.gfx.dirty |= D_BOUNDS;
+            }
+            Call::IndexBuffer(v) => {
+                self.gfx.index = *v;
+                self.gfx.dirty |= D_INDEX;
+            }
+            Call::VertexBuffers { start, views, .. } => {
+                for (k, v) in views.iter().enumerate() {
+                    if let Some(s) = self.gfx.vertex.get_mut(*start as usize + k) {
+                        *s = Some(*v);
+                    }
+                }
+                self.gfx.dirty |= D_VERTEX;
+            }
+            Call::DispatchMeshX { .. } => self.stats.graphics_pending += 1,
+            Call::ListClose => self.end_pass(),
             _ => self.stats.other_pending += 1,
         }
     }
@@ -252,7 +416,192 @@ impl ListBuilder {
 
     /// The finished tape (the builder is ready for the next list).
     pub fn finish(&mut self) -> Tape {
+        self.end_pass();
         std::mem::take(&mut self.tape)
+    }
+
+    #[inline]
+    fn end_pass(&mut self) {
+        if self.gfx.pass_open {
+            self.tape.op(Op::EndPass);
+            self.gfx.pass_open = false;
+        }
+    }
+
+    /// The list's targets from their records (`depth`: the depth target's slot, if any).
+    fn targets(&mut self, handles: &[u64], depth: Option<u64>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
+        let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<TargetInfo> {
+            let r = list.and_then(|l| l.target(h))?;
+            let t = cat.target(r.resource, &r.desc, is_depth);
+            if t.is_none() {
+                stats.unknown_target += 1;
+            }
+            t
+        };
+        let mut colors = [None; 8];
+        let n = handles.len().min(8);
+        for (k, &h) in handles.iter().take(n).enumerate() {
+            colors[k] = resolve(h, false, &mut self.stats);
+        }
+        let d = depth.and_then(|h| resolve(h, true, &mut self.stats));
+        if colors[..n] != self.gfx.colors[..self.gfx.color_count] || n != self.gfx.color_count || d != self.gfx.depth {
+            self.end_pass();
+            self.gfx.colors = colors;
+            self.gfx.color_count = n;
+            self.gfx.depth = d;
+            self.gfx.dirty |= D_TARGETS | D_RECTS;
+        }
+    }
+
+    /// The render area: the smallest extent of the bound attachments.
+    fn area(&self) -> vk::Extent2D {
+        let mut e = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        for t in self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()) {
+            e.width = e.width.min(t.extent.width);
+            e.height = e.height.min(t.extent.height);
+        }
+        if e.width == u32::MAX { vk::Extent2D { width: 1, height: 1 } } else { e }
+    }
+
+    /// Opens the pass over the current targets when none is open.
+    fn begin_pass(&mut self) {
+        if self.gfx.pass_open {
+            return;
+        }
+        let area = self.area();
+        let colors: [crate::tape::Attachment; 8] = std::array::from_fn(|k| attachment_of(self.gfx.colors.get(k).copied().flatten()));
+        let depth = self.gfx.depth.map(|t| attachment_of(Some(t)));
+        let stencil = self.gfx.depth.is_some_and(|t| t.stencil);
+        self.tape.begin_pass(vk::Rect2D { offset: vk::Offset2D::default(), extent: area }, &colors[..self.gfx.color_count], depth, stencil);
+        self.gfx.pass_open = true;
+        self.stats.passes += 1;
+    }
+
+    /// Everything a draw needs in the tape: the pass, the pipeline, the push block, the dynamic
+    /// state that changed, the vertex and index buffers. False (counted) when it cannot draw.
+    fn ready_to_draw(&mut self, cat: &dyn Catalog, vertices: bool, indexed: bool) -> bool {
+        if self.gfx.color_count == 0 && self.gfx.depth.is_none() {
+            self.stats.unknown_target += 1;
+            return false;
+        }
+        self.begin_pass();
+        let Some(p) = self.bind(cat, vk::PipelineBindPoint::GRAPHICS) else { return false };
+        self.push(p, false, 0, cat);
+        let dirty = std::mem::take(&mut self.gfx.dirty);
+        if dirty & D_RECTS != 0 {
+            let (vps, scs, n) = crate::gfx::rects(&self.gfx.viewports[..self.gfx.viewport_count], &self.gfx.scissors[..self.gfx.scissor_count], self.area());
+            self.tape.viewports(&vps[..n]);
+            self.tape.scissors(&scs[..n]);
+        }
+        if dirty & D_TOPOLOGY != 0 {
+            if let Some(t) = crate::gfx::topology(self.gfx.topology) {
+                self.tape.op(Op::Topology(t));
+            }
+        }
+        let strip = matches!(self.gfx.topology, 3 | 5 | 11 | 13);
+        let restart = p.restart && strip;
+        if self.gfx.restart != Some(restart) {
+            self.tape.op(Op::PrimitiveRestart(restart));
+            self.gfx.restart = Some(restart);
+        }
+        if dirty & D_STENCIL != 0 {
+            self.tape.op(Op::StencilRef(self.gfx.stencil_ref));
+        }
+        if dirty & D_BLEND != 0 {
+            self.tape.op(Op::BlendConstants(self.gfx.blend));
+        }
+        if dirty & D_BOUNDS != 0 {
+            self.tape.op(Op::DepthBounds(self.gfx.bounds.0, self.gfx.bounds.1));
+        }
+        if vertices && dirty & D_VERTEX != 0 {
+            let mut bufs = [(vk::Buffer::null(), 0u64, 0u64, 0u64); 16];
+            let mut n = 0;
+            for (slot, v) in self.gfx.vertex.iter().enumerate() {
+                let entry = v.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, u64::from(v.size), u64::from(v.stride))));
+                if let Some(e) = entry {
+                    bufs[slot] = e;
+                    n = slot + 1;
+                } else if p.vertex_slots & (1 << slot) != 0 {
+                    self.stats.unknown_buffer += 1;
+                }
+            }
+            // Slots without a buffer read nothing: VK_WHOLE_SIZE of a null buffer is not allowed,
+            // so they get the first located buffer with size 0 (robust reads return 0).
+            if n > 0 {
+                let fill = bufs[..n].iter().find(|b| b.0 != vk::Buffer::null()).map_or(vk::Buffer::null(), |b| b.0);
+                for b in bufs[..n].iter_mut().filter(|b| b.0 == vk::Buffer::null()) {
+                    *b = (fill, 0, 0, 0);
+                }
+                self.tape.vertex_buffers(0, &bufs[..n]);
+            }
+        }
+        if indexed && dirty & D_INDEX != 0 {
+            match self.gfx.index.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, v.format))) {
+                Some((b, o, f)) => self.tape.op(Op::IndexBuffer { buffer: b, offset: o, kind: if f == 57 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 } }),
+                None => {
+                    self.stats.unknown_buffer += 1;
+                    self.gfx.dirty |= D_INDEX;
+                    return false;
+                }
+            }
+        } else if !indexed {
+            // Keep the index buffer pending for the next indexed draw.
+            self.gfx.dirty |= dirty & D_INDEX;
+        }
+        if !vertices {
+            self.gfx.dirty |= dirty & D_VERTEX;
+        }
+        true
+    }
+
+    /// A clear of the target at slot `handle`: inside the pass when it is one of its attachments
+    /// and rectangles are given, else on the image outside any pass.
+    fn clear(&mut self, handle: u64, depth: bool, value: impl Fn(&TargetInfo) -> (vk::ClearValue, vk::ImageAspectFlags), rects: &[frame::d3d::Rect], cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
+        let Some(t) = list.and_then(|l| l.target(handle)).and_then(|r| cat.target(r.resource, &r.desc, depth)) else {
+            self.stats.unknown_target += 1;
+            return;
+        };
+        let (v, aspect) = value(&t);
+        if aspect.is_empty() {
+            return;
+        }
+        self.stats.clears += 1;
+        if !rects.is_empty() {
+            let bound = if depth { self.gfx.depth == Some(t) } else { self.gfx.colors[..self.gfx.color_count].iter().position(|c| *c == Some(t)).is_some() };
+            if bound {
+                self.begin_pass();
+                let index = if depth { 0 } else { self.gfx.colors[..self.gfx.color_count].iter().position(|c| *c == Some(t)).unwrap_or(0) as u32 };
+                let mut cl: [(vk::ClearAttachment, vk::ClearRect); 16] = [(vk::ClearAttachment::default(), vk::ClearRect::default()); 16];
+                let n = rects.len().min(16);
+                for (k, r) in rects.iter().take(n).enumerate() {
+                    cl[k] = (
+                        vk::ClearAttachment { aspect_mask: aspect, color_attachment: index, clear_value: v },
+                        vk::ClearRect { rect: vk::Rect2D { offset: vk::Offset2D { x: r.left.max(0), y: r.top.max(0) }, extent: vk::Extent2D { width: (r.right - r.left).max(0) as u32, height: (r.bottom - r.top).max(0) as u32 } }, base_array_layer: 0, layer_count: t.range.layer_count },
+                    );
+                }
+                self.tape.clear_attachments(&cl[..n]);
+                return;
+            }
+        }
+        self.end_pass();
+        let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.range };
+        // SAFETY: plain union reads of the value this clear made for its own aspect.
+        if depth {
+            self.tape.op(Op::ClearDepth { image: t.image, value: unsafe { v.depth_stencil }, range });
+        } else {
+            self.tape.op(Op::ClearColor { image: t.image, value: unsafe { v.color }, range });
+        }
+    }
+}
+
+/// The tape attachment of a target (loaded and stored: the title's contents carry over).
+fn attachment_of(t: Option<TargetInfo>) -> crate::tape::Attachment {
+    crate::tape::Attachment {
+        view: t.map_or(vk::ImageView::null(), |t| t.view),
+        layout: vk::ImageLayout::GENERAL,
+        load: vk::AttachmentLoadOp::LOAD,
+        store: vk::AttachmentStoreOp::STORE,
+        clear: vk::ClearValue::default(),
     }
 }
 
@@ -289,11 +638,14 @@ mod tests {
         fn push_ctx(&self) -> PushCtx {
             PushCtx { bias: 0x2000_0000_0000, zero: 0x99, tables: 0x55, ..Default::default() }
         }
+        fn target(&self, _: u64, _: &[u32; 6], _: bool) -> Option<TargetInfo> {
+            None
+        }
     }
 
     fn cat() -> Cat {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0), (1, 1, 2, 0)], user_dwords: 2 }]).unwrap();
-        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0 } }
+        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false } }
     }
 
     #[test]
@@ -301,11 +653,11 @@ mod tests {
         let c = cat();
         let mut b = ListBuilder::default();
         b.begin(Tape::default(), 7);
-        b.call(&Call::Heaps(vec![3]), &c);
-        b.call(&Call::ComputeTable { slot: 1, handle: 0x1000 + 64 }, &c);
+        b.call(&Call::Heaps(vec![3]), &c, None);
+        b.call(&Call::ComputeTable { slot: 1, handle: 0x1000 + 64 }, &c, None);
         for i in 0..100 {
-            b.call(&Call::ComputeConstant { slot: 0, value: i / 10, offset: 0 }, &c);
-            b.call(&Call::Dispatch { x: 4, y: 1, z: 1 }, &c);
+            b.call(&Call::ComputeConstant { slot: 0, value: i / 10, offset: 0 }, &c, None);
+            b.call(&Call::Dispatch { x: 4, y: 1, z: 1 }, &c, None);
         }
         assert_eq!(b.stats.dispatches, 100);
         assert_eq!(b.stats.binds, 1, "one bind for a hundred dispatches of one pipeline");
@@ -320,17 +672,71 @@ mod tests {
         }
     }
 
+    struct GfxCat {
+        p: PipelineEntry,
+    }
+
+    impl Catalog for GfxCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            (id == 7).then_some(&self.p)
+        }
+        fn view_heap_start(&self, _: u64) -> Option<u64> {
+            Some(0)
+        }
+        fn buffer(&self, _: u64) -> Option<BufferRes> {
+            None
+        }
+        fn locate(&self, address: u64, _: u64) -> Option<(vk::Buffer, u64)> {
+            Some((vk::Buffer::from_raw(1), address))
+        }
+        fn push_ctx(&self) -> PushCtx {
+            PushCtx::default()
+        }
+        fn target(&self, resource: u64, _: &[u32; 6], _: bool) -> Option<TargetInfo> {
+            Some(TargetInfo {
+                view: vk::ImageView::from_raw(resource),
+                image: vk::Image::from_raw(resource),
+                extent: vk::Extent2D { width: 1920, height: 1080 },
+                range: vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
+                depth: false,
+                stencil: false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_draw_loop_opens_one_pass_and_sets_state_once() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false } };
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7);
+        b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        b.call(&Call::VertexBuffers { start: 0, count: 1, views: vec![frame::d3d::VertexView { address: 0x1000, size: 4096, stride: 16 }] }, &c, Some(&list));
+        for _ in 0..100 {
+            b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
+        }
+        assert_eq!((b.stats.draws, b.stats.passes, b.stats.binds, b.stats.pushes), (100, 1, 1, 1));
+        let t = b.finish();
+        let count = |f: fn(&Op) -> bool| t.ops.iter().filter(|o| f(o)).count();
+        assert_eq!(count(|o| matches!(o, Op::Viewports(_))), 1);
+        assert_eq!(count(|o| matches!(o, Op::VertexBuffers { .. })), 1);
+        assert_eq!(count(|o| matches!(o, Op::EndPass)), 1, "the list's end closes its pass");
+    }
+
     #[test]
     fn barriers_merge_per_call_and_unknowns_are_counted() {
         let c = cat();
         let mut b = ListBuilder::default();
         b.begin(Tape::default(), 1);
-        b.call(&Call::Barrier(vec![ResBarrier::Uav { resource: 1 }, ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 0 }]), &c);
-        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c);
-        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 4, src_offset: 0, len: 16 }, &c);
-        b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c);
+        b.call(&Call::Barrier(vec![ResBarrier::Uav { resource: 1 }, ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 0 }]), &c, None);
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 4, src_offset: 0, len: 16 }, &c, None);
+        b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, None);
         assert_eq!(b.stats.barriers, 1);
         assert_eq!(b.finish().mem_barriers.len(), 1);
-        assert_eq!((b.stats.unknown_pipeline, b.stats.unknown_buffer, b.stats.graphics_pending), (1, 1, 1));
+        assert_eq!((b.stats.unknown_pipeline, b.stats.unknown_buffer, b.stats.unknown_target), (1, 1, 1), "a draw without targets is counted");
     }
 }

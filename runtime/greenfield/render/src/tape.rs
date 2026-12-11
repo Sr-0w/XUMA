@@ -64,7 +64,7 @@ pub struct Pass {
 }
 
 /// One command. Every variant is small and `Copy`; the large payloads are spans.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum Op {
     BindPipeline { point: vk::PipelineBindPoint, pipeline: vk::Pipeline },
     /// Push constant bytes (a span of `bytes`) at `offset` of the layout's range.
@@ -74,8 +74,22 @@ pub enum Op {
     DescriptorOffsets { point: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, offsets: Span },
     BeginPass(u32),
     EndPass,
+    /// Viewports and scissors with their count (the pipelines take both as dynamic state).
     Viewports(Span),
     Scissors(Span),
+    Topology(vk::PrimitiveTopology),
+    PrimitiveRestart(bool),
+    StencilRef(u32),
+    BlendConstants([f32; 4]),
+    DepthBounds(f32, f32),
+    /// Vertex buffers from slot `first` (a span of `vertex_buffers`: buffer, offset, size, stride).
+    VertexBuffers { first: u32, buffers: Span },
+    /// Clear a colour image's subresources (outside a pass; the image in `GENERAL`).
+    ClearColor { image: vk::Image, value: vk::ClearColorValue, range: vk::ImageSubresourceRange },
+    ClearDepth { image: vk::Image, value: vk::ClearDepthStencilValue, range: vk::ImageSubresourceRange },
+    /// Clear attachments of the open pass (a span of `clears`: attachment, value, rect).
+    ClearAttachments(Span),
+    DrawMesh { x: u32, y: u32, z: u32 },
     IndexBuffer { buffer: vk::Buffer, offset: u64, kind: vk::IndexType },
     Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 },
     DrawIndexed { indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32 },
@@ -103,6 +117,8 @@ pub struct Tape {
     pub image_barriers: Vec<ImageBarrier>,
     pub regions: Vec<vk::BufferCopy>,
     pub image_regions: Vec<vk::BufferImageCopy>,
+    pub vertex_buffers: Vec<(vk::Buffer, u64, u64, u64)>,
+    pub clears: Vec<(vk::ClearAttachment, vk::ClearRect)>,
     pub passes: Vec<Pass>,
     pub attachments: Vec<Attachment>,
 }
@@ -132,6 +148,8 @@ impl Tape {
         self.image_barriers.clear();
         self.regions.clear();
         self.image_regions.clear();
+        self.vertex_buffers.clear();
+        self.clears.clear();
         self.passes.clear();
         self.attachments.clear();
     }
@@ -188,6 +206,21 @@ impl Tape {
         self.ops.push(Op::CopyToImage { src, dst, regions });
     }
 
+    #[inline]
+    pub fn vertex_buffers(&mut self, first: u32, buffers: &[(vk::Buffer, u64, u64, u64)]) {
+        let buffers = push_span(&mut self.vertex_buffers, buffers);
+        self.ops.push(Op::VertexBuffers { first, buffers });
+    }
+
+    #[inline]
+    pub fn clear_attachments(&mut self, clears: &[(vk::ClearAttachment, vk::ClearRect)]) {
+        if clears.is_empty() {
+            return;
+        }
+        let s = push_span(&mut self.clears, clears);
+        self.ops.push(Op::ClearAttachments(s));
+    }
+
     /// Begins a rendering pass over `colors` and `depth`.
     pub fn begin_pass(&mut self, area: vk::Rect2D, colors: &[Attachment], depth: Option<Attachment>, stencil: bool) {
         let colors = push_span(&mut self.attachments, colors);
@@ -203,7 +236,7 @@ impl Tape {
     /// # Safety
     /// `cb` is in the recording state and used by this thread only; every handle in the tape is
     /// alive until the command buffer completes.
-    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, cb: vk::CommandBuffer, scratch: &mut Scratch) {
+    pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, cb: vk::CommandBuffer, scratch: &mut Scratch) {
         let Scratch { colors, mems, imgs } = scratch;
         for op in &self.ops {
             // SAFETY: the caller's contract; each call's arguments come from this tape.
@@ -231,8 +264,34 @@ impl Tape {
                         dev.cmd_begin_rendering(cb, &info);
                     }
                     Op::EndPass => dev.cmd_end_rendering(cb),
-                    Op::Viewports(s) => dev.cmd_set_viewport(cb, 0, Span::of(&self.viewports, s)),
-                    Op::Scissors(s) => dev.cmd_set_scissor(cb, 0, Span::of(&self.scissors, s)),
+                    Op::Viewports(s) => dev.cmd_set_viewport_with_count(cb, Span::of(&self.viewports, s)),
+                    Op::Scissors(s) => dev.cmd_set_scissor_with_count(cb, Span::of(&self.scissors, s)),
+                    Op::Topology(t) => dev.cmd_set_primitive_topology(cb, t),
+                    Op::PrimitiveRestart(on) => dev.cmd_set_primitive_restart_enable(cb, on),
+                    Op::StencilRef(r) => dev.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, r),
+                    Op::BlendConstants(c) => dev.cmd_set_blend_constants(cb, &c),
+                    Op::DepthBounds(a, b) => dev.cmd_set_depth_bounds(cb, a, b),
+                    Op::VertexBuffers { first, buffers } => {
+                        let v = Span::of(&self.vertex_buffers, buffers);
+                        let mut bufs = [vk::Buffer::null(); 16];
+                        let mut offs = [0u64; 16];
+                        let mut sizes = [0u64; 16];
+                        let mut strides = [0u64; 16];
+                        let n = v.len().min(16);
+                        for (k, &(b, o, sz, st)) in v.iter().take(n).enumerate() {
+                            (bufs[k], offs[k], sizes[k], strides[k]) = (b, o, sz, st);
+                        }
+                        dev.cmd_bind_vertex_buffers2(cb, first, &bufs[..n], &offs[..n], Some(&sizes[..n]), Some(&strides[..n]));
+                    }
+                    Op::ClearColor { image, value, range } => dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &value, &[range]),
+                    Op::ClearDepth { image, value, range } => dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &value, &[range]),
+                    Op::ClearAttachments(s) => {
+                        let c = Span::of(&self.clears, s);
+                        for (a, r) in c {
+                            dev.cmd_clear_attachments(cb, std::slice::from_ref(a), std::slice::from_ref(r));
+                        }
+                    }
+                    Op::DrawMesh { x, y, z } => mesh.cmd_draw_mesh_tasks(cb, x, y, z),
                     Op::IndexBuffer { buffer, offset, kind } => dev.cmd_bind_index_buffer(cb, buffer, offset, kind),
                     Op::Draw { vertices, instances, first_vertex, first_instance } => dev.cmd_draw(cb, vertices, instances, first_vertex, first_instance),
                     Op::DrawIndexed { indices, instances, first_index, vertex_offset, first_instance } => {
@@ -336,7 +395,7 @@ mod tests {
                 assert_eq!(offset, 16);
                 assert_eq!(Span::of(&t.bytes, bytes), &[5, 6]);
             }
-            ref o => panic!("not a push: {o:?}"),
+            _ => panic!("not a push"),
         }
         t.clear();
         assert!(t.ops.is_empty() && t.bytes.is_empty());

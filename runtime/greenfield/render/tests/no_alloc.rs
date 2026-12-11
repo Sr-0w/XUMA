@@ -124,6 +124,9 @@ mod list {
         fn push_ctx(&self) -> PushCtx {
             PushCtx::default()
         }
+        fn target(&self, _: u64, _: &[u32; 6], _: bool) -> Option<xuma_render::front::TargetInfo> {
+            None
+        }
     }
 
     /// Rules 1 and 2 on the list builder: a warm builder turns 10,000 dispatches with changing
@@ -132,7 +135,7 @@ mod list {
     fn a_warm_list_builder_does_not_allocate() {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[('s', 255)], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let cat = Cat(PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0 });
+        let cat = Cat(PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false });
         let consts: Vec<Call<'static>> = (0..10_000u32).map(|i| Call::ComputeConstant { slot: 0, value: i, offset: 0 }).collect();
         let dispatch = Call::Dispatch { x: 8, y: 8, z: 1 };
         let mut pool = TapePool::default();
@@ -141,8 +144,8 @@ mod list {
             b.begin(pool.take(), 1);
             let before = allocs();
             for c in &consts {
-                b.call(c, &cat);
-                b.call(&dispatch, &cat);
+                b.call(c, &cat, None);
+                b.call(&dispatch, &cat, None);
             }
             let n = allocs() - before;
             if round == 1 {

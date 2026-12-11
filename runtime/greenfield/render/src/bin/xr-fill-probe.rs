@@ -23,6 +23,7 @@ fn main() {
     let mut images = Images::default();
     let mut fills = Fills::new(&g).expect("fills");
     let db = ash::ext::descriptor_buffer::Device::new(&g.instance, &g.dev);
+    let mesh = ash::ext::mesh_shader::Device::new(&g.instance, &g.dev);
     let queue = unsafe { g.dev.get_device_queue(g.family, 0) };
     let pool = unsafe { g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None) }.expect("pool");
 
@@ -82,7 +83,7 @@ fn main() {
                 .image(img.image)
                 .subresource_range(range);
             g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_general)));
-            tape.record(&g.dev, &db, cb, &mut Scratch::default());
+            tape.record(&g.dev, &db, &mesh, cb, &mut Scratch::default());
             let regions: Vec<vk::BufferImageCopy> = info
                 .subresources
                 .iter()

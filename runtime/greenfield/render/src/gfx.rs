@@ -123,6 +123,33 @@ pub fn topology_class(t: u32) -> vk::PrimitiveTopology {
     }
 }
 
+/// D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE.
+const RECTS: usize = 16;
+
+/// The Vulkan viewports and scissors of the title's `vps` and `scs` over a render area `ext`:
+/// negative heights (the translated shaders write the D3D clip space), each scissor clamped to its
+/// viewport and the render area (out of spec in Vulkan otherwise). Missing ones are the area.
+pub fn rects(vps: &[frame::d3d::Viewport], scs: &[frame::d3d::Rect], ext: vk::Extent2D) -> ([vk::Viewport; RECTS], [vk::Rect2D; RECTS], usize) {
+    use frame::d3d::{Rect, Viewport};
+    let n = vps.len().clamp(1, RECTS);
+    let full_vp = Viewport { x: 0.0, y: 0.0, w: ext.width as f32, h: ext.height as f32, min_depth: 0.0, max_depth: 1.0 };
+    let full_sc = Rect { left: 0, top: 0, right: ext.width as i32, bottom: ext.height as i32 };
+    let mut out_vp = [vk::Viewport::default(); RECTS];
+    let mut out_sc = [vk::Rect2D::default(); RECTS];
+    for i in 0..n {
+        let vp = vps.get(i).copied().unwrap_or(full_vp);
+        let sc = scs.get(i).copied().unwrap_or(full_sc);
+        out_vp[i] = vk::Viewport { x: vp.x, y: vp.y + vp.h, width: vp.w, height: -vp.h, min_depth: vp.min_depth, max_depth: vp.max_depth };
+        let tl_x = sc.left.max(vp.x.max(0.0) as i32);
+        let tl_y = sc.top.max(vp.y.min(vp.y + vp.h).max(0.0) as i32);
+        let br_x = (ext.width as i32).min((vp.x + vp.w).max(0.0) as i32).max(tl_x);
+        let br_y = (ext.height as i32).min(vp.y.max(vp.y + vp.h).max(0.0) as i32).max(tl_y);
+        let (sw, sh) = ((sc.right - sc.left).max(0) as u32, (sc.bottom - sc.top).max(0) as u32);
+        out_sc[i] = vk::Rect2D { offset: vk::Offset2D { x: tl_x, y: tl_y }, extent: vk::Extent2D { width: sw.min((br_x - tl_x) as u32), height: sh.min((br_y - tl_y) as u32) } };
+    }
+    (out_vp, out_sc, n)
+}
+
 /// A draw's `D3D_PRIMITIVE_TOPOLOGY`.
 pub fn topology(t: u32) -> Option<vk::PrimitiveTopology> {
     use vk::PrimitiveTopology as P;
@@ -303,7 +330,7 @@ impl Pipelines {
             let r = dev.create_graphics_pipelines(self.cache, &[ci], None);
             modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
             let pipeline = r.map_err(|(_, e)| format!("graphics pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0 })
         }
     }
 }

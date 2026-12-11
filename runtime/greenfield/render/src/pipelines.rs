@@ -131,7 +131,7 @@ impl Pipelines {
             let r = dev.create_compute_pipelines(self.cache, &[ci], None);
             dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0 })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false })
         }
     }
 
