@@ -246,6 +246,14 @@ void main() {
             }
         } else if (key != 0ul) {
             count(4u);
+            // The first eight keys naming no structure, for the report (counters words 8..23).
+            if (p.counters != 0ul) {
+                uint k = atomicAdd(Words(p.counters).w[5], 1u);
+                if (k < 8u) {
+                    Words(p.counters).w[8u + 2u * k] = uint(key);
+                    Words(p.counters).w[9u + 2u * k] = uint(key >> 32);
+                }
+            }
         }
         d.w[14] = uint(host);
         d.w[15] = uint(host >> 32);

@@ -1106,7 +1106,7 @@ impl Renderer {
             ("images_refused_format", i.refused_format),
             ("images_refused_view", i.refused_view),
             ("images_min_lod_ignored", i.min_lod_ignored),
-            ("fills_no_contents", f.no_contents),
+            ("fills_no_contents", f.no_contents - self.fills.unfilled_by_design()),
             ("fills_runs_failed", f.runs_failed),
             ("fills_depth_skipped", f.depth_skipped),
             ("draws_unknown_target", l.unknown_target),
@@ -1130,9 +1130,10 @@ impl Renderer {
 
     fn report_counts(&self) -> String {
         format!(
-            "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}; rt {:?} (first error: {})",
+            "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}; rt {:?} (first error: {}; unresolved: {})",
             self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats,
-            self.rt.as_ref().map(|r| r.stats), self.rt.as_ref().and_then(|r| r.first_error.as_deref()).unwrap_or("none")
+            self.rt.as_ref().map(|r| r.stats), self.rt.as_ref().and_then(|r| r.first_error.as_deref()).unwrap_or("none"),
+            self.rt.as_ref().map(|r| r.unresolved_sample()).unwrap_or_default()
         )
     }
 }

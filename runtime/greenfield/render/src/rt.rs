@@ -394,7 +394,7 @@ impl Rt {
         };
         let entries = vkshader::emit::TLAS_TABLE_ENTRIES as usize;
         let table_buffer = g.buffer(umem::budget::Account::Other("xuma rt top levels"), entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
-        let counters = g.buffer(umem::budget::Account::Other("xuma rt counters"), 64, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
+        let counters = g.buffer(umem::budget::Account::Other("xuma rt counters"), 128, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
         let keys_end = u64::from(vkshader::emit::TLAS_KEYS) + entries as u64 * 8;
         if keys_end > heap.tables.size {
             return Err(format!("the tables buffer ({} B) has no room for the top-level keys (to {keys_end})", heap.tables.size));
@@ -402,7 +402,7 @@ impl Rt {
         // SAFETY: fresh mapped buffers no GPU work reads yet; the keys' area is inside the tables.
         let keys = unsafe {
             std::ptr::write_bytes(table_buffer.ptr, 0, entries * 8);
-            std::ptr::write_bytes(counters.ptr, 0, 64);
+            std::ptr::write_bytes(counters.ptr, 0, 128);
             heap.tables.ptr.add(vkshader::emit::TLAS_KEYS as usize)
         };
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
@@ -994,6 +994,26 @@ impl Rt {
             umem::loud::fail("xuma-render RT: top-level instances name console structures with no host structure", || format!("{} more (total {unresolved})", unresolved - self.stats.instances_unresolved));
         }
         self.stats.instances_unresolved = unresolved;
+    }
+
+    /// The first unresolved instance keys, each with the nearest console address a bottom level
+    /// has (below and above), for the report.
+    pub fn unresolved_sample(&self) -> String {
+        // SAFETY: host-coherent words the shader writes once each.
+        let w = unsafe { std::slice::from_raw_parts(self.counters.ptr.cast::<u32>(), 24) };
+        let n = (w[5] as usize).min(8);
+        let mut bottoms: Vec<u64> = self.book.map.iter().filter(|(_, s)| !self.book.slot(**s).top).map(|(a, _)| *a).collect();
+        bottoms.sort_unstable();
+        (0..n)
+            .map(|k| {
+                let key = u64::from(w[8 + 2 * k]) | u64::from(w[9 + 2 * k]) << 32;
+                let i = bottoms.partition_point(|&a| a < key);
+                let below = i.checked_sub(1).map(|j| bottoms[j]);
+                let above = bottoms.get(i).copied();
+                format!("{key:#x} (below {:?}, above {:?})", below.map(|b| format!("{b:#x} -{:#x}", key - b)), above.map(|a| format!("{a:#x} +{:#x}", a - key)))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Host structures alive (named, held or in flight).

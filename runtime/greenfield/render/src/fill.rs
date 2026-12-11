@@ -107,6 +107,12 @@ impl Fills {
         }
     }
 
+    /// Unfilled by design: textures the GPU writes whose initial contents D3D12 leaves undefined
+    /// (depth in an XOR mode, multisampled), the title clears or draws them.
+    pub fn unfilled_by_design(&self) -> u64 {
+        self.unfilled.iter().filter(|(w, _)| w.starts_with("depth in an XOR") || w.starts_with("multisampled")).map(|(_, (n, _))| *n).sum()
+    }
+
     /// The unfilled textures by reason: (reason, count, first one).
     pub fn unfilled(&self) -> Vec<(&'static str, u64, String)> {
         let mut v: Vec<_> = self.unfilled.iter().map(|(&k, (n, s))| (k, *n, s.clone())).collect();
