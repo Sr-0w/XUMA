@@ -65,6 +65,7 @@ pub struct Counts {
     pub calls_pending: u64,
     pub remaps: u64,
     pub refills: u64,
+    pub samplers: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -120,6 +121,11 @@ pub struct Renderer {
     derived_of: FxMap<u64, (umem::derived::DerivedId, (u64, u64))>,
     /// Images to fill again (their title memory changed) before the next lists.
     refill: Vec<u64>,
+    /// The title's shader-visible sampler heap (start), its slots' words as last written into the
+    /// host's sampler heap, and the samplers made, by description.
+    sampler_heap: Option<u64>,
+    sampler_words: Vec<[u32; 3]>,
+    samplers: FxMap<[u32; 13], vk::Sampler>,
     /// Calls not handled, by entry (the report's top ones).
     pending_by: FxMap<u16, u64>,
     /// The stream position of the item being handled.
@@ -216,6 +222,9 @@ impl Renderer {
             derived_of: FxMap::default(),
             refill: Vec::new(),
             pending_by: FxMap::default(),
+            sampler_heap: None,
+            sampler_words: vec![[0; 3]; crate::heap::SAMPLERS as usize],
+            samplers: FxMap::default(),
             position: 0,
             presents: 0,
             frame_ends: std::collections::VecDeque::new(),
@@ -266,6 +275,11 @@ impl Renderer {
                 if let Some(start) = frame::objects::placed_heap_start(d).or(first) {
                     if kind == 0 {
                         self.t.view_heaps.insert(made, start);
+                    }
+                    // A shader-visible sampler heap (flag 1): the shaders index its slots.
+                    if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
+                        self.sampler_heap = Some(start);
+                        self.sampler_words.iter_mut().for_each(|w| *w = [0; 3]);
                     }
                 }
             }
@@ -326,6 +340,43 @@ impl Renderer {
             if let Some(range) = from_title {
                 self.register(id, range);
             }
+        }
+    }
+
+    /// The host's sampler heap brought to the title's: each slot whose words changed since it was
+    /// last written gets its sampler (made once per description). 2,048 slots of 16 bytes, read
+    /// where the title keeps them.
+    fn sync_samplers(&mut self) {
+        let Some(start) = self.sampler_heap else { return };
+        for i in 0..crate::heap::SAMPLERS as usize {
+            // SAFETY: the sampler heap is the title's committed memory, mapped at its address for
+            // the heap's life; a word read torn is read again at the next Execute.
+            let w: [u32; 3] = unsafe { std::ptr::read_volatile((start as usize + 16 * i) as *const [u32; 3]) };
+            if w == self.sampler_words[i] {
+                continue;
+            }
+            self.sampler_words[i] = w;
+            let desc = match self.table.resolve_ref(w) {
+                frame::views::ResolvedRef::Borrowed(View::Sampler(d)) => crate::sampler::SamplerDesc::from_d3d(d),
+                frame::views::ResolvedRef::Borrowed(View::ConsoleSampler(c)) => crate::sampler::SamplerDesc::from_console(c),
+                _ => continue,
+            };
+            let key = desc.key();
+            let s = match self.samplers.get(&key) {
+                Some(&s) => s,
+                None => {
+                    let lim = SamplerLimits { max_aniso: self.g.limits.max_sampler_anisotropy, max_bias: self.g.limits.max_sampler_lod_bias, custom_border: true };
+                    match crate::sampler::make(&self.g.dev, &crate::sampler::state(&desc, &lim)) {
+                        Ok(s) => {
+                            self.samplers.insert(key, s);
+                            s
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
+            self.heap.sampler(&self.g, i as u32, s);
+            self.counts.samplers += 1;
         }
     }
 
@@ -413,6 +464,20 @@ impl Renderer {
             }
             Call::Present { resources, .. } => self.present(&resources),
             Call::Wait { .. } | Call::FenceSignal { .. } => {}
+            // Covered elsewhere: a view's descriptor comes from its view-table event, not from the
+            // call that made it; a pipeline builder names a pipeline the creation already gave.
+            Call::CreateCbv { .. }
+            | Call::CreateSrv { .. }
+            | Call::CreateUav { .. }
+            | Call::CreateRtv { .. }
+            | Call::CreateDsv { .. }
+            | Call::CreateSampler { .. }
+            | Call::CreateSamplerX { .. }
+            | Call::CreatePlacedSrv { .. }
+            | Call::CreatePlacedUav { .. }
+            | Call::CopyDescriptorsSimple { .. }
+            | Call::CopyDescriptors { .. }
+            | Call::PipelineBuilder { .. } => {}
             _ => {
                 self.counts.calls_pending += 1;
                 *self.pending_by.entry(entry).or_insert(0) += 1;
@@ -520,6 +585,7 @@ impl Renderer {
             }
         }
         let value = self.serial + 1;
+        self.sync_samplers();
         // Setup: new images to GENERAL, then their fills.
         let mut setup = self.tapes.take();
         let mut fresh = Vec::new();

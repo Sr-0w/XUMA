@@ -24,6 +24,60 @@ pub struct SamplerDesc {
     pub max_lod: f32,
 }
 
+impl SamplerDesc {
+    /// A `D3D12_SAMPLER_DESC` (13 dwords: filter, address U/V/W, bias, anisotropy, comparison,
+    /// border colour x4, min and max LOD).
+    pub fn from_d3d(w: &[u32; 13]) -> SamplerDesc {
+        let f = f32::from_bits;
+        SamplerDesc { filter: w[0], address: [w[1], w[2], w[3]], bias: f(w[4]), aniso: w[5], cmp: w[6], border: 0, border_rgba: Some([f(w[7]), f(w[8]), f(w[9]), f(w[10])]), min_lod: f(w[11]), max_lod: f(w[12]) }
+    }
+
+    /// The console's 27-dword sampler description: magnification, minification and mip filters
+    /// (words 1-3; 2 and up for the min/mag filters means anisotropic, mip 2 linear), the reduction
+    /// mode (word 5: 1 minimum, 2 maximum), address modes (6-8, the D3D12 numbering), min and max
+    /// LOD (9, 10), bias (11), anisotropy (13), comparison (16) and border colour (17-20).
+    pub fn from_console(w: &[u32; 27]) -> SamplerDesc {
+        let (mag, min, mip, mode) = (w[1], w[2], w[3], w[5]);
+        let linear = |x: u32| u32::from(x == 1 || x == 3);
+        let aniso = mag >= 2 || min >= 2;
+        let compare = w[16];
+        let compares = (2..=7).contains(&compare);
+        let reduction = match mode {
+            1 => 2,
+            2 => 3,
+            _ => u32::from(compares),
+        };
+        let filter = if aniso { 0x54 | u32::from(mip == 2) } else { linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2) };
+        let lod = |x: u32, or: f32| {
+            let v = f32::from_bits(x);
+            if v.is_nan() { or } else { v.clamp(-f32::MAX, f32::MAX) }
+        };
+        let min_lod = lod(w[9], 0.0);
+        // No mip filter: sampling stays at the minimum LOD.
+        let max_lod = if mip == 0 { min_lod } else { lod(w[10], min_lod).max(min_lod) };
+        let bias = f32::from_bits(w[11]);
+        let address = |m: u32| if (1..=5).contains(&m) { m } else { 3 };
+        let f = f32::from_bits;
+        SamplerDesc {
+            filter: reduction << 7 | filter,
+            address: [address(w[6]), address(w[7]), address(w[8])],
+            bias: if bias.is_nan() { 0.0 } else { bias.clamp(-16.0, 15.99) },
+            aniso: if aniso { w[13].clamp(1, 16) } else { 1 },
+            cmp: if reduction == 1 { compare } else { 1 },
+            border: 0,
+            border_rgba: Some([f(w[17]), f(w[18]), f(w[19]), f(w[20])]),
+            min_lod,
+            max_lod,
+        }
+    }
+
+    /// The description's bits (a cache key).
+    pub fn key(&self) -> [u32; 13] {
+        let b = self.border_rgba.unwrap_or([f32::NAN; 4]);
+        [self.filter, self.address[0], self.address[1], self.address[2], self.bias.to_bits(), self.aniso, self.cmp, b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits(), self.min_lod.to_bits(), self.max_lod.to_bits() ^ self.border]
+    }
+}
+
 /// What the device takes (limits the description is clamped to).
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerLimits {

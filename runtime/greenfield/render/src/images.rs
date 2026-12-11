@@ -90,7 +90,8 @@ pub fn depth_format(dxgi: u32) -> Option<vk::Format> {
     Some(match dxgi {
         19..=22 => vk::Format::D32_SFLOAT_S8_UINT,
         39..=41 => vk::Format::D32_SFLOAT,
-        44..=47 => vk::Format::D32_SFLOAT_S8_UINT,
+        // (118-120: the console's own numbers of the 24-bit depth family, the PC's 45-47.)
+        44..=47 | 118..=120 => vk::Format::D32_SFLOAT_S8_UINT,
         53 | 55 | 56 => vk::Format::D16_UNORM,
         _ => return None,
     })
