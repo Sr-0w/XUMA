@@ -27,7 +27,6 @@
 //! the table at once; their slots and the image go once the GPU completed the work submitted so far.
 
 use frame::views::{ResolvedRef, VIEW_TAG};
-use vkshader::emit::{placed_hash, PLACED_PROBES, PLACED_TABLE_ENTRIES};
 
 use super::Renderer;
 use crate::entries::EntryWriter;
@@ -62,6 +61,8 @@ pub(super) struct Placed {
     entries: std::collections::HashMap<(u32, u32), u32>,
     /// Placed table entry -> record.
     taken: std::collections::HashMap<u32, (u32, u32)>,
+    /// Placed table entry -> the heap index of its descriptor (to move an entry, placed_table.rs).
+    entry_slots: std::collections::HashMap<u32, u32>,
     next: u64,
     pub(super) stats: PlacedStats,
     /// The first failure of each kind (for the report).
@@ -97,6 +98,8 @@ pub(super) struct PlacedStats {
     /// Rule 32: a record whose view could not be made, or whose table probes were all taken.
     pub not_made: u64,
     pub table_full: u64,
+    /// Records moved within their probe window to make room for another (placed_table.rs).
+    pub table_moves: u64,
     pub bad_shape: u64,
     /// Why views were not made: description not parsed, no texture from it, image refused, no
     /// arena slot or descriptor.
@@ -259,15 +262,34 @@ impl Renderer {
     /// Puts record `(w0, w1)` in the placed table, naming the descriptor at heap index `slot`.
     /// False (rule 32, counted) when every entry its lookup probes is taken.
     pub(super) fn placed_table_put(&mut self, w0: u32, w1: u32, slot: u32) -> bool {
-        let first = placed_hash(w0, w1);
-        let Some(e) = (0..PLACED_PROBES).map(|p| (first + p) & (PLACED_TABLE_ENTRIES - 1)).find(|e| !self.placed.taken.contains_key(e)) else {
-            self.placed.stats.table_full += 1;
-            umem::loud::fail("xuma-render: the placed view table has no free entry within its probes", || format!("record {w0:#x} {w1:#x}"));
-            return false;
+        use super::placed_table::{displace, window};
+        let free = window(w0, w1).find(|e| !self.placed.taken.contains_key(e));
+        let e = match free {
+            Some(e) => e,
+            // The window is full: an occupant moves within its own window (placed_table.rs),
+            // written at its new entry before its old one is given away.
+            None => match displace(w0, w1, |e| self.placed.taken.get(&e).copied()) {
+                Some((from, to)) => {
+                    let mover = self.placed.taken[&from];
+                    let mover_slot = self.placed.entry_slots.get(&from).copied().unwrap_or(0);
+                    self.heap.set_placed(to, mover.0, mover.1, mover_slot);
+                    self.placed.entries.insert(mover, to);
+                    self.placed.taken.insert(to, mover);
+                    self.placed.entry_slots.insert(to, mover_slot);
+                    self.placed.stats.table_moves += 1;
+                    from
+                }
+                None => {
+                    self.placed.stats.table_full += 1;
+                    umem::loud::fail("xuma-render: the placed view table has no free entry within its probes", || format!("record {w0:#x} {w1:#x}"));
+                    return false;
+                }
+            },
         };
         self.heap.set_placed(e, w0, w1, slot);
         self.placed.entries.insert((w0, w1), e);
         self.placed.taken.insert(e, (w0, w1));
+        self.placed.entry_slots.insert(e, slot);
         true
     }
 
@@ -275,6 +297,7 @@ impl Renderer {
     pub(super) fn placed_table_take(&mut self, w0: u32, w1: u32) {
         if let Some(e) = self.placed.entries.remove(&(w0, w1)) {
             self.placed.taken.remove(&e);
+            self.placed.entry_slots.remove(&e);
             self.heap.set_placed(e, 0, 0, 0);
         }
     }
@@ -323,10 +346,7 @@ impl Renderer {
         let Some((address, _, key, records, _, views)) = self.placed.by_id.remove(&id) else { return };
         for r in records {
             self.placed.record_texture.remove(&r);
-            if let Some(e) = self.placed.entries.remove(&r) {
-                self.placed.taken.remove(&e);
-                self.heap.set_placed(e, 0, 0, 0);
-            }
+            self.placed_table_take(r.0, r.1);
         }
         for v in views {
             if let Some(k) = self.placed.views.remove(&v) {

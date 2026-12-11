@@ -32,6 +32,7 @@ mod copies;
 mod held;
 mod hold;
 mod placed;
+mod placed_table;
 mod review;
 mod targets;
 use crate::gpu::Gpu;
@@ -1393,6 +1394,8 @@ impl Renderer {
             ("sampler_slots_unresolved_now", self.review.samplers_unresolved_now()),
             ("samplers_failed", self.review.samplers_failed),
             ("sampler_heaps_beyond_the_one_mirrored", self.review.sampler_heaps_concurrent),
+            ("placed_views_not_made", self.placed.stats.not_made),
+            ("placed_table_full", self.placed.stats.table_full),
             ("placed_views_over_written_mismatched", self.aliases.stats.mismatched),
             ("placed_alias_views_not_made", self.aliases.stats.not_made),
         ]
