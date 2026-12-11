@@ -109,6 +109,9 @@ pub struct Renderer {
     /// The zero buffer root views never set read (its address is `t.zero`), kept alive here.
     _zero: crate::gpu::Buffer,
     presenter: crate::present::Presenter,
+    /// Diagnostics (`XUMA_RENDER_PROBE=1`): pixels of the presented image read back every 60 presents.
+    probe: Option<crate::gpu::Buffer>,
+    pub probe_line: Option<String>,
     queue: vk::Queue,
     pool: vk::CommandPool,
     timeline: vk::Semaphore,
@@ -213,6 +216,8 @@ impl Renderer {
             front_worker,
             translations,
             presenter: crate::present::Presenter::new(&g_ref),
+            probe: std::env::var_os("XUMA_RENDER_PROBE").filter(|v| v == "1").and_then(|_| g_ref.buffer(umem::budget::Account::Staging, 4096, vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Upload).ok()),
+            probe_line: None,
             _zero: zero,
             queue,
             pool,
@@ -733,6 +738,27 @@ impl Renderer {
             let Ok(cbs) = self.g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) else { return };
             let cb = cbs[0];
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            let probing = self.probe.is_some() && self.presents % 60 == 0;
+            if let (true, Some(pb)) = (probing, self.probe.as_ref()) {
+                // Five 4x4 blocks: the centre and the four quarter points.
+                let (w, h) = (extent.width, extent.height);
+                let at = [(w / 2, h / 2), (w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)];
+                let regions: Vec<vk::BufferImageCopy> = at
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &(x, y))| vk::BufferImageCopy {
+                        buffer_offset: k as u64 * 256,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                        image_offset: vk::Offset3D { x: x.min(w.saturating_sub(4)) as i32, y: y.min(h.saturating_sub(4)) as i32, z: 0 },
+                        image_extent: vk::Extent3D { width: 4.min(w), height: 4.min(h), depth: 1 },
+                    })
+                    .collect();
+                let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
+                self.g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
+                self.g.dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, pb.buf, &regions);
+            }
             let shown = self.presenter.record(&self.g, cb, src, extent, aspect);
             let _ = self.g.dev.end_command_buffer(cb);
             let mut waits = vec![];
@@ -756,6 +782,16 @@ impl Renderer {
                 self.frame_ends.push_back((self.presents, value));
                 if let Some(s) = &shown {
                     self.presenter.finish(self.queue, s);
+                }
+                if let (true, Some(pb)) = (probing, self.probe.as_ref()) {
+                    let sem = [self.timeline];
+                    let vals = [value];
+                    let _ = self.g.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sem).values(&vals), 2_000_000_000);
+                    let bytes = std::slice::from_raw_parts(pb.ptr, 5 * 256);
+                    let px: Vec<String> = (0..5).map(|k| bytes[k * 256..k * 256 + 8].iter().map(|b| format!("{b:02x}")).collect::<String>()).collect();
+                    let id = resources.first().copied().unwrap_or(0);
+                    let fmt = self.images.get(id).map(|i| i.format);
+                    self.probe_line = Some(format!("xuma-render probe: present {} image {id:#x} {}x{} {:?} of {} resources; first texels at centre and quarters: {}", self.presents, extent.width, extent.height, fmt, resources.len(), px.join(" ")));
                 }
                 if let Some(f) = self.on_submit.as_mut() {
                     f(value);
@@ -797,9 +833,10 @@ impl Renderer {
         top.sort_by_key(|x| std::cmp::Reverse(x.1));
         let top: Vec<String> = top.iter().take(8).map(|(e, n)| format!("{:?} {n}", Entry::from_u16(*e).map_or_else(|| format!("#{e}"), |x| format!("{x:?}")))).collect();
         format!(
-            "{} | pending calls: {}",
+            "{} | pending calls: {}{}",
             self.report_counts(),
-            top.join(", ")
+            top.join(", "),
+            self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
         )
     }
 
