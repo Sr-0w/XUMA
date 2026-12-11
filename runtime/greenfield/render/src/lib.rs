@@ -26,6 +26,7 @@ pub mod entries;
 pub mod gpu;
 pub mod heap;
 pub mod order;
+pub mod push;
 pub mod retire;
 pub mod tape;
 pub mod views;
