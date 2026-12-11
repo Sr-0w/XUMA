@@ -44,6 +44,16 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
     let mut rect_q = tr.prepare("SELECT spirv FROM rectgs WHERE tool = ?1 AND vs = ?2 AND ps = ?3").map_err(|e| e.to_string())?;
     // `XUMA_WARM_PROGRESS=1`: progress lines for the loading screen (`progress 1 <done> <total>`).
     let progress = std::env::var_os("XUMA_WARM_PROGRESS").is_some_and(|v| v == "1");
+    // The count of pipelines finished (made, failed or without translations), one by one, at most
+    // every 100 ms: the screen moves with every pipeline the driver completes.
+    let total = lines.len();
+    let mut last = Instant::now();
+    let mut tell = |done: usize, force: bool| {
+        if progress && (force || last.elapsed().as_millis() >= 100) {
+            println!("progress 1 {done} {}", total.max(done));
+            last = Instant::now();
+        }
+    };
     let t0 = Instant::now();
     let (mut asked, mut untranslated, mut made, mut hits, mut cold, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut first_error: Option<String> = None;
@@ -115,10 +125,8 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
         while compiler.in_flight > threads * 4 {
             if let Some((_, r)) = compiler.wait_one() {
                 take(r, &mut made, &mut hits, &mut cold, &mut failed, &mut first_error);
+                tell(made + failed + untranslated, false);
             }
-        }
-        if progress && n % 200 == 0 {
-            println!("progress 1 {n} {}", lines.len());
         }
         if !progress && n % 5000 == 0 {
             println!("xuma-warm: {n}/{} recorded: {made} made ({hits} from the cache, {cold} cold), {failed} failed, {untranslated} untranslated, {:.0} s", lines.len(), t0.elapsed().as_secs_f64());
@@ -126,7 +134,9 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
     }
     while let Some((_, r)) = compiler.wait_one() {
         take(r, &mut made, &mut hits, &mut cold, &mut failed, &mut first_error);
+        tell(made + failed + untranslated, false);
     }
+    tell(made + failed + untranslated, true);
     println!(
         "xuma-warm: done: {asked} asked, {made} made ({hits} from the cache, {cold} cold), {failed} failed, {untranslated} untranslated, in {:.0} s; first error: {}",
         t0.elapsed().as_secs_f64(),
