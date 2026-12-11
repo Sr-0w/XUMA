@@ -1,0 +1,102 @@
+//! The title's recorded graphics pipelines through the render core: each recorded pipeline's
+//! state blob (source database) parsed, its stages' translations read (translation database),
+//! the pipeline made on umem's device. Prints counts and the first failures by kind.
+//!
+//! `xr-gfx-probe [STORE_DIR] [MAX]` (default: ~/.local/share/boxon/shader-store, 200).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use ash::vk;
+use xuma_render::gpu::Gpu;
+use xuma_render::heap::Heap;
+use xuma_render::pipelines::Pipelines;
+use xuma_render::sampler::SamplerLimits;
+use xuma_render::translation;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let store = args.get(1).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| format!("{home}/.local/share/boxon/shader-store"));
+    let max: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(200);
+    let src = rusqlite::Connection::open_with_flags(format!("{store}/source.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("source db");
+    let trp = translation::newest_database(std::path::Path::new(&format!("{store}/db"))).expect("translation db");
+    let tr = rusqlite::Connection::open_with_flags(&trp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("translation db");
+    println!("source {store}/source.sqlite, translations {}", trp.display());
+
+    let mem = Arc::new(umem::Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).expect("umem device"));
+    let g = Gpu::new(mem);
+    let heap = Heap::new(&g).expect("heap");
+    let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+    let mut pipes = Pipelines::new(&g.dev, heap.sets, lim).expect("pipelines");
+
+    let mut q = src.prepare("SELECT line FROM pipelines").expect("pipelines");
+    let lines: Vec<String> = q.query_map([], |r| r.get(0)).expect("rows").filter_map(Result::ok).collect();
+    let mut state_q = src.prepare("SELECT blob FROM states WHERE hash = ?1").expect("states");
+    let mut tr_q = tr.prepare("SELECT s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base WHERE s.hash = ?1 AND s.base = ?2").expect("tr");
+    let (mut graphics, mut made, mut no_state, mut no_tr, mut rects) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut fails: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut made_pipes = Vec::new();
+    let t0 = Instant::now();
+    for line in &lines {
+        if graphics >= max {
+            break;
+        }
+        let v: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let Some(state_hash) = v["state"].as_str() else { continue };
+        let shaders: Vec<(String, String)> = v["shaders"].as_array().into_iter().flatten().filter_map(|s| Some((s[0].as_str()?.to_owned(), s[1].as_str()?.to_owned()))).collect();
+        graphics += 1;
+        let blob: Option<Vec<u8>> = state_q.query_row([state_hash], |r| r.get(0)).ok();
+        let Some(state) = blob.as_deref().and_then(frame::gfx::GraphicsState::parse) else {
+            no_state += 1;
+            continue;
+        };
+        if state.topology == 17 || state.topology == 0 {
+            rects += 1;
+        }
+        let mut stages = Vec::new();
+        let mut missing = false;
+        for (stage, hash) in &shaders {
+            let base = if stage == "pixel" || stage == "PS" { 32 } else { 0 };
+            let row: Option<(Vec<u8>, Vec<u8>)> = tr_q.query_row(rusqlite::params![hash, base], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+            match row.and_then(|(m, c)| translation::parse(&m, &c, base).ok()) {
+                Some(t) => stages.push(t),
+                None => missing = true,
+            }
+        }
+        if missing {
+            no_tr += 1;
+            continue;
+        }
+        let refs: Vec<_> = stages.iter().collect();
+        match pipes.graphics(&g.dev, &refs, &state) {
+            Ok(p) => {
+                made += 1;
+                made_pipes.push(p.pipeline);
+            }
+            Err(e) => {
+                let kind = e.split(':').next().unwrap_or("").to_owned();
+                let ent = fails.entry(kind).or_insert((0, String::new()));
+                ent.0 += 1;
+                if ent.1.is_empty() {
+                    ent.1 = format!("{e} (stages {:?}, topology type {}, rt {} {:?} depth {})", shaders.iter().map(|s| &s.0).collect::<Vec<_>>(), state.topology, state.rt_count, &state.rt_formats[..state.rt_count as usize], state.depth_format);
+                }
+            }
+        }
+    }
+    println!("recorded pipelines {}: graphics tried {graphics}, made {made}; no state {no_state}, translation missing {no_tr}; in {:.1} s", lines.len(), t0.elapsed().as_secs_f64());
+    println!("  of them rectangle or unknown topology types: {rects}");
+    for (k, (n, ex)) in &fails {
+        println!("  FAIL {n} x {k}: {ex}");
+    }
+    // SAFETY: nothing uses the pipelines.
+    unsafe { made_pipes.iter().for_each(|&p| g.dev.destroy_pipeline(p, None)) };
+    pipes.destroy(&g.dev);
+    heap.destroy(&g);
+    let _ = vk::Pipeline::null();
+    std::process::exit(i32::from(!fails.is_empty()));
+}

@@ -107,7 +107,11 @@ pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translat
         vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT => Some(64),
         _ => None,
     };
-    Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave })
+    let inputs = m["vs_inputs"]
+        .as_array()
+        .map(|rows| rows.iter().filter_map(|r| Some((r[0].as_str()?.to_owned(), r[1].as_u64()? as u32, r[2].as_u64()? as u32, r[3].as_u64()? as u32))).collect())
+        .unwrap_or_default();
+    Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave, inputs })
 }
 
 /// The translation database of the newest translator build in `db_dir` (`tr-*.sqlite`).

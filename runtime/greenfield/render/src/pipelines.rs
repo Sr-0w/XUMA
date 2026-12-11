@@ -31,6 +31,8 @@ pub struct Translation {
     pub threads: [u32; 3],
     /// The subgroup size the program needs (None: the driver's choice).
     pub wave: Option<u32>,
+    /// A vertex shader's input signature: (semantic name, index, register, system value).
+    pub inputs: Vec<(String, u32, u32, u32)>,
 }
 
 /// A set 2 layout and its samplers, by the samplers' description.
@@ -61,7 +63,7 @@ pub struct Pipelines {
     heap_sets: [vk::DescriptorSetLayout; 2],
     limits: SamplerLimits,
     statics: HashMap<StaticKey, StaticSet>,
-    cache: vk::PipelineCache,
+    pub(crate) cache: vk::PipelineCache,
 }
 
 impl Pipelines {
@@ -72,7 +74,7 @@ impl Pipelines {
     }
 
     /// The pipeline layout for these static samplers (made once per distinct set).
-    fn layout(&mut self, dev: &ash::Device, s: &[Option<SamplerDesc>; STATIC_SAMPLERS]) -> Result<vk::PipelineLayout, String> {
+    pub(crate) fn layout(&mut self, dev: &ash::Device, s: &[Option<SamplerDesc>; STATIC_SAMPLERS]) -> Result<vk::PipelineLayout, String> {
         let key = static_key(s);
         if let Some(e) = self.statics.get(&key) {
             return Ok(e.pipeline_layout);
@@ -129,7 +131,7 @@ impl Pipelines {
             let r = dev.create_compute_pipelines(self.cache, &[ci], None);
             dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0 })
         }
     }
 

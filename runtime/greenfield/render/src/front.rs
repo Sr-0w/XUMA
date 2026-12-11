@@ -25,6 +25,8 @@ pub struct PipelineEntry {
     pub push: PushProgram,
     /// A compute program's group size.
     pub threads: [u32; 3],
+    /// Graphics: the vertex buffer slots the pipeline reads (bit per slot).
+    pub vertex_slots: u16,
 }
 
 /// What lists read of the renderer's state.
@@ -291,7 +293,7 @@ mod tests {
 
     fn cat() -> Cat {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0), (1, 1, 2, 0)], user_dwords: 2 }]).unwrap();
-        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1] } }
+        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0 } }
     }
 
     #[test]

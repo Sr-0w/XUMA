@@ -26,6 +26,7 @@ pub mod desc;
 pub mod entries;
 pub mod fill;
 pub mod front;
+pub mod gfx;
 pub mod gpu;
 pub mod heap;
 pub mod images;

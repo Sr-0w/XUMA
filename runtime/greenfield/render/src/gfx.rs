@@ -1,0 +1,377 @@
+//! Graphics pipelines from the title's graphics state (a D3D12 pipeline state: blend, raster,
+//! depth-stencil, input layout, topology type, target formats, samples), decoded here as the API
+//! defines it, and the translated stages.
+//!
+//! What changes per draw is dynamic state, never another pipeline: viewports and scissors (with
+//! count), stencil reference, blend constants, depth bounds, primitive topology and restart, and
+//! the vertex buffers' strides.
+
+use ash::vk;
+use frame::gfx::{GraphicsState, RtBlend};
+
+use crate::front::PipelineEntry;
+use crate::pipelines::{Pipelines, Translation};
+use crate::push::{PushProgram, StageInterface};
+
+pub fn blend_factor(f: u32) -> vk::BlendFactor {
+    use vk::BlendFactor as B;
+    match f {
+        1 => B::ZERO,
+        3 => B::SRC_COLOR,
+        4 => B::ONE_MINUS_SRC_COLOR,
+        5 => B::SRC_ALPHA,
+        6 => B::ONE_MINUS_SRC_ALPHA,
+        7 => B::DST_ALPHA,
+        8 => B::ONE_MINUS_DST_ALPHA,
+        9 => B::DST_COLOR,
+        10 => B::ONE_MINUS_DST_COLOR,
+        11 => B::SRC_ALPHA_SATURATE,
+        14 | 20 => B::CONSTANT_COLOR,
+        15 | 21 => B::ONE_MINUS_CONSTANT_COLOR,
+        16 => B::SRC1_COLOR,
+        17 => B::ONE_MINUS_SRC1_COLOR,
+        18 => B::SRC1_ALPHA,
+        19 => B::ONE_MINUS_SRC1_ALPHA,
+        _ => B::ONE,
+    }
+}
+
+/// An alpha factor: the colour factors that stand for alpha read alpha.
+fn alpha_factor(f: u32) -> vk::BlendFactor {
+    use vk::BlendFactor as B;
+    match blend_factor(f) {
+        B::SRC_COLOR => B::SRC_ALPHA,
+        B::ONE_MINUS_SRC_COLOR => B::ONE_MINUS_SRC_ALPHA,
+        B::DST_COLOR => B::DST_ALPHA,
+        B::ONE_MINUS_DST_COLOR => B::ONE_MINUS_DST_ALPHA,
+        B::SRC1_COLOR => B::SRC1_ALPHA,
+        B::ONE_MINUS_SRC1_COLOR => B::ONE_MINUS_SRC1_ALPHA,
+        B::CONSTANT_COLOR if f == 20 => B::CONSTANT_ALPHA,
+        B::ONE_MINUS_CONSTANT_COLOR if f == 21 => B::ONE_MINUS_CONSTANT_ALPHA,
+        x => x,
+    }
+}
+
+pub fn blend_op(o: u32) -> vk::BlendOp {
+    match o {
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        _ => vk::BlendOp::ADD,
+    }
+}
+
+pub fn logic_op(o: u32) -> vk::LogicOp {
+    use vk::LogicOp as L;
+    match o {
+        0 => L::CLEAR,
+        1 => L::SET,
+        3 => L::COPY_INVERTED,
+        4 => L::NO_OP,
+        5 => L::INVERT,
+        6 => L::AND,
+        7 => L::NAND,
+        8 => L::OR,
+        9 => L::NOR,
+        10 => L::XOR,
+        11 => L::EQUIVALENT,
+        12 => L::AND_REVERSE,
+        13 => L::AND_INVERTED,
+        14 => L::OR_REVERSE,
+        15 => L::OR_INVERTED,
+        _ => L::COPY,
+    }
+}
+
+pub fn compare(c: u32) -> vk::CompareOp {
+    use vk::CompareOp as C;
+    match c {
+        1 => C::NEVER,
+        2 => C::LESS,
+        3 => C::EQUAL,
+        4 => C::LESS_OR_EQUAL,
+        5 => C::GREATER,
+        6 => C::NOT_EQUAL,
+        7 => C::GREATER_OR_EQUAL,
+        _ => C::ALWAYS,
+    }
+}
+
+pub fn stencil_op(o: u32) -> vk::StencilOp {
+    use vk::StencilOp as S;
+    match o {
+        2 => S::ZERO,
+        3 => S::REPLACE,
+        4 => S::INCREMENT_AND_CLAMP,
+        5 => S::DECREMENT_AND_CLAMP,
+        6 => S::INVERT,
+        7 => S::INCREMENT_AND_WRAP,
+        8 => S::DECREMENT_AND_WRAP,
+        _ => S::KEEP,
+    }
+}
+
+/// The topology a pipeline is made with for its `D3D12_PRIMITIVE_TOPOLOGY_TYPE` (the draw's own
+/// topology of that class is set dynamically).
+pub fn topology_class(t: u32) -> vk::PrimitiveTopology {
+    match t {
+        1 => vk::PrimitiveTopology::POINT_LIST,
+        2 => vk::PrimitiveTopology::LINE_LIST,
+        4 => vk::PrimitiveTopology::PATCH_LIST,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    }
+}
+
+/// A draw's `D3D_PRIMITIVE_TOPOLOGY`.
+pub fn topology(t: u32) -> Option<vk::PrimitiveTopology> {
+    use vk::PrimitiveTopology as P;
+    Some(match t {
+        1 => P::POINT_LIST,
+        2 => P::LINE_LIST,
+        3 => P::LINE_STRIP,
+        4 => P::TRIANGLE_LIST,
+        5 => P::TRIANGLE_STRIP,
+        10 => P::LINE_LIST_WITH_ADJACENCY,
+        11 => P::LINE_STRIP_WITH_ADJACENCY,
+        12 => P::TRIANGLE_LIST_WITH_ADJACENCY,
+        13 => P::TRIANGLE_STRIP_WITH_ADJACENCY,
+        33..=64 => P::PATCH_LIST,
+        _ => return None,
+    })
+}
+
+fn attachment(b: &RtBlend) -> vk::PipelineColorBlendAttachmentState {
+    vk::PipelineColorBlendAttachmentState {
+        blend_enable: vk::Bool32::from(b.blend_enable),
+        src_color_blend_factor: blend_factor(b.src),
+        dst_color_blend_factor: blend_factor(b.dst),
+        color_blend_op: blend_op(b.op),
+        src_alpha_blend_factor: alpha_factor(b.src_alpha),
+        dst_alpha_blend_factor: alpha_factor(b.dst_alpha),
+        alpha_blend_op: blend_op(b.op_alpha),
+        color_write_mask: vk::ColorComponentFlags::from_raw(u32::from(b.write_mask) & 0xf),
+    }
+}
+
+/// A colour target format for the pipeline (the title's typeless formats as their default type).
+fn target_format(dxgi: u32) -> vk::Format {
+    frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0).map_or(vk::Format::UNDEFINED, |m| vk::Format::from_raw(m.vk as i32))
+}
+
+/// The vertex input of `g` against the vertex shader's input signature: bindings (strides set
+/// per draw), attributes, and the slots read. Elements the shader does not read are left out.
+pub fn vertex_input(g: &GraphicsState, sig: &[(String, u32, u32, u32)]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>, u16, u32) {
+    let (mut binds, mut attrs, mut slots, mut refused) = (Vec::new(), Vec::new(), 0u16, 0u32);
+    let mut next = [0u32; 16];
+    for e in &g.inputs {
+        if e.slot > 15 {
+            refused += 1;
+            continue;
+        }
+        let Some(bytes) = crate::desc::buffer_format(e.format).map(|f| f.bytes) else {
+            refused += 1;
+            continue;
+        };
+        let format = target_format(e.format);
+        // D3D12_APPEND_ALIGNED_ELEMENT: after the slot's previous element, aligned to 4 at most.
+        let offset = if e.offset == u32::MAX { next[e.slot as usize].next_multiple_of(bytes.clamp(1, 4)) } else { e.offset };
+        next[e.slot as usize] = offset + bytes;
+        let Some(&(_, _, reg, _)) = sig.iter().find(|(n, i, _, sv)| n.eq_ignore_ascii_case(&e.name) && *i == e.semantic_index && *sv == 0) else { continue };
+        if slots & (1 << e.slot) == 0 {
+            slots |= 1 << e.slot;
+            let rate = if e.class == 1 { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX };
+            binds.push(vk::VertexInputBindingDescription { binding: e.slot, stride: 0, input_rate: rate });
+        }
+        attrs.push(vk::VertexInputAttributeDescription { location: reg, binding: e.slot, format, offset });
+    }
+    (binds, attrs, slots, refused)
+}
+
+impl Pipelines {
+    /// A graphics pipeline from its stages (vertex or mesh/task, pixel, ...) and the title's state.
+    pub fn graphics(&mut self, dev: &ash::Device, stages: &[&Translation], g: &GraphicsState) -> Result<PipelineEntry, String> {
+        let ifaces: Vec<StageInterface<'_>> = stages.iter().map(|t| StageInterface { push_base: t.push_base, roots: &t.roots, user_words: &t.user_words, user_dwords: t.user_dwords }).collect();
+        let push = PushProgram::compile(&ifaces)?;
+        // One set 2 for all stages: the first stage that declares static samplers gives them (the
+        // translator gives every stage of a pipeline the same root signature's samplers).
+        let statics = stages.iter().find(|t| t.static_samplers.iter().any(Option::is_some)).map_or([None; crate::pipelines::STATIC_SAMPLERS], |t| t.static_samplers);
+        let layout = self.layout(dev, &statics)?;
+        let vs = stages.iter().find(|t| t.stage == vk::ShaderStageFlags::VERTEX);
+        let (binds, attrs, vertex_slots, _refused) = vs.map_or((Vec::new(), Vec::new(), 0, 0), |v| vertex_input(g, &v.inputs));
+
+        let count = (g.rt_count as usize).min(8);
+        let colors: Vec<vk::Format> = (0..count).map(|i| target_format(g.rt_formats[i])).collect();
+        let blends: Vec<vk::PipelineColorBlendAttachmentState> = (0..count).map(|i| attachment(&g.blend[if g.independent_blend { i } else { 0 }])).collect();
+        let depth_format = if g.depth_format == 0 { vk::Format::UNDEFINED } else { target_format(g.depth_format) };
+        let stencil_format = match depth_format {
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT => depth_format,
+            _ => vk::Format::UNDEFINED,
+        };
+        let logic = g.blend[0].logic_enable;
+        let samples = vk::SampleCountFlags::from_raw(g.samples.max(1));
+        let sample_mask = [g.sample_mask];
+        let face = |f: &[u32; 4]| vk::StencilOpState {
+            fail_op: stencil_op(f[0]),
+            depth_fail_op: stencil_op(f[1]),
+            pass_op: stencil_op(f[2]),
+            compare_op: compare(f[3]),
+            compare_mask: u32::from(g.stencil_read_mask),
+            write_mask: u32::from(g.stencil_write_mask),
+            reference: 0,
+        };
+        let dynamic = [
+            vk::DynamicState::VIEWPORT_WITH_COUNT,
+            vk::DynamicState::SCISSOR_WITH_COUNT,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::PRIMITIVE_TOPOLOGY,
+            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+            vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
+        ];
+        // SAFETY: object creation on a live device; every create info lives across the call and
+        // the modules go once the pipeline is made.
+        unsafe {
+            let mut modules = Vec::with_capacity(stages.len());
+            for t in stages {
+                match dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&t.spirv), None) {
+                    Ok(m) => modules.push(m),
+                    Err(e) => {
+                        modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
+                        return Err(format!("shader module: {e}"));
+                    }
+                }
+            }
+            let mut sizes: Vec<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'_>> =
+                stages.iter().map(|t| vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(t.wave.unwrap_or(0))).collect();
+            let mut sci = Vec::with_capacity(stages.len());
+            for ((t, &m), sz) in stages.iter().zip(&modules).zip(sizes.iter_mut()) {
+                let mut ci = vk::PipelineShaderStageCreateInfo::default().stage(t.stage).module(m).name(c"main");
+                if t.wave.is_some() {
+                    ci = ci.push_next(sz);
+                }
+                sci.push(ci);
+            }
+            let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&binds).vertex_attribute_descriptions(&attrs);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology_class(g.topology));
+            let vp = vk::PipelineViewportStateCreateInfo::default();
+            let mut clip = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(g.depth_clip);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(if g.fill_mode == 2 { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+                .cull_mode(match g.cull_mode {
+                    2 => vk::CullModeFlags::FRONT,
+                    3 => vk::CullModeFlags::BACK,
+                    _ => vk::CullModeFlags::NONE,
+                })
+                .front_face(if g.front_ccw { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE })
+                .depth_bias_enable(g.depth_bias != 0 || g.slope_scaled_bias != 0.0)
+                .depth_bias_constant_factor(g.depth_bias as f32)
+                .depth_bias_clamp(g.depth_bias_clamp)
+                .depth_bias_slope_factor(g.slope_scaled_bias)
+                .line_width(1.0)
+                .push_next(&mut clip);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_mask(&sample_mask).alpha_to_coverage_enable(g.alpha_to_coverage);
+            let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(g.depth_enable)
+                .depth_write_enable(g.depth_enable && g.depth_write_mask != 0)
+                .depth_compare_op(compare(g.depth_func))
+                .depth_bounds_test_enable(g.depth_bounds)
+                .stencil_test_enable(g.stencil_enable)
+                .front(face(&g.stencil_faces[0]))
+                .back(face(&g.stencil_faces[1]))
+                .min_depth_bounds(0.0)
+                .max_depth_bounds(1.0);
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().logic_op_enable(logic).logic_op(logic_op(g.blend[0].logic_op)).attachments(&blends);
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&colors).depth_attachment_format(depth_format).stencil_attachment_format(stencil_format);
+            let mesh = stages.iter().any(|t| t.stage == vk::ShaderStageFlags::MESH_EXT);
+            let mut ci = vk::GraphicsPipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                .stages(&sci)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds)
+                .color_blend_state(&cb)
+                .dynamic_state(&dy)
+                .layout(layout)
+                .push_next(&mut rendering);
+            if !mesh {
+                ci = ci.vertex_input_state(&vi).input_assembly_state(&ia);
+            }
+            let r = dev.create_graphics_pipelines(self.cache, &[ci], None);
+            modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
+            let pipeline = r.map_err(|(_, e)| format!("graphics pipeline: {e}"))?[0];
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frame::gfx::InputElement;
+
+    #[test]
+    fn blend_factors_and_alpha() {
+        assert_eq!(blend_factor(5), vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(alpha_factor(3), vk::BlendFactor::SRC_ALPHA, "a colour factor in the alpha slot reads alpha");
+        assert_eq!(alpha_factor(20), vk::BlendFactor::CONSTANT_ALPHA);
+        assert_eq!(blend_op(5), vk::BlendOp::MAX);
+    }
+
+    #[test]
+    fn vertex_inputs_follow_the_signature_and_append_aligned() {
+        let b = RtBlend { blend_enable: false, logic_enable: false, src: 2, dst: 1, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 4, write_mask: 15 };
+        let mut g = GraphicsState {
+            alpha_to_coverage: false,
+            independent_blend: false,
+            blend: [b; 8],
+            sample_mask: u32::MAX,
+            fill_mode: 3,
+            cull_mode: 3,
+            front_ccw: false,
+            depth_bias: 0,
+            depth_bias_clamp: 0.0,
+            slope_scaled_bias: 0.0,
+            depth_clip: true,
+            multisample: false,
+            aa_lines: false,
+            forced_samples: 0,
+            conservative: 0,
+            depth_enable: false,
+            depth_write_mask: 0,
+            depth_func: 8,
+            depth_bounds: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xff,
+            stencil_write_mask: 0xff,
+            stencil_faces: [[1, 1, 1, 8]; 2],
+            inputs: vec![],
+            strip_cut: 0,
+            topology: 3,
+            rt_formats: [0; 8],
+            rt_count: 0,
+            depth_format: 0,
+            host_rt_formats: [0; 8],
+            host_depth_format: 0,
+            samples: 1,
+            sample_quality: 0,
+        };
+        g.inputs = vec![
+            InputElement { name: "POSITION".into(), semantic_index: 0, format: 6, slot: 0, offset: u32::MAX, class: 0, step_rate: 0 },
+            InputElement { name: "UNREAD".into(), semantic_index: 0, format: 16, slot: 0, offset: u32::MAX, class: 0, step_rate: 0 },
+            InputElement { name: "TEXCOORD".into(), semantic_index: 1, format: 49, slot: 0, offset: u32::MAX, class: 0, step_rate: 0 },
+            InputElement { name: "INST".into(), semantic_index: 0, format: 2, slot: 3, offset: 0, class: 1, step_rate: 1 },
+        ];
+        let sig = vec![("POSITION".into(), 0, 0, 0), ("texcoord".into(), 1, 1, 0), ("INST".into(), 0, 2, 0)];
+        let (binds, attrs, slots, refused) = vertex_input(&g, &sig);
+        assert_eq!(refused, 0);
+        assert_eq!(slots, 1 | 1 << 3);
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[1].input_rate, vk::VertexInputRate::INSTANCE);
+        // POSITION 12 B at 0, the unread R32G32 at 12, TEXCOORD1 (R8G8) after it at 20.
+        assert_eq!(attrs.iter().map(|a| (a.location, a.offset)).collect::<Vec<_>>(), [(0, 0), (1, 20), (2, 0)]);
+    }
+}
