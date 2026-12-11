@@ -147,7 +147,10 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
        them (second probe run). No cache of our own is needed, only the ahead-of-time warm-up the
        old renderer also does;
      * builds on background threads;
-     * graphics pipelines (state blob, vertex input, formats).
+     * graphics pipelines: **done** (`gfx.rs`, the D3D12 pipeline state decoded; everything per
+       draw is dynamic state). `xr-gfx-probe`: 2,000 of 2,000 recorded pipelines of the title made
+       from the source and translation databases; rectangle lists (topology 17) and mesh pipelines
+       still to cover.
   4. **Images (started).**
      * `images.rs`: images from the title's descriptions. Every image stays in `GENERAL`, so no
        layout state is shared between lists (rule 3; the DCC cost on render targets is to be
@@ -163,7 +166,10 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
 
      Rest of the step, as first planned: Title buffers through umem's window; textures, tiling, and render
      targets aliased through the ledger.
-  5. **Queues and synchronisation.** Fences, waits and title value waits as GPU-side timeline
+  5. **Queues and synchronisation.** The title's labels (`Write32`/`Write64` in a list) and value
+     waits (`WaitValue`) are GPU dependencies between queues. They become timeline semaphore
+     signals and waits on the GPU, with the submission cut at those points, never a CPU hold
+     released at a present (the old C6 path and its hangs). Fences, waits and title value waits as GPU-side timeline
      waits; the sparse binds ordered against readers. Nothing is held on the CPU at a present
      (the old C6 release is gone).
   6. **Present, ray tracing, indirect execution, copies, queries.**
