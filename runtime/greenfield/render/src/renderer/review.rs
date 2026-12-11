@@ -4,8 +4,14 @@
 
 use super::Renderer;
 
+/// The API's default sampler description (`D3D12_SAMPLER_DESC` as a default-initialised sampler
+/// has it: linear filtering, clamped addresses, no comparison, every level).
+pub(super) fn default_sampler() -> crate::sampler::SamplerDesc {
+    crate::sampler::SamplerDesc { filter: 0x15, address: [3, 3, 3], bias: 0.0, aniso: 1, cmp: 1, border: 0, border_rgba: Some([0.0; 4]), min_lod: 0.0, max_lod: f32::MAX }
+}
+
 /// Counters of the review's fixes.
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 pub(super) struct ReviewCounts {
     /// Synchronisation requests before a CPU store (`SYNC` events) answered with nothing written
     /// back: the core has no write-back of GPU-written copies into title memory yet, so a request
@@ -15,6 +21,90 @@ pub(super) struct ReviewCounts {
     pub syncs_published: u64,
     /// Requests too short to carry a token: nobody can be answered.
     pub syncs_malformed: u64,
+    /// Sampler heap slots whose record does not resolve to a sampler now (a bit per slot), the
+    /// samplers that could not be made, and the first such error.
+    sampler_unresolved: Vec<u64>,
+    pub samplers_failed: u64,
+    pub first_sampler_error: Option<String>,
+    /// The shader-visible sampler heap being mirrored, the heaps made in all, and those made
+    /// while another was alive (the core mirrors one: a list that sets another reads the wrong
+    /// samplers).
+    sampler_heap: Option<u64>,
+    pub sampler_heaps_made: u64,
+    pub sampler_heaps_concurrent: u64,
+}
+
+impl ReviewCounts {
+    /// Sampler slot `i`'s record resolves to a sampler or is empty (`unresolved` false), or not.
+    pub(super) fn sampler_unresolved(&mut self, i: usize, unresolved: bool) {
+        if self.sampler_unresolved.len() <= i / 64 {
+            if !unresolved {
+                return;
+            }
+            self.sampler_unresolved.resize(i / 64 + 1, 0);
+        }
+        let (w, bit) = (&mut self.sampler_unresolved[i / 64], 1u64 << (i % 64));
+        if unresolved { *w |= bit } else { *w &= !bit }
+    }
+
+    /// Sampler slots whose record does not resolve now.
+    pub(super) fn samplers_unresolved_now(&self) -> u64 {
+        self.sampler_unresolved.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+
+    /// A shader-visible sampler heap was made.
+    pub(super) fn sampler_heap_made(&mut self, id: u64) {
+        self.sampler_heaps_made += 1;
+        if self.sampler_heap.is_some_and(|h| h != id) {
+            self.sampler_heaps_concurrent += 1;
+        }
+        self.sampler_heap = Some(id);
+        // The new heap's slots are read afresh.
+        self.sampler_unresolved.clear();
+    }
+
+    pub(super) fn sampler_heap_gone(&mut self, id: u64) {
+        if self.sampler_heap == Some(id) {
+            self.sampler_heap = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_sampler_slots_are_a_state_not_a_sum() {
+        let mut r = ReviewCounts::default();
+        r.sampler_unresolved(5, true);
+        r.sampler_unresolved(5, true);
+        r.sampler_unresolved(700, true);
+        assert_eq!(r.samplers_unresolved_now(), 2);
+        r.sampler_unresolved(5, false);
+        r.sampler_unresolved(2000, false);
+        assert_eq!(r.samplers_unresolved_now(), 1);
+    }
+
+    #[test]
+    fn a_second_sampler_heap_counts_only_while_the_first_is_alive() {
+        let mut r = ReviewCounts::default();
+        r.sampler_heap_made(1);
+        r.sampler_heap_gone(1);
+        r.sampler_heap_made(2);
+        assert_eq!((r.sampler_heaps_made, r.sampler_heaps_concurrent), (2, 0));
+        r.sampler_heap_made(3);
+        assert_eq!(r.sampler_heaps_concurrent, 1);
+    }
+
+    #[test]
+    fn the_default_sampler_is_the_apis() {
+        let lim = crate::sampler::SamplerLimits { max_aniso: 16.0, max_bias: 16.0, custom_border: true };
+        let s = crate::sampler::state(&default_sampler(), &lim);
+        assert_eq!((s.min, s.mag, s.mip), (ash::vk::Filter::LINEAR, ash::vk::Filter::LINEAR, ash::vk::SamplerMipmapMode::LINEAR));
+        assert_eq!(s.address, [ash::vk::SamplerAddressMode::CLAMP_TO_EDGE; 3]);
+        assert!(s.compare.is_none() && s.aniso.is_none());
+    }
 }
 
 /// `what` of a `SYNC` event: the writer of the token published its bytes (not answered).

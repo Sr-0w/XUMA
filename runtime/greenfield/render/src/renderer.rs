@@ -316,6 +316,13 @@ impl Renderer {
         if let Some(r) = rt.as_ref() {
             heap.rtas_table(&g, r.table_buffer.addr, r.table_buffer.size);
         }
+        // Every sampler slot starts as one defined sampler (the API's default description): the
+        // sampler heap's mapped memory is not initialised, and a slot the title has not written
+        // yet (or whose record does not resolve yet) must not hold random descriptor bytes.
+        let default_sampler = crate::sampler::make(&g.dev, &crate::sampler::state(&review::default_sampler(), &lim))?;
+        for i in 0..crate::heap::SAMPLERS {
+            heap.sampler(&g, i, default_sampler);
+        }
         Ok(Renderer {
             g,
             t,
@@ -458,6 +465,7 @@ impl Renderer {
                     }
                     // A shader-visible sampler heap (flag 1): the shaders index its slots.
                     if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
+                        self.review.sampler_heap_made(made);
                         self.sampler_heap = Some(start);
                         self.sampler_words.iter_mut().for_each(|w| *w = [0; 3]);
                     }
@@ -582,12 +590,19 @@ impl Renderer {
             if w == self.sampler_words[i] {
                 continue;
             }
-            self.sampler_words[i] = w;
             let desc = match self.table.resolve_ref(w) {
                 frame::views::ResolvedRef::Borrowed(View::Sampler(d)) => crate::sampler::SamplerDesc::from_d3d(d),
                 frame::views::ResolvedRef::Borrowed(View::ConsoleSampler(c)) => crate::sampler::SamplerDesc::from_console(c),
-                _ => continue,
+                // The slot is read where the title keeps it, which may be ahead of the stream: a
+                // record whose entry event has not come yet does not resolve now. Its words are
+                // not kept, so it is read again at the next Execute (kept, the slot would have
+                // stayed on its old sampler for good); what does not resolve is counted by slot.
+                _ => {
+                    self.review.sampler_unresolved(i, w != [0; 3]);
+                    continue;
+                }
             };
+            self.review.sampler_unresolved(i, false);
             let key = desc.key();
             let s = match self.samplers.get(&key) {
                 Some(&s) => s,
@@ -598,10 +613,15 @@ impl Renderer {
                             self.samplers.insert(key, s);
                             s
                         }
-                        Err(_) => continue,
+                        Err(e) => {
+                            self.review.samplers_failed += 1;
+                            self.review.first_sampler_error.get_or_insert(e);
+                            continue;
+                        }
                     }
                 }
             };
+            self.sampler_words[i] = w;
             self.heap.sampler(&self.g, i as u32, s);
             self.counts.samplers += 1;
         }
@@ -618,6 +638,7 @@ impl Renderer {
             }
         }
         self.t.res.gone(id);
+        self.review.sampler_heap_gone(id);
         self.written_gone(id);
         if let Some(a) = self.span_of.remove(&id) {
             if self.texture_spans.get(&a).is_some_and(|v| v.1 == id) {
@@ -1366,6 +1387,9 @@ impl Renderer {
             ("events_malformed", self.intake.stats.malformed),
             ("cpu_syncs_without_write_back", self.review.syncs_answered),
             ("cpu_syncs_malformed", self.review.syncs_malformed),
+            ("sampler_slots_unresolved_now", self.review.samplers_unresolved_now()),
+            ("samplers_failed", self.review.samplers_failed),
+            ("sampler_heaps_beyond_the_one_mirrored", self.review.sampler_heaps_concurrent),
             ("placed_views_over_written_mismatched", self.aliases.stats.mismatched),
             ("placed_alias_views_not_made", self.aliases.stats.not_made),
         ]
