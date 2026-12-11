@@ -1057,6 +1057,7 @@ dependencies = [
  "umem",
  "vkback",
  "windows-sys",
+ "xuma-render",
 ]
 
 [[package]]
@@ -1210,6 +1211,21 @@ dependencies = [
  "anyhow",
  "clap",
  "walkdir",
+]
+
+[[package]]
+name = "xuma-render"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "boxon-vkshader",
+ "frame",
+ "rusqlite",
+ "serde_json",
+ "umem",
+ "vicrec",
+ "windows-sys",
 ]
 
 [[package]]
