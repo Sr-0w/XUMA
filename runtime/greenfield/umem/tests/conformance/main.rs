@@ -11,9 +11,11 @@
 //! * `XUMA_CONFORMANCE_RUNS=n`: `n` more seeds drawn from the clock (each printed);
 //! * `XUMA_CONFORMANCE_STEPS=n`: steps per seed (default per test).
 
+mod concurrent_tests;
 mod derived_tests;
 mod ledger_model;
 mod ledger_tests;
 mod rng;
+mod sync_tests;
 
 pub use rng::{seeds, steps, Rng};

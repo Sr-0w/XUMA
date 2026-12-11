@@ -77,7 +77,12 @@ pub fn seal(serial: u64) {
     if pages.is_empty() {
         return;
     }
-    lock(&BATCHES).by_serial.entry(serial).or_default().extend(pages);
+    let mut b = lock(&BATCHES);
+    // (A batch whose serial the timeline already passed completed: kept, it read as submitted
+    // until the timeline moved again. Conformance D14.)
+    if serial > b.done {
+        b.by_serial.entry(serial).or_default().extend(pages);
+    }
 }
 
 /// The renderer's timeline reached `done`: those batches completed.

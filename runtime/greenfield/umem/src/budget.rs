@@ -442,6 +442,10 @@ impl Accounts {
             if st.retiring.is_empty() {
                 return 0;
             }
+            // (What the timeline passed, not this caller's reading of it: with an older reading
+            // than the last one reported, bytes released behind a value already passed stayed
+            // booked until a later call. Conformance D13.)
+            let done = st.done;
             let (ready, wait): (Vec<Retiring>, Vec<Retiring>) = std::mem::take(&mut st.retiring).into_iter().partition(|r| r.reader_after <= done);
             st.retiring = wait;
             for r in &ready {

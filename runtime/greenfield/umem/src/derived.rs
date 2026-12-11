@@ -1037,6 +1037,16 @@ pub fn unregister(id: DerivedId) {
     with(|r, _| r.unregister(id))
 }
 
+/// See [`Registry::check`]: the process's registry (diagnostics, the conformance suite).
+pub fn check() -> Result<(), String> {
+    with(|r, _| r.check())
+}
+
+/// See [`Registry::backings_at_position`]: on the process's registry and ledger.
+pub fn backings_at_position(ranges: &[(u64, u64)]) -> Vec<(u64, Option<ledger::Backing>)> {
+    with(|r, l| r.backings_at_position(l, ranges))
+}
+
 /// See [`Registry::check_use`].
 pub fn check_use(id: DerivedId, what: &str) -> bool {
     with(|r, _| r.check_use(id, what))
