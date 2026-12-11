@@ -194,3 +194,15 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
   7. **Parity.** Same image as `vkback` (vmatch sheets), STRICT clean. Then switch the default
      and delete `vkback`.
 * Every step is measured at the cut scenes and the boat, CPU by the profile and GPU by RGP.
+
+### 2026-12-11, xr7 (timestamps, 8604dfe)
+
+* The title passes its intro and reaches the 3D (voices heard, GPU busy for the first time);
+  title screen correct. Stable: 40,851 lists, 0 failed, 754 pipelines made, 0 failed.
+* Black 3D picture. In the report: 269,200 draws/dispatches skipped while their pipeline was cold
+  (the bake warmed the old renderer's layouts, not the core's), and 338,789 ExecuteIndirect with
+  multi-argument signatures skipped.
+* Green video, black loading images: textures the title's CPU writes, never guarded by the core.
+* Fixes: page guards over texture copies with `WRITTEN` events told to the derived registry
+  (551a7a2); the draw read from the signature's last argument; `xr-warm`, which warms the driver
+  cache with the core's own pipelines (every recorded pipeline, every core).
