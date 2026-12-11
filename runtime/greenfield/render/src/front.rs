@@ -526,7 +526,11 @@ impl ListBuilder {
                     return;
                 };
                 self.end_pass();
-                if r.inputs.is_some() || !r.builds.is_empty() || !r.table.is_empty() {
+                // Every part of the record, compacting copies included: a title's compacting copy of
+                // a bottom level is nothing else, and left out its destination (named, published to
+                // instance tables) was never written: the top-level builds that read it faulted
+                // (the device losses after the identity fix, xr21-xr27).
+                if !r.is_empty() {
                     let at = self.tape.rt.len() as u32;
                     self.tape.rt.push(r.clone());
                     self.tape.op(Op::Rt(at));
@@ -1229,6 +1233,51 @@ mod tests {
     fn cat() -> Cat {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0), (1, 1, 2, 0)], user_dwords: 2 }]).unwrap();
         Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached: true } }
+    }
+
+    /// A catalog with one RT record: a title's compacting copy of a bottom level (nothing but the
+    /// copy in it).
+    struct RtCat(Cat, crate::rt::RtRecord);
+    impl Catalog for RtCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            self.0.pipeline(id)
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            self.0.buffer(id)
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, r: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            self.0.target(r, d, depth)
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            self.0.image(id)
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            self.0.signature(id)
+        }
+        fn rt_record(&self, list: u32, ordinal: u32) -> Option<&crate::rt::RtRecord> {
+            (list == 0 && ordinal == 0).then_some(&self.1)
+        }
+    }
+
+    #[test]
+    fn a_compacting_copy_alone_is_recorded() {
+        let rec = crate::rt::RtRecord { compactions: vec![(vk::AccelerationStructureKHR::from_raw(1), vk::AccelerationStructureKHR::from_raw(2))], ..Default::default() };
+        let c = RtCat(cat(), rec);
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::HwRtCopy { dest: 0x2000, src: 0x1000, mode: 1 }, &c, None);
+        let t = b.finish();
+        assert_eq!(t.rt.len(), 1, "the copy's record is in the tape");
+        assert!(t.ops.iter().any(|o| matches!(o, Op::Rt(0))));
     }
 
     #[test]
