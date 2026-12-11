@@ -830,7 +830,7 @@ impl Renderer {
                     };
                     if let (Some(img), Some(d)) = (self.images.get(r), self.dumper.as_mut()) {
                         if img.samples == vk::SampleCountFlags::TYPE_1 && img.ty == vk::ImageType::TYPE_2D {
-                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r });
+                            d.note(crate::dump::Shot { image: img.image, format: img.format, extent: vk::Extent2D { width: img.extent.width, height: img.extent.height }, mip: 0, layer: 0, depth: img.depth, resource: r, title: 0 });
                         }
                     }
                 }
@@ -854,7 +854,7 @@ impl Renderer {
                 }
             }
             if let (Some(d), Some(t), Some(img)) = (self.dumper.as_mut(), self.t.targets.get(&key), self.images.get(r.resource)) {
-                d.note(crate::dump::Shot { image: t.image, format: img.format, extent: t.extent, mip: t.range.base_mip_level, layer: t.range.base_array_layer, depth: t.depth, resource: r.resource });
+                d.note(crate::dump::Shot { image: t.image, format: img.format, extent: t.extent, mip: t.range.base_mip_level, layer: t.range.base_array_layer, depth: t.depth, resource: r.resource, title: 0 });
             }
         }
     }
@@ -1274,7 +1274,19 @@ impl Renderer {
                         // A small mip: a streaming title gives memory to the small ones first.
                         let mip = i.mips.saturating_sub(1).min(2);
                         let extent = vk::Extent2D { width: (i.extent.width >> mip).max(1), height: (i.extent.height >> mip).max(1) };
-                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id });
+                        // Its title memory now, through umem's view of the pages.
+                        let title = match self.derived_of.get(&id) {
+                            Some(&(_, (a, len))) => {
+                                let mem = &self.g.mem;
+                                match crate::audit::fingerprint(a, len, |at, out| mem.read_backing(at as usize, out).is_ok() || crate::selfread::read(at, out)) {
+                                    Some((_, true)) => 1,
+                                    Some((_, false)) => 2,
+                                    None => 3,
+                                }
+                            }
+                            None => 0,
+                        };
+                        texs.push(crate::dump::Shot { image: i.image, format: i.format, extent, mip, layer: 0, depth: i.depth, resource: id, title });
                     }
                 }
             }
@@ -1284,7 +1296,7 @@ impl Renderer {
         }
         if let Some(d) = self.dumper.as_mut() {
             if d.due() {
-                let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0] };
+                let shot = crate::dump::Shot { image: src, format: img.format, extent, mip: 0, layer: 0, depth: img.depth, resource: resources[0], title: 0 };
                 d.dump(&self.g, self.queue, self.pool, Some(shot));
             } else {
                 d.frame.clear();

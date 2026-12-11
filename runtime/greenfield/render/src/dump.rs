@@ -27,6 +27,8 @@ pub struct Shot {
     pub layer: u32,
     pub depth: bool,
     pub resource: u64,
+    /// For a texture check: its title memory now (0 not looked at, 1 zeros, 2 data, 3 unreadable).
+    pub title: u8,
 }
 
 pub struct Dumper {
@@ -99,6 +101,7 @@ impl Dumper {
         let texs = std::mem::take(&mut self.textures);
         let mut out = String::new();
         let (mut empty, mut total) = (0, 0);
+        let (mut empty_title_data, mut empty_title_zero, mut empty_title_unreadable) = (0, 0, 0);
         for s in &texs {
             let size = match block_bytes(s.format) {
                 Some(b) => u64::from(s.extent.width.div_ceil(4)) * u64::from(s.extent.height.div_ceil(4)) * u64::from(b),
@@ -111,12 +114,19 @@ impl Dumper {
             let words = bytes.chunks_exact(16).count().max(1);
             let zero = bytes.chunks_exact(16).filter(|w| w.iter().all(|&b| b == 0)).count();
             total += 1;
+            let title = ["?", "zeros", "data", "unreadable"][s.title.min(3) as usize];
             if zero == words {
                 empty += 1;
+                match s.title {
+                    2 => empty_title_data += 1,
+                    1 => empty_title_zero += 1,
+                    3 => empty_title_unreadable += 1,
+                    _ => {}
+                }
             }
-            out.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64));
+            out.push_str(&format!("{stamp:04}-tex {:#x} {:?} mip {} {}x{}: zero words {:.1}%, title memory {title}\n", s.resource, s.format, s.mip, s.extent.width, s.extent.height, 100.0 * zero as f64 / words as f64));
         }
-        out.push_str(&format!("{stamp:04}-tex summary: {empty} of {total} sampled textures entirely zero\n"));
+        out.push_str(&format!("{stamp:04}-tex summary: {empty} of {total} sampled textures entirely zero; of those, title memory now: data {empty_title_data}, zeros {empty_title_zero}, unreadable {empty_title_unreadable}\n"));
         out
     }
 }
