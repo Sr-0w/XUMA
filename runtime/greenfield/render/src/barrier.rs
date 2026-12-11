@@ -80,6 +80,45 @@ fn writes() -> A {
         | A::ACCELERATION_STRUCTURE_WRITE_KHR
 }
 
+/// The stages a `D3D12_BARRIER_SYNC` stands for (shading covers every shader stage, as for the
+/// resource states; unknown bits and `ALL` stand for everything).
+pub fn sync_stages(sync: u32) -> S {
+    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000 | 0x8000_0000;
+    if sync & 1 != 0 || sync & !KNOWN != 0 {
+        return S::ALL_COMMANDS;
+    }
+    let mut s = S::empty();
+    let mut add = |bits: u32, st: S| {
+        if sync & bits != 0 {
+            s |= st;
+        }
+    };
+    add(0x2, S::ALL_GRAPHICS);
+    add(0x4, S::INDEX_INPUT | S::VERTEX_INPUT);
+    add(0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000 | 0x8000, SHADERS);
+    add(0x20, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS);
+    add(0x40, S::COLOR_ATTACHMENT_OUTPUT);
+    add(0x200 | 0x400 | 0x4000 | 0x8000, S::ALL_TRANSFER);
+    add(0x800, S::DRAW_INDIRECT | SHADERS);
+    add(0x80_0000 | 0x100_0000, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_TRANSFER);
+    s
+}
+
+/// An enhanced barrier (`D3D12_GLOBAL/TEXTURE/BUFFER_BARRIER`): sync and access before and after,
+/// as a memory barrier over every title byte (layouts: every image stays in `GENERAL`).
+pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
+    const NO_ACCESS: u32 = 0x8000_0000;
+    let (src, dst) = (sync_stages(sync[0]), sync_stages(sync[1]));
+    if src.is_empty() && dst.is_empty() {
+        return None;
+    }
+    let src_access = if access[0] & NO_ACCESS != 0 || src.is_empty() { A::empty() } else { A::MEMORY_WRITE };
+    let dst_access = if access[1] & NO_ACCESS != 0 { A::empty() } else { A::MEMORY_READ | A::MEMORY_WRITE };
+    let src_stage = if src.is_empty() { S::NONE } else { src };
+    let dst_stage = if dst.is_empty() { S::NONE } else { dst };
+    Some(MemBarrier { src_stage, src_access, dst_stage, dst_access })
+}
+
 /// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title
 /// barrier call, not one per transition it lists).
 pub fn merge(into: &mut Option<MemBarrier>, b: MemBarrier) {

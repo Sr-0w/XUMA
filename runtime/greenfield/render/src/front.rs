@@ -324,6 +324,32 @@ impl ListBuilder {
                 self.end_pass();
                 self.barrier(b)
             }
+            Call::BarrierGroupsFull { groups } => {
+                self.end_pass();
+                let mut m: Option<MemBarrier> = None;
+                for g in groups {
+                    for b in &g.barriers {
+                        let (sync, access) = match *b {
+                            frame::d3d::GroupBarrier::Global { sync, access } => (sync, access),
+                            frame::d3d::GroupBarrier::Texture { sync, access, .. } => (sync, access),
+                            frame::d3d::GroupBarrier::Buffer { sync, access, .. } => (sync, access),
+                        };
+                        if let Some(x) = barrier::group(sync, access) {
+                            barrier::merge(&mut m, x);
+                        }
+                    }
+                }
+                if let Some(m) = m {
+                    self.tape.barrier(&[m], &[]);
+                    self.stats.barriers += 1;
+                }
+            }
+            // Groups without their contents: the whole of every stage waits (correct, wide).
+            Call::BarrierGroups { .. } => {
+                self.end_pass();
+                self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+                self.stats.barriers += 1;
+            }
             Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
                 self.end_pass();
                 self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat)
