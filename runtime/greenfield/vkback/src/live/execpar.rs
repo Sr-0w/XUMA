@@ -65,7 +65,7 @@ fn sim_op(carry: &mut SyncCarry, need_barrier: &mut bool, class: &'static str) {
         *need_barrier = true;
     }
     if *need_barrier {
-        match crate::sync::step_class(class) {
+        match class {
             "op: dispatch" => {
                 let _ = carry.pending.step_to_cs(&mut carry.since);
             }
@@ -79,7 +79,7 @@ fn sim_op(carry: &mut SyncCarry, need_barrier: &mut bool, class: &'static str) {
         }
         *need_barrier = false;
     }
-    match crate::sync::step_class(class) {
+    match class {
         "op: dispatch" if !carry.pending.to_cs.0.is_empty() => {
             let _ = carry.pending.step_to_cs(&mut carry.since);
         }

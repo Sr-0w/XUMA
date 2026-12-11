@@ -321,6 +321,12 @@ pub fn make_with(dev: &ash::Device, cache: vk::PipelineCache, job: &Job, extra: 
         for m in modules {
             dev.destroy_shader_module(m, None);
         }
+        if let Ok(p) = r {
+            if umem::objnames::requested() {
+                let name: Vec<String> = job.stages.iter().filter_map(|(_, c, _)| if let Code::Db(_, st, hs) = c { Some(format!("{st} {}", &hs[..hs.len().min(16)])) } else { None }).collect();
+                umem::objnames::name_pipeline(p, &name.join(" + "));
+            }
+        }
         if uses.interlock && r.is_ok() {
             INTERLOCK_PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

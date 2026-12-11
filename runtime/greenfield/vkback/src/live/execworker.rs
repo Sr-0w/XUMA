@@ -173,7 +173,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
     fn inline_epoch(&mut self, class: &str) {
         self.close_clamps();
         self.out.sync.epochs += 1;
-        match crate::sync::step_class(class) {
+        match class {
             "op: dispatch" => {
                 if let Some(b) = self.carry.pending.step_to_cs(&mut self.carry.since) {
                     self.emit_narrow_barrier(b);
@@ -217,7 +217,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             self.inline_epoch(class);
         }
         let mut pending_b = None;
-        match crate::sync::step_class(class) {
+        match class {
             "op: dispatch" if !self.carry.pending.to_cs.0.is_empty() => {
                 pending_b = self.carry.pending.step_to_cs(&mut self.carry.since);
             }
@@ -267,8 +267,7 @@ impl<'a, 'b> WorkerCtx<'a, 'b> {
             crate::sync::attwhy::count(self.pass_open.is_some());
             self.att_written.clear();
             self.end_pass();
-            // Draws and clears on attachments: their stages, not the indirect-argument read (`ALL_GRAPHICS`).
-            let st = crate::sync::GRAPHICS_SHADING | vk::PipelineStageFlags2::ALL_TRANSFER;
+            let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
             let b = vk::MemoryBarrier2::default()
                 .src_stage_mask(st)
                 .src_access_mask(

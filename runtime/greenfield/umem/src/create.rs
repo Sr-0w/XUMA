@@ -20,7 +20,9 @@ impl Memory {
             // The bind log names every VA range the device maps (bindlog.rs, VK_EXT_device_address_binding_report).
             let surface = !iexts.is_empty();
             let va_report = bindlog::on() && ihas(ash::ext::debug_utils::NAME);
-            if va_report { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
+            // `VKB_NAME_PIPELINES=1` (debug): objects named for profilers (RGP), `objnames.rs`.
+            let names = crate::objnames::requested() && ihas(ash::ext::debug_utils::NAME);
+            if va_report || names { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
             let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
@@ -187,6 +189,7 @@ impl Memory {
                 if va_report { dci = dci.push_next(&mut vaf); }
                 instance.create_device(pdev, &dci, None)?
             };
+            if names { crate::objnames::attach(&instance, &device); }
             let mut ext = os::create_ext_dev(&instance, &device);
 
             if !(sparse_ok && capture_replay) {

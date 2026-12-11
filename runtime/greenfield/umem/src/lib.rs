@@ -6,6 +6,7 @@
 //! to the GPU as a `VkBuffer` with a device address. See README.md.
 
 pub mod budget;
+pub mod objnames;
 pub mod freelist;
 pub mod derived;
 pub mod texpath;
