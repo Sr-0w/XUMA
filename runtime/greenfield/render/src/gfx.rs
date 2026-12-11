@@ -144,8 +144,10 @@ pub fn rects(vps: &[frame::d3d::Viewport], scs: &[frame::d3d::Rect], ext: vk::Ex
         let tl_y = sc.top.max(vp.y.min(vp.y + vp.h).max(0.0) as i32);
         let br_x = (ext.width as i32).min((vp.x + vp.w).max(0.0) as i32).max(tl_x);
         let br_y = (ext.height as i32).min(vp.y.max(vp.y + vp.h).max(0.0) as i32).max(tl_y);
-        let (sw, sh) = ((sc.right - sc.left).max(0) as u32, (sc.bottom - sc.top).max(0) as u32);
-        out_sc[i] = vk::Rect2D { offset: vk::Offset2D { x: tl_x, y: tl_y }, extent: vk::Extent2D { width: sw.min((br_x - tl_x) as u32), height: sh.min((br_y - tl_y) as u32) } };
+        // The scissor's own right and bottom edges, kept inside the viewport and the area (its
+        // width from a left edge that was moved in would reach past its right edge).
+        let (r, b) = (sc.right.min(br_x).max(tl_x), sc.bottom.min(br_y).max(tl_y));
+        out_sc[i] = vk::Rect2D { offset: vk::Offset2D { x: tl_x, y: tl_y }, extent: vk::Extent2D { width: (r - tl_x) as u32, height: (b - tl_y) as u32 } };
     }
     (out_vp, out_sc, n)
 }
@@ -361,6 +363,27 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
 mod tests {
     use super::*;
     use frame::gfx::InputElement;
+
+    /// A scissor keeps its own right and bottom edges when its left or top edge lies outside the
+    /// viewport (the rectangle is cut, not moved).
+    #[test]
+    fn a_scissor_cut_by_its_viewport_keeps_its_far_edges() {
+        use frame::d3d::{Rect, Viewport};
+        let ext = vk::Extent2D { width: 1920, height: 1080 };
+        let vp = Viewport { x: 100.0, y: 50.0, w: 800.0, h: 600.0, min_depth: 0.0, max_depth: 1.0 };
+        // Left and top edges before the viewport's: the rectangle ends at its own right and bottom.
+        let (_, sc, n) = rects(&[vp], &[Rect { left: -20, top: 0, right: 300, bottom: 200 }], ext);
+        assert_eq!(n, 1);
+        assert_eq!(sc[0], vk::Rect2D { offset: vk::Offset2D { x: 100, y: 50 }, extent: vk::Extent2D { width: 200, height: 150 } });
+        // Inside the viewport: unchanged.
+        let (_, sc, _) = rects(&[vp], &[Rect { left: 200, top: 100, right: 300, bottom: 200 }], ext);
+        assert_eq!(sc[0], vk::Rect2D { offset: vk::Offset2D { x: 200, y: 100 }, extent: vk::Extent2D { width: 100, height: 100 } });
+        // Past the viewport's far edges: cut there. Wholly outside: empty.
+        let (_, sc, _) = rects(&[vp], &[Rect { left: 800, top: 600, right: 5000, bottom: 5000 }], ext);
+        assert_eq!(sc[0], vk::Rect2D { offset: vk::Offset2D { x: 800, y: 600 }, extent: vk::Extent2D { width: 100, height: 50 } });
+        let (_, sc, _) = rects(&[vp], &[Rect { left: 0, top: 0, right: 50, bottom: 20 }], ext);
+        assert_eq!(sc[0].extent, vk::Extent2D { width: 0, height: 0 });
+    }
 
     #[test]
     fn blend_factors_and_alpha() {

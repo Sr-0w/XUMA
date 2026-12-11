@@ -158,6 +158,11 @@ pub struct ListStats {
     pub rt_copies_pending: u64,
     /// The list calls left out, a bit per entry number (below 64).
     pub other_entries: u64,
+    /// Draws whose `D3D_PRIMITIVE_TOPOLOGY` the core does not know: not drawn.
+    pub topology_unknown: u64,
+    /// Query results written that were not measured (occlusion: every sample passed; pipeline
+    /// statistics: zero), as the imported renderer writes them: a stand-in, counted.
+    pub queries_not_measured: u64,
 }
 
 impl ListStats {
@@ -192,6 +197,8 @@ impl ListStats {
         self.rt_builds_pending += o.rt_builds_pending;
         self.rt_copies_pending += o.rt_copies_pending;
         self.other_entries |= o.other_entries;
+        self.topology_unknown += o.topology_unknown;
+        self.queries_not_measured += o.queries_not_measured;
     }
 }
 
@@ -513,10 +520,12 @@ impl ListBuilder {
                 self.gfx.index = *v;
                 self.gfx.dirty |= D_INDEX;
             }
-            Call::VertexBuffers { start, views, .. } => {
-                for (k, v) in views.iter().enumerate() {
+            Call::VertexBuffers { start, count, views } => {
+                // `count` slots from `start`: those with a view take it, the others (no views
+                // given, or fewer than `count`) are unbound, as the API says for a null array.
+                for k in 0..(*count as usize).max(views.len()) {
                     if let Some(s) = self.gfx.vertex.get_mut(*start as usize + k) {
-                        *s = Some(*v);
+                        *s = views.get(k).copied().filter(|v| v.address != 0);
                     }
                 }
                 self.gfx.dirty |= D_VERTEX;
@@ -899,6 +908,8 @@ impl ListBuilder {
                     image_extent: extent,
                 };
                 self.tape.copy_from_image(si.image, buf, &[r]);
+                // Title memory the GPU writes: the copies made from those bytes are filled again.
+                self.gpu_writes.push((b.address + offset, len.max(1)));
                 self.stats.copies += 1;
             }
             _ => self.stats.other_pending += 1,
@@ -957,7 +968,10 @@ impl ListBuilder {
         self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
         if kind == 2 {
             self.stamps.push((b.address + offset, 1, count, bytes));
+        } else {
+            self.stats.queries_not_measured += u64::from(count);
         }
+        self.gpu_writes.push((b.address + offset, total));
         self.stats.labels += 1;
     }
 
@@ -1104,6 +1118,11 @@ impl ListBuilder {
             if !targetless_draws() {
                 return false;
             }
+        }
+        // A topology the core does not know draws nothing it could stand for (mesh draws have none).
+        if vertices && crate::gfx::topology(self.gfx.topology).is_none() {
+            self.stats.topology_unknown += 1;
+            return false;
         }
         self.begin_pass();
         let Some(p) = self.bind(cat, vk::PipelineBindPoint::GRAPHICS) else { return false };
@@ -1572,6 +1591,53 @@ mod tests {
         assert_eq!(t.passes.len(), 1, "one pass for the draws and the clear");
         assert_eq!(t.passes[0].layers, 6);
         assert_eq!(t.clears[0].1.layer_count, 6);
+    }
+
+    /// A draw of a topology the core does not know is not drawn as another one, and is counted.
+    #[test]
+    fn a_draw_of_an_unknown_topology_is_refused_and_counted() {
+        let (c, list) = clear_setup();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Topology(6), &c, Some(&list));
+        b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
+        assert_eq!((b.stats.draws, b.stats.topology_unknown), (0, 1));
+        b.call(&Call::Topology(5), &c, Some(&list));
+        b.call(&Call::Draw { vertex_count: 4, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
+        assert_eq!((b.stats.draws, b.stats.topology_unknown), (1, 1));
+        let t = b.finish();
+        assert!(t.ops.iter().any(|o| matches!(o, Op::Topology(vk::PrimitiveTopology::TRIANGLE_STRIP))));
+    }
+
+    /// `IASetVertexBuffers` with no views (or fewer than its count) unbinds the slots it names.
+    #[test]
+    fn vertex_slots_without_a_view_are_unbound() {
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        let c = cat();
+        let v = |a: u64| frame::d3d::VertexView { address: a, size: 64, stride: 16 };
+        b.call(&Call::VertexBuffers { start: 0, count: 3, views: vec![v(0x1000), v(0x2000), v(0x3000)] }, &c, None);
+        assert_eq!(b.gfx.vertex[..4].iter().map(|s| s.map(|v| v.address)).collect::<Vec<_>>(), [Some(0x1000), Some(0x2000), Some(0x3000), None]);
+        // A null array: slots 1 and 2 unbound, slot 0 kept.
+        b.call(&Call::VertexBuffers { start: 1, count: 2, views: vec![] }, &c, None);
+        assert_eq!(b.gfx.vertex[..3].iter().map(|s| s.map(|v| v.address)).collect::<Vec<_>>(), [Some(0x1000), None, None]);
+        // A view of address 0 is no buffer.
+        b.call(&Call::VertexBuffers { start: 0, count: 1, views: vec![v(0)] }, &c, None);
+        assert_eq!(b.gfx.vertex[0], None);
+    }
+
+    /// Query results that are not measured are counted, and the bytes written into title memory
+    /// (results, timestamps) are told as GPU writes.
+    #[test]
+    fn query_results_are_counted_and_their_bytes_told() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::ResolveQueries { heap: 1, kind: 0, first: 0, count: 4, buffer: 9, offset: 64 }, &c, None);
+        b.call(&Call::ResolveQueries { heap: 1, kind: 2, first: 0, count: 2, buffer: 9, offset: 128 }, &c, None);
+        assert_eq!(b.stats.queries_not_measured, 4, "occlusion results; timestamps are the clock");
+        assert_eq!(b.gpu_writes, [(0x10_0000 + 64, 32), (0x10_0000 + 128, 16)]);
     }
 
     #[test]

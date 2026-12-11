@@ -1361,6 +1361,7 @@ impl Renderer {
             ("rt_geometries_refused", self.rt.as_ref().map_or(0, |r| r.stats.geometries_refused)),
             ("rt_table_full", self.rt.as_ref().map_or(0, |r| r.stats.table_full)),
             ("rt_instances_unresolved", self.rt.as_ref().map_or(0, |r| r.stats.instances_unresolved)),
+            ("draws_unknown_topology", l.topology_unknown),
             ("events_unknown_kind", self.intake.stats.unknown_kinds),
             ("events_malformed", self.intake.stats.malformed),
             ("cpu_syncs_without_write_back", self.review.syncs_answered),
