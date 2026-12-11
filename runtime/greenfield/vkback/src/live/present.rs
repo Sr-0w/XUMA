@@ -135,6 +135,9 @@ impl Live {
             ));
             ck.push(("frame times", std::time::Instant::now()));
             (self.log)(&format!("  profile since the last line: {}", self.be.prof_report()));
+            if let Some(l) = crate::tape::barsites::report() {
+                (self.log)(&l);
+            }
             self.frec.prof_cleared();
             for line in crate::lat::thread_lines() {
                 (self.log)(&line);

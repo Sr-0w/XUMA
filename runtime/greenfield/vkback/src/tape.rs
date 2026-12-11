@@ -25,6 +25,10 @@
 //! alive until the timeline passes the serial of its submission, which comes after its replay (the
 //! same rule that holds command buffers waiting on the submission thread: `bump_serial`,
 //! `retire`), so a replay never sees a destroyed handle.
+
+/// Barriers counted by the code that recorded them (`VKB_BARRIER_SITES`).
+#[path = "barsites.rs"]
+pub(crate) mod barsites;
 use crate::fx::HashMap;
 use ash::vk;
 use ash::vk::Handle;
@@ -262,7 +266,9 @@ impl TapeData {
     }
 
     #[inline]
+    #[track_caller]
     pub fn mem_barrier2(&mut self, m: vk::MemoryBarrier2<'_>) {
+        barsites::note(std::panic::Location::caller(), m.dst_stage_mask.as_raw(), m.dst_access_mask.as_raw());
         self.ops.push(Op::MemBarrier2(own!(MemoryBarrier2, &m)));
     }
 
@@ -749,10 +755,17 @@ macro_rules! direct_or_tape {
 
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 impl Tape {
+    #[track_caller]
     pub unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, s: vk::PipelineStageFlags, t: vk::PipelineStageFlags, dep: vk::DependencyFlags, m: &[vk::MemoryBarrier<'_>], b: &[vk::BufferMemoryBarrier<'_>], i: &[vk::ImageMemoryBarrier<'_>]) {
+        let at = std::panic::Location::caller();
+        for a in m.iter().map(|x| x.dst_access_mask).chain(b.iter().map(|x| x.dst_access_mask)).chain(i.iter().map(|x| x.dst_access_mask)) {
+            barsites::note(at, u64::from(t.as_raw()), u64::from(a.as_raw()));
+        }
         direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier(cb, s, t, dep, m, b, i), Op::Barrier(s, t, dep, own_all!(MemoryBarrier, m), own_all!(BufferMemoryBarrier, b), own_all!(ImageMemoryBarrier, i)))
     }
+    #[track_caller]
     pub unsafe fn cmd_pipeline_barrier2(&self, cb: vk::CommandBuffer, di: &vk::DependencyInfo<'_>) {
+        barsites::note_dependency(std::panic::Location::caller(), di);
         direct_or_tape!(self, cb, self.f.dev.cmd_pipeline_barrier2(cb, di), {
             assert!(di.p_next.is_null(), "tape: DependencyInfo with a p_next chain");
             if di.dependency_flags.is_empty() && di.memory_barrier_count == 1 && di.buffer_memory_barrier_count == 0 && di.image_memory_barrier_count == 0 {

@@ -665,12 +665,40 @@ impl VulkanBackend {
             self.reclaimed.evicted.1 += n;
             any |= n > 0;
         }
+        any |= self.compact_copies();
         if any {
             self.pf("tex: budget reserve kept (idle copies evicted)", t0);
         } else if self.reserve.searches != searches {
             // (Its own label, audit C3: a search that evicts nothing was in no label of the profile.)
             self.pf("tex: budget reserve searched (nothing to evict)", t0);
         }
+    }
+
+    /// `VKB_ARENA_COMPACT=1` (A/B): blocks of texture copies on the card holding more free bytes than
+    /// the reserve give memory to no one, and the card's heap fills up with them (vk434 at the boat:
+    /// 2.2 GB free inside 17 copy blocks, 2.0 GB of copies, VRAM at its budget). The block whose free
+    /// bytes and idle copies make half a block or more, and which slots show least, is emptied
+    /// (`evacuate`: its copies are made again into the other blocks' holes) at most every
+    /// `EVACUATE_EVERY` presents; the empty block goes back at a later `retire`.
+    fn compact_copies(&mut self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| crate::envc!("VKB_ARENA_COMPACT").is_ok_and(|v| v == "1")) {
+            return false;
+        }
+        // The blocks earlier compactions emptied go back (one spare kept per type).
+        self.reclaimed.blocks += self.arena.reclaim_empty(&self.d.dev, true) as u64;
+        if self.frame_no < self.reclaimed.evacuate_from {
+            return false;
+        }
+        let free = self.arena.free_where(Some(crate::arena::Class::Copy), |ty| self.device_local(ty));
+        if free <= reserve() {
+            return false;
+        }
+        let t0 = crate::tick::Tick::now();
+        let n = self.evacuate_counting(umem::Kind::Vram, crate::arena::block() / 2, false, true);
+        self.pf("tex: compaction of copy blocks", t0);
+        self.reclaimed.evacuate_from = self.frame_no + EVACUATE_EVERY;
+        n > 0
     }
 
     /// Whether copy `id` with image `img` can be made again wherever there is room: a texture
@@ -690,6 +718,11 @@ impl VulkanBackend {
     /// copies or more. `at_limit`: called where an allocation would pass the limit (else at a
     /// present). The copies evicted (0: no such block).
     pub(crate) fn evacuate(&mut self, kind: umem::Kind, min_idle: u64, at_limit: bool) -> u64 {
+        self.evacuate_counting(kind, min_idle, at_limit, false)
+    }
+
+    /// [`evacuate`](Self::evacuate); `count_free`: a block's free bytes count as idle (compaction).
+    pub(crate) fn evacuate_counting(&mut self, kind: umem::Kind, min_idle: u64, at_limit: bool, count_free: bool) -> u64 {
         // C11.5: a copy a slot shows may be read by lists recorded and not yet submitted (the
         // slot's descriptor at their slot scope). While such lists exist the block cannot be
         // freed before their submission, so emptying it now makes no room: not done (the caller
@@ -719,7 +752,11 @@ impl VulkanBackend {
         }
         let best = per
             .iter()
-            .filter(|&(&b, e)| e.2 >= min_idle && self.arena.block_pieces(b) == e.0 && self.arena.block_use(b).is_some_and(|u| self.device_local(u.0) == vram))
+            .filter(|&(&b, e)| {
+                // Compaction (`compact_copies`): the block's free bytes count with its idle copies.
+                let free = if count_free { self.arena.block_use(b).map_or(0, |u| crate::arena::block() - u.1) } else { 0 };
+                e.2 + free >= min_idle && self.arena.block_pieces(b) == e.0 && self.arena.block_use(b).is_some_and(|u| self.device_local(u.0) == vram)
+            })
             .min_by_key(|&(&b, e)| (e.1, b))
             .map(|(&b, _)| b);
         let Some(b) = best else { return 0 };

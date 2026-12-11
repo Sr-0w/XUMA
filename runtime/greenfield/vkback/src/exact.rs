@@ -420,7 +420,7 @@ impl VulkanBackend {
         }
         let Some((dst, base)) = self.exact_buf.as_ref().map(|b| (b.buf, b.addr)) else { return };
         self.end_pass(cb);
-        self.barrier_all(cb);
+        self.barrier_to_transfer(cb);
         for (key, off, read) in due {
             let spans = self.tm.as_ref().map(|t| exact_copy_spans(t, key.addr, key.len)).unwrap_or_default();
             if spans.is_empty() && !read {
@@ -454,7 +454,7 @@ impl VulkanBackend {
                         self.vk.cmd_fill_buffer(cb, dst, off + snap + from, key.bytes() - from, 0);
                     }
                 }
-                self.barrier_all(cb);
+                self.barrier_to_transfer(cb);
             }
             for s in &spans {
                 unsafe {
@@ -471,7 +471,7 @@ impl VulkanBackend {
             }
             self.exact_copies += 1;
         }
-        self.barrier_all(cb);
+        self.barrier_from_transfer(cb);
     }
 
     /// After an op (`sync_op`): what it wrote into homes of unordered views goes back into title

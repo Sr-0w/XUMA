@@ -69,6 +69,30 @@ The structural ones, and what they mean here:
 | 672756a, 73c684b | copies coalesced into one copy send per submission | compare with our fill and copy path in the baseline profile |
 | d964563, 54bf91a | no empty submissions; fixed-function state deduplicated | we dedupe state (`fixed_changes`); check empty submissions in the profile |
 
+## RGP on the same scene, and their history since 2026-12-08 (read 2026-12-11)
+
+RGP at the boat, same driver (XUMA vk435/vk443, LarpCity rc.3): LarpCity's GPU is idle 5 % of the
+frame (ours 37 %), with 186 command buffers in 22 submissions (ours 715 in 32), 0.20 barriers per
+draw or dispatch (ours 0.35) and 132 L2 write-backs (ours ~2,800-3,200). Their costliest event is
+an indirect dispatch of 588 groups, 2.3 ms; ours is the indirect dispatch of 14,705 groups, 8.9 ms,
+most likely the same RT traversal (their program is a hand-written replacement; ours is the
+console's walk lifted to hardware ray queries).
+
+From their history (larp City 1,015 + 354 newer commits, larp-amd 292), generic ideas:
+* b0d219e: streamed geometry committed whole in VRAM on cards of 14 GiB or more, no reserved-tile
+  `UpdateTileMappings` (which stalled the copy queue behind the graphics queue). Ours: title
+  memory stays in the PC's memory behind a sparse window (pass A's question, measured again).
+* 91bd9f7 / 5616ce0: `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` on every inline query. Ours: a lifted
+  query takes triangle candidates only, so the flag is exact; built (vkshader rayquery.rs,
+  `rayTraversalPrimitiveCulling` on the device), to measure.
+* fa122d0: redundant global barriers of one Barrier call deduplicated and subsumed. Ours: the
+  per-op steps no longer carry the indirect-argument read; an indirect op steps to compute for its
+  clamp (`sync::step_class`); exact copies and attachment barriers name their stages (vk441-vk445).
+* 60cf468: small heap writes coalesced before upload; larp-amd f6954fc: a heap index read once per
+  wave; 5d8a17b: killed pixels leave at the kill. To weigh.
+* Not portable: their replacement shaders by hash, title-memory writes (output size, settings),
+  hooks.
+
 ## Not portable (title-specific or against the contracts)
 
 * Hash-chosen hand-written replacement shaders, 158 of them, among them the RT traversal: title-derived.

@@ -14,6 +14,46 @@ fn or_scope(a: StageScope, b: StageScope) -> StageScope {
     (a.0 | b.0, a.1 | b.1)
 }
 
+/// The graphics stages a draw runs, without the indirect-argument read (`DRAW_INDIRECT`).
+/// (`ALL_GRAPHICS` is one bit that includes `DRAW_INDIRECT`: the stages are named one by one.)
+pub(crate) const GRAPHICS_SHADING: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    vk::PipelineStageFlags2::VERTEX_INPUT.as_raw()
+        | vk::PipelineStageFlags2::PRE_RASTERIZATION_SHADERS.as_raw()
+        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+);
+
+/// The class a barrier at an op steps to: an indirect op's first step is for its clamp, a compute
+/// program reading the title's argument buffer as shader reads (the draw or dispatch it issues
+/// takes its own step at its own `pre_op`).
+pub(crate) fn step_class(class: &str) -> &str {
+    if class == crate::INDIRECT_CLASS && !step_indirect().0.is_empty() {
+        class
+    } else if class == crate::INDIRECT_CLASS {
+        "op: dispatch"
+    } else {
+        class
+    }
+}
+
+/// What a barrier at an op (`step_to_cs`, `step_to_gfx`) adds for indirect-argument reads. Every
+/// indirect op reads arguments a clamp wrote (`epoch_clamps`, the clamp prologue's own barrier
+/// orders them before the op: COMPUTE_SHADER -> DRAW_INDIRECT); the title's argument buffers are
+/// read by the clamp's compute program as shader reads. So these steps need no indirect read, and
+/// on this driver a destination with one makes the barrier write back and invalidate the L2 (RGP
+/// vk435: 2,803 L2 invalidations a frame against LarpCity's 132 on the same scene).
+/// `VKB_STEP_INDIRECT=1` keeps the indirect read in them (A/B).
+fn step_indirect() -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| crate::envc!("VKB_STEP_INDIRECT").is_ok_and(|v| v == "1")) {
+        (vk::PipelineStageFlags2::DRAW_INDIRECT, vk::AccessFlags2::INDIRECT_COMMAND_READ)
+    } else {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SyncScopes {
     /// Writes visible to `COMPUTE_SHADER`, deferred for `ALL_GRAPHICS` and `ALL_COMMANDS`.
@@ -51,7 +91,7 @@ impl SyncScopes {
         let mut dst_acc = if src == (vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_WRITE) {
             vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE
         } else {
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | step_indirect().1
         };
         if src.1.contains(vk::AccessFlags2::TRANSFER_WRITE) {
             dst_acc |= vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT;
@@ -75,7 +115,7 @@ impl SyncScopes {
         self.to_other = or_scope(self.to_other, self.to_gfx);
         *since = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
         self.to_gfx = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
-        let mut dst_acc = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::INDIRECT_COMMAND_READ;
+        let mut dst_acc = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | step_indirect().1;
         if src.1.contains(vk::AccessFlags2::TRANSFER_WRITE) {
             dst_acc |= vk::AccessFlags2::DESCRIPTOR_BUFFER_READ_EXT;
         }
@@ -83,7 +123,7 @@ impl SyncScopes {
             vk::MemoryBarrier2::default()
                 .src_stage_mask(src.0)
                 .src_access_mask(src.1)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS)
+                .dst_stage_mask(GRAPHICS_SHADING | step_indirect().0)
                 .dst_access_mask(dst_acc),
         )
     }
@@ -111,6 +151,29 @@ impl SyncScopes {
 }
 
 impl VulkanBackend {
+    /// Every write recorded before it, ahead of the transfers that follow (the copies of `exact.rs`):
+    /// the destination is the transfer stage alone, not every stage (RGP vk435: barriers whose
+    /// destination is every stage write back and invalidate the L2 on this driver).
+    pub(crate) fn barrier_to_transfer(&self, cb: vk::CommandBuffer) {
+        let b = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+    }
+
+    /// The transfers recorded before it, ahead of the shaders and transfers that follow (the ops that
+    /// read the copies of `exact.rs`; they read them through descriptors as shader reads).
+    pub(crate) fn barrier_from_transfer(&self, cb: vk::CommandBuffer) {
+        let b = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(GRAPHICS_SHADING | vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::UNIFORM_READ | vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+        unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
+    }
+
     /// Stages and write accesses of an op class (the source scope of a later barrier).
     pub(crate) fn class_scope(class: &str) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
         match class {
@@ -178,7 +241,7 @@ impl VulkanBackend {
         }
         if self.narrow {
             let mut b = None;
-            match class {
+            match step_class(class) {
                 "op: dispatch" if !self.sync_stats.pending.to_cs.0.is_empty() => {
                     b = self.sync_stats.pending.step_to_cs(&mut self.since);
                 }
@@ -253,7 +316,8 @@ impl VulkanBackend {
             self.end_pass(cb);
             if self.narrow {
                 // Attachment to attachment (draws, clears): only the graphics/transfer stages.
-                let st = vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::ALL_TRANSFER;
+                // Draws and clears on attachments: their stages, not the indirect-argument read (`ALL_GRAPHICS`).
+                let st = crate::sync::GRAPHICS_SHADING | vk::PipelineStageFlags2::ALL_TRANSFER;
                 let b = [vk::MemoryBarrier2::default()
                     .src_stage_mask(st)
                     .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
@@ -287,7 +351,7 @@ impl VulkanBackend {
         self.close_clamps();
         self.sync_stats.epochs += 1;
         if self.narrow {
-            match class {
+            match step_class(class) {
                 "op: dispatch" => {
                     if let Some(b) = self.sync_stats.pending.step_to_cs(&mut self.since) {
                         self.emit_narrow_barrier(cb, b);
@@ -672,7 +736,9 @@ mod tests {
                 let b = pending.step_to_gfx(&mut since).expect("graphics step");
                 assert!(b.src_stage_mask.contains(first.0 & vk::PipelineStageFlags2::ALL_GRAPHICS));
                 assert!(b.src_access_mask.contains(first.1 & att));
-                assert!(b.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_GRAPHICS));
+                // Every graphics stage that reads or writes memory; the indirect-argument read is the
+                // clamp prologue's barrier's (`step_indirect`).
+                assert!(b.dst_stage_mask.contains(GRAPHICS_SHADING));
                 assert!(b.dst_access_mask.contains(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE));
             }
         }
@@ -683,11 +749,11 @@ mod tests {
         let mut since = (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE);
         let mut pending = SyncScopes::default();
 
-        // Draw writes color -> draw barrier narrows dst to ALL_GRAPHICS and defers CS visibility.
+        // Draw writes color -> draw barrier narrows dst to the graphics stages and defers CS visibility.
         let gfx_scope = VulkanBackend::class_scope("op: draw");
         since = or_scope(since, gfx_scope);
         let b1 = pending.step_to_gfx(&mut since).expect("draw barrier");
-        assert_eq!(b1.dst_stage_mask, vk::PipelineStageFlags2::ALL_GRAPHICS);
+        assert_eq!(b1.dst_stage_mask, GRAPHICS_SHADING | step_indirect().0);
         assert_eq!(pending.to_cs, gfx_scope);
         assert_eq!(pending.to_gfx.0, vk::PipelineStageFlags2::NONE);
         assert_eq!(since.0, vk::PipelineStageFlags2::NONE);

@@ -1,5 +1,43 @@
 # Vulkan backend: state (read first after a compaction)
 
+**2026-12-10 (night), `main`: where the frame time goes, measured against LarpCity on the same path.**
+* LarpCity 1.3.1-amd-rc.3 at the boat: 38 fps, ~4,000 draws a frame (as ours), 3.7 ms CPU a frame,
+  GPU 89-92 % busy at 2.5 GHz and ~200 W, VRAM 11.2 GB. XUMA (vk434/vk435): 16.4-16.5 fps, P95
+  125-128 ms, GPU 90-97 % busy at 2.2-2.6 GHz but 135-165 W, VRAM 14.8-15.1 GB (budget 14.2 GB).
+  The same compute programs take 3-7x LarpCity's GPU time (gpuprof vk426 vs `LARP_CARD_TIMES`)
+  while our instruction ratio is 1.6-2x: the gap is not the translator's code.
+* The slow fast-scene stretches before the boat (5-10 fps) coincide with VRAM reaching the card's
+  ceiling: GPU clock falls to 1.2-1.5 GHz, 75 % busy, ~90 W (Afterburner log of vk434).
+* Not the cause: GPU clock (same as LarpCity in game); title memory over PCIe for the hot compute
+  programs (`UMEM_CARD_COPY_MB=2048`, vk427: no change); barrier access masks (`MEMORY_*` vs exact
+  device accesses, vk436 + RGP: the driver writes back and invalidates the L2 the same, ~2,800 a
+  frame, on barriers whose destination includes indirect-argument reads or every stage; switch
+  reverted).
+* RGP at the boat (vk435): GPU idle 37 % of the frame (the frame waits on our recording), 2,771
+  barriers, 1,794 dispatches, 1,003 indirect dispatches, 2,885 indirect mesh draws, 832
+  buffer-to-image copies, 715 command buffers in 32 submissions.
+* Arena at the boat: 12.1 GB of blocks = 6.0 GB images (4.0 GPU-written, 2.0 copies) + 2.5 GB RT
+  heap blocks + 2.8 GB free inside blocks (2.2 GB in 17 copy blocks). `VKB_ARENA_COMPACT=1`
+  (residency.rs `compact_copies`, A/B, built next) empties the emptiest copy block when copy blocks
+  hold more free bytes than the reserve.
+* Fixed: presents went through a compute queue; overlays (RTSS, Steam, OBS) record graphics work
+  on the present's queue and faulted the GPU (8135245: present from a second graphics queue).
+* RGP, same scene and driver (LarpCity's capture works with the title-screen A press fixed):
+  LarpCity GPU idle 5 %, 6,723 events, 186 command buffers in 22 submissions, 0.20 barriers per
+  draw/dispatch, **L2 132 invalidations / 132 write-backs**; XUMA GPU idle 37 %, 11,681 events,
+  715 command buffers in 32 submissions, 0.35, **L2 2,803 / 2,881**. Its barriers wait for the
+  shader stages only (`VS PS CS`, K/L0/L1); ours are `FULL` or `PFP` (indirect-argument reads), for
+  which this driver writes back and invalidates the L2. Every indirect op of ours reads clamped
+  arguments the clamp prologue's own barrier orders, so the per-op steps (`step_to_cs`,
+  `step_to_gfx`) no longer carry the indirect read (`VKB_STEP_INDIRECT=1` restores it; vk441).
+* Output size: the title renders at 2/3 of a 3840x2160 output (2560x1440) and upscales with its
+  own FSR to 4K, which vkback shrinks to the 1440p window. The 4K output is the title's choice
+  for this console type: it follows neither its `settings.xml` resolution nor the reported display
+  mode (vk438-vk440). LarpCity changes it by writing into the title's memory (not ours to do). The
+  4K tail (upscale, final post, UI) is a few ms, not the gap.
+* The direct SPIR-V backend question (lead, 2026-12-10): parked. The measured gap is in the
+  backend (memory, caches, recording), not in the code format (shader-chain-study.md, lowering-poc.md).
+
 **2026-12-10, branch `xuma/xlaudit2`: translation after CARE (`xlaudit.md` section 11; built and
 tested offline, no run yet).**
 * `XUMA_LOWER` default 1013 (`XUMA_LOWER=245` is the translation before it, byte for byte):

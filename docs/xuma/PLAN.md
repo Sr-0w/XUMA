@@ -10,7 +10,21 @@
   * A structural gain is taken when it is found, whichever pass it belongs to.
   * Work that a planned redesign will replace soon is not polished first.
 
-## Order now (lead, 2026-12-09)
+## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
+
+The gap to LarpCity (38 fps at the boat) is in the backend, not the shader format:
+1. **VRAM footprint under the budget, with margin** (fast scenes collapse at the ceiling): copy-block
+   compaction (`VKB_ARENA_COMPACT`), per-class residency priority of arena blocks (targets and RT
+   above copies, larp City `residency.rs`), a card-memory target below the budget (larp City
+   `cardmem.rs`), the RT heap blocks' size.
+2. **The GPU waiting on the CPU** (RGP: 37 % idle): recording cost per frame, direct mode's
+   coherence (slot reuse before GPU completion) then direct mode as default.
+3. **L2 write-backs at barriers** (~2,800 a frame): compare with LarpCity's RGP on the same driver;
+   only if ours are a difference, reduce the barriers whose destination includes indirect
+   arguments or every stage.
+4. Then per-program GPU time against LarpCity again; the translator only for what remains.
+
+## Order (lead, 2026-12-09)
 
 Done since 2026-12-08:
 * the official baseline: RT on with the title's builder off, refits;

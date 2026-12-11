@@ -48,6 +48,9 @@ VKB_MARKS              ab     per-op GPU timestamps (cost 5-20 ms; off for GPU b
 VKB_MERGE_PASS         ab     merged render passes (replay: within noise)
 VKB_MSDEBUG            debug  mesh shader debug
 VKB_NARROW             ab     narrow barrier scopes (replay: within noise)
+VKB_ARENA_COMPACT      ab     1: blocks of texture copies on the card with more free bytes than the reserve are emptied (copies made again in the other blocks), one every 30 presents (vkback residency.rs compact_copies)
+VKB_STEP_INDIRECT      ab     1: the barriers at ops (step_to_cs, step_to_gfx) keep the indirect-argument read (DRAW_INDIRECT); off by default: indirect ops read clamped arguments the clamp prologue orders (vkback sync.rs step_indirect)
+VKB_BARRIER_SITES      debug  1: pipeline barriers counted by the code that recorded them and by destination, in the window line (vkback barsites.rs)
 VKB_NOP_TIMING         debug  vk-replay
 VKB_NO_PIPELINE_CACHE  debug
 VKB_NO_RTBUILD         ab     vk-replay only: drop the ray-tracing structure builder (recordings use the recording arena, where the builder does not work yet; remove when replays run the builder)
