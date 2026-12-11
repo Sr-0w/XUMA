@@ -63,6 +63,8 @@ impl Swizzle {
             1 | 2 => 8,
             5 | 6 | 21..=23 => 12,
             9 | 10 | 17 | 18 | 24..=27 => 16,
+            // Variable blocks (`VAR_Z_X`, `VAR_R_X`): 16 KiB per pipe.
+            28 | 31 => boxon_formats::xor::var_block_log2(SERIES_S),
             _ => return None,
         })
     }
@@ -180,9 +182,9 @@ pub struct Layout {
     /// Byte offsets inside a block of each element coordinate bit, per
     /// axis; empty for linear and unsupported modes.
     pattern: [Vec<u32>; 3],
-    /// The `SW_64KB_R_X` address equation where one exists
-    /// ([`boxon_formats::xor`]); then `pattern` is empty.
-    xor: Option<boxon_formats::xor::RenderXor>,
+    /// The pipe/bank XOR address equation of an XOR mode ([`boxon_formats::xor`]): 2D,
+    /// single-sampled; then `pattern` is empty.
+    xor: Option<&'static boxon_formats::xor::Equation>,
 }
 
 /// Whether XOR textures get addresses (`VKB_XOR_DETILE`, default on; `=0` = before tex-xor: every
@@ -515,14 +517,13 @@ impl Layout {
         } else {
             Default::default()
         };
-        // The one XOR mode with a known equation, in the fork's scope (boxon_formats::xor): one
-        // 2D layer, one mip, one sample, uncompressed. The equation's own size must be this
-        // layout's, or the two disagree on the block shape (rule 3: refuse, not guess).
-        let size = slice_size * u64::from(slices);
-        let xor = (d.swizzle == Swizzle::SW_64KB_R_X && d.dimension == Dimension::Tex2d && d.depth == 1 && d.mips == 1 && d.samples == 1 && d.block == 1 && xor_detile())
-            .then(|| boxon_formats::xor::RenderXor::new(SERIES_S, d.element_bytes, d.width, d.height))
+        // The XOR modes' equations (boxon_formats::xor): 2D, single-sampled, every mip, array
+        // slice and element size. The equation's block must be this layout's (rule 3: refuse,
+        // not guess).
+        let xor = (d.swizzle.xor() && d.dimension == Dimension::Tex2d && d.samples == 1 && xor_detile())
+            .then(|| boxon_formats::xor::Equation::get(SERIES_S, d.swizzle.0, d.element_bytes))
             .flatten()
-            .filter(|x| x.size() == size && [x.block[0], x.block[1]] == [block[0], block[1]] && mips.first().is_some_and(|m| m.pitch == x.pitch && m.offset == 0));
+            .filter(|e| e.block_log2 == block_log2);
         Layout {
             desc: d,
             block,
@@ -540,12 +541,10 @@ impl Layout {
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
     /// linear and the modes without pipe or bank XOR, single-sampled, and
-    /// `SW_64KB_R_X` in [`boxon_formats::xor`]'s scope.
+    /// the 2D XOR modes of [`boxon_formats::xor`] (every mip and slice).
     ///
-    /// shortcut: no addressing for the other XOR modes (`_T`, `S_X`, `D_X`,
-    /// `Z_X`), R_X mip chains and MSAA; they need more of addrlib's pipe and
-    /// bank equations. Titles use them for render targets and depth, which
-    /// the host renders (tex-xor census, learnings/xor-swizzle.md).
+    /// shortcut: no addressing for MSAA and 3D XOR layouts (addrlib's 3D
+    /// equations differ); titles use them for render targets the host renders.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.xor.is_some()
     }
@@ -611,16 +610,27 @@ impl Layout {
                 Error::Invalid
             });
         }
-        if let Some(e) = &self.xor {
-            return Ok(e.offset(x, y));
-        }
         let (slice, z) = self.split(z);
         let base = u64::from(slice) * self.slice_size + m.offset;
+        if let Some(e) = self.xor {
+            return Ok(base + self.xor_offset(e, m, slice, x, y));
+        }
         if self.desc.swizzle == Swizzle::LINEAR {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
         Ok(base + self.row(m, y, z) + self.column(m, x))
+    }
+
+    /// The offset of element (`x`, `y`) of mip `m` of array slice `slice` from the mip's base in an
+    /// XOR layout: its block in the mip, then what the equation gives for its coordinates shifted
+    /// by the mip's tail position and its slice (addrlib `ComputeSurfaceAddrFromCoordMacroTiled`).
+    #[inline]
+    fn xor_offset(&self, e: &boxon_formats::xor::Equation, m: &Mip, slice: u32, x: u32, y: u32) -> u64 {
+        let [bw, bh, _] = self.block;
+        let block = u64::from(y / bh) * u64::from(m.pitch / bw) + u64::from(x / bw);
+        let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        (block << e.block_log2) + u64::from(e.inside(x + tx, y + ty, slice))
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -814,11 +824,18 @@ impl Layout {
         mut copy: impl FnMut(usize, usize, usize),
     ) -> Result<(), Error> {
         let plan = self.plan::<DETILE>(tiled_len, mip, slice, linear_len, row_pitch, depth_pitch)?;
-        if let Some(e) = &self.xor {
-            // One layer, one mip, one depth slice (the equation's scope): 16-byte runs per row.
+        if let Some(e) = self.xor {
+            // Runs of `1 << run_log2` elements are contiguous in every equation (a test checks
+            // it); a row's last may be shorter. 2D only: one depth slice.
             let (m, n) = (plan.m, plan.n);
+            let base = u64::from(plan.first) * self.slice_size + m.offset;
+            let step = 1u32 << e.run_log2;
             for y in 0..m.height {
-                e.runs(y, m.width, |at, x, count| copy(at as usize, y as usize * row_pitch + x as usize * n, count as usize * n));
+                for x in (0..m.width).step_by(step as usize) {
+                    let count = step.min(m.width - x) as usize;
+                    let at = base + self.xor_offset(e, m, plan.first, x, y);
+                    copy(at as usize, y as usize * row_pitch + x as usize * n, count * n);
+                }
             }
             return Ok(());
         }
@@ -990,3 +1007,65 @@ impl Texture {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// XOR layouts of 2D textures with full mip chains and six array slices on the Series X:
+    /// total sizes and element offsets (mip, x, y, slice) as the console's layout computes them
+    /// (reference values), across the 4 KiB and 64 KiB `_X` modes and the variable-block
+    /// `VAR_R_X` (512 KiB blocks), with 1-, 4- and 16-byte elements and block compression.
+    #[test]
+    fn xor_layouts_match_the_console_with_mips_and_slices() {
+        #[rustfmt::skip]
+        let cases: &[(u32, u32, u32, u32, u32, u32, u32, u64, &[(u32, u32, u32, u32, u64)])] = &[
+            (31, 1, 1, 1000, 600, 10, 6, 9437184, &[(4, 2, 19, 0, 66098), (2, 185, 99, 0, 292665), (5, 15, 9, 0, 16799), (8, 2, 1, 0, 1042)]),
+            (25, 1, 1, 1000, 600, 10, 6, 7077888, &[(1, 0, 299, 0, 263856), (1, 261, 259, 0, 328501), (6, 3, 6, 5, 5899363), (1, 250, 150, 5, 6087530)]),
+            (27, 1, 1, 1000, 600, 10, 6, 7077888, &[(4, 47, 5, 5, 5931871), (7, 1, 2, 0, 2081), (1, 34, 277, 0, 269138), (6, 5, 3, 0, 10293)]),
+            (22, 1, 1, 1000, 600, 10, 6, 5357568, &[(2, 81, 33, 5, 4494865), (0, 325, 462, 5, 5184173), (1, 0, 0, 5, 4539392), (5, 0, 17, 5, 4467984)]),
+            (21, 1, 1, 1000, 600, 10, 6, 5357568, &[(5, 10, 9, 0, 2202), (1, 52, 47, 0, 77556), (3, 0, 3, 0, 8240), (1, 0, 299, 5, 4669616)]),
+            (24, 1, 1, 1000, 600, 10, 6, 7471104, &[(6, 11, 1, 5, 6230087), (5, 29, 0, 0, 33617), (1, 305, 141, 0, 265123), (7, 6, 3, 0, 14366)]),
+            (26, 1, 1, 1000, 600, 10, 6, 7077888, &[(1, 303, 219, 5, 6112479), (3, 62, 37, 0, 35446), (7, 1, 0, 5, 5905409), (7, 5, 3, 5, 5905437)]),
+            (31, 16, 4, 1920, 1080, 11, 6, 28311552, &[(5, 5, 5, 5, 23621168), (10, 0, 0, 5, 23644672), (7, 0, 0, 0, 768), (10, 0, 0, 0, 49152)]),
+            (31, 4, 1, 33, 4097, 13, 6, 116391936, &[(11, 0, 0, 0, 2048), (12, 0, 0, 0, 768), (4, 0, 0, 5, 97520128)]),
+            (25, 8, 4, 1920, 1080, 11, 6, 11403264, &[(2, 74, 46, 5, 9625440), (9, 0, 0, 5, 9507072), (6, 4, 2, 0, 4256), (6, 7, 0, 0, 4296)]),
+            (27, 16, 1, 4096, 4096, 13, 6, 2147745792, &[(4, 154, 57, 5, 1790352992), (2, 399, 556, 5, 1804267344), (10, 1, 2, 5, 1789790608), (7, 0, 31, 5, 1789837728)]),
+        ];
+        for &(mode, bytes, block, width, height, mips, slices, size, offsets) in cases {
+            let desc = Desc { dimension: Dimension::Tex2d, width, height, depth: slices, mips, element_bytes: bytes, block, samples: 1, swizzle: Swizzle(mode) };
+            let l = Layout::new(&desc).unwrap();
+            assert!(l.addressable(), "mode {mode}");
+            assert_eq!(l.size, size, "mode {mode} {bytes} B {width}x{height}");
+            for &(mip, x, y, z, want) in offsets {
+                assert_eq!(l.offset(mip, x, y, z).unwrap(), want, "mode {mode} {bytes} B {width}x{height} mip {mip} ({x}, {y}, {z})");
+            }
+        }
+    }
+
+    /// Detiling an XOR chain through runs reads each element where [`Layout::offset`] says, for
+    /// every mip and slice (the 16-byte runs agree with the per-element equation).
+    #[test]
+    fn xor_runs_agree_with_offsets() {
+        for (mode, bytes, block) in [(31, 4, 1), (25, 16, 4), (27, 1, 1), (21, 8, 1), (22, 1, 1), (24, 2, 1), (24, 4, 1), (26, 1, 1), (18, 1, 1), (28, 1, 1)] {
+            let desc = Desc { dimension: Dimension::Tex2d, width: 300, height: 77, depth: 3, mips: 9, element_bytes: bytes, block, samples: 1, swizzle: Swizzle(mode) };
+            let l = Layout::new(&desc).unwrap();
+            let tiled: Vec<u8> = (0..l.size).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+            for mip in 0..l.mips.len() as u32 {
+                for slice in 0..3 {
+                    let m = &l.mips[mip as usize];
+                    let pitch = m.width as usize * bytes as usize;
+                    let mut out = vec![0u8; pitch * m.height as usize];
+                    l.detile(&tiled, mip, slice, &mut out, pitch, 0).unwrap();
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = l.offset(mip, x, y, slice).unwrap() as usize;
+                            let lin = y as usize * pitch + x as usize * bytes as usize;
+                            assert_eq!(out[lin..][..bytes as usize], tiled[at..][..bytes as usize], "mode {mode} mip {mip} slice {slice} ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

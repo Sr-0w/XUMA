@@ -579,8 +579,8 @@ mod tests {
     }
 
     /// `SW_64KB_R_X` (layout 0x11b): a texture the GPU does not write fills from title memory
-    /// through the XOR equation, on the CPU and as GPU runs alike; a render target stays the host's;
-    /// a mip chain (no equation) is named, not filled.
+    /// through the XOR equation, on the CPU and as GPU runs alike; a colour render target too, a
+    /// depth target stays the host's; mip chains and arrays fill as well.
     #[test]
     fn render_xor_textures_fill_from_title_memory_unless_depth() {
         let desc = ResourceDesc { dimension: 3, alignment: 0, width: 513, height: 357, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0x100 | 27, flags: 0 };
@@ -604,8 +604,11 @@ mod tests {
         assert!(matches!(rt.source, Source::TitleMemory { .. }), "{:?}", rt.source);
         let ds = TextureInfo::build(TexKey::Object(1), ResourceDesc { flags: 2, ..desc }, Some(0x10000), None, 0).unwrap();
         assert!(matches!(ds.source, Source::None(w) if w.starts_with("depth")));
-        let chain = TextureInfo::build(TexKey::Object(1), ResourceDesc { mips: 2, ..desc }, Some(0x10000), None, 0).unwrap();
-        assert!(matches!(chain.source, Source::None(w) if w.starts_with("XOR swizzle mode without")));
+        // A mip chain and an array fill too: the equation covers every mip and slice.
+        for d in [ResourceDesc { mips: 2, ..desc }, ResourceDesc { depth_or_array: 6, ..desc }] {
+            let t = TextureInfo::build(TexKey::Object(1), d, Some(0x10000), None, 0).unwrap();
+            assert!(matches!(t.source, Source::TitleMemory { .. }), "{:?}", t.source);
+        }
     }
 
     /// The row-factored runs expand to exactly the flat runs, in order, for swizzled 2D chains,

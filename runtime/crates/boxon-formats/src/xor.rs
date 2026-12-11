@@ -1,89 +1,91 @@
-//! Addresses inside the pipe/bank XOR swizzle mode `SW_64KB_R_X` (addrlib
-//! `GFX10_SW_64K_R_X_1xaa_RBPLUS`, no extra base pipe XOR) on the Xbox Series
-//! GPUs: per coordinate bit, the in-block byte offset that bit toggles.
+//! Addresses in the pipe/bank XOR swizzle modes (`_X`, `_T`, and the variable-block `VAR_*_X`) of
+//! the Xbox Series GPUs: per coordinate bit, the in-block byte offset that bit toggles.
 //!
-//! Tables derived from AMD addrlib (`Addr2ComputeSurfaceAddrFromCoord`, GFX10.3,
-//! PAL c5e8000) for the target GPU pipe configurations: 32 pipes / 8 packers on
-//! Series X, 8 / 4 on Series S. The test below checks FNV-1a hashes of every
-//! address addrlib emits for 256x256 and 513x357 surfaces.
+//! The tables (`xor_bases.rs`) come from AMD addrlib (`Addr2ComputeSurfaceAddrFromCoord`, GFX10.3,
+//! PAL c5e8000, chip revision 0x28) for the consoles' pipe configurations: `GB_ADDR_CONFIG` 0x305
+//! on the Series X (32 pipes, 8 packers, 256-byte interleave), 0x203 on the Series S. Each table
+//! was checked against addrlib on 20000 random coordinates, slices included. Scope: 2D, one
+//! sample, every mip and array slice (the slice index is an input of the equation), elements of
+//! one to sixteen bytes (block-compressed formats by their block size). A variable block is 16 KiB
+//! per pipe: 512 KiB on the Series X, 128 KiB on the Series S.
 //!
-//! Scope: 2D, one mip, one sample, one layer, uncompressed one-, two-, four-,
-//! eight- or sixteen-byte elements. Other XOR modes (`_T`, `S_X`, `D_X`,
-//! `Z_X`), mip chains and MSAA have no table here: [`RenderXor::new`] returns
-//! `None` for them.
-//!
-//! The one- and sixteen-byte tables (2026-12-11) come from the same addrlib
-//! (PAL c5e8000, gfx10 only, chip revision 0x28, `GB_ADDR_CONFIG` 0x305 for
-//! Series X: 32 pipes, 8 packers, 256-byte interleave; 0x203 for Series S),
-//! which reproduces every reference hash of the two-, four- and eight-byte
-//! tables exactly; the harness reads the offset each coordinate bit toggles.
-//!
-//! The coordinate bits above the 64 KiB block (x/y bits 7-8 for four-byte
-//! elements) also toggle in-block bits: that is the pipe XOR. The tables
-//! therefore index by `x mod 2^len`, not by the in-block coordinate.
+//! The coordinate bits above the block also toggle in-block bits: that is the pipe XOR. The tables
+//! therefore index by the coordinate's low bits, not by the in-block coordinate.
 
-/// One block's size in bytes (64 KiB).
+#[path = "xor_bases.rs"]
+mod bases;
+
+/// One 64 KiB block's size in bytes (`SW_64KB_R_X`).
 pub const BLOCK_BYTES: u64 = 1 << 16;
 
-/// The in-block byte offset each x and y coordinate bit toggles, per console
-/// and element size. `None` without a table.
-fn basis(series_s: bool, element_bytes: u32) -> Option<(&'static [u16], &'static [u16])> {
-    Some(match (series_s, element_bytes) {
-        (false, 1) => (
-            &[1, 2, 4, 8, 0x200, 0x800, 0x1400, 0x4100, 0x9000],
-            &[0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2800, 0x8100, 0x1000],
-        ),
-        (false, 16) => (
-            &[0x10, 0x40, 0x2000, 0x1000, 0x200, 0x800, 0x8400, 0x100, 0x1000],
-            &[0x20, 0x80, 0x4000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
-        ),
-        (true, 1) => (
-            &[1, 2, 4, 8, 0x200, 0xc00, 0x1100, 0x4000, 0x8000, 0x2000],
-            &[0x10, 0x20, 0x40, 0x80, 0x300, 0x400, 0x2100, 0x8000, 0x4000],
-        ),
-        (true, 16) => (
-            &[0x10, 0x40, 0x800, 0x2000, 0x200, 0x8400, 0x4100],
-            &[0x20, 0x80, 0x1000, 0x4000, 0x300, 0x400, 0x8100, 0x2000],
-        ),
-        (false, 2) => (
-            &[2, 4, 8, 0x80, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
-            &[0x10, 0x20, 0x40, 0x2000, 0x300, 0x400, 0x4800, 0x8100, 0x1000],
-        ),
-        (false, 4) => (
-            &[4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
-            &[0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000],
-        ),
-        (false, 8) => (
-            &[8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
-            &[0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
-        ),
-        (true, 2) => (
-            &[2, 4, 8, 0x80, 0x200, 0x1400, 0x2100, 0x8000, 0x4000],
-            &[0x10, 0x20, 0x40, 0x800, 0x300, 0x400, 0x4100, 0x8000, 0x2000],
-        ),
-        (true, 4) => (
-            &[4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000],
-            &[0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000],
-        ),
-        (true, 8) => (
-            &[8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000],
-            &[0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000],
-        ),
-        _ => return None,
-    })
+/// log2 of the block of a variable-block mode (`VAR_*_X`): 16 KiB per pipe.
+pub fn var_block_log2(series_s: bool) -> u32 {
+    if series_s { 17 } else { 19 }
 }
 
 /// Every combination of the basis offsets: entry `i` is the XOR of the
 /// offsets of `i`'s set bits.
-fn contributions(basis: &[u16]) -> Vec<u32> {
+fn contributions(basis: &[u32]) -> Vec<u32> {
     let mut offsets = vec![0; 1 << basis.len()];
     for (bit, &value) in basis.iter().enumerate() {
         let n = 1 << bit;
         for i in 0..n {
-            offsets[n + i] = offsets[i] ^ u32::from(value);
+            offsets[n + i] = offsets[i] ^ value;
         }
     }
     offsets
+}
+
+/// log2 of the elements of a row that stay contiguous (see [`Equation::run_log2`]), at most
+/// 16 bytes' worth.
+fn run_log2(bytes: u32, x: &[u32], y: &[u32], z: &[u32]) -> u32 {
+    let mut k = 0;
+    while (bytes << k) < 16 && x.get(k as usize) == Some(&(bytes << k)) {
+        k += 1;
+    }
+    let run = bytes << k;
+    debug_assert!(x[k as usize..].iter().chain(y).chain(z).all(|v| v % run == 0));
+    k
+}
+
+/// The in-block address equation of one XOR swizzle mode and element size on one console.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Equation {
+    /// log2 of the block size in bytes.
+    pub block_log2: u32,
+    /// log2 of the elements of a row that always lie next to each other in memory (at most
+    /// 16 bytes): the low x bits whose offsets are the element's own, below every other bit's
+    /// (display modes of 1-byte elements and depth modes interleave x and y sooner).
+    pub run_log2: u32,
+    ox: Vec<u32>,
+    oy: Vec<u32>,
+    oz: Vec<u32>,
+}
+
+impl Equation {
+    /// The equation of 2D `swizzle` (a hardware mode number) with `element_bytes` elements;
+    /// `None` where addrlib has none (non-XOR modes, `SW_4KB_R_X`, the 3D-only `_T` modes).
+    pub fn get(series_s: bool, swizzle: u32, element_bytes: u32) -> Option<&'static Equation> {
+        use std::sync::OnceLock;
+        static ALL: OnceLock<Vec<((bool, u32, u32), Equation)>> = OnceLock::new();
+        let all = ALL.get_or_init(|| {
+            bases::BASES
+                .iter()
+                .map(|&(s, mode, bytes, log2, x, y, z)| {
+                    let run_log2 = run_log2(bytes, x, y, z);
+                    ((s, mode, bytes), Equation { block_log2: log2, run_log2, ox: contributions(x), oy: contributions(y), oz: contributions(z) })
+                })
+                .collect()
+        });
+        all.iter().find(|(k, _)| *k == (series_s, swizzle, element_bytes)).map(|(_, e)| e)
+    }
+
+    /// The in-block byte offset of element (`x`, `y`) of array slice `slice`, for coordinates in
+    /// the mip's frame shifted by its tail position.
+    #[inline]
+    pub fn inside(&self, x: u32, y: u32, slice: u32) -> u32 {
+        self.ox[x as usize & (self.ox.len() - 1)] ^ self.oy[y as usize & (self.oy.len() - 1)] ^ self.oz[slice as usize & (self.oz.len() - 1)]
+    }
 }
 
 /// The address equation of one `SW_64KB_R_X` surface.
@@ -96,15 +98,14 @@ pub struct RenderXor {
     pub pitch: u32,
     /// Rows, padded to the block height.
     pub rows: u32,
-    ox: Vec<u32>,
-    oy: Vec<u32>,
+    eq: &'static Equation,
 }
 
 impl RenderXor {
     /// The equation for a `width` x `height` surface of `element_bytes`
     /// elements; `None` for an element size without a table.
     pub fn new(series_s: bool, element_bytes: u32, width: u32, height: u32) -> Option<RenderXor> {
-        let (x, y) = basis(series_s, element_bytes)?;
+        let eq = Equation::get(series_s, 27, element_bytes)?;
         // 64 KiB of elements, the extra bit going to the width (addrlib's
         // block shape for 2D): 4 bytes -> 128x128, 2 -> 256x128, 8 -> 128x64.
         let log2 = 16 - element_bytes.trailing_zeros();
@@ -114,8 +115,7 @@ impl RenderXor {
             block,
             pitch: width.max(1).next_multiple_of(block[0]),
             rows: height.max(1).next_multiple_of(block[1]),
-            ox: contributions(x),
-            oy: contributions(y),
+            eq,
         })
     }
 
@@ -128,7 +128,7 @@ impl RenderXor {
     pub fn offset(&self, x: u32, y: u32) -> u64 {
         let [w, h] = self.block;
         let block = u64::from(y / h) * u64::from(self.pitch / w) + u64::from(x / w);
-        block * BLOCK_BYTES + u64::from(self.ox[x as usize & (self.ox.len() - 1)] ^ self.oy[y as usize & (self.oy.len() - 1)])
+        block * BLOCK_BYTES + u64::from(self.eq.inside(x, y, 0))
     }
 
     /// Calls `run(tiled_offset, x)` for each run of elements of row `y` that
@@ -257,6 +257,29 @@ mod tests {
     fn no_table_for_other_element_sizes() {
         for n in [3, 12, 32] {
             assert!(RenderXor::new(false, n, 64, 64).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod equation_tests {
+    use super::*;
+
+    /// Every equation's run (its low x bits) is contiguous: every other bit's offset is a whole
+    /// number of runs, and offsets stay inside the block. The 4 and 64 KiB render modes keep
+    /// 16-byte runs.
+    #[test]
+    fn runs_are_contiguous() {
+        for &(s, mode, bytes, log2, x, y, z) in bases::BASES {
+            let k = run_log2(bytes, x, y, z);
+            let run = bytes << k;
+            for &v in x[k as usize..].iter().chain(y).chain(z) {
+                assert_eq!(v % run, 0, "{s} {mode} {bytes}");
+                assert!(v < 1 << log2);
+            }
+            if matches!(mode, 21 | 25 | 27 | 31) {
+                assert_eq!(run, 16, "{s} {mode} {bytes}");
+            }
         }
     }
 }
