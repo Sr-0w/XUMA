@@ -177,6 +177,9 @@ pub struct ListBuilder {
     last_push_len: u8,
     last_push_layout: vk::PipelineLayout,
     gfx: Gfx,
+    /// The timestamps the list writes: (address, kind 1 GPU / 2 system, count, stride). The CPU
+    /// writes the clock there again once the list has run (as the D3D12 path does).
+    pub stamps: Vec<(u64, u8, u32, u64)>,
     pub stats: ListStats,
 }
 
@@ -252,6 +255,7 @@ impl Default for ListBuilder {
             last_push_len: 0,
             last_push_layout: vk::PipelineLayout::null(),
             gfx: Gfx::default(),
+            stamps: Vec::new(),
             stats: ListStats::default(),
         }
     }
@@ -280,6 +284,7 @@ impl ListBuilder {
         self.last_push_len = 0;
         self.last_push_layout = vk::PipelineLayout::null();
         self.gfx = Gfx::default();
+        self.stamps.clear();
         self.stats = ListStats::default();
     }
 
@@ -448,8 +453,24 @@ impl ListBuilder {
             }
             Call::Write64 { address, value, b, .. } => {
                 self.end_pass();
-                if *b == 0 { self.label(*address, &value.to_le_bytes(), cat) } else { self.stats.label_stamps_pending += 1 }
+                // Flag 1: the GPU timestamp, 2: the system's; written now, and by the CPU again once
+                // the list has run (`stamps`).
+                let v = match *b {
+                    1 => crate::clock::gpu(),
+                    2 => crate::clock::system(),
+                    _ => *value,
+                };
+                self.label(*address, &v.to_le_bytes(), cat);
+                if *b == 1 || *b == 2 {
+                    self.stamps.push((*address, *b as u8, 1, 8));
+                }
             }
+            Call::ResolveQueries { kind, count, buffer, offset, .. } => {
+                self.end_pass();
+                self.resolve_queries(*kind, *count, *buffer, *offset, cat);
+            }
+            // The queries' results are made at their resolve (`resolve_queries`).
+            Call::QueryMark { .. } => {}
             // Ordered by the stream on one queue for now: counted (the GPU-side wait comes with the
             // queues' step).
             Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.stats.value_waits += 1,
@@ -715,6 +736,42 @@ impl ListBuilder {
         }
         self.tape.copy_image(si.image, di.image, &regions[..mips as usize]);
         self.stats.copies += 1;
+    }
+
+    /// `ResolveQueryData` as the D3D12 reference path makes it: plausible results, not measured
+    /// ones (occlusion: a million samples passed; binary occlusion: visible; timestamps: the GPU
+    /// clock, written again at completion; pipeline statistics: zero), written on the GPU in list
+    /// order.
+    fn resolve_queries(&mut self, kind: u32, count: u32, buffer: u64, offset: u64, cat: &dyn Catalog) {
+        let (first, bytes) = match kind {
+            0 => (1u64 << 20, 8u64),
+            1 => (1, 8),
+            2 => (crate::clock::gpu(), 8),
+            3 => (0, 88),
+            _ => (0, 16),
+        };
+        let total = u64::from(count) * bytes;
+        let Some(b) = cat.buffer(buffer).filter(|b| count > 0 && offset + total <= b.size) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        let Some((buf, off)) = cat.locate(b.address + offset, total) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        let mut data = vec![0u8; total as usize];
+        for i in 0..count as usize {
+            data[i * bytes as usize..i * bytes as usize + 8].copy_from_slice(&first.to_le_bytes());
+        }
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_WRITE }], &[]);
+        self.tape.update_bytes(buf, off, &data);
+        self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        if kind == 2 {
+            self.stamps.push((b.address + offset, 1, count, bytes));
+        }
+        self.stats.labels += 1;
     }
 
     /// A title label: `bytes` written at title `address` once the work before it is done (the

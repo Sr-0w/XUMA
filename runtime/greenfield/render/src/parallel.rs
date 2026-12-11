@@ -60,6 +60,8 @@ pub struct Built {
     pub cb: vk::CommandBuffer,
     pub stats: crate::front::ListStats,
     pub undecoded: u64,
+    /// The list's timestamps (`ListBuilder::stamps`).
+    pub stamps: Vec<(u64, u8, u32, u64)>,
 }
 
 /// One round: the lists of an Execute.
@@ -129,6 +131,7 @@ impl Job for ListJob {
             }
         }
         let stats = w.builder.stats;
+        let stamps = std::mem::take(&mut w.builder.stamps);
         let tape = w.builder.finish();
         // SAFETY: a command buffer of this worker's pool, recorded on this thread from a tape whose
         // handles stay alive until it completes.
@@ -146,6 +149,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded }
+        Built { tape, cb, stats, undecoded, stamps }
     }
 }

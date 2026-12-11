@@ -41,6 +41,9 @@ const INLINE_VIEWS: u32 = 1 << 16;
 
 /// Called with (timeline value, title fence, fence value) for each Signal.
 pub type OnSignal = Box<dyn FnMut(u64, u64, u64) + Send>;
+/// Called with a submission's timeline value and the timestamps its lists wrote (address, kind,
+/// count, stride), before `OnSubmit` for it.
+pub type OnStamps = Box<dyn FnMut(u64, Vec<(u64, u8, u32, u64)>) + Send>;
 /// Called with each submission's timeline value.
 pub type OnSubmit = Box<dyn FnMut(u64) + Send>;
 /// Called with a page-mapping copy's event sequence number when the render queue reaches it, every
@@ -110,6 +113,10 @@ pub struct Renderer {
     /// The zero buffer root views never set read (its address is `t.zero`), kept alive here.
     _zero: crate::gpu::Buffer,
     presenter: crate::present::Presenter,
+    /// View-table entries waiting for the resource they name, by resource.
+    waiting_for: FxMap<u64, Vec<u32>>,
+    /// The first pipeline build error (the report).
+    first_pipeline_error: Option<String>,
     /// The `rect-gs` tool's build (its rectangle stages in the translations database are keyed by it).
     rect_tool: Option<String>,
     /// Diagnostics (`XUMA_RENDER_PROBE=1`): pixels of the presented image read back every 60 presents.
@@ -146,6 +153,9 @@ pub struct Renderer {
     pub on_signal: Option<OnSignal>,
     pub on_submit: Option<OnSubmit>,
     pub on_remap: Option<OnRemap>,
+    pub on_stamps: Option<OnStamps>,
+    /// The timestamps of the lists being submitted.
+    stamps: Vec<(u64, u8, u32, u64)>,
 }
 
 impl Renderer {
@@ -222,6 +232,8 @@ impl Renderer {
             probe: std::env::var_os("XUMA_RENDER_PROBE").filter(|v| v == "1").and_then(|_| g_ref.buffer(umem::budget::Account::Staging, 4096, vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Upload).ok()),
             probe_line: None,
             rect_tool: None,
+            waiting_for: FxMap::default(),
+            first_pipeline_error: None,
             _zero: zero,
             queue,
             pool,
@@ -245,6 +257,8 @@ impl Renderer {
             on_signal: None,
             on_submit: None,
             on_remap: None,
+            on_stamps: None,
+            stamps: Vec::new(),
         })
     }
 
@@ -333,10 +347,12 @@ impl Renderer {
 
     fn resource(&mut self, id: u64, d: frame::d3d::ResourceDesc, address: Option<u64>) {
         self.resource_inner(id, d, address);
-        // Views made before their resource: made now.
-        if self.views.pending_entries().next().is_some() {
+        // Views made before their resource: made now (only those naming it).
+        if let Some(entries) = self.waiting_for.remove(&id) {
             let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
-            self.views.retry_pending(&self.table, &mut w);
+            for i in entries {
+                self.views.retry(i, &self.table, &mut w);
+            }
         }
     }
 
@@ -468,6 +484,12 @@ impl Renderer {
                         if g == generation {
                             let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
                             self.views.entry_changed(i, generation, &view, &mut w);
+                            // Waiting for its resource: retried when that resource is made.
+                            if self.views.is_pending(i) {
+                                if let View::Shader { resource, .. } | View::Unordered { resource, .. } = view {
+                                    self.waiting_for.entry(resource).or_default().push(i);
+                                }
+                            }
                         }
                     }
                 }
@@ -579,13 +601,16 @@ impl Renderer {
 
     /// The pipelines the compile threads made since the last Execute.
     fn take_made(&mut self) {
-        let (entries, counts) = (&mut self.t.entries, &mut self.counts);
+        let (entries, counts, first) = (&mut self.t.entries, &mut self.counts, &mut self.first_pipeline_error);
         self.compiler.ready(|id, r| match r {
             Ok(p) => {
                 entries.insert(id, p);
                 counts.pipelines_made += 1;
             }
-            Err(_) => counts.pipelines_failed += 1,
+            Err(e) => {
+                counts.pipelines_failed += 1;
+                first.get_or_insert_with(|| format!("pipeline {id:#x}: {e}"));
+            }
         });
     }
 
@@ -716,6 +741,7 @@ impl Renderer {
             self.counts.lists += 1;
             self.counts.calls_undecoded += b.undecoded;
             self.list_stats.add(&b.stats);
+            self.stamps.extend_from_slice(&b.stamps);
             if b.cb != vk::CommandBuffer::null() {
                 cbs.push(b.cb);
             }
@@ -752,6 +778,12 @@ impl Renderer {
             if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
                 self.serial = value;
                 self.counts.submits += 1;
+                if !self.stamps.is_empty() {
+                    let stamps = std::mem::take(&mut self.stamps);
+                    if let Some(f) = self.on_stamps.as_mut() {
+                        f(value, stamps);
+                    }
+                }
                 self.in_flight.push_back((value, cb));
                 if let Some(f) = self.on_submit.as_mut() {
                     f(value);
@@ -871,9 +903,10 @@ impl Renderer {
         top.sort_by_key(|x| std::cmp::Reverse(x.1));
         let top: Vec<String> = top.iter().take(8).map(|(e, n)| format!("{:?} {n}", Entry::from_u16(*e).map_or_else(|| format!("#{e}"), |x| format!("{x:?}")))).collect();
         format!(
-            "{} | pending calls: {}{}",
+            "{} | pending calls: {} | first pipeline error: {}{}",
             self.report_counts(),
             top.join(", "),
+            self.first_pipeline_error.as_deref().unwrap_or("none"),
             self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
         )
     }

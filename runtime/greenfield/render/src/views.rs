@@ -167,6 +167,21 @@ impl ViewCache {
         self.pending.iter().copied()
     }
 
+    /// Whether entry `i` waits for its resource.
+    pub fn is_pending(&self, i: u32) -> bool {
+        self.pending.contains(&i)
+    }
+
+    /// Makes entry `i` again if it is still pending and `table` still has its generation.
+    pub fn retry(&mut self, i: u32, table: &frame::views::ViewTable, w: &mut impl DescriptorWriter) {
+        let Some(at) = self.pending.iter().position(|&p| p == i) else { return };
+        self.pending.swap_remove(at);
+        if let Some((view, generation)) = table.entries.get(i as usize) {
+            let (view, generation) = (view.clone(), *generation);
+            self.entry_changed(i, generation, &view, w);
+        }
+    }
+
     /// Makes again the entries left pending whose generation `table` still has.
     pub fn retry_pending(&mut self, table: &frame::views::ViewTable, w: &mut impl DescriptorWriter) {
         let pending = std::mem::take(&mut self.pending);

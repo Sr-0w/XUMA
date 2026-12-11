@@ -22,6 +22,7 @@
 
 pub mod arena;
 pub mod barrier;
+pub mod clock;
 pub mod compile;
 pub mod desc;
 pub mod entries;

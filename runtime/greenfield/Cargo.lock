@@ -474,6 +474,7 @@ dependencies = [
  "umem",
  "vkback",
  "windows-sys",
+ "xuma-render",
 ]
 
 [[package]]

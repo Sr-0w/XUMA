@@ -568,6 +568,9 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         }
     };
     r.set_translate_dir(&translate_dir);
+    r.on_stamps = Some(Box::new(|serial, stamps| {
+        fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).stamps.extend(stamps.into_iter().map(|s| (serial, s)));
+    }));
     r.on_submit = Some(Box::new(|serial| {
         fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).submits.push_back((serial, std::time::Instant::now()));
         fence_state().1.notify_all();

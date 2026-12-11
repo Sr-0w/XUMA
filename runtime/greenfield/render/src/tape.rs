@@ -113,6 +113,8 @@ pub enum Op {
     /// Image to image regions (a span of `image_copies`), both in `GENERAL`.
     CopyImage { src: vk::Image, dst: vk::Image, regions: Span },
     Fill { buffer: vk::Buffer, offset: u64, size: u64, value: u32 },
+    /// Bytes (a span of `bytes`) the GPU writes into a buffer at its place (query results).
+    UpdateBytes { buffer: vk::Buffer, offset: u64, bytes: Span },
     /// A small write of the GPU into a buffer (a title label: 4 or 8 bytes).
     Update { buffer: vk::Buffer, offset: u64, data: [u8; 8], len: u8 },
 }
@@ -218,6 +220,12 @@ impl Tape {
     pub fn copy_to_image(&mut self, src: vk::Buffer, dst: vk::Image, regions: &[vk::BufferImageCopy]) {
         let regions = push_span(&mut self.image_regions, regions);
         self.ops.push(Op::CopyToImage { src, dst, regions });
+    }
+
+    /// Bytes the GPU writes at `offset` of `buffer` (a multiple of 4).
+    pub fn update_bytes(&mut self, buffer: vk::Buffer, offset: u64, data: &[u8]) {
+        let bytes = push_span(&mut self.bytes, data);
+        self.ops.push(Op::UpdateBytes { buffer, offset, bytes });
     }
 
     #[inline]
@@ -354,6 +362,13 @@ impl Tape {
                     }
                     Op::CopyBuffer { src, dst, regions } => dev.cmd_copy_buffer(cb, src, dst, Span::of(&self.regions, regions)),
                     Op::Fill { buffer, offset, size, value } => dev.cmd_fill_buffer(cb, buffer, offset, size, value),
+                    Op::UpdateBytes { buffer, offset, bytes } => {
+                        // vkCmdUpdateBuffer takes at most 65,536 bytes a call.
+                        let all = Span::of(&self.bytes, bytes);
+                        for (k, chunk) in all.chunks(65536).enumerate() {
+                            dev.cmd_update_buffer(cb, buffer, offset + k as u64 * 65536, chunk);
+                        }
+                    }
                     Op::Update { buffer, offset, data, len } => dev.cmd_update_buffer(cb, buffer, offset, &data[..len as usize]),
                     Op::CopyToImage { src, dst, regions } => dev.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_regions, regions)),
                     Op::CopyFromImage { src, dst, regions } => dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, dst, Span::of(&self.image_regions, regions)),
