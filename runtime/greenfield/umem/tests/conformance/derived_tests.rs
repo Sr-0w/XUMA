@@ -304,14 +304,17 @@ impl World {
         if made.iter().map(|m| m.0).collect::<Vec<_>>() != expect.iter().map(|e| e.0).collect::<Vec<_>>() || self.reg.len().0 != before + expect.len() {
             return Err(format!("a settle registered {:?}, expected {:?}", made.iter().map(|m| m.0).collect::<Vec<_>>(), expect.iter().map(|e| e.0).collect::<Vec<_>>()));
         }
-        for (&(_, id), &(_, range, _)) in made.iter().zip(expect) {
+        for (&(_, settled, id), &(_, range, _)) in made.iter().zip(expect) {
+            if settled != range {
+                return Err(format!("a settle returns range {settled:x?} for a copy added over {range:x?}"));
+            }
             let snap: Vec<(u64, Option<(u64, bool)>)> = pieces(range.0, range.1).map(|(page, _, _)| (page, self.now(page))).collect();
             self.objects.insert(id, MObject { kind: Kind::TextureCopy, ranges: vec![range], snap, valid: true, after_write: self.reported });
         }
         if !batch.is_empty() {
             return Err("a settled batch still holds copies or releases".into());
         }
-        Ok(made)
+        Ok(made.into_iter().map(|(tag, _, id)| (tag, id)).collect())
     }
 
     pub fn unregister(&mut self, id: DerivedId) {

@@ -107,19 +107,19 @@ impl<T: PartialEq> Batch<T> {
     /// Settles the batch at the owner's `position` on `registry`: the guard requests in one
     /// `arm` call (the releases first, then the new ranges, each `(address, length)`, a release
     /// with [`UNGUARD`] set), then the registrations in the order they were added. Returns each
-    /// copy's tag with its registration.
-    pub fn settle_on(&mut self, registry: &mut Registry, ledger: &mut Ledger, position: u64, arm: impl FnOnce(&[(u64, u64)])) -> Vec<(T, DerivedId)> {
+    /// copy's tag with its range and its registration.
+    pub fn settle_on(&mut self, registry: &mut Registry, ledger: &mut Ledger, position: u64, arm: impl FnOnce(&[(u64, u64)])) -> Vec<(T, (u64, u64), DerivedId)> {
         let Some(what) = self.arm(arm) else { return Vec::new() };
         registry.advance(ledger, position);
         let ids: Vec<DerivedId> = what.iter().map(|&(kind, range, holes)| if holes { registry.register_over_holes(ledger, kind, &[range]) } else { registry.register(ledger, kind, &[range]) }).collect();
-        self.items.drain(..).map(|i| i.tag).zip(ids).collect()
+        self.items.drain(..).zip(ids).map(|(i, id)| (i.tag, i.range, id)).collect()
     }
 
     /// [`Self::settle_on`] on the process's registry: one round of its lock and the ledger's.
-    pub fn settle(&mut self, position: u64, arm: impl FnOnce(&[(u64, u64)])) -> Vec<(T, DerivedId)> {
+    pub fn settle(&mut self, position: u64, arm: impl FnOnce(&[(u64, u64)])) -> Vec<(T, (u64, u64), DerivedId)> {
         let Some(what) = self.arm(arm) else { return Vec::new() };
         let ids = if what.is_empty() { Vec::new() } else { crate::derived::register_at(position, &what) };
-        self.items.drain(..).map(|i| i.tag).zip(ids).collect()
+        self.items.drain(..).zip(ids).map(|(i, id)| (i.tag, i.range, id)).collect()
     }
 
     /// The batch's one arm call; what is to register. `None`: nothing to do.
