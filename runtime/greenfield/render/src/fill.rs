@@ -21,11 +21,12 @@ use crate::views::Fx;
 
 const DETILE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/detile.spv"));
 
-/// A texture shape's runs: everything the layout is made from.
-type RunsKey = (u32, u32, u32, u32, u32, u32, u32, u32, u32);
+/// A texture shape's runs: everything the layout is made from, and the first level filled (a
+/// texture held from a level on has its runs packed from that level: `TextureInfo::hold_from`).
+type RunsKey = (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 
 fn runs_key(i: &TextureInfo) -> RunsKey {
-    (i.dimensions, i.width, i.height, i.depth, i.layers, i.mips, i.format, i.swizzle.unwrap_or(u32::MAX), i.samples)
+    (i.dimensions, i.width, i.height, i.depth, i.layers, i.mips, i.format, i.swizzle.unwrap_or(u32::MAX), i.samples, i.subresources.first().map_or(0, |s| s.mip))
 }
 
 /// Fills done, and refused (rule 5).
@@ -225,16 +226,18 @@ impl Fills {
         tape.push_constants(self.layout, 0, &push);
         tape.op(Op::Dispatch { x: count.div_ceil(64), y: 1, z: 1 });
         tape.barrier(&[MemBarrier { src_stage: S::COMPUTE_SHADER, src_access: A::SHADER_STORAGE_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ }], &[]);
+        // The title's levels the image holds (its level 0 is the title's `img.base`).
         let regions: Vec<vk::BufferImageCopy> = info
             .subresources
             .iter()
+            .filter(|s| s.mip >= img.base && s.mip - img.base < img.mips)
             .map(|s| {
                 let texels_per_row = s.row_bytes / info.element_bytes.max(1) * info.block.max(1);
                 vk::BufferImageCopy {
                     buffer_offset: soff + s.offset,
                     buffer_row_length: texels_per_row,
                     buffer_image_height: s.rows * info.block.max(1),
-                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip, base_array_layer: s.layer, layer_count: 1 },
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip - img.base, base_array_layer: s.layer, layer_count: 1 },
                     image_offset: vk::Offset3D::default(),
                     image_extent: vk::Extent3D { width: s.width, height: s.height, depth: s.depth },
                 }

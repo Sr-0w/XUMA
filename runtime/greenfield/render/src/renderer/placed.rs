@@ -2,9 +2,11 @@
 //! by a record that carries their address and shape, with no resource object (its streamed
 //! textures, about 4,000 a second). The title side tells each record it names (`ViewPlaced`). Here,
 //! once per content:
-//! * the texture: one image per (address, resource description), made, filled from title memory
-//!   and registered with the derived registry as any texture copy (refilled when its memory
-//!   changes);
+//! * the texture: one image per (address, resource description, base level), made, filled from
+//!   title memory and registered with the derived registry as any texture copy (refilled when its
+//!   memory changes). A view that starts above level 0 names a texture the title holds from that
+//!   level on (a streamed texture): its image has those levels only and its copy the bytes that
+//!   hold them (renderer/held.rs);
 //! * the view: its descriptor in the inline arena, pinned (the host does not see the shaders'
 //!   lookups), and the record's entry in the placed table the translated shaders probe
 //!   (`PLACED_KEYS`).
@@ -36,14 +38,18 @@ const PLACED_VIEW_TAG: u32 = u32::from_le_bytes(*b"xPLV");
 /// The texture ids of placed textures (above every title object id).
 const PLACED_ID: u64 = 1 << 63;
 
+/// A placed texture's key: its address, resource description and the title's level its image
+/// starts at (renderer/held.rs).
+type TextureKey = (u64, [u32; 14], u32);
+
 /// Placed textures and their views.
 #[derive(Default)]
 pub(super) struct Placed {
-    /// Texture key (address, resource description) -> texture id.
-    textures: std::collections::HashMap<(u64, [u32; 14]), u64>,
+    /// Texture key (address, resource description, base level) -> texture id.
+    textures: std::collections::HashMap<TextureKey, u64>,
     /// Texture id -> (address, end, key, its records, the Present count when a record of it was
     /// last named).
-    by_id: std::collections::HashMap<u64, (u64, u64, (u64, [u32; 14]), Vec<(u32, u32)>, u64, Vec<(u64, [u32; 10], bool)>)>,
+    by_id: std::collections::HashMap<u64, (u64, u64, TextureKey, Vec<(u32, u32)>, u64, Vec<(u64, [u32; 10], bool)>)>,
     /// A view of a placed texture: (texture, view description, unordered) -> its key in the
     /// inline arena. Records naming the same view share its slot.
     views: std::collections::HashMap<(u64, [u32; 10], bool), [u32; 3]>,
@@ -71,6 +77,11 @@ pub(super) struct PlacedStats {
     pub records: u64,
     pub views_made: u64,
     pub textures_made: u64,
+    /// Of those: made from a level above 0 (held.rs), and the bytes of title memory their copies
+    /// take against the bytes of their whole chains.
+    pub textures_held: u64,
+    pub held_bytes: u64,
+    pub held_whole_bytes: u64,
     pub textures_ended: u64,
     /// Ends under pressure (idle textures), and the pressure checks that found none to end.
     pub evicted: u64,
@@ -133,10 +144,18 @@ impl Renderer {
             self.placed.stats.buffers += 1;
             return;
         }
-        let key = (address, without_filler(&resource));
-        let id = match self.placed.textures.get(&key) {
-            Some(&id) => id,
-            None => match self.make_placed_texture(key, &resource, address) {
+        // The level the view starts at: the title holds the texture from there on (held.rs). A
+        // texture already held from a lower level has the view's levels too.
+        let first = super::held::first_level(unordered, &rest);
+        let Some(base) = self.placed_base(&resource, address, first) else {
+            self.placed.stats.not_made += 1;
+            return;
+        };
+        let filler = without_filler(&resource);
+        let key = (address, filler, base);
+        let id = match (0..=base).find_map(|b| self.placed.textures.get(&(address, filler, b)).copied()) {
+            Some(id) => id,
+            None => match self.make_placed_texture(key, &resource, address, first) {
                 Some(id) => id,
                 None => {
                     self.placed.stats.not_made += 1;
@@ -191,27 +210,43 @@ impl Renderer {
         self.placed.record_texture.insert((w0, w1), id);
     }
 
-    /// Makes the image of placed texture `key` at `address`, ending the textures whose memory it
-    /// takes. `None` when the description makes no texture or its image fails.
-    fn make_placed_texture(&mut self, key: (u64, [u32; 14]), resource: &[u32; 14], address: u64) -> Option<u64> {
-        let mut b = [0u8; 56];
-        for (i, w) in resource.iter().enumerate() {
-            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    /// The title's level the image of the texture at `address` starts at for a view from level
+    /// `first` (held.rs). `None` (counted) when the description does not parse.
+    fn placed_base(&mut self, resource: &[u32; 14], address: u64, first: u32) -> Option<u32> {
+        if first == 0 {
+            return Some(0);
         }
-        let Some(desc) = frame::d3d::ResourceDesc::parse(&b) else {
+        let Some(desc) = parse_resource(resource) else {
             self.placed.stats.fail_parse += 1;
             self.placed.first_fail.get_or_insert_with(|| format!("parse: resource {resource:x?} at {address:#x}"));
             return None;
         };
-        let Some(info) = frame::texture::TextureInfo::build(frame::texture::TexKey::Placed { address, desc: *resource }, desc, Some(address), None, 0) else {
+        Some(super::held::base_of(address, resource, desc, first))
+    }
+
+    /// Makes the image of placed texture `key` at `address` for a view from level `first`. `None`
+    /// when the description makes no texture or its image fails.
+    fn make_placed_texture(&mut self, key: TextureKey, resource: &[u32; 14], address: u64, first: u32) -> Option<u64> {
+        let Some(desc) = parse_resource(resource) else {
+            self.placed.stats.fail_parse += 1;
+            self.placed.first_fail.get_or_insert_with(|| format!("parse: resource {resource:x?} at {address:#x}"));
+            return None;
+        };
+        let Some(held) = super::held::held(address, resource, desc, first) else {
             self.placed.stats.fail_texture += 1;
             self.placed.first_fail_texture.get_or_insert_with(|| format!("{desc:?} at {address:#x}"));
             return None;
         };
-        let end = address + info.tiled_bytes.unwrap_or(1).max(1);
+        debug_assert_eq!(held.base, key.2);
+        let end = address + held.bytes;
+        if held.base > 0 {
+            self.placed.stats.textures_held += 1;
+            self.placed.stats.held_bytes += held.bytes;
+            self.placed.stats.held_whole_bytes += held.info.tiled_bytes.unwrap_or(held.bytes);
+        }
         self.placed.next += 1;
         let id = PLACED_ID | self.placed.next;
-        self.resource_inner(id, desc, Some(address));
+        self.texture_made(id, held.info, held.base);
         if self.images.get(id).is_none() {
             self.placed.stats.fail_image += 1;
             self.placed.first_fail_image.get_or_insert_with(|| format!("{desc:?} at {address:#x}"));
@@ -331,6 +366,15 @@ impl Renderer {
             self.placed.stats.evicted += 1;
         }
     }
+}
+
+/// The resource description of a placed record's 14 words.
+fn parse_resource(resource: &[u32; 14]) -> Option<frame::d3d::ResourceDesc> {
+    let mut b = [0u8; 56];
+    for (i, w) in resource.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    frame::d3d::ResourceDesc::parse(&b)
 }
 
 /// A resource description without the words the title leaves unset (its stack's garbage): two

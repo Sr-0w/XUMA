@@ -53,6 +53,9 @@ pub struct Image {
     pub extent: vk::Extent3D,
     pub mips: u32,
     pub layers: u32,
+    /// The title's level that is this image's level 0 (`Images::make_from`): a placed texture the
+    /// title holds from a level other than 0 has an image of those levels only. 0 otherwise.
+    pub base: u32,
     pub samples: vk::SampleCountFlags,
     pub info: TextureInfo,
     /// Made by `Images::make`, waiting for the layout change to `GENERAL` (`take_new`).
@@ -193,6 +196,17 @@ impl Images {
 
     /// Makes the image of texture `id`.
     pub fn make(&mut self, g: &Gpu, id: u64, info: TextureInfo) -> Result<(), String> {
+        self.make_from(g, id, info, 0)
+    }
+
+    /// Makes the image of texture `id` from the title's level `base` on: its level 0 is the
+    /// title's level `base`, its extent that level's, and it has the levels from there down
+    /// (`Image::base`; views and fills name the title's levels and are moved by it). For a
+    /// streamed texture whose memory holds only its smaller levels (frame `TextureInfo::base_level`).
+    pub fn make_from(&mut self, g: &Gpu, id: u64, info: TextureInfo, base: u32) -> Result<(), String> {
+        if base >= info.mips.max(1) || (base > 0 && (info.dimensions != 2 || info.layers != 1)) {
+            return Err(format!("an image from level {base} of a texture of {} levels, {} layers, {} dimensions", info.mips, info.layers, info.dimensions));
+        }
         // A resource the title makes depth-stencil takes a depth format for its (often typeless)
         // DXGI format; the others the table's.
         let (format, depth) = match depth_format(info.format).filter(|_| info.desc.flags & ALLOW_DEPTH_STENCIL != 0) {
@@ -209,7 +223,7 @@ impl Images {
         let flags = info.desc.flags;
         let (ty, extent, layers) = match info.dimensions {
             1 => (vk::ImageType::TYPE_1D, vk::Extent3D { width: info.width, height: 1, depth: 1 }, info.layers),
-            2 => (vk::ImageType::TYPE_2D, vk::Extent3D { width: info.width, height: info.height, depth: 1 }, info.layers),
+            2 => (vk::ImageType::TYPE_2D, vk::Extent3D { width: (info.width >> base).max(1), height: (info.height >> base).max(1), depth: 1 }, info.layers),
             _ => (vk::ImageType::TYPE_3D, vk::Extent3D { width: info.width, height: info.height, depth: info.depth }, 1),
         };
         type U = vk::ImageUsageFlags;
@@ -243,7 +257,7 @@ impl Images {
             .image_type(ty)
             .format(format)
             .extent(extent)
-            .mip_levels(info.mips.max(1))
+            .mip_levels(info.mips.max(1) - base)
             .array_layers(layers.max(1))
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -296,8 +310,8 @@ impl Images {
                 mem.release(g, &mut self.blocks);
                 return Err(format!("bind image memory: {e}"));
             }
-            let mips = info.mips.max(1);
-            if let Some(old) = self.by_id.insert(id, Image { image, mem, format, depth, stencil, ty, extent, mips, layers: layers.max(1), samples, info, fresh: true, views: Vec::new() }) {
+            let mips = info.mips.max(1) - base;
+            if let Some(old) = self.by_id.insert(id, Image { image, mem, format, depth, stencil, ty, extent, mips, layers: layers.max(1), base, samples, info, fresh: true, views: Vec::new() }) {
                 // The id was made again without a GONE between: the old image goes after the GPU.
                 self.retiring.push(0, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
             }
@@ -419,6 +433,18 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
         return Some(ViewKey { storage: !srv, format: img.format, ty: whole_type, aspect: plane_aspect(img, 0), base_mip: 0, mips: if srv { img.mips } else { 1 }, base_layer: 0, layers: img.layers, mapping: IDENTITY_MAPPING });
     };
     let dim = d[1];
+    // The view names the title's levels; the image's level 0 is the title's level `img.base`. A
+    // view that starts above what the image holds is refused (counted), never moved onto other
+    // levels.
+    let first_level = match (srv, dim) {
+        (true, 2..=5 | 8..=10) => d[4],
+        (false, 2..=5 | 8) => d[2],
+        _ => 0,
+    };
+    if first_level < img.base {
+        return None;
+    }
+    let all_mips = |first: u32, n: u32| all_mips(first - img.base, n);
     let (ty, (base_mip, mips), (base_layer, layers), plane, clamp, mapping) = if srv {
         let u = 4;
         match dim {
@@ -439,14 +465,14 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
     } else {
         let u = 2;
         match dim {
-            2 => (T::TYPE_1D, (d[u].min(img.mips - 1), 1), (0, 1), 0, 0, IDENTITY_MAPPING),
-            3 => (T::TYPE_1D_ARRAY, (d[u].min(img.mips - 1), 1), all_layers(d[u + 1], d[u + 2]), 0, 0, IDENTITY_MAPPING),
-            4 => (T::TYPE_2D, (d[u].min(img.mips - 1), 1), (0, 1), d[u + 1], 0, IDENTITY_MAPPING),
-            5 => (T::TYPE_2D_ARRAY, (d[u].min(img.mips - 1), 1), all_layers(d[u + 1], d[u + 2]), d[u + 3], 0, IDENTITY_MAPPING),
+            2 => (T::TYPE_1D, ((d[u] - img.base).min(img.mips - 1), 1), (0, 1), 0, 0, IDENTITY_MAPPING),
+            3 => (T::TYPE_1D_ARRAY, ((d[u] - img.base).min(img.mips - 1), 1), all_layers(d[u + 1], d[u + 2]), 0, 0, IDENTITY_MAPPING),
+            4 => (T::TYPE_2D, ((d[u] - img.base).min(img.mips - 1), 1), (0, 1), d[u + 1], 0, IDENTITY_MAPPING),
+            5 => (T::TYPE_2D_ARRAY, ((d[u] - img.base).min(img.mips - 1), 1), all_layers(d[u + 1], d[u + 2]), d[u + 3], 0, IDENTITY_MAPPING),
             6 => (T::TYPE_2D, (0, 1), (0, 1), 0, 0, IDENTITY_MAPPING),
             7 => (T::TYPE_2D_ARRAY, (0, 1), all_layers(d[u], d[u + 1]), 0, 0, IDENTITY_MAPPING),
             // A 3D UAV: its whole depth (a range of W slices is not a Vulkan view).
-            8 => (T::TYPE_3D, (d[u].min(img.mips - 1), 1), (0, 1), 0, 0, IDENTITY_MAPPING),
+            8 => (T::TYPE_3D, ((d[u] - img.base).min(img.mips - 1), 1), (0, 1), 0, 0, IDENTITY_MAPPING),
             _ => return None,
         }
     };
@@ -497,6 +523,54 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image of a 4096x4096 BC7 chain (13 levels) from the title's level `base` on.
+    fn image_from(base: u32) -> Image {
+        use ash::vk::Handle;
+        let desc = frame::d3d::ResourceDesc { dimension: 3, alignment: 0, width: 4096, height: 4096, depth_or_array: 1, mips: 0, format: 98, samples: 1, quality: 0, layout: 0, flags: 0 };
+        let info = TextureInfo::build(frame::texture::TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
+        Image {
+            image: vk::Image::from_raw(1),
+            mem: Mem::Own(vk::DeviceMemory::null()),
+            format: vk::Format::BC7_UNORM_BLOCK,
+            depth: false,
+            stencil: false,
+            ty: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D { width: 4096 >> base, height: 4096 >> base, depth: 1 },
+            mips: 13 - base,
+            layers: 1,
+            base,
+            samples: vk::SampleCountFlags::TYPE_1,
+            info,
+            fresh: false,
+            views: Vec::new(),
+        }
+    }
+
+    /// A view names the title's levels; an image made from level 3 on shows them at its own
+    /// levels, and refuses a view of a level it does not hold.
+    #[test]
+    fn views_of_an_image_made_from_a_level_on() {
+        let mut st = ImageStats::default();
+        let img = image_from(3);
+        let srv = |first: u32, n: u32| [98, 4, IDENTITY_MAPPING, 0, first, n, 0, 0, 0, 0];
+        let k = view_key(&img, true, Some(&srv(3, u32::MAX)), &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips), (0, 10));
+        let k = view_key(&img, true, Some(&srv(5, 2)), &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips), (2, 2));
+        assert!(view_key(&img, true, Some(&srv(2, u32::MAX)), &mut st).is_none(), "level 2 is not in the image");
+        // An unordered view's mip slice moves the same way.
+        let k = view_key(&img, false, Some(&[98, 4, 4, 0, 0, 0, 0, 0, 0, 0]), &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips), (1, 1));
+        assert!(view_key(&img, false, Some(&[98, 4, 1, 0, 0, 0, 0, 0, 0, 0]), &mut st).is_none());
+        // The whole image: every level it has.
+        let k = view_key(&img, true, None, &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips), (0, 10));
+        // An image of the whole chain is unchanged.
+        let whole = image_from(0);
+        let k = view_key(&whole, true, Some(&srv(3, u32::MAX)), &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips), (3, 10));
+    }
 
     #[test]
     fn component_mappings() {

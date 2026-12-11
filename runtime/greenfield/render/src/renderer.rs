@@ -28,6 +28,7 @@ use crate::front::{Catalog, PipelineEntry, TargetInfo};
 mod census;
 mod diag;
 mod copies;
+mod held;
 mod hold;
 mod placed;
 mod targets;
@@ -160,6 +161,8 @@ pub struct Renderer {
     /// The first pipeline build error (the report).
     first_pipeline_error: Option<String>,
     first_indirect_error: Option<String>,
+    /// The first image that could not be made (the report).
+    first_image_error: Option<String>,
     pipelines_failed_ids: std::collections::HashSet<u64>,
     /// The `rect-gs` tool's build (its rectangle stages in the translations database are keyed by it).
     rect_tool: Option<String>,
@@ -327,6 +330,7 @@ impl Renderer {
             waiting_for: FxMap::default(),
             first_pipeline_error: None,
             first_indirect_error: None,
+            first_image_error: None,
             pipelines_failed_ids: std::collections::HashSet::new(),
             _zero: zero,
             queue,
@@ -500,7 +504,21 @@ impl Renderer {
         }
         let key = frame::texture::TexKey::Object(id);
         let Some(info) = frame::texture::TextureInfo::build(key, d, address, None, 0) else { return };
-        if let (Some(a), Some(n)) = (address, info.tiled_bytes) {
+        self.texture_made(id, info, 0);
+    }
+
+    /// The image of texture `id` from `info`, its level 0 the title's level `base` (0 but for a
+    /// placed texture held from a level on, renderer/held.rs); registered as a copy of the title
+    /// memory `info` reads when the GPU does not write it.
+    fn texture_made(&mut self, id: u64, info: frame::texture::TextureInfo, base: u32) {
+        let (d, address) = (info.desc, info.address);
+        // The title memory the texture takes: what it is filled from when that is narrower than
+        // the whole description (a texture held from a level on).
+        let span = match info.source {
+            frame::texture::Source::TitleMemory { tiled_bytes, .. } => Some(tiled_bytes),
+            _ => info.tiled_bytes,
+        };
+        if let (Some(a), Some(n)) = (address, span) {
             if self.overlaps(a, n.max(1), id) {
                 self.counts.textures_aliased += 1;
             }
@@ -515,10 +533,11 @@ impl Renderer {
             _ => None,
         };
         let t_make = std::time::Instant::now();
-        let made = self.images.make(&self.g, id, info);
+        let made = self.images.make_from(&self.g, id, info, base);
         self.counts.image_make_us += t_make.elapsed().as_micros() as u64;
-        if made.is_err() {
+        if let Err(e) = made {
             self.counts.images_failed += 1;
+            self.first_image_error.get_or_insert(e);
         } else if let Some(i) = self.images.get(id) {
             let aspect = match (i.depth, i.stencil) {
                 (true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
