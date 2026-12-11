@@ -64,7 +64,8 @@ impl Dumper {
     }
 
     /// Reads back the frame's targets and `present` after everything submitted so far, writes
-    /// them, and starts the next frame's list. Waits for the queue (debug only).
+    /// them, and starts the next frame's list. One image at a time (its copy waited for, its buffer
+    /// freed), so a dump never holds more than one image's bytes. Waits for the queue (debug only).
     pub fn dump(&mut self, g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, present: Option<Shot>) {
         self.last = Instant::now();
         self.count += 1;
@@ -72,52 +73,15 @@ impl Dumper {
         shots.extend(present);
         let stamp = self.count;
         let mut index = String::new();
-        let mut jobs = Vec::new();
+        let last = shots.len().saturating_sub(1);
         for (k, s) in shots.iter().enumerate() {
             let Some(bpp) = texel_bytes(s.format, s.depth) else {
                 index.push_str(&format!("{stamp:04}-{k:02} resource {:#x} {:?} {}x{}: format not read back\n", s.resource, s.format, s.extent.width, s.extent.height));
                 continue;
             };
-            let size = u64::from(s.extent.width) * u64::from(s.extent.height) * u64::from(bpp);
-            let Ok(b) = g.buffer(umem::budget::Account::Other("xuma frame dump"), size.max(4), vk::BufferUsageFlags::TRANSFER_DST, Place::Upload) else { continue };
-            jobs.push((k, *s, b));
-        }
-        // SAFETY: one command buffer recorded, submitted and waited for on this thread; the images
-        // are alive (the frame's targets); the buffers are this dump's.
-        unsafe {
-            let Ok(cbs) = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) else { return };
-            let cb = cbs[0];
-            let _ = g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
-            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
-            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
-            for (_, s, buf) in &jobs {
-                let aspect = if s.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-                let region = vk::BufferImageCopy {
-                    buffer_offset: 0,
-                    buffer_row_length: 0,
-                    buffer_image_height: 0,
-                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: s.mip, base_array_layer: s.layer, layer_count: 1 },
-                    image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 },
-                };
-                g.dev.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
-            }
-            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ);
-            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
-            let _ = g.dev.end_command_buffer(cb);
-            let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
-            if g.dev.queue_submit(queue, &[si], vk::Fence::null()).is_ok() {
-                let _ = g.dev.queue_wait_idle(queue);
-            }
-            g.dev.free_command_buffers(pool, &[cb]);
-        }
-        for (k, s, buf) in jobs {
             let n = (s.extent.width * s.extent.height) as usize;
-            let bpp = texel_bytes(s.format, s.depth).unwrap_or(4) as usize;
-            // SAFETY: the buffer is mapped, `n * bpp` bytes, written by the copy the queue finished.
-            let bytes = unsafe { std::slice::from_raw_parts(buf.ptr, n * bpp) }.to_vec();
-            g.destroy(buf);
-            let is_present = present.is_some_and(|p| p == s) && k == shots.len() - 1;
+            let Some(bytes) = read_back(g, queue, pool, s, (n * bpp as usize) as u64) else { continue };
+            let is_present = present.is_some_and(|p| p == *s) && k == last;
             let name = format!("{stamp:04}-{k:02}{}-{:x}-{:?}-{}x{}", if is_present { "-present" } else { "" }, s.resource, s.format, s.extent.width, s.extent.height).replace(' ', "");
             let (rgb, stats) = picture(&bytes, s.format, s.depth, n);
             let _ = write_png(&self.dir.join(format!("{name}.png")), s.extent.width, s.extent.height, &rgb);
@@ -129,11 +93,12 @@ impl Dumper {
         }
     }
 
-    /// Reads back the chosen mip of the textures in [`Dumper::textures`] and says, per texture, the share
-    /// of its 16-byte words that are all zero (an empty texture: its contents never arrived).
+    /// Reads back the chosen mip of the textures in [`Dumper::textures`] and says, per texture, the
+    /// share of its 16-byte words that are all zero (an empty texture: its contents never arrived).
     fn texture_check(&mut self, g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, stamp: u32) -> String {
         let texs = std::mem::take(&mut self.textures);
-        let mut jobs = Vec::new();
+        let mut out = String::new();
+        let (mut empty, mut total) = (0, 0);
         for s in &texs {
             let size = match block_bytes(s.format) {
                 Some(b) => u64::from(s.extent.width.div_ceil(4)) * u64::from(s.extent.height.div_ceil(4)) * u64::from(b),
@@ -142,45 +107,9 @@ impl Dumper {
                     None => continue,
                 },
             };
-            if let Ok(b) = g.buffer(umem::budget::Account::Other("xuma frame dump"), size.max(16), vk::BufferUsageFlags::TRANSFER_DST, Place::Upload) {
-                jobs.push((*s, b, size));
-            }
-        }
-        // SAFETY: as in `dump`.
-        unsafe {
-            let Ok(cbs) = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) else { return String::new() };
-            let cb = cbs[0];
-            let _ = g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
-            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
-            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
-            for (s, buf, _) in &jobs {
-                let region = vk::BufferImageCopy {
-                    buffer_offset: 0,
-                    buffer_row_length: 0,
-                    buffer_image_height: 0,
-                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: if s.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR }, mip_level: s.mip, base_array_layer: 0, layer_count: 1 },
-                    image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 },
-                };
-                g.dev.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
-            }
-            let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ);
-            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
-            let _ = g.dev.end_command_buffer(cb);
-            let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
-            if g.dev.queue_submit(queue, &[si], vk::Fence::null()).is_ok() {
-                let _ = g.dev.queue_wait_idle(queue);
-            }
-            g.dev.free_command_buffers(pool, &[cb]);
-        }
-        let mut out = String::new();
-        let (mut empty, mut total) = (0, 0);
-        for (s, buf, size) in jobs {
-            // SAFETY: mapped, `size` bytes written by the finished copy.
-            let bytes = unsafe { std::slice::from_raw_parts(buf.ptr, size as usize) };
+            let Some(bytes) = read_back(g, queue, pool, s, size) else { continue };
             let words = bytes.chunks_exact(16).count().max(1);
             let zero = bytes.chunks_exact(16).filter(|w| w.iter().all(|&b| b == 0)).count();
-            g.destroy(buf);
             total += 1;
             if zero == words {
                 empty += 1;
@@ -192,8 +121,44 @@ impl Dumper {
     }
 }
 
-/// Bytes per texel read back (the depth aspect alone for depth formats); `None` for formats this
-/// dump does not decode.
+/// Copies one subresource (`s`) into a host-visible buffer of `size` bytes, waits, and returns
+/// the bytes (the buffer freed).
+fn read_back(g: &Gpu, queue: vk::Queue, pool: vk::CommandPool, s: &Shot, size: u64) -> Option<Vec<u8>> {
+    let buf = g.buffer(umem::budget::Account::Other("xuma frame dump"), size.max(16), vk::BufferUsageFlags::TRANSFER_DST, Place::Upload).ok()?;
+    // SAFETY: one command buffer recorded, submitted and waited for on this thread; the image is
+    // alive (the frame's); the buffer is this call's.
+    let ok = unsafe {
+        let Ok(cbs) = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) else {
+            g.destroy(buf);
+            return None;
+        };
+        let cb = cbs[0];
+        let _ = g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+        let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
+        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: if s.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR }, mip_level: s.mip, base_array_layer: s.layer, layer_count: 1 },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D { width: s.extent.width, height: s.extent.height, depth: 1 },
+        };
+        g.dev.cmd_copy_image_to_buffer(cb, s.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
+        let b = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COPY).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ);
+        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
+        let _ = g.dev.end_command_buffer(cb);
+        let si = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+        let ok = g.dev.queue_submit(queue, &[si], vk::Fence::null()).is_ok() && g.dev.queue_wait_idle(queue).is_ok();
+        g.dev.free_command_buffers(pool, &[cb]);
+        ok
+    };
+    // SAFETY: mapped, `size` bytes, written by the finished copy.
+    let bytes = ok.then(|| unsafe { std::slice::from_raw_parts(buf.ptr, size as usize) }.to_vec());
+    g.destroy(buf);
+    bytes
+}
+
 /// Bytes per 4x4 block of a block-compressed format.
 fn block_bytes(f: vk::Format) -> Option<u32> {
     use vk::Format as F;
