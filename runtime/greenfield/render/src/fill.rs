@@ -43,7 +43,8 @@ pub struct Fills {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     runs: HashMap<RunsKey, (Buffer, u32), BuildHasherDefault<Fx>>,
-    staging: RetireQueue<Buffer>,
+    staging: RetireQueue<Staged>,
+    pool: StagingPool,
     pub stats: FillStats,
     /// Textures left unfilled by reason: count and the first one's shape.
     unfilled: HashMap<&'static str, (u64, String)>,
@@ -63,7 +64,7 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), pool: StagingPool::default(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
         }
     }
 
@@ -162,14 +163,14 @@ impl Fills {
                 e.1 = format!("{}x{}x{} fmt {} mips {}", info.width, info.height, info.layers.max(info.depth), info.format, info.mips);
             }
         }
-        let Ok(staging) = g.buffer(umem::budget::Account::Staging, info.contents_bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC, Place::Device) else {
+        let Some((staging, sbuf, saddr, soff)) = self.pool.alloc(g, info.contents_bytes) else {
             self.stats.no_contents += 1;
             return false;
         };
         let src = g.mem.device_bias() + address;
         let mut push = [0u8; 28];
         push[0..8].copy_from_slice(&src.to_le_bytes());
-        push[8..16].copy_from_slice(&staging.addr.to_le_bytes());
+        push[8..16].copy_from_slice(&saddr.to_le_bytes());
         push[16..24].copy_from_slice(&runs.to_le_bytes());
         push[24..28].copy_from_slice(&count.to_le_bytes());
         type S = vk::PipelineStageFlags2;
@@ -186,7 +187,7 @@ impl Fills {
             .map(|s| {
                 let texels_per_row = s.row_bytes / info.element_bytes.max(1) * info.block.max(1);
                 vk::BufferImageCopy {
-                    buffer_offset: s.offset,
+                    buffer_offset: soff + s.offset,
                     buffer_row_length: texels_per_row,
                     buffer_image_height: s.rows * info.block.max(1),
                     image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip, base_array_layer: s.layer, layer_count: 1 },
@@ -195,7 +196,7 @@ impl Fills {
                 }
             })
             .collect();
-        tape.copy_to_image(staging.buf, img.image, &regions);
+        tape.copy_to_image(sbuf, img.image, &regions);
         // Reads and writes after it (a second fill of the same image in one setup writes after
         // this one: write after write, found by sync validation in xr17).
         tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
@@ -207,6 +208,77 @@ impl Fills {
 
     /// Frees the staging buffers whose fills the GPU completed.
     pub fn completed(&mut self, g: &Gpu, done: u64) {
-        self.staging.drain(done, |b| g.destroy(b));
+        let pool = &mut self.pool;
+        self.staging.drain(done, |b| pool.release(g, b));
+    }
+}
+
+/// A fill's staging bytes: a range of a pool block, or a buffer of its own.
+enum Staged {
+    Pooled(usize, u64, u64),
+    Own(Buffer),
+}
+
+/// Staging blocks for fills (one allocation per 256 MiB, not per fill: an allocation is a kernel
+/// call, and the title fills thousands of textures; xr47 spent most of its front time there).
+/// First fit per block (`rt::FreeList`); ranges given back once the GPU completed their fill.
+#[derive(Default)]
+struct StagingPool {
+    blocks: Vec<Option<(Buffer, crate::rt::FreeList)>>,
+}
+
+const STAGING_BLOCK: u64 = 256 << 20;
+const STAGING_SHARED_MAX: u64 = 64 << 20;
+const STAGING_ALIGN: u64 = 256;
+
+impl StagingPool {
+    /// `bytes` of device-local staging: (what to give back, buffer, device address, offset).
+    fn alloc(&mut self, g: &Gpu, bytes: u64) -> Option<(Staged, vk::Buffer, u64, u64)> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        if bytes > STAGING_SHARED_MAX {
+            let b = g.buffer(umem::budget::Account::Staging, bytes, usage, Place::Device).ok()?;
+            let (buf, addr) = (b.buf, b.addr);
+            return Some((Staged::Own(b), buf, addr, 0));
+        }
+        let take = bytes.next_multiple_of(STAGING_ALIGN);
+        for (k, slot) in self.blocks.iter_mut().enumerate() {
+            if let Some((b, list)) = slot {
+                if let Some(at) = list.alloc(take) {
+                    return Some((Staged::Pooled(k, at, take), b.buf, b.addr + at, at));
+                }
+            }
+        }
+        let b = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
+        let mut list = crate::rt::FreeList::new(STAGING_BLOCK);
+        let at = list.alloc(take)?;
+        let (buf, addr) = (b.buf, b.addr);
+        let k = match self.blocks.iter().position(Option::is_none) {
+            Some(k) => k,
+            None => {
+                self.blocks.push(None);
+                self.blocks.len() - 1
+            }
+        };
+        self.blocks[k] = Some((b, list));
+        Some((Staged::Pooled(k, at, take), buf, addr + at, at))
+    }
+
+    /// Gives a fill's staging back (its fill completed); an empty block beyond the first goes.
+    fn release(&mut self, g: &Gpu, s: Staged) {
+        match s {
+            Staged::Own(b) => g.destroy(b),
+            Staged::Pooled(k, at, take) => {
+                let Some(Some((_, list))) = self.blocks.get_mut(k) else { return };
+                if !list.free(at, take) {
+                    umem::loud::invariant("xuma-render: a fill's staging range given back twice", || format!("block {k}, at {at:#x}"));
+                    return;
+                }
+                if list.is_empty() && self.blocks.iter().filter(|b| b.is_some()).count() > 1 {
+                    if let Some((b, _)) = self.blocks[k].take() {
+                        g.destroy(b);
+                    }
+                }
+            }
+        }
     }
 }

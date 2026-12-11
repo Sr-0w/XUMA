@@ -142,7 +142,11 @@ impl ViewCache {
     /// The title made or changed entry `i` (a view-table event, in stream order): its descriptor
     /// is written now, the one time for this generation.
     pub fn entry_changed(&mut self, i: u32, generation: u32, view: &View, w: &mut impl DescriptorWriter) {
-        let Some(slot) = self.entry_slot(i) else { return };
+        let Some(slot) = self.entry_slot(i) else {
+            // The shaders read a null for it (the translator's `VIEW_ENTRIES`): rule 32, loud.
+            umem::loud::fail("xuma-render: a view-table entry beyond the heap's entries", || format!("entry {i}, {} entries", self.entry_count));
+            return;
+        };
         let made = self.made_mut(i);
         if *made == generation {
             return;

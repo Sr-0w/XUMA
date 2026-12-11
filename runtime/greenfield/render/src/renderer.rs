@@ -42,7 +42,7 @@ use crate::views::{Fx, ViewCache};
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
 /// Inline views' arena: below the null run at the top of the shaders' heap.
-const INLINE_VIEWS: u32 = 1 << 16;
+const INLINE_VIEWS: u32 = vkshader::emit::INLINE_VIEWS;
 
 /// Called with (timeline value, title fence, fence value) for each Signal.
 pub type OnSignal = Box<dyn FnMut(u64, u64, u64) + Send>;
@@ -65,6 +65,12 @@ pub struct Counts {
     /// The front's time building and submitting (microseconds), and the most submissions the GPU
     /// was behind at a submission.
     pub submit_us: u64,
+    /// Of the front's time (microseconds): placed views, the setup (images, fills), the lists'
+    /// recording, the submission call.
+    pub placed_us: u64,
+    pub setup_us: u64,
+    pub record_us: u64,
+    pub queue_us: u64,
     pub gpu_behind_max: u64,
     pub gpu_behind_last: u64,
     pub executes: u64,
@@ -241,8 +247,10 @@ impl Renderer {
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };
         let translations = translations.and_then(|p| rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok());
-        let inline_base = RAW_TWIN - 1 - crate::heap::NULL_RUN - INLINE_VIEWS;
-        let views = ViewCache::new(VIEWS_AT, inline_base - VIEWS_AT, inline_base, INLINE_VIEWS);
+        // Entries up to the translator's `VIEW_ENTRIES`, the inline arena right above them.
+        let inline_base = VIEWS_AT + vkshader::emit::VIEW_ENTRIES;
+        debug_assert!(inline_base + INLINE_VIEWS <= RAW_TWIN - 1 - crate::heap::NULL_RUN);
+        let views = ViewCache::new(VIEWS_AT, vkshader::emit::VIEW_ENTRIES, inline_base, INLINE_VIEWS);
         // SAFETY: object creation on a live device.
         let (queue, pool, timeline) = unsafe {
             let queue = g.dev.get_device_queue(g.family, 0);
@@ -667,7 +675,11 @@ impl Renderer {
                     self.release();
                 }
             }
-            Call::ViewPlaced { w0, w1 } => self.placed_view(w0, w1),
+            Call::ViewPlaced { w0, w1 } => {
+                let t0 = std::time::Instant::now();
+                self.placed_view(w0, w1);
+                self.counts.placed_us += t0.elapsed().as_micros() as u64;
+            }
             Call::Present { resources, .. } => {
                 if self.queue_held(this) {
                     self.hold(this, Held::Present { resources });
@@ -958,6 +970,7 @@ impl Renderer {
     }
 
     fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)]) {
+        let t_setup = std::time::Instant::now();
         self.take_made();
         let value = self.serial + 1;
         // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals
@@ -1050,6 +1063,8 @@ impl Renderer {
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
         let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, tapes, value, done) });
+        self.counts.setup_us += t_setup.elapsed().as_micros() as u64;
+        let t_rec = std::time::Instant::now();
         let built = match self.workers.run(job, n, &mut self.front_worker) {
             Ok(b) => b,
             Err(crate::workers::Panicked(ix)) => {
@@ -1102,7 +1117,10 @@ impl Renderer {
             "{} lists, {} draws, {} dispatches, {} indirect ({} generated), {} copies, {} fills in setup, rt {} builds {} compactions ({} geometries, {} AABB, max {} primitives, max {} instances)",
             parts.len(), ex.draws, ex.dispatches, ex.indirect, ex.generated, ex.copies, setup.ops.iter().filter(|o| matches!(o, crate::tape::Op::CopyToImage { .. } | crate::tape::Op::Dispatch { .. })).count(), rt_builds, rt_compactions, geoms, aabbs, max_prims, max_inst
         );
+        self.counts.record_us += t_rec.elapsed().as_micros() as u64;
+        let t_q = std::time::Instant::now();
         self.submit(setup, cbs, value, summary);
+        self.counts.queue_us += t_q.elapsed().as_micros() as u64;
         // The label writes these parts carry ran before anything submitted later (one queue).
         for (id, r, range) in parts {
             for c in &r.calls[range.clone()] {

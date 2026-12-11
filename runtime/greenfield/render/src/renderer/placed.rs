@@ -24,6 +24,9 @@ use vkshader::emit::{placed_hash, PLACED_PROBES, PLACED_TABLE_ENTRIES};
 use super::Renderer;
 use crate::entries::EntryWriter;
 
+/// The tag of the inline arena's keys of placed views (never a record's: records carry `VIEW_TAG`).
+const PLACED_VIEW_TAG: u32 = u32::from_le_bytes(*b"xPLV");
+
 /// The texture ids of placed textures (above every title object id).
 const PLACED_ID: u64 = 1 << 63;
 
@@ -34,7 +37,11 @@ pub(super) struct Placed {
     textures: std::collections::HashMap<(u64, [u32; 14]), u64>,
     /// Texture id -> (address, end, key, its records, the Present count when a record of it was
     /// last named).
-    by_id: std::collections::HashMap<u64, (u64, u64, (u64, [u32; 14]), Vec<(u32, u32)>, u64)>,
+    by_id: std::collections::HashMap<u64, (u64, u64, (u64, [u32; 14]), Vec<(u32, u32)>, u64, Vec<(u64, [u32; 10], bool)>)>,
+    /// A view of a placed texture: (texture, view description, unordered) -> its key in the
+    /// inline arena. Records naming the same view share its slot.
+    views: std::collections::HashMap<(u64, [u32; 10], bool), [u32; 3]>,
+    next_view: u64,
     /// Record (w0, w1) -> its texture id.
     record_texture: std::collections::HashMap<(u32, u32), u64>,
     /// Record (w0, w1) -> placed table entry.
@@ -112,16 +119,30 @@ impl Renderer {
         } else {
             frame::views::View::Shader { resource: id, desc: Some(desc) }
         };
+        let vkey = (id, desc, unordered);
+        let arena_key = match self.placed.views.get(&vkey) {
+            Some(&k) => k,
+            None => {
+                self.placed.next_view += 1;
+                let n = self.placed.next_view;
+                [PLACED_VIEW_TAG, n as u32, (n >> 32) as u32]
+            }
+        };
         let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
-        let Some(slot) = self.views.placed_slot([VIEW_TAG, w0, w1], crate::views::ViewRef::Entry(&view), &mut w) else {
+        let Some(slot) = self.views.placed_slot(arena_key, crate::views::ViewRef::Entry(&view), &mut w) else {
             self.placed.stats.not_made += 1;
             return;
         };
+        if self.placed.views.insert(vkey, arena_key).is_none() {
+            self.placed.stats.views_made += 1;
+            if let Some(t) = self.placed.by_id.get_mut(&id) {
+                t.5.push(vkey);
+            }
+        }
         // Its entry in the placed table.
         let first = placed_hash(w0, w1);
         let Some(e) = (0..PLACED_PROBES).map(|p| (first + p) & (PLACED_TABLE_ENTRIES - 1)).find(|e| !self.placed.taken.contains_key(e)) else {
             self.placed.stats.table_full += 1;
-            self.views.release_placed([VIEW_TAG, w0, w1], self.serial);
             umem::loud::fail("xuma-render: the placed view table has no free entry within its probes", || format!("record {w0:#x} {w1:#x}"));
             return;
         };
@@ -133,7 +154,6 @@ impl Renderer {
             t.4 = self.presents;
         }
         self.placed.record_texture.insert((w0, w1), id);
-        self.placed.stats.views_made += 1;
     }
 
     /// Makes the image of placed texture `key` at `address`, ending the textures whose memory it
@@ -151,7 +171,7 @@ impl Renderer {
         self.resource_inner(id, desc, Some(address));
         self.images.get(id)?;
         self.placed.textures.insert(key, id);
-        self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents));
+        self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents, Vec::new()));
         self.placed.stats.textures_made += 1;
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
@@ -162,14 +182,18 @@ impl Renderer {
     /// Ends placed texture `id`: its records leave the table now; their slots and the image go
     /// once the GPU completed the work submitted so far.
     fn end_placed(&mut self, id: u64) {
-        let Some((address, _, key, records, _)) = self.placed.by_id.remove(&id) else { return };
+        let Some((address, _, key, records, _, views)) = self.placed.by_id.remove(&id) else { return };
         for r in records {
             self.placed.record_texture.remove(&r);
             if let Some(e) = self.placed.entries.remove(&r) {
                 self.placed.taken.remove(&e);
                 self.heap.set_placed(e, 0, 0, 0);
             }
-            self.views.release_placed([VIEW_TAG, r.0, r.1], self.serial);
+        }
+        for v in views {
+            if let Some(k) = self.placed.views.remove(&v) {
+                self.views.release_placed(k, self.serial);
+            }
         }
         self.placed.textures.remove(&key);
         self.gone(id);
@@ -183,8 +207,8 @@ impl Renderer {
 /// Presents without a record named before a placed texture may end under pressure.
 const IDLE_PRESENTS: u64 = 600;
 /// The inline arena's use above which idle placed textures end, and the use they end down to.
-const HIGH_WATER: usize = 49_152;
-const LOW_WATER: usize = 39_321;
+const HIGH_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 4;
+const LOW_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 5;
 
 impl Renderer {
     /// At each Present: under pressure (the inline arena three quarters full), the placed textures

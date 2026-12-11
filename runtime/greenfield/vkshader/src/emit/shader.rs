@@ -374,7 +374,11 @@ pub const VIEWS_AT: u32 = 0x14_0000;
 /// Pass B: entries that fit between [`VIEWS_AT`] and the raw twins, less the heap's null run
 /// ([`NULL_RUN`]) and the last index below them: that one is the host heap's null slot
 /// (`set_view_heap_limit`: an index past the heap reads it). No entry may write either.
-pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT - 1 - NULL_RUN;
+pub const VIEW_ENTRIES: u32 = (1 << 21) - VIEWS_AT - 1 - NULL_RUN - INLINE_VIEWS;
+/// The new render core's inline arena (constant and placed views made once per content, found
+/// through the placed table): the heap indices `[VIEWS_AT + VIEW_ENTRIES, +INLINE_VIEWS)`, above
+/// the entries. Part of the entries' range before: an entry index there named an inline view.
+pub const INLINE_VIEWS: u32 = 1 << 18;
 /// Pass B: the address range of the virtual slots (one per view-table entry, 32 bytes apart); no
 /// title memory (above the 47-bit user space).
 pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
