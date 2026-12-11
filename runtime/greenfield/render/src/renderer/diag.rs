@@ -246,7 +246,7 @@ impl Renderer {
         let total: u64 = ignored.iter().map(|x| x.1).sum();
         let list: Vec<String> = ignored.iter().filter(|x| x.1 > 0).map(|(n, v)| format!("{n} {v}")).collect();
         format!(
-            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | placed views {:?} {:?} first fails: {:?} {:?} {:?} {:?} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
+            "{} | pending calls: {} | first pipeline error: {} | first indirect error: {} | unfilled textures: {} | waits: local {} earlier GPU {} memory {} held {} unreadable {} given up {} (queues {}), held now {} | targets not made: {} {} | budget {} | staging blocks {} | placed views {:?} {:?} first fails: {:?} {:?} {:?} {:?} | XOR fills: {}\nxuma-render: IGNORED {total}{}{}{}",
             self.report_counts(),
             top.join(", "),
             self.first_pipeline_error.as_deref().unwrap_or("none"),
@@ -262,6 +262,8 @@ impl Renderer {
             self.held.iter().map(|(_, v, _)| v.len()).sum::<usize>(),
             self.targets_missing.iter().map(|(w, (n, f))| format!("{w}: {n} (first {f})")).collect::<Vec<_>>().join("; "),
             self.target_fail_first.as_deref().unwrap_or(""),
+            umem::budget::for_device(self.g.dev.handle()).map(|a| a.report().to_string()).unwrap_or_default(),
+            crate::fill::staging_blocks(),
             self.placed.stats,
             self.census.stats,
             self.placed.first_fail,

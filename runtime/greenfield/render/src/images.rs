@@ -73,6 +73,9 @@ pub struct ImageStats {
     pub create_us: u64,
     pub memory_us: u64,
     pub bind_us: u64,
+    /// Shared blocks alive, and the bytes their images hold (the rest is free or fragmented).
+    pub blocks: u64,
+    pub block_bytes_used: u64,
 }
 
 struct Gone {
@@ -264,7 +267,11 @@ impl Images {
             let attachment = usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
             let (mem, memory, offset) = if !attachment && req.size <= SHARED_MAX {
                 match self.blocks.alloc(g, ty_index, req.size, req.alignment) {
-                    Some((b, memory, offset, (at, take))) => (Mem::Block(b, at, take), memory, offset),
+                    Some((b, memory, offset, (at, take))) => {
+                        self.stats.block_bytes_used += take;
+                        self.stats.blocks = self.blocks.blocks.iter().filter(|x| x.is_some()).count() as u64;
+                        (Mem::Block(b, at, take), memory, offset)
+                    }
                     None => {
                         g.dev.destroy_image(image, None);
                         return Err(format!("image memory {} B: no block", req.size));
@@ -356,7 +363,11 @@ impl Images {
                 x.views.iter().for_each(|&v| g.dev.destroy_image_view(v, None));
                 g.dev.destroy_image(x.image, None);
             }
+            if let Mem::Block(_, _, take) = x.mem {
+                stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
+            }
             x.mem.release(g, blocks);
+            stats.blocks = blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
             stats.destroyed += 1;
         });
     }

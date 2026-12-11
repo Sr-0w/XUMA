@@ -40,6 +40,8 @@ pub struct FillStats {
     /// Time (microseconds): shapes' runs found or made, staging taken.
     pub runs_us: u64,
     pub staging_us: u64,
+    /// Staging ring blocks alive.
+    pub staging_blocks: u64,
 }
 
 pub struct Fills {
@@ -250,6 +252,12 @@ struct RingBlock {
 }
 
 const STAGING_BLOCK: u64 = 256 << 20;
+static STAGING_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Staging ring blocks alive.
+pub fn staging_blocks() -> u64 {
+    STAGING_BLOCKS.load(std::sync::atomic::Ordering::Relaxed)
+}
 const STAGING_SHARED_MAX: u64 = 64 << 20;
 const STAGING_ALIGN: u64 = 256;
 
@@ -277,6 +285,7 @@ impl StagingPool {
                 None => {
                     let buf = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
                     self.blocks.push(RingBlock { buf, head: 0, last_use: 0 });
+                    STAGING_BLOCKS.store(self.blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     self.current = self.blocks.len() - 1;
                 }
             }
