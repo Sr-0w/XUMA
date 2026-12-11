@@ -69,6 +69,14 @@
   (vk461 at 119 s, vk460/vk464 at presents ~4290). Every change of where or how title memory is read
   has met this hang: the sparse binds' ordering against the reader under such changes is the next
   thing to examine (binds.rs 715, C6 waits given up at presents).
+* The hang's mechanism (reading, to confirm): the title's waits for a memory value are holds on
+  the CPU (live/release.rs); one that never holds is let go at a present (C6, a rule-32 error), and
+  the parts behind it are submitted out of their order. umem's bind batch then waits on the CPU
+  (binds.rs 715) for reader work that itself waits for that batch's number: the 10 s time-out, then
+  the driver ends the device. In direct mode the value never comes because its writer's records
+  resolve elsewhere (to find: which writer, likely a placed buffer view); with the cached memory in
+  VRAM, likely because the CPU-side check reads a stale view. Two fixes to weigh: never submit past a
+  given-up wait in a way that can close a cycle with a bind batch, and make the value's writer right.
 * Barrier narrowing (4016f2b) reverted (e2cbd4d): no gain, and crash G came back with it (3 in 6
   runs after 0 in 20); vk451/vk452 after the revert: no crash.
 
