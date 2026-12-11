@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 # The title-side records and the renderer boundary (`Backend`, `ViewTable`).
 frame = { path = "../frame" }
+# The event stream's format (event kinds, entries).
+vicrec = { path = "../vicrec" }
 # The translator's conventions (heap layout, tables), imported, never copied.
 vkshader = { package = "boxon-vkshader", path = "../vkshader" }
 # The one memory authority: the device, the budget, the title window.

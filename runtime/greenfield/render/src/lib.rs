@@ -35,6 +35,7 @@ pub mod pipelines;
 pub mod push;
 pub mod retire;
 pub mod sampler;
+pub mod stream;
 pub mod tape;
 pub mod translation;
 pub mod views;
