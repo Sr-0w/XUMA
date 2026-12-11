@@ -64,6 +64,7 @@ pub struct Counts {
     pub calls_undecoded: u64,
     pub calls_pending: u64,
     pub remaps: u64,
+    pub refills: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -113,6 +114,14 @@ pub struct Renderer {
     mesh: ash::ext::mesh_shader::Device,
     in_flight: std::collections::VecDeque<(u64, vk::CommandBuffer)>,
     pub entry_stats: EntryStats,
+    /// Texture copies registered with umem's derived registry (contract C8): registration -> image,
+    /// and image -> (registration, title range).
+    derived: FxMap<umem::derived::DerivedId, u64>,
+    derived_of: FxMap<u64, (umem::derived::DerivedId, (u64, u64))>,
+    /// Images to fill again (their title memory changed) before the next lists.
+    refill: Vec<u64>,
+    /// The stream position of the item being handled.
+    position: u64,
     list_stats: crate::front::ListStats,
     pub counts: Counts,
     pub on_signal: Option<OnSignal>,
@@ -193,6 +202,10 @@ impl Renderer {
             mesh,
             in_flight: std::collections::VecDeque::new(),
             entry_stats: EntryStats::default(),
+            derived: FxMap::default(),
+            derived_of: FxMap::default(),
+            refill: Vec::new(),
+            position: 0,
             list_stats: crate::front::ListStats::default(),
             counts: Counts::default(),
             on_signal: None,
@@ -213,6 +226,9 @@ impl Renderer {
     }
 
     fn item(&mut self, intake: &Intake, item: Item<'_>) {
+        self.position = match &item {
+            Item::Create { seq, .. } | Item::Gone { seq, .. } | Item::Call { seq, .. } | Item::Execute { seq, .. } => *seq,
+        };
         match item {
             Item::Create { entry, this, made, addresses, args, .. } => self.create(entry, this, made, addresses, args),
             Item::Gone { id, .. } => self.gone(id),
@@ -279,6 +295,12 @@ impl Renderer {
         let key = frame::texture::TexKey::Object(id);
         let Some(info) = frame::texture::TextureInfo::build(key, d, address, None, 0) else { return };
         let format = info.format;
+        // A texture the GPU does not write takes its contents from title memory: registered with
+        // the derived registry, filled again when its memory changes (C8).
+        let from_title = match info.source {
+            frame::texture::Source::TitleMemory { address, tiled_bytes } if d.flags & 7 == 0 => Some((address, tiled_bytes)),
+            _ => None,
+        };
         if self.images.make(&self.g, id, info).is_err() {
             self.counts.images_failed += 1;
         } else if let Some(i) = self.images.get(id) {
@@ -288,10 +310,44 @@ impl Renderer {
                 _ => vk::ImageAspectFlags::COLOR,
             };
             self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format });
+            if let Some(range) = from_title {
+                self.register(id, range);
+            }
+        }
+    }
+
+    /// Image `id` registered as a copy of title `range` at the renderer's position.
+    fn register(&mut self, id: u64, range: (u64, u64)) {
+        let d = umem::derived::register_at(self.position, &[(umem::derived::Kind::TextureCopy, range, false)])[0];
+        self.derived.insert(d, id);
+        self.derived_of.insert(id, (d, range));
+    }
+
+    /// The registry at this position: the copies whose memory changed are filled again before the
+    /// work that follows; one whose pages were mapped elsewhere is registered again too.
+    fn reach(&mut self) {
+        umem::derived::advance(self.position);
+        for inv in umem::derived::take_invalidated() {
+            let Some(&id) = self.derived.get(&inv.id) else { continue };
+            if inv.cause == umem::derived::Cause::Mapping {
+                umem::derived::unregister(inv.id);
+                self.derived.remove(&inv.id);
+                if let Some((_, range)) = self.derived_of.remove(&id) {
+                    self.register(id, range);
+                }
+            }
+            if !self.refill.contains(&id) {
+                self.refill.push(id);
+            }
+            self.counts.refills += 1;
         }
     }
 
     fn gone(&mut self, id: u64) {
+        if let Some((d, _)) = self.derived_of.remove(&id) {
+            umem::derived::unregister(d);
+            self.derived.remove(&d);
+        }
         self.t.res.gone(id);
         self.images.gone(id, self.serial);
         self.t.images.remove(&id);
@@ -472,6 +528,14 @@ impl Renderer {
                 if let Some(i) = self.images.get(id) {
                     self.fills.fill(&self.g, &mut setup, i, value);
                 }
+                self.refill.retain(|&r| r != id);
+            }
+        }
+        // Copies whose title memory changed since they were filled.
+        self.reach();
+        for id in std::mem::take(&mut self.refill) {
+            if let Some(i) = self.images.get(id) {
+                self.fills.fill(&self.g, &mut setup, i, value);
             }
         }
         // The lists built and recorded on the workers (the front works too), in parallel.
