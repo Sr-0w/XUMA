@@ -122,6 +122,14 @@ enum Console {
 mod vkstore;
 
 fn main() -> Result<()> {
+    // The new render core (`XUMA_RENDER=1`) writes no title slot: its shaders read the title's
+    // records and index the view-table entries themselves, which they do only when translated with
+    // direct descriptors (`BOXON_DIRECT_DESC`, part of the translation keys). Without it every
+    // descriptor they read is null: a black picture (xr2-xr4).
+    if std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1") && std::env::var_os("BOXON_DIRECT_DESC").is_none() {
+        // SAFETY: the first thing the process does, before any other thread exists.
+        unsafe { std::env::set_var("BOXON_DIRECT_DESC", "1") };
+    }
     // `boxon vk-store ...`: the store's tool under this executable's name (precompile.rs).
     if std::env::args().nth(1).as_deref() == Some("vk-store") {
         vkstore::run(std::env::args().skip(2).collect());
