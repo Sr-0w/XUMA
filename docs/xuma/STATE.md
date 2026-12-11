@@ -1,5 +1,19 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-11 afternoon: xuma-render reaches the 3D; ExecuteIndirect whole; cache warmed as boxon
+
+* xr7 (timestamps fixed): the title passes its intro and reaches the 3D (first time the GPU fans
+  spin up), title screen right; 3D black, video green, loading images black. Causes in the
+  report: 269,200 ops skipped for cold pipelines, 338,789 ExecuteIndirect with multi-argument
+  signatures, textures written by the title's CPU never guarded.
+* Fixed (551a7a2, 6d16f7c): page guards over texture copies (`WRITTEN` to the derived registry);
+  ExecuteIndirect with every signature's per-command state through VK_EXT_device_generated_commands
+  (a rewrite pass into the core's push layout; bindings generated from pinned Khronos vk.xml with
+  layout asserts; xr-indirect-probe passes on the GPU); no draw skipped for a cold pipeline (the
+  Execute waits); pipeline cache in 8 parts warmed by `boxon xuma-warm` (AMD keys its cache by
+  executable; ~1.43 GiB per cache); an IGNORED line in the report.
+* Rule (lead): no result is valid while IGNORED > 0. Later `boxon xuma-warm` becomes `xuma warm`.
+
 ## 2026-12-11 day: render core rewrite started (`xuma-render`, render-core.md)
 
 * Lead decision: a render core written from scratch, vkback kept as the reference until parity.

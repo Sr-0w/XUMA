@@ -13,8 +13,11 @@
 ## Order now (re-ordered 2026-12-10 night from the LarpCity comparison, STATE.md)
 
 **Order now (xuma-render, 2026-12-11 evening):**
-1. First live runs with `XUMA_RENDER=1`: read the core's report (`xuma-render:` lines) and
-   handle what it counts as pending, by frequency.
+0. Rule (lead, 2026-12-11): no visual or performance result counts while the report's
+   `xuma-render: IGNORED` total is above zero; no discovery shortcut stays (ExecuteIndirect runs
+   every signature's per-command state, done in 6d16f7c).
+1. Live runs with `XUMA_RENDER=1` after `boxon xuma-warm`: read the report (`xuma-render:` lines,
+   the IGNORED line, pipeline cache hits/cold) and bring every IGNORED kind to zero, by frequency.
 2. Value waits as GPU timeline dependencies, and the title's queues on queues of their own.
 3. Hardware RT (HwRtBuild/HwRtCopy, the top-level tables).
 4. Write-back of GPU-written textures the title reads by address; queries; resolves; rectangle

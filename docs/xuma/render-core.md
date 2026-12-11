@@ -206,3 +206,31 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
 * Fixes: page guards over texture copies with `WRITTEN` events told to the derived registry
   (551a7a2); the draw read from the signature's last argument; `xr-warm`, which warms the driver
   cache with the core's own pipelines (every recorded pipeline, every core).
+
+### 2026-12-11, ExecuteIndirect and pipelines (6d16f7c)
+
+* **ExecuteIndirect, whole semantics.** A plain draw or indexed draw signature stays a native
+  indirect draw (with its count buffer). Every other signature runs through
+  `VK_EXT_device_generated_commands`: `indirect::program` maps each word of the core's push block
+  to its source (base block from the list's roots, a raw command word, a root view address made a
+  device address with the zero buffer for 0, groups x group size for threads in x), then vertex
+  views, the index view (DXGI layout token) and the run arguments. `shaders/indirect.comp` writes
+  the stream and min(count, max); `vkCmdExecuteGeneratedCommandsEXT` runs it. After it the push
+  block, vertex and index buffers are written again before the next draw (their state is
+  undefined after generated commands). Signatures with dispatch rays or a misplaced draw are
+  refused whole and counted. Preprocess memory: size, alignment and memory type bits from the
+  driver; per-worker rings by timeline value, no lock.
+* **Bindings.** ash 0.38 predates the extension: `umem/tools/gen_vk_ext.py` generates
+  `umem/src/vkext_dgc.rs` from Khronos vk.xml pinned by Vulkan-Docs commit and SHA-256 (another
+  file is refused). It computes each structure's C layout from the registry and asserts it
+  against rustc's `repr(C)` at compile time (32 layouts). Regenerate: download
+  `https://raw.githubusercontent.com/KhronosGroup/Vulkan-Docs/<commit>/xml/vk.xml`, then
+  `python tools/gen_vk_ext.py vk.xml VK_EXT_device_generated_commands src/vkext_dgc.rs` in umem.
+* **Pipelines.** An Execute waits for the pipelines its lists set (`wait_pipelines`): no draw or
+  dispatch is skipped while one builds; the wait is counted (`pipeline_waits`, `pipeline_wait_us`).
+  Creation feedback counts cache hits and cold compiles. The cache is in 8 parts by shaders
+  (`xuma-render-s<k>.pcache`), warmed by `boxon xuma-warm` (later `xuma warm`), as boxon.exe because
+  the AMD driver keys entries by executable name, with the run's own translations database.
+* **IGNORED.** The report sums every operation not run as asked (pending views, refused or failed
+  ExecuteIndirect, ops without pipeline, target or buffer, list calls not handled, value waits not
+  on the GPU, host words not served, fills without contents, ...). No result counts until it is 0.
