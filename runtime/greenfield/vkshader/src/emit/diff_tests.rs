@@ -1309,3 +1309,7 @@ fn translated_compute_matches_pc() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+// The conformance suite (docs/xuma/shader-conformance.md): its runner; the cases are the files of `vkshader/conformance`.
+#[cfg(test)]
+mod conf_tests;
