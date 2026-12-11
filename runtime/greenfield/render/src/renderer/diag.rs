@@ -284,7 +284,7 @@ impl Renderer {
             if total > 0 { ": " } else { " (every operation run)" },
             list.join(", "),
             self.probe_line.as_ref().map_or(String::new(), |l| format!("\n{l}"))
-        )
+        ) + &self.review_line()
     }
 
 }
