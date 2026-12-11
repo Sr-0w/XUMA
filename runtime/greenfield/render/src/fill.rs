@@ -170,7 +170,7 @@ impl Fills {
             }
         }
         let t1 = std::time::Instant::now();
-        let got = self.pool.alloc(g, info.contents_bytes);
+        let got = self.pool.alloc(g, info.contents_bytes, use_value);
         self.stats.staging_us += t1.elapsed().as_micros() as u64;
         let Some((staging, sbuf, saddr, soff)) = got else {
             self.stats.no_contents += 1;
@@ -217,23 +217,36 @@ impl Fills {
 
     /// Frees the staging buffers whose fills the GPU completed.
     pub fn completed(&mut self, g: &Gpu, done: u64) {
+        self.pool.done = done;
         let pool = &mut self.pool;
         self.staging.drain(done, |b| pool.release(g, b));
     }
 }
 
-/// A fill's staging bytes: a range of a pool block, or a buffer of its own.
+/// A fill's staging bytes: in a ring block (given back with the block), or a buffer of its own.
 enum Staged {
-    Pooled(usize, u64, u64),
+    Ring,
     Own(Buffer),
 }
 
-/// Staging blocks for fills (one allocation per 256 MiB, not per fill: an allocation is a kernel
-/// call, and the title fills thousands of textures; xr47 spent most of its front time there).
-/// First fit per block (`rt::FreeList`); ranges given back once the GPU completed their fill.
+/// Staging for fills: a ring of 256 MiB device-local blocks. Fills take bytes linearly from the
+/// current block; a block is used again once the GPU completed the last submission that reads it
+/// (fills complete in submission order, so no per-range bookkeeping). One allocation per block,
+/// O(1) per fill: per-fill allocations and then a first-fit list held the renderer's thread
+/// (xr47, xr50).
 #[derive(Default)]
 struct StagingPool {
-    blocks: Vec<Option<(Buffer, crate::rt::FreeList)>>,
+    blocks: Vec<RingBlock>,
+    current: usize,
+    /// The timeline value the GPU completed (from `Fills::completed`).
+    done: u64,
+}
+
+struct RingBlock {
+    buf: Buffer,
+    head: u64,
+    /// The last timeline value of a submission that reads this block.
+    last_use: u64,
 }
 
 const STAGING_BLOCK: u64 = 256 << 20;
@@ -241,8 +254,9 @@ const STAGING_SHARED_MAX: u64 = 64 << 20;
 const STAGING_ALIGN: u64 = 256;
 
 impl StagingPool {
-    /// `bytes` of device-local staging: (what to give back, buffer, device address, offset).
-    fn alloc(&mut self, g: &Gpu, bytes: u64) -> Option<(Staged, vk::Buffer, u64, u64)> {
+    /// `bytes` of device-local staging for a fill in the submission of timeline value
+    /// `use_value`: (what to give back after it, buffer, device address, offset).
+    fn alloc(&mut self, g: &Gpu, bytes: u64, use_value: u64) -> Option<(Staged, vk::Buffer, u64, u64)> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
         if bytes > STAGING_SHARED_MAX {
             let b = g.buffer(umem::budget::Account::Staging, bytes, usage, Place::Device).ok()?;
@@ -250,44 +264,34 @@ impl StagingPool {
             return Some((Staged::Own(b), buf, addr, 0));
         }
         let take = bytes.next_multiple_of(STAGING_ALIGN);
-        for (k, slot) in self.blocks.iter_mut().enumerate() {
-            if let Some((b, list)) = slot {
-                if let Some(at) = list.alloc(take) {
-                    return Some((Staged::Pooled(k, at, take), b.buf, b.addr + at, at));
+        let fits = |b: &RingBlock| b.head + take <= STAGING_BLOCK;
+        if !self.blocks.get(self.current).is_some_and(fits) {
+            // The next block the GPU is done with, from the empty start; else a new block.
+            let done = self.done;
+            let n = self.blocks.len();
+            match (1..=n).map(|k| (self.current + k) % n).find(|&k| self.blocks[k].last_use <= done) {
+                Some(k) => {
+                    self.blocks[k].head = 0;
+                    self.current = k;
+                }
+                None => {
+                    let buf = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
+                    self.blocks.push(RingBlock { buf, head: 0, last_use: 0 });
+                    self.current = self.blocks.len() - 1;
                 }
             }
         }
-        let b = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
-        let mut list = crate::rt::FreeList::new(STAGING_BLOCK);
-        let at = list.alloc(take)?;
-        let (buf, addr) = (b.buf, b.addr);
-        let k = match self.blocks.iter().position(Option::is_none) {
-            Some(k) => k,
-            None => {
-                self.blocks.push(None);
-                self.blocks.len() - 1
-            }
-        };
-        self.blocks[k] = Some((b, list));
-        Some((Staged::Pooled(k, at, take), buf, addr + at, at))
+        let b = &mut self.blocks[self.current];
+        let at = b.head;
+        b.head += take;
+        b.last_use = b.last_use.max(use_value);
+        Some((Staged::Ring, b.buf.buf, b.buf.addr + at, at))
     }
 
-    /// Gives a fill's staging back (its fill completed); an empty block beyond the first goes.
+    /// Gives a fill's own staging buffer back (its fill completed).
     fn release(&mut self, g: &Gpu, s: Staged) {
-        match s {
-            Staged::Own(b) => g.destroy(b),
-            Staged::Pooled(k, at, take) => {
-                let Some(Some((_, list))) = self.blocks.get_mut(k) else { return };
-                if !list.free(at, take) {
-                    umem::loud::invariant("xuma-render: a fill's staging range given back twice", || format!("block {k}, at {at:#x}"));
-                    return;
-                }
-                if list.is_empty() && self.blocks.iter().filter(|b| b.is_some()).count() > 1 {
-                    if let Some((b, _)) = self.blocks[k].take() {
-                        g.destroy(b);
-                    }
-                }
-            }
+        if let Staged::Own(b) = s {
+            g.destroy(b);
         }
     }
 }

@@ -206,56 +206,86 @@ struct Host {
     compacted_from: bool,
 }
 
-/// One chunk's free space: sorted, coalesced ranges (pure, tested alone).
+/// One chunk's free space: coalesced ranges indexed by offset and by size, best fit, O(log n)
+/// (pure, tested alone). The linear first-fit list it replaces scanned every range at each call:
+/// with thousands of textures and fills per second it held the renderer's thread (xr50: 32 s of
+/// allocation in 3 minutes).
 #[derive(Debug)]
 pub struct FreeList {
     size: u64,
-    ranges: Vec<(u64, u64)>,
+    by_at: std::collections::BTreeMap<u64, u64>,
+    by_size: std::collections::BTreeSet<(u64, u64)>,
 }
 
 impl FreeList {
     pub fn new(size: u64) -> FreeList {
-        FreeList { size, ranges: vec![(0, size)] }
+        let mut f = FreeList { size, by_at: Default::default(), by_size: Default::default() };
+        if size > 0 {
+            f.insert(0, size);
+        }
+        f
     }
 
-    /// First fit; `None` when no range holds `size`.
+    fn insert(&mut self, at: u64, n: u64) {
+        self.by_at.insert(at, n);
+        self.by_size.insert((n, at));
+    }
+
+    fn remove(&mut self, at: u64, n: u64) {
+        self.by_at.remove(&at);
+        self.by_size.remove(&(n, at));
+    }
+
+    /// Best fit (the smallest range that holds `size`, lowest offset among equals); `None` when no
+    /// range holds it.
     pub fn alloc(&mut self, size: u64) -> Option<u64> {
-        let k = self.ranges.iter().position(|&(_, n)| n >= size)?;
-        let (at, n) = self.ranges[k];
-        if n == size {
-            self.ranges.remove(k);
-        } else {
-            self.ranges[k] = (at + size, n - size);
+        if size == 0 {
+            return None;
+        }
+        let &(n, at) = self.by_size.range((size, 0)..).next()?;
+        self.remove(at, n);
+        if n > size {
+            self.insert(at + size, n - size);
         }
         Some(at)
+    }
+
+    /// The largest free range.
+    pub fn largest(&self) -> u64 {
+        self.by_size.last().map_or(0, |&(n, _)| n)
     }
 
     /// Gives `[at, at + size)` back. A range not wholly allocated (a double free, or past the
     /// chunk) is refused: false.
     pub fn free(&mut self, at: u64, size: u64) -> bool {
-        if size == 0 || at + size > self.size {
+        if size == 0 || at.checked_add(size).is_none_or(|e| e > self.size) {
             return false;
         }
-        let k = self.ranges.partition_point(|&(a, _)| a < at);
-        let overlaps_prev = k > 0 && self.ranges[k - 1].0 + self.ranges[k - 1].1 > at;
-        let overlaps_next = k < self.ranges.len() && self.ranges[k].0 < at + size;
-        if overlaps_prev || overlaps_next {
+        let prev = self.by_at.range(..=at).next_back().map(|(&a, &n)| (a, n));
+        let next = self.by_at.range(at..).next().map(|(&a, &n)| (a, n));
+        if prev.is_some_and(|(a, n)| a + n > at) || next.is_some_and(|(a, _)| a < at + size) {
             return false;
         }
-        self.ranges.insert(k, (at, size));
-        if k + 1 < self.ranges.len() && self.ranges[k].0 + self.ranges[k].1 == self.ranges[k + 1].0 {
-            self.ranges[k].1 += self.ranges[k + 1].1;
-            self.ranges.remove(k + 1);
+        let (mut start, mut len) = (at, size);
+        if let Some((a, n)) = prev {
+            if a + n == at {
+                self.remove(a, n);
+                start = a;
+                len += n;
+            }
         }
-        if k > 0 && self.ranges[k - 1].0 + self.ranges[k - 1].1 == self.ranges[k].0 {
-            self.ranges[k - 1].1 += self.ranges[k].1;
-            self.ranges.remove(k);
+        if let Some((a, n)) = next {
+            if at + size == a {
+                self.remove(a, n);
+                len += n;
+            }
         }
+        self.insert(start, len);
         true
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ranges.len() == 1 && self.ranges[0] == (0, self.size)
+        self.by_at.len() == 1 && self.by_at.get(&0) == Some(&self.size)
     }
 }
 
