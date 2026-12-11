@@ -1,0 +1,148 @@
+//! The device the render core draws with: umem's (one memory authority), with the functions and
+//! properties the core needs, and its buffers charged to umem's budget.
+
+use std::sync::Arc;
+
+use ash::vk;
+
+/// Where a buffer lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Card memory, not mapped.
+    Device,
+    /// Mapped and written by the CPU, read by the GPU: card memory the CPU can reach (resizable
+    /// BAR) where there is, else host memory.
+    Upload,
+}
+
+/// A buffer with its memory, device address and (when mapped) CPU pointer.
+#[derive(Debug)]
+pub struct Buffer {
+    pub buf: vk::Buffer,
+    pub mem: vk::DeviceMemory,
+    pub ptr: *mut u8,
+    pub size: u64,
+    pub addr: vk::DeviceAddress,
+}
+
+// SAFETY: a handle, a device address and a pointer to mapped memory; whoever writes through the
+// pointer says which bytes it owns (the heap writes disjoint slots).
+unsafe impl Send for Buffer {}
+// SAFETY: as above.
+unsafe impl Sync for Buffer {}
+
+impl Buffer {
+    /// Writes `bytes` at `offset` of a mapped buffer.
+    ///
+    /// # Safety
+    /// The buffer is mapped, `offset + bytes.len() <= size`, and no GPU work that may still run
+    /// reads these bytes expecting their old value.
+    #[inline]
+    pub unsafe fn write(&self, offset: u64, bytes: &[u8]) {
+        debug_assert!(!self.ptr.is_null() && offset + bytes.len() as u64 <= self.size);
+        // SAFETY: the caller's contract.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(offset as usize), bytes.len()) };
+    }
+}
+
+pub struct Gpu {
+    pub mem: Arc<umem::Memory>,
+    pub dev: ash::Device,
+    pub instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub family: u32,
+    pub db: ash::ext::descriptor_buffer::Device,
+    pub db_props: vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static>,
+    pub limits: vk::PhysicalDeviceLimits,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+}
+
+// SAFETY: Vulkan handles and function tables; the properties hold no live pointer (their `p_next`
+// is null once queried).
+unsafe impl Send for Gpu {}
+// SAFETY: as above.
+unsafe impl Sync for Gpu {}
+
+impl Gpu {
+    /// The render core on umem's device.
+    pub fn new(mem: Arc<umem::Memory>) -> Self {
+        let (dev, instance, pdev, family) = (mem.device().clone(), mem.instance().clone(), mem.physical_device(), mem.queue_family());
+        let db = ash::ext::descriptor_buffer::Device::new(&instance, &dev);
+        let mut db_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let limits;
+        // SAFETY: queries on a live physical device; the chain lives across the call.
+        unsafe {
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut db_props);
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            limits = p2.properties.limits;
+        }
+        db_props.p_next = std::ptr::null_mut();
+        // SAFETY: as above.
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
+        Self { mem, dev, instance, pdev, family, db, db_props, limits, mem_props }
+    }
+
+    /// The first memory type in `bits` with all of `want`.
+    fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {
+        (0..self.mem_props.memory_type_count).find(|&i| bits & (1 << i) != 0 && self.mem_props.memory_types[i as usize].property_flags.contains(want))
+    }
+
+    /// A buffer charged to `account`, with a device address.
+    pub fn buffer(&self, account: umem::budget::Account, size: u64, usage: vk::BufferUsageFlags, place: Place) -> Result<Buffer, String> {
+        let e = |x: vk::Result| format!("vulkan: {x}");
+        let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        // SAFETY: object creation on a live device; every handle made here is destroyed on failure.
+        unsafe {
+            let buf = self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None).map_err(e)?;
+            let req = self.dev.get_buffer_memory_requirements(buf);
+            type F = vk::MemoryPropertyFlags;
+            let ty = match place {
+                Place::Device => self.memory_type(req.memory_type_bits, F::DEVICE_LOCAL),
+                Place::Upload => self
+                    .memory_type(req.memory_type_bits, F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT)
+                    .or_else(|| self.memory_type(req.memory_type_bits, F::HOST_VISIBLE | F::HOST_COHERENT)),
+            };
+            let Some(ty) = ty else {
+                self.dev.destroy_buffer(buf, None);
+                return Err(format!("no memory type for a {place:?} buffer of {size} B"));
+            };
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut flags);
+            let mem = match umem::budget::allocate_memory(&self.dev, &ai, account) {
+                Ok(m) => m,
+                Err(x) => {
+                    self.dev.destroy_buffer(buf, None);
+                    return Err(format!("allocate {} B: {x}", req.size));
+                }
+            };
+            if let Err(x) = self.dev.bind_buffer_memory(buf, mem, 0) {
+                self.dev.destroy_buffer(buf, None);
+                umem::budget::free_memory(&self.dev, mem);
+                return Err(e(x));
+            }
+            let ptr = if place == Place::Upload {
+                match self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) {
+                    Ok(p) => p.cast::<u8>(),
+                    Err(x) => {
+                        self.dev.destroy_buffer(buf, None);
+                        umem::budget::free_memory(&self.dev, mem);
+                        return Err(e(x));
+                    }
+                }
+            } else {
+                std::ptr::null_mut()
+            };
+            let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
+            Ok(Buffer { buf, mem, ptr, size, addr })
+        }
+    }
+
+    /// Destroys `b` (no GPU work may use it any more).
+    pub fn destroy(&self, b: Buffer) {
+        // SAFETY: the caller's contract; the handles are this device's.
+        unsafe {
+            self.dev.destroy_buffer(b.buf, None);
+            umem::budget::free_memory(&self.dev, b.mem);
+        }
+    }
+}

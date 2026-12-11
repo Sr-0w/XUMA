@@ -8,6 +8,10 @@ publish = false
 [dependencies]
 # The title-side records and the renderer boundary (`Backend`, `ViewTable`).
 frame = { path = "../frame" }
+# The translator's conventions (heap layout, tables), imported, never copied.
+vkshader = { package = "boxon-vkshader", path = "../vkshader" }
+# The one memory authority: the device, the budget, the title window.
+umem = { path = "../umem" }
 ash = "=0.38.0"
 
 [lints.rust]

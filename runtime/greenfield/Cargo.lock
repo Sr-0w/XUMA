@@ -600,7 +600,9 @@ name = "xuma-render"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "boxon-vkshader",
  "frame",
+ "umem",
 ]
 
 [[package]]

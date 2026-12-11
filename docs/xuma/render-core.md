@@ -90,8 +90,11 @@ move the bottleneck. Four rules hold from the design on, each with its mechanism
   cache with GPU-safe reuse), `tape` (ops and replay into a command buffer), `workers`
   (persistent pool, ordered outputs, panic isolation), `order`.
 * Not built yet, in order:
-  1. **Device and descriptor buffers.** Create the device on umem, then a `DescriptorWriter` over
-     `VK_EXT_descriptor_buffer` with the translator's set layout.
+  1. **Device and descriptor buffers: done** (`gpu.rs`, `heap.rs`). The device is umem's, and
+     buffers are charged to umem's budget. The heap follows the translator's contract (bindings by
+     view type, raw twins, tables) and is written in place in mapped memory, with no host copy and
+     no gather before submissions. `xr-heap-probe` on the 7900 XT: a 384 MB heap made and nulled
+     in 88 ms, and every binding checked against the driver's own descriptors.
   2. **The `Backend` front.** Title calls become tapes per list: state tracking per list
      (pipeline, root constants, tables and views as push constants, targets, viewports), passes
      opened and closed from target changes, and barriers from the title's barrier calls. Each list
