@@ -7,7 +7,8 @@
 //! `XR_GFX_SELECT=changed`: only the pipelines whose state uses what `gfx.rs` changed last
 //! (dual-source blending, conservative rasterization, depth clip off, depth or stencil writes,
 //! which the read-only depth-stencil views make dynamic), plus every `XR_GFX_SAMPLE`-th of the
-//! rest (default 200). Progress and the summary so far (made and failed by feature) every 500
+//! rest (default 200). Pipelines whose only such use is depth or stencil writes (two dynamic
+//! states, the same for all) are taken one in `XR_GFX_WRITES_SAMPLE` (default 20). Progress and the summary so far (made and failed by feature) every 500
 //! pipelines tried, and at the end; `XR_GFX_SUMMARY=<file>` keeps the latest summary there too,
 //! so an interrupted run leaves it.
 
@@ -54,6 +55,8 @@ fn main() {
     // Feature -> (made, failed).
     let mut by_feature: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
     let mut rest_seen = 0usize;
+    let writes_sample: usize = std::env::var("XR_GFX_WRITES_SAMPLE").ok().and_then(|v| v.parse().ok()).unwrap_or(20).max(1);
+    let mut writes_seen = 0usize;
     let summary = |graphics: usize, made: usize, by_feature: &BTreeMap<&'static str, (usize, usize)>, fails: &BTreeMap<String, (usize, String)>, end: bool| {
         let mut out = format!("{} tried {graphics}, made {made}, failed {} in {:.1} s{}", if end { "summary:" } else { "progress:" }, fails.values().map(|f| f.0).sum::<usize>(), t0.elapsed().as_secs_f64(), "
 ");
@@ -100,6 +103,13 @@ fn main() {
         }
         if (state.depth_enable && state.depth_write_mask != 0) || (state.stencil_enable && state.stencil_write_mask != 0) {
             features.push("depth or stencil writes (dynamic)");
+        }
+        if changed_only && features == ["depth or stencil writes (dynamic)"] {
+            writes_seen += 1;
+            if writes_seen % writes_sample != 0 {
+                graphics -= 1;
+                continue;
+            }
         }
         if features.is_empty() {
             rest_seen += 1;
