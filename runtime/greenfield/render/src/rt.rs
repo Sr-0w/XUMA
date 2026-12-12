@@ -327,6 +327,8 @@ struct AsHeap {
     chunk: u64,
     /// Frees refused by the free list (double frees): rule 32 in STRICT.
     bad_frees: u64,
+    /// Chunks placed in the PC's memory because the card refused one.
+    host_chunks: u64,
 }
 
 impl AsHeap {
@@ -339,7 +341,18 @@ impl AsHeap {
             }
         }
         let n = size.max(self.chunk);
-        let b = g.buffer(umem::budget::Account::Other("xuma rt structures"), n, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR, Place::Device)?;
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        // The card first; at its limit a chunk of the PC's memory, as the old renderer placed an
+        // RT heap block in the PC's heap when the card had no room (slower to trace, never wrong):
+        // a structure refused leaves the title's instances naming nothing.
+        let b = match g.buffer(umem::budget::Account::RtStructure, n, usage, Place::Device) {
+            Ok(b) => b,
+            Err(card) => {
+                let b = g.buffer(umem::budget::Account::RtStructure, n, usage, Place::Host).map_err(|pc| format!("{card}; in the PC's memory: {pc}"))?;
+                self.host_chunks += 1;
+                b
+            }
+        };
         let mut free = FreeList::new(b.size);
         let at = free.alloc(size).expect("a fresh chunk holds its first structure");
         let i = match self.chunks.iter().position(Option::is_none) {
@@ -419,6 +432,8 @@ pub struct RtStats {
     /// The title's own inputs out of range, as `rt_inputs.comp` counts them.
     pub inputs_altered: [u64; 4],
     pub instances_unresolved: u64,
+    /// Structure chunks placed in the PC's memory (the card refused them).
+    pub host_chunks: u64,
 }
 
 /// The hardware-RT manager (front thread only).
@@ -514,8 +529,8 @@ impl Rt {
             (layout, pipe, qp)
         };
         let entries = vkshader::emit::TLAS_TABLE_ENTRIES as usize;
-        let table_buffer = g.buffer(umem::budget::Account::Other("xuma rt top levels"), entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
-        let counters = g.buffer(umem::budget::Account::Other("xuma rt counters"), 128, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
+        let table_buffer = g.buffer(umem::budget::Account::RtScratch, entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
+        let counters = g.buffer(umem::budget::Account::RtScratch, 128, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
         let keys_end = u64::from(vkshader::emit::TLAS_KEYS) + entries as u64 * 8;
         if keys_end > heap.tables.size {
             return Err(format!("the tables buffer ({} B) has no room for the top-level keys (to {keys_end})", heap.tables.size));
@@ -531,7 +546,7 @@ impl Rt {
             accel,
             inputs_pipeline,
             inputs_layout,
-            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0 },
+            heap: AsHeap { chunks: Vec::new(), chunk: 64 << 20, bad_frees: 0, host_chunks: 0 },
             ring: Ring::new("xuma rt inputs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Device, 32 << 20),
             upload: Ring::new("xuma rt jobs", usage, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 4 << 20),
             scratch_align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
@@ -1170,6 +1185,7 @@ impl Rt {
         }
         let pressure = umem::budget::for_device(g.dev.handle()).is_some_and(|a| a.room(umem::Kind::Vram) < 256 << 20);
         self.stats.bytes_given_back += self.heap.trim(g, pressure);
+        self.stats.host_chunks = self.heap.host_chunks;
         // SAFETY: host-coherent counters the shader adds to; read as they are now.
         let c = unsafe { std::slice::from_raw_parts(self.counters.ptr.cast::<u32>(), 5) };
         for k in 0..4 {
