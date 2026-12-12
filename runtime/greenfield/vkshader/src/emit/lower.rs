@@ -10394,6 +10394,12 @@ impl<'a> Lower<'a> {
         let Some((tag, w0, w1)) = self.source_record(src)? else {
             return through(self);
         };
+        // The record's decode is the record's: with the record, once in the entry block for a
+        // table's descriptor at a fixed place (`fixed_table_load`).
+        let here = self.cur;
+        if self.fixed_source(src) {
+            self.cur = self.s.entry;
+        }
         let c = self.cur;
         let (k30, one) = (self.s.m.i32(30), self.s.m.i32(1));
         let kind = self.s.m.bin(c, Bin::LShr, w1, k30);
@@ -10406,6 +10412,8 @@ impl<'a> Lower<'a> {
         // Decode the immutable fields before branching, so a later access can
         // reuse the decode regardless of which arm the earlier access took.
         let (hi, size) = self.constant_address_and_size(w1);
+        self.cur = here;
+        let c = here;
         let m = &mut self.s.m;
         let (inline, heap, join) = (m.new_block(), m.new_block(), m.new_block());
         m.terminate(c, Term::CondBr(is_constant, inline, heap));
