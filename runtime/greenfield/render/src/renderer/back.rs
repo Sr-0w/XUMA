@@ -44,6 +44,14 @@ pub(super) struct Back {
     /// holds GPU writes title memory does not (C8.7: the image is the authority for its bytes).
     /// Set when a list built for a submission writes it, cleared by its write-back.
     pub(super) gpu_ahead: HashSet<u64>,
+    /// Their page marks (C8.8, umem pagesync): a CPU write into a marked page asks the renderer
+    /// first (`SYNC`). Texture -> mark owner.
+    marks: std::collections::HashMap<u64, u64>,
+    /// Copies whose title memory a CPU write may be landing in (after a `SYNC`, until the store
+    /// is reported by page, or until the writer of a token published its bytes): title memory is
+    /// kept their authority (written back behind each submission that writes them).
+    pub(super) open: HashSet<u64>,
+    writes: std::collections::HashMap<u64, Vec<u64>>,
     pub(super) stats: BackStats,
     scratch: Vec<u64>,
 }
@@ -62,6 +70,12 @@ pub(super) struct BackStats {
     pub gpu_kept: u64,
     pub gpu_refilled: u64,
     pub gpu_conflicts: u64,
+    /// `SYNC` requests answered, those that wrote copies back, the copies, and publications of a
+    /// token nobody asked for (rule 32).
+    pub syncs: u64,
+    pub syncs_written_back: u64,
+    pub syncs_copies: u64,
+    pub syncs_unknown_token: u64,
 }
 
 /// The textures a list call may write, by what the call itself says (appended to `out`).
@@ -105,6 +119,10 @@ impl Renderer {
 
     pub(super) fn back_gone(&mut self, id: u64) {
         self.back.gpu_ahead.remove(&id);
+        self.back.open.remove(&id);
+        if let Some(owner) = self.back.marks.remove(&id) {
+            umem::pagesync::written_end(owner);
+        }
         if self.back.readers.remove(&id) {
             self.back.ahead.remove(&id);
             self.back.stats.readers = self.back.readers.len() as u64;
@@ -199,6 +217,85 @@ impl Renderer {
                 self.back.gpu_ahead.remove(&id);
             }
             self.counts.gpu_writes += n as u64;
+        }
+    }
+}
+
+impl Renderer {
+    /// A synchronisation request before a CPU write (`vicrec::event::SYNC`, C8 steps 4 and 5; the
+    /// old renderer's `sync_cpu_access`, docs/xuma/cpu-access-sync.md): the GPU-written copies
+    /// made from the pages it names, through any address of them at this position, are kept with
+    /// title memory as their authority until the write is reported, and those ahead of it are
+    /// written back now. Returns the timeline value the writing thread waits for (0: nothing to
+    /// wait for), for the answer.
+    pub(super) fn sync_cpu_access(&mut self, payload: &[u8]) -> u64 {
+        use xuma_liveproto::cpusync::{parse, what};
+        let Some(r) = parse(payload) else { return 0 };
+        self.back.stats.syncs += 1;
+        // The objects as they are at this position of the stream.
+        self.reach();
+        let mut ids: Vec<u64> = Vec::new();
+        for d in umem::derived::over_pages_at_position(&r.pages) {
+            if let Some(&id) = self.derived.get(&d) {
+                if !ids.contains(&id) && self.images.get(id).is_some_and(|i| i.info.desc.flags & 7 != 0) {
+                    ids.push(id);
+                }
+            }
+        }
+        if r.what == what::WRITE {
+            self.back.writes.entry(r.token).or_default().extend(&ids);
+        } else {
+            self.back.open.extend(&ids);
+        }
+        ids.retain(|id| self.back.gpu_ahead.contains(id));
+        if ids.is_empty() {
+            return 0;
+        }
+        self.back.stats.syncs_copies += ids.len() as u64;
+        self.back.ahead.extend(ids);
+        let before = self.serial;
+        self.write_back_ahead();
+        if self.serial > before {
+            self.back.stats.syncs_written_back += 1;
+            self.serial
+        } else {
+            0
+        }
+    }
+
+    /// The writer of `token` published its bytes (C8 step 5): the copies it opened are closed on
+    /// its account (the fill its report owes them is the registry's, at its position).
+    pub(super) fn cpu_write_published(&mut self, token: u64) {
+        if self.back.writes.remove(&token).is_none() {
+            self.back.stats.syncs_unknown_token += 1;
+            umem::loud::fail("cpu sync: the publication of a write the renderer was never asked to synchronise", || format!("token {token}"));
+        }
+    }
+
+    /// Whether title memory is kept the authority of copy `id` for a CPU write under way.
+    pub(super) fn cpu_open(&self, id: u64) -> bool {
+        self.back.open.contains(&id) || self.back.writes.values().any(|v| v.contains(&id))
+    }
+
+    /// GPU-written copy `id` (made from `range`) holds GPU writes from now on: its pages carry
+    /// its mark (a CPU write there asks first), and while a CPU write may be landing in its
+    /// memory it is written back behind the submission.
+    pub(super) fn back_ahead(&mut self, id: u64, range: (u64, u64)) {
+        if !self.back.marks.contains_key(&id) {
+            let owner = umem::pagesync::new_owner();
+            umem::derived::sync_written(owner, &[range]);
+            self.back.marks.insert(id, owner);
+        }
+        if self.cpu_open(id) {
+            self.back.ahead.insert(id);
+        }
+    }
+
+    /// Copy `id` is registered again over what its address shows now: its mark leaves the old
+    /// pages (set again over the new ones at its next GPU write).
+    pub(super) fn back_remapped(&mut self, id: u64) {
+        if let Some(owner) = self.back.marks.remove(&id) {
+            umem::pagesync::written_end(owner);
         }
     }
 }

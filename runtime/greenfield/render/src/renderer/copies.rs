@@ -63,6 +63,7 @@ impl Renderer {
                 umem::derived::unregister(inv.id);
                 // Filled again from what the address shows now: no GPU write is ahead of it.
                 self.back.gpu_ahead.remove(&id);
+                self.back_remapped(id);
                 self.derived.remove(&inv.id);
                 if let Some((_, range)) = self.derived_of.remove(&id) {
                     // Registered again over what the addresses show now; its guard stands (a
@@ -253,7 +254,13 @@ impl Renderer {
         if self.images.get(id).is_none_or(|i| i.info.desc.flags & 7 == 0) {
             return true;
         }
-        let ahead = self.back.gpu_ahead.contains(&id);
+        // A copy a CPU write may be landing in has title memory as its authority (written back
+        // before the write and behind each submission since): what the write left is filled.
+        let open = self.cpu_open(id);
+        if inv.cause == Cause::PageContent {
+            self.back.open.remove(&id);
+        }
+        let ahead = !open && self.back.gpu_ahead.contains(&id);
         let s = &mut self.back.stats;
         match (inv.cause, ahead) {
             (Cause::GpuContent, true) => {
@@ -287,8 +294,10 @@ impl Renderer {
     /// hold GPU writes it does not from now on.
     pub(super) fn gpu_wrote(&mut self, written: &[u64]) {
         for &id in written {
-            if self.derived_of.contains_key(&id) && self.images.get(id).is_some_and(|i| i.info.desc.flags & 7 != 0) {
+            let Some(&(_, range)) = self.derived_of.get(&id) else { continue };
+            if self.images.get(id).is_some_and(|i| i.info.desc.flags & 7 != 0) {
                 self.back.gpu_ahead.insert(id);
+                self.back_ahead(id, range);
             }
         }
     }

@@ -16,6 +16,8 @@ vkshader = { package = "xuma-vkshader", path = "../vkshader" }
 xuma-translate = { path = "../translate" }
 # The one memory authority: the device, the budget, the title window.
 umem = { path = "../umem" }
+# The answer side of the CPU-access synchronisation (SYNC events: their payload, the answers).
+xuma-liveproto = { path = "../liveproto" }
 ash = "=0.38.0"
 # The translator's meta (JSON) and its database (the probes read translations).
 serde_json = "1"

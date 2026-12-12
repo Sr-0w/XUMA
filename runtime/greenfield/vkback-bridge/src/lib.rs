@@ -638,6 +638,7 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
     }));
     // A title thread that waits before a store (`OP_LIVE_SYNC`, xuma_liveproto::cpusync) is answered.
     r.on_sync = Some(Box::new(|token, serial| xuma_liveproto::cpusync::done(token, serial)));
+    xuma_liveproto::cpusync::set_timeline(r.g.dev.clone(), r.timeline());
     // Page mappings in queue order (xuma_liveproto::maporder, the protocol shared with the PE side):
     // released to the remapper when the render queue reaches them, waited for before what follows.
     r.on_remap = Some(Box::new(|seq| {
