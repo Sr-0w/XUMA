@@ -1393,6 +1393,11 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     // Ahead of the protection.
     PROTECTED.set(block);
     if gpu_only_blocks(block, block + 1) { g.protected.insert(block); return true; } // nothing CPU-mapped to protect
+    // Armed for reads (readguard.rs): no access now, read-only when disarmed.
+    if readguard::keep(block, PAGE_READONLY) {
+        g.protected.insert(block);
+        return true;
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1421,6 +1426,10 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn set_read_only(from: usize, to: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if gpu_only_blocks(from, to) { return true; } // nothing CPU-mapped to protect (gpuonly.rs)
+    // Blocks armed for reads (readguard.rs) keep no access and get read-only back when disarmed.
+    if (from..to).any(readguard::is_armed) {
+        return (from..to).fold(true, |all, b| (readguard::keep(b, PAGE_READONLY) || set_read_only(b, b + 1)) & all);
+    }
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1613,6 +1622,8 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if first >= last {
         return 0;
     }
+    // A writer let in was synchronised: blocks armed for reads are disarmed (readguard.rs).
+    readguard::opening(first, last);
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
@@ -1940,6 +1951,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
             _ => g.changing.push((first, last)),
         }
     }
+    readguard::forget(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.protected.remove(block);
@@ -2064,6 +2076,7 @@ mod guard;
 use guard::guard;
 mod c8trace;
 mod prewrite;
+pub(crate) mod readguard;
 pub use prewrite::{By, TitleWrite, see_pre_writes, title_write, title_write_pages, title_write_reopen};
 pub(crate) use prewrite::store as store_without_fault;
 use live::{live_note, live_reopen};
@@ -2074,6 +2087,8 @@ use live::{origin, with_origin};
 /// of the crash reporter's.
 pub(crate) fn install() {
     c8trace::start();
+    // The renderer arms the pages of copies ahead of their title memory (M18).
+    umem::pagesync::set_read_hook(readguard::arm);
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -2099,6 +2114,16 @@ pub(crate) fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
+            // A read of an armed block (readguard.rs): the copies over its page written back first.
+            if ours.is_none()
+                && r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                && r.NumberParameters >= 2
+                && r.ExceptionInformation[0] == READ
+                && readguard::is_armed(r.ExceptionInformation[1] / BLOCK)
+                && readguard::read_fault(r.ExceptionInformation[1])
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             return match ours {
                 Some(exit) => fail(exit),
                 None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -2119,7 +2144,7 @@ pub(crate) fn install() {
         let state = c8trace::block_state(block);
         let rip = r.ExceptionAddress as usize;
         let mut synced = c8trace::SYNC_NONE;
-        if ours.is_none() && PROTECTED.any(block, block + 1) {
+        if ours.is_none() && (PROTECTED.any(block, block + 1) || readguard::is_armed(block)) {
             synced = prewrite::store(at);
         }
         c8trace::note(if ours.is_some() { c8trace::Path::OursFault } else { c8trace::Path::Fault }, at, rip, state, synced);

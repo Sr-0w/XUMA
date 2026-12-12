@@ -222,6 +222,18 @@ impl Roots {
         self.constants.get(slot as usize * ROOT_DWORDS + dword as usize).copied().unwrap_or(0)
     }
 
+    /// Root slot `slot`'s descriptor table address (0: unset).
+    #[inline]
+    pub fn table_at(&self, slot: u8) -> u64 {
+        self.table(slot)
+    }
+
+    /// Root slot `slot`'s view address (0: unset).
+    #[inline]
+    pub fn view_at(&self, slot: u8) -> u64 {
+        self.view(slot)
+    }
+
     #[inline]
     fn table(&self, slot: u8) -> u64 {
         self.tables[slot as usize % ROOT_SLOTS]

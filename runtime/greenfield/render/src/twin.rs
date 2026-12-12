@@ -10,9 +10,9 @@
 //!
 //! **What Vulkan offers.** No storage depth image. So a depth texture viewed for unordered access
 //! gets one colour image per plane (R16_UNORM for 16-bit depth, R32_SFLOAT for 32-bit, R8_UINT for
-//! stencil) that its unordered views show, and the two sides are copied into each other through
-//! a buffer of ours (a depth aspect and a colour image cannot be copied into each other directly
-//! without VK_KHR_maintenance8).
+//! stencil) that its unordered views show, and the two sides are copied into each other directly
+//! (VK_KHR_maintenance8: copies between a depth or stencil aspect and a colour image; a device
+//! without it gets no twin, refused aloud, never a copy through a buffer).
 //!
 //! **Where the copies go (C9.2: at the consumer's queue position).** D3D12 orders every use of a
 //! depth texture by the title's own barriers: a depth-stencil texture is never promoted
@@ -46,23 +46,28 @@ const LAYOUTS_UNORDERED: [u32; 3] = [3, 20, 26];
 /// All subresources.
 const ALL: u32 = 0xffff_ffff;
 
-/// One plane's twin: its colour image and, per subresource (layer-major, then level), the copy
-/// region of the depth side and of the twin side (same buffer offsets).
+/// One plane's twin: its colour image and, per subresource (layer-major, then level), the
+/// subresource of the depth side, of the twin side, and their extent.
 #[derive(Clone, Debug)]
 pub struct TwinPlane {
     pub image: vk::Image,
     pub format: vk::Format,
     pub aspect: vk::ImageAspectFlags,
-    pub regions: Vec<(vk::BufferImageCopy, vk::BufferImageCopy)>,
+    pub regions: Vec<Region>,
+}
+
+/// One subresource of a plane: the depth side, the twin side, the extent.
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub depth: vk::ImageSubresourceLayers,
+    pub twin: vk::ImageSubresourceLayers,
+    pub extent: vk::Extent3D,
 }
 
 /// The twins of one depth texture (what the lists read; the images own the memory).
 #[derive(Clone, Debug)]
 pub struct Twin {
     pub depth: vk::Image,
-    /// The buffer the copies go through; null when the device copies depth and colour into each
-    /// other directly (VK_KHR_maintenance8: no buffer, half the traffic).
-    pub buffer: vk::Buffer,
     pub mips: u32,
     pub layers: u32,
     /// Plane 0 (depth), then plane 1 (stencil) when the format has one.
@@ -180,54 +185,30 @@ pub fn at_groups<T: Twins + ?Sized>(tape: &mut Tape, twins: &T, groups: &[Barrie
     n
 }
 
-/// The copies of `subs` from one side of `t` to the other: the earlier work of `src` done, the
-/// side copied into the buffer and from it into the other side, then visible to `dst`. Returns
-/// the regions copied.
+/// The copies of `subs` from one side of `t` to the other: the earlier work of `src` done, one
+/// direct image copy per subresource, then visible to `dst`. Returns the regions copied.
 fn copy(tape: &mut Tape, t: &Twin, dir: Dir, subs: Subs, src: S, dst: S, dst_access: A) -> u32 {
     let mut n = 0;
     let mips = t.mips.max(1);
-    fn sel<'a>(p: &'a TwinPlane, plane: u32, mips: u32, subs: Subs) -> impl Iterator<Item = (usize, &'a (vk::BufferImageCopy, vk::BufferImageCopy))> + 'a {
+    fn sel<'a>(p: &'a TwinPlane, plane: u32, mips: u32, subs: Subs) -> impl Iterator<Item = &'a Region> + 'a {
         p.regions.iter().enumerate().filter(move |(i, _)| {
             let (layer, mip) = (*i as u32 / mips, *i as u32 % mips);
             (subs.planes.0..subs.planes.1).contains(&plane) && (subs.layers.0..subs.layers.1).contains(&layer) && (subs.mips.0..subs.mips.1).contains(&mip)
-        })
+        }).map(|(_, r)| r)
     }
     if !t.planes.iter().enumerate().any(|(k, p)| sel(p, k as u32, mips, subs).next().is_some()) {
         return 0;
     }
-    if t.buffer == vk::Buffer::null() {
-        tape.barrier(&[MemBarrier { src_stage: src, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE }], &[]);
-        for (k, p) in t.planes.iter().enumerate() {
-            for (_, &(depth_side, twin_side)) in sel(p, k as u32, mips, subs) {
-                let (from, to) = match dir {
-                    Dir::ToTwin => ((t.depth, depth_side), (p.image, twin_side)),
-                    Dir::ToDepth => ((p.image, twin_side), (t.depth, depth_side)),
-                };
-                let c = vk::ImageCopy { src_subresource: from.1.image_subresource, src_offset: vk::Offset3D::default(), dst_subresource: to.1.image_subresource, dst_offset: vk::Offset3D::default(), extent: from.1.image_extent };
-                tape.copy_image(from.0, to.0, &[c]);
-                n += 1;
-            }
-        }
-        tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: dst, dst_access }], &[]);
-        return n;
-    }
     tape.barrier(&[MemBarrier { src_stage: src, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE }], &[]);
     for (k, p) in t.planes.iter().enumerate() {
-        for (_, &(depth_side, twin_side)) in sel(p, k as u32, mips, subs) {
-            match dir {
-                Dir::ToTwin => tape.copy_from_image(t.depth, t.buffer, &[depth_side]),
-                Dir::ToDepth => tape.copy_from_image(p.image, t.buffer, &[twin_side]),
-            }
+        for r in sel(p, k as u32, mips, subs) {
+            let (from, to) = match dir {
+                Dir::ToTwin => ((t.depth, r.depth), (p.image, r.twin)),
+                Dir::ToDepth => ((p.image, r.twin), (t.depth, r.depth)),
+            };
+            let c = vk::ImageCopy { src_subresource: from.1, src_offset: vk::Offset3D::default(), dst_subresource: to.1, dst_offset: vk::Offset3D::default(), extent: r.extent };
+            tape.copy_image(from.0, to.0, &[c]);
             n += 1;
-        }
-    }
-    tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ }], &[]);
-    for (k, p) in t.planes.iter().enumerate() {
-        for (_, &(depth_side, twin_side)) in sel(p, k as u32, mips, subs) {
-            match dir {
-                Dir::ToTwin => tape.copy_to_image(t.buffer, p.image, &[twin_side]),
-                Dir::ToDepth => tape.copy_to_image(t.buffer, t.depth, &[depth_side]),
-            }
         }
     }
     tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: dst, dst_access }], &[]);
@@ -235,20 +216,17 @@ fn copy(tape: &mut Tape, t: &Twin, dir: Dir, subs: Subs, src: S, dst: S, dst_acc
 }
 
 /// The regions of one plane of a depth image of `extent`, `mips` levels and `layers` layers whose
-/// aspect `aspect` has `texel` bytes, starting at buffer offset `at`; returns them and the offset
-/// after them. Buffer offsets of depth and stencil copies are multiples of 4 (16 here).
-pub fn regions(extent: vk::Extent3D, mips: u32, layers: u32, aspect: vk::ImageAspectFlags, texel: u64, mut at: u64) -> (Vec<(vk::BufferImageCopy, vk::BufferImageCopy)>, u64) {
+/// aspect is `aspect`, layer-major then level.
+pub fn regions(extent: vk::Extent3D, mips: u32, layers: u32, aspect: vk::ImageAspectFlags) -> Vec<Region> {
     let mut out = Vec::with_capacity((mips * layers) as usize);
     for layer in 0..layers.max(1) {
         for mip in 0..mips.max(1) {
             let e = vk::Extent3D { width: (extent.width >> mip).max(1), height: (extent.height >> mip).max(1), depth: (extent.depth >> mip).max(1) };
             let sub = |a| vk::ImageSubresourceLayers { aspect_mask: a, mip_level: mip, base_array_layer: layer, layer_count: 1 };
-            let r = |a| vk::BufferImageCopy { buffer_offset: at, buffer_row_length: 0, buffer_image_height: 0, image_subresource: sub(a), image_offset: vk::Offset3D::default(), image_extent: e };
-            out.push((r(aspect), r(vk::ImageAspectFlags::COLOR)));
-            at = (at + u64::from(e.width) * u64::from(e.height) * u64::from(e.depth) * texel).next_multiple_of(16);
+            out.push(Region { depth: sub(aspect), twin: sub(vk::ImageAspectFlags::COLOR), extent: e });
         }
     }
-    (out, at)
+    out
 }
 
 /// The colour format and texel bytes of plane `plane` of a depth image of format `f` (`None`:
@@ -307,24 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn a_d16s8_texture_has_a_r16_and_a_r8_plane_with_aligned_regions() {
+    fn a_d16s8_texture_has_a_r16_and_a_r8_plane() {
         assert_eq!(plane_format(vk::Format::D16_UNORM_S8_UINT, 0).map(|p| p.0), Some(vk::Format::R16_UNORM));
         assert_eq!(plane_format(vk::Format::D16_UNORM_S8_UINT, 1).map(|p| p.0), Some(vk::Format::R8_UINT));
         assert_eq!(plane_format(vk::Format::D32_SFLOAT, 1), None);
         let e = vk::Extent3D { width: 2560, height: 1440, depth: 1 };
-        let (r0, end0) = regions(e, 1, 1, vk::ImageAspectFlags::DEPTH, 2, 0);
-        let (r1, end1) = regions(e, 1, 1, vk::ImageAspectFlags::STENCIL, 1, end0);
-        assert_eq!((r0.len(), r1.len()), (1, 1));
-        assert_eq!(end0, 2560 * 1440 * 2);
-        assert_eq!(r1[0].0.buffer_offset, end0);
-        assert_eq!(end1, end0 + 2560 * 1440);
-        assert_eq!(r1[0].0.image_subresource.aspect_mask, vk::ImageAspectFlags::STENCIL);
-        assert_eq!(r1[0].1.image_subresource.aspect_mask, vk::ImageAspectFlags::COLOR);
-        // Levels: each offset a multiple of 16.
-        let (r, _) = regions(vk::Extent3D { width: 33, height: 17, depth: 1 }, 3, 2, vk::ImageAspectFlags::DEPTH, 2, 0);
+        let r1 = regions(e, 1, 1, vk::ImageAspectFlags::STENCIL);
+        assert_eq!((r1[0].depth.aspect_mask, r1[0].twin.aspect_mask), (vk::ImageAspectFlags::STENCIL, vk::ImageAspectFlags::COLOR));
+        let r = regions(vk::Extent3D { width: 33, height: 17, depth: 1 }, 3, 2, vk::ImageAspectFlags::DEPTH);
         assert_eq!(r.len(), 6);
-        assert!(r.iter().all(|x| x.0.buffer_offset % 16 == 0));
-        assert_eq!(r[4].0.image_subresource.base_array_layer, 1);
+        assert_eq!((r[4].depth.base_array_layer, r[4].depth.mip_level, r[4].extent.width), (1, 1, 16));
     }
 
     struct One(Twin);
@@ -336,12 +306,11 @@ mod tests {
 
     fn twin() -> Twin {
         let e = vk::Extent3D { width: 64, height: 32, depth: 1 };
-        let (r0, end) = regions(e, 1, 1, vk::ImageAspectFlags::DEPTH, 2, 0);
-        let (r1, _) = regions(e, 1, 1, vk::ImageAspectFlags::STENCIL, 1, end);
+        let r0 = regions(e, 1, 1, vk::ImageAspectFlags::DEPTH);
+        let r1 = regions(e, 1, 1, vk::ImageAspectFlags::STENCIL);
         use ash::vk::Handle;
         Twin {
             depth: vk::Image::from_raw(1),
-            buffer: vk::Buffer::from_raw(2),
             mips: 1,
             layers: 1,
             planes: vec![
@@ -351,12 +320,12 @@ mod tests {
         }
     }
 
-    /// With VK_KHR_maintenance8 (no buffer): one direct copy per plane between the depth aspect
-    /// and the twin, in the barrier's direction, inside the barrier's stages.
+    /// One direct copy per plane between the depth aspect and the twin (VK_KHR_maintenance8; no
+    /// buffer anywhere), in the barrier's direction, inside the barrier's stages.
     #[test]
     fn with_direct_copies_each_plane_is_one_image_copy() {
         use crate::tape::Op;
-        let t = One(Twin { buffer: vk::Buffer::null(), ..twin() });
+        let t = One(twin());
         let mut tape = Tape::default();
         assert_eq!(at_barriers(&mut tape, &t, &[ResBarrier::Transition { resource: 7, subresource: ALL, before: 0x8, after: 0x20, flags: 0 }]), 2);
         assert_eq!(tape.ops.len(), 4);
@@ -384,18 +353,17 @@ mod tests {
         ]);
         assert_eq!(n, 2);
         let ops: Vec<Op> = tape.ops.clone();
-        assert!(matches!(ops[1], Op::CopyFromImage { src, .. } if src == t.0.depth));
-        assert!(matches!(ops[2], Op::CopyFromImage { src, .. } if src == t.0.depth));
-        assert!(matches!(ops[4], Op::CopyToImage { dst, .. } if dst == t.0.planes[0].image));
-        assert!(matches!(ops[5], Op::CopyToImage { dst, .. } if dst == t.0.planes[1].image));
-        assert_eq!(ops.len(), 7);
+        assert!(matches!(ops[1], Op::CopyImage { src, dst, .. } if src == t.0.depth && dst == t.0.planes[0].image));
+        assert!(matches!(ops[2], Op::CopyImage { src, dst, .. } if src == t.0.depth && dst == t.0.planes[1].image));
+        assert_eq!(ops.len(), 4);
+        assert!(!ops.iter().any(|o| matches!(o, Op::CopyFromImage { .. } | Op::CopyToImage { .. })), "no copy through a buffer");
         let first = &tape.mem_barriers[0];
         assert!(first.src_stage.contains(S::LATE_FRAGMENT_TESTS) && first.dst_stage == S::COPY);
         // Out of unordered access, the stencil plane only (subresource 1): its twin into it.
         let mut tape = Tape::default();
         assert_eq!(at_barriers(&mut tape, &t, &[ResBarrier::Transition { resource: 7, subresource: 1, before: 0x8, after: 0x20, flags: 0 }]), 1);
-        assert!(matches!(tape.ops[1], Op::CopyFromImage { src, .. } if src == t.0.planes[1].image));
-        assert!(matches!(tape.ops[3], Op::CopyToImage { dst, .. } if dst == t.0.depth));
+        assert!(matches!(tape.ops[1], Op::CopyImage { src, dst, .. } if src == t.0.planes[1].image && dst == t.0.depth));
+        assert_eq!(tape.ops.len(), 3);
         let last = tape.mem_barriers.last().unwrap();
         assert!(last.src_stage == S::COPY && last.dst_stage.contains(S::EARLY_FRAGMENT_TESTS));
         // A UAV barrier, or a transition between two other states: nothing.

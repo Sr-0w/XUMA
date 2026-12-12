@@ -308,7 +308,29 @@ impl Renderer {
             if self.images.get(id).is_some_and(|i| i.info.desc.flags & 7 != 0) {
                 self.back.gpu_ahead.insert(id);
                 self.back_ahead(id, range);
+                self.back_read_guard(id);
             }
+        }
+    }
+}
+
+impl Renderer {
+    /// A list's title GPU stores (C9.5, stores.rs), at this Execute's position: the ranges its
+    /// roots name and the unordered buffer views of the table records it stores through, told
+    /// to the derived registry as the title's own bytes. The copies made from them are filled
+    /// again before later work; a GPU-written texture over them takes them as newer than its
+    /// image (`ahead_owes`: a title write is merged byte for byte).
+    pub(super) fn title_stores_told(&mut self, mut ranges: Vec<(u64, u64)>, records: &[[u32; 3]], counts: &crate::stores::StoreCounts) {
+        self.counts.stores.add(counts);
+        for &w in records {
+            match crate::stores::record_range(self.table.resolve_ref(w), |id| self.t.res.buffer(id).map(|b| (b.address, b.size))) {
+                Some((a, n)) => crate::stores::push_merged(&mut ranges, a, n),
+                None => self.counts.stores.records_unresolved += 1,
+            }
+        }
+        if !ranges.is_empty() {
+            umem::derived::wrote_all_at(&ranges, self.position, umem::derived::Writer::Title);
+            self.counts.title_stores += ranges.len() as u64;
         }
     }
 }

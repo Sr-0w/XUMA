@@ -11,7 +11,10 @@
 //!
 //! An image let go retires behind the submission being built (C4: work recorded may name it),
 //! so 2 and 3 give room to the next allocation, not to this one: [`Renderer::keep_room`] runs
-//! them at each Present ahead of need, and [`Renderer::room`] waits for what they let go before.
+//! them at each Present ahead of need (one Present of slack: [`ROOM_LOW`]), and
+//! [`Renderer::room`] takes back what the GPU passed already. Nothing here waits for the GPU: an
+//! ask the room cannot answer now is refused (the caller places the memory elsewhere: RT on the
+//! PC's memory) and the room it let go serves the next asks.
 //! Neither changes a picture: what is let go is made again, the same, when next named.
 
 use super::Renderer;
@@ -37,9 +40,9 @@ impl Renderer {
     }
 
     /// Makes `bytes` of `kind` room under the budget's limit at this position: true when the
-    /// room is there. The memory of images that ended is waited for; what is idle is let go for
-    /// the next asks (it retires behind the submission being built), and waited for when that
-    /// is already submitted.
+    /// room is there. The memory of images that ended and that the GPU passed comes back; what is
+    /// idle is let go for the next asks (it retires behind the submission being built). Never a
+    /// wait for the GPU.
     pub fn room(&mut self, kind: umem::Kind, bytes: u64) -> bool {
         self.room_stats.asked += 1;
         let need = bytes as i64;
@@ -48,8 +51,12 @@ impl Renderer {
             return true;
         }
         if kind == umem::Kind::Vram {
-            // What ended already, then what is idle (for the asks that follow).
-            while self.room_now(kind) < need && self.images.reclaim_retiring(&self.g) {}
+            // What ended and the GPU passed already (no wait on the submit path: what work in
+            // flight may still read comes back later), then what is idle (for the asks that
+            // follow).
+            // SAFETY: a query of the renderer's live timeline.
+            let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+            self.images.reclaim_done(&self.g, done);
             if self.room_now(kind) < need {
                 self.let_go(need - self.room_now(kind) + ROOM_LOW);
             }

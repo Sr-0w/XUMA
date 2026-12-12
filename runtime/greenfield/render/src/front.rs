@@ -33,6 +33,8 @@ pub struct PipelineEntry {
     pub stages: vk::ShaderStageFlags,
     /// The driver found it in the pipeline cache (creation feedback): no cold compile.
     pub cached: bool,
+    /// Where its programs store into title memory (C9.5, stores.rs).
+    pub stores: crate::stores::StoreSet,
 }
 
 /// A render target or depth attachment the front made from a target record. Two are the same
@@ -252,6 +254,11 @@ pub struct ListBuilder {
     /// Title memory the list's GPU work writes (copies): (address, length), told to the derived
     /// registry so the copies made from those bytes are filled again (C8.7).
     pub gpu_writes: Vec<(u64, u64)>,
+    /// Title memory the title's own programs store into (C9.5, stores.rs): ranges through roots,
+    /// and the records of the table views they store through (resolved by the renderer).
+    pub title_stores: Vec<(u64, u64)>,
+    pub store_records: Vec<[u32; 3]>,
+    pub store_counts: crate::stores::StoreCounts,
     /// The list's image writes, for the alias census (renderer/coherence.rs): the resources it
     /// binds as targets, the ones its barriers say were written, the destinations of its copies.
     pub writes: crate::coherence::Writes,
@@ -395,6 +402,9 @@ impl Default for ListBuilder {
             dgc: None,
             indirect_error: None,
             gpu_writes: Vec::new(),
+            title_stores: Vec::new(),
+            store_records: Vec::new(),
+            store_counts: Default::default(),
             writes: Default::default(),
             list_pos: 0,
             rt_ordinal: 0,
@@ -440,6 +450,9 @@ impl ListBuilder {
         self.rt_ordinal = 0;
         self.at = 0;
         self.gpu_writes.clear();
+        self.title_stores.clear();
+        self.store_records.clear();
+        self.store_counts = Default::default();
         self.writes.clear();
         self.compute.reset();
         self.graphics.reset();
@@ -465,6 +478,9 @@ impl ListBuilder {
     pub fn resume(&mut self, tape: Tape) -> Tape {
         self.end_pass();
         self.gpu_writes.clear();
+        self.title_stores.clear();
+        self.store_records.clear();
+        self.store_counts = Default::default();
         self.writes.clear();
         self.stamps.clear();
         self.stats = ListStats::default();
@@ -943,6 +959,8 @@ impl ListBuilder {
         let mut block = [0u32; PUSH_WORDS];
         let roots = if compute { &self.compute } else { &self.graphics };
         p.push.fill(roots, &ctx, &mut block);
+        // (Once per op: `push` runs right before each draw or dispatch.)
+        crate::stores::note(&p.stores, |s| roots.view_at(s), |s| roots.table_at(s), crate::selfread::read, &mut self.title_stores, &mut self.store_records, &mut self.store_counts);
         let len = p.push.len;
         if len == 0 {
             return;
@@ -1909,7 +1927,7 @@ mod tests {
 
     fn cat() -> Cat {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0), (1, 1, 2, 0)], user_dwords: 2 }]).unwrap();
-        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached: true } }
+        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached: true, stores: Default::default() } }
     }
 
     /// A catalog with one RT record: a title's compacting copy of a bottom level (nothing but the
@@ -2357,7 +2375,7 @@ mod tests {
     #[test]
     fn a_draw_loop_opens_one_pass_and_sets_state_once() {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, stores: Default::default() } };
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
         let mut b = ListBuilder::default();
@@ -2412,7 +2430,7 @@ mod tests {
     #[test]
     fn a_vertex_draw_after_a_mesh_draw_sets_its_vertex_state_again() {
         let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let entry = |id, stages| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: 1, restart: false, stages, cached: true };
+        let entry = |id, stages| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: 1, restart: false, stages, cached: true, stores: Default::default() };
         let c = MeshCat(GfxCat { p: entry(5, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT) }, entry(9, vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT));
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
@@ -2446,7 +2464,7 @@ mod tests {
     #[test]
     fn every_vertex_slot_the_pipeline_reads_is_bound() {
         let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let entry = |id, slots| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: slots, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true };
+        let entry = |id, slots| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: slots, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, stores: Default::default() };
         let c = MeshCat(GfxCat { p: entry(5, 0b1) }, entry(9, 0b101));
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
@@ -2508,7 +2526,7 @@ mod tests {
 
     fn clear_setup() -> (ClearCat, crate::stream::ListRec) {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let c = ClearCat(GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } });
+        let c = ClearCat(GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, stores: Default::default() } });
         let mut list = crate::stream::ListRec::default();
         for (handle, resource) in [(0x500, 42), (0x600, 43), (0x700, 44)] {
             list.targets.push((handle, frame::views::TargetRecord { tag: 0, described: false, resource, desc: [0; 6] }));

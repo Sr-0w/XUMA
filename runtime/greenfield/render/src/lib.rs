@@ -54,6 +54,7 @@ pub mod sampler;
 pub mod sched;
 pub mod staging;
 pub mod selfread;
+pub mod stores;
 pub mod stream;
 pub mod tape;
 pub mod twin;

@@ -33,6 +33,8 @@ pub struct Translation {
     pub wave: Option<u32>,
     /// A vertex shader's input signature: (semantic name, index, register, system value).
     pub inputs: Vec<(String, u32, u32, u32)>,
+    /// Where the program stores into title memory (the meta's `stores`, C9.5).
+    pub stores: crate::stores::StoreSet,
 }
 
 /// A set 2 layout and its samplers, by the samplers' description.
@@ -256,6 +258,6 @@ pub fn build_compute(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::Pi
             let cached = fb.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
             dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached, stores: t.stores.clone() })
         }
 }

@@ -106,7 +106,8 @@ pub struct Invalidation {
 /// Who wrote title memory (contract C8.2; docs/xuma/one-write-path.md section 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Writer {
-    /// The title's side, byte for byte: DirectStorage, a kernel read, an HLE copy.
+    /// The title's side, byte for byte: DirectStorage, a kernel read, an HLE copy, a store of the
+    /// title's own GPU programs into title memory (C9.5, the translator's writer sets).
     Title,
     /// The title's CPU as the page guards see it: a store somewhere in the range (the guards'
     /// block), not necessarily in the bytes of every object the range overlaps.

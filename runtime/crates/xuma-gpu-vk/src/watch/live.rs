@@ -555,6 +555,14 @@ fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: imp
         if super::gpu_only_blocks(from, to) {
             return true;
         }
+        // Armed for reads (readguard.rs): no access now, read-only when disarmed.
+        if (from..to).any(super::readguard::is_armed) {
+            return (from..to).all(|b| super::readguard::keep(b, PAGE_READONLY) || {
+                let mut old = 0;
+                // SAFETY: title memory; only its protection changes.
+                unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 }
+            });
+        }
         let mut old = 0;
         // SAFETY: title memory; only its protection changes.
         unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 }
