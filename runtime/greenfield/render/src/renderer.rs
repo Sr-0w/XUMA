@@ -274,6 +274,12 @@ impl Renderer {
         // later Execute: the Execute that needs it waits here (`wait_pipelines`).
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(2);
         let compiler = crate::compile::Compiler::new(g.dev.clone(), threads).map_err(|e| format!("compile threads: {e}"))?;
+        // The passes are the title's targets and the pipelines its states' formats: where one has
+        // an attachment the other does not, only VK_EXT_dynamic_rendering_unused_attachments makes
+        // the draw valid (umem create.rs).
+        if !umem::dynamic_rendering_unused_attachments() {
+            umem::loud::fail("xuma-render: the device has no VK_EXT_dynamic_rendering_unused_attachments", || "draws whose pipeline and pass name different attachments are invalid usage".into());
+        }
         let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };

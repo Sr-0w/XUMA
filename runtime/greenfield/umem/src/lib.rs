@@ -1554,6 +1554,14 @@ pub fn device_generated_commands() -> bool {
     DEVICE_GENERATED_COMMANDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub(crate) static UNUSED_ATTACHMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device took VK_EXT_dynamic_rendering_unused_attachments (a renderer device): a pass
+/// and the pipelines drawn in it may differ where one side has no attachment.
+pub fn dynamic_rendering_unused_attachments() -> bool {
+    UNUSED_ATTACHMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `VKB_BREADCRUMB=1`: GPU breadcrumbs (diagnostics, off by default). Read once.
 pub fn breadcrumbs_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
