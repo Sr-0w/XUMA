@@ -173,3 +173,30 @@ fn every_allocation_goes_through_the_budget() {
     let found = unbooked_calls(&dir, &[("binds.rs", ".free_memory(", 2)]);
     assert!(found.is_empty(), "allocation sites outside the budget:\n{}", found.join("\n"));
 }
+
+#[test]
+fn a_device_refusal_is_the_limit_until_it_is_old() {
+    // The driver's budget says 64 MiB; others hold part of the card and the device refuses at 40.
+    let b = books(64 * MIB, 64 * MIB);
+    let held = b.charge(Account::TextureCopy, 40 * MIB, Kind::Vram).unwrap();
+    let c = b.charge(Account::TextureCopy, 8 * MIB, Kind::Vram).unwrap();
+    b.refused(c, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+    assert_eq!(b.room(Kind::Vram), 0, "the refused charge left the books and no room is left");
+    assert!(b.charge(Account::TextureCopy, MIB, Kind::Vram).is_err());
+    // Memory let go is room again, under the same limit.
+    held.release();
+    assert_eq!(b.room(Kind::Vram), 40 * MIB as i64);
+
+    let t = std::time::Instant::now();
+    let mut h = Heap { held: 40 * MIB, device_budget: 64 * MIB, ..Default::default() };
+    h.refuse(t);
+    h.set_limit(t + REFUSAL_HOLDS / 2);
+    assert_eq!(h.limit, 40 * MIB);
+    h.set_limit(t + REFUSAL_HOLDS);
+    assert_eq!((h.limit, h.refused), (64 * MIB, None), "an old refusal no longer bounds");
+    // Another failure (a host one) says nothing about the card.
+    let b = books(64 * MIB, 64 * MIB);
+    let c = b.charge(Account::TextureCopy, 8 * MIB, Kind::Vram).unwrap();
+    b.refused(c, vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    assert_eq!(b.room(Kind::Vram), 64 * MIB as i64);
+}

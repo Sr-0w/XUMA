@@ -272,6 +272,35 @@ struct Heap {
     limit: u64,
     /// A cut of the limit below the device's budget ([`Accounts::set_cap`]).
     cap: Option<u64>,
+    /// What the books held when the device last refused an allocation here, and when
+    /// ([`Heap::refuse`]).
+    refused: Option<(u64, std::time::Instant)>,
+}
+
+/// How long a refusal bounds the heap's limit: others' use changes, so the bound is tried again.
+const REFUSAL_HOLDS: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Heap {
+    /// The limit from the device's numbers, the cap and the last refusal.
+    fn set_limit(&mut self, now: std::time::Instant) {
+        // Others' use: the device's usage less our books. The driver may not count all of our
+        // books in its usage (imported host memory): then others' use reads as none.
+        let others = self.device_usage.saturating_sub(self.held);
+        self.limit = self.device_budget.saturating_sub(others).min(self.cap.unwrap_or(u64::MAX));
+        match self.refused {
+            Some((held, at)) if now.duration_since(at) < REFUSAL_HOLDS => self.limit = self.limit.min(held),
+            _ => self.refused = None,
+        }
+    }
+
+    /// The device refused memory with the books at `held`: that is the limit, whatever the
+    /// driver's budget says. (Windows, AMD: the budget is a constant and the usage reads 0, so
+    /// what other processes hold never shows; xr61: 1.4 GB of others, 29,242 refusals with
+    /// 0.6 GB of room on the books.)
+    fn refuse(&mut self, now: std::time::Instant) {
+        self.refused = Some((self.held, now));
+        self.limit = self.limit.min(self.held);
+    }
 }
 
 struct Retiring {
@@ -378,6 +407,18 @@ impl Accounts {
         Ok(Charge { books: books.clone(), b, live: true })
     }
 
+    /// A failed `vkAllocateMemory` of charge `c`: the charge leaves the books, and a device out of
+    /// memory bounds the heap's limit ([`Heap::refuse`]).
+    fn refused(&self, c: Charge, e: vk::Result) {
+        let heap = c.b.heap as usize;
+        c.release();
+        if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY {
+            if let Some(h) = self.lock().heaps.get_mut(heap) {
+                h.refuse(std::time::Instant::now());
+            }
+        }
+    }
+
     fn book_unchecked(&self, b: Booking) {
         Accounts::add(&mut self.lock(), b);
     }
@@ -467,17 +508,12 @@ impl Accounts {
         }
         unsafe { q.instance.get_physical_device_memory_properties2(q.pdev, &mut p2) };
         let mp = p2.memory_properties;
+        let now = std::time::Instant::now();
         let mut st = self.lock();
         for (i, h) in st.heaps.iter_mut().enumerate().take(mp.memory_heap_count as usize) {
             h.size = mp.memory_heaps[i].size;
             (h.device_budget, h.device_usage) = if q.has_budget { (bud.heap_budget[i], bud.heap_usage[i]) } else { (h.size, 0) };
-            // Others' use: the device's usage less our books. The driver may not count all of our
-            // books in its usage (imported host memory): then others' use reads as none.
-            let others = if h.device_usage > h.held { h.device_usage - h.held } else { 0 };
-            h.limit = if h.device_budget > others { h.device_budget - others } else { 0 };
-            if let Some(c) = h.cap {
-                h.limit = h.limit.min(c);
-            }
+            h.set_limit(now);
         }
     }
 
@@ -825,7 +861,7 @@ pub fn allocate_memory(device: &ash::Device, info: &vk::MemoryAllocateInfo<'_>, 
             Ok(m)
         }
         Err(e) => {
-            c.release();
+            books.refused(c, e);
             Err(e)
         }
     }
@@ -848,7 +884,7 @@ pub fn allocate_memory_within(device: &ash::Device, info: &vk::MemoryAllocateInf
             Ok(Some(m))
         }
         Err(e) => {
-            c.release();
+            books.refused(c, e);
             Err(e)
         }
     }

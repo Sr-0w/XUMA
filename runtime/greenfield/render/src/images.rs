@@ -273,6 +273,11 @@ fn has_stencil(f: vk::Format) -> bool {
 }
 
 impl Images {
+    /// Bytes of the shared blocks no image holds.
+    pub fn free_in_blocks(&self) -> u64 {
+        (self.stats.blocks * BLOCK).saturating_sub(self.stats.block_bytes_used)
+    }
+
     /// The renderer's timeline (the values `gone` is called with are its).
     pub fn set_timeline(&mut self, timeline: vk::Semaphore) {
         self.timeline = timeline;

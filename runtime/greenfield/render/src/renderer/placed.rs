@@ -414,20 +414,22 @@ impl Renderer {
         // room they free reaches the target (memory comes back once the GPU passed them).
         // At most once every [`PRESSURE_EVERY`] Presents (the scan is over every placed texture),
         // or at once when an image just met the card's limit (Images::make_room).
-        let limit_hits = self.images.stats.limit_waits + self.images.stats.limit_overruns;
+        let limit_hits = self.images.stats.limit_waits + self.images.stats.limit_overruns + self.images.stats.device_refused;
         let at_limit = limit_hits > self.placed.limit_hits_seen;
         self.placed.limit_hits_seen = limit_hits;
         if !at_limit && self.presents % PRESSURE_EVERY != 0 {
             return;
         }
-        let room = umem::budget::for_device(self.g.dev.handle()).map_or(i64::MAX, |a| a.room(umem::Kind::Vram));
+        // (The books count whole blocks: what is free inside them is room for textures too.)
+        let room = umem::budget::for_device(self.g.dev.handle()).map_or(i64::MAX, |a| a.room(umem::Kind::Vram)).saturating_add(self.images.free_in_blocks() as i64);
         if room < ROOM_LOW || at_limit {
             let now = self.presents;
             let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
             idle.sort_unstable();
             let mut freed: i64 = 0;
             for (_, id, bytes) in idle {
-                if room + freed >= ROOM_TARGET {
+                // (After a refusal the free ranges were too small or too scattered: more must go.)
+                if room + freed >= ROOM_TARGET && (!at_limit || freed >= ROOM_LOW / 2) {
                     break;
                 }
                 self.end_placed(id);
