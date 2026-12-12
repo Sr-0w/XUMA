@@ -86,6 +86,28 @@ pub(crate) static MERGE: crate::switches::Switch = crate::switches::Switch::new(
 /// card's address translation reads a 64 KiB bind's pages through 64 KiB entries, a 2 MiB-aligned
 /// bind of 2 MiB or more through large ones (vk-pcie: scattered dependent reads 0.61 G/s through
 /// 64 KiB binds, 3.3 G/s through 2 MiB ones, 11.2 G/s from a plain allocation).
+/// What sparse binds cost on the CPU (each `vkQueueBindSparse` timed; docs/xuma/umem-conformance-study.md,
+/// "Bind cost"): the driver's cost per bind grows with the ranges bound in the buffer it binds into.
+pub(crate) mod bind_cost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub(crate) static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static RANGES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MAX_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) fn note(d: std::time::Duration, ranges: u64) {
+        let ns = d.as_nanos() as u64;
+        CALLS.fetch_add(1, Relaxed);
+        RANGES.fetch_add(ranges, Relaxed);
+        NS.fetch_add(ns, Relaxed);
+        MAX_NS.fetch_max(ns, Relaxed);
+    }
+    /// Every 1024 calls (the sender logs `Memory::bind_report`).
+    pub(super) fn report_due() -> bool {
+        let c = CALLS.load(Relaxed);
+        c > 0 && c % 1024 == 0
+    }
+}
+
 mod bind_sizes {
     use ash::vk;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -603,6 +625,9 @@ impl Memory {
             st.pending_needs_reader_wait = true;
         }
         st.pending_ranges.insert(s, e);
+        // The window binding book and the seams over the range follow every window bind (seams.rs).
+        st.book.set(s, e, memory, moff);
+        self.mirror(st, s, e, memory, moff);
         while s < e {
             let idx = s >> WIN_SHIFT;
             let hi = e.min((idx + 1) << WIN_SHIFT);
@@ -631,6 +656,7 @@ impl Memory {
             }
             idx += 1;
         }
+        Memory::clip_seams(st, s, e);
     }
 
     /// Prepares a flush of the queued binds (`prepare`); `send` hands it to the sparse queue.
@@ -748,7 +774,10 @@ impl Memory {
                 let bi = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).buffer_binds(&infos).image_opaque_binds(&iinfos).image_binds(&linfos).signal_semaphores(&sig).push_next(&mut tsi)];
                 let r = {
                     let _t = crate::span!("bind flush: vkQueueBindSparse");
-                    unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
+                    let t0 = std::time::Instant::now();
+                    let r = unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) };
+                    bind_cost::note(t0.elapsed(), b.sent as u64);
+                    r
                 };
                 if let Err(e) = r {
                     // The later flushes wait for this number: it is signalled without the binds, so
@@ -768,6 +797,10 @@ impl Memory {
                 }
                 o.queued.store(b.n, Ordering::Release);
                 bindlog::flushed(infos.len(), b.n, b.after, b.queued, b.sent);
+                if bind_cost::report_due() {
+                    let line = self.bind_report();
+                    self.log(&line);
+                }
             }
         }
         if o.published().is_none() {
@@ -927,7 +960,7 @@ fn clip_pending_ranges(pending_ranges: &mut std::collections::BTreeMap<u64, u64>
 
 /// Trims or splits queued binds of `buf` that overlap `[lo, hi)`, adjusting `memory_offset` for
 /// right-hand remnants on non-null bindings.
-fn clip_window_binds(pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>, buf: vk::Buffer, lo: u64, hi: u64) {
+pub(crate) fn clip_window_binds(pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>, buf: vk::Buffer, lo: u64, hi: u64) {
     let null = vk::DeviceMemory::null();
     let mut out = Vec::with_capacity(pending.len());
     for (b, bind) in pending.drain(..) {

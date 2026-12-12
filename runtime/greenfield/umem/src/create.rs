@@ -280,7 +280,8 @@ impl Memory {
             let heaps = types.map(|t| t.map(|t| mp.memory_types[t as usize].heap_index).unwrap_or(0));
             let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p11 = vk::PhysicalDeviceMaintenance3Properties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+            let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut m4);
             {
                 p2 = p2.push_next(&mut host_props);
             }
@@ -293,11 +294,15 @@ impl Memory {
                     host_props.min_imported_host_pointer_alignment
                 )));
             }
+            // A window is one buffer: no larger than maxBufferSize (VUID-VkBufferCreateInfo-size-06409).
+            if m4.max_buffer_size < WIN_SIZE {
+                return Err(Error::Setup(format!("maxBufferSize {:#x} is below umem's window of {WIN_SIZE:#x}", m4.max_buffer_size)));
+            }
             let max_bo = cfg.max_bo.min(p11.max_memory_allocation_size) / PAGE * PAGE;
             let mem = Memory {
                 cfg, _entry: entry, instance, pdev, device, ext, queue_family: qf, has_budget, capture_replay, sparse_queue, present_queue, order, device_bias: 0.into(),
                 types, heaps, max_bo, lookup: Lookup::new(), state: Mutex::new(State::new()), idle: Condvar::new(),
-                held: Default::default(), used: Default::default(), host_cache: HostCache::new(),
+                held: Default::default(), used: Default::default(), host_cache: HostCache::new(), seam_pub: seams::Published::new(),
             };
             // The title windows take their fixed device addresses (capture/replay) before anything else
             // of ours is placed in the device's address space: made later, on first use, the driver
@@ -307,6 +312,15 @@ impl Memory {
                 let mut st = mem.lock_state();
                 mem.window(&mut st, 0)?;
             }
+            // The one declared deviation (CONTRACTS C1, VUID-VkSparseMemoryBind-memory-02731): title
+            // memory both the CPU and the GPU see is host memory bound sparse, which the driver does
+            // not report compatible with sparse buffers but implements. It is proven here, on this
+            // device, before any title page depends on it: a refusal stops the start.
+            if let Err(e) = os::probe_host_sparse(&mem) {
+                crate::loud::fail("C1: host memory bound sparse does not show the same bytes to the CPU and the GPU", || format!("umem: start-up probe: {e}"));
+                return Err(Error::Setup(format!("the host-memory sparse probe failed: {e}")));
+            }
+            mem.log("umem: start-up probe passed: host memory bound sparse shows the same bytes CPU (alias view) -> GPU and GPU -> CPU, and after a remap (declared deviation VUID-VkSparseMemoryBind-memory-02731, CONTRACTS C1)");
             Ok(mem)
         }
     }

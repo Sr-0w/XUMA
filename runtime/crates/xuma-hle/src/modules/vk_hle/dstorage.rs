@@ -2006,8 +2006,8 @@ fn into_destination(
             }
         }
     }
-    if request.options & PAGE_DESTINATION == 0 && super::xmem::gpu_only_touched(request.destination as usize, len) {
-        // An address in a GPU-only view space (xmem `gpu_only_space`): nothing is mapped there for the CPU,
+    if request.options & PAGE_DESTINATION == 0 && super::xmem::no_cpu_touched(request.destination as usize, len) {
+        // An address in a no-CPU view space (xmem `no_cpu_space`): nothing is mapped there for the CPU,
         // as on the console, where DirectStorage's hardware writes it. The bytes are made beside and go in
         // through the one entry point, `write_title` (the pool window), then are noted as below.
         let at = request.destination as usize;

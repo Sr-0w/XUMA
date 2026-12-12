@@ -72,6 +72,13 @@ pub(crate) enum OsHandle {
         ptr: *mut u8,
         len: u64,
     },
+    /// Memory Vulkan allocates in VRAM for GPU-only title memory (`make_native_chunk`): no OS
+    /// object, no CPU view at a title address. `ptr`: its mapping at the driver's address when the
+    /// type is host-visible (BAR), for our own writers only; null otherwise.
+    Native {
+        ptr: *mut u8,
+        len: u64,
+    },
     #[cfg(test)]
     Fake(i32),
 }
@@ -99,6 +106,7 @@ impl std::fmt::Debug for OsHandle {
             Self::Private { len, .. } => write!(f, "Private({len:#x})"),
             Self::PlaceholderPrivate { addr, len } => write!(f, "PlaceholderPrivate({addr:#x}, {len:#x})"),
             Self::External { len, .. } => write!(f, "External({len:#x})"),
+            Self::Native { len, .. } => write!(f, "Native({len:#x})"),
             Self::Fake(id) => write!(f, "Fake({id})"),
         }
     }
@@ -107,6 +115,11 @@ impl std::fmt::Debug for OsHandle {
 impl OsHandle {
     pub(crate) fn dummy() -> Self {
         Self::External { ptr: null_mut(), len: 0 }
+    }
+
+    /// Memory Vulkan allocates for GPU-only title memory (no CPU view at a title address).
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self, Self::Native { .. })
     }
 
     pub(crate) fn can_alias(&self) -> bool {
@@ -697,6 +710,7 @@ pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -
         OsHandle::Private { ptr, len } => (*ptr, *len),
         OsHandle::PlaceholderPrivate { addr, len } => (*addr as *mut u8, *len),
         OsHandle::External { ptr, len } => (*ptr, *len),
+        OsHandle::Native { ptr, len } => (*ptr, *len),
         #[cfg(test)]
         OsHandle::Fake(_) => return Err(Error::Invalid("fake handle")),
     };
@@ -713,6 +727,7 @@ pub(crate) unsafe fn hash_sample(handle: &OsHandle, off: u64, len: usize) -> Opt
         OsHandle::Private { ptr, len } => (*ptr, *len),
         OsHandle::PlaceholderPrivate { addr, len } => (*addr as *mut u8, *len),
         OsHandle::External { ptr, len } => (*ptr, *len),
+        OsHandle::Native { ptr, len } => (*ptr, *len),
         #[cfg(test)]
         OsHandle::Fake(_) => return None,
     };
@@ -750,6 +765,8 @@ pub(crate) unsafe fn release_handle(handle: OsHandle) {
             }
         }
         OsHandle::External { .. } => {}
+        // Its mapping goes with the memory (vkFreeMemory).
+        OsHandle::Native { .. } => {}
         #[cfg(test)]
         OsHandle::Fake(_) => {}
     }
@@ -823,6 +840,16 @@ pub(crate) fn abort_process() {
 
 /// Returns `true` when `[addr, addr + len)` is an already-committed private Win32 allocation
 /// (e.g. from `XMemVirtualAlloc`) rather than a `umem` placeholder or section view.
+/// Gives back the pages of the caller's own committed private range `[addr, addr + len)`, keeping it
+/// reserved with no access (GPU-only title memory has no page on the CPU side).
+pub(crate) unsafe fn decommit_private(addr: usize, len: u64) -> Result<()> {
+    let len_usize = usize::try_from(len).map_err(|_| Error::Invalid("length overflow"))?;
+    if VirtualFree(addr as *mut c_void, len_usize, MEM_DECOMMIT) == 0 {
+        return Err(os_err());
+    }
+    Ok(())
+}
+
 pub(crate) fn is_committed_private(addr: usize, len: u64) -> bool {
     let Ok(len_usize) = usize::try_from(len) else { return false };
     let Some(end) = addr.checked_add(len_usize) else { return false };
@@ -894,6 +921,50 @@ pub(crate) fn needs_64k_suballoc() -> bool {
     true
 }
 
+/// Host-pointer imports made so far (every chunk of host memory; none for GPU-only memory).
+pub(crate) static HOST_IMPORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A chunk of VRAM Vulkan allocates, for GPU-only title memory (`Memory::commit_gpu_only`): a
+/// device-local type, host-visible (BAR) when the device has one so our own writers (DirectStorage
+/// destinations) reach it at the driver's address; bound sparse into the windows like every chunk.
+/// No host import: nothing here is the subject of VUID-VkSparseMemoryBind-memory-02731.
+pub(crate) unsafe fn make_native_chunk(mem: &Memory, size: u64, account: crate::budget::Account) -> Result<RawChunk> {
+    let _t = crate::span!("vk new_native_chunk");
+    let _tag = memreport::tag("umem chunk native vram");
+    let buffer = mem.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(crate::TITLE_BUFFER_USAGE), None).map_err(Error::from)?;
+    let req = mem.device.get_buffer_memory_requirements(buffer);
+    let mp = mem.instance.get_physical_device_memory_properties(mem.pdev);
+    type F = vk::MemoryPropertyFlags;
+    let find = |want: F, not: F| (0..mp.memory_type_count).find(|&i| {
+        let f = mp.memory_types[i as usize].property_flags;
+        req.memory_type_bits & (1 << i) != 0 && f.contains(want) && !f.intersects(not)
+    });
+    let amd = F::from_raw(0x40 | 0x80); // DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD: not for title memory
+    let ty = find(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, amd).or_else(|| find(F::DEVICE_LOCAL, amd | F::HOST_VISIBLE));
+    let Some(ty) = ty else {
+        mem.device.destroy_buffer(buffer, None);
+        return Err(Error::NoMemoryType(Kind::Vram));
+    };
+    let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let memory = match crate::budget::allocate_memory(&mem.device, &vk::MemoryAllocateInfo::default().allocation_size(req.size.max(size)).memory_type_index(ty).push_next(&mut flags), account) {
+        Ok(m) => m,
+        Err(e) => {
+            mem.device.destroy_buffer(buffer, None);
+            return Err(if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY { Error::OutOfMemory(Kind::Vram) } else { e.into() });
+        }
+    };
+    let fail = |e: vk::Result| {
+        mem.device.destroy_buffer(buffer, None);
+        crate::budget::free_memory(&mem.device, memory);
+        Error::from(e)
+    };
+    mem.device.bind_buffer_memory(buffer, memory, 0).map_err(fail)?;
+    let visible = mp.memory_types[ty as usize].property_flags.contains(F::HOST_VISIBLE);
+    let ptr = if visible { mem.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(fail)? as *mut u8 } else { null_mut() };
+    let da = mem.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+    Ok(RawChunk { memory, buffer, handle: OsHandle::Native { ptr, len: size }, device_address: da, mem_type: ty, account })
+}
+
 unsafe fn import_host_pointer_chunk(
     mem: &Memory,
     kind: Kind,
@@ -927,6 +998,7 @@ unsafe fn import_host_pointer_chunk(
         )
         .map_err(Error::from)?;
 
+    HOST_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let req = mem.device.get_buffer_memory_requirements(buffer);
     let mut hp_props = vk::MemoryHostPointerPropertiesEXT::default();
     if let Err(e) = (mem.ext.dev.fp().get_memory_host_pointer_properties_ext)(
@@ -1009,6 +1081,132 @@ unsafe fn import_host_pointer_chunk(
         mem_type: ty,
         account,
     })
+}
+
+/// The start-up probe of the one declared deviation (CONTRACTS C1; VUID-VkSparseMemoryBind-memory-02731):
+/// host memory (a section view, as every umem chunk on Windows) bound sparse must show the same bytes to
+/// the CPU, through another view of the section (an alias), and to the GPU, both ways, and a remap of
+/// the sparse page must show the new page. The driver does not report this as supported (no handle type
+/// is compatible with sparse buffers) but implements it; this proves it on the device in hand, before
+/// any title page depends on it. Err: what differed. Runs before the renderer exists: it uses the main
+/// queue (family `queue_family`, index 0) alone, and the sparse queue.
+pub(crate) unsafe fn probe_host_sparse(mem: &Memory) -> std::result::Result<(), String> {
+    const PAGE: u64 = WIN_GRAN;
+    let dev = &mem.device;
+    let section = create_section(2 * PAGE).map_err(|e| format!("section: {e}"))?;
+    let view = |_: ()| MapViewOfFile3(section.0, GetCurrentProcess(), null(), 0, (2 * PAGE) as usize, 0, PAGE_READWRITE, null_mut(), 0);
+    let (v1, v2) = (view(()), view(()));
+    if v1.Value.is_null() || v2.Value.is_null() {
+        return Err(format!("section views: error {}", GetLastError()));
+    }
+    let (p1, p2) = (v1.Value as *mut u32, v2.Value as *mut u32);
+    let words = (PAGE / 4) as usize;
+    let pat = |tag: u32, i: usize| tag.wrapping_mul(0x9e37_79b9) ^ (i as u32).wrapping_mul(0x85eb_ca6b);
+
+    let mut objs: (vk::Buffer, vk::Buffer, vk::DeviceMemory, vk::DeviceMemory, vk::CommandPool, vk::Fence) = Default::default();
+    let r = (|| -> std::result::Result<(), String> {
+        let e = |what: &str| { let w = what.to_string(); move |x: vk::Result| format!("{w}: {x}") };
+        // The sparse buffer, flagged like the windows.
+        let fl = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
+            | if mem.sparse_aliased() { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+        objs.0 = dev.create_buffer(&vk::BufferCreateInfo::default().size(16 * PAGE).flags(fl).usage(crate::TITLE_BUFFER_USAGE), None).map_err(e("sparse buffer"))?;
+        let req = dev.get_buffer_memory_requirements(objs.0);
+        // The section imported as host memory, as a chunk is.
+        let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+        (mem.ext.dev.fp().get_memory_host_pointer_properties_ext)(dev.handle(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, v1.Value, &mut hp)
+            .result().map_err(e("host pointer properties"))?;
+        let allowed = hp.memory_type_bits & req.memory_type_bits;
+        let ty = mem.types[Kind::GttCached.index()].filter(|&t| allowed & (1 << t) != 0)
+            .or_else(|| (allowed != 0).then(|| allowed.trailing_zeros()))
+            .ok_or_else(|| format!("no memory type both imports and binds sparse (host {:#x}, sparse {:#x})", hp.memory_type_bits, req.memory_type_bits))?;
+        let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT).host_pointer(v1.Value);
+        objs.2 = crate::budget::allocate_memory(dev, &vk::MemoryAllocateInfo::default().allocation_size(2 * PAGE).memory_type_index(ty).push_next(&mut imp), crate::budget::Account::Staging)
+            .map_err(e("host import"))?;
+        // The GPU side: a plain host-visible buffer the GPU copies to and from.
+        objs.1 = dev.create_buffer(&vk::BufferCreateInfo::default().size(PAGE).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST), None).map_err(e("readback buffer"))?;
+        let rq = dev.get_buffer_memory_requirements(objs.1);
+        let rty = mem.types[Kind::GttCached.index()].filter(|&t| rq.memory_type_bits & (1 << t) != 0).ok_or("no host-cached type for the readback")?;
+        objs.3 = crate::budget::allocate_memory(dev, &vk::MemoryAllocateInfo::default().allocation_size(rq.size).memory_type_index(rty), crate::budget::Account::Staging).map_err(e("readback memory"))?;
+        dev.bind_buffer_memory(objs.1, objs.3, 0).map_err(e("readback bind"))?;
+        let rb = dev.map_memory(objs.3, 0, PAGE, vk::MemoryMapFlags::empty()).map_err(e("readback map"))? as *mut u32;
+        objs.4 = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(mem.queue_family), None).map_err(e("command pool"))?;
+        objs.5 = dev.create_fence(&vk::FenceCreateInfo::default(), None).map_err(e("fence"))?;
+        let queue = dev.get_device_queue(mem.queue_family, 0);
+        let (sparse, readback, host, pool, fence) = (objs.0, objs.1, objs.2, objs.4, objs.5);
+
+        let bind = |moff: u64| -> std::result::Result<(), String> {
+            let b = [vk::SparseMemoryBind::default().resource_offset(3 * PAGE).size(PAGE).memory(host).memory_offset(moff)];
+            let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(sparse).binds(&b)];
+            dev.reset_fences(&[fence]).map_err(e("fence reset"))?;
+            dev.queue_bind_sparse(mem.sparse_queue, &[vk::BindSparseInfo::default().buffer_binds(&bb)], fence).map_err(e("vkQueueBindSparse"))?;
+            dev.wait_for_fences(&[fence], true, 5_000_000_000).map_err(e("bind wait"))
+        };
+        let copy = |to_sparse: bool| -> std::result::Result<(), String> {
+            let cb = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(e("command buffer"))?[0];
+            dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("begin"))?;
+            let host_to_gpu = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::HOST_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &host_to_gpu, &[], &[]);
+            if to_sparse {
+                dev.cmd_copy_buffer(cb, readback, sparse, &[vk::BufferCopy { src_offset: 0, dst_offset: 3 * PAGE, size: PAGE }]);
+            } else {
+                dev.cmd_copy_buffer(cb, sparse, readback, &[vk::BufferCopy { src_offset: 3 * PAGE, dst_offset: 0, size: PAGE }]);
+            }
+            let gpu_to_host = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+            dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &gpu_to_host, &[], &[]);
+            dev.end_command_buffer(cb).map_err(e("end"))?;
+            dev.reset_fences(&[fence]).map_err(e("fence reset"))?;
+            let cbs = [cb];
+            let r = dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).map_err(e("submit"))
+                .and_then(|_| dev.wait_for_fences(&[fence], true, 5_000_000_000).map_err(e("copy wait")));
+            dev.free_command_buffers(pool, &cbs);
+            r
+        };
+        let check = |got: *const u32, tag: u32, what: &str| -> std::result::Result<(), String> {
+            for i in 0..words {
+                let g = std::ptr::read_volatile(got.add(i));
+                if g != pat(tag, i) {
+                    return Err(format!("{what}: word {i} is {g:#010x}, expected {:#010x}", pat(tag, i)));
+                }
+            }
+            Ok(())
+        };
+
+        // 1. CPU write through the alias view -> GPU read through the sparse buffer.
+        bind(0)?;
+        for i in 0..words { std::ptr::write_volatile(p2.add(i), pat(1, i)); }
+        copy(false)?;
+        check(rb, 1, "CPU (alias view) -> GPU")?;
+        // 2. GPU write through the sparse buffer -> CPU read through the first view.
+        for i in 0..words { std::ptr::write_volatile(rb.add(i), pat(2, i)); }
+        copy(true)?;
+        check(p1, 2, "GPU -> CPU (first view)")?;
+        // 3. Remap: the same sparse page bound to the section's second page.
+        for i in 0..words { std::ptr::write_volatile(p1.add(words + i), pat(3, i)); }
+        bind(PAGE)?;
+        copy(false)?;
+        check(rb, 3, "after the remap, CPU -> GPU")?;
+        Ok(())
+    })();
+    // Unbound before the memory goes; then everything made here.
+    if objs.0 != vk::Buffer::null() && objs.5 != vk::Fence::null() {
+        let b = [vk::SparseMemoryBind::default().resource_offset(3 * PAGE).size(PAGE)];
+        let bb = [vk::SparseBufferMemoryBindInfo::default().buffer(objs.0).binds(&b)];
+        let _ = dev.reset_fences(&[objs.5]);
+        if dev.queue_bind_sparse(mem.sparse_queue, &[vk::BindSparseInfo::default().buffer_binds(&bb)], objs.5).is_ok() {
+            let _ = dev.wait_for_fences(&[objs.5], true, 5_000_000_000);
+        }
+    }
+    let _ = dev.device_wait_idle();
+    if objs.5 != vk::Fence::null() { dev.destroy_fence(objs.5, None); }
+    if objs.4 != vk::CommandPool::null() { dev.destroy_command_pool(objs.4, None); }
+    if objs.1 != vk::Buffer::null() { dev.destroy_buffer(objs.1, None); }
+    if objs.0 != vk::Buffer::null() { dev.destroy_buffer(objs.0, None); }
+    if objs.3 != vk::DeviceMemory::null() { crate::budget::free_memory(dev, objs.3); }
+    if objs.2 != vk::DeviceMemory::null() { crate::budget::free_memory(dev, objs.2); }
+    UnmapViewOfFile(v1);
+    UnmapViewOfFile(v2);
+    drop(section);
+    r
 }
 
 pub(crate) unsafe fn make_chunk(mem: &Memory, kind: Kind, size: u64, account: crate::budget::Account) -> Result<RawChunk> {

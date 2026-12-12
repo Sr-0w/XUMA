@@ -1,0 +1,49 @@
+validation layer: OFF (present: true, requested: false); debug utils: true
+device: AMD  Radeon RX 7800 XT
+
+== COST: sparse bind cost by window size (VRAM pages, Vulkan-allocated)
+PASS K1 bind cost, 16 GiB window (today, size beyond maxBufferSize): 4096 single-page binds: empty window bind 1.63 ms / unbind 1.41 ms; with 8192 ranges bound: bind 1.16 ms / unbind 1.47 ms (best of 3, bind+wait)
+PASS K1 bind cost, 2 GiB window: 4096 single-page binds: empty window bind 1.56 ms / unbind 1.37 ms; with 8192 ranges bound: bind 1.81 ms / unbind 1.80 ms (best of 3, bind+wait)
+
+== K2: bind cost per flush, real batch sizes
+        1 x 64 KiB pages: 16 GiB 0.00/0.00 ms, 2 GiB 0.00/0.00 ms, 2 GiB + seam 0.01/0.01 ms (bind/unbind)
+       16 x 64 KiB pages: 16 GiB 0.01/0.01 ms, 2 GiB 0.01/0.01 ms, 2 GiB + seam 0.02/0.02 ms (bind/unbind)
+      128 x 64 KiB pages: 16 GiB 0.04/0.04 ms, 2 GiB 0.04/0.04 ms, 2 GiB + seam 0.07/0.07 ms (bind/unbind)
+     1024 x 64 KiB pages: 16 GiB 0.26/0.27 ms, 2 GiB 0.27/0.25 ms, 2 GiB + seam 0.58/0.49 ms (bind/unbind)
+        1 x 4 MiB extents: 16 GiB 0.01/0.00 ms, 2 GiB 0.01/0.00 ms, 2 GiB + seam 0.01/0.01 ms (bind/unbind)
+       16 x 4 MiB extents: 16 GiB 0.03/0.05 ms, 2 GiB 0.04/0.01 ms, 2 GiB + seam 0.23/0.15 ms (bind/unbind)
+      128 x 4 MiB extents: 16 GiB 0.06/0.07 ms, 2 GiB 0.05/0.05 ms, 2 GiB + seam 0.54/1.37 ms (bind/unbind)
+PASS K2 bind+wait per flush: 16 GiB window, 2 GiB window, 2 GiB window + seam: 7 batch rows (listed above), best of 3, each window holding 8192 ranges
+
+== K3: heap budget and use around the windows, seams and binds
+    before: heap 0: used 0 MiB of 48294 MiB; heap 1: used 0 MiB of 15408 MiB
+    64 windows + 8 seams made: heap 0: used 0 MiB of 48294 MiB; heap 1: used 0 MiB of 15408 MiB
+    256 MiB VRAM allocated: heap 0: used 0 MiB of 48294 MiB; heap 1: used 265 MiB of 15408 MiB
+    bound in a window and a seam: heap 0: used 0 MiB of 48294 MiB; heap 1: used 265 MiB of 15408 MiB
+PASS K3 VRAM budget: 64 windows + 8 seams + 256 MiB bound: VRAM heap use: +0 MiB for 72 sparse buffers of 2 GiB (page tables), +265 MiB for the 256 MiB allocation, +0 MiB for binding it twice
+
+== K4-K7: the structure of the bind cost
+        0 ranges in A: bind/unbind into A 0.000/0.003 ms, into empty B 0.000/0.000 ms
+      512 ranges in A: bind/unbind into A 0.000/0.000 ms, into empty B 0.000/0.000 ms
+     2048 ranges in A: bind/unbind into A 0.000/0.000 ms, into empty B 0.000/0.000 ms
+     8192 ranges in A: bind/unbind into A 0.000/0.000 ms, into empty B 0.000/0.000 ms
+PASS K4 ms per bind against ranges bound in the target buffer / another buffer: 4 rows (listed above)
+    one range: made in 0.0 ms; then bind/unbind 0.000/0.000 ms per bind
+    8192 adjacent page binds: made in 2.3 ms; then bind/unbind 0.000/0.000 ms per bind
+    8192 separate pages: made in 10.3 ms; then bind/unbind 0.000/0.000 ms per bind
+PASS K5 ms per bind after 512 MiB bound as 1 range / 8192 adjacent pages / 8192 separate pages: 3 rows (listed above)
+     1 windows of 2048 MiB (8192 ranges each): bind/unbind 0.000/0.000 ms per bind
+     4 windows of 512 MiB (2048 ranges each): bind/unbind 0.000/0.000 ms per bind
+    16 windows of 128 MiB (512 ranges each): bind/unbind 0.000/0.000 ms per bind
+PASS K6 ms per bind with 8192 ranges in 2 GiB held by 1 / 4 / 16 windows: 3 rows (listed above)
+PASS K7 4 x 1024 binds into four windows: one queue serial vs four threads on four queues: serial 1.0 ms, four threads on four queues 2.3 ms
+
+== SUMMARY
+PASS K1 bind cost, 16 GiB window (today, size beyond maxBufferSize): 4096 single-page binds: empty window bind 1.63 ms / unbind 1.41 ms; with 8192 ranges bound: bind 1.16 ms / unbind 1.47 ms (best of 3, bind+wait)
+PASS K1 bind cost, 2 GiB window: 4096 single-page binds: empty window bind 1.56 ms / unbind 1.37 ms; with 8192 ranges bound: bind 1.81 ms / unbind 1.80 ms (best of 3, bind+wait)
+PASS K2 bind+wait per flush: 16 GiB window, 2 GiB window, 2 GiB window + seam: 7 batch rows (listed above), best of 3, each window holding 8192 ranges
+PASS K3 VRAM budget: 64 windows + 8 seams + 256 MiB bound: VRAM heap use: +0 MiB for 72 sparse buffers of 2 GiB (page tables), +265 MiB for the 256 MiB allocation, +0 MiB for binding it twice
+PASS K4 ms per bind against ranges bound in the target buffer / another buffer: 4 rows (listed above)
+PASS K5 ms per bind after 512 MiB bound as 1 range / 8192 adjacent pages / 8192 separate pages: 3 rows (listed above)
+PASS K6 ms per bind with 8192 ranges in 2 GiB held by 1 / 4 / 16 windows: 3 rows (listed above)
+PASS K7 4 x 1024 binds into four windows: one queue serial vs four threads on four queues: serial 1.0 ms, four threads on four queues 2.3 ms

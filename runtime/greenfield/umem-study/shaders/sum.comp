@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Streams `count` uvec4 from address `src` (grid-stride) and adds them into the word at `dst`:
+// a read-bandwidth kernel over memory reached by address.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vecs { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; uint count; } p;
+void main() {
+    uint acc = 0;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.count; i += stride) {
+        uvec4 x = Vecs(p.src).v[i];
+        acc += x.x ^ x.y ^ x.z ^ x.w;
+    }
+    atomicAdd(Words(p.dst).w[0], acc);
+}

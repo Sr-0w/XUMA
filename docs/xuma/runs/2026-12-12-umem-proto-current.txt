@@ -1,0 +1,26 @@
+validation layer: ON (present: true, requested: true); debug utils: true
+device: AMD  Radeon RX 7800 XT
+
+== CURRENT: a section view imported as host memory, sparse-bound (today's umem)
+PASS C1 host import of a section view: imported as type 1 (types 0xaaaa); CPU alias of the section: true
+PASS C2 host memory sparse-bound into a 16 GiB window (today): window at 0x230000000000: CPU alias -> GPU and GPU -> CPU equal (works on this driver; see the validation messages)
+    VALIDATION [VUID-VkBufferCreateInfo-size-06409] x1: vkCreateBuffer(): pCreateInfo->size (17179869184) is larger than the maximum allowed buffer size VkPhysicalDeviceMaintenance4Properties.maxBufferSize (2147483648).
+The Vulkan spec states: size must be less than or equal to VkPhysicalDeviceMaintenance4Properties::maxBufferSize (https://docs.vulkan.org/spec/latest/chapters/resources.html#VUID-VkBufferCreateInfo-size-06409)
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x2: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+    VALIDATION [VUID-VkSparseMemoryBind-memory-02731] x1: vkQueueBindSparse(): pBindInfo[0].pBufferBinds[0].pBinds[0].memory was created with memory import operation, with handle type VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, but the external handle types specified in resource are VkExternalMemoryHandleTypeFlags(0).
+The Vulkan spec states: If memory was created by a memory import operation, the external handle type of the imported memory must also have been se
+PASS C2 host memory sparse-bound into a 2 GiB window: window at 0x234000000000: CPU alias -> GPU and GPU -> CPU equal (works on this driver; see the validation messages)
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x2: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+    VALIDATION [VUID-VkSparseMemoryBind-memory-02731] x1: vkQueueBindSparse(): pBindInfo[0].pBufferBinds[0].pBinds[0].memory was created with memory import operation, with handle type VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, but the external handle types specified in resource are VkExternalMemoryHandleTypeFlags(0).
+The Vulkan spec states: If memory was created by a memory import operation, the external handle type of the imported memory must also have been se
+
+== SUMMARY
+PASS C1 host import of a section view: imported as type 1 (types 0xaaaa); CPU alias of the section: true
+PASS C2 host memory sparse-bound into a 16 GiB window (today): window at 0x230000000000: CPU alias -> GPU and GPU -> CPU equal (works on this driver; see the validation messages)
+     (3 distinct validation message ids in this step, listed above)
+PASS C2 host memory sparse-bound into a 2 GiB window: window at 0x234000000000: CPU alias -> GPU and GPU -> CPU equal (works on this driver; see the validation messages)
+     (2 distinct validation message ids in this step, listed above)

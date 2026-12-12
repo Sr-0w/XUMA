@@ -1,0 +1,51 @@
+validation layer: ON (present: true, requested: true); debug utils: true
+device: AMD  Radeon RX 7800 XT
+
+== WINDOWS: the title space as windows no larger than maxBufferSize
+PASS W0 windows at fixed back-to-back addresses: 64 windows of 2048 MiB from 0x200000000000 to 0x202000000000, contiguous, made in 18.96 ms (maxBufferSize 0x80000000)
+window page 0x10000, memory types 0xf: host Some(1) vram Some(0) bar Some(2)
+PASS W1 by-address loads across a window boundary: 65536 words read at 0x20007ffe0000..0x200080020000 (two windows, one pointer) equal the CPU's
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x1: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+PASS W2 copies across a window boundary (one region per window): out of and into the windows, 2 regions, 262144 bytes
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x2: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+PASS W3 index and vertex bindings across a boundary (seam buffer): 4096 indices over the edge and 4096 vertices over the edge fetched through one seam buffer of 2048 MiB; the windows see the same pages
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x3: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+PASS W4 one page at two title addresses (GPU alias): written at 0x200180050000, read at 0x200380090000 and by the CPU; sparseResidencyAliased=true
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x2: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+PASS W5 remap: same address, new page, then unbound: 0x200280030000: page A, then page B, then unbound (reads 0: true); window address unchanged
+    VALIDATION [VUID-VkMemoryBarrier2-dstAccessMask-03916] x2: vkCmdPipelineBarrier2(): pDependencyInfo->pMemoryBarriers[0].dstAccessMask (VK_ACCESS_2_HOST_READ_BIT) is not supported by stage mask (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT). The expansion of VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT for VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT|VK_QUEUE_SPARSE_BINDING_BIT does not include any stages that support VK_ACCESS_2_HOST_READ_BIT.
+
+The expanded stages are: V
+PASS W6 coherence, host (system RAM): CPU write -> GPU read through the window, GPU write -> CPU read: equal
+PASS W6 coherence, BAR (VRAM, host-visible): CPU write -> GPU read through the window, GPU write -> CPU read: equal
+PASS W6 coherence, VRAM (device-local only): GPU write -> GPU read through the window: equal (no CPU view)
+PASS W7 bind cost: 4096 pages in one window vs spread over all windows: bind+wait one window 543.45 ms, unbind 661.98 ms; spread over 64 windows 50.98 ms, unbind 24.25 ms (best of 3)
+PASS W8 stream bandwidth: across a boundary vs inside one window: VRAM 256 MiB across windows 31/32: 609.4 GB/s; inside one window: 594.9 GB/s; host memory 64 MiB: 28.3 GB/s
+PASS W9 window addresses stable through binds and remaps: 64 windows, addresses unchanged
+
+== SUMMARY
+PASS W0 windows at fixed back-to-back addresses: 64 windows of 2048 MiB from 0x200000000000 to 0x202000000000, contiguous, made in 18.96 ms (maxBufferSize 0x80000000)
+PASS W1 by-address loads across a window boundary: 65536 words read at 0x20007ffe0000..0x200080020000 (two windows, one pointer) equal the CPU's
+     (1 distinct validation message ids in this step, listed above)
+PASS W2 copies across a window boundary (one region per window): out of and into the windows, 2 regions, 262144 bytes
+     (1 distinct validation message ids in this step, listed above)
+PASS W3 index and vertex bindings across a boundary (seam buffer): 4096 indices over the edge and 4096 vertices over the edge fetched through one seam buffer of 2048 MiB; the windows see the same pages
+     (1 distinct validation message ids in this step, listed above)
+PASS W4 one page at two title addresses (GPU alias): written at 0x200180050000, read at 0x200380090000 and by the CPU; sparseResidencyAliased=true
+     (1 distinct validation message ids in this step, listed above)
+PASS W5 remap: same address, new page, then unbound: 0x200280030000: page A, then page B, then unbound (reads 0: true); window address unchanged
+     (1 distinct validation message ids in this step, listed above)
+PASS W6 coherence, host (system RAM): CPU write -> GPU read through the window, GPU write -> CPU read: equal
+PASS W6 coherence, BAR (VRAM, host-visible): CPU write -> GPU read through the window, GPU write -> CPU read: equal
+PASS W6 coherence, VRAM (device-local only): GPU write -> GPU read through the window: equal (no CPU view)
+PASS W7 bind cost: 4096 pages in one window vs spread over all windows: bind+wait one window 543.45 ms, unbind 661.98 ms; spread over 64 windows 50.98 ms, unbind 24.25 ms (best of 3)
+PASS W8 stream bandwidth: across a boundary vs inside one window: VRAM 256 MiB across windows 31/32: 609.4 GB/s; inside one window: 594.9 GB/s; host memory 64 MiB: 28.3 GB/s
+PASS W9 window addresses stable through binds and remaps: 64 windows, addresses unchanged

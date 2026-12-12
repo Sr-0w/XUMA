@@ -581,7 +581,7 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    if super::vk_hle::xmem::gpu_only_touched(buffer as usize, len as usize) {
+    if super::vk_hle::xmem::no_cpu_touched(buffer as usize, len as usize) {
         crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
             format!("ReadFile into {:#x}, {len} bytes", buffer as usize)
         });
@@ -604,7 +604,7 @@ pub extern "system" fn ReadFile(
 /// The host CRT reads large requests straight into the caller's buffer.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let total = size.saturating_mul(count);
-    if super::vk_hle::xmem::gpu_only_touched(buffer as usize, total) {
+    if super::vk_hle::xmem::no_cpu_touched(buffer as usize, total) {
         crate::loud::fail("a kernel read of the title's into a GPU-only page (the kernel refuses it)", || {
             format!("fread into {:#x}, {total} bytes", buffer as usize)
         });

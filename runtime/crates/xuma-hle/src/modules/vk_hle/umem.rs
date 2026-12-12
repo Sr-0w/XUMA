@@ -36,7 +36,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 /// The bridge's call codes and argument block: one definition for both sides.
 use xuma_gpu_vk::bridge::codes;
 use codes::{
-    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
+    Call, OP_BUDGET, OP_COMMIT_ATTR, OP_WRITE_NATIVE, OP_CPU_READ_SLOW, OP_DECOMMIT, OP_INIT, OP_LAST_ERROR, OP_POOL_CREATE, OP_POOL_KIND,
     OP_POOL_RELEASE, OP_POOL_VIEW, OP_STATS, OP_UNVIEW, OP_C0_CHECK,
 };
 pub(crate) use codes::GpuPoolOp;
@@ -62,6 +62,9 @@ struct Mine {
     block: u64,
     len: usize,
     kind: usize,
+    /// GPU-only title memory (its protection gives the CPU no access and the GPU access): native VRAM,
+    /// no CPU view at its address (umem `commit_gpu_only`); our writes go through `write_native`.
+    gpu_only: bool,
     /// The title's attributes and CPU protection at the commit (the census: `CLASSES`).
     class: (u32, u32),
 }
@@ -350,7 +353,8 @@ pub(crate) fn commit_range(attributes: u32, host: u32, readwrite: bool, at: usiz
             let kind = (r.o[1] as usize).min(2);
             BLOCKS[kind].fetch_add(1, Ordering::Relaxed);
             BYTES[kind].fetch_add(len64, Ordering::Relaxed);
-            mine().insert(at, Mine { block: r.o[0], len, kind, class: (attributes, prot as u32) });
+            let gpu_only = umem::protection::placement(attributes) == Some(umem::Placement::GpuOnly);
+            mine().insert(at, Mine { block: r.o[0], len, kind, class: (attributes, prot as u32), gpu_only });
             let mut c = classes();
             let e = c.entry((attributes, prot as u32)).or_default();
             e.0 += 1;
@@ -387,6 +391,23 @@ pub(crate) fn remap_failed(at: usize, len: usize) {
     super::memoutside::remap_failed(len);
     let Some(Some(c)) = CLIENT.get() else { return };
     call(c, OP_UNVIEW, &[at as u64, len as u64, codes::UNVIEW_FAILED_REMAP]);
+}
+
+/// Whether `[at, at + len)` lies in one GPU-only block (native VRAM, no CPU view at its address).
+pub(crate) fn gpu_only_block(at: usize, len: usize) -> bool {
+    mine().range(..=at).next_back().is_some_and(|(&s, b)| b.gpu_only && at + len <= s + b.len)
+}
+
+/// Our own write (emulated GPU or DMA write) into GPU-only title memory, through umem (its VRAM's
+/// mapping at the driver's address). False: not written (said by umem's error).
+pub(crate) fn write_native(at: usize, data: &[u8]) -> bool {
+    let Some(Some(c)) = CLIENT.get() else { return false };
+    let r = call(c, OP_WRITE_NATIVE, &[at as u64, data.as_ptr() as u64, data.len() as u64]);
+    if r.ret != 0 {
+        crate::loud::fail("a write into GPU-only title memory was refused (not written)", || format!("at {at:#x}, {} bytes: {}", data.len(), last_error(c)));
+        return false;
+    }
+    true
 }
 
 /// Whether `at` lies in a block umem committed for the title (`commit_range`): the GPU sees it.
@@ -623,7 +644,7 @@ pub(crate) fn pool_show(offset: u64, len: usize, at: usize) -> bool {
 }
 
 /// [`pool_show`] for the GPU alone: umem binds the pages at `at` and maps nothing for the CPU (a view in
-/// one of the title's GPU-only spaces, xmem `gpu_only_space`).
+/// one of the title's no-CPU spaces, xmem `no_cpu_space`).
 pub(crate) fn pool_show_gpu_only(offset: u64, len: usize, at: usize) -> bool {
     pool_view(offset, len, at, false, true)
 }

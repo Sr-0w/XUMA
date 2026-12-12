@@ -137,6 +137,9 @@ pub const OP_LIVE_ARM: u32 = 30;
 /// C0 check of umem's books against the page ledger and the OS a0 = pages to
 /// look at. ret = pages looked at; each disagreement is a rule-32 invariant raised in umem.
 pub const OP_C0_CHECK: u32 = 31;
+/// Our own write (an emulated GPU or DMA write) into GPU-only title memory, which has no CPU view
+/// (umem `write_native`): a0 = title address, a1 = pointer to the bytes, a2 = length. ret 0 = written.
+pub const OP_WRITE_NATIVE: u32 = 32;
 /// Entries of the bridge's call table (every call above): the table's array type
 /// (`[Entry; OP_COUNT]`) makes a missing or extra entry a build error.
-pub const OP_COUNT: usize = OP_C0_CHECK as usize + 1;
+pub const OP_COUNT: usize = OP_WRITE_NATIVE as usize + 1;
