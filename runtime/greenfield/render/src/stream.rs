@@ -212,7 +212,8 @@ impl Intake {
         self.stats.list_calls += 1;
         let spare = &mut self.spare;
         let l = self.lists.entry(this).or_insert_with(|| spare.pop().unwrap_or_default());
-        if entry == Entry::ListReset as u16 || entry == Entry::ListResetX as u16 {
+        // (A ListResetX is recorded after the plain reset it makes: it carries flags, not a reset.)
+        if entry == Entry::ListReset as u16 {
             l.reset();
         } else if l.closed {
             // A call on a closed list without a reset between: the title's error, kept as it came.

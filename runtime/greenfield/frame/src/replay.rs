@@ -730,7 +730,7 @@ impl<'a> Replayer<'a> {
                 Call::DepthBounds { min, max } => be.set_depth_bounds(min, max),
                 Call::Write32 { address, value, .. } => be.write_value(address, u64::from(value), 32),
                 Call::Write64 { address, value, .. } => be.write_value(address, value, 64),
-                Call::WaitValue { address, op, value } => be.wait_value(address, op, value, 32),
+                Call::WaitValue { address, op, value, .. } => be.wait_value(address, op, value, 32),
                 Call::WaitValue64 { address, op, value } => be.wait_value(address, op, value, 64),
                 Call::QueryMark { heap, a, b } => {
                     self.obj(be, heap, seq, "query heap");

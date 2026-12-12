@@ -991,9 +991,11 @@ impl Renderer {
     /// Builds and submits `parts` (list, recording, calls) as one submission.
     /// Submits `parts` (list, recording, calls) in order as one submission; `sent[i]`: the
     /// position of the title's stream part `i` was sent at (its Execute).
-    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
+    /// `ordered[i]`: part `i` starts behind everything submitted before it (the first run of a
+    /// queue after a fence Wait, `sched::Run::ordered`).
+    fn submit_parts(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64], ordered: &[bool]) {
         let t0 = std::time::Instant::now();
-        self.submit_parts_inner(parts, sent);
+        self.submit_parts_inner(parts, sent, ordered);
         // Read textures the submission may have written go back into title memory (back.rs).
         self.write_back_ahead();
         self.counts.submit_us += t0.elapsed().as_micros() as u64;
@@ -1003,7 +1005,7 @@ impl Renderer {
         self.counts.gpu_behind_max = self.counts.gpu_behind_max.max(self.counts.gpu_behind_last);
     }
 
-    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
+    fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64], ordered: &[bool]) {
         let t_setup = std::time::Instant::now();
         self.take_made();
         // The textures made when views named them since the last Execute; then those the
@@ -1083,7 +1085,7 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
-        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) }.with_probe(self.probe_cfg()));
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) }.with_probe(self.probe_cfg()).with_ordered(ordered.to_vec()));
         self.counts.setup_us += t_setup.elapsed().as_micros() as u64;
         let t_rec = std::time::Instant::now();
         let built = match self.workers.run(job, n, &mut self.front_worker) {

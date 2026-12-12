@@ -39,8 +39,8 @@ fn ops(id: u64, rec: &ListRec, from: usize, f: &mut dyn FnMut(usize, Op) -> bool
         let op = match d.call {
             Call::Write32 { address, value, .. } => Op::Write { address, value: u64::from(value) },
             Call::Write64 { address, value, b: 0, .. } => Op::Write { address, value },
-            Call::WaitValue { address, op, value } => Op::Wait { address, op, value, wide: false },
-            Call::WaitValue64 { address, op, value } => Op::Wait { address, op, value, wide: true },
+            Call::WaitValue { address, op, value, mask } => Op::Wait { address, op, value, wide: false, mask: u64::from(mask) },
+            Call::WaitValue64 { address, op, value } => Op::Wait { address, op, value, wide: true, mask: u64::MAX },
             _ => continue,
         };
         if !f(k, op) {
@@ -102,7 +102,8 @@ impl Host<ListRec, Vec<u64>> for Renderer {
     fn submit(&mut self, runs: &[Run<'_, ListRec>]) -> u64 {
         let parts: Vec<(u64, &ListRec, std::ops::Range<usize>)> = runs.iter().map(|r| (r.id, r.rec, r.range.clone())).collect();
         let sent: Vec<u64> = runs.iter().map(|r| r.sent).collect();
-        self.submit_parts(&parts, &sent);
+        let ordered: Vec<bool> = runs.iter().map(|r| r.ordered).collect();
+        self.submit_parts(&parts, &sent, &ordered);
         if xuma_debug::on(xuma_debug::Cat::Wait) {
             xuma_debug::record(xuma_debug::Cat::Wait, "submitted", runs.len() as u64, self.serial, sent.first().copied().unwrap_or(0));
         }
