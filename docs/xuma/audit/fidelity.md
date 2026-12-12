@@ -116,3 +116,12 @@ and of the lighting.
   same at the draw and at the frame's end. The chain is coherent on a correct frame: no NaN, no
   stale pair, the curve is present. The white frame is therefore decided by its own inputs (and
   those of the dark shot before it), which R3 probes.
+- **xr93** (5f82996 with the M18 crash fix only): the arms-out pose is in every run at the same
+  moment (s219, s222), so not the memory merge; the arms hang about 30 degrees below the
+  horizontal with relaxed hands, a real pose rather than the bind pose (R3 checks the bones).
+  New in the fast montage s195-s210: black character silhouettes, untextured grey buildings, a
+  coarse truck. The same run's log has the card memory full during it: heap 1 14361/14310 MB,
+  texture copies 12207 MB in 1143 objects, 14564 allocations refused, and from that moment 27
+  textures put off (`put_off 27`, `put_off_made 1`, room asked 26 refused 26). A put-off texture
+  has no image; its views read null, which draws black (albedo) or unlit grey. R3 decides it
+  draw by draw ("NO IMAGE" against filled images).
