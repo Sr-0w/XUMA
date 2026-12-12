@@ -56,7 +56,20 @@ impl SamplerDesc {
         // No mip filter: sampling stays at the minimum LOD.
         let max_lod = if mip == 0 { min_lod } else { lod(w[10], min_lod).max(min_lod) };
         let bias = f32::from_bits(w[11]);
-        let address = |m: u32| if (1..=5).contains(&m) { m } else { 3 };
+        // Address modes outside 1..=5 become clamp; the console's other modes (half border,
+        // mirror-once border) have no Vulkan form: a rule-32 error, as the old renderer
+        // (vkback `console_sampler`).
+        let address = |m: u32| {
+            if (1..=5).contains(&m) {
+                m
+            } else {
+                umem::loud::fail("xuma-render: console sampler address mode outside 1..5 (clamp taken)", || format!("mode {m}; sampler words {w:x?}"));
+                3
+            }
+        };
+        if aniso && !(1..=16).contains(&w[13]) {
+            umem::loud::fail("xuma-render: console sampler anisotropy outside 1..16 (clamped)", || format!("anisotropy word {}; sampler words {w:x?}", w[13]));
+        }
         let f = f32::from_bits;
         SamplerDesc {
             filter: reduction << 7 | filter,
@@ -110,8 +123,14 @@ fn address(m: u32) -> vk::SamplerAddressMode {
         2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
         3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        1 => vk::SamplerAddressMode::REPEAT,
         5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
-        _ => vk::SamplerAddressMode::REPEAT,
+        // The console's half-border and mirror-once-border modes (6-8) and unknown values: clamp,
+        // as the old renderer (vkback `layout::sampler`), loudly (made once per distinct sampler).
+        _ => {
+            umem::loud::fail("xuma-render: sampler address mode with no Vulkan form (clamp taken)", || format!("mode {m}"));
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        }
     }
 }
 
@@ -134,11 +153,10 @@ pub fn state(d: &SamplerDesc, lim: &SamplerLimits) -> SamplerState {
     let lin = |bit: u32| if f >> bit & 1 != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
     let anisotropic = f & 0x40 != 0;
     let reduction_kind = f >> 7 & 3;
-    let (mag, min, mip) = if anisotropic {
-        (vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR)
-    } else {
-        (lin(2), lin(4), if f & 1 != 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
-    };
+    // Every filter from its bits, anisotropic ones too: 0x55 is linear in all three, 0x54
+    // (anisotropic with point mips, the console's aniso filter with a point mip filter) keeps
+    // its point mips (vkback `layout::sampler`).
+    let (mag, min, mip) = (lin(2), lin(4), if f & 1 != 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST });
     let reduction = match reduction_kind {
         2 => vk::SamplerReductionMode::MIN,
         3 => vk::SamplerReductionMode::MAX,
@@ -249,5 +267,29 @@ mod tests {
         let s = state(&d, &LIM);
         assert_eq!((s.border, s.custom_border), (vk::BorderColor::FLOAT_CUSTOM_EXT, Some([0.5, 0.25, 0.0, 1.0])));
         assert_eq!((s.min_lod, s.max_lod), (0.0, vk::LOD_CLAMP_NONE));
+    }
+
+    /// The console's anisotropic filter with point mips (`0x54`, from its separate mip filter)
+    /// keeps point mips; the API's anisotropic filter (`0x55`) is linear in all three.
+    #[test]
+    fn anisotropic_point_mips_stay_point() {
+        let s = state(&desc(0x54), &LIM);
+        assert_eq!((s.min, s.mag, s.mip, s.aniso), (vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::NEAREST, Some(16.0)));
+        let s = state(&desc(0x55), &LIM);
+        assert_eq!(s.mip, vk::SamplerMipmapMode::LINEAR);
+        // From the console's words: aniso bilinear (3), mip point (1), anisotropy 8.
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3], w[6], w[7], w[8], w[13], w[16]) = (3, 3, 1, 1, 1, 1, 8, 1);
+        w[10] = 13.0f32.to_bits();
+        let s = state(&SamplerDesc::from_console(&w), &LIM);
+        assert_eq!((s.mip, s.aniso, s.compare), (vk::SamplerMipmapMode::NEAREST, Some(8.0), None));
+    }
+
+    /// Address modes the device has no form of are clamp (counted loudly), never repeat.
+    #[test]
+    fn unknown_address_modes_clamp() {
+        let mut d = desc(0x15);
+        d.address = [6, 7, 0];
+        assert_eq!(state(&d, &LIM).address, [vk::SamplerAddressMode::CLAMP_TO_EDGE; 3]);
     }
 }
