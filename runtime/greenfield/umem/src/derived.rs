@@ -818,6 +818,37 @@ impl Registry {
         out
     }
 
+    /// The valid objects made from bytes of title range `[addr, addr + len)` **through every
+    /// address that showed the same pages at the owner's position**: for each page of the range,
+    /// the page it showed then and every view of that page, at the same offset (aliases, partial
+    /// overlaps included). Where the range showed nothing: the objects registered through that
+    /// address. What one identity of title memory shares with the others (C9.3: a GPU write of
+    /// these bytes is not seen by the objects listed here).
+    pub fn over_at_position(&mut self, ledger: &mut Ledger, addr: u64, len: u64) -> Vec<DerivedId> {
+        self.drain(ledger);
+        let mut out: Vec<DerivedId> = Vec::new();
+        let end = addr.saturating_add(len);
+        let mut push = |reg: &Registry, view: u64, from: u64, to: u64| {
+            for id in reg.by_addr.get(&view).into_iter().flatten() {
+                if !out.contains(&DerivedId(*id)) && reg.objects.get(id).is_some_and(|o| o.invalid.is_none() && o.ranges.iter().any(|r| r.0 < to && from < r.0 + r.1)) {
+                    out.push(DerivedId(*id));
+                }
+            }
+        };
+        for page in pages_of(&[(addr, len)]) {
+            let (lo, hi) = (addr.max(page) - page, end.min(page + PAGE) - page);
+            match self.seen(ledger, page) {
+                Seen::Page { number, born, .. } => {
+                    for view in self.views_at_position(ledger, number, born) {
+                        push(self, view, view + lo, view + hi);
+                    }
+                }
+                Seen::Unknown => push(self, page, page + lo, page + hi),
+            }
+        }
+        out
+    }
+
     /// Changes when the views at the owner's position may have changed (a page transition applied):
     /// what `other_addresses_at_position` answered stands while it is the same.
     pub fn views_epoch(&self) -> u64 {
@@ -1002,6 +1033,14 @@ pub fn over(addr: u64, len: u64) -> Vec<DerivedId> {
         return Vec::new();
     }
     with(|r, _| r.over(addr, len))
+}
+
+/// See [`Registry::over_at_position`] (nothing while no registry exists).
+pub fn over_at_position(addr: u64, len: u64) -> Vec<DerivedId> {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    with(|r, l| r.over_at_position(l, addr, len))
 }
 
 /// See [`Registry::sync_written`]: on the process's registry and ledger.
@@ -1477,6 +1516,36 @@ mod tests {
         r.wrote_pages(&l, &[n[1], n[0]], PAGE + 0x100, 0x80, 0);
         r.advance(&mut l, 0);
         assert_eq!(ids(&r.take_invalidated()), vec![at_a]);
+    }
+
+    /// The alias census (C9.3): what covers a GPU texture's bytes is found through every address
+    /// of its pages, partial overlaps included; `over` sees only the same address.
+    #[test]
+    fn the_objects_over_a_range_are_found_through_every_view_of_its_pages() {
+        let (mut l, mut r, n) = setup(3);
+        l.map(B, &[n[1], n[2]]).unwrap(); // pages 1 and 2 at A + PAGE.. and at B..
+        let target = r.register(&mut l, Kind::GpuImage, &[(A + PAGE, 2 * PAGE)]);
+        let via_b = r.register(&mut l, Kind::TextureCopy, &[(B + PAGE + 0x800, 0x100)]);
+        let beside = r.register(&mut l, Kind::TextureCopy, &[(B + 0x100, 0x100)]);
+        let page0 = r.register(&mut l, Kind::TextureCopy, &[(A, 0x100)]);
+        let hole = r.register_over_holes(&mut l, Kind::GpuImage, &[(0x30_0000_0000, PAGE)]);
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty());
+        let mut found = r.over_at_position(&mut l, A + PAGE, 2 * PAGE);
+        found.sort();
+        assert_eq!(found, vec![target, via_b, beside], "through B, partly and beside the first view");
+        assert_eq!(r.over(A + PAGE, 2 * PAGE), vec![target], "the same address only");
+        // Bytes of page 2 (at B + PAGE): the copy there when they overlap it, not beside it.
+        assert_eq!(r.over_at_position(&mut l, A + 2 * PAGE + 0x800, 0x10), vec![target, via_b]);
+        assert_eq!(r.over_at_position(&mut l, A + 2 * PAGE + 0x10, 0x10), vec![target]);
+        assert_eq!(r.over_at_position(&mut l, A, 0x10), vec![page0]);
+        // Where nothing is mapped: by the address.
+        assert_eq!(r.over_at_position(&mut l, 0x30_0000_0000 + 0x10, 0x10), vec![hole]);
+        // An invalid object is not listed.
+        l.unmap(B, 2 * PAGE).unwrap();
+        r.advance(&mut l, 0);
+        assert!(!r.take_invalidated().is_empty());
+        assert_eq!(r.over_at_position(&mut l, A + PAGE, 2 * PAGE), vec![target]);
     }
 
     #[test]
