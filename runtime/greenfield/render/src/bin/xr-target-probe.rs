@@ -9,6 +9,8 @@
 //!   onto scattered blocks of a pool (the M20 design: card pages keyed by the title's physical
 //!   pages, shared by every image over them);
 //! * `sparse mutable`, `sparse listed`: the same with the colour target's mutable forms.
+//! * `aliased listed`: plain, sharing one allocation with an image of another format written
+//!   before each round, the target taken from UNDEFINED (the M20 card pool without sparse binds).
 //!
 //! Phases, each `ROUNDS` times, the median printed:
 //! * colour: a clear by the attachment's load operation; `DRAWS` opaque full-screen draws; `DRAWS`
@@ -44,6 +46,11 @@ enum Form {
     Sparse,
     SparseMutable,
     SparseListed,
+    /// Plain, at an offset of a memory another image of another format also binds (the M20 card
+    /// pool: targets over the same title pages share memory, content undefined across them); the
+    /// other image is written before each round and the target starts from UNDEFINED, as after
+    /// the title's discard.
+    Aliased,
 }
 
 impl Form {
@@ -55,16 +62,17 @@ impl Form {
             Form::Sparse => "sparse",
             Form::SparseMutable => "sparse mutable",
             Form::SparseListed => "sparse listed",
+            Form::Aliased => "aliased listed",
         }
     }
     fn sparse(self) -> bool {
         matches!(self, Form::Sparse | Form::SparseMutable | Form::SparseListed)
     }
     fn mutable(self) -> bool {
-        matches!(self, Form::PlainMutable | Form::SparseMutable | Form::PlainListed | Form::SparseListed)
+        matches!(self, Form::PlainMutable | Form::SparseMutable | Form::PlainListed | Form::SparseListed | Form::Aliased)
     }
     fn listed(self) -> bool {
-        matches!(self, Form::PlainListed | Form::SparseListed)
+        matches!(self, Form::PlainListed | Form::SparseListed | Form::Aliased)
     }
 }
 
@@ -75,6 +83,8 @@ struct Target {
     size: u64,
     align: u64,
     stencil: bool,
+    /// Aliased: the other image over the same memory (cleared before each round).
+    other: Option<vk::Image>,
 }
 
 /// The same-size views a typeless colour target of `format` takes (a UNORM/SRGB pair, the typed
@@ -109,13 +119,13 @@ fn main() {
             if form.sparse() {
                 flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_ALIASED;
             }
-            if form.mutable() {
+            if form.mutable() && !depth {
                 flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
             }
             let list = listed(format);
             let mut fl = vk::ImageFormatListCreateInfo::default().view_formats(&list);
             let mut ci = vk::ImageCreateInfo::default().flags(flags).image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width: W, height: H, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage);
-            if form.listed() {
+            if form.listed() && !depth {
                 ci = ci.push_next(&mut fl);
             }
             let image = match d.create_image(&ci, None) {
@@ -128,6 +138,7 @@ fn main() {
             let req = d.get_image_memory_requirements(image);
             let ty = local(req.memory_type_bits);
             let memory;
+            let mut other = None;
             if form.sparse() {
                 // A pool of the image's size; block k of the image onto a scattered block of it.
                 memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).expect("pool");
@@ -148,6 +159,16 @@ fn main() {
                 d.queue_bind_sparse(queue, &[info], fence).expect("bind sparse");
                 d.wait_for_fences(&[fence], true, u64::MAX).expect("bind");
                 d.destroy_fence(fence, None);
+            } else if form == Form::Aliased {
+                // One allocation; the target 1 MiB in, the other image (R32_UINT, the same extent)
+                // from its start: they overlap over most of their bytes.
+                let at = (1u64 << 20).next_multiple_of(req.alignment);
+                memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(at + req.size).memory_type_index(ty), None).expect("memory");
+                d.bind_image_memory(image, memory, at).expect("bind");
+                let oci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R32_UINT).extent(vk::Extent3D { width: W, height: H, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::STORAGE);
+                let o = d.create_image(&oci, None).expect("other image");
+                d.bind_image_memory(o, memory, 0).expect("bind other");
+                other = Some(o);
             } else {
                 let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
                 memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut dedicated), None).expect("memory");
@@ -157,7 +178,7 @@ fn main() {
             // (The view: the depth aspect; the barriers take every aspect of the format.)
             let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
             let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None).expect("view");
-            Some(Target { image, view, memory, size: req.size, align: req.alignment, stencil: format == vk::Format::D32_SFLOAT_S8_UINT })
+            Some(Target { image, view, memory, size: req.size, align: req.alignment, stencil: format == vk::Format::D32_SFLOAT_S8_UINT, other })
         };
 
         let push_range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 32 }];
@@ -211,6 +232,17 @@ fn main() {
             d.reset_command_buffer(c, vk::CommandBufferResetFlags::empty()).expect("reset");
             d.begin_command_buffer(c, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
             d.cmd_reset_query_pool(c, qp, 0, 8);
+            // Aliased: the other image writes the shared bytes, then the target is taken from
+            // UNDEFINED (the title's discard).
+            let first = first || t.other.is_some();
+            if let Some(o) = t.other {
+                let all = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+                let b = [vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::CLEAR).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).image(o).subresource_range(all)];
+                d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&b));
+                d.cmd_clear_color_image(c, o, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { uint32: [0xdead_beef; 4] }, &[all]);
+                let m = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::CLEAR).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().memory_barriers(&m));
+            }
             let (aspect, layout_att, stage, access) = if depth {
                 let stencil = if t.stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::empty() };
                 (vk::ImageAspectFlags::DEPTH | stencil, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS, vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
@@ -263,13 +295,13 @@ fn main() {
         };
 
         let colour = [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32];
-        let forms = [Form::Plain, Form::PlainMutable, Form::PlainListed, Form::Sparse, Form::SparseMutable, Form::SparseListed];
+        let forms = [Form::Plain, Form::PlainMutable, Form::PlainListed, Form::Sparse, Form::SparseMutable, Form::SparseListed, Form::Aliased];
         println!("{W}x{H}, {DRAWS} full-screen draws a phase, median of {ROUNDS} rounds; GPU ms");
         for (format, depth) in colour.iter().map(|&f| (f, false)).chain([(vk::Format::D32_SFLOAT, true), (vk::Format::D32_SFLOAT_S8_UINT, true), (vk::Format::D16_UNORM, true)]) {
             let pipes = if depth { [pipeline(None, Some(format)), pipeline(None, Some(format))] } else { [pipeline(Some((format, false)), None), pipeline(Some((format, true)), None)] };
             let (p1, p2) = if depth { ("pass", "reject") } else { ("opaque", "blend") };
             for form in forms {
-                if depth && form.mutable() {
+                if depth && form.mutable() && form != Form::Aliased {
                     continue;
                 }
                 let Some(t) = make(format, depth, form) else { continue };
@@ -283,6 +315,9 @@ fn main() {
                 println!("{format:?} {:>15}: size {:>9} (texels {texels}, +{:.1}%) align {:>6} | clear {clear:7.3} | {p1} {a:7.3} | {p2} {b:7.3}", form.name(), t.size, (t.size as f64 / texels as f64 - 1.0) * 100.0, t.align);
                 d.destroy_image_view(t.view, None);
                 d.destroy_image(t.image, None);
+                if let Some(o) = t.other {
+                    d.destroy_image(o, None);
+                }
                 d.free_memory(t.memory, None);
             }
             for p in pipes {

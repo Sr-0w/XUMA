@@ -247,3 +247,36 @@ contract version that adds it (absent: the program's stores are unknown, counted
   `global_store`/`flat_store`/`buffer_store` whose V# it builds itself), i.e. anywhere.
 * A program with no store: `{"roots": [], "tables": [], "address": false}`.
 * Loads are not listed. The renderer side (stores.rs) is in place and tested.
+
+## M20 without sparse binds (lead, after xr-target-probe 574bf3a)
+
+Measured (target-574.log): sparse-bound depth loses its depth metadata (D32: pass x3.2, reject
+x4, clear x15); sparse colour costs up to x2 on RGBA16F. Targets are never sparse-bound.
+
+**Design: a card pool that mirrors the title's page pool.** E3: the title's transient targets
+live in a GPU range whose pages its page-mapping processor takes from one pool by **pool page
+index**, and the queue's batched page-mapping copy maps them as ranges of *incrementing* pool
+indices (or constant, null, skip). So:
+
+* card memory for the pool is kept by pool page index: one `VkDeviceMemory` slab per 256 MiB of
+  the pool, made on first use, card byte = pool index x 64 KiB (derived card memory of the
+  pool's host pages, `Card` account, held and retired by timeline);
+* a GPU-written target whose title range maps **one incrementing run** of pool pages is a plain
+  image bound at that run's offset in its slab (`vkBindImageMemory`, no sparse); every target over
+  the same pool pages binds the same bytes: that is the console's aliasing. **Different shapes
+  over the same pages map by pool index, not by address**: a target at A over pool pages
+  [i, i+n) and one at B over [j, j+m) share exactly the bytes of [max(i,j), min(i+n, j+m)) at the
+  same card offsets, whatever their descriptions (the 59,655 partial overlaps of xr79 are such
+  intersections). Content across aliases is undefined, as the title's discard says; each target
+  starts from UNDEFINED at its first use after another alias wrote (its discard or clear);
+* a remap (the batched page-mapping copy) that keeps a target on one run moves its binding with
+  it (a new image at the new offset, no copy: the content is undefined until the title's discard);
+* a target whose pages are not one incrementing run (a fragmented free list), or whose run
+  crosses a slab: its own memory as today, counted (`targets_unpooled`), so the census says how
+  often the plain form cannot be used;
+* the CPU side of the pool pages: write-backs and read guards as for every derived card page
+  (M3, M18, item 5).
+
+Proof before the default: `xr-target-probe` form `aliased listed` (a target sharing one allocation
+with an image of another format written before each round, taken from UNDEFINED) must time as
+`plain listed` (metadata kept with aliasing), then the census of runs on a gameplay run.
