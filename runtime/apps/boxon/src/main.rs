@@ -122,6 +122,9 @@ enum Console {
 mod vkstore;
 
 fn main() -> Result<()> {
+    // `boxon translate-dir|rect-gs ...`: the shader translator, as a child of the precompile and
+    // of the renderer. Under whatever name this executable has.
+    xuma_translate::dispatch();
     // The new render core (`XUMA_RENDER=1`) writes no title slot: its shaders read the title's
     // records and index the view-table entries themselves, which they do only when translated with
     // direct descriptors (`BOXON_DIRECT_DESC`, part of the translation keys). Without it every
@@ -151,6 +154,16 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+    // `boxon contract`: the shader contract of this executable, checked, without a run.
+    if std::env::args().nth(1).as_deref() == Some("contract") {
+        std::process::exit(match precompile::contract() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        });
     }
     // `boxon vk-store ...`: the store's tool under this executable's name (precompile.rs).
     if std::env::args().nth(1).as_deref() == Some("vk-store") {

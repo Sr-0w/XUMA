@@ -12,6 +12,8 @@ frame = { path = "../frame" }
 vicrec = { path = "../vicrec" }
 # The translator's conventions (heap layout, tables), imported, never copied.
 vkshader = { package = "xuma-vkshader", path = "../vkshader" }
+# The shader contract: the descriptors the translated code assumes, the pipeline cache's identity.
+xuma-translate = { path = "../translate" }
 # The one memory authority: the device, the budget, the title window.
 umem = { path = "../umem" }
 ash = "=0.38.0"

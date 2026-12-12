@@ -455,7 +455,7 @@ fn rig() -> Rig {
     let dir = std::env::temp_dir().join(format!("xuma-memory-contracts-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     // No shader of the title is used: the tools' places exist and stay empty.
-    let tools = vkback::shader::Tools::live(None, dir.join("tr.sqlite"), dir.join("translate"), dir.join("probe"));
+    let tools = vkback::shader::Tools::live(None, dir.join("tr.sqlite"), dir.join("probe"));
     let cfg = vkback::Config { tools, capture: dir.clone(), shaders: vec![], skip_upload: Default::default(), heap_slots: 4096, heap_addrs: Default::default() };
     let mut be = VulkanBackend::with_dev(cfg, dev, Some(tm)).expect("VulkanBackend::with_dev");
     be.live = true;

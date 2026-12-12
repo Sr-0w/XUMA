@@ -153,7 +153,6 @@ pub struct ToolSet {
     /// A folder for the tools' input and output files while they run (they are processes that
     /// read and write files); each call makes its own folder in it and removes it.
     pub scratch: PathBuf,
-    pub translate_dir: PathBuf,
     pub probe: PathBuf,
     pub mem: Arc<Mem>,
     /// Live: the thread that writes. `None`: written by the caller (tools, the replayer).
@@ -219,19 +218,19 @@ fn preload_db(d: &shaderdb::Db, tool: &str, rows: &mut FxMap<String, Vec<u8>>, r
 
 impl Tools {
     /// For a tool or the replayer: reads and writes on the caller's threads.
-    pub fn offline(containers: Containers, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
+    pub fn offline(containers: Containers, db: PathBuf, probe: PathBuf) -> Tools {
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem: Arc::default(), writer: None }))
+        Tools(Arc::new(ToolSet { containers, legacy_source: None, db, legacy_db: None, scratch, probe, mem: Arc::default(), writer: None }))
     }
 
     /// For the live renderer: containers from the store's database `source` (`None`: no store)
     /// and memory, writes through a writer thread started here.
-    pub fn live(source: Option<PathBuf>, db: PathBuf, translate_dir: PathBuf, probe: PathBuf) -> Tools {
+    pub fn live(source: Option<PathBuf>, db: PathBuf, probe: PathBuf) -> Tools {
         let mem: Arc<Mem> = Arc::default();
         let m2 = mem.clone();
         let writer = shaderdb::Writer::start(Some(db.clone()), source.clone(), WRITER_LIMIT, Box::new(move |w| m2.written(w)));
         let scratch = db.with_file_name("tmp");
-        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, translate_dir, probe, mem, writer: Some(writer) }))
+        Tools(Arc::new(ToolSet { containers: Containers::Store(source), legacy_source: None, db, legacy_db: None, scratch, probe, mem, writer: Some(writer) }))
     }
 
     /// Attaches optional read-only legacy fallback databases (`source.sqlite` and `tr-<key>.sqlite`).
@@ -246,17 +245,10 @@ impl Tools {
         Tools(Arc::new(inner))
     }
 
-    /// The tool binaries a live run cannot do without, each with why: `translate-dir` and
-    /// `dxil-probe` (no shader translates), and `rect-gs` beside translate-dir: without
-    /// it every rectangle list quietly draws as triangles, the half-square grid over the screen
-    /// (2026-11-27, faces f1: a copied translate-dir without rect-gs). Empty when all are there.
+    /// The converter, without which no shader translates, when it is missing (the translator and
+    /// the rectangle stages' maker are this executable).
     pub fn missing(&self) -> Vec<String> {
-        let rect = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
-        [(&self.translate_dir, "translate-dir (no shader translates)"), (&self.probe, "dxil-probe (no shader translates)"), (&rect, "rect-gs beside translate-dir (rectangle lists would draw as triangles: the half-square grid; copy rect-gs with translate-dir)")]
-            .into_iter()
-            .filter(|(p, _)| !p.is_file())
-            .map(|(p, why)| format!("{} missing: {why}", p.display()))
-            .collect()
+        if self.probe.is_file() { vec![] } else { vec![format!("{} missing: dxil-probe (no shader translates)", self.probe.display())] }
     }
 
     /// A new folder of this call's own in the scratch folder: two threads may make one shader,
@@ -573,7 +565,7 @@ impl Tools {
         let count_out = |tout: &Path| -> usize {
             std::fs::read_dir(tout).into_iter().flatten().flatten().map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten().filter(|f| f.file_name().to_string_lossy().ends_with(".dxil")).count()).sum()
         };
-        if let Ok(mut child) = Command::new(&self.translate_dir).arg(&tin).arg(&tout).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+        if let Ok(mut child) = xuma_translate::translator().and_then(|mut c| c.arg(&tin).arg(&tout).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()) {
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) | Err(_) => break,
@@ -603,8 +595,10 @@ impl Tools {
             }
             Err(e) => db_error(&e),
         };
+        // (Each conversion is a process of its own: as many as the machine runs at once.)
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
         std::thread::scope(|sc| {
-            for _ in 0..8 {
+            for _ in 0..threads {
                 sc.spawn(|| loop {
                     let i = next.fetch_add(1, Relaxed);
                     PROGRESS[1].store(i.min(found.len()), Relaxed);
@@ -652,7 +646,7 @@ impl Tools {
         std::fs::create_dir_all(&tmp_in).map_err(|e| e.to_string())?;
         let name = format!("{stage}-{hash}.bin");
         std::fs::write(tmp_in.join(&name), container).map_err(|e| format!("{}: {e}", tmp_in.display()))?;
-        let o = Command::new(&self.translate_dir).arg(&tmp_in).arg(&tmp_out).output().map_err(|e| e.to_string())?;
+        let o = xuma_translate::translator().and_then(|mut c| c.arg(&tmp_in).arg(&tmp_out).output()).map_err(|e| e.to_string())?;
         if !o.status.success() {
             return Err(format!("translate-dir: {}", String::from_utf8_lossy(&o.stderr)));
         }
@@ -750,15 +744,11 @@ impl Tools {
         Ok(dxil)
     }
 
-    /// The build of the `rect-gs` tool (BLAKE3 of the binary, as `tools_fingerprint` keys the
-    /// shader cache): part of a rectangle geometry stage's key, so a changed `rect_list_gs` is not
-    /// hidden by stages an older tool made.
+    /// The geometry stages' maker ([`super::rect_tool`]): part of their key, so a changed
+    /// `rect_list_gs` is not hidden by stages an older one made.
     pub(super) fn rect_tool(&self) -> &'static str {
         static TOOL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        TOOL.get_or_init(|| {
-            let p = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
-            std::fs::read(p).map_or_else(|_| "unknown".into(), |b| blake3::hash(&b).to_hex()[..16].to_owned())
-        })
+        TOOL.get_or_init(super::rect_tool)
     }
 
     /// The rectangle-list geometry stage of vertex shader `vs` with pixel shader `ps`, if memory
@@ -837,8 +827,7 @@ impl Tools {
             None => "-".into(),
         };
         let gs_dxil = dir.join("gs.dxil");
-        let tool = self.translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
-        let o = Command::new(&tool).arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output().map_err(|e| format!("{}: {e}", tool.display()))?;
+        let o = xuma_translate::rect_tool().and_then(|mut c| c.arg(&vs_dxil).arg(&ps_dxil).arg(&gs_dxil).output()).map_err(|e| format!("rect-gs: {e}"))?;
         if !o.status.success() {
             return Err(format!("rect-gs: {}", String::from_utf8_lossy(&o.stderr).trim()));
         }

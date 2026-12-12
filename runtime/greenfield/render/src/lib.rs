@@ -25,6 +25,7 @@ pub mod audit;
 pub mod barrier;
 pub mod clock;
 pub mod compile;
+pub mod contract;
 pub mod crumbs;
 pub mod desc;
 pub mod dump;

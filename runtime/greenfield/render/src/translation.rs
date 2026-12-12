@@ -7,8 +7,6 @@
 //! bias, aniso, cmp, border, min_lod, max_lod), `threads` (a compute group), `waves` (`wave`:
 //! declared min, max, preferred; `hwave`: the converter's heuristic min, max).
 
-use std::path::Path;
-
 use ash::vk;
 
 use crate::pipelines::{STATIC_SAMPLERS, Translation};
@@ -112,16 +110,6 @@ pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translat
         .map(|rows| rows.iter().filter_map(|r| Some((r[0].as_str()?.to_owned(), r[1].as_u64()? as u32, r[2].as_u64()? as u32, r[3].as_u64()? as u32))).collect())
         .unwrap_or_default();
     Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave, inputs })
-}
-
-/// The translation database of the newest translator build in `db_dir` (`tr-*.sqlite`).
-pub fn newest_database(db_dir: &Path) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(db_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("tr-") && e.file_name().to_string_lossy().ends_with(".sqlite"))
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-        .map(|e| e.path())
 }
 
 #[cfg(test)]

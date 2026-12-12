@@ -1,0 +1,15 @@
+# The offline translator inside the runtime's executable, and the shader contract.
+[package]
+name = "xuma-translate"
+description = "Console shader containers to host DXIL as a subcommand of the runtime's own executable, and the contract between the translator, the shader store, the renderer's descriptors and the pipeline cache."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+# `diagnostics`: the loop limit switch is honoured, as on the PE side.
+xuma-vkshader = { path = "../vkshader", features = ["diagnostics"] }
+blake3 = "1.8.7"
+sha2 = "0.10"
+rayon = "1"

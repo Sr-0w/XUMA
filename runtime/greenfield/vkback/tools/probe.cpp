@@ -150,7 +150,23 @@ static std::string esc(const std::string &s) {
 }
 #define OPT(T, ...) do { T h = { __VA_ARGS__ }; if (dxil_spv_converter_add_option(conv, &h.base) != DXIL_SPV_SUCCESS) { opt_fail += #T " "; } } while (0)
 
+// What this build is and the bindings it gives, for the runtime's shader contract (greenfield/
+// translate contract.rs): the build script defines the sources' hashes and the library's.
+#ifndef XUMA_PROBE_SOURCE
+#error "build with runtime/third_party/dxil-spirv/build-dxil-probe.ps1"
+#endif
+#define XUMA_TEXT2(x) #x
+#define XUMA_TEXT(x) XUMA_TEXT2(x)
+static int contract() {
+	printf("dxil-probe.source = %s\ndxil-spirv.base = %s\ndxil-spirv.patch = %s\ndxil-spirv.library = %s\n", XUMA_TEXT(XUMA_PROBE_SOURCE), XUMA_TEXT(XUMA_DXIL_SPIRV_BASE), XUMA_TEXT(XUMA_DXIL_SPIRV_PATCH), XUMA_TEXT(XUMA_DXIL_SPIRV_LIBRARY));
+	printf("set.resources = %u\nset.samplers = %u\nset.static_samplers = %u\n", SET_RES, SET_SAMPLER, SET_STATIC);
+	printf("binding.sampled_image = %u\nbinding.storage_image = %u\nbinding.uniform_texel_buffer = %u\nbinding.storage_texel_buffer = %u\n", B_SAMPLED, B_STORAGE_IMG, B_UTB, B_STB);
+	printf("binding.storage_buffer_read = %u\nbinding.storage_buffer_write = %u\nbinding.uniform_buffer = %u\nbinding.acceleration_structures = %u\n", B_SSBO_RO, B_SSBO_RW, B_UBO, B_RTAS);
+	return 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc == 2 && !strcmp(argv[1], "--contract")) return contract();
 	if (argc < 3) return 2;
 	Ctx ctx; unsigned user_dwords = 0; bool vkmm = false, legacy_coh = false;
 	for (int i = 3; i < argc; i++) {

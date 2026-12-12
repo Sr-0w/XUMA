@@ -20,7 +20,7 @@ fn live() -> vkback::live::Live {
     let tm = vkback::tmem::TitleMemory::new(mem.clone());
     let dir = std::env::temp_dir().join(format!("xuma-live-contracts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let tools = vkback::shader::Tools::live(None, dir.join("tr.sqlite"), dir.join("translate"), dir.join("probe"));
+    let tools = vkback::shader::Tools::live(None, dir.join("tr.sqlite"), dir.join("probe"));
     let cfg = vkback::Config { tools, capture: dir.clone(), shaders: vec![], skip_upload: Default::default(), heap_slots: 4096, heap_addrs: Default::default() };
     let be = VulkanBackend::with_dev(cfg, dev, Some(tm)).expect("VulkanBackend::with_dev");
     vkback::live::Live::new(be, Box::new(|_| {}))

@@ -45,6 +45,7 @@
 //! A connection belongs to one thread ([`with`], thread-local), so no lock is held across a read.
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use xuma_translate::contract::Contract;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -102,10 +103,72 @@ impl Kind {
                 "CREATE TABLE IF NOT EXISTS shaders (hash TEXT NOT NULL, base INTEGER NOT NULL, meta BLOB NOT NULL, spirv_len INTEGER NOT NULL, PRIMARY KEY (hash, base)) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS spirv (hash TEXT NOT NULL, base INTEGER NOT NULL, code BLOB NOT NULL, PRIMARY KEY (hash, base));
                  CREATE TABLE IF NOT EXISTS dxil (hash TEXT NOT NULL PRIMARY KEY, dxil BLOB NOT NULL);
-                 CREATE TABLE IF NOT EXISTS rectgs (tool TEXT NOT NULL, vs TEXT NOT NULL, ps TEXT NOT NULL, spirv BLOB NOT NULL, PRIMARY KEY (tool, vs, ps));"
+                 CREATE TABLE IF NOT EXISTS rectgs (tool TEXT NOT NULL, vs TEXT NOT NULL, ps TEXT NOT NULL, spirv BLOB NOT NULL, PRIMARY KEY (tool, vs, ps));
+                 CREATE TABLE IF NOT EXISTS contract (name TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);"
             }
         }
     }
+}
+
+/// The contract a translations database states (its `contract` rows); none in one made before
+/// databases carried it.
+fn stated(c: &Connection) -> rusqlite::Result<Contract> {
+    let mut out = Contract::default();
+    if c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'contract'", [], |r| r.get::<_, i64>(0))? > 0 {
+        let mut q = c.prepare("SELECT name, value FROM contract")?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (n, v) = row?;
+            out.set(n, v);
+        }
+    }
+    Ok(out)
+}
+
+/// The translations database at `path` made ready to write under `contract`: a new one states it,
+/// one that states it is kept, and one that states another (or none, with shaders in it) is set
+/// aside under another name, whole, and a new one made. The differences, when it was set aside.
+pub fn claim(path: &Path, contract: &Contract) -> Result<Vec<String>, String> {
+    let kept = |db: &mut Db| -> Result<Option<Vec<String>>, String> {
+        let have = stated(&db.c).map_err(said(path))?;
+        let differs = contract.differences(&have);
+        if differs.is_empty() {
+            return Ok(None);
+        }
+        let empty = have == Contract::default() && db.c.query_row("SELECT COUNT(*) FROM (SELECT 1 FROM shaders LIMIT 1)", [], |r| r.get::<_, i64>(0)).map_err(said(path))? == 0;
+        if !empty {
+            return Ok(Some(differs));
+        }
+        let tx = db.c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(said(path))?;
+        for (n, v) in contract.rows() {
+            tx.execute("INSERT OR REPLACE INTO contract (name, value) VALUES (?1, ?2)", [n, v]).map_err(said(path))?;
+        }
+        tx.commit().map_err(said(path))?;
+        Ok(None)
+    };
+    let Some(differs) = kept(&mut Db::open(path, Kind::Translations)?)? else { return Ok(vec![]) };
+    // (The connection is closed: Windows renames no open file. One open elsewhere fails here, and
+    // the caller refuses to start.)
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for tail in ["", "-wal", "-shm"] {
+        let with = |p: &Path, t: &str| PathBuf::from(format!("{}{t}", p.display()));
+        let from = with(path, tail);
+        if from.is_file() {
+            let to = with(&path.with_extension(format!("refused-{stamp}")), tail);
+            std::fs::rename(&from, &to).map_err(|e| format!("{}: states another contract ({}) and cannot be set aside: {e}", from.display(), differs.join("; ")))?;
+        }
+    }
+    match kept(&mut Db::open(path, Kind::Translations)?)? {
+        None => Ok(differs),
+        Some(again) => Err(format!("{}: states another contract again: {}", path.display(), again.join("; "))),
+    }
+}
+
+/// Whether the translations database at `path` states `contract`, for a reader: `Err` names every
+/// row that differs.
+pub fn check(path: &Path, contract: &Contract) -> Result<(), String> {
+    let db = Db::open_readonly(path, Kind::Translations)?;
+    let differs = contract.differences(&stated(&db.c).map_err(said(path))?);
+    if differs.is_empty() { Ok(()) } else { Err(format!("{}: its shaders are of another contract: {}", path.display(), differs.join("; "))) }
 }
 
 /// The schema's version (`user_version`). A file of another version is refused with a message

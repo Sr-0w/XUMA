@@ -6,9 +6,9 @@ use crate::RAW_TWIN;
 
 /// Pass B (vkshader `VIEWS_AT`, `VIEW_ENTRIES`, `VIRT_SLOTS`; checked by `t255_tests`): host index of
 /// view-table entry 0, how many entries fit, and the virtual slots' address range.
-pub const VIEWS_AT: u32 = 0x14_0000;
-pub const VIEW_ENTRIES: u32 = RAW_TWIN - VIEWS_AT - 1 - xuma_vkshader::emit::NULL_RUN;
-pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
+pub const VIEWS_AT: u32 = xuma_vkshader::emit::VIEWS_AT;
+pub const VIEW_ENTRIES: u32 = xuma_vkshader::emit::VIEW_ENTRIES;
+pub const VIRT_SLOTS: u64 = xuma_vkshader::emit::VIRT_SLOTS;
 
 /// Pass B item 2 (vkshader `VIEW_SIZES`, `VIEW_SHAPES`, `VIEW_SHAPE_ROWS`): the t255 buffer's
 /// tables a shader reads a buffer view by address with: the bytes of each view-table entry's
@@ -150,9 +150,10 @@ mod tests {
         let run = xuma_vkshader::emit::NULL_RUN;
         assert_eq!(xuma_vkshader::emit::VKBACK_RAW_VIEWS - 1, null_slot);
         assert_eq!(xuma_vkshader::emit::VIEW_ENTRIES, VIEW_ENTRIES, "one null run for the renderer and the PE side");
-        assert_eq!(VIEWS_AT + VIEW_ENTRIES, null_slot - run, "the entries end where the null run starts");
+        // (Between the entries and the null run: the render core's inline views.)
+        assert_eq!(VIEWS_AT + VIEW_ENTRIES + xuma_vkshader::emit::INLINE_VIEWS, null_slot - run, "the entries and the inline views end where the null run starts");
         assert!((null_slot - run..=null_slot).all(|i| !entry_index(i)));
-        assert!(entry_index(null_slot - run - 1) && entry_index(VIEWS_AT) && !entry_index(VIEWS_AT - 1) && !entry_index(RAW_TWIN));
+        assert!(entry_index(VIEWS_AT + VIEW_ENTRIES - 1) && !entry_index(VIEWS_AT + VIEW_ENTRIES) && entry_index(VIEWS_AT) && !entry_index(VIEWS_AT - 1) && !entry_index(RAW_TWIN));
         assert!(1_245_184 <= VIEWS_AT, "the title's heap slots stay below the entries and the null run (`with_dev` refuses more)");
         let tag = frame::views::VIEW_TAG;
         assert_eq!(direct_entry([tag, VIEW_ENTRIES - 1, 7]), Some(VIEW_ENTRIES - 1));

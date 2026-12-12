@@ -57,26 +57,3 @@ fn spirv_that_is_not_whole_words_is_an_error() {
     assert!(spirv_words(&b).is_err());
     assert!(spirv_words(&[]).is_err());
 }
-
-/// dxil-spirv's library beside the probe holds the translation: a rebuilt one is another key, and
-/// a probe without it is refused, naming the file (2026-12-05: the SignedZeroInfNanPreserve
-/// rebuild of the DLL alone kept the cache key).
-#[test]
-fn the_translators_library_beside_the_probe_keys_the_cache() {
-    let d = std::env::temp_dir().join(format!("vkback-shader-test-{}-library", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    let (tool, probe) = (d.join("translate-dir.exe"), d.join("dxil-probe.exe"));
-    std::fs::write(&tool, b"translate-dir").unwrap();
-    std::fs::write(&probe, b"dxil-probe").unwrap();
-    let lib = probe_library(&probe).expect("a library on Windows");
-    assert_eq!(lib, d.join("dxil-spirv-c-shared.dll"));
-    let e = tools_fingerprint(&tool, &probe).unwrap_err();
-    assert!(e.contains("dxil-spirv-c-shared.dll"), "{e}");
-    std::fs::write(&lib, b"one build").unwrap();
-    let a = tools_fingerprint(&tool, &probe).unwrap();
-    std::fs::write(&lib, b"another build").unwrap();
-    let b = tools_fingerprint(&tool, &probe).unwrap();
-    assert_ne!(a, b, "a rebuilt library, the same key");
-    let _ = std::fs::remove_dir_all(&d);
-}

@@ -160,7 +160,7 @@ pub struct Renderer {
     scratch: Scratch,
     workers: crate::workers::Pool<crate::parallel::ListJob>,
     front_worker: crate::parallel::Worker,
-    translations: Option<rusqlite::Connection>,
+    translations: rusqlite::Connection,
     /// The zero buffer root views never set read (its address is `t.zero`), kept alive here.
     _zero: crate::gpu::Buffer,
     presenter: crate::present::Presenter,
@@ -173,7 +173,7 @@ pub struct Renderer {
     first_image_error: Option<String>,
     pipelines_failed_ids: std::collections::HashSet<u64>,
     /// The `rect-gs` tool's build (its rectangle stages in the translations database are keyed by it).
-    rect_tool: Option<String>,
+    rect_tool: String,
     /// Diagnostics (`XUMA_RENDER_PROBE=1`): pixels of the presented image read back every 60 presents.
     probe: Option<crate::gpu::Buffer>,
     pub probe_line: Option<String>,
@@ -256,12 +256,16 @@ pub struct Renderer {
 
 impl Renderer {
     /// The renderer on umem's device; `translations`: the translator's database to read.
-    pub fn new(mem: Arc<umem::Memory>, translations: Option<&std::path::Path>) -> Result<Renderer, String> {
+    /// `translations`: the shaders' database, `contract`: the key of the contract it states.
+    pub fn new(mem: Arc<umem::Memory>, translations: &std::path::Path, contract: &str) -> Result<Renderer, String> {
         let g = Arc::new(Gpu::new(mem.clone()));
         // Decided before any pipeline or image is made (images.rs).
         crate::images::alpha8_native(&g);
         let heap = Heap::new(&g)?;
         let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+        for l in crate::pipelines::claim_cache(&g, contract)? {
+            eprintln!("xuma-render: {l}");
+        }
         let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
         let mut fills = Fills::new(&g)?;
         // Pipeline builds: the cores the workers leave. A draw never waits for its pipeline in a
@@ -271,7 +275,7 @@ impl Renderer {
         let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };
-        let translations = translations.and_then(|p| rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok());
+        let translations = rusqlite::Connection::open_with_flags(translations, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("translations {}: {e}", translations.display()))?;
         // Entries up to the translator's `VIEW_ENTRIES`, the inline arena right above them.
         let inline_base = VIEWS_AT + vkshader::emit::VIEW_ENTRIES;
         debug_assert!(inline_base + INLINE_VIEWS <= RAW_TWIN - 1 - crate::heap::NULL_RUN);
@@ -356,7 +360,7 @@ impl Renderer {
             presenter: crate::present::Presenter::new(&g_ref),
             probe: std::env::var_os("XUMA_RENDER_PROBE").filter(|v| v == "1").and_then(|_| g_ref.buffer(umem::budget::Account::Staging, 4096, vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Upload).ok()),
             probe_line: None,
-            rect_tool: None,
+            rect_tool: xuma_translate::contract::translator_source()[..16].to_owned(),
             waiting_for: FxMap::default(),
             first_pipeline_error: None,
             first_indirect_error: None,
@@ -414,12 +418,6 @@ impl Renderer {
             review: review::ReviewCounts::default(),
             stamps: Vec::new(),
         })
-    }
-
-    /// The translator's folder: the `rect-gs` tool beside `translate-dir` keys the rectangle stages.
-    pub fn set_translate_dir(&mut self, translate_dir: &std::path::Path) {
-        let p = translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX));
-        self.rect_tool = std::fs::read(p).ok().map(|b| blake3::hash(&b).to_hex()[..16].to_owned());
     }
 
     pub fn timeline(&self) -> vk::Semaphore {
@@ -744,7 +742,7 @@ impl Renderer {
             return;
         }
         let Some(src) = self.sources.get(&id) else { return };
-        let Some(db) = self.translations.as_ref() else { return };
+        let db = &self.translations;
         let mut stages = Vec::with_capacity(src.shaders.len());
         for (stage, hash) in &src.shaders {
             let base = if stage == "pixel" || stage == "PS" { 32 } else { 0 };
@@ -764,7 +762,7 @@ impl Renderer {
         const RECT_PIPELINE: u32 = 19;
         if src.graphics.as_ref().is_some_and(|g| g.topology == RECT_PIPELINE) {
             let hash_of = |st: &str| src.shaders.iter().find(|(s, _)| s == st).map(|(_, h)| h.clone());
-            let gs: Option<Vec<u8>> = match (self.rect_tool.as_ref(), hash_of("vertex")) {
+            let gs: Option<Vec<u8>> = match (Some(&self.rect_tool), hash_of("vertex")) {
                 (Some(tool), Some(vs)) => {
                     let ps = hash_of("pixel").unwrap_or_else(|| "none".into());
                     db.query_row("SELECT spirv FROM rectgs WHERE tool = ?1 AND vs = ?2 AND ps = ?3", rusqlite::params![tool, vs, ps], |r| r.get(0)).ok()

@@ -11,6 +11,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/STACK:16777216");
     }
 
+    identity();
+
     println!("cargo:rerun-if-changed=../../brand/logos/boxon-icon-16.svg");
     println!("cargo:rerun-if-changed=../../brand/logos/boxon-icon-32.svg");
     println!("cargo:rerun-if-changed=../../brand/logos/boxon-icon-256.svg");
@@ -791,4 +793,45 @@ fn build_win32_res(entries: &[IconEntry], version_info: &[u8]) -> Vec<u8> {
     push_res_entry(&mut out, RT_GROUP_ICON, 1, 0x1030, LANG_EN_US, &group_icon);
     push_res_entry(&mut out, RT_VERSION, 1, 0x0030, LANG_EN_US, version_info);
     out
+}
+
+/// What this executable is built from, for the run's log and for the launcher's check:
+/// `XUMA_COMMIT` (the commit, `+` when the sources differ from it) and `XUMA_SOURCES` (16 hex
+/// digits of the runtime's sources: names and contents, line endings aside).
+fn identity() {
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../..");
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&root).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let mut files = Vec::new();
+    for d in ["apps", "crates", "greenfield", "third_party"] {
+        sources(&root.join(d), &mut files);
+    }
+    files.sort();
+    let mut hash = blake3::Hasher::new();
+    for p in &files {
+        println!("cargo:rerun-if-changed={}", p.display());
+        hash.update(p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/").as_bytes());
+        let text: Vec<u8> = std::fs::read(p).unwrap_or_default().into_iter().filter(|&b| b != b'\r').collect();
+        hash.update(&(text.len() as u64).to_le_bytes());
+        hash.update(&text);
+    }
+    if let Some(head) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        println!("cargo:rerun-if-changed={}", root.join(head).display());
+    }
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no", "--", "."]).is_none_or(|s| !s.is_empty());
+    println!("cargo:rustc-env=XUMA_COMMIT={}{}", git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into()), if dirty { "+" } else { "" });
+    println!("cargo:rustc-env=XUMA_SOURCES={}", &hash.finalize().to_hex()[..16]);
+}
+
+/// The source files under `dir` (code, shaders, manifests), build folders aside.
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if !e.file_name().to_string_lossy().starts_with("target") {
+                sources(&p, out);
+            }
+        } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "rs" | "comp" | "glsl" | "toml" | "cpp" | "patch" | "ps1")) {
+            out.push(p);
+        }
+    }
 }

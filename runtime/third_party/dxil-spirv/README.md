@@ -15,7 +15,9 @@ Rebuild (Windows, VS 2022 Build Tools, CMake, Ninja):
 1. `git clone --recursive https://github.com/HansKristian-Work/dxil-spirv <dir>`, then in `<dir>`:
    check out the commit in `BASE`, `git submodule update --init --recursive`,
    `git apply <this folder>/xuma.patch`;
-2. `set DXIL_SPIRV_DIR=<dir>` and run `build-dxil-probe.bat` (builds dxil-spirv, then dxil-probe,
-   and installs both).
+2. `pwsh build-dxil-probe.ps1 -Source <dir>`: checks that `<dir>` is `BASE` plus `xuma.patch` and
+   nothing else, builds dxil-spirv then dxil-probe, and installs both. The tool carries the
+   hashes of its sources and of its library (`dxil-probe --contract`); the runtime refuses to
+   start with one built from other sources (`greenfield/translate`, `contract.rs`).
 
 A change to the patch or to probe.cpp changes every translation: the next run re-bakes.

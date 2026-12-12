@@ -43,6 +43,7 @@ use vkback::shaderdb::{self, Db, Kind, Write};
 use vkback::{layout, pipestate, shaderstore};
 
 fn main() {
+    xuma_translate::dispatch();
     run(std::env::args().skip(1).collect());
 }
 
@@ -252,15 +253,17 @@ fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<
 
 fn warm(store: &Path) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let gf = concat!(env!("CARGO_MANIFEST_DIR"));
-    let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR").map(Into::into).unwrap_or_else(|| format!("{gf}/translate/target/release/translate-dir{}", std::env::consts::EXE_SUFFIX).into());
     // No default: the live renderer's is a path compiled into vkback-bridge; the run scripts pass it.
     let probe = std::env::var_os("VKB_DXIL_PROBE").map(PathBuf::from).ok_or("warm: VKB_DXIL_PROBE not set")?;
-    let (folder, _build) = vkback::shader::cache_folder(&translate_dir, &probe).map_err(|e| format!("warm: no shader cache key: {e}"))?;
+    let contract = vkback::shader::store_contract(&probe).map_err(|e| format!("warm: no shader contract: {e}"))?;
     let source = shaderstore::source_path(store);
-    let db = shaderdb::tr_path(&db_base(store), &folder);
+    let db = shaderdb::tr_path(&db_base(store), &vkback::shader::store_name(&contract));
+    for d in shaderdb::claim(&db, &contract)? {
+        println!("vk-store warm: {} set aside and made again: {d}", db.display());
+    }
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, true);
-    let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
+    let legacy_db = legacy_db.filter(|p| shaderdb::check(p, &contract).is_ok());
+    let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), probe)
         .with_legacy(legacy_source.clone(), legacy_db);
     let missing = tools.missing();
     if !missing.is_empty() {
@@ -485,40 +488,21 @@ fn parse_bake_args(args: &[String], allow_merge: bool) -> Result<BakeArgs, Strin
     Ok(out)
 }
 
-fn resolve_tr_db(store: &Path, explicit_db: Option<&Path>) -> Result<(PathBuf, PathBuf, PathBuf), String> {
-    let gf = concat!(env!("CARGO_MANIFEST_DIR"));
-    let translate_dir: PathBuf = std::env::var_os("VKB_TRANSLATE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(Into::into)
-        .or_else(|| vkback::shader::installed_tool("translate-dir"))
-        .unwrap_or_else(|| PathBuf::from(format!("{gf}/translate/target/release/translate-dir{}", std::env::consts::EXE_SUFFIX)));
+/// The translations database (`--db`, else the one of this executable's contract, checked) and the
+/// converter.
+fn resolve_tr_db(store: &Path, explicit_db: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
     let probe: PathBuf = std::env::var_os("VKB_DXIL_PROBE")
         .filter(|v| !v.is_empty())
         .map(Into::into)
         .or_else(|| vkback::shader::installed_tool("dxil-probe"))
         .unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe"));
     if let Some(p) = explicit_db {
-        return Ok((p.to_path_buf(), translate_dir, probe));
+        return Ok((p.to_path_buf(), probe));
     }
-    match vkback::shader::cache_folder(&translate_dir, &probe) {
-        Ok((folder, _)) => Ok((shaderdb::tr_path(&db_base(store), &folder), translate_dir, probe)),
-        Err(e) => {
-            let mut trs: Vec<PathBuf> = std::fs::read_dir(db_base(store))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|ent| ent.path())
-                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tr-") && n.ends_with(".sqlite")))
-                .collect();
-            trs.sort();
-            if trs.len() == 1 {
-                eprintln!("vk-store: using sole translation db {} ({e})", trs[0].display());
-                Ok((trs.pop().unwrap(), translate_dir, probe))
-            } else {
-                Err(format!("cannot resolve translation db ({e}); pass --db <tr-*.sqlite>"))
-            }
-        }
-    }
+    let contract = vkback::shader::store_contract(&probe)?;
+    let db = shaderdb::tr_path(&db_base(store), &vkback::shader::store_name(&contract));
+    shaderdb::check(&db, &contract)?;
+    Ok((db, probe))
 }
 
 struct BakeDevice {
@@ -651,10 +635,10 @@ fn merge_source(store: &Path, other: &Path) -> Result<(), String> {
 fn bake_compute(store: &Path, raw_args: &[String]) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let args = parse_bake_args(raw_args, false)?;
-    let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref())?;
+    let (db, probe) = resolve_tr_db(store, args.db.as_deref())?;
     let source = shaderstore::source_path(store);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, args.db.is_none());
-    let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), translate_dir, probe)
+    let tools = Tools::offline(Containers::Store(Some(source.clone())), db.clone(), probe)
         .with_legacy(legacy_source.clone(), legacy_db);
     tools.preload()?;
     let mut hashes: Vec<String> = merged_containers(&source, legacy_source.as_deref())?
@@ -752,10 +736,10 @@ fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
     if let Some(ref other) = args.merge {
         merge_source(store, other)?;
     }
-    let (db, translate_dir, probe) = resolve_tr_db(store, args.db.as_deref())?;
+    let (db, probe) = resolve_tr_db(store, args.db.as_deref())?;
     let source = shaderstore::source_path(store);
     let (legacy_source, legacy_db) = legacy_fallbacks(&source, &db, args.db.is_none());
-    let tools = Tools::offline(Containers::Store(Some(source.clone())), db, translate_dir, probe)
+    let tools = Tools::offline(Containers::Store(Some(source.clone())), db, probe)
         .with_legacy(legacy_source.clone(), legacy_db);
     tools.preload()?;
     let mut entries = shaderstore::entries(&source)?;
@@ -1045,7 +1029,7 @@ fn gc(store: &Path, raw_args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option for gc: {other}")),
         }
     }
-    let (active_db, _, _) = resolve_tr_db(store, None)?;
+    let (active_db, _) = resolve_tr_db(store, None)?;
     let base = db_base(store);
     let (targets, total) = plan_gc(&base, &active_db);
     println!(

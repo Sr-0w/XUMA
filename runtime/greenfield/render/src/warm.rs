@@ -21,20 +21,23 @@ use crate::translation;
 /// The driver's limit on one part's data (~1.43 GiB, STATE.md vk24): a part near it is said aloud.
 const PART_LIMIT: u64 = 1_400 << 20;
 
-/// Warms every recorded pipeline of `store` with the translations of `db` (`translate_dir` names
-/// the rectangle stages' tool).
-pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path) -> Result<(), String> {
-    let rect_tool = std::fs::read(translate_dir.with_file_name(format!("rect-gs{}", std::env::consts::EXE_SUFFIX))).ok().map(|b| blake3::hash(&b).to_hex()[..16].to_owned());
+/// Warms every recorded pipeline of `store` with the translations of `db`, which states the
+/// contract named `contract`.
+pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> Result<(), String> {
+    let rect_tool = xuma_translate::contract::translator_source()[..16].to_owned();
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let src = rusqlite::Connection::open_with_flags(store.join("source.sqlite"), flags).map_err(|e| format!("source database: {e}"))?;
     let tr = rusqlite::Connection::open_with_flags(db, flags).map_err(|e| format!("translations database {}: {e}", db.display()))?;
-    println!("xuma-warm: source {}, translations {}, rect-gs {}", store.join("source.sqlite").display(), db.display(), rect_tool.as_deref().unwrap_or("unknown"));
+    println!("xuma-warm: source {}, translations {}, rect-gs {rect_tool}", store.join("source.sqlite").display(), db.display());
 
     let g = Arc::new(Gpu::new(mem));
     // The same target formats as the run's pipelines (images.rs).
     crate::images::alpha8_native(&g);
     let heap = Heap::new(&g)?;
     let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+    for l in crate::pipelines::claim_cache(&g, contract)? {
+        println!("xuma-warm: {l}");
+    }
     let mut pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
     println!("xuma-warm: cache read at start: {} MiB in {CACHE_PARTS} parts", pipes.cache_loaded >> 20);
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).saturating_sub(1).max(1);
@@ -92,7 +95,7 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, translate_dir: &Path
         // The rectangle stage, as `Renderer::pipeline` adds it.
         if graphics.as_ref().is_some_and(|g| g.topology == 19) {
             let of = |st: &str| shaders.iter().find(|(s, _)| s == st).map(|(_, h)| h.clone());
-            let gs: Option<Vec<u8>> = match (rect_tool.as_ref(), of("vertex")) {
+            let gs: Option<Vec<u8>> = match (Some(&rect_tool), of("vertex")) {
                 (Some(tool), Some(vs)) => rect_q.query_row(rusqlite::params![tool, vs, of("pixel").unwrap_or_else(|| "none".into())], |r| r.get(0)).ok(),
                 _ => None,
             };
@@ -162,9 +165,13 @@ pub fn stamp(pipelines: usize, db: &Path) -> String {
     format!("{pipelines} {}", db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
-/// Whether the cache already covers the store's recorded pipelines with `db` (and its parts are
-/// on disk).
-pub fn current(store: &Path, db: &Path) -> bool {
+/// Whether the cache already covers the store's recorded pipelines with `db`: its parts are on
+/// disk, made for the contract named `contract` on this machine's GPU and driver.
+pub fn current(store: &Path, db: &Path, contract: &str) -> bool {
+    let holds = crate::contract::pipelines_of_this_machine(contract).ok().zip(crate::pipelines::cache_files()).is_some_and(|(want, files)| files.differences(&want).is_empty());
+    if !holds {
+        return false;
+    }
     let Ok(src) = rusqlite::Connection::open_with_flags(store.join("source.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return false };
     let Ok(n) = src.query_row("SELECT COUNT(*) FROM pipelines", [], |r| r.get::<_, i64>(0)) else { return false };
     let parts = (0..CACHE_PARTS).all(|k| crate::pipelines::cache_file(k).is_some_and(|p| p.is_file()));

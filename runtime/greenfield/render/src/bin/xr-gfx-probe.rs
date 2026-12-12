@@ -21,7 +21,8 @@ fn main() {
     let store = args.get(1).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| format!("{home}/.local/share/boxon/shader-store"));
     let max: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(200);
     let src = rusqlite::Connection::open_with_flags(format!("{store}/source.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("source db");
-    let trp = translation::newest_database(std::path::Path::new(&format!("{store}/db"))).expect("translation db");
+    // (Named, never guessed: several translators' databases live side by side.)
+    let trp = std::path::PathBuf::from(args.get(3).expect("usage: xr-gfx-probe <store or \"\"> <max> <translations tr-*.sqlite>"));
     let tr = rusqlite::Connection::open_with_flags(&trp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("translation db");
     println!("source {store}/source.sqlite, translations {}", trp.display());
 

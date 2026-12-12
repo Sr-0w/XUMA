@@ -172,7 +172,7 @@ const GPU_UNFILLED: u64 = u64::MAX - 1;
 
 /// Raw twins sit this many slots above the title's slot (`emit::set_vkback_host`; checked
 /// against `emit::VKBACK_RAW_VIEWS` by `t255_tests`).
-pub const RAW_TWIN: u32 = 1 << 21;
+pub const RAW_TWIN: u32 = xuma_vkshader::emit::VKBACK_RAW_VIEWS;
 
 /// Slots per resource-descriptor binding (set 0, bindings 0-6) for `heap_slots`: the layout, the null
 /// fill and the slot-range check (desccheck.rs) all read it.

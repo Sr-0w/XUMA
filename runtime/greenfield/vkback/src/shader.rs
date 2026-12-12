@@ -12,7 +12,6 @@
 //! (`shaderdb::Writer`); what a run still needs of an unwritten row stays in `Mem` until the row
 //! is committed. shaderdb.rs names the thread of every database access.
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub struct UserWord {
@@ -185,67 +184,37 @@ pub fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(words)
 }
 
-/// The library that holds dxil-spirv (the DXIL -> SPIR-V translation itself) for `probe`:
-/// `dxil-spirv-c-shared.dll` beside dxil-probe.exe, which the loader takes first (the build script
-/// copies it there, runtime/third_party/dxil-spirv).
-pub fn probe_library(probe: &std::path::Path) -> Option<std::path::PathBuf> {
-    Some(probe.with_file_name("dxil-spirv-c-shared.dll"))
+/// The code that writes what is kept beside each shader (its interface: the meta's shape, the input
+/// signature, the wave sizes) and the arguments the converter gets: part of the store's contract.
+fn interface_source() -> String {
+    let mut h = blake3::Hasher::new();
+    for s in [include_str!("shader.rs"), include_str!("shader/tools.rs"), include_str!("fmt.rs")] {
+        h.update(s.replace('\r', "").as_bytes());
+    }
+    h.finalize().to_hex()[..16].to_owned()
 }
 
-/// BLAKE3 (16 hex digits) of the translate-dir and dxil-probe binaries and of dxil-spirv's library
-/// beside the probe ([`probe_library`]): one translator build. Part of the shader cache's key
-/// (`cache_folder`) and the key of the warm-up list (`warm::Warm::open`), so translations made by
-/// another build are not reused (they were, keyed by the loop limit alone: the "stale translator
-/// trap" in docs/learnings/live-bridge.md). The library holds the translation: until 2026-12-05 a
-/// rebuilt `dxil-spirv-c-shared.dll` (the SignedZeroInfNanPreserve fix) kept the key, so the cache
-/// served SPIR-V of the old one. `Err` names what cannot be read; a missing library is refused, not
-/// skipped (a key without it would let two translations share a cache).
-pub fn tools_fingerprint(translate_dir: &std::path::Path, probe: &std::path::Path) -> Result<String, String> {
-    let mut h = blake3::Hasher::new();
-    for p in [translate_dir, probe] {
-        h.update(&std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?);
-    }
-    if let Some(lib) = probe_library(probe) {
-        let bytes = std::fs::read(&lib).map_err(|e| format!("{}: {e} (dxil-spirv's library, which holds the translation, must be beside dxil-probe: runtime/third_party/dxil-spirv/build-dxil-probe.bat installs both)", lib.display()))?;
-        h.update(&bytes);
-    }
-    Ok(h.finalize().to_hex()[..16].to_owned())
+/// The contract of the translations this process makes and reads (xuma-translate `contract.rs`):
+/// the translator in this executable with the switches of this environment, the converter at
+/// `probe`, the descriptors both assume. `Err`: a part is not this runtime's, named with what to
+/// rebuild; the callers refuse to start.
+pub fn store_contract(probe: &Path) -> Result<xuma_translate::contract::Contract, String> {
+    xuma_translate::contract::shaders(probe, &interface_source(), umem::BIAS_REQUEST)
 }
 
-/// The shader cache's name for the tools and switches of this process: `tr-<key>`, the key
-/// being BLAKE3 (16 hex digits) of what `translate-dir --fingerprint` prints in this environment
-/// and of the two tool binaries and dxil-spirv's library (`tools_fingerprint`). Also: the tools' build, for the log. It
-/// names the translations database (`shaderdb::tr_path`: `<store>/db/tr-<key>.sqlite`); it named
-/// a folder of files until 2026-11-28, hence the function's name.
+/// The translations database's name for a contract (`shaderdb::tr_path`): `tr-<its key>`.
 ///
-/// The one place that names it (rule 3): the live renderer (vkback-bridge) and `vk-store
-/// warm` both call it, so a warmed cache is the one the run reads. translate-dir is a child that
-/// inherits this process's environment, and its `--fingerprint` is xuma-vkshader's
-/// `emit::translation_fingerprint()`: the translator's source hash, the value of every `BOXON_*`
-/// switch its source reads (collected by its build.rs), and the host's settings as translate-dir
-/// sets them (the early depth test, the wave and heap facts). So a switch added to the
-/// translator keys the cache without a change here. Until 2026-11-28 the name listed three
-/// switches by hand (`loop-<limit><-memflat0><-early1>-<build>`) while the translator read about
-/// twenty: a run with one of the others set filled the shared folder with its shaders and read
-/// the default arm's (audit A24; before that prewarm.py put translations under another loop limit
-/// than the name said, 435 of 2,589 world shaders differed, 2026-11-27).
-///
-/// `Err`: a tool cannot be read or translate-dir does not answer `--fingerprint` (a build from
-/// before it). There is no key to fall back on that would not share a folder between translators,
-/// so the callers refuse to start.
-pub fn cache_folder(translate_dir: &Path, probe: &Path) -> Result<(String, String), String> {
-    let build = tools_fingerprint(translate_dir, probe)?;
-    let o = Command::new(translate_dir).arg("--fingerprint").output().map_err(|e| format!("{} --fingerprint: {e}", translate_dir.display()))?;
-    let said = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-    if !o.status.success() || said.is_empty() || !said.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{} does not answer --fingerprint (built before 2026-11-28? rebuild greenfield/vkback/translate): {}", translate_dir.display(), String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("no output")));
-    }
-    let mut h = blake3::Hasher::new();
-    h.update(said.as_bytes());
-    h.update(build.as_bytes());
-    // The title space's GPU address is a constant of every host shader (TITLE_SPACE).
-    h.update(&umem::BIAS_REQUEST.to_le_bytes());
-    Ok((format!("tr-{}", &h.finalize().to_hex()[..16]), build))
+/// The one place that names it (rule 3): the live renderer (vkback-bridge) and `vk-store warm` both
+/// call it, so a warmed cache is the one the run reads. Everything a translation depends on is a
+/// row of the contract, so a change of any of them names another database; the database carries
+/// the rows too and is checked against them (`shaderdb::claim`, `shaderdb::check`).
+pub fn store_name(contract: &xuma_translate::contract::Contract) -> String {
+    format!("tr-{}", contract.key())
+}
+
+/// The geometry stages' maker, in their rows' key: the translator's source.
+pub fn rect_tool() -> String {
+    xuma_translate::contract::translator_source()[..16].to_owned()
 }
 
 /// A translation's interface from its meta (`spirv` empty). `Err`: the meta is not JSON of the

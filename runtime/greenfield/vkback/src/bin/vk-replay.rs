@@ -31,6 +31,7 @@ fn f16(h: u16) -> f32 {
 }
 
 fn main() {
+    xuma_translate::dispatch();
     let mut a = std::env::args().skip(1).peekable();
     let (mut folder, mut present, mut lists, mut refs): (Option<PathBuf>, u32, HashSet<u64>, Vec<u64>) = (None, 3u32, HashSet::new(), vec![]);
     let mut dumps: Vec<u64> = vec![];
@@ -91,7 +92,6 @@ fn main() {
     let tools = Tools::offline(
         vkback::shader::Containers::Dir(containers.clone()),
         out.join("shader-cache").join("replay.sqlite"),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/translate/target/release/translate-dir").into(),
         concat!(env!("CARGO_MANIFEST_DIR"), "/tools/dxil-probe").into(),
     );
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);
@@ -169,7 +169,7 @@ fn main() {
     let mut be = VulkanBackend::with_dev(cfg, dev, Some(tm)).unwrap();
     if std::env::var("VKB_NO_RTBUILD").is_ok() {
         // As the D3D12 path with the structure builder off: its dispatches are dropped.
-        let o = std::process::Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/translate/target/release/translate-dir")).arg("--spilled").arg(&containers).output().unwrap();
+        let o = xuma_translate::translator().and_then(|mut c| c.arg("--spilled").arg(&containers).output()).unwrap();
         be.skip_hashes = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).collect();
         println!("structure builder off: {} compute shaders", be.skip_hashes.len());
     }

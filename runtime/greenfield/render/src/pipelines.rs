@@ -71,6 +71,27 @@ pub fn cache_file(k: usize) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join(format!(".local/share/boxon/shader-store/xuma-render-s{k}.pcache")))
 }
 
+/// The files of the render core's pipeline cache (contract.rs).
+pub fn cache_files() -> Option<crate::contract::CacheFiles> {
+    let parts: Vec<_> = (0..CACHE_PARTS).filter_map(cache_file).collect();
+    let dir = parts.first()?.parent()?.to_owned();
+    Some(crate::contract::CacheFiles { parts, marker: dir.join("xuma-render-warm.txt"), contract: dir.join("xuma-render-pipelines.contract") })
+}
+
+/// The cache on disk made ready for `translations` on this device, before it is read
+/// ([`Pipelines::new`]): parts of another contract are deleted. What is in use and what went, as
+/// lines for the log.
+pub fn claim_cache(g: &crate::gpu::Gpu, translations: &str) -> Result<Vec<String>, String> {
+    let want = crate::contract::pipelines(translations, g.mem.instance(), g.mem.physical_device());
+    let files = cache_files().ok_or("no home folder for the pipeline cache")?;
+    let gone = files.claim(&want)?;
+    let mut out: Vec<String> = want.rows().map(|(n, v)| format!("pipeline cache contract: {n} = {v}")).collect();
+    if !gone.is_empty() {
+        out.push(format!("pipeline cache deleted, of another contract: {}", gone.join("; ")));
+    }
+    Ok(out)
+}
+
 /// The cache part of a pipeline made of these shaders ((stage, translation hash) as recorded).
 pub fn cache_part<'a>(shaders: impl IntoIterator<Item = (&'a str, &'a str)>) -> usize {
     let mut h = blake3::Hasher::new();

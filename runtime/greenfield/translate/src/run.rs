@@ -1,3 +1,5 @@
+//! The translator's subcommands (`<executable> translate-dir ...`, `<executable> rect-gs ...`).
+//!
 //! translate-dir IN_DIR OUT_DIR: every `<stage>-<hash>.bin` console container in IN_DIR is translated with
 //! xuma-vkshader; OUT/<STAGE>/<hash>.dxil + .meta.json (same schema as tools/extract_corpus.py) on success,
 //! OUT/failures.tsv (hash, stage, error) otherwise. Settings as the host sets them on an RX 9070 XT.
@@ -6,8 +8,13 @@
 //! tool's settings and the environment's switches applied: everything a translation made by this
 //! process environment depends on besides the container. vkback keys its shader cache on it
 //! (`shader::cache_folder`), so every switch the translator reads is in the key (audit A24).
-use std::{fmt::Write as _, fs, path::PathBuf};
+//!
+//! rect-gs VS.dxil PS.dxil|- OUT.dxil: the geometry stage a pipeline made for rectangle lists
+//! gets (topology 17): xuma-vkshader's `rect_list_gs` over the translated vertex shader and, if the
+//! pipeline has one, the translated pixel shader.
+
 use rayon::prelude::*;
+use std::{fmt::Write as _, fs, path::PathBuf};
 use xuma_vkshader::emit::{self, stage_name, vkback_meta as meta};
 
 /// A compute container's group size (xuma-gpu-vk `pipeline::translate`).
@@ -20,13 +27,17 @@ fn cs_threads(container: &[u8]) -> Option<[u32; 3]> {
     })
 }
 
-fn main() {
-    let mut a = std::env::args().skip(1);
-    let first = a.next().unwrap();
+/// `translate-dir <args>` (see the module's doc): the exit code.
+pub fn translate_dir(args: Vec<String>) -> i32 {
+    let mut a = args.into_iter();
+    let Some(first) = a.next() else {
+        eprintln!("usage: translate-dir IN_DIR OUT_DIR | --fingerprint | --spilled IN_DIR");
+        return 2;
+    };
     if first == "--spilled" {
         // translate-dir --spilled IN_DIR: hashes of the compute containers whose programs read a spilled
         // user-data table, i.e. the console's ray-tracing structure builder (xuma-gpu-vk's `of_builder`).
-        let inp = PathBuf::from(a.next().unwrap());
+        let Some(inp) = a.next().map(PathBuf::from) else { return 2 };
         for e in fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().to_string();
             let Some(hash) = name.strip_prefix("compute-").and_then(|n| n.strip_suffix(".bin")) else { continue };
@@ -37,7 +48,7 @@ fn main() {
                 println!("{hash}");
             }
         }
-        return;
+        return 0;
     }
     // vkback's host settings (one definition, shared with the PE side's translation).
     emit::set_vkback_host();
@@ -48,13 +59,15 @@ fn main() {
     if first == "--fingerprint" {
         // After every setting above: the fingerprint reads them.
         println!("{}", emit::translation_fingerprint().iter().map(|b| format!("{b:02x}")).collect::<String>());
-        return;
+        return 0;
     }
-    let (inp, out) = (PathBuf::from(first), PathBuf::from(a.next().unwrap()));
-    let files: Vec<_> = fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
+    let (inp, Some(out)) = (PathBuf::from(first), a.next().map(PathBuf::from)) else { return 2 };
+    let mut files: Vec<_> = fs::read_dir(&inp).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect();
+    // The longest programs first: one of them takes minutes, alone at the end of the batch.
+    files.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).map_or(0, |m| m.len())));
     // Per program with traversal loops: hash, found, lifted, why (pass E's offline statistics).
     let rq_rows = std::sync::Mutex::new(Vec::<String>::new());
-    let results: Vec<(String, String, Result<(), String>)> = files.par_iter().map(|p| {
+    let results: Vec<(String, String, Result<(), String>)> = files.par_iter().with_max_len(1).map(|p| {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let (stage, hash) = name.split_once('-').map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or_default();
         let bytes = fs::read(p).unwrap();
@@ -96,5 +109,26 @@ fn main() {
         text.push('\n');
         fs::write(out.join("ray_queries.tsv"), text).unwrap();
         println!("ray queries: programs with traversal loops {}, lifted fully {full}, partly {part}, fell back {none}", rows.len());
+    }
+    0
+}
+
+/// `rect-gs <args>`: the exit code.
+pub fn rect_gs(args: Vec<String>) -> i32 {
+    let [vs, ps, out] = args.as_slice() else {
+        eprintln!("usage: rect-gs VS.dxil PS.dxil|- OUT.dxil");
+        return 2;
+    };
+    let made = fs::read(vs)
+        .map_err(|e| format!("{vs}: {e}"))
+        .and_then(|v| if ps == "-" { Ok((v, None)) } else { fs::read(ps).map(|p| (v, Some(p))).map_err(|e| format!("{ps}: {e}")) })
+        .and_then(|(v, p)| emit::rect_list_gs(&v, p.as_deref()).map_err(|e| format!("rect_list_gs: {e}")))
+        .and_then(|gs| fs::write(out, gs).map_err(|e| format!("{out}: {e}")));
+    match made {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
     }
 }

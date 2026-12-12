@@ -58,7 +58,7 @@ fn store_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local").join("share").join("boxon").join("shader-store"))
 }
 
-/// A vkback tool (`vk-store`, `translate-dir`, `dxil-probe`): beside boxon.exe, then where the
+/// A tool of its own (`dxil-probe`; the others are this executable): beside boxon.exe, then where the
 /// live renderer looks (`~/.local/share/boxon/vkback`).
 fn tool(name: &str) -> Result<PathBuf> {
     let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -70,23 +70,6 @@ fn tool(name: &str) -> Result<PathBuf> {
         dirs.push(PathBuf::from(h).join(".local").join("share").join("boxon").join("vkback"));
     }
     dirs.iter().map(|d| d.join(&bin)).find(|p| p.is_file()).with_context(|| format!("precompile: {bin} not found (looked in {dirs:?}); the run stops rather than compile shaders in game"))
-}
-
-/// The characters of `translation_fingerprint()` that name the translator's source (the hash
-/// vkshader's build.rs makes of it); the rest are settings, which the tool sets itself.
-const SOURCE_HASH: usize = 32;
-
-/// `translate-dir` (its own cargo workspace) must be built from the translator this executable
-/// has: the renderer's shaders come from it. A stale one kept serving old translations with
-/// nothing said (2026-12-11: every view of placed memory read null for a day). Fails the run.
-fn same_translator(translate_dir: &Path) -> Result<()> {
-    let out = std::process::Command::new(translate_dir).arg("--fingerprint").output().with_context(|| format!("running {}", translate_dir.display()))?;
-    let theirs = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let ours: String = xuma_vkshader::emit::translation_fingerprint().iter().take(SOURCE_HASH).map(|b| format!("{b:02x}")).collect();
-    if !theirs.starts_with(&ours) {
-        bail!("precompile: {} was built from another translator source than this runtime's: its shaders would be stale. Run runtime/scripts/xuma/tools.sh", translate_dir.display());
-    }
-    Ok(())
 }
 
 /// The run renders with the new core (`XUMA_RENDER=1`): its pipelines are warmed instead of
@@ -205,21 +188,48 @@ pub fn run(title_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the shaders of a run are made by and read with, checked and printed before any work: a
+/// part that is not this runtime's stops the run here, named with what to rebuild. The converter.
+fn contract_parts() -> Result<PathBuf> {
+    let probe = tool("dxil-probe")?;
+    println!("precompile     runtime {} (sources {})", env!("XUMA_COMMIT"), env!("XUMA_SOURCES"));
+    let contract = vkback::shader::store_contract(&probe).map_err(|e| anyhow::anyhow!("precompile: shader contract: {e}"))?;
+    for (n, v) in contract.rows() {
+        println!("precompile     shader contract {}: {n} = {v}", contract.key());
+    }
+    let (version, source) = xuma_gpu_vk::shader_cache::translator();
+    println!("precompile     title side shader cache: translator version {version}, source {}", &source[..16]);
+    Ok(probe)
+}
+
+/// `boxon contract`: [`contract_parts`], then whether the render core finds its translations and
+/// its pipeline cache under it.
+pub fn contract() -> Result<()> {
+    contract_parts()?;
+    match vkback_bridge::xuma_translations() {
+        Ok((_, db, _)) => println!("precompile     translations {}: of this contract; pipeline cache {}", db.display(), if vkback_bridge::xuma_warm_current() { "current" } else { "to be warmed" }),
+        Err(e) => println!("precompile     translations to be made: {e}"),
+    }
+    Ok(())
+}
+
+/// How containers are taken out of the archive (`crate::shader::sources`, `export_container`):
+/// raised when that changes, so the archive is read again.
+const EXTRACTION: u32 = 2;
+
 fn steps(title_dir: &Path) -> Result<()> {
     let store = store_dir()?;
     // The store's tool runs as this executable (`boxon vk-store`): the AMD driver keys pipeline
     // cache entries by the executable's name, so the bake must be boxon.exe's to serve the run.
     let me = std::env::current_exe()?;
-    let translate_dir = tool("translate-dir")?;
-    let probe = tool("dxil-probe")?;
-    same_translator(&translate_dir)?;
+    let probe = contract_parts()?;
     let export = store.join("rpf-containers");
 
     // 1. The game's shaders into the store, once per archive.
     let rpf = title_dir.join("shaders.rpf");
     if rpf.is_file() {
         let meta = std::fs::metadata(&rpf)?;
-        let stamp = format!("{} {:?}", meta.len(), meta.modified().ok());
+        let stamp = format!("{} {:?} v{EXTRACTION}", meta.len(), meta.modified().ok());
         let marker = export.join("source.txt");
         if std::fs::read_to_string(&marker).ok().as_deref() != Some(stamp.as_str()) {
             set(0, |s| s.note = "reading shaders.rpf".into());
@@ -249,7 +259,9 @@ fn steps(title_dir: &Path) -> Result<()> {
             std::fs::write(&marker, &stamp)?;
         }
     }
-    let files: Vec<PathBuf> = std::fs::read_dir(export.join("containers")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    // The longest programs first: one of them takes minutes, alone at the end of the step.
+    let mut files: Vec<PathBuf> = std::fs::read_dir(export.join("containers")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort_by_cached_key(|p| std::cmp::Reverse(std::fs::metadata(p).map_or(0, |m| m.len())));
     set(0, |s| {
         s.done = files.len();
         s.total = files.len();
@@ -299,7 +311,6 @@ fn steps(title_dir: &Path) -> Result<()> {
             .arg("vk-store")
             .args(args)
             .env("VKS_PROGRESS", "1")
-            .env("VKB_TRANSLATE_DIR", &translate_dir)
             .env("VKB_DXIL_PROBE", &probe)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -405,7 +416,7 @@ mod ui {
 
     /// An image from embedded PNG bytes (through a file in the temp folder: GDI+ reads files).
     unsafe fn image(name: &str, bytes: &[u8]) -> *mut GpImage {
-        let path = std::env::temp_dir().join(format!("xuma-{name}-{}.png", bytes.len()));
+        let path = std::env::temp_dir().join(format!("xuma-{name}-{}.png", &blake3::hash(bytes).to_hex()[..16]));
         if !path.is_file() {
             let _ = std::fs::write(&path, bytes);
         }

@@ -396,43 +396,44 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     let legacy = vkback::shaderstore::legacy_dir();
     let live_cache = std::env::var_os("VKB_LIVE_CACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     let db_base = live_cache.clone().unwrap_or_else(|| store.as_deref().map_or_else(|| dir.join("shader-db"), vkback::shaderstore::db_base));
-    // translate-dir (greenfield/vkback/translate, built with `diagnostics` for the loop limit) and
-    // dxil-probe (greenfield/vkback/tools/probe.cpp): VKB_TRANSLATE_DIR / VKB_DXIL_PROBE, else
-    // ~/.cache/boxon-vulkan/bin, $XDG_DATA_HOME/boxon/vkback (or ~/.local/share/boxon/vkback).
-    let translate_dir: std::path::PathBuf = std::env::var_os("VKB_TRANSLATE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(Into::into)
-        .unwrap_or_else(|| vkback::shader::installed_tool("translate-dir").unwrap_or_else(|| vkback::shader::default_tool_path("translate-dir")));
-    let probe: std::path::PathBuf = std::env::var_os("VKB_DXIL_PROBE")
-        .filter(|v| !v.is_empty())
-        .map(Into::into)
-        .unwrap_or_else(|| vkback::shader::installed_tool("dxil-probe").unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe")));
-    // The cache is kept per translator build and per value of every switch the translator reads
-    // (translate-dir --fingerprint): `shader::cache_folder`, which `vk-store warm` uses too. No
-    // key, no start: any fallback name would share one database between translators.
-    let (folder, build) = match vkback::shader::cache_folder(&translate_dir, &probe) {
+    // The translator is this executable (xuma-translate); dxil-probe (greenfield/vkback/tools/
+    // probe.cpp): VKB_DXIL_PROBE, else where it is installed.
+    let probe = installed_probe();
+    // The database is the one of this runtime's shader contract (translator, converter,
+    // descriptors, every switch the translator reads), and states it. A part that is not this
+    // runtime's, or a database that cannot be had under it: no start.
+    let claimed = vkback::shader::store_contract(&probe).and_then(|c| {
+        let db = vkback::shaderdb::tr_path(&db_base, &vkback::shader::store_name(&c));
+        vkback::shaderdb::claim(&db, &c).map(|aside| (c, aside))
+    });
+    let (contract, aside) = match claimed {
         Ok(k) => k,
         Err(e) => {
-            log_line(&format!("vkback live: renderer did not start: no shader cache key: {e}"));
-            eprintln!("vkback live: ERROR renderer did not start: no shader cache key: {e}");
+            log_line(&format!("vkback live: renderer did not start: shader contract: {e}"));
+            eprintln!("vkback live: ERROR renderer did not start: shader contract: {e}");
             { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
             return;
         }
     };
+    log_contract(&contract);
+    for d in aside {
+        log_line(&format!("vkback live: translations database set aside and made again: {d}"));
+    }
+    let folder = vkback::shader::store_name(&contract);
     let db = vkback::shaderdb::tr_path(&db_base, &folder);
     let legacy_source = legacy.as_deref().map(vkback::shaderstore::source_path).filter(|p| p.is_file());
     let legacy_db = if live_cache.is_none() && store.is_some() {
-        legacy.as_deref().map(|d| vkback::shaderdb::tr_path(&vkback::shaderstore::db_base(d), &folder)).filter(|p| p.is_file())
+        legacy.as_deref().map(|d| vkback::shaderdb::tr_path(&vkback::shaderstore::db_base(d), &folder)).filter(|p| p.is_file() && vkback::shaderdb::check(p, &contract).is_ok())
     } else {
         None
     };
-    log_line(&format!("vkback live: translator {} (build {build}), shader cache {folder}: {}", translate_dir.display(), db.display()));
+    log_line(&format!("vkback live: shader cache {folder}: {}", db.display()));
     // Opens no file here: the databases are read on the translation threads and written on the
     // writer thread this starts (vkback shaderdb.rs names the thread of every access).
-    let tools = vkback::shader::Tools::live(store.as_deref().map(vkback::shaderstore::source_path), db, translate_dir, probe)
+    let tools = vkback::shader::Tools::live(store.as_deref().map(vkback::shaderstore::source_path), db, probe)
         .with_legacy(legacy_source, legacy_db);
     // Fail closed: a run without one of the tools gives a wrong picture that looks like a renderer
-    // bug (rect-gs: the half-square grid, plan item 5), so the renderer refuses to start, loudly
+    // bug, so the renderer refuses to start, loudly
     // in vk.log and on stderr (the run's log.txt), instead of a run that wastes its GPU minutes.
     let missing = tools.missing();
     if !missing.is_empty() {
@@ -542,42 +543,58 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
 /// The new render core (`XUMA_RENDER=1`, docs/xuma/render-core.md): the title's batches straight
 /// into `xuma_render::renderer::Renderer` on this thread; the title's fences answered from its
 /// timeline by the same watcher as vkback's.
-/// The render core's inputs: the shader store, the translations database of the translator
-/// build in use (as vkback finds it; the key includes the direct-descriptor mode), and the
-/// translator's folder. The run and `boxon xuma-warm` take the same.
-pub fn xuma_translations() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>, std::path::PathBuf) {
-    let store = vkback::shaderstore::dir();
-    let db_base = store.as_deref().map(vkback::shaderstore::db_base);
-    let translate_dir = std::env::var_os("VKB_TRANSLATE_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("translate-dir").unwrap_or_else(|| vkback::shader::default_tool_path("translate-dir")));
-    let probe = std::env::var_os("VKB_DXIL_PROBE").map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("dxil-probe").unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe")));
-    let db = match (db_base, vkback::shader::cache_folder(&translate_dir, &probe)) {
-        (Some(base), Ok((folder, _))) => Some(vkback::shaderdb::tr_path(&base, &folder)),
-        _ => None,
-    };
-    (store, db, translate_dir)
+/// `dxil-probe`: `VKB_DXIL_PROBE`, else where it is installed.
+fn installed_probe() -> std::path::PathBuf {
+    std::env::var_os("VKB_DXIL_PROBE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("dxil-probe").unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe")))
+}
+
+/// The shader contract in the run's log: what is really in use, version by version.
+fn log_contract(c: &xuma_translate::contract::Contract) {
+    for (n, v) in c.rows() {
+        log_line(&format!("shader contract {}: {n} = {v}", c.key()));
+    }
+}
+
+/// The render core's inputs: the shader store and the translations database of this runtime's
+/// shader contract, checked: the database states it, and the render core's descriptors are the
+/// ones the shaders assume. `Err` names what is not. The run and `boxon xuma-warm` take the same.
+pub fn xuma_translations() -> Result<(std::path::PathBuf, std::path::PathBuf, xuma_translate::contract::Contract), String> {
+    let store = vkback::shaderstore::dir().ok_or("no shader store")?;
+    xuma_translate::contract::descriptors().agree("the translator", &xuma_render::contract::descriptors(), "the renderer").map_err(|e| format!("descriptor contract broken: {e}"))?;
+    let contract = vkback::shader::store_contract(&installed_probe())?;
+    let db = vkback::shaderdb::tr_path(&vkback::shaderstore::db_base(&store), &vkback::shader::store_name(&contract));
+    vkback::shaderdb::check(&db, &contract)?;
+    Ok((store, db, contract))
 }
 
 /// Whether the render core's pipeline cache covers every recorded pipeline already.
 pub fn xuma_warm_current() -> bool {
-    let (store, db, _) = xuma_translations();
-    matches!((store, db), (Some(s), Some(d)) if xuma_render::warm::current(&s, &d))
+    xuma_translations().is_ok_and(|(s, d, c)| xuma_render::warm::current(&s, &d, &c.key()))
 }
 
 /// `boxon xuma-warm`: every recorded pipeline made into the render core's pipeline cache, under
 /// this executable's name (the AMD driver keys its cache entries by executable). Later `xuma warm`.
 pub fn xuma_warm() -> Result<(), String> {
-    let (store, db, translate_dir) = xuma_translations();
-    let store = store.ok_or("no shader store")?;
-    let db = db.ok_or("no translations database for this translator build")?;
+    let (store, db, contract) = xuma_translations()?;
     let mem = Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).map_err(|e| format!("umem device: {e:?}"))?;
-    xuma_render::warm::run(std::sync::Arc::new(mem), &store, &db, &translate_dir)
+    xuma_render::warm::run(std::sync::Arc::new(mem), &store, &db, &contract.key())
 }
 
 fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memory>) {
     log_line("xuma-render: the new render core renders this run (XUMA_RENDER=1)");
-    let (_, db, translate_dir) = xuma_translations();
-    log_line(&format!("xuma-render: translations {}", db.as_ref().map_or("none".into(), |p| p.display().to_string())));
-    let mut r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xuma_render::renderer::Renderer::new(m.clone(), db.as_deref()))) {
+    let (_, db, contract) = match xuma_translations() {
+        Ok(t) => t,
+        Err(e) => {
+            log_line(&format!("xuma-render: did not start: shader contract: {e}"));
+            eprintln!("xuma-render: ERROR did not start: shader contract: {e}");
+            STOPPED.store(true, Relaxed);
+            vkback::cpusync::stop();
+            return;
+        }
+    };
+    log_contract(&contract);
+    log_line(&format!("xuma-render: translations {}", db.display()));
+    let mut r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xuma_render::renderer::Renderer::new(m.clone(), &db, &contract.key()))) {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             log_line(&format!("xuma-render: did not start: {e}"));
@@ -592,7 +609,6 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
             return;
         }
     };
-    r.set_translate_dir(&translate_dir);
     // Page guards over the texture copies (the PE side reports the title's stores there).
     r.on_guard = Some(Box::new(|v| vkback::texwatch::request_guards(v)));
     r.on_stamps = Some(Box::new(|serial, stamps| {

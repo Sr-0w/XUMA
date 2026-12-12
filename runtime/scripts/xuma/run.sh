@@ -8,6 +8,12 @@
 # Needs an idle machine: no build or heavy job during a run (the title's 30 s watchdogs).
 S=${XUMA_RUNS_DIR:?set XUMA_RUNS_DIR}; T=${XUMA_TITLE_EXE:?set XUMA_TITLE_EXE}; HERE=$(cd "$(dirname "$0")" && pwd)
 D=$S/$1; SECS=${2:-1200}; mkdir -p $D; rm -f $D/*
+# The executable is built from the sources as they are, or nothing runs (xr59 ran an old one after a
+# failed build), and its shader contract holds. BOXON_EXE: that executable, as it is.
+if [ -z "$BOXON_EXE" ]; then
+  (cd "$HERE/../.." && cargo build --release -p boxon) > $D/build.log 2>&1 || { echo "exit build failed" > $D/exit.txt; grep -E "^error" -A6 $D/build.log | head -20; exit 1; }
+fi
+"${BOXON_EXE:-$HERE/../../target/release/boxon.exe}" contract > $D/contract.txt 2>&1 || { echo "exit contract refused" > $D/exit.txt; cat $D/contract.txt; exit 1; }
 export BOXON_FULLSCREEN=${BOXON_FULLSCREEN:-1}
 # The run's kind on the mini HUD (vkback present/menu.rs `run_label`): PERF TEST unless told
 # (DISCOVERY...); STRICT shows by itself. XUMA_AB="<what is tested> WITH|WITHOUT" marks an A/B arm.

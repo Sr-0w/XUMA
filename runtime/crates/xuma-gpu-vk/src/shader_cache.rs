@@ -1,20 +1,15 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content, by the translator's
-//! version ([`xuma_vkshader::TRANSLATOR_VERSION`]) and by its settings.
-//! A rebuild that leaves the version keeps every translation: the store
-//! grows by the shaders a change made translate, not by a whole new set
-//! each build (16 GB of sets of earlier builds had piled up when the key
-//! was the translator's source). Entries go through `boxon-pipeline`'s
-//! content-addressed cache, which writes them atomically; an entry that
-//! does not read back is translated again.
+//! version ([`xuma_vkshader::TRANSLATOR_VERSION`]) and by its settings, as the translator itself
+//! states them (`emit::translation_fingerprint`: every switch its source reads).
+//! Entries go through `boxon-pipeline`'s content-addressed cache, which writes them atomically; an
+//! entry that does not read back is translated again.
 //!
-//! Each entry also names the build of the translator that made it (the
-//! BLAKE3 of its sources, `build.rs`). One of an earlier build is served
-//! as it is, and counted; `boxon shaders` ([`precompile`]) translates it
-//! again, keeps the new one and says how many came out different (then
-//! the version should have been bumped). `BOXON_SHADER_FRESH=1` does the
-//! same in a run; `BOXON_SHADER_KEY=source` keys by the translator's
-//! source as before (a separate set for each build).
+//! Each entry also names the build of the translator that made it (the BLAKE3 of its sources,
+//! `build.rs`). One of another build is never served: it is translated again in its place, and
+//! counted, with those that came out different (they were served until 2026-12-12, when a day of
+//! runs was lost to another stale translator: xuma-translate `contract.rs`). In place, so a change
+//! of the translator does not leave a whole set of dead entries behind.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
@@ -44,17 +39,9 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("BOXON_TRANSLATOR");
 
-/// How cached translations are keyed (`BOXON_SHADER_KEY`).
-fn keyed_by_source() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var("BOXON_SHADER_KEY").is_some_and(|v| v == "source"))
-}
-
-/// Whether a run translates entries of an earlier build again
-/// (`BOXON_SHADER_FRESH=1`; [`precompile`] always does).
-fn refresh_in_runs() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_SHADER_FRESH").is_some_and(|v| v == "1"))
+/// The translator this cache's entries are made by and checked against: (version, source build).
+pub fn translator() -> (u32, &'static str) {
+    (xuma_vkshader::TRANSLATOR_VERSION, SOURCE)
 }
 
 /// Keeps translated shaders in `dir` from now on.
@@ -78,77 +65,36 @@ pub fn stale_counts() -> (u64, u64, u64) {
     (STALE.load(Ordering::Relaxed), REFRESHED.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
 }
 
-/// What identifies a translation beside its container: the translator's
-/// version (or with `BOXON_SHADER_KEY=source` its sources), the form of
-/// entries, the settings it runs with, and what it was told of the host.
-/// Not our executable: a rebuild of anything else used to translate every
-/// shader again.
+/// What identifies a translation beside its container: the translator's version, the form of
+/// entries, and everything else the translator says a translation depends on (its switches, its
+/// settings, what it was told of the host: `emit::translation_fingerprint` after the source's
+/// hash, which each entry carries on its own). Not our executable: a rebuild of anything else used
+/// to translate every shader again. The switches were a list kept here by hand until 2026-12-12.
 fn build() -> [u8; 32] {
-    // A translation cached with other host settings must not be served (`host_settings` below).
+    /// The characters of the fingerprint that are the source's hash.
+    const SOURCE_HASH: usize = 32;
+    // A translation cached with other host settings must not be served.
     crate::pipeline::translator_settings();
-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
-    let fixed = FIXED.get_or_init(|| {
+    static LIMIT: std::sync::Once = std::sync::Once::new();
+    LIMIT.call_once(|| {
         let limit = xuma_vkshader::emit::loop_limit();
         if limit != xuma_vkshader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "BOXON_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
+            tracing::warn!(limit, "BOXON_SHADER_LOOP_LIMIT: translated loops stop sooner");
         }
-        let mut bytes = if keyed_by_source() {
-            SOURCE.as_bytes().to_vec()
-        } else {
-            format!("version {}", xuma_vkshader::TRANSLATOR_VERSION).into_bytes()
-        };
-        bytes.extend_from_slice(&FORMAT.to_le_bytes());
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(xuma_vkshader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `BOXON_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "BOXON_WAVE_WIDE",
-            "BOXON_WAVE_DEEP_SKIPS",
-            "BOXON_WAVE_OWN_BITS",
-            "BOXON_WAVE_LOCAL",
-            "BOXON_HELPER_OWN",
-            "BOXON_FIRSTLANE_OWN",
-            "BOXON_FIRST_HALF",
-            "BOXON_STRICT_JOINS",
-            "BOXON_MESH_OUTPUT_STRICT",
-            "BOXON_BVH_FENCES",
-            "BOXON_BVH_BOUNDS",
-            "BOXON_PAGE_USAGE",
-            "BOXON_DIRECT_DESC",
-            // Pass E, hardware ray tracing: traversal loops lifted to
-            // `RayQuery` (`BOXON_HW_RT=1`), the lift diagnostic, and the
-            // software walk's forced miss (xuma-vkshader `emit::hw_rt`).
-            "BOXON_HW_RT",
-            "BOXON_HW_RT_LIFT",
-            "BOXON_HW_RT_BUILDER",
-            "BOXON_BVH_MISS",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = boxon_core::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&xuma_vkshader::emit::shader_opt().to_le_bytes());
-        bytes
     });
     let mut hash = blake3::Hasher::new();
-    hash.update(fixed);
+    hash.update(format!("version {}", xuma_vkshader::TRANSLATOR_VERSION).as_bytes());
+    hash.update(&FORMAT.to_le_bytes());
+    hash.update(&xuma_vkshader::emit::loop_limit().to_le_bytes());
+    hash.update(&[xuma_vkshader::emit::group_sync()]);
+    // Which clean-up passes ran over the translated code.
+    hash.update(&xuma_vkshader::emit::shader_opt().to_le_bytes());
     for value in xuma_vkshader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    hash.update(&xuma_vkshader::emit::translation_fingerprint()[SOURCE_HASH..]);
     *hash.finalize().as_bytes()
 }
-
 
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`boxon shaders`): whether it was there already, or why it does
@@ -171,7 +117,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| xuma_vkshader::emit::translate(c).map_err(|e| e.to_string());
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build(), container, translate, true),
         None => translate(container),
     }?;
     crate::hwrt::note_translation(container, &shader);

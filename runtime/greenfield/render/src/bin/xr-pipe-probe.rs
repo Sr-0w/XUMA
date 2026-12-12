@@ -17,10 +17,9 @@ use xuma_render::translation;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    let dir = args.get(1).cloned().unwrap_or_else(|| format!("{home}/.local/share/boxon/shader-store/db"));
     let max_compute: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(400);
-    let db = translation::newest_database(std::path::Path::new(&dir)).expect("no translation database");
+    // (Named, never guessed: several translators' databases live side by side.)
+    let db = std::path::PathBuf::from(args.get(1).expect("usage: xr-pipe-probe <translations tr-*.sqlite> [max compute]"));
     println!("database {}", db.display());
     let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("open");
     let mut q = conn.prepare("SELECT s.hash, s.base, s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base").expect("query");

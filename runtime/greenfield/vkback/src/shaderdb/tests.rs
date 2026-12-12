@@ -389,3 +389,47 @@ fn readonly_reads_wal_without_creating_or_modifying_files() {
     drop(writer);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+fn contract(version: &str) -> Contract {
+    let mut c = Contract::default();
+    c.set("translator.version", version).set("descriptors", "00ff");
+    c
+}
+
+/// A store states the contract it was made under; the same one is kept, another is set aside whole
+/// and a new store made (2026-12-11: a day of runs read the shaders of a dead translator).
+#[test]
+fn a_store_of_another_contract_is_set_aside() {
+    let d = scratch("contract");
+    let path = d.join("tr-x.sqlite");
+    assert!(claim(&path, &contract("14")).unwrap().is_empty());
+    check(&path, &contract("14")).unwrap();
+    Db::open(&path, Kind::Translations).unwrap().write(&[row("a", 40)]).unwrap();
+    assert!(claim(&path, &contract("14")).unwrap().is_empty());
+    assert_eq!(whole_rows(&path).len(), 1, "a store of this contract keeps its shaders");
+
+    let e = check(&path, &contract("15")).unwrap_err();
+    assert!(e.contains("translator.version: expected 15, found 14"), "{e}");
+    assert_eq!(claim(&path, &contract("15")).unwrap(), ["translator.version: expected 15, found 14"]);
+    check(&path, &contract("15")).unwrap();
+    assert_eq!(whole_rows(&path).len(), 0, "nothing of the other contract is served");
+    let aside: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.to_string_lossy().starts_with("refused-")) ).collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store with shaders that states nothing was made before stores did: nobody knows by what.
+#[test]
+fn a_store_that_states_no_contract_is_refused_and_remade() {
+    let d = scratch("unstated");
+    let path = d.join("tr-x.sqlite");
+    {
+        let mut db = Db::open(&path, Kind::Translations).unwrap();
+        db.write(&[row("a", 40)]).unwrap();
+        db.c.execute_batch("DROP TABLE contract").unwrap();
+    }
+    assert!(check(&path, &contract("15")).unwrap_err().contains("found nothing"));
+    assert_eq!(claim(&path, &contract("15")).unwrap().len(), 2);
+    assert_eq!(whole_rows(&path).len(), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
