@@ -272,7 +272,6 @@ pub struct ListBuilder {
     /// tape, the indirect rewrite passes put there so far, and the compute state at that point
     /// (`hoist_indirect`).
     epoch: usize,
-    epoch_passes: usize,
     epoch_state: EpochState,
     /// The bind point of `bound`.
     bound_point: vk::PipelineBindPoint,
@@ -404,7 +403,6 @@ impl Default for ListBuilder {
             attached_len: 0,
             attached_full: false,
             epoch: 0,
-            epoch_passes: 0,
             epoch_state: EpochState::default(),
             bound_point: vk::PipelineBindPoint::GRAPHICS,
             no_sync: 0,
@@ -453,10 +451,8 @@ impl ListBuilder {
         self.indirect_error = None;
         self.attached_len = 0;
         self.attached_full = false;
-        self.epoch = 0;
-        self.epoch_passes = 0;
-        self.epoch_state = EpochState::default();
         self.no_sync = 0;
+        self.new_epoch();
     }
 
     /// Goes on into `tape` with the state the calls so far made: for a list's part after a cut
@@ -469,7 +465,9 @@ impl ListBuilder {
         self.stamps.clear();
         self.stats = ListStats::default();
         self.indirect_error = None;
-        std::mem::replace(&mut self.tape, tape)
+        let scratch = std::mem::replace(&mut self.tape, tape);
+        self.new_epoch();
+        scratch
     }
 
     /// One call of the list.
@@ -1528,7 +1526,13 @@ impl ListBuilder {
     }
 
     fn emit(&mut self, m: MemBarrier) {
-        if let Some(&Op::Barrier { mem, images }) = self.tape.ops.last() {
+        // (Behind the empty epoch mark the last barrier recorded.)
+        let ops = &self.tape.ops;
+        let last = match ops.last() {
+            Some(Op::Prologue(u32::MAX)) => ops.len().checked_sub(2).map(|i| &ops[i]),
+            other => other,
+        };
+        if let Some(&Op::Barrier { mem, images }) = last {
             if images.len == 0 && mem.len == 1 && self.tape.mem_barriers[mem.start as usize] == m {
                 return;
             }
@@ -1543,16 +1547,21 @@ impl ListBuilder {
         }
         self.tape.barrier(&[m], &[]);
         if !self.gfx.pass_open {
-            self.epoch = self.tape.ops.len();
-            self.epoch_passes = 0;
-            self.epoch_state = EpochState {
-                compute: if self.bound_point == vk::PipelineBindPoint::COMPUTE { self.bound } else { vk::Pipeline::null() },
-                compute_layout: self.offsets_for[1],
-                push: self.last_push,
-                push_len: self.last_push_len,
-                push_layout: self.last_push_layout,
-            };
+            self.new_epoch();
         }
+    }
+
+    /// An epoch starts here (outside any pass): its mark, and the compute state its prologue's
+    /// rewrite passes put back.
+    fn new_epoch(&mut self) {
+        self.epoch = self.tape.epoch_mark();
+        self.epoch_state = EpochState {
+            compute: if self.bound_point == vk::PipelineBindPoint::COMPUTE { self.bound } else { vk::Pipeline::null() },
+            compute_layout: self.offsets_for[1],
+            push: self.last_push,
+            push_len: self.last_push_len,
+            push_layout: self.last_push_layout,
+        };
     }
 
     /// An indirect rewrite pass (`IndirectPass` of `generated[at]`) put at the current epoch's
@@ -1562,29 +1571,22 @@ impl ListBuilder {
     /// epoch's rewrite passes, the compute state they disturbed is put back as it was there.
     fn hoist_indirect(&mut self, at: u32, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
         let st = self.epoch_state;
-        let first = self.epoch_passes == 0;
-        let before = self.tape.ops.len();
-        self.tape.op(Op::IndirectPass { at, pipeline, layout });
-        if first {
-            // One barrier after all the epoch's rewrite passes (the later ones go before it).
-            self.tape.barrier(&[crate::indirect::PASSES_DONE], &[]);
+        self.tape.place_at_epoch(self.epoch, Op::IndirectPass { at, pipeline, layout }, |t| {
+            // One barrier after all the epoch's rewrite passes, then the compute state as it was.
+            t.barrier(&[crate::indirect::PASSES_DONE], &[]);
             if st.compute != vk::Pipeline::null() {
-                self.tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: st.compute });
+                t.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: st.compute });
             }
             if st.compute_layout != vk::PipelineLayout::null() {
-                self.tape.descriptor_offsets(vk::PipelineBindPoint::COMPUTE, st.compute_layout, 0, &[0, 0]);
-                self.tape.op(Op::EmbeddedSamplers { point: vk::PipelineBindPoint::COMPUTE, layout: st.compute_layout, set: 2 });
+                t.descriptor_offsets(vk::PipelineBindPoint::COMPUTE, st.compute_layout, 0, &[0, 0]);
+                t.op(Op::EmbeddedSamplers { point: vk::PipelineBindPoint::COMPUTE, layout: st.compute_layout, set: 2 });
             }
             if st.push_layout != vk::PipelineLayout::null() && st.push_len > 0 {
-                self.tape.push_constants(st.push_layout, 0, bytemuck_words(&st.push[..st.push_len as usize]));
+                t.push_constants(st.push_layout, 0, bytemuck_words(&st.push[..st.push_len as usize]));
             }
-        }
-        // The ops just recorded go to the epoch's start, after its earlier rewrite passes.
-        let added = self.tape.ops.len() - before;
-        let to = self.epoch + self.epoch_passes;
-        self.tape.ops[to..].rotate_right(added);
-        self.epoch_passes += 1;
+        });
     }
+
 
     /// Before a pass: D3D12 orders draws to one target by itself, Vulkan only inside a render
     /// pass instance. A pass over an image an earlier pass of the list wrote since the last barrier
@@ -1980,8 +1982,8 @@ mod tests {
         }
         let t = b.finish();
         for want in [vk::PipelineBindPoint::COMPUTE, vk::PipelineBindPoint::GRAPHICS] {
-            let offsets = t.ops.iter().filter(|o| matches!(o, Op::DescriptorOffsets { point, .. } if *point == want)).count();
-            let samplers = t.ops.iter().filter(|o| matches!(o, Op::EmbeddedSamplers { point, .. } if *point == want)).count();
+            let offsets = t.flat().filter(|o| matches!(o, Op::DescriptorOffsets { point, .. } if *point == want)).count();
+            let samplers = t.flat().filter(|o| matches!(o, Op::EmbeddedSamplers { point, .. } if *point == want)).count();
             assert_eq!((offsets, samplers), (1, 1), "{want:?}");
         }
     }
@@ -1996,12 +1998,12 @@ mod tests {
         b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 0 }, &c, None);
         b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 16 }, &c, None);
         let t = b.finish();
-        let sizes: Vec<u64> = t.ops.iter().filter_map(|o| match *o { Op::CopyBuffer { regions, .. } => Some(t.regions[regions.start as usize].size), _ => None }).collect();
+        let sizes: Vec<u64> = t.flat().filter_map(|o| match *o { Op::CopyBuffer { regions, .. } => Some(t.regions[regions.start as usize].size), _ => None }).collect();
         assert_eq!(sizes, [16]);
     }
 
     fn barriers(t: &Tape) -> Vec<MemBarrier> {
-        t.ops.iter().filter_map(|o| match *o { Op::Barrier { mem, .. } => Some(crate::tape::Span::of(&t.mem_barriers, mem).to_vec()), _ => None }).flatten().collect()
+        t.flat().filter_map(|o| match *o { Op::Barrier { mem, .. } => Some(crate::tape::Span::of(&t.mem_barriers, mem).to_vec()), _ => None }).flatten().collect()
     }
 
     /// DispatchX runs (vkback `dispatch_x`): plain counts as groups; with flag 0x20 the counts
@@ -2015,7 +2017,7 @@ mod tests {
         b.call(&Call::DispatchX(&words([3, 2, 1, 0])), &c, None);
         b.call(&Call::DispatchX(&words([130, 1, 1, 0x20])), &c, None);
         let t = b.finish();
-        let d: Vec<(u32, u32, u32)> = t.ops.iter().filter_map(|o| match *o { Op::Dispatch { x, y, z } => Some((x, y, z)), _ => None }).collect();
+        let d: Vec<(u32, u32, u32)> = t.flat().filter_map(|o| match *o { Op::Dispatch { x, y, z } => Some((x, y, z)), _ => None }).collect();
         assert_eq!(d, [(3, 2, 1), (3, 1, 1)], "130 threads in groups of 64: 3 groups");
         assert_eq!(b.stats.other_pending, 0);
     }
@@ -2031,7 +2033,7 @@ mod tests {
         b.begin(Tape::default(), 8, 0);
         b.call(&Call::DispatchMeshX { groups: 5, a: 0, b: 0, c: 0 }, &c, None);
         let t = b.finish();
-        assert!(t.ops.iter().any(|o| matches!(o, Op::DrawMesh { x: 5, y: 1, z: 1 })));
+        assert!(t.flat().any(|o| matches!(o, Op::DrawMesh { x: 5, y: 1, z: 1 })));
         assert_eq!((b.stats.draws, b.stats.graphics_pending), (1, 0));
         // An amplification launch or a payload pointer needs the program's pointer ABI: not run.
         let mut b = ListBuilder::default();
@@ -2058,7 +2060,7 @@ mod tests {
             assert_eq!((m.src_stage, m.dst_stage), (vk::PipelineStageFlags2::ALL_COMMANDS, vk::PipelineStageFlags2::ALL_COMMANDS));
             assert!(m.src_access.contains(vk::AccessFlags2::MEMORY_WRITE) && m.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
         }
-        assert!(matches!(t.ops[0], Op::Barrier { .. }), "the list starts with it");
+        assert!(matches!(t.flat().next(), Some(Op::Barrier { .. })), "the list starts with it");
         assert_eq!(b.stats.boundaries, 2);
     }
 
@@ -2103,7 +2105,7 @@ mod tests {
         b.begin(Tape::default(), 7, 0);
         b.call(&clear, &c, Some(&list));
         b.call(&copy, &c, Some(&list));
-        let shape = |t: &Tape| t.ops.iter().map(|o| match o { Op::Barrier { .. } => 'B', Op::ClearColor { .. } => 'L', Op::CopyBuffer { .. } => 'C', _ => '?' }).collect::<String>();
+        let shape = |t: &Tape| t.flat().map(|o| match o { Op::Barrier { .. } => 'B', Op::ClearColor { .. } => 'L', Op::CopyBuffer { .. } => 'C', _ => '?' }).collect::<String>();
         let t = b.finish();
         assert_eq!(shape(&t), "BLBCB", "one barrier shared between the clear and the copy");
         assert!(barriers(&t).iter().all(|m| *m == barrier::serialized()));
@@ -2148,7 +2150,7 @@ mod tests {
         b.call(&Call::HwRtCopy { dest: 0x2000, src: 0x1000, mode: 1 }, &c, None);
         let t = b.finish();
         assert_eq!(t.rt.len(), 1, "the copy's record is in the tape");
-        assert!(t.ops.iter().any(|o| matches!(o, Op::Rt(0))));
+        assert!(t.flat().any(|o| matches!(o, Op::Rt(0))));
     }
 
     #[test]
@@ -2166,7 +2168,7 @@ mod tests {
         assert_eq!(b.stats.binds, 1, "one bind for a hundred dispatches of one pipeline");
         assert_eq!(b.stats.pushes, 10, "a push only when the constant changed");
         let t = b.finish();
-        match t.ops[t.ops.iter().position(|o| matches!(o, Op::Push { .. })).unwrap()] {
+        match *t.flat().find(|o| matches!(o, Op::Push { .. })).unwrap() {
             Op::Push { bytes, .. } => {
                 let w: Vec<u32> = t.bytes[bytes.start as usize..(bytes.start + bytes.len) as usize].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                 assert_eq!(w, [0, 64], "constant, then the table's byte offset from the heap's start");
@@ -2231,7 +2233,7 @@ mod tests {
         b.hoist_indirect(0, pp, pl);
         b.hoist_indirect(1, pp, pl);
         let t = b.finish();
-        let shape: Vec<String> = t.ops.iter().map(|o| match *o {
+        let shape: Vec<String> = t.flat().map(|o| match *o {
             Op::Barrier { .. } => "B".into(),
             Op::IndirectPass { at, .. } => format!("I{at}"),
             Op::BindPipeline { pipeline, .. } => format!("P{}", pipeline.as_raw()),
@@ -2292,8 +2294,8 @@ mod tests {
             b.call(&Call::ExecuteIndirect { signature: 7, max: 4, args: 9, offset: 0, count: 0, count_offset: 0 }, &c, Some(&list));
         }
         let t = b.finish();
-        assert_eq!(t.ops.iter().filter(|o| matches!(o, Op::DrawIndirect { count: 4, stride: 16, .. })).count(), 2);
-        assert!(!t.ops.iter().any(|o| matches!(o, Op::IndirectPass { .. })));
+        assert_eq!(t.flat().filter(|o| matches!(o, Op::DrawIndirect { count: 4, stride: 16, .. })).count(), 2);
+        assert!(!t.flat().any(|o| matches!(o, Op::IndirectPass { .. })));
         assert_eq!((b.stats.indirect, b.stats.passes, b.stats.indirect_refused), (2, 1, 0));
     }
 
@@ -2359,7 +2361,7 @@ mod tests {
         }
         assert_eq!((b.stats.draws, b.stats.passes, b.stats.binds, b.stats.pushes), (100, 1, 1, 1));
         let t = b.finish();
-        let count = |f: fn(&Op) -> bool| t.ops.iter().filter(|o| f(o)).count();
+        let count = |f: fn(&Op) -> bool| t.flat().filter(|o| f(o)).count();
         assert_eq!(count(|o| matches!(o, Op::Viewports(_))), 1);
         assert_eq!(count(|o| matches!(o, Op::VertexBuffers { .. })), 1);
         assert_eq!(count(|o| matches!(o, Op::EndPass)), 1, "the list's end closes its pass");
@@ -2419,10 +2421,11 @@ mod tests {
         b.call(&draw, &c, Some(&list));
         let t = b.finish();
         let vertex_state = |o: &Op| matches!(o, Op::Topology(_) | Op::PrimitiveRestart(_) | Op::VertexBuffers { .. });
-        let mesh_at = t.ops.iter().position(|o| matches!(o, Op::DrawMesh { .. })).unwrap();
-        let bind_mesh = t.ops[..mesh_at].iter().rposition(|o| matches!(o, Op::BindPipeline { .. })).unwrap();
-        assert!(!t.ops[bind_mesh..mesh_at].iter().any(vertex_state), "no vertex state for the mesh draw");
-        let after = &t.ops[mesh_at..];
+        let ops: Vec<Op> = t.flat().copied().collect();
+        let mesh_at = ops.iter().position(|o| matches!(o, Op::DrawMesh { .. })).unwrap();
+        let bind_mesh = ops[..mesh_at].iter().rposition(|o| matches!(o, Op::BindPipeline { .. })).unwrap();
+        assert!(!ops[bind_mesh..mesh_at].iter().any(vertex_state), "no vertex state for the mesh draw");
+        let after = &ops[mesh_at..];
         for (what, f) in [("topology", (|o: &Op| matches!(o, Op::Topology(_))) as fn(&Op) -> bool), ("restart", |o| matches!(o, Op::PrimitiveRestart(_))), ("vertex buffers", |o| matches!(o, Op::VertexBuffers { .. }))] {
             assert_eq!(after.iter().filter(|o| f(o)).count(), 1, "{what} set again after the mesh draw");
         }
@@ -2448,7 +2451,7 @@ mod tests {
         b.call(&Call::SetPipeline(8), &c, Some(&list));
         b.call(&draw, &c, Some(&list));
         let t = b.finish();
-        let binds: Vec<Vec<(vk::Buffer, u64, u64, u64)>> = t.ops.iter().filter_map(|o| match *o { Op::VertexBuffers { first: 0, buffers } => Some(t.vertex_buffers[buffers.start as usize..(buffers.start + buffers.len) as usize].to_vec()), _ => None }).collect();
+        let binds: Vec<Vec<(vk::Buffer, u64, u64, u64)>> = t.flat().filter_map(|o| match *o { Op::VertexBuffers { first: 0, buffers } => Some(t.vertex_buffers[buffers.start as usize..(buffers.start + buffers.len) as usize].to_vec()), _ => None }).collect();
         assert_eq!(binds.len(), 2, "the second pipeline reads slot 2: bound again");
         assert_eq!(binds[0].len(), 1);
         assert_eq!(binds[1].len(), 3);
@@ -2514,14 +2517,14 @@ mod tests {
         let rects = vec![frame::d3d::Rect { left: 10, top: 20, right: 110, bottom: 70 }, frame::d3d::Rect { left: -5, top: 0, right: 4000, bottom: 8 }];
         b.call(&Call::ClearRtv { handle: 0x500, color: [1.0, 0.0, 0.0, 1.0], rects }, &c, Some(&list));
         let t = b.finish();
-        assert!(!t.ops.iter().any(|o| matches!(o, Op::ClearColor { .. })), "no whole-image clear");
+        assert!(!t.flat().any(|o| matches!(o, Op::ClearColor { .. })), "no whole-image clear");
         assert_eq!(t.passes.len(), 1);
         assert_eq!(t.passes[0].layers, 1);
         assert_eq!(t.clears.len(), 2);
         assert_eq!(t.clears[0].1.rect, vk::Rect2D { offset: vk::Offset2D { x: 10, y: 20 }, extent: vk::Extent2D { width: 100, height: 50 } });
         // The second rectangle, kept inside the target.
         assert_eq!(t.clears[1].1.rect, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 1920, height: 8 } });
-        let order: Vec<u8> = t.ops.iter().filter_map(|o| match o { Op::BeginPass(_) => Some(b'B'), Op::ClearAttachments(_) => Some(b'C'), Op::EndPass => Some(b'E'), _ => None }).collect();
+        let order: Vec<u8> = t.flat().filter_map(|o| match o { Op::BeginPass(_) => Some(b'B'), Op::ClearAttachments(_) => Some(b'C'), Op::EndPass => Some(b'E'), _ => None }).collect();
         assert_eq!(order, b"BCE");
         assert_eq!(b.stats.clears, 1);
     }
@@ -2536,7 +2539,7 @@ mod tests {
         b.call(&Call::ClearRtv { handle: 0x600, color: [0.0; 4], rects: vec![] }, &c, Some(&list));
         b.call(&Call::ClearRtv { handle: 0x700, color: [0.0; 4], rects: vec![] }, &c, Some(&list));
         let t = b.finish();
-        let image_clears: Vec<u32> = t.ops.iter().filter_map(|o| match o { Op::ClearColor { range, .. } => Some(range.layer_count), _ => None }).collect();
+        let image_clears: Vec<u32> = t.flat().filter_map(|o| match o { Op::ClearColor { range, .. } => Some(range.layer_count), _ => None }).collect();
         assert_eq!(image_clears, [6], "the layered target, as subresources");
         assert_eq!(t.passes.len(), 1, "the slices, in a pass");
         assert_eq!(t.passes[0].layers, 8);
@@ -2576,7 +2579,7 @@ mod tests {
         b.call(&Call::Draw { vertex_count: 4, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
         assert_eq!((b.stats.draws, b.stats.topology_unknown), (1, 1));
         let t = b.finish();
-        assert!(t.ops.iter().any(|o| matches!(o, Op::Topology(vk::PrimitiveTopology::TRIANGLE_STRIP))));
+        assert!(t.flat().any(|o| matches!(o, Op::Topology(vk::PrimitiveTopology::TRIANGLE_STRIP))));
     }
 
     /// `IASetVertexBuffers` with no views (or fewer than its count) unbinds the slots it names.
@@ -2655,7 +2658,7 @@ mod tests {
         b.call(&Call::Resolve { dst: 6, dst_sub: 0, src: 99, src_sub: 0, format: 28 }, &c, None);
         assert_eq!((b.stats.copies, b.stats.unknown_buffer, b.stats.other_pending), (2, 1, 0));
         let t = b.finish();
-        let kinds: Vec<u8> = t.ops.iter().filter_map(|o| match o { Op::ResolveImage { .. } => Some(b'R'), Op::CopyImage { .. } => Some(b'C'), _ => None }).collect();
+        let kinds: Vec<u8> = t.flat().filter_map(|o| match o { Op::ResolveImage { .. } => Some(b'R'), Op::CopyImage { .. } => Some(b'C'), _ => None }).collect();
         assert_eq!(kinds, b"RC");
         assert_eq!(t.image_copies[0].dst_subresource.base_array_layer, 1);
         assert_eq!(t.image_copies[0].extent, vk::Extent3D { width: 640, height: 360, depth: 1 });

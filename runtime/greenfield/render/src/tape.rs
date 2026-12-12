@@ -133,6 +133,18 @@ pub enum Op {
     QueryEnd { pool: vk::QueryPool, query: u32 },
     /// Ray-tracing builds and copies (`rt[at]`), planned by the front.
     Rt(u32),
+    /// An epoch's start (after a barrier, outside any pass): the ops placed there later
+    /// (`prologues[k]`; `u32::MAX`: none). Filled in place, so placing ops at an epoch's start
+    /// moves nothing.
+    Prologue(u32),
+}
+
+/// Ops placed at an epoch's start: indirect rewrite passes (`pre`, contiguous), then the ops that
+/// follow them once (`pre_tail`: their barrier, the compute state put back).
+#[derive(Clone, Copy, Debug)]
+pub struct Prologue {
+    pub passes: Span,
+    pub tail: Span,
 }
 
 /// A list's commands and their payloads.
@@ -154,6 +166,9 @@ pub struct Tape {
     pub attachments: Vec<Attachment>,
     pub generated: Vec<crate::indirect::Generated>,
     pub rt: Vec<crate::rt::RtRecord>,
+    pub prologues: Vec<Prologue>,
+    pub pre: Vec<Op>,
+    pub pre_tail: Vec<Op>,
 }
 
 // SAFETY: every field is plain data: Vulkan handles are integers and the structures kept here
@@ -188,6 +203,57 @@ impl Tape {
         self.attachments.clear();
         self.generated.clear();
         self.rt.clear();
+        self.prologues.clear();
+        self.pre.clear();
+        self.pre_tail.clear();
+    }
+
+    /// Marks an epoch's start; its index in `ops`.
+    #[inline]
+    pub fn epoch_mark(&mut self) -> usize {
+        self.ops.push(Op::Prologue(u32::MAX));
+        self.ops.len() - 1
+    }
+
+    /// Places `pass` at the epoch marked at `mark`, after the passes already placed there. The
+    /// first one also places the ops `tail` records (into `ops`, then moved to the prologue's
+    /// tail: only those few ops move). An epoch's passes are placed while it is the current one,
+    /// so they are contiguous in `pre`.
+    pub fn place_at_epoch(&mut self, mark: usize, pass: Op, tail: impl FnOnce(&mut Tape)) {
+        match self.ops[mark] {
+            Op::Prologue(k) if k != u32::MAX => {
+                let p = &mut self.prologues[k as usize];
+                debug_assert_eq!((p.passes.start + p.passes.len) as usize, self.pre.len(), "an epoch's passes are contiguous");
+                self.pre.push(pass);
+                p.passes.len += 1;
+            }
+            _ => {
+                let passes = push_span(&mut self.pre, &[pass]);
+                let n = self.ops.len();
+                tail(self);
+                let start = self.pre_tail.len() as u32;
+                self.pre_tail.extend(self.ops.drain(n..));
+                let len = self.pre_tail.len() as u32 - start;
+                let k = self.prologues.len() as u32;
+                self.prologues.push(Prologue { passes, tail: Span { start, len } });
+                self.ops[mark] = Op::Prologue(k);
+            }
+        }
+    }
+
+    /// The ops in the order they run: each prologue's ops in place of its mark.
+    pub fn flat(&self) -> impl Iterator<Item = &Op> + '_ {
+        self.ops.iter().flat_map(move |o| {
+            let (a, b): (&[Op], &[Op]) = match *o {
+                Op::Prologue(u32::MAX) => (&[], &[]),
+                Op::Prologue(k) => {
+                    let p = self.prologues[k as usize];
+                    (Span::of(&self.pre, p.passes), Span::of(&self.pre_tail, p.tail))
+                }
+                _ => (std::slice::from_ref(o), &[]),
+            };
+            a.iter().chain(b.iter())
+        })
     }
 
     #[inline]
@@ -305,7 +371,7 @@ impl Tape {
         let Scratch { colors, mems, imgs } = scratch;
         // Breadcrumbs (diagnostics): the id of the next command that does work.
         let mut step = crumbs.map(|(c, base)| (c, c.steps.keep(u64::from(base >> 16), (base >> 8) & 0xFF, self.steps())));
-        for op in &self.ops {
+        for op in self.flat() {
             let marked = if step.is_some() && step_of(op).is_some() { step.as_mut().map(|(c, id)| (*c, std::mem::replace(id, *id + 1))) } else { None };
             if let Some((c, id)) = marked {
                 // SAFETY: the caller's contract.
@@ -426,6 +492,8 @@ impl Tape {
                     // A tape with generated commands is only made by a builder that has them
                     // (`ListBuilder::dgc`), and recorded by the same worker.
                     // A tape with RT records is only made with the RT context (`Catalog::rt_record`).
+                    // (`flat` yields a prologue's ops in its place.)
+                    Op::Prologue(_) => {}
                     Op::Rt(at) => {
                         if let Some(c) = rt {
                             self.rt[at as usize].record(dev, c, cb, crumbs);
@@ -448,7 +516,7 @@ impl Tape {
     fn steps(&self) -> Vec<crate::crumbs::Step> {
         let (mut graphics, mut compute) = (0u64, 0u64);
         let mut out = Vec::new();
-        for (op, o) in self.ops.iter().enumerate() {
+        for (op, o) in self.flat().enumerate() {
             if let Op::BindPipeline { point, pipeline } = *o {
                 use ash::vk::Handle;
                 *(if point == vk::PipelineBindPoint::COMPUTE { &mut compute } else { &mut graphics }) = pipeline.as_raw();
