@@ -1,5 +1,36 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 23:00: T-pose fixed, post-boat crash fixed; characters animated (xr89)
+
+xr89 ran a local merge of tpose-bufview 7c6bcef, audit-memory 1b18789 (crash fix 04300c9) and
+debug-tpose 9eb07f0, on integration 4715d00.
+
+The cutscenes before the boat show animated characters: the arrest, the station, the family,
+Lucia's close-ups, and Jason walking on the beach. The run had no crash and no device loss.
+
+- **T-pose.** The root cause was found by differential probing, then settled with the ISA and the
+  header.
+  - The ped mesh remaps bone indices through a typed view: `buffer_load_format_x idxen`, with the
+    title's V#.
+  - Our view was cut to the width of the resource description (974 elements), whereas the
+    console bounds it by NumElements (1948). vkback cut it the same way.
+  - Element 1783 read 0, so every bone took the same matrix and the skeleton was rigid.
+  - Fix: a buffer view spans its elements (desc::buffer_span). Views that run past their resource
+    are counted.
+- **Post-boat crash.** It was caused by three races in the M18 read guards. Fixed in 04300c9 with
+  stress tests.
+- **Ruled out on the way:**
+  - CPU and GPU agree on every watched view (xr85);
+  - the palette is animated in memory;
+  - DispatchX and DispatchMeshX already run.
+- **Still open:**
+  - fully white or washed-out frames (150, 204, 222, 228 s) and very dark faces (162, 186 s);
+  - VRAM: M20 pools no target, because the title's transient targets use scattered pool pages;
+    the next design is targets sharing identical ordered page lists;
+  - the translator round with its rebake (v17), and the removal of PE-side translation in render
+    mode;
+  - 30 fps, then removing vkback from the default build.
+
 ## 2026-12-12 late night: umem windows conformant; M20 measured; geometry trail; AMD reproducer
 
 - **umem windows (study branch 0443123).**
