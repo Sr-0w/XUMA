@@ -130,7 +130,7 @@ there is not run on the GPU (a device lost on the GPU is lost for every process 
 | `rt` | 7 | ray queries from the console's traversal source: translated only | 7 translated, 0 of 8 loops lifted (known) | - |
 
 The crate's other tests after the fixes (410 with the suite's): 392 pass, 11 ignored tools; the
-three that fail did before this branch with the current console compiler (below, "Open").
+tests that fail did before this branch with the current console compiler (below, "Open").
 
 ### Coverage of the title's console instructions
 
@@ -154,8 +154,10 @@ said.
 |---|---|---|---|---|
 | 1 | Every program of a root signature past 16 user-data dwords refused; one reading a spilled root view and a group id would have mixed them | The console keeps the parameters below index 16 in registers and spills the rest; the group ids follow the user registers (s15, s16) and a spilled dword's entry value was named by its index (s16) | A spilled dword's entry register is 8 above its index (`spill::entry_sgpr`); `is_spilled` (root views by address) only when no parameter is in a register | `spill.rs` `a_spilled_dword_is_never_a_system_registers`; `spill` family |
 | 2 | Device lost (D3D12 and Vulkan) by a constant-buffer load | A constant buffer read at a per-lane index under EXEC loads in every host lane; a lane left out indexed with what its register held (loaded data after a loop); a root constant buffer has no bound | Such a lane reads row 0 (one select per guarded load) | `a_masked_constant_buffer_load_does_not_index_with_a_lane_left_out`; `mem/constant buffers` |
-| 3 | 16-bit float results one step low | The console rounds 16-bit results to nearest even; the host's `f32tof16` rounds toward zero (AMD, NVIDIA); the exact rounding was an off-by-default switch | Always the exact rounding (`f16_nearest`) for `v_cvt_f16_f32`, 16-bit arithmetic, packed forms, `v_fma_mix*_f16`, 16-bit interpolation; `BOXON_F16_NEAREST` removed | `a_float_converts_to_16_bits_to_nearest_even`, `wave64_tests::a_16_bit_sum_rounds_to_nearest`; `conv` halves |
+| 3 | 16-bit float results one step low | The console rounds 16-bit results to nearest even; the host's `f32tof16` rounds toward zero (AMD, NVIDIA); the exact rounding was an off-by-default switch | Always the exact rounding (`f16_nearest`, rewritten: the 32-bit addition of a power of two 13 binades above the value rounds it to a half's last place, ties to even; 13 host operations where the switch's form took 25) for `v_cvt_f16_f32`, 16-bit arithmetic, packed forms, `v_fma_mix*_f16`, 16-bit interpolation; `BOXON_F16_NEAREST` removed | `a_float_converts_to_16_bits_to_nearest_even`, `wave64_tests::a_16_bit_sum_rounds_to_nearest`; `conv` halves |
 | 4 | `WaveReadLaneAt` with a per-lane index read 0 in half the lanes | The console's loop for it reads lanes that left the loop (`v_readlane` ignores EXEC); `scalar_splits` takes such a loop wave-wide, but a loop of one block had an empty region (a block post-dominates itself) | The closing block is in its loop's region (`lane_regions`) | `a_lane_read_in_a_loop_reads_lanes_that_left_it`; `wave/prefixes and lanes` |
+
+| 5 | A mesh program drew part of its triangles (`diff_tests` "grid through shared memory", D3D12) | The console runs a mesh group as one lane per output; the current console compiler's containers hold the HLSL thread count (32 for 36 vertices and 64 primitives) and the translation ran that many lanes | The group's lanes are the largest of the thread count and the two output maxima | `diff_tests::translated_mesh_shaders_draw_as_pc_ones` (needs the console compiler) |
 
 Console code that was refused and now translates: 64-bit float arithmetic, conversions and
 compares (`doubles_multiply_and_add`, `conv/doubles`); `image_sample_d_o`, `image_sample_c_lz_o`,
@@ -196,9 +198,7 @@ see "Remaining".
 * `diff_tests` with the current console compiler (they passed with the 2020 one, and failed
   before this branch's changes): `translated_compute_matches_pc` stops at a case that needs the
   stride table on D3D12 (the suite's runner gives it); `translated_shaders_draw_as_pc_ones`: "the
-  primitive id" in a pixel program is not supported; `translated_mesh_shaders_draw_as_pc_ones`:
-  "grid through shared memory" draws part of its triangles (not triaged: a mesh program with a
-  loop, barriers and shared memory).
+  primitive id" in a pixel program is not supported. (The mesh test passes since error 5.)
 * Samples with implicit derivatives outside a pixel program read level 0 (`lower.rs`, a
   documented shortcut; 730 compute programs of the title): the console takes them from
   neighbouring lanes. Not tested here (the test textures have one level).
@@ -213,9 +213,8 @@ see "Remaining".
    table, constants by address, the placed table (`direct_index`): the Vulkan test host needs the
    tables; the corpus's `desc` and `mem` families are the cases to run there.
 3. Ray queries executed (above), then the equivalence of the title's lifted loops.
-4. 16-bit float results cost about 25 host operations each (error 3). The cheap exact form is a
-   native 16-bit conversion where the host's is proven to round to nearest (a probe at device
-   creation), else this one.
+4. 16-bit float results cost 13 host operations each (error 3). A native 16-bit conversion would
+   be one, where the host's is proven to round to nearest (a probe at device creation).
 5. Mips, arrays, 3D and integer textures in the test hosts (level queries, derivatives in
    compute).
 
