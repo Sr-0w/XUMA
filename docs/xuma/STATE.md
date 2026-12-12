@@ -1,5 +1,27 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 midnight: R9G9B9E5 views fixed the lighting; first render-core frame times (xr94)
+
+- **xr90 (fidelity 5f82996).** A GPU-written R32 texture now lists R9G9B9E5 among its formats.
+  Before, 248-310 HDR views were refused and read zero. With the fix, skin, lighting and the
+  cloud fringes are correct, and the cutscenes look close to the console (xr90 sheet).
+- **xr93 isolation.** The beach pose with arms out appears at the same moment in every run, so it
+  is the title's animation, not a regression.
+- **xr94 (integration d5be2fb, with the frame record).**
+  - Frame times: median 29.9 fps, P95 528 ms, P99 1460 ms, and 229 s of the 284 s spent in frames
+    of 100 ms or more. The stalls dominate; per-stretch windows are being added.
+  - put_off 13707 against put_off_made 467: under full VRAM, most textures never get an image.
+    That explains the black characters and grey geometry in the fast montage (xr93 s195-s210).
+    Memory session 6 is working on it: 12 GB of texture copies, a reclaimer that never frees room,
+    put-off textures that stay unmade.
+  - No crash and no device loss.
+- **Still open:**
+  - the remaining white frame (exposure after a dark shot), probed R3;
+  - VRAM;
+  - the per-stretch frame time, then 30 fps;
+  - the translator round with its rebake;
+  - removing vkback.
+
 ## 2026-12-12 23:00: T-pose fixed, post-boat crash fixed; characters animated (xr89)
 
 xr89 ran a local merge of tpose-bufview 7c6bcef, audit-memory 1b18789 (crash fix 04300c9) and
