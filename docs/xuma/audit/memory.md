@@ -42,3 +42,33 @@ front.rs (`Catalog::twin`, one call per barrier arm), renderer.rs (Tables twins,
 `keep_room`, `copy_noted`, `forget_slots`), review.rs (`cpu_sync` answer, counters),
 entries.rs (null view), views.rs (`forget_slots`), placed.rs (`superseded_by_levels`,
 `placed_evict_idle`), vkback-bridge (cpusync timeline), render Cargo.toml (xuma-liveproto).
+
+## xr79 (census on a7951b9, loading screens only, 150 s): what holds the card
+
+| Class | Count | Bytes |
+|---|---|---|
+| shared texture copies (blocks) | 16,049 | 1.29 GB in 5 blocks |
+| own render targets | 433 | 2.61 GB |
+| own depth | 352 | 0.76 GB |
+| depth twins (with their buffers, before c796a25) | 315 | 0.66 GB |
+
+Census: GPU->GPU 59,655 overlaps, all partial, none of the same shape, through page aliases (raw
+addresses far apart); GPU->copy 64,884 (56,745 partial); no aliasing barrier, 2,061 discards;
+516 remaps under GPU-written textures. Almost all from one 3840x2160 target whose pages the
+title gives to its other transient targets through mappings.
+
+Consequences:
+* The streamed-levels duplicates are not what fills the card at loading (superseded 0, placed
+  1.29 GB in all). M7 keeps its design (one sparse resident image, levels bound and filled as they
+  become resident; umem level binds b646633) but comes after M20.
+* Twins: c796a25 drops their buffers (maintenance8), about half of the 0.66 GB.
+* **M20, next: card memory of GPU-written textures keyed by the title's physical pages.** On the
+  console the transient targets are the same memory. Natively: a GPU-written image is bound page
+  by page (opaque sparse binds, `Memory::bind_image_pages`) onto card pages keyed by the ledger's
+  physical identity of the title page each 64 KiB stands for (`Backing`), shared by every image
+  over the same pages; a remap rebinds the pages that changed (no new image), the old card pages
+  retire behind the readers (C4). Memory: the union of the targets' physical pages instead of
+  one allocation each (2.6 GB of own targets for a few hundred MB of distinct pages in xr79).
+  Open before it becomes the default: whether sparse-bound targets keep the driver's colour and
+  depth compression (to measure with a probe drawing into a sparse-bound and a plain target,
+  GPU time by timestamps).
