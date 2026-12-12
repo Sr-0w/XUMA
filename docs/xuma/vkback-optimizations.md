@@ -34,6 +34,22 @@ Expected after this step (to confirm in the next run's budget line): staging at 
 large fills' own buffers while they are in flight, run tables 0 on the card: about 3.5 GB of card
 memory back, the total under the budget before any eviction.
 
+### Against the render core's design rules (render-core.md)
+
+A vkback mechanism that only made the slot mirror, per-frame descriptor writes, holds released
+at presents or global bind waits cheaper is **obsolete**, not missing, and is classed so in the
+inventory. What this step ports, by rule:
+* rule 1 (no allocation per draw) and rule 2 (nothing resolved twice): run tables made once per
+  shape, in shared blocks (one `vkAllocateMemory` per 16 MiB, not per shape); staging is O(1) per
+  fill, one allocation per block; an image's range is one O(log n) free-list call.
+* rule 3 (no global lock on the workers' path): all of it is the front's own state; no lock.
+* rule 4 and "the bottleneck must not move back to the front": the staging bound is the one
+  place where the front can wait for the GPU. It waits only for a submission already handed to
+  the queue, only when 1 GiB of staging is in flight from earlier submissions, and the report
+  says how often and how long (`waits at the bound N in M ms`). If a run shows it costs frames,
+  the bound (`staging::MAX_BLOCKS`) is the knob, and the alternative is the old renderer's other
+  half: a refill (not a first fill) is put off to the next Execute instead of waiting.
+
 ### Guarantees and tests
 
 * `render/src/staging.rs` `the_ring_is_bounded_trimmed_and_never_reuses_bytes_in_flight`
