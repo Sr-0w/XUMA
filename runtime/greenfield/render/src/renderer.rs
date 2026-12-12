@@ -1109,8 +1109,19 @@ impl Renderer {
         eprintln!("xuma-render: {}", self.g.mem.fault_report());
         if self.crumbs.is_some() {
             // SAFETY: host-coherent words the GPU wrote; read as they are.
-            let w = unsafe { std::slice::from_raw_parts(self.crumb_buffer.ptr.cast::<u32>(), 2) };
+            let w = unsafe { std::slice::from_raw_parts(self.crumb_buffer.ptr.cast::<u32>(), 4) };
             eprintln!("xuma-render: breadcrumbs: last started {} ({:#x}), last finished {} ({:#x})", crate::crumbs::describe(w[0]), w[0], crate::crumbs::describe(w[1]), w[1]);
+            let shaders = |p: u64| {
+                use ash::vk::Handle;
+                let id = self.t.entries.iter().find(|(_, e)| e.pipeline.as_raw() == p).map(|(id, _)| *id);
+                let names = id.and_then(|id| self.sources.get(&id)).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect::<Vec<_>>().join(" "));
+                names.unwrap_or_else(|| format!("pipeline {p:#x} (the renderer's own)"))
+            };
+            if let Some(c) = &self.crumbs {
+                for l in c.steps.report(w[2], w[3], shaders) {
+                    eprintln!("xuma-render: breadcrumbs: {l}");
+                }
+            }
         }
         for (v, s) in &self.flight {
             eprintln!("xuma-render: in flight {v}: {s}");

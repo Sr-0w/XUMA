@@ -300,7 +300,14 @@ impl Tape {
     /// alive until the command buffer completes.
     pub unsafe fn record(&self, dev: &ash::Device, db: &ash::ext::descriptor_buffer::Device, mesh: &ash::ext::mesh_shader::Device, dgc: Option<&umem::vkext_dgc::Device>, rt: Option<&crate::rt::RtCtx>, crumbs: Option<(&crate::crumbs::Crumbs, u32)>, cb: vk::CommandBuffer, scratch: &mut Scratch) {
         let Scratch { colors, mems, imgs } = scratch;
+        // Breadcrumbs (diagnostics): the id of the next command that does work.
+        let mut step = crumbs.map(|(c, base)| (c, c.steps.keep(u64::from(base >> 16), (base >> 8) & 0xFF, self.steps())));
         for op in &self.ops {
+            let marked = if step.is_some() && step_of(op).is_some() { step.as_mut().map(|(c, id)| (*c, std::mem::replace(id, *id + 1))) } else { None };
+            if let Some((c, id)) = marked {
+                // SAFETY: the caller's contract.
+                unsafe { c.step(cb, id, false) };
+            }
             // SAFETY: the caller's contract; each call's arguments come from this tape.
             unsafe {
                 match *op {
@@ -422,9 +429,73 @@ impl Tape {
                         }
                     }
                 }
+                if let Some((c, id)) = marked {
+                    c.step(cb, id, true);
+                }
             }
         }
     }
+
+    /// The tape's commands that do work, each with the pipeline bound for it.
+    fn steps(&self) -> Vec<crate::crumbs::Step> {
+        let (mut graphics, mut compute) = (0u64, 0u64);
+        let mut out = Vec::new();
+        for (op, o) in self.ops.iter().enumerate() {
+            if let Op::BindPipeline { point, pipeline } = *o {
+                use ash::vk::Handle;
+                *(if point == vk::PipelineBindPoint::COMPUTE { &mut compute } else { &mut graphics }) = pipeline.as_raw();
+            }
+            if let Some((what, bound, mut args)) = step_of(o) {
+                if let Op::IndirectExecute(at) = *o {
+                    let g = &self.generated[at as usize];
+                    args = [g.max.into(), g.stream, g.count];
+                }
+                let pipeline = match bound {
+                    Bound::Graphics => graphics,
+                    Bound::Compute => compute,
+                    Bound::Nothing => 0,
+                };
+                out.push(crate::crumbs::Step { op: op as u32, what, pipeline, args });
+            }
+        }
+        out
+    }
+}
+
+/// Which pipeline a command runs.
+enum Bound {
+    Graphics,
+    Compute,
+    Nothing,
+}
+
+/// A command that does work on the GPU, for the breadcrumbs: its name, its pipeline, three numbers.
+fn step_of(op: &Op) -> Option<(&'static str, Bound, [u64; 3])> {
+    use ash::vk::Handle;
+    use Bound::{Compute, Graphics, Nothing};
+    Some(match *op {
+        Op::ClearColor { image, .. } => ("clear color", Nothing, [image.as_raw(), 0, 0]),
+        Op::ClearDepth { image, .. } => ("clear depth", Nothing, [image.as_raw(), 0, 0]),
+        Op::DrawMesh { x, y, z } => ("draw mesh", Graphics, [x.into(), y.into(), z.into()]),
+        Op::Draw { vertices, instances, first_vertex, .. } => ("draw", Graphics, [vertices.into(), instances.into(), first_vertex.into()]),
+        Op::DrawIndexed { indices, instances, first_index, .. } => ("draw indexed", Graphics, [indices.into(), instances.into(), first_index.into()]),
+        Op::DrawIndirect { offset, count, stride, .. } => ("draw indirect", Graphics, [offset, count.into(), stride.into()]),
+        Op::DrawIndexedIndirect { offset, count, stride, .. } => ("draw indexed indirect", Graphics, [offset, count.into(), stride.into()]),
+        Op::DrawIndirectCount { offset, max, stride, .. } => ("draw indirect count", Graphics, [offset, max.into(), stride.into()]),
+        Op::DrawIndexedIndirectCount { offset, max, stride, .. } => ("draw indexed indirect count", Graphics, [offset, max.into(), stride.into()]),
+        Op::DrawMeshIndirectCount { offset, max, stride, .. } => ("draw mesh indirect count", Graphics, [offset, max.into(), stride.into()]),
+        Op::Dispatch { x, y, z } => ("dispatch", Compute, [x.into(), y.into(), z.into()]),
+        Op::DispatchIndirect { offset, .. } => ("dispatch indirect", Compute, [offset, 0, 0]),
+        Op::CopyBuffer { regions, .. } => ("copy buffer", Nothing, [regions.len.into(), 0, 0]),
+        Op::CopyToImage { dst, regions, .. } => ("copy to image", Nothing, [dst.as_raw(), regions.len.into(), 0]),
+        Op::CopyFromImage { src, regions, .. } => ("copy from image", Nothing, [src.as_raw(), regions.len.into(), 0]),
+        Op::CopyImage { src, dst, .. } => ("copy image", Nothing, [src.as_raw(), dst.as_raw(), 0]),
+        Op::ResolveImage { src, dst, .. } => ("resolve image", Nothing, [src.as_raw(), dst.as_raw(), 0]),
+        Op::IndirectPass { at, pipeline, .. } => ("generated: rewrite pass", Nothing, [at.into(), pipeline.as_raw(), 0]),
+        Op::IndirectExecute(at) => ("generated: execute", Graphics, [at.into(), 0, 0]), // (max, stream and count addresses: `Tape::steps`)
+        Op::Rt(at) => ("rt", Nothing, [at.into(), 0, 0]),
+        _ => return None,
+    })
 }
 
 /// A recording thread's scratch: the Vulkan structures built per pass and per barrier, kept
