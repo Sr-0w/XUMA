@@ -259,13 +259,16 @@ pub struct Raster {
     pub depth_clip: bool,
     /// VK_EXT_conservative_rasterization.
     pub conservative: bool,
+    /// The extensions the device was made with, of those translations need
+    /// (`translation::need` bits).
+    pub extensions: u8,
 }
 
 static RASTER: std::sync::OnceLock<Raster> = std::sync::OnceLock::new();
 
 /// Decides (once) and tells the device's rasterizer extensions.
 pub fn raster_native(g: &crate::gpu::Gpu) -> Raster {
-    *RASTER.get_or_init(|| Raster { depth_clip: g.mem.has_depth_clip_enable(), conservative: g.mem.has_conservative() })
+    *RASTER.get_or_init(|| Raster { depth_clip: g.mem.has_depth_clip_enable(), conservative: g.mem.has_conservative(), extensions: crate::translation::EXTENSIONS.iter().filter(|(_, n)| umem::extension_enabled(n)).fold(0, |m, (b, _)| m | b) })
 }
 
 /// The decision of [`raster_native`] where no device is at hand (neither extension until it was
@@ -293,6 +296,19 @@ pub fn conservative(mode: u32, r: Raster) -> Result<bool, String> {
         (1, false) => Err("conservative rasterization without VK_EXT_conservative_rasterization".into()),
         (m, _) => Err(format!("conservative rasterization mode {m} outside the API's 0..1")),
     }
+}
+
+/// Whether the device was made with every extension the stages' modules need
+/// (`Translation::needs`), `Err` naming the first missing one. A module needing an extension the
+/// device lacks is invalid (VUID-VkShaderModuleCreateInfo-pCode-08740/08742,
+/// VUID-RuntimeSpirv-meshAndTaskShaderDerivatives-10153): refused (rule 32), never made.
+pub fn extensions_enabled(stages: &[&Translation], r: Raster) -> Result<(), String> {
+    for t in stages {
+        if let Some((_, name)) = crate::translation::EXTENSIONS.iter().find(|(b, _)| t.needs & b != 0 && r.extensions & b == 0) {
+            return Err(format!("a {:?} program needing {name:?}, which the device was not made with", t.stage));
+        }
+    }
+    Ok(())
 }
 
 /// The colour blend attachments of `g` for `colors`: per target its blend (integer targets never
@@ -380,6 +396,7 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
         let raster = raster_decided();
         let (clamp, clip) = depth_clamp_clip(g.depth_clip, raster);
         let conservative = conservative(g.conservative, raster)?;
+        extensions_enabled(stages, raster)?;
         // Dual-source blending: the pixel stage's second target becomes source 1 in this
         // pipeline's copy of its module (dualsrc.rs).
         let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
@@ -560,7 +577,7 @@ mod tests {
     /// the state; without it a clipping pipeline cannot clamp and a non-clipping one clamps.
     #[test]
     fn depth_is_clamped_as_the_api_clamps() {
-        let ext = Raster { depth_clip: true, conservative: false };
+        let ext = Raster { depth_clip: true, conservative: false, extensions: 0 };
         assert_eq!(depth_clamp_clip(true, ext), (true, Some(true)));
         assert_eq!(depth_clamp_clip(false, ext), (true, Some(false)));
         let none = Raster::default();
@@ -571,8 +588,21 @@ mod tests {
     /// ConservativeRaster ON rasterizes conservatively; a device without the extension refuses
     /// the pipeline rather than drawing it without (rule 32).
     #[test]
+    fn a_module_needing_an_extension_the_device_lacks_is_refused() {
+        use crate::translation::need;
+        let t = |needs: u8| Translation { spirv: vec![], stage: vk::ShaderStageFlags::MESH_EXT, push_base: 0, roots: vec![], user_words: vec![], user_dwords: 0, static_samplers: [None; crate::pipelines::STATIC_SAMPLERS], threads: [128, 1, 1], wave: Some(64), inputs: vec![], needs };
+        let (mesh, quads) = (t(need::MESH), t(need::MESH | need::DERIVATIVES));
+        let without = Raster { extensions: need::MESH, ..Raster::default() };
+        let with = Raster { extensions: need::MESH | need::DERIVATIVES, ..Raster::default() };
+        assert!(extensions_enabled(&[&mesh], without).is_ok());
+        let e = extensions_enabled(&[&mesh, &quads], without).unwrap_err();
+        assert!(e.contains("VK_KHR_compute_shader_derivatives"), "{e}");
+        assert!(extensions_enabled(&[&quads], with).is_ok());
+    }
+
+    #[test]
     fn conservative_rasterization_is_made_or_refused() {
-        let ext = Raster { depth_clip: true, conservative: true };
+        let ext = Raster { depth_clip: true, conservative: true, extensions: 0 };
         assert_eq!(conservative(0, ext), Ok(false));
         assert_eq!(conservative(1, ext), Ok(true));
         assert!(conservative(1, Raster { conservative: false, ..ext }).is_err());

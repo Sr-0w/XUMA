@@ -823,6 +823,7 @@ impl Renderer {
                     threads: [1, 1, 1],
                     wave: None,
                     inputs: Vec::new(),
+                    needs: 0,
                 }),
                 // Without it the rectangle would be half a rectangle: not drawn, and named.
                 _ => {

@@ -109,12 +109,107 @@ pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translat
         .as_array()
         .map(|rows| rows.iter().filter_map(|r| Some((r[0].as_str()?.to_owned(), r[1].as_u64()? as u32, r[2].as_u64()? as u32, r[3].as_u64()? as u32))).collect())
         .unwrap_or_default();
-    Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave, inputs })
+    let needs = needs(&spirv)?;
+    Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave, inputs, needs })
+}
+
+/// The device extensions a translation's module needs beyond Vulkan 1.3 ([`needs`]), one bit
+/// each; [`EXTENSIONS`] names them.
+pub mod need {
+    pub const DERIVATIVES: u8 = 1;
+    pub const IMAGE_INT64: u8 = 2;
+    pub const RAY_QUERY: u8 = 4;
+    pub const POSITION_FETCH: u8 = 8;
+    pub const INTERLOCK: u8 = 16;
+    pub const BARYCENTRIC: u8 = 32;
+    pub const MESH: u8 = 64;
+}
+
+/// The extension behind each [`need`] bit.
+pub const EXTENSIONS: [(u8, &std::ffi::CStr); 7] = [
+    (need::DERIVATIVES, c"VK_KHR_compute_shader_derivatives"),
+    (need::IMAGE_INT64, c"VK_EXT_shader_image_atomic_int64"),
+    (need::RAY_QUERY, c"VK_KHR_ray_query"),
+    (need::POSITION_FETCH, c"VK_KHR_ray_tracing_position_fetch"),
+    (need::INTERLOCK, c"VK_EXT_fragment_shader_interlock"),
+    (need::BARYCENTRIC, c"VK_KHR_fragment_shader_barycentric"),
+    (need::MESH, c"VK_EXT_mesh_shader"),
+];
+
+/// What a module's capabilities need of the device, read once per translation from its
+/// capability instructions (they follow the header, before anything else): the [`need`] bits.
+/// The capabilities Vulkan 1.3 has with the features the device turns on (umem create.rs: every
+/// queried feature stays on) need nothing more. A capability outside this table is an error: a
+/// module the renderer cannot tell it can run is not made (rule 32).
+///
+/// The extension-backed ones and what in a console program brings them: a compute derivative
+/// group (quad operations in a compute or mesh program: the console's quad is threads 4n..4n+3,
+/// which only the linear group fixes on the host), 64-bit image atomics (`image_atomic_*` with a
+/// two-dword texel), ray queries (lifted traversal loops) and their vertex fetch, ordered pixel
+/// sections, barycentrics, mesh programs.
+pub fn needs(spirv: &[u32]) -> Result<u8, String> {
+    let mut bits = 0;
+    let mut i = 5;
+    while let Some(&w) = spirv.get(i) {
+        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
+        if len == 0 || op != 17 {
+            break;
+        }
+        let cap = spirv.get(i + 1).copied().unwrap_or(0);
+        bits |= match cap {
+            // Shader, Float64, Int64, Int64Atomics, ClipDistance, CullDistance, MinLod, Sampled1D,
+            // Image1D, SampledBuffer, ImageBuffer, ImageQuery, StorageImageRead/WriteWithoutFormat,
+            // GroupNonUniform (Vote, Arithmetic, Ballot, Shuffle, Quad), DrawParameters,
+            // DenormPreserve, SignedZeroInfNanPreserve, RuntimeDescriptorArray and the
+            // non-uniform indexings, VulkanMemoryModel, PhysicalStorageBufferAddresses,
+            // DemoteToHelperInvocation.
+            1 | 10 | 11 | 12 | 32 | 33 | 42 | 43 | 44 | 46 | 47 | 50 | 55 | 56 | 61..=68 | 4427 | 4464 | 4466 | 5302..=5312 | 5345 | 5347 | 5379 => 0,
+            5288 | 5350 => need::DERIVATIVES,
+            5016 => need::IMAGE_INT64,
+            4472 | 4478 => need::RAY_QUERY,
+            5391 => need::POSITION_FETCH,
+            5378 => need::INTERLOCK,
+            5284 => need::BARYCENTRIC,
+            5283 => need::MESH,
+            c => return Err(format!("a module declaring SPIR-V capability {c}, which the renderer does not know a device feature for")),
+        };
+        i += len;
+    }
+    Ok(bits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module header then `OpCapability c` for each of `caps`, then an OpMemoryModel.
+    fn module(caps: &[u32]) -> Vec<u32> {
+        let mut w = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
+        for &c in caps {
+            w.extend([2 << 16 | 17, c]);
+        }
+        w.extend([3 << 16 | 14, 5348, 3]);
+        w
+    }
+
+    /// The capabilities a translation needs of the device (the store's whole set, translations
+    /// of 2026-12-12: 40 capabilities), and the extension each brings. Proof: the converter
+    /// declares a compute derivative group for quad operations in mesh programs (the console's
+    /// `ds_swizzle_b32 offset:28/60/92`, quad broadcasts, in 42 mesh programs) and Int64ImageEXT
+    /// for the console's 64-bit `image_atomic_umax` (dmask 0x3, 679 programs). Gap: the device was
+    /// made without either extension, so those modules were invalid (VUID 08740, 08742, 10153).
+    #[test]
+    fn what_each_capability_needs_of_the_device() {
+        let core = [1, 10, 11, 12, 32, 33, 42, 43, 44, 46, 47, 50, 55, 56, 61, 62, 63, 64, 65, 68, 4427, 4464, 4466, 5302, 5307, 5308, 5311, 5312, 5345, 5347, 5379];
+        assert_eq!(needs(&module(&core)), Ok(0));
+        for (cap, bit) in [(5350, need::DERIVATIVES), (5288, need::DERIVATIVES), (5016, need::IMAGE_INT64), (4472, need::RAY_QUERY), (4478, need::RAY_QUERY), (5391, need::POSITION_FETCH), (5378, need::INTERLOCK), (5284, need::BARYCENTRIC), (5283, need::MESH)] {
+            assert_eq!(needs(&module(&[1, cap])), Ok(bit), "capability {cap}");
+        }
+        assert_eq!(needs(&module(&[5283, 5350, 61])), Ok(need::MESH | need::DERIVATIVES));
+        assert!(needs(&module(&[1, 4479])).is_err(), "a capability the renderer cannot tell is refused");
+        // Every bit has its extension.
+        assert_eq!(EXTENSIONS.iter().fold(0, |m, (b, _)| m | b), 0x7F);
+    }
 
     #[test]
     fn a_meta_as_the_translator_writes_it() {

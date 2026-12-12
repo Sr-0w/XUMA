@@ -33,6 +33,8 @@ pub struct Translation {
     pub wave: Option<u32>,
     /// A vertex shader's input signature: (semantic name, index, register, system value).
     pub inputs: Vec<(String, u32, u32, u32)>,
+    /// The device extensions the module needs (`translation::needs`).
+    pub needs: u8,
 }
 
 /// A set 2 layout and its samplers, by the samplers' description.
@@ -240,6 +242,7 @@ pub fn build_compute(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::Pi
         return Err(format!("a compute pipeline from a {:?} stage", t.stage));
     }
     let push = PushProgram::compile(&[StageInterface { push_base: t.push_base, roots: &t.roots, user_words: &t.user_words, user_dwords: t.user_dwords }])?;
+    crate::gfx::extensions_enabled(&[t], crate::gfx::raster_decided())?;
 
         // SAFETY: object creation on a live device; the module is destroyed once the pipeline is made.
         unsafe {

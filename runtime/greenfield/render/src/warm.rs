@@ -134,6 +134,7 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
                 threads: [1, 1, 1],
                 wave: None,
                 inputs: Vec::new(),
+                needs: 0,
             });
         }
         let refs: Vec<&Translation> = stages.iter().collect();
