@@ -138,20 +138,17 @@ pub struct ImageStats {
     /// with memory of their own: render targets, depth, large textures. And the textures (not
     /// attachments) no view was ever made of: made, filled, and so far named by nothing.
     pub shared: (u64, u64),
-    /// Targets bound at the card bytes of their pool run (M20).
+    /// Targets bound in card memory keyed by their ordered list of physical pages (M20; the
+    /// image bytes, count and bytes alive), and the card allocations those stand in (alive:
+    /// count, bytes). The rest is in [`crate::cardpool::PoolStats`].
     pub pooled: (u64, u64),
-    /// Targets that could have been pooled and were not: their pages are no single increasing
-    /// run of pool pages (or not 64 KiB aligned), the image needs more than the run, or the run's
-    /// offset or memory type does not take it.
-    pub pool_not_run: u64,
-    /// Why, for the census (xr85: 766 not run, none pooled): [title range not 64 KiB aligned,
-    /// a page of a umem chunk (a title allocation's own memory, VRAM or host), a page of a section
-    /// of its own, a page the ledger does not know, pool pages in 2 to 8 runs, in more than 8].
-    pub pool_not_run_why: [u64; 6],
-    pub pool_too_big: u64,
-    pub pool_misfit: u64,
+    pub pool_held: (u64, u64),
+    pub pool: crate::cardpool::PoolStats,
+    /// Targets that could have been pooled and were not: [title range not 64 KiB aligned, a page
+    /// the ledger does not know].
+    pub pool_not_keyed: [u64; 2],
     /// Depth targets of 32-bit depth kept in memory of their own (pooled, they lose about 15%:
-    /// xr-target-probe 0b79de5), and of those, the ones whose pool run meets pooled card memory
+    /// xr-target-probe 0b79de5), and of those, the ones whose pages meet pooled card memory
     /// (they would have shared it): count, bytes.
     pub depth_dedicated: (u64, u64),
     pub depth_over_pool: (u64, u64),
@@ -199,8 +196,8 @@ enum Mem {
     Own(vk::DeviceMemory),
     /// None (a sparse image's levels are elsewhere), or given back early (`reuse_retiring`).
     None,
-    /// The card bytes of a pool run (cardpool.rs, M20): image id and the run's pool offset.
-    Pooled(u64, u64),
+    /// Card memory keyed by the image's ordered list of physical pages (cardpool.rs, M20).
+    Pooled(crate::cardpool::Holder),
 }
 
 impl Mem {
@@ -479,27 +476,11 @@ impl IdleCopies {
     }
 }
 
-/// Why the pages of an aligned target are not one increasing run of pool pages: the index in
-/// [`ImageStats::pool_not_run_why`] (1 chunk, 2 section, 3 unknown, 4 pool in 2-8 runs, 5 pool in
-/// more runs). The first page that is not a pool page decides; all pool pages: their runs.
-fn not_run_why(backings: &[Option<umem::ledger::Backing>]) -> usize {
-    use umem::ledger::Backing;
-    let mut runs = 0usize;
-    let mut next = None;
-    for b in backings {
-        match b {
-            Some(Backing::Pool(o)) => {
-                if next != Some(*o) {
-                    runs += 1;
-                }
-                next = Some(o + crate::cardpool::PAGE);
-            }
-            Some(Backing::Chunk(..)) => return 1,
-            Some(Backing::Section(..)) => return 2,
-            None => return 3,
-        }
-    }
-    if runs <= 8 { 4 } else { 5 }
+/// The ordered list of physical pages a title range shows at the owner's position (the ledger's
+/// backing of each 64 KiB): the key of a target's card memory (M20). `None` when a page is not
+/// one the ledger knows.
+fn page_list(address: u64, bytes: u64) -> Option<Vec<crate::cardpool::Page>> {
+    umem::derived::backings_at_position(&[(address, bytes.max(1))]).into_iter().map(|(_, b)| b).collect()
 }
 
 fn census(stats: &mut ImageStats, img: &Image, add: bool) {
@@ -646,96 +627,79 @@ impl Images {
         (std::mem::take(&mut self.named), std::mem::take(&mut self.named_errors))
     }
 
+    /// The other images over the same card allocation as image `id` (pooled targets over the same
+    /// ordered pages, M20): what `id` writes is theirs too.
+    pub fn sharing(&self, id: u64) -> Vec<u64> {
+        match self.by_id.get(&id).map(|i| i.mem) {
+            Some(Mem::Pooled(h)) => self.pool.co_holders(h).filter(|&o| o != id).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// A target's memory from the card pool (cardpool.rs, M20): `None` when it is not pooled
     /// (memory of its own follows), `Some(None)` when it is but there is no room now (put off),
     /// `Some(Some(..))` the memory to bind and the offset. Colour targets and 16-bit depth are
-    /// pooled; 32-bit depth keeps memory of its own (pooled it loses about 15% of its depth
-    /// speed, xr-target-probe 0b79de5: dedicated memory itself matters), counted.
+    /// pooled, keyed by the ordered list of the physical pages their title range shows; 32-bit
+    /// depth keeps memory of its own (pooled it loses about 15% of its depth speed,
+    /// xr-target-probe 0b79de5: dedicated memory itself matters), counted.
     #[allow(clippy::too_many_arguments)]
     fn pool_place(&mut self, g: &Gpu, id: u64, info: &TextureInfo, req: &vk::MemoryRequirements, ty: u32, format: vk::Format, depth: bool) -> Option<Option<(Mem, vk::DeviceMemory, u64)>> {
-        use crate::cardpool::{run_of, Placed, PAGE};
+        use crate::cardpool::{Placed, PAGE};
         let address = info.address.filter(|&a| a != 0)?;
         let title = info.tiled_bytes?;
-        let run = || {
-            let pages: Vec<Option<u64>> = umem::derived::backings_at_position(&[(address, title.max(1))])
-                .into_iter()
-                .map(|(_, b)| match b {
-                    Some(umem::ledger::Backing::Pool(o)) => Some(o),
-                    _ => None,
-                })
-                .collect();
-            (address % PAGE == 0).then(|| run_of(&pages)).flatten()
+        if address % PAGE != 0 {
+            self.stats.pool_not_keyed[0] += 1;
+            return None;
+        }
+        let Some(list) = page_list(address, title) else {
+            self.stats.pool_not_keyed[1] += 1;
+            return None;
         };
-        let pooled_kind = !depth || format == vk::Format::D16_UNORM;
-        if !pooled_kind {
+        if depth && format != vk::Format::D16_UNORM {
             self.stats.depth_dedicated = (self.stats.depth_dedicated.0 + 1, self.stats.depth_dedicated.1 + req.size);
-            if run().is_some_and(|(s, n)| self.pool.overlaps(s, n)) {
+            if self.pool.meets(&list) {
                 self.stats.depth_over_pool = (self.stats.depth_over_pool.0 + 1, self.stats.depth_over_pool.1 + req.size);
             }
             return None;
         }
-        let Some((start, bytes)) = run() else {
-            self.stats.pool_not_run += 1;
-            let why = if address % PAGE != 0 {
-                0
-            } else {
-                let backings: Vec<Option<umem::ledger::Backing>> =
-                    umem::derived::backings_at_position(&[(address, title.max(1))]).into_iter().map(|(_, b)| b).collect();
-                not_run_why(&backings)
-            };
-            self.stats.pool_not_run_why[why] += 1;
-            return None;
-        };
-        if req.size > bytes {
-            self.stats.pool_too_big += 1;
-            return None;
-        }
-        let align = req.alignment.max(1);
-        // Whether a holder still shows the pool bytes it bound (a remap since moved it): an
-        // ended holder's bytes are free to share (its last use comes first in submission order).
+        // Whether a holder still shows the pages it bound (a remap since moved it): an ended
+        // holder's memory is free to share (its last use comes first in submission order).
         let by_id = &self.by_id;
-        let still = |h: u64, s: u64, n: u64| {
+        let still = |h: u64, list: &[crate::cardpool::Page]| {
             let Some(a) = by_id.get(&h).and_then(|i| i.info.address) else { return true };
-            let pages: Vec<Option<u64>> = umem::derived::backings_at_position(&[(a, n)]).into_iter().map(|(_, b)| match b {
-                Some(umem::ledger::Backing::Pool(o)) => Some(o),
-                _ => None,
-            }).collect();
-            run_of(&pages) == Some((s, n))
+            page_list(a, list.len() as u64 * PAGE).is_some_and(|l| l == list)
         };
-        match self.pool.place(id, start, bytes, still) {
-            Placed::Shared { memory, offset } => {
-                let fits = self.pool_mem.get(&memory).is_some_and(|&(_, t)| t == ty && req.memory_type_bits & (1 << t) != 0);
-                if !fits || offset % align != 0 {
-                    self.pool.release(id, start);
-                    self.stats.pool_misfit += 1;
-                    return None;
-                }
+        let placed = self.pool.place(id, &list, req.size, req.memory_type_bits, still);
+        let got = match placed {
+            Placed::Shared { memory, holder } => {
                 // Over bytes another image binds: its first use after that image's work.
                 self.reused = true;
                 self.reuse_upto = Some(self.reuse_upto.unwrap_or(0).max(self.submitted));
-                Some(Some((Mem::Pooled(id, start), self.pool_mem[&memory].0, offset)))
+                Some((Mem::Pooled(holder), self.pool_mem[&memory].0, 0))
             }
-            Placed::New { start, bytes } => {
-                if !self.make_room(g, bytes, ty) || self.device_full > 0 {
+            Placed::New { size } => {
+                if !self.make_room(g, size, ty) || self.device_full > 0 {
                     return Some(None);
                 }
-                let ai = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
+                let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
                 match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
                     Ok(m) => {
                         use ash::vk::Handle;
-                        self.pool.made(id, start, bytes, m.as_raw());
+                        let holder = self.pool.made(id, &list, size, ty, m.as_raw());
                         self.pool_mem.insert(m.as_raw(), (m, ty));
-                        Some(Some((Mem::Pooled(id, start), m, 0)))
+                        Some((Mem::Pooled(holder), m, 0))
                     }
                     Err(_) => {
                         self.stats.device_refused += 1;
                         self.device_full = DEVICE_FULL_ROUNDS;
-                        Some(None)
+                        return Some(None);
                     }
                 }
             }
-            Placed::Apart => None,
-        }
+        };
+        self.stats.pool = self.pool.stats;
+        self.stats.pool_held = self.pool.held();
+        Some(got)
     }
 
     /// Whether the budget holds `bytes` more of memory type `ty` (no budget: yes).
@@ -1677,8 +1641,8 @@ impl Images {
                 stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
             }
             own_freed |= matches!(x.mem, Mem::Own(_));
-            if let Mem::Pooled(id, start) = x.mem {
-                if let Some(raw) = pool.release(id, start) {
+            if let Mem::Pooled(holder) = x.mem {
+                if let Some(raw) = pool.release(holder) {
                     if let Some((m, _)) = pool_mem.remove(&raw) {
                         umem::budget::free_memory(&g.dev, m);
                         own_freed = true;
@@ -1692,6 +1656,8 @@ impl Images {
             stats.blocks = blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
             stats.destroyed += 1;
         });
+        self.stats.pool = self.pool.stats;
+        self.stats.pool_held = self.pool.held();
         // Blocks left empty by ranges taken early, once the work that could read them is done.
         if self.reuse_upto.is_some_and(|v| done >= v) {
             self.reuse_upto = None;
@@ -1970,21 +1936,6 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
-    /// The census of targets not pooled (M20, xr85): the first page that is not a pool page says
-    /// why; all pool pages: in how many runs.
-    #[test]
-    fn a_target_not_pooled_is_counted_by_why() {
-        use umem::ledger::Backing;
-        const P: u64 = crate::cardpool::PAGE;
-        let pool = |o: u64| Some(Backing::Pool(o * P));
-        assert_eq!(super::not_run_why(&[pool(4), pool(5), Some(Backing::Chunk(1, 0))]), 1);
-        assert_eq!(super::not_run_why(&[Some(Backing::Section(3, 0))]), 2);
-        assert_eq!(super::not_run_why(&[pool(1), None]), 3);
-        assert_eq!(super::not_run_why(&[pool(1), pool(2), pool(9), pool(10), pool(4)]), 4, "three runs");
-        let scattered: Vec<_> = (0..9).map(|k| pool(3 * k)).collect();
-        assert_eq!(super::not_run_why(&scattered), 5, "nine runs");
-    }
-
     /// A mutable image lists the formats the API lets the title view it in, no other: the cast
     /// family (typed members of its typeless family, sRGB with its linear storage form).
     #[test]

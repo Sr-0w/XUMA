@@ -86,6 +86,9 @@ pub(super) struct BackStats {
     pub syncs_unknown_token: u64,
     /// `SYNC` requests of a CPU read on a page armed for reads (M18).
     pub syncs_reads: u64,
+    /// GPU-written textures no longer ahead because another image over the same card allocation
+    /// (pooled targets over the same pages, M20) was written: its bytes are theirs now.
+    pub superseded_by_sharer: u64,
 }
 
 /// The textures a list call may write, by what the call itself says (appended to `out`).
