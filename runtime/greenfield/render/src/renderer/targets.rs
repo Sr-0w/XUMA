@@ -29,7 +29,8 @@ impl Renderer {
         } else {
             vk::ImageAspectFlags::COLOR
         };
-        let view_format = if img_depth || d[0] == 0 { format } else { frame::vkformat::vk_format(d[0]).filter(|m| m.vk != 0).map_or(format, |m| vk::Format::from_raw(m.vk as i32)) };
+        // (An alpha-only image is its own format: the table gives its red stand-in.)
+        let view_format = if img_depth || d[0] == 0 || format == vk::Format::A8_UNORM_KHR { format } else { frame::vkformat::vk_format(d[0]).filter(|m| m.vk != 0).map_or(format, |m| vk::Format::from_raw(m.vk as i32)) };
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: first, layer_count: count.max(1) };
         let ty = if count > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if img_depth { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT });
