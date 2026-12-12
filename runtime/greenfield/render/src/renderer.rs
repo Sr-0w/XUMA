@@ -121,6 +121,10 @@ pub struct Counts {
     pub textures_aliased: u64,
     /// Title memory ranges the renderer's copies wrote, told to the derived registry.
     pub gpu_writes: u64,
+    /// The title's own GPU stores into title memory (C9.5, stores.rs): ranges told, and what could
+    /// not be turned into bytes.
+    pub title_stores: u64,
+    pub stores: crate::stores::StoreCounts,
     pub buffers_over_textures: u64,
     pub pipeline_wait_us: u64,
 }
@@ -829,6 +833,7 @@ impl Renderer {
                     threads: [1, 1, 1],
                     wave: None,
                     inputs: Vec::new(),
+                    stores: crate::stores::StoreSet::none(),
                 }),
                 // Without it the rectangle would be half a rectangle: not drawn, and named.
                 _ => {
@@ -1111,6 +1116,7 @@ impl Renderer {
                 umem::derived::wrote_all_at(&b.gpu_writes, self.position, umem::derived::Writer::Gpu);
                 self.counts.gpu_writes += b.gpu_writes.len() as u64;
             }
+            self.title_stores_told(b.title_stores, &b.store_records, &b.store_counts);
             if b.cb != vk::CommandBuffer::null() {
                 cbs.push(b.cb);
             }

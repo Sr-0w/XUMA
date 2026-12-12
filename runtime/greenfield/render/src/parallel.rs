@@ -69,6 +69,10 @@ pub struct Built {
     pub indirect_error: Option<String>,
     /// Title memory the list's copies write.
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The title's own stores into title memory (stores.rs).
+    pub title_stores: Vec<(u64, u64)>,
+    pub store_records: Vec<[u32; 3]>,
+    pub store_counts: crate::stores::StoreCounts,
     /// The list's image writes (alias census).
     pub writes: crate::coherence::Writes,
     /// The probe frame's squares (probe.rs).
@@ -189,6 +193,9 @@ impl Job for ListJob {
         let stamps = std::mem::take(&mut w.builder.stamps);
         let indirect_error = w.builder.indirect_error.take();
         let gpu_writes = std::mem::take(&mut w.builder.gpu_writes);
+        let title_stores = std::mem::take(&mut w.builder.title_stores);
+        let store_records = std::mem::take(&mut w.builder.store_records);
+        let store_counts = w.builder.store_counts;
         let writes = std::mem::take(&mut w.builder.writes);
         let probe_sites = std::mem::take(&mut w.builder.probe_sites);
         let tape = w.builder.finish();
@@ -216,6 +223,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, writes, probe_sites }
+        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, title_stores, store_records, store_counts, writes, probe_sites }
     }
 }
