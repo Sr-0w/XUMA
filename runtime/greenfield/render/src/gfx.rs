@@ -26,8 +26,11 @@ pub fn blend_factor(f: u32) -> vk::BlendFactor {
         9 => B::DST_COLOR,
         10 => B::ONE_MINUS_DST_COLOR,
         11 => B::SRC_ALPHA_SATURATE,
-        14 | 20 => B::CONSTANT_COLOR,
-        15 | 21 => B::ONE_MINUS_CONSTANT_COLOR,
+        14 => B::CONSTANT_COLOR,
+        15 => B::ONE_MINUS_CONSTANT_COLOR,
+        // The blend factor's alpha, for colour and alpha alike (the API's ALPHA_FACTOR).
+        20 => B::CONSTANT_ALPHA,
+        21 => B::ONE_MINUS_CONSTANT_ALPHA,
         16 => B::SRC1_COLOR,
         17 => B::ONE_MINUS_SRC1_COLOR,
         18 => B::SRC1_ALPHA,
@@ -46,8 +49,8 @@ fn alpha_factor(f: u32) -> vk::BlendFactor {
         B::ONE_MINUS_DST_COLOR => B::ONE_MINUS_DST_ALPHA,
         B::SRC1_COLOR => B::SRC1_ALPHA,
         B::ONE_MINUS_SRC1_COLOR => B::ONE_MINUS_SRC1_ALPHA,
-        B::CONSTANT_COLOR if f == 20 => B::CONSTANT_ALPHA,
-        B::ONE_MINUS_CONSTANT_COLOR if f == 21 => B::ONE_MINUS_CONSTANT_ALPHA,
+        B::CONSTANT_COLOR => B::CONSTANT_ALPHA,
+        B::ONE_MINUS_CONSTANT_COLOR => B::ONE_MINUS_CONSTANT_ALPHA,
         x => x,
     }
 }
@@ -394,6 +397,11 @@ mod tests {
         assert_eq!(blend_factor(5), vk::BlendFactor::SRC_ALPHA);
         assert_eq!(alpha_factor(3), vk::BlendFactor::SRC_ALPHA, "a colour factor in the alpha slot reads alpha");
         assert_eq!(alpha_factor(20), vk::BlendFactor::CONSTANT_ALPHA);
+        // ALPHA_FACTOR in the colour slot multiplies by the blend factor's alpha, not its colour.
+        assert_eq!(blend_factor(20), vk::BlendFactor::CONSTANT_ALPHA);
+        assert_eq!(blend_factor(21), vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA);
+        assert_eq!(blend_factor(14), vk::BlendFactor::CONSTANT_COLOR);
+        assert_eq!(alpha_factor(14), vk::BlendFactor::CONSTANT_ALPHA);
         assert_eq!(blend_op(5), vk::BlendOp::MAX);
     }
 
