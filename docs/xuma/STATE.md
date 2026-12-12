@@ -1,5 +1,27 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 morning: the black loading images: the host ran an old translator
+
+* **Root cause, found by the differential probe.** On the loading screen both renderers run the
+  same draws. xuma-render's illustration draws (pixel shader `82ba5eae`) read six BC7 placed
+  textures that exist, are in the placed table and whose title memory holds data, and still
+  write zero. Their SPIR-V has no placed-table lookup: the renderer's translation store was last
+  written on 2026-12-10. `translate-dir`, which makes the host's DXIL, is a separate cargo
+  workspace that `cargo build -p boxon` does not build; the installed one was of 2026-12-11
+  02:58. Translator versions 12 to 14 (placed views, the conformance fixes) had never reached
+  the GPU. **Every picture, VRAM and performance judgement of xr30-xr63 was made with stale
+  shaders.**
+* **Fix.** `runtime/scripts/xuma/tools.sh` builds and installs the tool before each run; the
+  precompile compares the tool's source hash with the runtime's and stops the run when they
+  differ.
+* **VRAM.** The driver (Windows, AMD) reports a constant budget and a usage of 0; the OS counters
+  show 1.4 GB held by other processes. The budget now takes a device refusal as the heap's limit
+  for 10 s. With it and object textures made when first named, xr63 had no refusal and no image
+  missing (xr61: 29,242 refusals).
+* **Open.** Device lost at 131 s (xr61) and 184 s (xr63), both in the 3D; the second with no probe
+  running. To be judged again with current shaders (one conformance fix is for a device loss).
+* The PC restarted at 02:59 for a Windows update (no fault).
+
 ## 2026-12-12 night: integration of the three agents, differential probe built
 
 * **Integrated in main.**

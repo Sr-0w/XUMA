@@ -151,9 +151,11 @@ correctly) until parity is validated, then it is deleted with its specific depen
 * Build the runtime: `cd runtime && GLSLC=<glslc.exe> cargo build --release -p boxon`
   (`runtime/target/release/boxon.exe`). vkback, umem, vkshader tests and tools:
   `cd runtime/greenfield && GLSLC=<glslc.exe> cargo test --release -p vkback --target-dir ../target-gf`.
-  The translator `translate-dir` (`runtime/greenfield/vkback/translate`) is installed with
-  `dxil-probe` and `vk-store` in `%USERPROFILE%\.local\share\boxon\vkback\` (keep a dated backup
-  when reinstalling). dxil-spirv: `runtime/third_party/dxil-spirv/`.
+  The translator `translate-dir` (`runtime/greenfield/vkback/translate`) is its own cargo
+  workspace: **after any change to vkshader, run `runtime/scripts/xuma/tools.sh`** (builds and
+  installs it with `rect-gs` in `%USERPROFILE%\.local\share\boxon\vkback\`, dated backup kept).
+  The host's shaders come from it; the precompile refuses one built from another source.
+  `dxil-probe` is installed there too. dxil-spirv: `runtime/third_party/dxil-spirv/`.
 * Defaults are the baseline (2026-12-08):
   * hardware RT on with every traversal loop lifted;
   * the title's BVH builder off;

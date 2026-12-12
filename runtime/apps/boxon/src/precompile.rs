@@ -72,6 +72,23 @@ fn tool(name: &str) -> Result<PathBuf> {
     dirs.iter().map(|d| d.join(&bin)).find(|p| p.is_file()).with_context(|| format!("precompile: {bin} not found (looked in {dirs:?}); the run stops rather than compile shaders in game"))
 }
 
+/// The characters of `translation_fingerprint()` that name the translator's source (the hash
+/// vkshader's build.rs makes of it); the rest are settings, which the tool sets itself.
+const SOURCE_HASH: usize = 32;
+
+/// `translate-dir` (its own cargo workspace) must be built from the translator this executable
+/// has: the renderer's shaders come from it. A stale one kept serving old translations with
+/// nothing said (2026-12-11: every view of placed memory read null for a day). Fails the run.
+fn same_translator(translate_dir: &Path) -> Result<()> {
+    let out = std::process::Command::new(translate_dir).arg("--fingerprint").output().with_context(|| format!("running {}", translate_dir.display()))?;
+    let theirs = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let ours: String = xuma_vkshader::emit::translation_fingerprint().iter().take(SOURCE_HASH).map(|b| format!("{b:02x}")).collect();
+    if !theirs.starts_with(&ours) {
+        bail!("precompile: {} was built from another translator source than this runtime's: its shaders would be stale. Run runtime/scripts/xuma/tools.sh", translate_dir.display());
+    }
+    Ok(())
+}
+
 /// The run renders with the new core (`XUMA_RENDER=1`): its pipelines are warmed instead of
 /// vkback's (whose layouts it does not use).
 fn xuma_render() -> bool {
@@ -195,6 +212,7 @@ fn steps(title_dir: &Path) -> Result<()> {
     let me = std::env::current_exe()?;
     let translate_dir = tool("translate-dir")?;
     let probe = tool("dxil-probe")?;
+    same_translator(&translate_dir)?;
     let export = store.join("rpf-containers");
 
     // 1. The game's shaders into the store, once per archive.
