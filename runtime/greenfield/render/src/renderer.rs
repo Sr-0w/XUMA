@@ -568,7 +568,7 @@ impl Renderer {
                 (true, false) => vk::ImageAspectFlags::DEPTH,
                 _ => vk::ImageAspectFlags::COLOR,
             };
-            self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format });
+            self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format, samples: i.samples.as_raw() });
             // Written by the GPU: what views placed at its address show (alias.rs).
             self.written_made(id, &d, address);
             if let Some(range) = from_title {

@@ -68,6 +68,8 @@ pub struct ImageRef {
     pub aspect: vk::ImageAspectFlags,
     /// The title's DXGI format (element size and block for footprints).
     pub format: u32,
+    /// Samples per texel.
+    pub samples: u32,
 }
 
 impl ImageRef {
@@ -452,6 +454,10 @@ impl ListBuilder {
             Call::CopyResource { dst, src } => {
                 self.end_pass();
                 self.copy_resource(*dst, *src, cat)
+            }
+            Call::Resolve { dst, dst_sub, src, src_sub, .. } => {
+                self.end_pass();
+                self.resolve(*dst, *dst_sub, *src, *src_sub, cat)
             }
             Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
                 if self.ready_to_draw(cat, true, false) {
@@ -914,6 +920,37 @@ impl ListBuilder {
             }
             _ => self.stats.other_pending += 1,
         }
+    }
+
+    /// `ResolveSubresource`: subresource `src_sub` of a multisampled image resolved into
+    /// subresource `dst_sub` of a single-sampled one (the device's resolve: the average for
+    /// normalised and float formats, one sample for integer ones). A source with one sample is
+    /// copied (the API's rule). A depth or stencil resolve is not a device resolve: counted.
+    fn resolve(&mut self, dst: u64, dst_sub: u32, src: u64, src_sub: u32, cat: &dyn Catalog) {
+        let (Some(di), Some(si)) = (cat.image(dst), cat.image(src)) else {
+            self.stats.unknown_buffer += 1;
+            return;
+        };
+        let (dm, dl, da) = di.subresource(dst_sub);
+        let (sm, sl, sa) = si.subresource(src_sub);
+        if sa != vk::ImageAspectFlags::COLOR || da != vk::ImageAspectFlags::COLOR || di.samples > 1 {
+            self.stats.other_pending += 1;
+            self.stats.other_entries |= 1 << (vicrec::Entry::Resolve as u32);
+            return;
+        }
+        let r = vk::ImageCopy {
+            src_subresource: vk::ImageSubresourceLayers { aspect_mask: sa, mip_level: sm, base_array_layer: sl, layer_count: 1 },
+            src_offset: vk::Offset3D::default(),
+            dst_subresource: vk::ImageSubresourceLayers { aspect_mask: da, mip_level: dm, base_array_layer: dl, layer_count: 1 },
+            dst_offset: vk::Offset3D::default(),
+            extent: si.level(sm),
+        };
+        if si.samples > 1 {
+            self.tape.resolve_image(si.image, di.image, &[r]);
+        } else {
+            self.tape.copy_image(si.image, di.image, &[r]);
+        }
+        self.stats.copies += 1;
     }
 
     /// A whole resource copied: buffer to buffer, or every subresource of an image.
@@ -1638,6 +1675,58 @@ mod tests {
         b.call(&Call::ResolveQueries { heap: 1, kind: 2, first: 0, count: 2, buffer: 9, offset: 128 }, &c, None);
         assert_eq!(b.stats.queries_not_measured, 4, "occlusion results; timestamps are the clock");
         assert_eq!(b.gpu_writes, [(0x10_0000 + 64, 32), (0x10_0000 + 128, 16)]);
+    }
+
+    /// A catalog of two images: 5 multisampled, 6 single-sampled.
+    struct ImageCat(Cat);
+    impl Catalog for ImageCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            self.0.pipeline(id)
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            self.0.buffer(id)
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, r: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            self.0.target(r, d, depth)
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            let samples = match id {
+                5 => 4,
+                6 | 7 => 1,
+                _ => return None,
+            };
+            Some(ImageRef { image: vk::Image::from_raw(id), extent: vk::Extent3D { width: 640, height: 360, depth: 1 }, mips: 1, layers: 2, aspect: vk::ImageAspectFlags::COLOR, format: 28, samples })
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            self.0.signature(id)
+        }
+    }
+
+    /// A resolve of a multisampled subresource is the device's resolve; of a single-sampled
+    /// source, a copy; an unknown image is counted.
+    #[test]
+    fn a_resolve_is_recorded() {
+        let c = ImageCat(cat());
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Resolve { dst: 6, dst_sub: 1, src: 5, src_sub: 0, format: 28 }, &c, None);
+        b.call(&Call::Resolve { dst: 6, dst_sub: 0, src: 7, src_sub: 0, format: 28 }, &c, None);
+        b.call(&Call::Resolve { dst: 6, dst_sub: 0, src: 99, src_sub: 0, format: 28 }, &c, None);
+        assert_eq!((b.stats.copies, b.stats.unknown_buffer, b.stats.other_pending), (2, 1, 0));
+        let t = b.finish();
+        let kinds: Vec<u8> = t.ops.iter().filter_map(|o| match o { Op::ResolveImage { .. } => Some(b'R'), Op::CopyImage { .. } => Some(b'C'), _ => None }).collect();
+        assert_eq!(kinds, b"RC");
+        assert_eq!(t.image_copies[0].dst_subresource.base_array_layer, 1);
+        assert_eq!(t.image_copies[0].extent, vk::Extent3D { width: 640, height: 360, depth: 1 });
     }
 
     #[test]

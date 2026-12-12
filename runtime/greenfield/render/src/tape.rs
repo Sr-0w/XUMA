@@ -115,6 +115,9 @@ pub enum Op {
     CopyFromImage { src: vk::Image, dst: vk::Buffer, regions: Span },
     /// Image to image regions (a span of `image_copies`), both in `GENERAL`.
     CopyImage { src: vk::Image, dst: vk::Image, regions: Span },
+    /// A multisampled image resolved into a single-sampled one (regions: a span of
+    /// `image_copies`, read as resolve regions), both in `GENERAL`.
+    ResolveImage { src: vk::Image, dst: vk::Image, regions: Span },
     Fill { buffer: vk::Buffer, offset: u64, size: u64, value: u32 },
     /// Bytes (a span of `bytes`) the GPU writes into a buffer at its place (query results).
     UpdateBytes { buffer: vk::Buffer, offset: u64, bytes: Span },
@@ -255,6 +258,12 @@ impl Tape {
     }
 
     #[inline]
+    pub fn resolve_image(&mut self, src: vk::Image, dst: vk::Image, regions: &[vk::ImageCopy]) {
+        let regions = push_span(&mut self.image_copies, regions);
+        self.ops.push(Op::ResolveImage { src, dst, regions });
+    }
+
+    #[inline]
     pub fn vertex_buffers(&mut self, first: u32, buffers: &[(vk::Buffer, u64, u64, u64)]) {
         let buffers = push_span(&mut self.vertex_buffers, buffers);
         self.ops.push(Op::VertexBuffers { first, buffers });
@@ -392,6 +401,12 @@ impl Tape {
                     Op::CopyToImage { src, dst, regions } => dev.cmd_copy_buffer_to_image(cb, src, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_regions, regions)),
                     Op::CopyFromImage { src, dst, regions } => dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, dst, Span::of(&self.image_regions, regions)),
                     Op::CopyImage { src, dst, regions } => dev.cmd_copy_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, Span::of(&self.image_copies, regions)),
+                    Op::ResolveImage { src, dst, regions } => {
+                        for r in Span::of(&self.image_copies, regions) {
+                            let region = vk::ImageResolve { src_subresource: r.src_subresource, src_offset: r.src_offset, dst_subresource: r.dst_subresource, dst_offset: r.dst_offset, extent: r.extent };
+                            dev.cmd_resolve_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[region]);
+                        }
+                    }
                     Op::IndirectPass { at, pipeline, layout } => self.generated[at as usize].record_pass(dev, cb, pipeline, layout),
                     // A tape with generated commands is only made by a builder that has them
                     // (`ListBuilder::dgc`), and recorded by the same worker.
