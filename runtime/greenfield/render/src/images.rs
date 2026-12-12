@@ -122,9 +122,15 @@ pub struct ImageStats {
     pub create_us: u64,
     pub memory_us: u64,
     pub bind_us: u64,
-    /// Shared blocks alive, and the bytes their images hold (the rest is free or fragmented).
+    /// Shared blocks alive, and the bytes their images hold (the rest is free or fragmented):
+    /// every range taken, sparse levels and mip tails too (before: only dense images were
+    /// added, and a streamed texture's tail was taken off at its end, so the gauge ran low and
+    /// the room it says the blocks have high). The blocks by the share of them taken [under
+    /// 1/4, to 1/2, to 3/4, more], and their largest free ranges together (M19).
     pub blocks: u64,
     pub block_bytes_used: u64,
+    pub block_fill: [u64; 4],
+    pub block_largest_free: u64,
     /// At the card's limit (an allocation the budget does not hold; never a wait, never past
     /// it): block ranges of ended images taken before the GPU passed them (count, bytes; the
     /// first use of what is made there is ordered after the submitted work), and images put off
@@ -144,9 +150,10 @@ pub struct ImageStats {
     pub pooled: (u64, u64),
     pub pool_held: (u64, u64),
     pub pool: crate::cardpool::PoolStats,
-    /// Targets that could have been pooled and were not: [title range not 64 KiB aligned, a page
-    /// the ledger does not know].
-    pub pool_not_keyed: [u64; 2],
+    /// Targets that could have been pooled and were not (count, image bytes): [title range not
+    /// 64 KiB aligned, a page the ledger does not know at its creation (xr90: 278 of 852 targets;
+    /// pages the title maps after it made the target)].
+    pub pool_not_keyed: [(u64, u64); 2],
     /// Depth targets of 32-bit depth kept in memory of their own (pooled, they lose about 15%:
     /// xr-target-probe 0b79de5), and of those, the ones whose pages meet pooled card memory
     /// (they would have shared it): count, bytes.
@@ -234,6 +241,10 @@ const BLOCK: u64 = 256 << 20;
 #[derive(Default)]
 struct Blocks {
     blocks: Vec<Option<(vk::DeviceMemory, u32, crate::rt::FreeList)>>,
+    /// Bytes taken in each block, and in all: every range taken (images, sparse levels and mip
+    /// tails) counted here, where it is taken and given back.
+    used_in: Vec<u64>,
+    used: u64,
 }
 
 impl Blocks {
@@ -245,6 +256,8 @@ impl Blocks {
             if let Some((mem, t, list)) = slot {
                 if *t == ty {
                     if let Some(at) = list.alloc_aligned(take, align) {
+                        self.used_in[b] += take;
+                        self.used += take;
                         return Some((b, *mem, at, (at, take)));
                     }
                 }
@@ -267,10 +280,13 @@ impl Blocks {
             Some(b) => b,
             None => {
                 self.blocks.push(None);
+                self.used_in.push(0);
                 self.blocks.len() - 1
             }
         };
         self.blocks[b] = Some((mem, ty, list));
+        self.used_in[b] = take;
+        self.used += take;
         Ok((b, mem, at, (at, take)))
     }
 
@@ -283,6 +299,8 @@ impl Blocks {
             umem::loud::invariant("xuma-render: an image's memory range given back twice or out of its block", || format!("block {b}, at {at:#x}, {take:#x} bytes"));
             return false;
         }
+        self.used_in[b] -= take;
+        self.used -= take;
         true
     }
 
@@ -307,11 +325,28 @@ impl Blocks {
             umem::loud::invariant("xuma-render: an image's memory range given back twice or out of its block", || format!("block {b}, at {at:#x}, {take:#x} bytes"));
             return;
         }
+        self.used_in[b] -= take;
+        self.used -= take;
         let (mem, ty) = (*mem, *ty);
         if list.is_empty() && self.blocks.iter().filter(|s| s.as_ref().is_some_and(|x| x.1 == ty)).count() > 1 {
             self.blocks[b] = None;
             umem::budget::free_memory(&g.dev, mem);
         }
+    }
+}
+
+impl Blocks {
+    /// The census of the blocks: (blocks alive, bytes taken, blocks by the share of them taken
+    /// [under 1/4, 1/4 to 1/2, 1/2 to 3/4, more], bytes of their largest free ranges together).
+    fn census(&self) -> (u64, u64, [u64; 4], u64) {
+        let (mut n, mut fill, mut largest) = (0, [0u64; 4], 0);
+        for (b, slot) in self.blocks.iter().enumerate() {
+            let Some((_, _, list)) = slot else { continue };
+            n += 1;
+            fill[((self.used_in[b] * 4 / BLOCK) as usize).min(3)] += 1;
+            largest += list.largest();
+        }
+        (n, self.used, fill, largest)
     }
 }
 
@@ -483,6 +518,10 @@ fn page_list(address: u64, bytes: u64) -> Option<Vec<crate::cardpool::Page>> {
     umem::derived::backings_at_position(&[(address, bytes.max(1))]).into_iter().map(|(_, b)| b).collect()
 }
 
+fn block_census(stats: &mut ImageStats, blocks: &Blocks) {
+    (stats.blocks, stats.block_bytes_used, stats.block_fill, stats.block_largest_free) = blocks.census();
+}
+
 fn census(stats: &mut ImageStats, img: &Image, add: bool) {
     let class = match (&img.mem, img.depth, img.target) {
         (Mem::Block(..) | Mem::None, _, _) => &mut stats.shared,
@@ -648,11 +687,13 @@ impl Images {
         let address = info.address.filter(|&a| a != 0)?;
         let title = info.tiled_bytes?;
         if address % PAGE != 0 {
-            self.stats.pool_not_keyed[0] += 1;
+            let n = &mut self.stats.pool_not_keyed[0];
+            *n = (n.0 + 1, n.1 + req.size);
             return None;
         }
         let Some(list) = page_list(address, title) else {
-            self.stats.pool_not_keyed[1] += 1;
+            let n = &mut self.stats.pool_not_keyed[1];
+            *n = (n.0 + 1, n.1 + req.size);
             return None;
         };
         if depth && format != vk::Format::D16_UNORM {
@@ -731,13 +772,12 @@ impl Images {
     /// ended image reads what replaced it, as console memory the title let go. True when some
     /// came back.
     fn reuse_retiring(&mut self, ty: u32) -> bool {
-        let (blocks, stats) = (&mut self.blocks, &mut self.stats);
+        let blocks = &mut self.blocks;
         let mut back = 0;
         self.retiring.each_upto(self.submitted, |x| {
             for m in std::iter::once(&mut x.mem).chain(x.more.iter_mut()) {
                 if let Mem::Block(b, at, take) = *m {
                     if blocks.blocks.get(b).and_then(Option::as_ref).is_some_and(|k| k.1 == ty) && blocks.give_back(b, at, take) {
-                        stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
                         back += take;
                         *m = Mem::None;
                     }
@@ -943,8 +983,7 @@ impl Images {
                 }
                 match got {
                     Some((b, memory, offset, (at, take))) => {
-                        self.stats.block_bytes_used += take;
-                        self.stats.blocks = self.blocks.blocks.iter().filter(|x| x.is_some()).count() as u64;
+                        block_census(&mut self.stats, &self.blocks);
                         (Mem::Block(b, at, take), memory, offset)
                     }
                     None => {
@@ -1637,9 +1676,6 @@ impl Images {
                     stats.twins = (stats.twins.0.saturating_sub(1), stats.twins.1.saturating_sub(t.bytes));
                 }
             }
-            if let Mem::Block(_, _, take) = x.mem {
-                stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
-            }
             own_freed |= matches!(x.mem, Mem::Own(_));
             if let Mem::Pooled(holder) = x.mem {
                 if let Some(raw) = pool.release(holder) {
@@ -1653,16 +1689,16 @@ impl Images {
             for m in x.more {
                 m.release(g, blocks);
             }
-            stats.blocks = blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
             stats.destroyed += 1;
         });
         self.stats.pool = self.pool.stats;
         self.stats.pool_held = self.pool.held();
+        block_census(&mut self.stats, &self.blocks);
         // Blocks left empty by ranges taken early, once the work that could read them is done.
         if self.reuse_upto.is_some_and(|v| done >= v) {
             self.reuse_upto = None;
             self.blocks.sweep(g);
-            self.stats.blocks = self.blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
+            block_census(&mut self.stats, &self.blocks);
         }
         if freed_any {
             self.room_epoch += 1;
@@ -1936,6 +1972,25 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// Every range taken from a block is counted where it is taken and given back, whoever
+    /// takes it (a dense image, a sparse level, a mip tail: M19, the gauge ran low before), and
+    /// the census says how full each block is.
+    #[test]
+    fn the_blocks_count_every_range_taken() {
+        let mut b = super::Blocks::default();
+        b.blocks.push(Some((ash::vk::DeviceMemory::null(), 0, crate::rt::FreeList::new(super::BLOCK))));
+        b.used_in.push(0);
+        let (_, _, _, x) = b.alloc_in(0, 100 << 20, 4096).expect("room");
+        let (_, _, _, y) = b.alloc_in(0, 8 << 20, 65536).expect("room");
+        assert!(b.alloc_in(1, 4096, 1).is_none(), "another memory type");
+        assert_eq!(b.census(), (1, 108 << 20, [0, 1, 0, 0], super::BLOCK - (108 << 20)));
+        assert!(b.give_back(0, x.0, x.1));
+        assert!(!umem::loud::with_strict_hook(|_| {}, || b.give_back(0, x.0, x.1)), "twice: refused, not counted");
+        assert_eq!(b.census().1, 8 << 20);
+        assert!(b.give_back(0, y.0, y.1));
+        assert_eq!(b.census(), (1, 0, [1, 0, 0, 0], super::BLOCK));
+    }
+
     /// A mutable image lists the formats the API lets the title view it in, no other: the cast
     /// family (typed members of its typeless family, sRGB with its linear storage form).
     #[test]
