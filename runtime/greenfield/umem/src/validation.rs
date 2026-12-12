@@ -198,15 +198,26 @@ pub(crate) fn messenger_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> 
         .pfn_user_callback(Some(callback))
 }
 
-/// The messenger for the whole run (kept: it lives as long as the instance).
+/// The messengers made by [`attach`], by instance handle: each destroyed by [`detach`] before its
+/// instance (VUID-vkDestroyInstance-instance-00629).
+#[allow(clippy::type_complexity)]
+static MESSENGERS: std::sync::Mutex<Vec<(u64, ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>> = std::sync::Mutex::new(Vec::new());
+
+/// The messenger for the whole run: it lives as long as the instance.
 pub(crate) fn attach(entry: &ash::Entry, instance: &ash::Instance) {
     let du = ash::ext::debug_utils::Instance::new(entry, instance);
     // SAFETY: a live instance with the extension; the info is static data.
     match unsafe { du.create_debug_utils_messenger(&messenger_info(), None) } {
-        // (Never destroyed: it lives as long as the instance.)
-        Ok(_) => {}
+        Ok(m) => MESSENGERS.lock().unwrap_or_else(|e| e.into_inner()).push((vk::Handle::as_raw(instance.handle()), du, m)),
         Err(e) => eprintln!("vk validation: no messenger: {e}"),
     }
+}
+
+/// Destroys the messenger of `instance`, before the instance.
+pub(crate) fn detach(instance: &ash::Instance) {
+    let raw = vk::Handle::as_raw(instance.handle());
+    // SAFETY: messengers of this live instance, destroyed once.
+    MESSENGERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(i, du, m)| if *i == raw { unsafe { du.destroy_debug_utils_messenger(*m, None) }; false } else { true });
 }
 
 #[cfg(test)]

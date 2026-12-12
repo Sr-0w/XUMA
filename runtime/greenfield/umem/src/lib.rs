@@ -1421,6 +1421,7 @@ impl Drop for Memory {
             budget::unregister_device(self.device.handle());
             self.device.destroy_device(None);
             bindlog::detach(&self.instance);
+            crate::validation::detach(&self.instance);
             self.instance.destroy_instance(None);
         }
     }
