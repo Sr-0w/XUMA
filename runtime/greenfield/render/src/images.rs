@@ -88,7 +88,8 @@ pub struct Image {
 /// copies go through, and what the lists are given (`take_twins`).
 struct TwinOwned {
     planes: Vec<(vk::Image, vk::DeviceMemory)>,
-    buffer: crate::gpu::Buffer,
+    /// None when the device copies depth and colour directly (VK_KHR_maintenance8).
+    buffer: Option<crate::gpu::Buffer>,
     bytes: u64,
     public: crate::twin::Twin,
 }
@@ -902,15 +903,21 @@ impl Images {
             at = end;
             public.push(crate::twin::TwinPlane { image, format, aspect, regions });
         }
-        let buffer = match g.buffer(umem::budget::Account::TextureCopy, at.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Device) {
-            Ok(b) => b,
-            Err(e) => {
-                undo(g, &planes);
-                return Err(format!("twin buffer: {e}"));
+        // The copies go through a buffer only where the device cannot copy depth and colour into
+        // each other (VK_KHR_maintenance8).
+        let buffer = if umem::has_maintenance8() {
+            None
+        } else {
+            match g.buffer(umem::budget::Account::TextureCopy, at.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Device) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    undo(g, &planes);
+                    return Err(format!("twin buffer: {e}"));
+                }
             }
         };
-        bytes += buffer.size;
-        let public = crate::twin::Twin { depth: depth_image, buffer: buffer.buf, mips, layers, planes: public };
+        bytes += buffer.as_ref().map_or(0, |b| b.size);
+        let public = crate::twin::Twin { depth: depth_image, buffer: buffer.as_ref().map_or(vk::Buffer::null(), |b| b.buf), mips, layers, planes: public };
         self.fresh_twins.extend(planes.iter().map(|p| p.0));
         self.made_twins.push(id);
         self.stats.twins = (self.stats.twins.0 + 1, self.stats.twins.1 + bytes);
@@ -1051,7 +1058,9 @@ impl Images {
                         g.dev.destroy_image(image, None);
                         umem::budget::free_memory(&g.dev, mem);
                     }
-                    g.destroy(t.buffer);
+                    if let Some(b) = t.buffer {
+                        g.destroy(b);
+                    }
                     stats.twins = (stats.twins.0.saturating_sub(1), stats.twins.1.saturating_sub(t.bytes));
                 }
             }

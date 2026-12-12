@@ -219,6 +219,16 @@ impl Memory {
                     dgc_f.p_next = g2.p_next;
                     g2.p_next = (&mut dgc_f as *mut crate::vkext_dgc::PhysicalDeviceDeviceGeneratedCommandsFeaturesEXT).cast();
                 }
+                // Copies between a depth or stencil aspect and a colour image of the same texel size
+                // (VK_KHR_maintenance8): the colour twins of depth planes (xuma-render twin.rs) are
+                // copied into each other directly. Bindings generated from the registry (`vkext_m8`).
+                let mut m8_f = crate::vkext_m8::PhysicalDeviceMaintenance8FeaturesKHR::default();
+                let m8 = has(crate::vkext_m8::NAME);
+                if m8 {
+                    exts.push(crate::vkext_m8::NAME.as_ptr());
+                    m8_f.p_next = g2.p_next;
+                    g2.p_next = (&mut m8_f as *mut crate::vkext_m8::PhysicalDeviceMaintenance8FeaturesKHR).cast();
+                }
                 // GPU breadcrumbs (`VKB_BREADCRUMB=1`, diagnostics; vkback crumbs.rs): markers written
                 // at the start and end of each draw/dispatch name the ops in flight at a device loss.
                 if breadcrumbs_requested() && has(ash::amd::buffer_marker::NAME) {
@@ -229,6 +239,7 @@ impl Memory {
                 instance.get_physical_device_features2(pdev, &mut g2);
                 crate::features::drop_unmet((&mut g2 as *mut vk::PhysicalDeviceFeatures2<'_>).cast());
                 DEVICE_GENERATED_COMMANDS.store(dgc && dgc_f.device_generated_commands == vk::TRUE, std::sync::atomic::Ordering::Relaxed);
+                MAINTENANCE8.store(m8 && m8_f.maintenance8 == vk::TRUE, std::sync::atomic::Ordering::Relaxed);
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }

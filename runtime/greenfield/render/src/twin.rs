@@ -60,6 +60,8 @@ pub struct TwinPlane {
 #[derive(Clone, Debug)]
 pub struct Twin {
     pub depth: vk::Image,
+    /// The buffer the copies go through; null when the device copies depth and colour into each
+    /// other directly (VK_KHR_maintenance8: no buffer, half the traffic).
     pub buffer: vk::Buffer,
     pub mips: u32,
     pub layers: u32,
@@ -192,6 +194,22 @@ fn copy(tape: &mut Tape, t: &Twin, dir: Dir, subs: Subs, src: S, dst: S, dst_acc
     }
     if !t.planes.iter().enumerate().any(|(k, p)| sel(p, k as u32, mips, subs).next().is_some()) {
         return 0;
+    }
+    if t.buffer == vk::Buffer::null() {
+        tape.barrier(&[MemBarrier { src_stage: src, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE }], &[]);
+        for (k, p) in t.planes.iter().enumerate() {
+            for (_, &(depth_side, twin_side)) in sel(p, k as u32, mips, subs) {
+                let (from, to) = match dir {
+                    Dir::ToTwin => ((t.depth, depth_side), (p.image, twin_side)),
+                    Dir::ToDepth => ((p.image, twin_side), (t.depth, depth_side)),
+                };
+                let c = vk::ImageCopy { src_subresource: from.1.image_subresource, src_offset: vk::Offset3D::default(), dst_subresource: to.1.image_subresource, dst_offset: vk::Offset3D::default(), extent: from.1.image_extent };
+                tape.copy_image(from.0, to.0, &[c]);
+                n += 1;
+            }
+        }
+        tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: dst, dst_access }], &[]);
+        return n;
     }
     tape.barrier(&[MemBarrier { src_stage: src, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_READ | A::TRANSFER_WRITE }], &[]);
     for (k, p) in t.planes.iter().enumerate() {
@@ -331,6 +349,24 @@ mod tests {
                 TwinPlane { image: vk::Image::from_raw(4), format: vk::Format::R8_UINT, aspect: vk::ImageAspectFlags::STENCIL, regions: r1 },
             ],
         }
+    }
+
+    /// With VK_KHR_maintenance8 (no buffer): one direct copy per plane between the depth aspect
+    /// and the twin, in the barrier's direction, inside the barrier's stages.
+    #[test]
+    fn with_direct_copies_each_plane_is_one_image_copy() {
+        use crate::tape::Op;
+        let t = One(Twin { buffer: vk::Buffer::null(), ..twin() });
+        let mut tape = Tape::default();
+        assert_eq!(at_barriers(&mut tape, &t, &[ResBarrier::Transition { resource: 7, subresource: ALL, before: 0x8, after: 0x20, flags: 0 }]), 2);
+        assert_eq!(tape.ops.len(), 4);
+        assert!(matches!(tape.ops[1], Op::CopyImage { src, dst, .. } if src == t.0.planes[0].image && dst == t.0.depth));
+        assert!(matches!(tape.ops[2], Op::CopyImage { src, dst, .. } if src == t.0.planes[1].image && dst == t.0.depth));
+        let c = tape.image_copies[0];
+        assert_eq!((c.src_subresource.aspect_mask, c.dst_subresource.aspect_mask), (vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH));
+        assert_eq!(tape.image_copies[1].dst_subresource.aspect_mask, vk::ImageAspectFlags::STENCIL);
+        assert_eq!(c.extent, vk::Extent3D { width: 64, height: 32, depth: 1 });
+        assert!(tape.mem_barriers[1].dst_stage.contains(S::EARLY_FRAGMENT_TESTS));
     }
 
     /// The tile pass: depth plane and stencil plane written through unordered views, then the

@@ -8,6 +8,7 @@
 pub mod budget;
 /// `VK_EXT_device_generated_commands`, generated from Khronos vk.xml (`tools/gen_vk_ext.py`).
 pub mod vkext_dgc;
+pub mod vkext_m8;
 pub mod objnames;
 pub mod validation;
 
@@ -1551,6 +1552,14 @@ pub fn gpu_done_frame() -> u64 {
 
 static BUFFER_MARKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static DEVICE_GENERATED_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// VK_KHR_maintenance8 enabled with its feature (depth/stencil <-> colour image copies).
+pub(crate) static MAINTENANCE8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device copies between depth or stencil aspects and colour images of the same texel
+/// size (VK_KHR_maintenance8, enabled at creation when offered).
+pub fn has_maintenance8() -> bool {
+    MAINTENANCE8.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether the device was made with `VK_EXT_device_generated_commands` (full-feature devices that
 /// have it).
