@@ -25,7 +25,16 @@ fn main() {
     let mut rt = Rt::new(&g, &heap).expect("rt").expect("hardware RT on this device");
     let acct = || umem::budget::Account::Other("xr-rt-probe");
     let up = |n: u64| g.buffer(acct(), n, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload).expect("buffer");
-    let (vb, ib, inst, out) = (up(256), up(64), up(64), up(256));
+    // Three instance records (rounds 1-3), 64 bytes each: the instance pass reads the record a
+    // top level names (gpuav, main f02c247: a 64-byte buffer read at +0x7c by round 2).
+    let (vb, ib, inst, out) = (up(256), up(64), up(192), up(256));
+    // The console structures' addresses are title memory, as the title's are: committed, so the
+    // ledger knows their pages when the builds register them (a structure registered over pages
+    // the ledger does not know is a rule-32 error in production).
+    let span: u64 = 8 << 20;
+    let base = umem::reserve(Some(0x7_0000_0000), span).expect("reserve");
+    assert_eq!(base, 0x7_0000_0000, "the structures' addresses below are in this range");
+    let _block = g.mem.commit(umem::Kind::GttCached, base, span).expect("commit");
     // The triangle (z = 0), its vertices stored rotated: index order 2, 0, 1 gives the title's
     // vertices A, B, C.
     let (a, b, c) = ([0.0f32, 0.0, 0.0], [1.0f32, 0.0, 0.0], [0.0f32, 1.0, 0.0]);
