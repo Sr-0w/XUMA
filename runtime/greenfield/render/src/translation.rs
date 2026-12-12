@@ -109,7 +109,12 @@ pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translat
         .as_array()
         .map(|rows| rows.iter().filter_map(|r| Some((r[0].as_str()?.to_owned(), r[1].as_u64()? as u32, r[2].as_u64()? as u32, r[3].as_u64()? as u32))).collect())
         .unwrap_or_default();
-    let stores = crate::stores::StoreSet::parse(&m)?;
+    // Writer sets describe the program; they never decide whether it runs. One that does not
+    // read is said aloud (rule 32) and taken as unknown (C9.5: may store anywhere, counted).
+    let stores = crate::stores::StoreSet::parse(&m).unwrap_or_else(|e| {
+        umem::loud::fail("xuma-render: a translation's writer sets do not read (taken as unknown)", || e);
+        crate::stores::StoreSet::default()
+    });
     Ok(Translation { spirv, stage, push_base, roots, user_words, user_dwords, static_samplers, threads, wave, inputs, stores })
 }
 
@@ -129,6 +134,24 @@ mod tests {
         assert_eq!(t.wave, Some(32));
         assert_eq!(t.static_samplers[0].unwrap().filter, 21);
         assert!(t.static_samplers[1].is_none());
+    }
+
+    /// A translation of the v15 store (tr-7db8cc5948110798, every one of its 25,750 metas carries
+    /// "stores" as a number: the kinds mask before the writer sets). Its meta as stored, verbatim:
+    /// it is a valid translation whose stores are unknown (C9.5: counted per op, never refused).
+    /// Before 660d5bc it failed to parse and every pipeline was refused (xr81, xr82: 0 made).
+    #[test]
+    fn a_v15_meta_without_writer_sets_is_a_translation() {
+        let meta = br#"{"root_cbvs":[],"root_indexed_views":[],"root_srvs":[255],"root_uavs":[],"samplers":[{"address":[3,3,3],"aniso":1,"bias":0,"border":0,"cmp":1,"filter":21,"max_lod":12,"min_lod":0},{"address":[1,1,1],"aniso":1,"bias":0,"border":0,"cmp":1,"filter":20,"max_lod":12,"min_lod":0},{"address":[3,3,3],"aniso":1,"bias":0,"border":0,"cmp":1,"filter":0,"max_lod":12,"min_lod":0}],"stage":"CS","static_samplers":3,"stores":2,"threads":[4,4,4],"user_data":[[4,0,2,0],[5,1,2,0],[7,0,269,0],[8,0,270,0],[9,0,262,0]],"user_dwords":12,"waves":{"hwave":[0,0],"wave":[0,0,0]}}"#;
+        let spirv = [0x07230203u32, 0x10000, 0, 1, 0].map(u32::to_le_bytes).concat();
+        let t = parse(meta, &spirv, 0).expect("a v15 translation parses");
+        assert_eq!(t.stage, vk::ShaderStageFlags::COMPUTE);
+        assert_eq!(t.threads, [4, 4, 4]);
+        assert!(!t.stores.known && t.stores.any(), "its stores are unknown: may store anywhere, counted");
+        // Writer sets that do not read never refuse the program either.
+        let bad = br#"{"stage":"CS","user_data":[],"user_dwords":0,"root_cbvs":[],"root_srvs":[],"root_uavs":[],"samplers":[],"threads":[1,1,1],"stores":{"roots":5,"tables":[],"address":false}}"#;
+        let t = parse(bad, &spirv, 0).expect("malformed writer sets: still a translation");
+        assert!(!t.stores.known);
     }
 
     #[test]
