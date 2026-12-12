@@ -1004,8 +1004,8 @@ impl Rt {
             let Some(&id) = ids.get(&a) else { return vec![] };
             umem::derived::other_addresses_at_position(&[id]).into_iter().flat_map(|(_, v)| v).collect()
         });
-        if !fresh {
-            let (b, n) = &self.snapshot_buffers[&k];
+        // Not fresh but without a buffer: its making failed before (memory), so make it now.
+        if let (false, Some((b, n))) = (fresh, self.snapshot_buffers.get(&k)) {
             return Ok((k, b.addr, *n));
         }
         let rows: Vec<(u64, u64)> = self.book.snapshot_rows(k).iter().map(|&(a, s)| (a, self.hosts[&s].addr)).collect();
