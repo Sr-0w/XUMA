@@ -184,3 +184,18 @@ Consequences:
   Open before it becomes the default: whether sparse-bound targets keep the driver's colour and
   depth compression (to measure with a probe drawing into a sparse-bound and a plain target,
   GPU time by timestamps).
+
+### Agreed split with the umem conformance work (b995dabe), 2026-12-12
+
+* One physical page, one card page: a title page umem backs with native VRAM is its own card
+  page; M20 binds images onto that `(memory, offset)` (`memory_of`, with the page's kind,
+  native or host import; `is_native_vram` as a shortcut).
+* "GPU-only" is a fact of the **physical page** (every view in the ledger), not of a virtual
+  range: E3's pool pages have a CPU read-write view besides the targets' GPU range.
+* One table of card pages standing for host pages: umem's (cardcopy generalised to
+  `card_page(physical page)`); the renderer holds and releases them by timeline value and never
+  allocates target memory itself; no card copy of a native VRAM page (guard at its call site).
+* A native page bound to an image holds the driver's layout: a title access through another
+  shape gets a derived conversion at its consumer, never a write-back into the same page.
+* Budget: native VRAM chunks in umem's VRAM kind; derived card pages in a `Card` account of
+  budget.rs, charged when umem makes them; images over them charge nothing; one heap.
