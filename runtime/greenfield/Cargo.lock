@@ -527,6 +527,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "umem-study"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "windows-sys",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"

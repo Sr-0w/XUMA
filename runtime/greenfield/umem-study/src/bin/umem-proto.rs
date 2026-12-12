@@ -1,0 +1,711 @@
+//! umem-proto: isolated prototypes of the umem conformance study (docs/xuma/umem-conformance-study.md).
+//!
+//! `umem-proto windows`  the title space as back-to-back windows no larger than maxBufferSize, at
+//!                       fixed addresses, backed by memory Vulkan allocates: address stability,
+//!                       by-address loads, copies and indexed draws across a window boundary (the
+//!                       draws through a seam buffer), GPU aliases, remaps, CPU/GPU coherence of
+//!                       each memory kind, and the cost of binds and of reads across a boundary.
+//! `umem-proto current`  today's model (a section view imported as host memory, sparse-bound into a
+//!                       16 GiB window, and into a 2 GiB one), to file its validation messages.
+//! `umem-proto all`      both.
+//!
+//! Each property prints PASS/FAIL; validation messages are listed under the step that raised them.
+
+use ash::vk;
+use std::time::Instant;
+use umem_study::*;
+
+const PEEK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/peek.spv"));
+const POKE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/poke.spv"));
+const SUM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sum.spv"));
+const FETCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fetch.spv"));
+
+fn main() {
+    let what = std::env::args().nth(1).unwrap_or_else(|| "all".into());
+    let ctx = match Ctx::new() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("FAIL setup: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!("device: {}", ctx.device_name());
+    let mut results = Vec::new();
+    let tools = match Tools::new(&ctx) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("FAIL pipelines: {e}");
+            std::process::exit(2);
+        }
+    };
+    if what == "windows" || what == "all" {
+        windows(&ctx, &tools, &mut results);
+    }
+    if what == "current" || what == "all" {
+        current(&ctx, &tools, &mut results);
+    }
+    tools.destroy(&ctx);
+    let ok = report(&results);
+    std::process::exit(if ok { 0 } else { 1 });
+}
+
+fn spirv(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+struct Tools {
+    layout: vk::PipelineLayout,
+    peek: vk::Pipeline,
+    poke: vk::Pipeline,
+    sum: vk::Pipeline,
+    fetch: vk::Pipeline,
+    timestamps: vk::QueryPool,
+    period_ns: f64,
+}
+
+impl Tools {
+    fn new(ctx: &Ctx) -> Result<Tools, String> {
+        unsafe {
+            let dev = &ctx.device;
+            let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX).offset(0).size(24)];
+            let layout = dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).map_err(|e| format!("{e}"))?;
+            let module = |b: &[u8]| {
+                let code = spirv(b);
+                dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("{e}"))
+            };
+            let compute = |b: &[u8]| -> Result<vk::Pipeline, String> {
+                let m = module(b)?;
+                let st = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m).name(c"main");
+                let p = dev
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(st).layout(layout)], None)
+                    .map_err(|(_, e)| format!("{e}"))?[0];
+                dev.destroy_shader_module(m, None);
+                Ok(p)
+            };
+            let peek = compute(PEEK)?;
+            let poke = compute(POKE)?;
+            let sum = compute(SUM)?;
+            // Indexed fetch with rasterisation discarded: no attachment, no fragment stage.
+            let vm = module(FETCH)?;
+            let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(c"main")];
+            let vb = [vk::VertexInputBindingDescription::default().binding(0).stride(4).input_rate(vk::VertexInputRate::VERTEX)];
+            let va = [vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32_UINT).offset(0)];
+            let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::POINT_LIST);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().rasterizer_discard_enable(true).line_width(1.0);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default();
+            let gp = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .rasterization_state(&rs)
+                .layout(layout)
+                .push_next(&mut rendering);
+            let fetch = dev.create_graphics_pipelines(vk::PipelineCache::null(), &[gp], None).map_err(|(_, e)| format!("fetch pipeline: {e}"))?[0];
+            dev.destroy_shader_module(vm, None);
+            let timestamps = dev
+                .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None)
+                .map_err(|e| format!("{e}"))?;
+            Ok(Tools { layout, peek, poke, sum, fetch, timestamps, period_ns: ctx.props.limits.timestamp_period as f64 })
+        }
+    }
+
+    fn destroy(&self, ctx: &Ctx) {
+        unsafe {
+            for p in [self.peek, self.poke, self.sum, self.fetch] {
+                ctx.device.destroy_pipeline(p, None);
+            }
+            ctx.device.destroy_pipeline_layout(self.layout, None);
+            ctx.device.destroy_query_pool(self.timestamps, None);
+        }
+    }
+
+    fn push(&self, ctx: &Ctx, cb: vk::CommandBuffer, a: u64, b: u64, c: u32, d: u32) {
+        let mut bytes = [0u8; 24];
+        bytes[0..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..16].copy_from_slice(&b.to_le_bytes());
+        bytes[16..20].copy_from_slice(&c.to_le_bytes());
+        bytes[20..24].copy_from_slice(&d.to_le_bytes());
+        unsafe { ctx.device.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX, 0, &bytes) };
+    }
+
+    /// GPU: copy `words` words from address `src` to address `dst`.
+    fn peek(&self, ctx: &Ctx, src: u64, dst: u64, words: u32) -> Result<(), String> {
+        ctx.run(|cb| unsafe {
+            ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.peek);
+            self.push(ctx, cb, src, dst, words, 0);
+            ctx.device.cmd_dispatch(cb, words.div_ceil(64), 1, 1);
+            ctx.barrier(cb);
+        })
+    }
+
+    /// GPU: write `value + i` to word i at address `dst`.
+    fn poke(&self, ctx: &Ctx, dst: u64, words: u32, value: u32) -> Result<(), String> {
+        ctx.run(|cb| unsafe {
+            ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.poke);
+            self.push(ctx, cb, dst, 0, words, value);
+            ctx.device.cmd_dispatch(cb, words.div_ceil(64), 1, 1);
+            ctx.barrier(cb);
+        })
+    }
+
+    /// GPU time (ns) of streaming `bytes` from address `src` (the best of `reps`).
+    fn stream(&self, ctx: &Ctx, src: u64, bytes: u64, sink: u64, reps: u32) -> Result<f64, String> {
+        let mut best = f64::MAX;
+        for _ in 0..reps {
+            ctx.run(|cb| unsafe {
+                ctx.device.cmd_reset_query_pool(cb, self.timestamps, 0, 2);
+                ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.sum);
+                self.push(ctx, cb, src, sink, (bytes / 16) as u32, 0);
+                ctx.device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.timestamps, 0);
+                ctx.device.cmd_dispatch(cb, 4096, 1, 1);
+                ctx.device.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.timestamps, 1);
+            })?;
+            let mut t = [0u64; 2];
+            unsafe { ctx.device.get_query_pool_results(self.timestamps, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.map_err(|e| format!("{e}"))?;
+            best = best.min((t[1].wrapping_sub(t[0])) as f64 * self.period_ns);
+        }
+        Ok(best)
+    }
+}
+
+/// The title space as back-to-back sparse windows of `size` bytes at `BIAS + k * size`.
+struct Windows {
+    size: u64,
+    bufs: Vec<(vk::Buffer, u64)>,
+    flags: vk::BufferCreateFlags,
+}
+
+impl Windows {
+    /// (window buffer, offset in it) of title address `a`.
+    fn at(&self, a: u64) -> (vk::Buffer, u64) {
+        (self.bufs[(a / self.size) as usize].0, a % self.size)
+    }
+    /// Sparse binds of title range [a, a + len) to `memory` at `moff`, cut at window borders.
+    fn binds(&self, a: u64, len: u64, memory: vk::DeviceMemory, moff: u64) -> Vec<(vk::Buffer, vk::SparseMemoryBind)> {
+        let mut v = Vec::new();
+        let (mut s, e) = (a, a + len);
+        while s < e {
+            let hi = e.min((s / self.size + 1) * self.size);
+            let (b, off) = self.at(s);
+            v.push((b, sparse_bind(off, hi - s, memory, moff + (s - a))));
+            s = hi;
+        }
+        v
+    }
+    fn unbinds(&self, a: u64, len: u64) -> Vec<(vk::Buffer, vk::SparseMemoryBind)> {
+        self.binds(a, len, vk::DeviceMemory::null(), 0)
+    }
+    fn addr(&self, a: u64) -> u64 {
+        BIAS + a
+    }
+    fn destroy(&self, ctx: &Ctx) {
+        for (b, _) in &self.bufs {
+            unsafe { ctx.device.destroy_buffer(*b, None) };
+        }
+    }
+}
+
+fn outcome(results: &mut Vec<Outcome>, name: &str, r: Result<String, String>) {
+    let (pass, detail) = match r {
+        Ok(d) => (Some(true), d),
+        Err(d) if d.starts_with("SKIP") => (None, d),
+        Err(d) => (Some(false), d),
+    };
+    println!("{} {name}: {detail}", match pass { Some(true) => "PASS", Some(false) => "FAIL", None => "SKIP" });
+    print_messages(name);
+    results.push(Outcome { name: name.into(), pass, detail });
+}
+
+fn compare(got: &[u32], want: impl Fn(usize) -> u32) -> Result<(), String> {
+    for (i, &g) in got.iter().enumerate() {
+        let w = want(i);
+        if g != w {
+            return Err(format!("word {i}: got {g:#010x}, want {w:#010x}"));
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================================
+// Candidate: windows <= maxBufferSize, memory Vulkan allocates.
+
+fn windows(ctx: &Ctx, t: &Tools, results: &mut Vec<Outcome>) {
+    println!();
+    println!("== WINDOWS: the title space as windows no larger than maxBufferSize");
+    let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m4);
+    unsafe { ctx.instance.get_physical_device_properties2(ctx.pdev, &mut p2) };
+    // The largest power of two within maxBufferSize: a title address splits into window and offset by shift.
+    let size = 1u64 << (63 - m4.max_buffer_size.leading_zeros());
+    let count = (1u64 << TITLE_ADDRESS_BITS) / size;
+    let flags = vk::BufferCreateFlags::SPARSE_BINDING
+        | vk::BufferCreateFlags::SPARSE_RESIDENCY
+        | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+        | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+
+    // ---- W0: make them, each at its asked address.
+    let name = "W0 windows at fixed back-to-back addresses";
+    step(name);
+    let t0 = Instant::now();
+    let mut w = Windows { size, bufs: Vec::new(), flags };
+    let mut made = Ok(());
+    for k in 0..count {
+        let want = BIAS + k * size;
+        let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
+        let ci = vk::BufferCreateInfo::default().size(size).usage(title_usage()).flags(flags).push_next(&mut cap);
+        match unsafe { ctx.device.create_buffer(&ci, None) } {
+            Ok(b) => {
+                let da = unsafe { ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) };
+                w.bufs.push((b, da));
+                if da != want {
+                    made = Err(format!("window {k}: asked {want:#x}, got {da:#x}"));
+                    break;
+                }
+            }
+            Err(e) => {
+                made = Err(format!("window {k} at {want:#x}: {e}"));
+                break;
+            }
+        }
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    let ok = made.is_ok();
+    outcome(
+        results,
+        name,
+        made.map(|_| format!("{count} windows of {} MiB from {BIAS:#x} to {:#x}, contiguous, made in {ms:.2} ms (maxBufferSize {:#x})", size / MIB, BIAS + count * size, m4.max_buffer_size)),
+    );
+    if !ok {
+        w.destroy(ctx);
+        return;
+    }
+    let req = unsafe { ctx.device.get_buffer_memory_requirements(w.bufs[0].0) };
+    let page = req.alignment.max(64 * KIB);
+    let host_ty = ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+    let vram_ty = ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE);
+    let bar_ty = ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT, vk::MemoryPropertyFlags::empty());
+    println!("window page {page:#x}, memory types {:#x}: host {host_ty:?} vram {vram_ty:?} bar {bar_ty:?}", req.memory_type_bits);
+    let Some(host_ty) = host_ty else {
+        outcome(results, "W* host memory", Err("no host-visible coherent type in the windows' memory types".into()));
+        w.destroy(ctx);
+        return;
+    };
+    let result = match ctx.host_buffer(4 * MIB) {
+        Ok(b) => b,
+        Err(e) => {
+            outcome(results, "W* result buffer", Err(e));
+            w.destroy(ctx);
+            return;
+        }
+    };
+    let addrs_before: Vec<u64> = w.bufs.iter().map(|b| b.1).collect();
+
+    // Host memory around the first window boundary: title [S - 128K, S + 128K).
+    let span = 256 * KIB;
+    let edge = size;
+    let a0 = edge - span / 2;
+    let host = ctx.alloc(span, host_ty, true);
+    let host = match host {
+        Ok(m) => m,
+        Err(e) => {
+            outcome(results, "W* host memory", Err(e));
+            w.destroy(ctx);
+            return;
+        }
+    };
+    let hptr = unsafe { ctx.device.map_memory(host, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.unwrap() as *mut u32;
+    let hwords = unsafe { std::slice::from_raw_parts_mut(hptr, (span / 4) as usize) };
+    for (i, x) in hwords.iter_mut().enumerate() {
+        *x = pattern(1, i as u64);
+    }
+
+    // ---- W1: by-address loads across the boundary.
+    let name = "W1 by-address loads across a window boundary";
+    step(name);
+    let r = (|| {
+        ctx.bind(&w.binds(a0, span, host, 0))?;
+        result.words()[..(span / 4) as usize].fill(0);
+        t.peek(ctx, w.addr(a0), result.addr, (span / 4) as u32)?;
+        compare(&result.words()[..(span / 4) as usize], |i| pattern(1, i as u64))?;
+        Ok(format!("{} words read at {:#x}..{:#x} (two windows, one pointer) equal the CPU's", span / 4, w.addr(a0), w.addr(a0 + span)))
+    })();
+    outcome(results, name, r);
+
+    // ---- W2: copies across the boundary, cut into one region per window.
+    let name = "W2 copies across a window boundary (one region per window)";
+    step(name);
+    let r = (|| {
+        result.words()[..(span / 4) as usize].fill(0);
+        let parts = w.binds(a0, span, host, 0);
+        ctx.run(|cb| unsafe {
+            let mut dst = 0;
+            for (b, m) in &parts {
+                ctx.device.cmd_copy_buffer(cb, *b, result.buffer, &[vk::BufferCopy::default().src_offset(m.resource_offset).dst_offset(dst).size(m.size)]);
+                dst += m.size;
+            }
+            ctx.barrier(cb);
+        })?;
+        compare(&result.words()[..(span / 4) as usize], |i| pattern(1, i as u64))?;
+        // And into the windows: from the result buffer back over the boundary, read by the CPU.
+        for (i, x) in result.words()[..(span / 4) as usize].iter_mut().enumerate() {
+            *x = pattern(2, i as u64);
+        }
+        ctx.run(|cb| unsafe {
+            let mut src = 0;
+            for (b, m) in &parts {
+                ctx.device.cmd_copy_buffer(cb, result.buffer, *b, &[vk::BufferCopy::default().src_offset(src).dst_offset(m.resource_offset).size(m.size)]);
+                src += m.size;
+            }
+            ctx.barrier(cb);
+        })?;
+        compare(hwords, |i| pattern(2, i as u64))?;
+        Ok(format!("out of and into the windows, {} regions, {} bytes", parts.len(), span))
+    })();
+    outcome(results, name, r);
+
+    // ---- W3: indexed draws whose index and vertex ranges cross the boundary, through a seam buffer.
+    let name = "W3 index and vertex bindings across a boundary (seam buffer)";
+    step(name);
+    let r = seam_draws(ctx, t, &w, host, hwords, a0, span, &result);
+    outcome(results, name, r);
+
+    // ---- W4: the same page at two title addresses in two windows (a GPU alias).
+    let name = "W4 one page at two title addresses (GPU alias)";
+    step(name);
+    let r = (|| {
+        let mem = ctx.alloc(page, host_ty, true)?;
+        let ptr = unsafe { ctx.device.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("{e}"))? as *mut u32;
+        let words = unsafe { std::slice::from_raw_parts_mut(ptr, (page / 4) as usize) };
+        let x = (3 % count) * size + 5 * page;
+        let y = (7 % count) * size + 9 * page;
+        let mut binds = w.binds(x, page, mem, 0);
+        binds.extend(w.binds(y, page, mem, 0));
+        ctx.bind(&binds)?;
+        let n = (page / 4) as u32;
+        t.poke(ctx, w.addr(x), n, 0x4000_0000)?;
+        result.words()[..n as usize].fill(0);
+        t.peek(ctx, w.addr(y), result.addr, n)?;
+        compare(&result.words()[..n as usize], |i| 0x4000_0000 + i as u32)?;
+        compare(words, |i| 0x4000_0000 + i as u32).map_err(|e| format!("CPU view: {e}"))?;
+        ctx.bind(&[w.unbinds(x, page), w.unbinds(y, page)].concat())?;
+        unsafe { ctx.device.free_memory(mem, None) };
+        Ok(format!("written at {:#x}, read at {:#x} and by the CPU; sparseResidencyAliased={}", w.addr(x), w.addr(y), ctx.aliased))
+    })();
+    outcome(results, name, r);
+
+    // ---- W5: remap a title page to other memory and away; its address does not move.
+    let name = "W5 remap: same address, new page, then unbound";
+    step(name);
+    let r = (|| {
+        let m1 = ctx.alloc(page, host_ty, true)?;
+        let m2 = ctx.alloc(page, host_ty, true)?;
+        for (m, tag) in [(m1, 5u32), (m2, 6u32)] {
+            let p = unsafe { ctx.device.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("{e}"))? as *mut u32;
+            for i in 0..(page / 4) as usize {
+                unsafe { *p.add(i) = pattern(tag, i as u64) };
+            }
+        }
+        let z = (5 % count) * size + 3 * page;
+        let n = (page / 4) as u32;
+        let before = unsafe { ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(w.at(z).0)) };
+        ctx.bind(&w.binds(z, page, m1, 0))?;
+        t.peek(ctx, w.addr(z), result.addr, n)?;
+        compare(&result.words()[..n as usize], |i| pattern(5, i as u64)).map_err(|e| format!("first page: {e}"))?;
+        ctx.bind(&w.binds(z, page, m2, 0))?;
+        t.peek(ctx, w.addr(z), result.addr, n)?;
+        compare(&result.words()[..n as usize], |i| pattern(6, i as u64)).map_err(|e| format!("after the remap: {e}"))?;
+        ctx.bind(&w.unbinds(z, page))?;
+        result.words()[..n as usize].fill(0xdead_beef);
+        t.peek(ctx, w.addr(z), result.addr, n)?;
+        let strict = ctx.props.sparse_properties.residency_non_resident_strict == vk::TRUE;
+        let unbound_zero = result.words()[..n as usize].iter().all(|&x| x == 0);
+        let after = unsafe { ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(w.at(z).0)) };
+        unsafe {
+            ctx.device.free_memory(m1, None);
+            ctx.device.free_memory(m2, None);
+        }
+        if before != after {
+            return Err(format!("window address moved: {before:#x} -> {after:#x}"));
+        }
+        if strict && !unbound_zero {
+            return Err("unbound page did not read 0 (residencyNonResidentStrict)".into());
+        }
+        Ok(format!("{:#x}: page A, then page B, then unbound (reads 0: {unbound_zero}); window address unchanged", w.addr(z)))
+    })();
+    outcome(results, name, r);
+
+    // ---- W6: CPU/GPU coherence of each memory kind bound in a window.
+    for (kind, ty) in [("host (system RAM)", Some(host_ty)), ("BAR (VRAM, host-visible)", bar_ty), ("VRAM (device-local only)", vram_ty)] {
+        let name = format!("W6 coherence, {kind}");
+        step(&name);
+        let r = (|| {
+            let Some(ty) = ty else { return Err(format!("SKIP no {kind} type in the windows' memory types")) };
+            let mem = ctx.alloc(page, ty, true)?;
+            let visible = ctx.mem_props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+            let z = (9 % count) * size + 11 * page;
+            let n = (page / 4) as u32;
+            ctx.bind(&w.binds(z, page, mem, 0))?;
+            let mut detail = String::new();
+            if visible {
+                let p = unsafe { ctx.device.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(|e| format!("{e}"))? as *mut u32;
+                let words = unsafe { std::slice::from_raw_parts_mut(p, n as usize) };
+                for (i, x) in words.iter_mut().enumerate() {
+                    *x = pattern(7, i as u64);
+                }
+                t.peek(ctx, w.addr(z), result.addr, n)?;
+                compare(&result.words()[..n as usize], |i| pattern(7, i as u64)).map_err(|e| format!("CPU write -> GPU read: {e}"))?;
+                t.poke(ctx, w.addr(z), n, 0x7000_0000)?;
+                compare(words, |i| 0x7000_0000 + i as u32).map_err(|e| format!("GPU write -> CPU read: {e}"))?;
+                detail.push_str("CPU write -> GPU read through the window, GPU write -> CPU read: equal");
+            } else {
+                t.poke(ctx, w.addr(z), n, 0x7100_0000)?;
+                t.peek(ctx, w.addr(z), result.addr, n)?;
+                compare(&result.words()[..n as usize], |i| 0x7100_0000 + i as u32)?;
+                detail.push_str("GPU write -> GPU read through the window: equal (no CPU view)");
+            }
+            ctx.bind(&w.unbinds(z, page))?;
+            unsafe { ctx.device.free_memory(mem, None) };
+            Ok(detail)
+        })();
+        outcome(results, &name, r);
+    }
+
+    // ---- W7: cost of binds spread over many windows against binds in one.
+    let name = "W7 bind cost: 4096 pages in one window vs spread over all windows";
+    step(name);
+    let r = (|| {
+        let Some(ty) = vram_ty.or(bar_ty) else { return Err("SKIP no VRAM type".into()) };
+        let pages = 4096u64;
+        let mem = ctx.alloc(pages * page, ty, true)?;
+        let one: Vec<_> = (0..pages).flat_map(|i| w.binds((11 % count) * size + 2 * i * page, page, mem, i * page)).collect();
+        let spread: Vec<_> = (0..pages).flat_map(|i| w.binds((i % count) * size + (2 * (i / count) + 64) * page, page, mem, i * page)).collect();
+        let time = |b: &[(vk::Buffer, vk::SparseMemoryBind)]| -> Result<f64, String> {
+            let s = Instant::now();
+            ctx.bind(b)?;
+            Ok(s.elapsed().as_secs_f64() * 1e3)
+        };
+        let unb = |b: &[(vk::Buffer, vk::SparseMemoryBind)]| -> Vec<(vk::Buffer, vk::SparseMemoryBind)> { b.iter().map(|(x, m)| (*x, sparse_bind(m.resource_offset, m.size, vk::DeviceMemory::null(), 0))).collect() };
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            let a = time(&one)?;
+            let au = time(&unb(&one))?;
+            let b = time(&spread)?;
+            let bu = time(&unb(&spread))?;
+            v.push((a, au, b, bu));
+        }
+        unsafe { ctx.device.free_memory(mem, None) };
+        let best = |f: fn(&(f64, f64, f64, f64)) -> f64| v.iter().map(f).fold(f64::MAX, f64::min);
+        Ok(format!(
+            "bind+wait one window {:.2} ms, unbind {:.2} ms; spread over {count} windows {:.2} ms, unbind {:.2} ms (best of 3)",
+            best(|x| x.0),
+            best(|x| x.1),
+            best(|x| x.2),
+            best(|x| x.3)
+        ))
+    })();
+    outcome(results, name, r);
+
+    // ---- W8: read bandwidth across a boundary against inside one window.
+    let name = "W8 stream bandwidth: across a boundary vs inside one window";
+    step(name);
+    let r = (|| {
+        let Some(ty) = vram_ty.or(bar_ty) else { return Err("SKIP no VRAM type".into()) };
+        let bytes = 256 * MIB;
+        let mem = ctx.alloc(bytes, ty, true)?;
+        let mid = (count / 2) * size;
+        let across = mid - bytes / 2;
+        let inside = (13 % count) * size + 64 * MIB;
+        ctx.bind(&[w.binds(across, bytes, mem, 0), w.binds(inside, bytes, mem, 0)].concat())?;
+        let sink = result.addr;
+        let ta = t.stream(ctx, w.addr(across), bytes, sink, 5)?;
+        let ti = t.stream(ctx, w.addr(inside), bytes, sink, 5)?;
+        let host_mem = ctx.alloc(64 * MIB, host_ty, true)?;
+        let hz = (17 % count) * size;
+        ctx.bind(&w.binds(hz, 64 * MIB, host_mem, 0))?;
+        let th = t.stream(ctx, w.addr(hz), 64 * MIB, sink, 5)?;
+        ctx.bind(&[w.unbinds(across, bytes), w.unbinds(inside, bytes), w.unbinds(hz, 64 * MIB)].concat())?;
+        unsafe {
+            ctx.device.free_memory(mem, None);
+            ctx.device.free_memory(host_mem, None);
+        }
+        let gbs = |b: u64, ns: f64| b as f64 / ns;
+        Ok(format!(
+            "VRAM 256 MiB across windows {}/{}: {:.1} GB/s; inside one window: {:.1} GB/s; host memory 64 MiB: {:.1} GB/s",
+            count / 2 - 1,
+            count / 2,
+            gbs(bytes, ta),
+            gbs(bytes, ti),
+            gbs(64 * MIB, th)
+        ))
+    })();
+    outcome(results, name, r);
+
+    // ---- W9: window addresses after every bind and remap above.
+    let name = "W9 window addresses stable through binds and remaps";
+    step(name);
+    let after: Vec<u64> = w.bufs.iter().map(|b| unsafe { ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b.0)) }).collect();
+    let r = if after == addrs_before { Ok(format!("{count} windows, addresses unchanged")) } else { Err("a window address changed".into()) };
+    outcome(results, name, r);
+
+    let _ = ctx.bind(&w.unbinds(a0, span));
+    unsafe { ctx.device.free_memory(host, None) };
+    ctx.free_host_buffer(result);
+    let _ = w.flags;
+    w.destroy(ctx);
+}
+
+/// Two indexed point draws over title memory around the boundary at `a0 + span / 2`, bound through
+/// a seam buffer: one sparse buffer of one window's size centred on the boundary, bound to the same
+/// pages. Draw A's index range crosses the boundary, draw B's vertex range does.
+#[allow(clippy::too_many_arguments)]
+fn seam_draws(ctx: &Ctx, t: &Tools, w: &Windows, host: vk::DeviceMemory, hwords: &mut [u32], a0: u64, span: u64, result: &HostBuf) -> Result<String, String> {
+    let edge = a0 + span / 2;
+    let seam_base = edge - w.size / 2;
+    let mut fl = vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY;
+    if ctx.aliased {
+        fl |= vk::BufferCreateFlags::SPARSE_ALIASED;
+    }
+    let seam = unsafe { ctx.device.create_buffer(&vk::BufferCreateInfo::default().size(w.size).usage(title_usage()).flags(fl), None) }.map_err(|e| format!("seam buffer: {e}"))?;
+    let res = (|| {
+        ctx.bind(&[(seam, sparse_bind(a0 - seam_base, span, host, 0))])?;
+        let m: u64 = 4096;
+        let perm = |j: u64| ((j * 2_654_435_761) % m) as u32;
+        // Title layout in [a0, a0 + span): draw A: indices over the edge, vertices below.
+        // Draw B: vertices over the edge, indices below. Word index in `hwords` = (title - a0) / 4.
+        let idx_a = edge - m * 2; // m u32 indices: [edge - 8K, edge + 8K)
+        let vtx_a = a0; // [a0, a0 + 16K)
+        let vtx_b = edge - m * 2; // reuse after draw A
+        let idx_b = a0 + 32 * KIB;
+        let wi = |a: u64| ((a - a0) / 4) as usize;
+        let mut draw = |idx: u64, vtx: u64, tag: u32| -> Result<(), String> {
+            for j in 0..m {
+                hwords[wi(idx) + j as usize] = perm(j);
+            }
+            for v in 0..m {
+                hwords[wi(vtx) + v as usize] = pattern(tag, v);
+            }
+            result.words()[..m as usize].fill(0);
+            ctx.run(|cb| unsafe {
+                let area = vk::Rect2D::default().extent(vk::Extent2D { width: 1, height: 1 });
+                ctx.device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1));
+                ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, t.fetch);
+                t.push(ctx, cb, result.addr, 0, 0, 0);
+                ctx.device.cmd_bind_vertex_buffers(cb, 0, &[seam], &[vtx - seam_base]);
+                ctx.device.cmd_bind_index_buffer(cb, seam, idx - seam_base, vk::IndexType::UINT32);
+                ctx.device.cmd_draw_indexed(cb, m as u32, 1, 0, 0, 0);
+                ctx.device.cmd_end_rendering(cb);
+                ctx.barrier(cb);
+            })?;
+            compare(&result.words()[..m as usize], |v| pattern(tag, v as u64))
+        };
+        draw(idx_a, vtx_a, 3).map_err(|e| format!("draw A (indices across the edge): {e}"))?;
+        draw(idx_b, vtx_b, 4).map_err(|e| format!("draw B (vertices across the edge): {e}"))?;
+        // The windows still read what the draws read: one page, two buffers.
+        t.peek(ctx, w.addr(idx_a), result.addr, m as u32)?;
+        compare(&result.words()[..m as usize], |v| pattern(4, v as u64)).map_err(|e| format!("window view after the seam draws: {e}"))?;
+        Ok(format!("{m} indices over the edge and {m} vertices over the edge fetched through one seam buffer of {} MiB; the windows see the same pages", w.size / MIB))
+    })();
+    let _ = ctx.bind(&[(seam, sparse_bind(a0 - seam_base, span, vk::DeviceMemory::null(), 0))]);
+    unsafe { ctx.device.destroy_buffer(seam, None) };
+    res
+}
+
+// =============================================================================================
+// Baseline: today's model (host memory imported, sparse-bound), to file its validation messages.
+
+#[cfg(windows)]
+fn current(ctx: &Ctx, t: &Tools, results: &mut Vec<Outcome>) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    println!();
+    println!("== CURRENT: a section view imported as host memory, sparse-bound (today's umem)");
+    let Some(hp) = &ctx.host_ptr else {
+        outcome(results, "C* host import", Err("SKIP VK_EXT_external_memory_host absent".into()));
+        return;
+    };
+    let size = 64 * MIB;
+    let result = match ctx.host_buffer(size.min(4 * MIB)) {
+        Ok(b) => b,
+        Err(e) => {
+            outcome(results, "C* result buffer", Err(e));
+            return;
+        }
+    };
+    unsafe {
+        let sec = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+        let v1 = MapViewOfFile3(sec, GetCurrentProcess(), std::ptr::null(), 0, size as usize, 0, PAGE_READWRITE, std::ptr::null_mut(), 0);
+        let v2 = MapViewOfFile3(sec, GetCurrentProcess(), std::ptr::null(), 0, size as usize, 0, PAGE_READWRITE, std::ptr::null_mut(), 0);
+        let (p1, p2) = (v1.Value as *mut u32, v2.Value as *mut u32);
+        // C1 on the CPU: one section page at two addresses.
+        *p2 = 0x1234_5678;
+        let cpu_alias = *p1 == 0x1234_5678;
+
+        let name = "C1 host import of a section view";
+        step(name);
+        let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+        let _ = (hp.fp().get_memory_host_pointer_properties_ext)(ctx.device.handle(), vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, v1.Value, &mut props);
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT).host_pointer(v1.Value);
+        let ty = props.memory_type_bits.trailing_zeros();
+        let mem = ctx.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut imp).push_next(&mut flags_info), None);
+        let mem = match mem {
+            Ok(m) => {
+                outcome(results, name, Ok(format!("imported as type {ty} (types {:#x}); CPU alias of the section: {cpu_alias}", props.memory_type_bits)));
+                m
+            }
+            Err(e) => {
+                outcome(results, name, Err(format!("{e}")));
+                return;
+            }
+        };
+
+        for (label, wsize, base) in [("16 GiB window (today)", 16 * GIB, BIAS + 0x300_0000_0000), ("2 GiB window", 2 * GIB, BIAS + 0x340_0000_0000)] {
+            let name = format!("C2 host memory sparse-bound into a {label}");
+            step(&name);
+            let r = (|| {
+                let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(base);
+                let fl = vk::BufferCreateFlags::SPARSE_BINDING
+                    | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+                    | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+                let win = ctx
+                    .device
+                    .create_buffer(&vk::BufferCreateInfo::default().size(wsize).usage(title_usage()).flags(fl).push_next(&mut cap), None)
+                    .map_err(|e| format!("window: {e}"))?;
+                let da = ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(win));
+                let off = GIB;
+                let r = (|| {
+                    ctx.bind(&[(win, sparse_bind(off, size, mem, 0))])?;
+                    let n = (4 * MIB / 4) as u32;
+                    // CPU writes through the second view, the GPU reads through the window.
+                    for i in 0..n as usize {
+                        *p2.add(i) = pattern(9, i as u64);
+                    }
+                    t.peek(ctx, da + off, result.addr, n)?;
+                    compare(&result.words()[..n as usize], |i| pattern(9, i as u64)).map_err(|e| format!("CPU (alias view) -> GPU: {e}"))?;
+                    // The GPU writes through the window, the CPU reads through the first view.
+                    t.poke(ctx, da + off, n, 0x5000_0000)?;
+                    let got = std::slice::from_raw_parts(p1, n as usize);
+                    compare(got, |i| 0x5000_0000 + i as u32).map_err(|e| format!("GPU -> CPU (first view): {e}"))?;
+                    Ok(format!("window at {da:#x}: CPU alias -> GPU and GPU -> CPU equal (works on this driver; see the validation messages)"))
+                })();
+                let _ = ctx.bind(&[(win, sparse_bind(off, size, vk::DeviceMemory::null(), 0))]);
+                ctx.device.destroy_buffer(win, None);
+                r
+            })();
+            outcome(results, &name, r);
+        }
+        ctx.device.free_memory(mem, None);
+        UnmapViewOfFile(v1);
+        UnmapViewOfFile(v2);
+        CloseHandle(sec);
+    }
+    ctx.free_host_buffer(result);
+}
+
+#[cfg(not(windows))]
+fn current(_ctx: &Ctx, _t: &Tools, results: &mut Vec<Outcome>) {
+    outcome(results, "C* current model", Err("SKIP Windows only".into()));
+}

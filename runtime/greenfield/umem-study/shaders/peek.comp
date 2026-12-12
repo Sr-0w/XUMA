@@ -1,0 +1,11 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Copies `count` words from address `src` to address `dst`, both reached by address only.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P { uint64_t src; uint64_t dst; uint count; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.count) Words(p.dst).w[i] = Words(p.src).w[i];
+}
