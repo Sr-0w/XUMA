@@ -139,9 +139,11 @@ impl Renderer {
                 contents.extend(self.gpu_lookups(&records));
                 contents.extend(self.sampler_lines());
             }
-            // The title's state of each graphics pipeline the draws name.
+            // The title's state of each graphics pipeline the draws name: in their inputs
+            // (`pipeline 0x..`) and in the probed squares (`pipe 0x..`, indirect draws included).
             let mut states: Vec<String> = Vec::new();
-            for id in inputs.iter().filter_map(|l| l.split(" pipeline 0x").nth(1)).filter_map(|t| u64::from_str_radix(t.split(' ').next()?, 16).ok()) {
+            let named_pipes = inputs.iter().filter_map(|l| l.split(" pipeline 0x").nth(1)).chain(text.lines().filter_map(|l| l.split(" pipe 0x").nth(1)));
+            for id in named_pipes.filter_map(|t| u64::from_str_radix(t.split(' ').next()?, 16).ok()).collect::<Vec<_>>() {
                 let key = format!("state {id:#x} ");
                 if states.iter().any(|s| s.starts_with(&key)) {
                     continue;

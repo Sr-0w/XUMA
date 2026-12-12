@@ -111,6 +111,30 @@ What vkback optimised to make its slot mirror, per-frame descriptor rewrites or 
 cheaper is obsolete, not missing. vkback stays a functional reference (it shows the title
 correctly) until parity is validated, then it is deleted with its specific dependencies.
 
+## Platform references first (permanent; lead, 2026-12-12)
+
+The console's own references establish what the title expects. They are the first source of truth,
+not a last resort after failed runs:
+* **The platform reference tools** (kept outside the repository; their location is in the
+  operator's local notes; never named, quoted or copied here): the console SDK's shader
+  disassembler, its headers and its layout libraries. Ghidra on the title binary, opened
+  read-only.
+* **Translator:** for every shader a fix concerns, read the console ISA (GFX10) with the SDK's
+  disassembler. Check the registers and user SGPRs, the root constants and tables, the
+  descriptors, and the exports (position, depth, targets) against our SPIR-V.
+* **Renderer and memory:** check each console contract (formats, depth and stencil, barriers,
+  indirect signatures, descriptors, placed memory) in the SDK headers. Where the headers do not
+  settle it, check the disassembled runtime in Ghidra.
+* **Every correction records three things:**
+  * the proof of the expected semantics (the ISA lines, the header contract or the Ghidra
+    function, described in our words);
+  * the gap in our implementation;
+  * the non-regression test that pins it.
+
+  Decompiled or SDK material itself never enters the repository.
+* **Runs validate supported hypotheses.** They do not replace the analysis.
+* **Delegated agents follow the same method.** Their briefs say so.
+
 ## The development cycle (permanent)
 
 1. Discover with non-STRICT Native Only runs; the rule-32 inventory in the run log is the list.
