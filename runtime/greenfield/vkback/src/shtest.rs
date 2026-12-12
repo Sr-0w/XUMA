@@ -309,7 +309,7 @@ impl Host {
     /// Translates `dxil` (with translate-dir's `meta`) to SPIR-V with dxil-probe as a run does, and
     /// makes its compute pipeline.
     pub fn compute(&mut self, dxil: &[u8], meta: &str) -> Result<Compute, String> {
-        let tr = crate::shader::parse("CS", meta.as_bytes())?;
+        let tr = xuma_shaderstore::parse_shader_meta("CS", meta.as_bytes())?;
         let v: serde_json::Value = serde_json::from_str(meta).map_err(|e| format!("meta: {e}"))?;
         let (dwords, roots) = crate::shader::interface(&v)?;
         self.made += 1;

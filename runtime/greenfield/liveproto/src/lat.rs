@@ -7,6 +7,9 @@
 //! Owner: the live-CPU work (live3-cpu). Reason: the per-frame chart of the chain
 //! (`tools/latchart.py`). Remove when the world holds 30 fps and the chain is no longer studied.
 
+/// Hits of a kind per window whose example is always formed (shared with `vkback::notes::DENSE`).
+pub const NOTE_DENSE: u64 = 64;
+
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -37,7 +40,7 @@ pub fn on() -> bool {
 /// have a name.
 pub fn cpu_on() -> bool {
     static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    on() && *CPU.get_or_init(|| crate::envc!("XUMA_LAT_CPU").is_ok_and(|v| v.trim() == "1"))
+    on() && *CPU.get_or_init(|| std::env::var("XUMA_LAT_CPU").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The calling thread's cycle count now (0 with `cpu_on` off): the start of a `cpu:` span.
@@ -213,12 +216,12 @@ impl HotCounts {
         self.last_view_heap.set((0, 0));
     }
 
-    /// Samples the first `notes::DENSE` `NotAView` hits per window and batches the remaining count.
+    /// Samples the first `NOTE_DENSE` `NotAView` hits per window and batches the remaining count.
     #[inline(always)]
     pub fn record_not_a_view(&self) -> bool {
         let w = self.not_a_view_window.get();
         self.not_a_view_window.set(w + 1);
-        if w < crate::notes::DENSE {
+        if w < NOTE_DENSE {
             true
         } else {
             self.not_a_view_extra.set(self.not_a_view_extra.get() + 1);
@@ -236,7 +239,7 @@ impl HotCounts {
     pub fn record_addr_zero(&self) -> bool {
         let w = self.addr_zero_window.get();
         self.addr_zero_window.set(w + 1);
-        if w < crate::notes::DENSE {
+        if w < NOTE_DENSE {
             true
         } else {
             self.addr_zero_extra.set(self.addr_zero_extra.get() + 1);
@@ -381,6 +384,10 @@ pub fn flush() {
 /// by call site (umem::lockwait): the renderer's, then every thread's; then umem's operations and the
 /// system calls inside them, all threads (`umem::lockwait::span`).
 pub fn thread_lines() -> Vec<String> {
+    thread_lines_with(None)
+}
+
+pub fn thread_lines_with(extra: Option<String>) -> Vec<String> {
     static CPU_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static RU_LAST: Mutex<[i64; 4]> = Mutex::new([0; 4]);
     let (cpu_ns, now) = thread_usage();
@@ -400,7 +407,7 @@ pub fn thread_lines() -> Vec<String> {
         format!("  lock waits of all threads since the last line: {}", umem::lockwait::report(umem::lockwait::take_all().into_iter(), 10)),
         format!("  umem ops and system calls since the last line (all threads): {}", umem::lockwait::take_spans()),
     ];
-    v.extend(crate::selfread::line());
+    v.extend(extra);
     v.push(stall_line());
     v
 }

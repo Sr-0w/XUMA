@@ -560,7 +560,16 @@ impl Writer {
             loop {
                 let batch = w2.take();
                 // A panic in one batch must not end the thread: every later write would be lost.
-                crate::xlate::guarded("shader database write", || w2.write_batch(&batch, tr.as_deref(), source.as_deref(), &done));
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w2.write_batch(&batch, tr.as_deref(), source.as_deref(), &done);
+                })) {
+                    let msg = e
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| e.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "panic".into());
+                    w2.error(&format!("shader database write panicked: {msg}"));
+                }
             }
         });
         if let Err(e) = spawned {

@@ -117,6 +117,7 @@ enum Console {
 }
 
 /// The shader store's tool (greenfield/vkback/src/bin/vk-store.rs), run as `xuma vk-store <args>`.
+#[cfg(feature = "vkback")]
 #[path = "../../../greenfield/vkback/src/bin/vk-store.rs"]
 #[allow(dead_code, clippy::all)]
 mod vkstore;
@@ -130,6 +131,17 @@ fn main() -> Result<()> {
     // direct descriptors (`XUMA_DIRECT_DESC`, part of the translation keys). Without it every
     // descriptor they read is null: a black picture (xr2-xr4).
     let warm = std::env::args().nth(1).as_deref() == Some("xuma-warm");
+    // Built without the legacy renderer (no `vkback` feature): the render core is the only
+    // renderer, and every part that reads `XUMA_RENDER` (xuma-gpu-vk, the precompile) sees it so.
+    // Asking for another renderer is refused, not ignored.
+    if !cfg!(feature = "vkback") {
+        if std::env::var_os("XUMA_RENDER").is_some_and(|v| v != "1") {
+            eprintln!("xuma: ERROR XUMA_RENDER={:?}: this build has only the render core (built without the `vkback` feature)", std::env::var_os("XUMA_RENDER").unwrap_or_default());
+            std::process::exit(2);
+        }
+        // SAFETY: the first thing the process does, before any other thread exists.
+        unsafe { std::env::set_var("XUMA_RENDER", "1") };
+    }
     if (warm || std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1")) && std::env::var_os("XUMA_DIRECT_DESC").is_none() {
         // SAFETY: the first thing the process does, before any other thread exists.
         unsafe { std::env::set_var("XUMA_DIRECT_DESC", "1") };
@@ -167,7 +179,11 @@ fn main() -> Result<()> {
     }
     // `xuma vk-store ...`: the store's tool under this executable's name (precompile.rs).
     if std::env::args().nth(1).as_deref() == Some("vk-store") {
-        vkstore::run(std::env::args().skip(2).collect());
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        #[cfg(feature = "vkback")]
+        vkstore::run(args);
+        #[cfg(not(feature = "vkback"))]
+        xuma_shaderstore::cli::run(args);
         std::process::exit(0);
     }
     xuma_core::logging::init("info");

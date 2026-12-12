@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 /// Distinct examples kept per kind and window.
 pub const EXAMPLES: usize = 8;
 /// Hits of a kind per window whose example is always formed.
-pub const DENSE: u64 = 64;
+pub const DENSE: u64 = xuma_liveproto::lat::NOTE_DENSE;
 /// After [`DENSE`]: every STRIDE-th hit's example is formed.
 pub const STRIDE: u64 = 64;
 

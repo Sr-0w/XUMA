@@ -270,7 +270,7 @@ fn gpu_run(m: &Memory, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> std::
         d.end_command_buffer(cb)?;
         let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
         // The renderer and its submission thread use the same queue; after umem's queued binds.
-        let r = vkback::dev::submit_on(d, g.queue, Some(m), &[cb], None, fence);
+        let r = xuma_liveproto::queue::submit_on(d, g.queue, Some(m), &[cb], None, fence);
         let r = r.and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
         d.destroy_fence(fence, None);
         d.free_command_buffers(g.pool, &[cb]);
@@ -341,6 +341,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 static HANDLED: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "vkback")]
 fn env_path(name: &str, default: std::path::PathBuf) -> std::path::PathBuf {
     std::env::var_os(name).map(Into::into).unwrap_or(default)
 }
@@ -377,41 +378,53 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     umem::set_warn_sink(Box::new(|s: &str| log_line(s)));
-    if std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1") {
+    #[cfg(not(feature = "vkback"))]
+    {
         return renderer_xuma(rx, m);
     }
+    #[cfg(feature = "vkback")]
+    {
+        if std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1") {
+            return renderer_xuma(rx, m);
+        }
+        renderer_vkback(rx, m);
+    }
+}
+
+#[cfg(feature = "vkback")]
+fn renderer_vkback(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memory>) {
     vkback::hotkey::set_sink(Box::new(|s: &str| log_line(s)));
     let dir = env_path("VKB_LIVE_DIR", std::env::temp_dir().join("vkback-live"));
     let _ = std::fs::create_dir_all(&dir);
-    // The translations live in the shader store (vkback shaderdb.rs: one SQLite file per translator
-    // key, `<store>/db/`), read and written there directly: the run folder holds no shader cache
-    // and no containers. Without a store (VKB_SHADER_STORE=0, a cold-cache run) the database is the
-    // run's own, one file in its folder.
+    // The translations live in the shader store (xuma-shaderstore shaderdb.rs: one SQLite file per
+    // translator key, `<store>/db/`), read and written there directly: the run folder holds no shader
+    // cache and no containers. Without a store (VKB_SHADER_STORE=0, a cold-cache run) the database is
+    // the run's own, one file in its folder.
     // VKB_LIVE_CACHE names another folder for the translations databases (`vk-store warm` reads it
     // too). Owner: shader-db agent (2026-11-28; the variable is older, it named the run's cache
     // folder). Reason: a run with a cold translation cache that still has the store's containers
     // and recorded pipelines (the cold-cache test), and tests beside a store in use. Removal: not
     // planned (a path, not an A/B switch).
-    let store = vkback::shaderstore::dir();
-    let legacy = vkback::shaderstore::legacy_dir();
+    let store = xuma_shaderstore::store::dir();
+    let legacy = xuma_shaderstore::store::legacy_dir();
     let live_cache = std::env::var_os("VKB_LIVE_CACHE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let db_base = live_cache.clone().unwrap_or_else(|| store.as_deref().map_or_else(|| dir.join("shader-db"), vkback::shaderstore::db_base));
+    let db_base = live_cache.clone().unwrap_or_else(|| store.as_deref().map_or_else(|| dir.join("shader-db"), xuma_shaderstore::store::db_base));
     // The translator is this executable (xuma-translate); dxil-probe (greenfield/vkback/tools/
     // probe.cpp): VKB_DXIL_PROBE, else where it is installed.
     let probe = installed_probe();
     // The database is the one of this runtime's shader contract (translator, converter,
     // descriptors, every switch the translator reads), and states it. A part that is not this
     // runtime's, or a database that cannot be had under it: no start.
-    let claimed = vkback::shader::store_contract(&probe).and_then(|c| {
-        let db = vkback::shaderdb::tr_path(&db_base, &vkback::shader::store_name(&c));
-        vkback::shaderdb::claim(&db, &c).map(|aside| (c, aside))
+    let claimed = xuma_shaderstore::shader::store_contract(&probe).and_then(|c| {
+        let db = xuma_shaderstore::shaderdb::tr_path(&db_base, &xuma_shaderstore::shader::store_name(&c));
+        xuma_shaderstore::shaderdb::claim(&db, &c).map(|aside| (c, aside))
     });
     let (contract, aside) = match claimed {
         Ok(k) => k,
         Err(e) => {
             log_line(&format!("vkback live: renderer did not start: shader contract: {e}"));
             eprintln!("vkback live: ERROR renderer did not start: shader contract: {e}");
-            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
+            { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
             return;
         }
     };
@@ -419,18 +432,18 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     for d in aside {
         log_line(&format!("vkback live: translations database set aside and made again: {d}"));
     }
-    let folder = vkback::shader::store_name(&contract);
-    let db = vkback::shaderdb::tr_path(&db_base, &folder);
-    let legacy_source = legacy.as_deref().map(vkback::shaderstore::source_path).filter(|p| p.is_file());
+    let folder = xuma_shaderstore::shader::store_name(&contract);
+    let db = xuma_shaderstore::shaderdb::tr_path(&db_base, &folder);
+    let legacy_source = legacy.as_deref().map(xuma_shaderstore::store::source_path).filter(|p| p.is_file());
     let legacy_db = if live_cache.is_none() && store.is_some() {
-        legacy.as_deref().map(|d| vkback::shaderdb::tr_path(&vkback::shaderstore::db_base(d), &folder)).filter(|p| p.is_file() && vkback::shaderdb::check(p, &contract).is_ok())
+        legacy.as_deref().map(|d| xuma_shaderstore::shaderdb::tr_path(&xuma_shaderstore::store::db_base(d), &folder)).filter(|p| p.is_file() && xuma_shaderstore::shaderdb::check(p, &contract).is_ok())
     } else {
         None
     };
     log_line(&format!("vkback live: shader cache {folder}: {}", db.display()));
     // Opens no file here: the databases are read on the translation threads and written on the
-    // writer thread this starts (vkback shaderdb.rs names the thread of every access).
-    let tools = vkback::shader::Tools::live(store.as_deref().map(vkback::shaderstore::source_path), db, probe)
+    // writer thread this starts (xuma-shaderstore shaderdb.rs names the thread of every access).
+    let tools = xuma_shaderstore::shader::Tools::live(store.as_deref().map(xuma_shaderstore::store::source_path), db, probe)
         .with_legacy(legacy_source, legacy_db);
     // Fail closed: a run without one of the tools gives a wrong picture that looks like a renderer
     // bug, so the renderer refuses to start, loudly
@@ -441,7 +454,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
             log_line(&format!("vkback live: renderer did not start: {l}"));
             eprintln!("vkback live: ERROR renderer did not start: {l}");
         }
-        { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
+        { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
         return;
     }
     let heap_slots = std::env::var("VKB_HEAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1_245_184);
@@ -456,12 +469,12 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => {
             log_line(&format!("vkback live: renderer did not start: {e}"));
-            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
+            { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
             return;
         }
         Err(_) => {
             log_line("vkback live: renderer panicked while starting");
-            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
+            { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
             return;
         }
     };
@@ -485,7 +498,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         std::thread::Builder::new().name("vkback-fences".into()).spawn(move || watcher(dev, timeline)).ok();
         log_line("vkback live: the title's fences are answered from the timeline");
     }
-    vkback::cpusync::set_timeline(live.be.d.dev.clone(), live.be.timeline());
+    xuma_liveproto::cpusync::set_timeline(live.be.d.dev.clone(), live.be.timeline());
     log_line(&format!("vkback live: renderer up on {} (events from the title follow)", live.be.d.name));
     // The list stage on a thread of its own (vkback live/liststage.rs): the title's batches go through
     // it in order, the renderer gets them as `Decoded` and hands each back when it is done with it.
@@ -494,19 +507,19 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
     let Some(dec) = live.take_decoder() else { return };
     if let Err(e) = std::thread::Builder::new().name("vkback-decode".into()).spawn(move || decoder(dec, rx, dtx, brx)) {
         log_line(&format!("vkback live: renderer did not start: no thread for the list stage: {e}"));
-        { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
+        { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
         return;
     }
     loop {
         // A queue held behind a page-mapping copy goes on once it is mapped, also while no event
-        // comes (vkback maporder.rs): an idle tick every 2 ms.
+        // comes (xuma-liveproto maporder.rs): an idle tick every 2 ms.
         let d = match drx.recv_timeout(std::time::Duration::from_millis(2)) {
             Ok(d) => d,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.poll_held())).is_err() {
                     log_line("vkback live: renderer panicked in its idle tick; it stops (the title goes on)");
-                    { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
-                    vkback::maporder::stop();
+                    { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
+                    xuma_liveproto::maporder::stop();
                     while let Ok(d) = drx.recv() {
                         QUEUED.fetch_sub(d.len() as u64, Relaxed);
                     }
@@ -518,9 +531,9 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         };
         let n = d.len() as u64;
         live.lag = QUEUED.load(Relaxed).saturating_sub(n);
-        vkback::lat::ev("bstart", n, live.lag);
+        xuma_liveproto::lat::ev("bstart", n, live.lag);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| live.run(&d)));
-        vkback::lat::ev("bend", n, 0);
+        xuma_liveproto::lat::ev("bend", n, 0);
         DRAWS.store(live.be.draws, Relaxed);
         DISPATCHES.store(live.be.dispatches, Relaxed);
         BUSY_US.store(live.busy_us, Relaxed);
@@ -529,8 +542,8 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
         let _ = btx.send(d);
         if r.is_err() {
             log_line("vkback live: renderer panicked on a batch; it stops (the title goes on)");
-            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
-            vkback::maporder::stop();
+            { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
+            xuma_liveproto::maporder::stop();
             // Keep draining so the title never waits on us.
             while let Ok(d) = drx.recv() {
                 QUEUED.fetch_sub(d.len() as u64, Relaxed);
@@ -545,7 +558,7 @@ fn renderer(rx: std::sync::mpsc::Receiver<Vec<u8>>) {
 /// timeline by the same watcher as vkback's.
 /// `dxil-probe`: `VKB_DXIL_PROBE`, else where it is installed.
 fn installed_probe() -> std::path::PathBuf {
-    std::env::var_os("VKB_DXIL_PROBE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| vkback::shader::installed_tool("dxil-probe").unwrap_or_else(|| vkback::shader::default_tool_path("dxil-probe")))
+    std::env::var_os("VKB_DXIL_PROBE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| xuma_shaderstore::shader::installed_tool("dxil-probe").unwrap_or_else(|| xuma_shaderstore::shader::default_tool_path("dxil-probe")))
 }
 
 /// The shader contract in the run's log: what is really in use, version by version.
@@ -559,11 +572,11 @@ fn log_contract(c: &xuma_translate::contract::Contract) {
 /// shader contract, checked: the database states it, and the render core's descriptors are the
 /// ones the shaders assume. `Err` names what is not. The run and `xuma xuma-warm` take the same.
 pub fn xuma_translations() -> Result<(std::path::PathBuf, std::path::PathBuf, xuma_translate::contract::Contract), String> {
-    let store = vkback::shaderstore::dir().ok_or("no shader store")?;
+    let store = xuma_shaderstore::store::dir().ok_or("no shader store")?;
     xuma_translate::contract::descriptors().agree("the translator", &xuma_render::contract::descriptors(), "the renderer").map_err(|e| format!("descriptor contract broken: {e}"))?;
-    let contract = vkback::shader::store_contract(&installed_probe())?;
-    let db = vkback::shaderdb::tr_path(&vkback::shaderstore::db_base(&store), &vkback::shader::store_name(&contract));
-    vkback::shaderdb::check(&db, &contract)?;
+    let contract = xuma_shaderstore::shader::store_contract(&installed_probe())?;
+    let db = xuma_shaderstore::shaderdb::tr_path(&xuma_shaderstore::store::db_base(&store), &xuma_shaderstore::shader::store_name(&contract));
+    xuma_shaderstore::shaderdb::check(&db, &contract)?;
     Ok((store, db, contract))
 }
 
@@ -588,7 +601,7 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
             log_line(&format!("xuma-render: did not start: shader contract: {e}"));
             eprintln!("xuma-render: ERROR did not start: shader contract: {e}");
             STOPPED.store(true, Relaxed);
-            vkback::cpusync::stop();
+            xuma_liveproto::cpusync::stop();
             return;
         }
     };
@@ -599,18 +612,18 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         Ok(Err(e)) => {
             log_line(&format!("xuma-render: did not start: {e}"));
             STOPPED.store(true, Relaxed);
-            vkback::cpusync::stop();
+            xuma_liveproto::cpusync::stop();
             return;
         }
         Err(_) => {
             log_line("xuma-render: panicked while starting");
             STOPPED.store(true, Relaxed);
-            vkback::cpusync::stop();
+            xuma_liveproto::cpusync::stop();
             return;
         }
     };
     // Page guards over the texture copies (the PE side reports the title's stores there).
-    r.on_guard = Some(Box::new(|v| vkback::texwatch::request_guards(v)));
+    r.on_guard = Some(Box::new(|v| xuma_liveproto::texwatch::request_guards(v)));
     r.on_stamps = Some(Box::new(|serial, stamps| {
         fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).stamps.extend(stamps.into_iter().map(|s| (serial, s)));
     }));
@@ -623,15 +636,15 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         fence_state().0.lock().unwrap_or_else(|p| p.into_inner()).signals.push_back((serial, fence, value));
         fence_state().1.notify_all();
     }));
-    // A title thread that waits before a store (`OP_LIVE_SYNC`, vkback cpusync.rs) is answered.
-    r.on_sync = Some(Box::new(|token, serial| vkback::cpusync::done(token, serial)));
-    // Page mappings in queue order (vkback maporder.rs, the protocol shared with the PE side):
+    // A title thread that waits before a store (`OP_LIVE_SYNC`, xuma_liveproto::cpusync) is answered.
+    r.on_sync = Some(Box::new(|token, serial| xuma_liveproto::cpusync::done(token, serial)));
+    // Page mappings in queue order (xuma_liveproto::maporder, the protocol shared with the PE side):
     // released to the remapper when the render queue reaches them, waited for before what follows.
     r.on_remap = Some(Box::new(|seq| {
-        if vkback::maporder::is_deferred(seq) && !vkback::maporder::release_and_wait(seq) {
+        if xuma_liveproto::maporder::is_deferred(seq) && !xuma_liveproto::maporder::release_and_wait(seq) {
             log_line(&format!("xuma-render: ERROR page-mapping copy {seq} not done after 5 s; the queue goes on without it (map-order)"));
         }
-        vkback::maporder::reached(seq);
+        xuma_liveproto::maporder::reached(seq);
     }));
     let (dev, timeline) = (r.g.dev.clone(), r.timeline());
     std::thread::Builder::new().name("xuma-fences".into()).spawn(move || watcher(dev, timeline)).ok();
@@ -647,8 +660,8 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.poll_held())).is_err() {
                         log_line("xuma-render: panicked while releasing held work; it stops (the title goes on)");
                         STOPPED.store(true, Relaxed);
-                        vkback::cpusync::stop();
-                        vkback::maporder::stop();
+                        xuma_liveproto::cpusync::stop();
+                        xuma_liveproto::maporder::stop();
                         return;
                     }
                     continue;
@@ -669,8 +682,8 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
         if !ok {
             log_line("xuma-render: panicked on a batch; it stops (the title goes on)");
             STOPPED.store(true, Relaxed);
-            vkback::cpusync::stop();
-            vkback::maporder::stop();
+            xuma_liveproto::cpusync::stop();
+            xuma_liveproto::maporder::stop();
             while let Ok(d) = rx.recv() {
                 QUEUED.fetch_sub(d.len() as u64, Relaxed);
             }
@@ -685,6 +698,7 @@ fn renderer_xuma(rx: std::sync::mpsc::Receiver<Vec<u8>>, m: std::sync::Arc<Memor
 
 /// The list stage's thread: each batch of the title through `Decoder::decode`, on to the renderer;
 /// the batches the renderer is done with come back for their buffers (`Decoder::reuse`).
+#[cfg(feature = "vkback")]
 fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>>, tx: std::sync::mpsc::Sender<vkback::live::Decoded>, back: std::sync::mpsc::Receiver<vkback::live::Decoded>) {
     umem::runtime_thread::mark();
     while let Ok(b) = rx.recv() {
@@ -704,7 +718,7 @@ fn decoder(mut dec: vkback::live::Decoder, rx: std::sync::mpsc::Receiver<Vec<u8>
         };
         if !sent {
             // The renderer is gone, or this stage is: keep draining so the title never waits on us.
-            { STOPPED.store(true, Relaxed); vkback::cpusync::stop(); }
+            { STOPPED.store(true, Relaxed); xuma_liveproto::cpusync::stop(); }
             QUEUED.fetch_sub(n, Relaxed);
             while let Ok(b) = rx.recv() {
                 QUEUED.fetch_sub(b.len() as u64, Relaxed);
@@ -729,14 +743,14 @@ extern "C" fn live_events(args: *mut c_void) -> i32 {
         if tx.is_none() {
             let (t, rx) = std::sync::mpsc::channel();
             std::thread::Builder::new().name("vkback-live".into()).spawn(move || {
-                vkback::prio::raise();
+                xuma_liveproto::prio::raise();
                 renderer(rx)
             }).ok();
             *tx = Some(t);
         }
         QUEUED.fetch_add(data.len() as u64, Relaxed);
-        vkback::frec::add(vkback::frec::C::RecvBytes, data.len() as u64);
-        vkback::lat::ev("recv", data.len() as u64, QUEUED.load(Relaxed));
+        xuma_liveproto::frec::add(xuma_liveproto::frec::C::RecvBytes, data.len() as u64);
+        xuma_liveproto::lat::ev("recv", data.len() as u64, QUEUED.load(Relaxed));
         let _ = tx.as_ref().unwrap().send(data);
         c.o[0] = QUEUED.load(Relaxed);
         0
@@ -745,13 +759,13 @@ extern "C" fn live_events(args: *mut c_void) -> i32 {
     0
 }
 
-/// A page-mapping copy registered, or about to be mapped (`OP_LIVE_REMAP`, vkback maporder.rs).
+/// A page-mapping copy registered, or about to be mapped (`OP_LIVE_REMAP`, xuma_liveproto::maporder).
 extern "C" fn live_remap(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     let seq = c.a[0];
     c.ret = 0;
     match c.a[3] {
-        REMAP_APPLYING => vkback::maporder::applied(seq),
+        REMAP_APPLYING => xuma_liveproto::maporder::applied(seq),
         what => {
             let n = c.a[2] as usize;
             let ranges: Vec<(u64, u64)> = if n == 0 || c.a[1] == 0 {
@@ -762,7 +776,7 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
             };
             // Deferred only while a renderer runs to release it.
             let deferred = what == REMAP_DEFERRED && LIVE_TX.lock().unwrap_or_else(|p| p.into_inner()).is_some() && !STOPPED.load(Relaxed);
-            if !vkback::maporder::register(seq, ranges, deferred) || !deferred || what != REMAP_DEFERRED {
+            if !xuma_liveproto::maporder::register(seq, ranges, deferred) || !deferred || what != REMAP_DEFERRED {
                 c.ret = 1;
             }
         }
@@ -774,36 +788,50 @@ extern "C" fn live_remap(args: *mut c_void) -> i32 {
 extern "C" fn live_remaps(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     if STOPPED.load(Relaxed) {
-        vkback::maporder::stop();
+        xuma_liveproto::maporder::stop();
     }
     let out = unsafe { std::slice::from_raw_parts_mut(c.a[0] as *mut u64, c.a[1] as usize) };
-    c.ret = vkback::maporder::take_released(out, std::time::Duration::from_millis(c.a[2]), c.a[3]) as i64;
+    c.ret = xuma_liveproto::maporder::take_released(out, std::time::Duration::from_millis(c.a[2]), c.a[3]) as i64;
     0
 }
 
 fn fill_overlay_outputs(c: &mut Call) {
-    c.o[0] = vkback::config_overlay::is_open() as u64;
-    let (scale_bits, fps_limit, upscaler) = vkback::config_overlay::live_pe_outputs();
-    c.o[1] = scale_bits;
-    c.o[2] = fps_limit;
-    c.o[3] = upscaler;
+    #[cfg(feature = "vkback")]
+    {
+        c.o[0] = vkback::config_overlay::is_open() as u64;
+        let (scale_bits, fps_limit, upscaler) = vkback::config_overlay::live_pe_outputs();
+        c.o[1] = scale_bits;
+        c.o[2] = fps_limit;
+        c.o[3] = upscaler;
+    }
+    // Without the legacy renderer there is no overlay: closed, and every live value "no change"
+    // (xuma-gpu-vk `sync_overlay_outputs`: scale 0, fps limit u32::MAX, upscaler 0), so the PE
+    // side keeps its own settings.
+    #[cfg(not(feature = "vkback"))]
+    {
+        c.o[0] = 0;
+        c.o[1] = 0;
+        c.o[2] = u64::from(u32::MAX);
+        c.o[3] = 0;
+    }
 }
 
 /// A hotkey went down in the HLE (`vkback::hotkey`): only counts a request, never waits.
 extern "C" fn live_hotkey(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
+    #[cfg(feature = "vkback")]
     vkback::hotkey::key(c.a[0] as u32);
     fill_overlay_outputs(c);
     c.ret = 0;
     0
 }
 
-/// Synchronisation on CPU access (`OP_LIVE_SYNC`, vkback cpusync.rs): waits for the answer to the
-/// `SYNC` event of token a0 and for the GPU to have run its write-backs.
+/// Synchronisation on CPU access (`OP_LIVE_SYNC`, xuma_liveproto::cpusync): waits for the answer to
+/// the `SYNC` event of token a0 and for the GPU to have run its write-backs.
 extern "C" fn live_sync(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     // A renderer that stopped (or never took the event) answers nothing.
-    c.ret = if STOPPED.load(Relaxed) || !vkback::cpusync::wait(c.a[0]) { 1 } else { 0 };
+    c.ret = if STOPPED.load(Relaxed) || !xuma_liveproto::cpusync::wait(c.a[0]) { 1 } else { 0 };
     0
 }
 
@@ -812,7 +840,7 @@ extern "C" fn live_arm(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     if c.a[0] != 0 {
         // SAFETY: xuma-gpu-vk passes the address of a function of that type, in this process.
-        vkback::texwatch::set_arm_now(unsafe { std::mem::transmute::<usize, extern "C" fn(*const u64, usize)>(c.a[0] as usize) });
+        xuma_liveproto::texwatch::set_arm_now(unsafe { std::mem::transmute::<usize, extern "C" fn(*const u64, usize)>(c.a[0] as usize) });
     }
     c.ret = 0;
     0
@@ -821,6 +849,7 @@ extern "C" fn live_arm(args: *mut c_void) -> i32 {
 /// Overlay navigation/toggle and live config sync (`OP_LIVE_OVERLAY`).
 extern "C" fn live_overlay(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
+    #[cfg(feature = "vkback")]
     match c.a[0] {
         1 => vkback::config_overlay::nav(c.a[1]),
         2 if c.a[1] != 0 && c.a[2] > 0 && c.a[2] <= 4096 => {
@@ -836,20 +865,21 @@ extern "C" fn live_overlay(args: *mut c_void) -> i32 {
     0
 }
 
-/// xuma-gpu-vk's note of a title present (`OP_LIVE_FRAME`, vkback frec.rs): stored, never waits.
+/// xuma-gpu-vk's note of a title present (`OP_LIVE_FRAME`, xuma_liveproto::frec): stored, never waits.
 extern "C" fn live_frame(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     // The id of the title's presenting thread (this call runs on it).
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64;
-    vkback::frec::pe_frame(c.a[0], [c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], tid]);
+    xuma_liveproto::frec::pe_frame(c.a[0], [c.a[1], c.a[2], c.a[3], c.a[4], c.a[5], tid]);
     c.ret = 0;
     0
 }
 
-/// The title's window, to present into (`vkback::present`).
+/// The title's window, to present into (`vkback::present` and `xuma_render::present`).
 extern "C" fn live_window(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     log_line(&format!("vkback live: the title's window {:#x} (client {}x{})", c.a[0], c.a[1], c.a[2]));
+    #[cfg(feature = "vkback")]
     vkback::present::set_game_window(c.a[0]);
     xuma_render::present::set_window(c.a[0]);
     c.ret = 0;
@@ -862,11 +892,11 @@ extern "C" fn cpu_read_slow(args: *mut c_void) -> i32 {
     })
 }
 
-/// The ranges vkback wants guarded (`vkback::texwatch::GUARD_REQUESTS`).
+/// The ranges the renderer wants guarded (`xuma_liveproto::texwatch::GUARD_REQUESTS`).
 extern "C" fn live_guards(args: *mut c_void) -> i32 {
     let c = unsafe { &mut *(args as *mut Call) };
     let out = c.a[0] as *mut u64;
-    let v = vkback::texwatch::take_requests(c.a[1] as usize);
+    let v = xuma_liveproto::texwatch::take_requests(c.a[1] as usize);
     for (i, &(a, n)) in v.iter().enumerate() {
         unsafe {
             *out.add(2 * i) = a;
@@ -975,10 +1005,11 @@ fn watcher(dev: ash::Device, timeline: vk::Semaphore) {
         }
         let now = std::time::Instant::now();
         let reached = unsafe { dev.get_semaphore_counter_value(timeline) }.unwrap_or(next).max(next);
-        vkback::lat::ev("reached", reached, next);
+        xuma_liveproto::lat::ev("reached", reached, next);
         // C9.4 (vkback slotstable.rs): the records the completed submissions' calls read are
         // compared with title memory before the title can learn of the completion (`f.done`
         // moves the fences behind it).
+        #[cfg(feature = "vkback")]
         vkback::slotstable::completed(reached);
         let mut f = m.lock().unwrap_or_else(|p| p.into_inner());
         while let Some(&(s, at)) = f.submits.front() {
@@ -1017,7 +1048,7 @@ extern "C" fn live_done(args: *mut c_void) -> i32 {
     }
     let n = f.ready.len().min(cap);
     if n > 0 {
-        vkback::lat::ev("handed", n as u64, f.ready[0].0);
+        xuma_liveproto::lat::ev("handed", n as u64, f.ready[0].0);
     }
     for (i, (fence, value)) in f.ready.drain(..n).enumerate() {
         unsafe {
