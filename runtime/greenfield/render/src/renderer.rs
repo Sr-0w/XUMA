@@ -943,8 +943,10 @@ impl Renderer {
     /// Plans the RT builds and copies of the list at position `pos` (front thread, list order:
     /// the identity map moves as the title's calls do).
     fn plan_rt(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec, range: std::ops::Range<usize>, sent: u64) {
-        let Some(rt) = self.rt.as_mut() else { return };
-        let bias = self.g.mem.device_bias();
+        // (RT taken out of `self` while it plans: its allocations ask the reclaimer, `Renderer::room`.)
+        let Some(mut rt) = self.rt.take() else { return };
+        let g = self.g.clone();
+        let bias = g.mem.device_bias();
         let mut ordinal = 0u32;
         for (k, c) in list.calls.iter().enumerate() {
             if c.entry != Entry::HwRtBuild as u16 && c.entry != Entry::HwRtCopy as u16 {
@@ -955,17 +957,20 @@ impl Renderer {
                 ordinal += 1;
                 continue;
             }
+            let position = self.position;
+            let mut room = |k, n| self.room(k, n);
+            let mut sp = crate::rt::Space { g: &g, room: &mut room };
             let rec = match decode::decode_call(c.entry, list_id, list.args(c)) {
                 Ok(r) => match r.call {
                     Call::HwRtBuild(bytes) => match frame::hwrt::parse_builds(bytes) {
-                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, sent),
+                        Ok(builds) => rt.plan_build(&mut sp, &builds, bias, position, sent),
                         Err(e) => {
                             rt.stats.builds_failed += 1;
                             rt.first_error.get_or_insert(format!("build record: {e}"));
                             crate::rt::RtRecord::default()
                         }
                     },
-                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&self.g, dest, src, mode, self.position),
+                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&mut sp, dest, src, mode, position),
                     _ => crate::rt::RtRecord::default(),
                 },
                 Err(_) => crate::rt::RtRecord::default(),
@@ -973,6 +978,7 @@ impl Renderer {
             self.t.rt.insert((pos, ordinal), rec);
             ordinal += 1;
         }
+        self.rt = Some(rt);
     }
 
     /// Whether `[a, a + n)` overlaps a live texture's title memory other than `id`'s.
@@ -1032,8 +1038,12 @@ impl Renderer {
         // Setup: the empty top level once, the top levels forgotten pointed at it; new images to
         // GENERAL, then their fills.
         let mut setup = self.tapes.take();
-        if let Some(rt) = self.rt.as_mut() {
-            let mut rec = match rt.start(&self.g) {
+        // (RT taken out of `self` while it plans: its allocations ask the reclaimer, `Renderer::room`.)
+        if let Some(mut rt) = self.rt.take() {
+            let g = self.g.clone();
+            let mut room = |k, n| self.room(k, n);
+            let mut sp = crate::rt::Space { g: &g, room: &mut room };
+            let mut rec = match rt.start(&mut sp) {
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
                     rt.first_error.get_or_insert(e);
@@ -1043,12 +1053,13 @@ impl Renderer {
             };
             // Entries of top levels forgotten, then the front's own compactions, before any list.
             rec.table.append(&mut rt.pending_table);
-            let own = rt.maintenance(&self.g);
+            let own = rt.maintenance(&mut sp);
             rec.compactions.extend(own.compactions);
             if !rec.is_empty() {
                 setup.rt.push(rec);
                 setup.op(crate::tape::Op::Rt(0));
             }
+            self.rt = Some(rt);
         }
         // The copies made since the last Execute: registered and guarded before their fills.
         self.settle_copies();
@@ -1057,8 +1068,8 @@ impl Renderer {
         self.reach();
         for id in std::mem::take(&mut self.refill) {
             if let Some(i) = self.images.get(id) {
-                { let t_fill = std::time::Instant::now(); self.fills.fill(&self.g, &mut setup, i, value); self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
-            }
+                { let t_fill = std::time::Instant::now(); if self.fills.refill_owed(&self.g, &mut setup, id, i, value) == crate::fill::Filled::Later { self.refill.push(id); } self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
+            } else { self.fills.forget(id); }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
                 xuma_debug::record(xuma_debug::Cat::Fill, "refill", id, value, 0);

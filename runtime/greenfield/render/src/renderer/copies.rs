@@ -48,10 +48,13 @@ impl Renderer {
                 continue;
             }
             let Some(&id) = self.derived.get(&inv.id) else { continue };
-            // A texture the GPU writes: which side holds its newest bytes decides (C8.7).
-            if inv.cause != umem::derived::Cause::Mapping && !self.gpu_written_told(id, &inv) {
-                continue;
-            }
+            // What it owes: for a texture the GPU writes, by which side holds the newest bytes (C8.7).
+            let owed = if inv.cause == umem::derived::Cause::Mapping { crate::fill::Owed::of(&inv) } else {
+                match self.gpu_written_owed(id, &inv) {
+                    Some(o) => o,
+                    None => continue,
+                }
+            };
             // A placed texture written while contested or unnamed ends (renderer/placed.rs).
             if inv.cause != umem::derived::Cause::Mapping && id & (1 << 63) != 0 && self.placed_written(id) {
                 continue;
@@ -75,6 +78,7 @@ impl Renderer {
             if !self.refill.contains(&id) {
                 self.refill.push(id);
             }
+            self.fills.owe(id, owed);
             self.counts.refills += 1;
         }
         // Registered again before the refills that follow are recorded, and before any later
@@ -203,12 +207,19 @@ impl Renderer {
             self.t.twins.insert(id, t);
         }
         for (id, ..) in fresh {
+            let mut later = false;
             if let Some(i) = self.images.get(id) {
                 let t_fill = std::time::Instant::now();
-                self.fills.fill(&self.g, setup, i, value);
+                later = self.fills.fill(&self.g, setup, i, value) == crate::fill::Filled::Later;
                 self.counts.fill_us += t_fill.elapsed().as_micros() as u64;
             }
             self.refill.retain(|&r| r != id);
+            self.fills.forget(id);
+            // Put off for want of staging memory: tried again at the next submission.
+            if later {
+                self.refill.push(id);
+                self.fills.owe(id, crate::fill::Owed::Whole);
+            }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
                 xuma_debug::record(xuma_debug::Cat::Fill, "fill", id, value, 0);
@@ -246,51 +257,46 @@ const FILL_AHEAD: u64 = 768 << 20;
 const FILL_CHUNK: u64 = 512 << 20;
 
 impl Renderer {
-    /// A content write over GPU-written texture `id`'s title memory (C8.7; the old renderer's
-    /// `derived_reach`, docs/xuma/one-write-path.md section 4): true when its image is to be
-    /// filled again from title memory. While the image holds GPU writes title memory does not
-    /// (`gpu_ahead`), a write of our own GPU work there is older than the image and is left; a
-    /// CPU store seen by page, or an exact write of part of it, cannot be merged with the image
-    /// (rule 32) and the fill takes title memory whole (the exact write) or nothing (the store).
-    /// A texture the GPU does not write is always filled again.
-    pub(super) fn gpu_written_told(&mut self, id: u64, inv: &umem::derived::Invalidation) -> bool {
+    /// What a content write over texture `id`'s title memory owes its image (C8.7; the old
+    /// renderer's `derived_reach`, one-write-path.md section 4), refilled by the bytes named
+    /// (`Fills::refill_owed`). A texture the GPU does not write owes what was written. One whose
+    /// image holds GPU writes title memory does not (`gpu_ahead`) owes only the bytes title
+    /// memory has newer ([`ahead_owes`]); `None`: nothing.
+
+    pub(super) fn gpu_written_owed(&mut self, id: u64, inv: &umem::derived::Invalidation) -> Option<crate::fill::Owed> {
+        use crate::fill::Owed;
         use umem::derived::Cause;
         if self.images.get(id).is_none_or(|i| i.info.desc.flags & 7 == 0) {
-            return true;
+            return Some(Owed::of(inv));
         }
-        // A copy a CPU write may be landing in has title memory as its authority (written back
-        // before the write and behind each submission since): what the write left is filled.
+        // A copy a CPU write is landing in has title memory as its authority where the write was
+        // synchronised (written back before it, `sync_cpu_access`): the store's block is filled.
         let open = self.cpu_open(id);
         if inv.cause == Cause::PageContent {
             self.back.open.remove(&id);
         }
-        let ahead = !open && self.back.gpu_ahead.contains(&id);
-        let s = &mut self.back.stats;
-        match (inv.cause, ahead) {
-            (Cause::GpuContent, true) => {
-                s.gpu_kept += 1;
-                false
-            }
-            (Cause::PageContent, true) => {
-                s.gpu_conflicts += 1;
-                let at = (inv.at, inv.stream);
-                umem::loud::fail("derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory", || format!("texture {id:#x}, store at {:#x}+{:#x}, stream {}", at.0 .0, at.0 .1, at.1));
-                false
-            }
-            (Cause::Content, true) if !inv.whole => {
-                s.gpu_conflicts += 1;
-                let at = (inv.at, inv.stream);
-                umem::loud::fail("derived: an exact title write of part of a texture copy that holds GPU writes not in title memory (the fill from title memory replaces all of it)", || format!("texture {id:#x}, write at {:#x}+{:#x}, stream {}", at.0 .0, at.0 .1, at.1));
-                self.back.gpu_ahead.remove(&id);
-                self.back.stats.gpu_refilled += 1;
-                true
-            }
-            _ => {
-                self.back.gpu_ahead.remove(&id);
-                s.gpu_refilled += 1;
-                true
-            }
+        if !self.back.gpu_ahead.contains(&id) || (inv.cause == Cause::Content && inv.whole) {
+            // Title memory is the newest everywhere it was written (or written whole).
+            self.back.gpu_ahead.remove(&id);
+            self.back.stats.gpu_refilled += 1;
+            return Some(Owed::of(inv));
         }
+        // Ahead: our own GPU's writes into its title memory are older than the image (left);
+        // exact title writes are merged byte for byte; a guard block it was not opened for cannot
+        // be merged (rule 32: the store's bytes are unknown).
+        let (kept, conflict) = ahead_owes(&inv.ranges, open);
+        if conflict {
+            self.back.stats.gpu_conflicts += 1;
+            let at = (inv.at, inv.stream);
+            umem::loud::fail("derived: a CPU store reported by page over a texture copy that holds GPU writes not in title memory", || format!("texture {id:#x}, store at {:#x}+{:#x}, stream {}", at.0 .0, at.0 .1, at.1));
+        }
+        if kept.is_empty() {
+            self.back.stats.gpu_kept += 1;
+            return None;
+        }
+        self.back.stats.gpu_refilled += 1;
+        // A part: the image stays newer elsewhere.
+        Some(Owed::of(&umem::derived::Invalidation { ranges: kept, cause: Cause::Content, whole: false, ..inv.clone() }))
     }
 
     /// The textures a list built for this submission writes (its targets, the resources its
@@ -304,5 +310,33 @@ impl Renderer {
                 self.back_ahead(id, range);
             }
         }
+    }
+}
+
+/// Of the writes `ranges` over a copy whose image is ahead of its title memory: the bytes title
+/// memory has newer (exact title writes; the guard blocks of a CPU store the copy was opened for,
+/// written back before it), and whether a guard block it was not opened for came too (rule 32:
+/// the store's bytes are unknown, nothing of it can be merged). Our own GPU's writes are older
+/// than the image: never owed.
+fn ahead_owes(ranges: &[(u64, u64, umem::derived::Writer)], open: bool) -> (Vec<(u64, u64, umem::derived::Writer)>, bool) {
+    use umem::derived::Writer;
+    let kept = ranges.iter().copied().filter(|r| r.2 == Writer::Title || (open && r.2 == Writer::TitlePage)).collect();
+    (kept, !open && ranges.iter().any(|r| r.2 == Writer::TitlePage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ahead_owes;
+    use umem::derived::Writer::{Gpu, Title, TitlePage};
+
+    /// C8.7 by bytes: over an image ahead of its title memory, exact title writes are merged,
+    /// our GPU's writes are left, a guard block is merged only where the CPU write was
+    /// synchronised (the copy open), else it is the conflict.
+    #[test]
+    fn a_copy_ahead_owes_only_what_title_memory_has_newer() {
+        let w = [(0x1000, 0x100, Title), (0x2000, 0x100, Gpu), (0x10000, 0x10000, TitlePage)];
+        assert_eq!(ahead_owes(&w, false), (vec![(0x1000, 0x100, Title)], true));
+        assert_eq!(ahead_owes(&w, true), (vec![(0x1000, 0x100, Title), (0x10000, 0x10000, TitlePage)], false));
+        assert_eq!(ahead_owes(&[(0x2000, 0x100, Gpu)], false), (vec![], false), "our own write: nothing");
     }
 }

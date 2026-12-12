@@ -51,6 +51,10 @@ pub(super) struct Back {
     /// is reported by page, or until the writer of a token published its bytes): title memory is
     /// kept their authority (written back behind each submission that writes them).
     pub(super) open: HashSet<u64>,
+    /// Of the textures to write back: those a CPU write needs only some bytes of (byte ranges from
+    /// the texture's start, `sync_cpu_access`). A texture written back for any other reason is
+    /// written back whole (its entry goes).
+    partial: std::collections::HashMap<u64, Vec<(u64, u64)>>,
     writes: std::collections::HashMap<u64, Vec<u64>>,
     pub(super) stats: BackStats,
     scratch: Vec<u64>,
@@ -113,11 +117,13 @@ impl Renderer {
         if self.back.readers.insert(id) {
             self.back.stats.readers = self.back.readers.len() as u64;
             self.back.ahead.insert(id);
+            self.back.partial.remove(&id);
             self.write_back_ahead();
         }
     }
 
     pub(super) fn back_gone(&mut self, id: u64) {
+        self.back.partial.remove(&id);
         self.back.gpu_ahead.remove(&id);
         self.back.open.remove(&id);
         if let Some(owner) = self.back.marks.remove(&id) {
@@ -149,6 +155,7 @@ impl Renderer {
         for id in ids.drain(..) {
             if self.back.readers.contains(&id) {
                 self.back.ahead.insert(id);
+                self.back.partial.remove(&id);
             }
         }
         self.back.scratch = ids;
@@ -176,17 +183,23 @@ impl Renderer {
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         let mut tape = self.tapes.take();
         let mut wrote: Vec<(u64, u64)> = Vec::new();
-        let mut back_ids: Vec<(u64, (u64, u64))> = Vec::new();
+        let mut back_ids: Vec<(u64, bool, Vec<(u64, u64)>)> = Vec::new();
         let mech = self.back.mech.as_mut().expect("made above");
         mech.completed(&self.g, done);
         for id in ids {
             let ok = match self.images.get(id) {
                 Some(img) if !img.depth && img.base == 0 => match img.info.address.filter(|&a| a != 0) {
                     Some(address) => {
-                        let ok = mech.record(&self.g, &mut tape, img.image, &img.info, address, value);
+                        let part = self.back.partial.remove(&id);
+                        let ok = mech.record_part(&self.g, &mut tape, img.image, &img.info, address, value, part.as_deref());
                         if ok {
-                            wrote.push((address, img.info.tiled_bytes.unwrap_or(0).max(1)));
-                            back_ids.push((id, (address, img.info.tiled_bytes.unwrap_or(0).max(1))));
+                            // What title memory now holds of the image: the part, or all of it.
+                            let ranges: Vec<(u64, u64)> = match &part {
+                                Some(p) => p.iter().map(|&(o, n)| (address + o, n)).collect(),
+                                None => vec![(address, img.info.tiled_bytes.unwrap_or(0).max(1))],
+                            };
+                            wrote.extend(ranges.iter().copied());
+                            back_ids.push((id, part.is_none(), ranges));
                         }
                         ok
                     }
@@ -211,10 +224,15 @@ impl Renderer {
             // The renderer's own write into title memory, at its position: the copies made from
             // those bytes are filled again before later work (C8.7).
             // (The written texture itself is not told: it holds those bytes.)
-            for &(id, (a, n)) in &back_ids {
-                umem::derived::wrote_at(a, n, self.position, self.derived_of.get(&id).map(|x| x.0), umem::derived::Writer::Gpu);
-                // Written back: title memory holds what the image does (C8.7).
-                self.back.gpu_ahead.remove(&id);
+            for (id, whole, ranges) in &back_ids {
+                for &(a, n) in ranges {
+                    umem::derived::wrote_at(a, n, self.position, self.derived_of.get(id).map(|x| x.0), umem::derived::Writer::Gpu);
+                }
+                // Written back whole: title memory holds what the image does (C8.7). A part leaves
+                // the image newer elsewhere.
+                if *whole {
+                    self.back.gpu_ahead.remove(id);
+                }
             }
             self.counts.gpu_writes += n as u64;
         }
@@ -252,6 +270,21 @@ impl Renderer {
             return 0;
         }
         self.back.stats.syncs_copies += ids.len() as u64;
+        // Only the bytes the write lands on: the pages' views met with each texture's memory
+        // (a texture already due whole stays whole).
+        let views = umem::pagesync::views_of_pages(&r.pages);
+        for &id in &ids {
+            if self.back.ahead.contains(&id) && !self.back.partial.contains_key(&id) {
+                continue;
+            }
+            let Some(&(_, (a, n))) = self.derived_of.get(&id) else { continue };
+            let part = part_of(&views, a, n);
+            if part.is_empty() {
+                self.back.partial.remove(&id);
+            } else {
+                self.back.partial.entry(id).or_default().extend(part);
+            }
+        }
         self.back.ahead.extend(ids);
         let before = self.serial;
         self.write_back_ahead();
@@ -288,6 +321,7 @@ impl Renderer {
         }
         if self.cpu_open(id) {
             self.back.ahead.insert(id);
+            self.back.partial.remove(&id);
         }
     }
 
@@ -300,9 +334,25 @@ impl Renderer {
     }
 }
 
+/// The bytes of a texture over title memory `[a, a + n)` that the title addresses `views` (the
+/// views of the pages a CPU write lands on) meet, as `(offset from a, length)`.
+fn part_of(views: &[(u64, u64)], a: u64, n: u64) -> Vec<(u64, u64)> {
+    views.iter().filter(|v| v.0 < a + n && a < v.0 + v.1).map(|v| (v.0.max(a) - a, (v.0 + v.1).min(a + n) - v.0.max(a))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synchronised CPU write writes back only the bytes of the texture its pages show: the
+    /// views met with the texture, clipped, from its start; a view outside it gives nothing.
+    #[test]
+    fn a_cpu_write_writes_back_the_bytes_its_pages_show() {
+        let a = 0x10_0000;
+        let views = [(a - 0x8000, 0x10000), (a + 0x30000, 0x10000), (a + 0x10_0000, 0x10000)];
+        assert_eq!(part_of(&views, a, 0x4_0000), vec![(0, 0x8000), (0x30000, 0x10000)]);
+        assert!(part_of(&views[2..], a, 0x4_0000).is_empty());
+    }
 
     #[test]
     fn a_lists_calls_say_what_it_may_write() {

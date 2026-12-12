@@ -91,6 +91,13 @@ impl Ring {
         Take::New
     }
 
+    /// The device refused a new block (the card is full): the oldest submitted submission that
+    /// reads a block, to wait for as at the bound, whatever the number of blocks; `None` when no
+    /// block is read by a submitted one (the fill is tried again later, nothing waited for).
+    pub fn refused(&self, use_value: u64) -> Option<u64> {
+        self.slots.iter().flatten().map(|s| s.last_use).filter(|&v| v < use_value).min()
+    }
+
     /// The owner made a block: its index; the fill takes `bytes` at its start.
     pub fn added(&mut self, bytes: u64, use_value: u64) -> usize {
         let slot = Some(Slot { head: bytes, last_use: use_value, touched: self.rounds });
@@ -133,6 +140,21 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block the device refused: the owner waits for the oldest submitted reader of a block,
+    /// below the bound too, and is told when there is none to wait for.
+    #[test]
+    fn a_refused_block_waits_for_the_oldest_submitted_reader() {
+        let mut r = Ring::new(100);
+        assert_eq!(r.refused(1), None, "no block: nothing to wait for");
+        assert_eq!(r.take(80, 1), Take::New);
+        r.added(80, 1);
+        assert_eq!(r.take(80, 2), Take::New, "below the bound a fill asks for a block");
+        assert_eq!(r.refused(2), Some(1), "refused: the reader of submission 1 is waited for");
+        assert_eq!(r.refused(1), None, "the submission being recorded is not waited for");
+        r.completed(1);
+        assert_eq!(r.take(80, 2), Take::At { block: 0, offset: 0 }, "after the wait the block is used again");
+    }
 
     /// Generated fills, submissions and completions against a model of the GPU: no byte of a
     /// block is handed out again before the GPU completed the submission that reads it; the ring

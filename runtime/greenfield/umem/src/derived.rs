@@ -1590,7 +1590,7 @@ mod tests {
     fn an_invalidation_names_the_written_bytes_of_every_writer() {
         let (mut l, mut r, n) = setup(2);
         l.map(B, &[n[1]]).unwrap(); // page 1 at A + PAGE and at B
-        let o = r.register(&mut l, Kind::TextureCopy, &[(A + 0x800, PAGE)]);
+        let _o = r.register(&mut l, Kind::TextureCopy, &[(A + 0x800, PAGE)]);
         r.advance(&mut l, 0);
         assert!(r.take_invalidated().is_empty());
         // An exact title write at A + 0x900, a guard block through the alias (B .. B + 0x400: the
