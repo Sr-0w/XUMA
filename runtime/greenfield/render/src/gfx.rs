@@ -316,7 +316,9 @@ pub fn vertex_input(g: &GraphicsState, sig: &[(String, u32, u32, u32)]) -> (Vec<
     let (mut binds, mut attrs, mut slots, mut refused) = (Vec::new(), Vec::new(), 0u16, 0u32);
     let mut next = [0u32; 16];
     for e in &g.inputs {
-        if e.slot > 15 {
+        // Beyond 16 bindings, or an instance step rate other than 1 (none in the title's
+        // states; Vulkan needs a divisor extension): refused, never read from other bytes.
+        if e.slot > 15 || (e.class == 1 && e.step_rate != 1) {
             refused += 1;
             continue;
         }
@@ -362,7 +364,15 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
         let ifaces: Vec<StageInterface<'_>> = stages.iter().map(|t| StageInterface { push_base: t.push_base, roots: &t.roots, user_words: &t.user_words, user_dwords: t.user_dwords }).collect();
         let push = PushProgram::compile(&ifaces)?;
         let vs = stages.iter().find(|t| t.stage == vk::ShaderStageFlags::VERTEX);
-        let (binds, attrs, vertex_slots, _refused) = vs.map_or((Vec::new(), Vec::new(), 0, 0), |v| vertex_input(g, &v.inputs));
+        let (binds, attrs, vertex_slots, refused) = vs.map_or((Vec::new(), Vec::new(), 0, 0), |v| vertex_input(g, &v.inputs));
+        if refused > 0 {
+            return Err(format!("{refused} vertex input elements the host cannot fetch (slot past 15, unknown format or instance step rate)"));
+        }
+        // The console's stencil operations past the API's eight (ONE, REPLACE_OP, AND, OR, XOR,
+        // NAND, NOR, XNOR: 9 to 16) have no Vulkan operation.
+        if g.stencil_enable && g.stencil_faces.iter().any(|f| f[..3].iter().any(|&o| !(1..=8).contains(&o))) {
+            return Err(format!("stencil operations outside the API's 1..8: {:?}", g.stencil_faces));
+        }
 
         let count = (g.rt_count as usize).min(8);
         let colors: Vec<vk::Format> = (0..count).map(|i| target_format(g.rt_formats[i])).collect();
@@ -684,6 +694,19 @@ mod tests {
             assert_eq!(target_format(dxgi), vkf, "{dxgi}");
             assert_eq!(crate::desc::buffer_format(dxgi).map(|f| f.bytes), Some(bytes), "{dxgi}");
         }
+    }
+
+    /// An instance step rate other than 1 and a slot past 15 are refused, not read as another.
+    #[test]
+    fn vertex_inputs_the_host_cannot_fetch_are_refused() {
+        let mut g = state();
+        g.inputs = vec![InputElement { name: "INST".into(), semantic_index: 0, format: 2, slot: 1, offset: 0, class: 1, step_rate: 2 }];
+        let sig = vec![("INST".into(), 0, 0, 0)];
+        assert_eq!(vertex_input(&g, &sig).3, 1);
+        g.inputs[0].step_rate = 1;
+        assert_eq!(vertex_input(&g, &sig).3, 0);
+        g.inputs[0].slot = 16;
+        assert_eq!(vertex_input(&g, &sig).3, 1);
     }
 
     #[test]
