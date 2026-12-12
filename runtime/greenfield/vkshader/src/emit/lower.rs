@@ -14817,6 +14817,69 @@ impl<'a> Lower<'a> {
         // The element the console's range check sees, before the host's
         // byte offset is made from it.
         let asked = index;
+        // RDNA2 range checking by dword 3's OOB_SELECT: 1 (structured, element only): an
+        // element at or past num_records touches nothing; 3 (raw): bytes at or past
+        // num_records (offset = index * stride + VGPR offset + instruction offset, soffset
+        // apart) read zeros and are not written. By address there is no host view to
+        // bound the access, so without this a store past the buffer's end lands in the
+        // memory after it, which the console's check drops (corruption G, 2026-12-04).
+        // A store goes only if all its bytes are inside (no title store straddles the end);
+        // a load where its first byte is. Mode 0's offset-within-stride half and mode 2
+        // (no check) stay as they were. The same check holds through a view the host binds
+        // over a root descriptor (the host view is not the console's range).
+        let by_address = self.root_address(src).is_some();
+        let over_root = !by_address
+            && matches!(&src, Source::Built { address, .. }
+                if self.x.native.layout.get(address.param).is_some_and(|rp| rp.root == RootType::Descriptor));
+        let bytes = narrow.map_or(4 * count as u32, |(bits, _)| bits / 8);
+        let inside = match &src {
+            _ if !by_address && !over_root => None,
+            Source::Built { words, .. } if (words[1] >> 28) & 3 == 1 => asked.map(|element| {
+                let n = self.s.m.i32(words[0]);
+                self.s.m.cmp(c, pred::IULT, element, n)
+            }),
+            Source::Built { words, bits, .. } if (words[1] >> 28) & 3 == 3 => {
+                let mut at = range_off;
+                if let Some(element) = asked {
+                    let stride = self.s.m.i32((bits >> 16) & 0x3fff);
+                    let skip = self.s.m.bin(c, Bin::Mul, element, stride);
+                    at = self.s.m.bin(c, Bin::Add, skip, at);
+                }
+                let n = self.s.m.i32(words[0]);
+                let first_in = self.s.m.cmp(c, pred::IULT, at, n);
+                Some(if store || atomic.is_some() {
+                    let k = self.s.m.i32(bytes - 1);
+                    let last = self.s.m.bin(c, Bin::Add, at, k);
+                    let last_in = self.s.m.cmp(c, pred::IULT, last, n);
+                    let no_wrap = self.s.m.cmp(c, pred::IUGE, last, at);
+                    let both = self.s.m.bin(c, Bin::And, last_in, no_wrap);
+                    self.s.m.bin(c, Bin::And, first_in, both)
+                } else {
+                    first_in
+                })
+            }
+            _ => None,
+        };
+        let written = store || atomic.is_some();
+        // Through the host's view over a root descriptor: lanes outside write nothing and read
+        // zeros. The store set bounds the root's bytes by the same check (`stores::set_of`), so
+        // what a program can write and what it says it writes agree.
+        let oob = if over_root { inside } else { None };
+        let guard = match (oob, written) {
+            (Some(i), true) => Some(match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, i),
+                None => i,
+            }),
+            _ => guard,
+        };
+        let zeroed = |l: &mut Self, x: V| match oob {
+            Some(i) if !written => {
+                let zero = l.s.m.i32(0);
+                let x = l.as_int(x);
+                l.s.m.select(l.cur, i, x, zero)
+            }
+            _ => x,
+        };
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -14956,7 +15019,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if self.root_address(src).is_some() {
+        if by_address {
             // Title memory by address: the byte in the view over it from here on.
             if let Some(element) = index {
                 if used.is_none_or(|u| u.stride != 1) {
@@ -14965,44 +15028,6 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            // RDNA2 range checking by dword 3's OOB_SELECT: 1 (structured, element only): an
-            // element at or past num_records touches nothing; 3 (raw): bytes at or past
-            // num_records (offset = index * stride + VGPR offset + instruction offset, soffset
-            // apart) read zeros and are not written. By address there is no host view to
-            // bound the access, so without this a store past the buffer's end lands in the
-            // memory after it, which the console's check drops (corruption G, 2026-12-04).
-            // A store goes only if all its bytes are inside (no title store straddles the end);
-            // a load where its first byte is. Mode 0's offset-within-stride half and mode 2
-            // (no check) stay as they were.
-            let bytes = narrow.map_or(4 * count as u32, |(bits, _)| bits / 8);
-            let inside = match &src {
-                Source::Built { words, .. } if (words[1] >> 28) & 3 == 1 => asked.map(|element| {
-                    let n = self.s.m.i32(words[0]);
-                    self.s.m.cmp(c, pred::IULT, element, n)
-                }),
-                Source::Built { words, bits, .. } if (words[1] >> 28) & 3 == 3 => {
-                    let mut at = range_off;
-                    if let Some(element) = asked {
-                        let stride = self.s.m.i32((bits >> 16) & 0x3fff);
-                        let skip = self.s.m.bin(c, Bin::Mul, element, stride);
-                        at = self.s.m.bin(c, Bin::Add, skip, at);
-                    }
-                    let n = self.s.m.i32(words[0]);
-                    let first_in = self.s.m.cmp(c, pred::IULT, at, n);
-                    Some(if store || atomic.is_some() {
-                        let k = self.s.m.i32(bytes - 1);
-                        let last = self.s.m.bin(c, Bin::Add, at, k);
-                        let last_in = self.s.m.cmp(c, pred::IULT, last, n);
-                        let no_wrap = self.s.m.cmp(c, pred::IUGE, last, at);
-                        let both = self.s.m.bin(c, Bin::And, last_in, no_wrap);
-                        self.s.m.bin(c, Bin::And, first_in, both)
-                    } else {
-                        first_in
-                    })
-                }
-                _ => None,
-            };
-            let written = store || atomic.is_some();
             if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside) {
                 off = byte;
             }
@@ -15070,6 +15095,7 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
+                let x = zeroed(self, x);
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
@@ -15263,6 +15289,7 @@ impl<'a> Lower<'a> {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
+                let x = zeroed(self, x);
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -15359,13 +15386,15 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                let x = zeroed(self, x.expect("a channel"));
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
+            let x = zeroed(self, x);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -16444,6 +16473,81 @@ mod tests {
         // The out-of-range address and its high half are replaced with zero.
         assert_eq!(checked.selects, other_mode.selects + 2);
         assert_eq!(checked.selects, offset_only.selects + 2);
+    }
+
+    /// A one-thread compute program that builds a buffer view over the root UAV in s0:s1 (not
+    /// spilled: the host binds its own view over the root) and stores v1 at v0's byte through it
+    /// (`store`) or loads from there into v1 and writes it to LDS.
+    fn lower_host_root_buffer(records: u32, word3: u32, store: bool) -> Result<Lowered, crate::ShaderError> {
+        let words = vec![
+            0xBE80_03FF | 2 << 16,
+            records, // s_mov_b32 s2, records
+            0xBE80_03FF | 3 << 16,
+            word3, // s_mov_b32 s3, word3
+            0x7E02_0280, // v_mov_b32 v1, 0
+            if store { 0xE070_1000 } else { 0xE030_1000 },
+            0x8000_0100, // buffer_store_dword / buffer_load_dword v1, v0, s[0:3], 0 offen
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![root(RootType::Descriptor, 0, 3)],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 0,
+                slot: 3,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15 | 2 << 1 | 1 << 7,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        assert!(!crate::spill::is_spilled(&native));
+        let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+    }
+
+    /// Memory audit M9: the console's range check holds through the host's own view over a root
+    /// descriptor too. Proof: RDNA2 buffer range checking by dword 3's OOB_SELECT (3: raw, the
+    /// VGPR and instruction offsets against num_records; out-of-range stores write nothing,
+    /// loads read zeros). Gap: only views reached by address (a spilled table) were checked, so
+    /// a store past num_records through a host root view wrote past the console's buffer, and
+    /// the store set could not bound what the program writes.
+    #[test]
+    fn a_host_root_view_keeps_the_consoles_range_check() {
+        let raw = 3 << 28;
+        let unchecked = 2 << 28;
+        let store = lower_host_root_buffer(256, raw, true).unwrap();
+        let store_off = lower_host_root_buffer(256, unchecked, true).unwrap();
+        // First and last byte inside.
+        assert_eq!(iult_count(&store), iult_count(&store_off) + 2, "a raw store checks its first and last byte");
+        let load = lower_host_root_buffer(256, raw, false).unwrap();
+        let load_off = lower_host_root_buffer(256, unchecked, false).unwrap();
+        assert_eq!(iult_count(&load), iult_count(&load_off) + 1, "a raw load checks its first byte");
+        assert_eq!(load.selects, load_off.selects + 1, "a load outside reads zero");
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.

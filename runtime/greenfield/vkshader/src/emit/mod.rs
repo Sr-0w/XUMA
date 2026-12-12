@@ -4006,8 +4006,8 @@ pub mod stores {
                                 _ => set.address = true,
                             }
                         }
-                        Source::Built { address, .. } => match native.layout.get(address.param) {
-                            Some(rp) if rp.root == RootType::Descriptor => set.roots.push((rp.slot, None)),
+                        Source::Built { address, words, .. } => match native.layout.get(address.param) {
+                            Some(rp) if rp.root == RootType::Descriptor => set.roots.push((rp.slot, root_span(inst, address, *words))),
                             _ => set.address = true,
                         },
                         _ => set.address = true,
@@ -4015,8 +4015,21 @@ pub mod stores {
                 }
             }
         }
+        // One span per root: from the lowest byte to past the highest (unbounded if any is).
         set.roots.sort_unstable();
-        set.roots.dedup();
+        let mut roots: Vec<(u8, Option<(u32, u32)>)> = Vec::new();
+        for (slot, span) in set.roots.drain(..) {
+            match roots.last_mut() {
+                Some(r) if r.0 == slot => {
+                    r.1 = match (r.1, span) {
+                        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+                        _ => None,
+                    };
+                }
+                _ => roots.push((slot, span)),
+            }
+        }
+        set.roots = roots;
         // One range per table: from the lowest descriptor to past the highest (unbounded if any is).
         set.tables.sort_unstable();
         let mut tables: Vec<(u8, u32, Option<u32>)> = Vec::new();
@@ -4033,6 +4046,34 @@ pub mod stores {
         }
         set.tables = tables;
         set
+    }
+
+    /// The bytes from a root descriptor's address that the buffer store or atomic `inst` can
+    /// write through a view the program builds over it (`Source::Built`): the console's range
+    /// check (RDNA2 buffer range checking, dword 3's OOB_SELECT) lets a raw view (3) touch only
+    /// its bytes `[0, num_records)` from the view's base, the VGPR and instruction offsets
+    /// checked, soffset added after the check. So the span is `[base + soffset, base + soffset +
+    /// num_records)` when the view's base is a fixed offset from the root address and soffset a
+    /// constant. Unknown otherwise: a structured check (1) bounds only the element, not the
+    /// offset in it; 0 and 2 are not bounded by num_records alone; a base or soffset computed at
+    /// run time moves the span.
+    fn root_span(inst: &crate::ir::Inst, address: &crate::resource::Address, words: [u32; 2]) -> Option<(u32, u32)> {
+        use crate::gfx10::{Fields, Operand, NULL};
+        if (words[1] >> 28) & 3 != 3 || address.dynamic.is_some() {
+            return None;
+        }
+        let Fields::Buffer { soffset, .. } = &inst.fields else {
+            return None;
+        };
+        let soffset = match *soffset {
+            Operand::Scalar { code: NULL, .. } => 0,
+            // Inline integers 0..=64.
+            Operand::Const(k @ 128..=192) => u64::from(k) - 128,
+            _ => return None,
+        };
+        let lo = u64::from(address.offset) + soffset;
+        let hi = lo + u64::from(words[0]);
+        (hi <= u64::from(u32::MAX)).then_some((lo as u32, hi as u32))
     }
 
     /// The meta's `stores` member (with its leading comma): `{"roots": [[slot, lo, hi], ...],

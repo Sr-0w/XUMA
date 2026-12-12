@@ -805,15 +805,16 @@ fn store_sets_name_the_tables_roots_and_addresses_stored_through() {
     assert_eq!(super::stores::meta_json(&looped), ",\"stores\":{\"roots\":[],\"tables\":[[0,64,96]],\"address\":false}");
     // A raw view the program builds over the root descriptor of slot 3 (s2:s3), as the title's
     // mesh shaders do over theirs: the root is stored through, unbounded.
-    let root = {
+    // dword 3 `word3`, num_records 256, soffset operand code `soffset`.
+    let root = |word3: u32, soffset: u32| {
         let words: &[u32] = &[
             0xBE88_0302, // s_mov_b32 s8, s2
             0xBE89_0303, // s_mov_b32 s9, s3
-            0xBE8A_03C1, // s_mov_b32 s10, -1
-            0xBE8B_03FF, 0x1101_4FAC, // s_mov_b32 s11, 0x11014fac
+            0xBE8A_03FF, 0x100, // s_mov_b32 s10, 256
+            0xBE8B_03FF, word3, // s_mov_b32 s11, word3
             0x7E02_0280, // v_mov_b32 v1, 0
             0x7E00_0280, // v_mov_b32 v0, 0
-            0xE070_1000, 0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 offen
+            0xE070_1000, 0x0002_0100 | soffset << 24, // buffer_store_dword v1, v0, s[8:11], soffset offen
             0xBF81_0000, // s_endpgm
         ];
         let mut native = program(words, true);
@@ -824,7 +825,13 @@ fn store_sets_name_the_tables_roots_and_addresses_stored_through() {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         super::stores::set_of(&native, &p, &res)
     };
-    assert_eq!(root, super::stores::StoreSet { roots: vec![(3, None)], tables: vec![], address: false });
+    assert_eq!(root(0x1101_4FAC, 0x80), super::stores::StoreSet { roots: vec![(3, None)], tables: vec![], address: false });
+    // OOB_SELECT 3 (raw): the console writes only bytes [0, num_records) of the view, soffset
+    // added after the check: bytes [soffset, soffset + num_records) from the root's address.
+    assert_eq!(root(0x3101_4FAC, 0x80).roots, vec![(3, Some((0, 256)))]);
+    assert_eq!(root(0x3101_4FAC, 0x84).roots, vec![(3, Some((4, 260)))], "an inline soffset of 4");
+    // soffset in an SGPR (s5): known only at run time.
+    assert_eq!(root(0x3101_4FAC, 0x05).roots, vec![(3, None)]);
     let none = set(&[0xBF81_0000]);
     assert_eq!(none, super::stores::StoreSet::default());
     assert_eq!(super::stores::meta_json(&none), ",\"stores\":{\"roots\":[],\"tables\":[],\"address\":false}");
