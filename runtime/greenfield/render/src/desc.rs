@@ -205,6 +205,27 @@ pub fn storage_format(f: vk::Format) -> vk::Format {
     }
 }
 
+/// Whether a shader view of format `dxgi` of a depth image reads its stencil plane: the stencil
+/// view formats (X32_TYPELESS_G8X24_UINT 22, X24_TYPELESS_G8_UINT 47, the console's
+/// X16_TYPELESS_G8_UINT 120), whatever the plane field says (vkback `viewdesc::components`).
+pub fn stencil_read(dxgi: u32, depth_image: bool) -> bool {
+    depth_image && matches!(dxgi, 22 | 47 | 120)
+}
+
+/// A `Shader4ComponentMapping` (3 bits per component: 0-3 source R, G, B, A; 4 zero; 5 one) made
+/// for a stencil view: the API reads the stencil in the green channel, a Vulkan stencil view in
+/// red; the other channels read zero (vkback `viewdesc::components`).
+pub fn stencil_mapping(mapping: u32) -> u32 {
+    // What each of the API's source channels reads in the Vulkan view.
+    const SOURCE: [u32; 4] = [4, 0, 4, 4];
+    let mut out = mapping & !0xfff;
+    for i in 0..4 {
+        let c = mapping >> (3 * i) & 7;
+        out |= if c < 4 { SOURCE[c as usize] } else { c } << (3 * i);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +276,24 @@ mod tests {
         assert_eq!(storage_format(vk::Format::R8G8B8A8_SRGB), vk::Format::R8G8B8A8_UNORM);
         assert_eq!(storage_format(vk::Format::B8G8R8A8_SRGB), vk::Format::B8G8R8A8_UNORM);
         assert_eq!(storage_format(vk::Format::R16G16B16A16_SFLOAT), vk::Format::R16G16B16A16_SFLOAT);
+    }
+
+    /// A stencil view reads the stencil plane in green, whatever its plane field; other views of
+    /// a depth image and colour images are untouched.
+    #[test]
+    fn stencil_views_read_the_stencil_in_green() {
+        assert!(stencil_read(47, true) && stencil_read(22, true) && stencil_read(120, true));
+        assert!(!stencil_read(47, false) && !stencil_read(41, true));
+        // The default mapping (R, G, B, A = 0, 1, 2, 3 with the always-set bit 0x1000).
+        let default = 0x1688;
+        let m = stencil_mapping(default);
+        let c = |i: u32| m >> (3 * i) & 7;
+        assert_eq!((c(0), c(1), c(2), c(3)), (4, 0, 4, 4));
+        assert_eq!(m & !0xfff, default & !0xfff);
+        // A mapping that puts green in red: the stencil in red.
+        let g_in_r = default & !7 | 1;
+        assert_eq!(stencil_mapping(g_in_r) & 7, 0);
+        // Constants stay constants.
+        assert_eq!(stencil_mapping(default & !(7 << 9) | 5 << 9) >> 9 & 7, 5);
     }
 }
