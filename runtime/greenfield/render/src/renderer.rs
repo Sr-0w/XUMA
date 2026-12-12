@@ -1392,6 +1392,7 @@ impl Renderer {
         // destroyed (docs/xuma/resource-lifetime.md).
         let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
         self.views.sweep(done.saturating_sub(64), done, &mut w);
+        self.placed_completed(done);
         self.images.set_submitted(self.serial);
         self.images.completed(&self.g, done);
         self.entries_lost();

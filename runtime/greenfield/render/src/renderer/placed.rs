@@ -65,6 +65,8 @@ pub(super) struct Placed {
     taken: std::collections::HashMap<u32, (u32, u32)>,
     /// Placed table entry -> the heap index of its descriptor (to move an entry, placed_table.rs).
     entry_slots: std::collections::HashMap<u32, u32>,
+    /// Records out of the table whose rows stay for work in flight (placed_table.rs `Leaving`).
+    leaving: super::placed_table::Leaving,
     next: u64,
     pub(super) stats: PlacedStats,
     /// The first failure of each kind (for the report).
@@ -279,7 +281,12 @@ impl Renderer {
                         let mover = self.placed.taken[&from];
                         let mover_slot = self.placed.entry_slots.get(&from).copied().unwrap_or(0);
                         self.heap.set_placed(to, mover.0, mover.1, mover_slot);
-                        self.placed.entries.insert(mover, to);
+                        // A leaving record keeps leaving from its new entry.
+                        if self.placed.entries.get(&mover) == Some(&from) {
+                            self.placed.entries.insert(mover, to);
+                        } else {
+                            self.placed.leaving.moved(mover, from, to);
+                        }
                         self.placed.taken.remove(&from);
                         self.placed.taken.insert(to, mover);
                         self.placed.entry_slots.insert(to, mover_slot);
@@ -302,13 +309,35 @@ impl Renderer {
         true
     }
 
-    /// Takes record `(w0, w1)` out of the placed table (its descriptor is the caller's to release).
+    /// Takes record `(w0, w1)` out of the placed table: named again it is made again, but its
+    /// row stays for the work submitted so far and the submission being built, which may probe
+    /// it (C9.4), and is emptied once the GPU passed them ([`Renderer::placed_completed`]). Its
+    /// descriptor is the caller's to release, through [`Renderer::placed_release_slot`] (the same
+    /// last use).
     pub(super) fn placed_table_take(&mut self, w0: u32, w1: u32) {
         if let Some(e) = self.placed.entries.remove(&(w0, w1)) {
-            self.placed.taken.remove(&e);
-            self.placed.entry_slots.remove(&e);
-            self.heap.set_placed(e, 0, 0, 0);
+            self.placed.leaving.push(self.serial + 1, e, (w0, w1));
         }
+    }
+
+    /// Releases a placed or alias view's arena slot `key` after the rows that name it
+    /// ([`Renderer::placed_table_take`]): once the GPU passed the submission being built.
+    pub(super) fn placed_release_slot(&mut self, key: [u32; 3]) {
+        self.views.release_placed(key, self.serial + 1);
+    }
+
+    /// The timeline reached `done`: rows of records that left the table and that no work in
+    /// flight may probe any more are emptied (unless another record took the entry since).
+    pub(super) fn placed_completed(&mut self, done: u64) {
+        let (taken, slots, heap) = (&mut self.placed.taken, &mut self.placed.entry_slots, &self.heap);
+        let entries = &self.placed.entries;
+        self.placed.leaving.completed(done, |e, r| {
+            if taken.get(&e) == Some(&r) && entries.get(&r) != Some(&e) {
+                taken.remove(&e);
+                slots.remove(&e);
+                heap.set_placed(e, 0, 0, 0);
+            }
+        });
     }
 
     /// Makes the image of placed texture `key` at `address` for a view from level `first`. `None`
@@ -359,7 +388,7 @@ impl Renderer {
         }
         for v in views {
             if let Some(k) = self.placed.views.remove(&v) {
-                self.views.release_placed(k, self.serial);
+                self.placed_release_slot(k);
             }
         }
         self.placed.textures.remove(&key);
