@@ -67,6 +67,8 @@ pub fn translate_dir(args: Vec<String>) -> i32 {
     files.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).map_or(0, |m| m.len())));
     // Per program with traversal loops: hash, found, lifted, why (pass E's offline statistics).
     let rq_rows = std::sync::Mutex::new(Vec::<String>::new());
+    // Per program: each unproven substitution of its lifts (`XUMA_RT_LIFT` pragmatic), one row each.
+    let rq_heuristics = std::sync::Mutex::new(Vec::<String>::new());
     let results: Vec<(String, String, Result<(), String>)> = files.par_iter().with_max_len(1).map(|p| {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
         let (stage, hash) = name.split_once('-').map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or_default();
@@ -81,7 +83,8 @@ pub fn translate_dir(args: Vec<String>) -> i32 {
                 let q = &h.ray_queries;
                 if q.found() > 0 {
                     let why = q.why.as_deref().unwrap_or("").replace(['\t', '\n'], " ");
-                    rq_rows.lock().unwrap().push(format!("{hash}\t{}\t{}\t{}\t{}\t{why}", q.found[0], q.found[1], q.lifted[0], q.lifted[1]));
+                    rq_rows.lock().unwrap().push(format!("{hash}\t{}\t{}\t{}\t{}\t{}\t{}\t{why}", q.found[0], q.found[1], q.lifted[0], q.lifted[1], q.heuristic, q.merge_heuristic));
+                    rq_heuristics.lock().unwrap().extend(q.heuristics.iter().map(|h| format!("{hash}\t{}", h.replace(['\t', '\n'], " "))));
                 }
                 Ok(())
             }
@@ -98,17 +101,23 @@ pub fn translate_dir(args: Vec<String>) -> i32 {
     let mut rows = rq_rows.into_inner().unwrap();
     if !rows.is_empty() {
         rows.sort();
-        let (mut full, mut part, mut none) = (0, 0, 0);
+        let (mut full, mut part, mut none, mut loops, mut heuristic, mut merges) = (0, 0, 0, 0, 0, 0);
         for r in &rows {
-            let f: Vec<u32> = r.split('\t').skip(1).take(4).map(|x| x.parse().unwrap_or(0)).collect();
+            let f: Vec<u32> = r.split('\t').skip(1).take(6).map(|x| x.parse().unwrap_or(0)).collect();
             let (found, lifted) = (f[0] + f[1], f[2] + f[3]);
             if lifted == found { full += 1 } else if lifted > 0 { part += 1 } else { none += 1 }
+            loops += lifted;
+            heuristic += f[4];
+            merges += f[5];
         }
-        let mut text = String::from("hash\tfound_bvh64\tfound_pair\tlifted_bvh64\tlifted_pair\twhy\n");
+        let mut text = String::from("hash\tfound_bvh64\tfound_pair\tlifted_bvh64\tlifted_pair\theuristic\tmerge_heuristic\twhy\n");
         text += &rows.join("\n");
         text.push('\n');
         fs::write(out.join("ray_queries.tsv"), text).unwrap();
-        println!("ray queries: programs with traversal loops {}, lifted fully {full}, partly {part}, fell back {none}", rows.len());
+        println!("ray queries: programs with traversal loops {}, lifted fully {full}, partly {part}, fell back {none}; loops lifted {loops}, on a heuristic substitution {heuristic}, cross-query merges on a heuristic {merges}", rows.len());
+        let mut h = rq_heuristics.into_inner().unwrap();
+        h.sort();
+        fs::write(out.join("ray_query_heuristics.tsv"), h.join("\n") + "\n").unwrap();
     }
     0
 }

@@ -417,6 +417,8 @@ pub(super) struct Plan {
     pub lifted: [u16; 2],
     /// Why the first loop left in software was.
     pub first_skip: Option<String>,
+    /// Cross-query merges resting on a heuristic (pragmatic mode): the merge block and why.
+    pub merge_heuristic: Vec<(usize, String)>,
 }
 
 /// Why a program whose lifted form the lowering refused keeps its software
@@ -440,6 +442,14 @@ impl Plan {
             lifted: self.lifted,
             heuristic: u16::try_from(self.query_list.iter().filter(|q| !q.heuristic.is_empty()).count()).unwrap_or(u16::MAX),
             why: self.first_skip.clone(),
+            heuristics: self
+                .query_list
+                .iter()
+                .enumerate()
+                .flat_map(|(i, q)| q.heuristic.iter().map(move |h| format!("Q{i} B{}: {h}", q.header)))
+                .chain(self.merge_heuristic.iter().filter(|(b, _)| self.merged_by_block.contains_key(b)).map(|(b, h)| format!("merge B{b}: {h}")))
+                .collect(),
+            merge_heuristic: u16::try_from(self.merged_by_block.keys().filter(|b| self.merge_heuristic.iter().any(|(m, _)| m == *b)).count()).unwrap_or(u16::MAX),
         }
     }
 
@@ -1047,100 +1057,7 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
                 for &ds in &other.bvh32_preloop_dead {
                     other_dead_sites.insert(ds);
                 }
-                // Seed every entry input `other` actually reads when lifted!
-                let seed_input = |other_seeds: &mut Vec<(Value, usize)>, v: Value| {
-                    if ir.def_phi.get(&v).is_some_and(|&(b, _)| b == other.header) {
-                        if let Some(ev) = ir.header_phi_entry_val(v, &other.loop_blocks) {
-                            other_seeds.push((ev, other.header));
-                        } else {
-                            for &ep in &other.entry_preds {
-                                if let Some(pos) = parts.p.blocks[other.header].preds.iter().position(|&x| x == ep)
-                                    && let Some(&(_, pi)) = ir.def_phi.get(&v)
-                                {
-                                    other_seeds.push((parts.p.blocks[other.header].phis[pi].args[pos], ep));
-                                }
-                            }
-                        }
-                    } else {
-                        other_seeds.push((v, other.header));
-                    }
-                };
-                for c in 0..3 {
-                    seed_input(&mut other_seeds, other.origin_vals[c]);
-                    seed_input(&mut other_seeds, other.dir_vals[c]);
-                }
-                seed_input(&mut other_seeds, other.tmax_val);
-                if let TMin::Value(v) = other.tri_info.tmin {
-                    other_seeds.push((v, other.header));
-                }
-                match other.inst_block_info.mask {
-                    InstanceMask::Const(_) => {}
-                    InstanceMask::Value(v) | InstanceMask::ValueShr24(v) => {
-                        other_seeds.push((v, other.header));
-                    }
-                }
-                if let Some(df) = other.inst_block_info.dyn_ray_flags {
-                    other_seeds.push((df, other.header));
-                }
-                if let TlasKind::Heap { dynamic: Some(v), .. } = other.tlas_info.kind {
-                    other_seeds.push((v, other.header));
-                }
-                // Also seed all header PHIs explicitly read inside `other`'s callback (user accumulators or invariants)!
-                if let Some(cb) = &other.tri_info.callback {
-                    let cb_sites_set: HashSet<Site> = callback_sites(parts.p, cb).into_iter().collect();
-                    for phi in &parts.p.blocks[other.header].phis {
-                        if matches!(phi.reg, Reg::V(_))
-                            && other.tri_info.flags_phi != Some(phi.value)
-                        {
-                            let expanded = expand_forward_in_loop(&ir, phi.value, other.header, &other.loop_blocks);
-                            let explicitly_read_in_cb = expanded.iter().any(|&v| {
-                                ir.inst_uses.get(&v).is_some_and(|us| {
-                                    us.iter().any(|&u| {
-                                        cb_sites_set.contains(&u)
-                                            && ir.inst(u).reads.iter().any(|&(reg, rv)| {
-                                                rv == v && is_explicit_read(ir.inst(u), reg)
-                                            })
-                                    })
-                                })
-                            });
-                            if explicitly_read_in_cb {
-                                seed_input(&mut other_seeds, phi.value);
-                            }
-                        }
-                    }
-                    for &(_, src_v) in &cb.forwarded_in_loop_vals {
-                        seed_input(&mut other_seeds, src_v);
-                    }
-                }
-                // Its committed node pointers' starting values: read by its query whatever its
-                // active mask (`hit ? H(start) : start`), followed through it for a chain.
-                for hp in [other.tri_info.hit_tri_phi, other.tri_info.hit_inst_phi].into_iter().flatten() {
-                    let Some(seed) = ir.header_phi_entry_val(hp, &other.loop_blocks) else {
-                        seed_input(&mut other_seeds, hp);
-                        continue;
-                    };
-                    other_seeds.push((seed, other.header));
-                    let outs: Vec<Value> = committed_outs(&ir, other, hp);
-                    for &o in &outs {
-                        hit_lives.insert(o, seed);
-                    }
-                    hit_seeds.entry(seed).or_default().extend(outs);
-                }
-                // Also seed pre-loop initial values for active_mask inactive-lane preservation!
-                if other.active_mask.is_some() {
-                    for hp in [
-                        other.tri_info.hit_tri_phi,
-                        other.tri_info.hit_inst_phi,
-                        other.tri_info.hit_u_phi,
-                        other.tri_info.hit_v_phi,
-                        other.tri_info.hit_ff_phi,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        seed_input(&mut other_seeds, hp);
-                    }
-                }
+                other_seeds.extend(walk_inputs(parts, &ir, other, &mut hit_seeds, &mut hit_lives));
             }
             let _ = &all_active_blocks;
 
@@ -1858,6 +1775,110 @@ fn analyze_bvh32_structure(
     })
 }
 
+/// What walk `other`'s query reads once lifted, each with the block it is read for: its ray,
+/// TMin and TMax, instance mask, dynamic flags, structure, the header joins its kept callback
+/// reads, its committed node pointers' starting values (each also recorded in `hit_seeds` and
+/// `hit_lives` for a chain) and, with an active mask, the committed state's starting values its
+/// inactive lanes keep. A header join's value is given as its entry values.
+fn walk_inputs(parts: &Parts<'_>, ir: &IrIndex<'_>, other: &LoopCandidate, hit_seeds: &mut HashMap<Value, Vec<Value>>, hit_lives: &mut HashMap<Value, Value>) -> Vec<(Value, usize)> {
+    let mut other_seeds: Vec<(Value, usize)> = Vec::new();
+    // Seed every entry input `other` actually reads when lifted!
+    let seed_input = |other_seeds: &mut Vec<(Value, usize)>, v: Value| {
+        if ir.def_phi.get(&v).is_some_and(|&(b, _)| b == other.header) {
+            if let Some(ev) = ir.header_phi_entry_val(v, &other.loop_blocks) {
+                other_seeds.push((ev, other.header));
+            } else {
+                for &ep in &other.entry_preds {
+                    if let Some(pos) = parts.p.blocks[other.header].preds.iter().position(|&x| x == ep)
+                        && let Some(&(_, pi)) = ir.def_phi.get(&v)
+                    {
+                        other_seeds.push((parts.p.blocks[other.header].phis[pi].args[pos], ep));
+                    }
+                }
+            }
+        } else {
+            other_seeds.push((v, other.header));
+        }
+    };
+    for c in 0..3 {
+        seed_input(&mut other_seeds, other.origin_vals[c]);
+        seed_input(&mut other_seeds, other.dir_vals[c]);
+    }
+    seed_input(&mut other_seeds, other.tmax_val);
+    if let TMin::Value(v) = other.tri_info.tmin {
+        other_seeds.push((v, other.header));
+    }
+    match other.inst_block_info.mask {
+        InstanceMask::Const(_) => {}
+        InstanceMask::Value(v) | InstanceMask::ValueShr24(v) => {
+            other_seeds.push((v, other.header));
+        }
+    }
+    if let Some(df) = other.inst_block_info.dyn_ray_flags {
+        other_seeds.push((df, other.header));
+    }
+    if let TlasKind::Heap { dynamic: Some(v), .. } = other.tlas_info.kind {
+        other_seeds.push((v, other.header));
+    }
+    // Also seed all header PHIs explicitly read inside `other`'s callback (user accumulators or invariants)!
+    if let Some(cb) = &other.tri_info.callback {
+        let cb_sites_set: HashSet<Site> = callback_sites(parts.p, cb).into_iter().collect();
+        for phi in &parts.p.blocks[other.header].phis {
+            if matches!(phi.reg, Reg::V(_))
+                && other.tri_info.flags_phi != Some(phi.value)
+            {
+                let expanded = expand_forward_in_loop(ir, phi.value, other.header, &other.loop_blocks);
+                let explicitly_read_in_cb = expanded.iter().any(|&v| {
+                    ir.inst_uses.get(&v).is_some_and(|us| {
+                        us.iter().any(|&u| {
+                            cb_sites_set.contains(&u)
+                                && ir.inst(u).reads.iter().any(|&(reg, rv)| {
+                                    rv == v && is_explicit_read(ir.inst(u), reg)
+                                })
+                        })
+                    })
+                });
+                if explicitly_read_in_cb {
+                    seed_input(&mut other_seeds, phi.value);
+                }
+            }
+        }
+        for &(_, src_v) in &cb.forwarded_in_loop_vals {
+            seed_input(&mut other_seeds, src_v);
+        }
+    }
+    // Its committed node pointers' starting values: read by its query whatever its
+    // active mask (`hit ? H(start) : start`), followed through it for a chain.
+    for hp in [other.tri_info.hit_tri_phi, other.tri_info.hit_inst_phi].into_iter().flatten() {
+        let Some(seed) = ir.header_phi_entry_val(hp, &other.loop_blocks) else {
+            seed_input(&mut other_seeds, hp);
+            continue;
+        };
+        other_seeds.push((seed, other.header));
+        let outs: Vec<Value> = committed_outs(ir, other, hp);
+        for &o in &outs {
+            hit_lives.insert(o, seed);
+        }
+        hit_seeds.entry(seed).or_default().extend(outs);
+    }
+    // Also seed pre-loop initial values for active_mask inactive-lane preservation!
+    if other.active_mask.is_some() {
+        for hp in [
+            other.tri_info.hit_tri_phi,
+            other.tri_info.hit_inst_phi,
+            other.tri_info.hit_u_phi,
+            other.tri_info.hit_v_phi,
+            other.tri_info.hit_ff_phi,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            seed_input(&mut other_seeds, hp);
+        }
+    }
+    other_seeds
+}
+
 /// Live-out `v` of walk `cand` when it is the walk's spill register (G2 exception, lead
 /// 2026-12-08, g2-ray-queries.md): a VGPR the walk writes with `v_writelane_b32` (by lane number,
 /// whatever EXEC is) is the console compiler's storage for the walk's scalar state (its stack);
@@ -2049,7 +2070,8 @@ fn finalize_candidate(
     let (kept_blocks, kept_sites) = cand.tri_info.callback.as_ref().map_or_else(Default::default, |cb| kept_code(p, cb));
     let konst = |v: Value| ir.const_val(v);
     let no_accs: HashSet<Value> = HashSet::new();
-    let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds, callback_only: false, acc_vals: &no_accs };
+    let own_inputs: HashSet<Value> = walk_inputs(parts, ir, cand, &mut HashMap::new(), &mut HashMap::new()).into_iter().map(|(v, _)| v).collect();
+    let replaced = Replaced { own: &cand.loop_blocks, others: other_skipped, others_inputs: &others_inputs, sites: &sites, st, kept_blocks: &kept_blocks, kept_sites: &kept_sites, konst: &konst, hit_seeds, callback_only: false, acc_vals: &no_accs, own_inputs: Some(&own_inputs) };
     for &v in &unproven {
         let mut proof = observable_past(p, v, true, &replaced);
         if proof.is_err()
@@ -5328,6 +5350,27 @@ pub(super) struct Replaced<'r> {
     /// values they carry out), which do take the callback's values past the walk; reaching one is
     /// refused.
     pub acc_vals: &'r HashSet<Value>,
+    /// What the walk's own query reads (`walk_inputs`: ray, TMin, TMax, mask, flags, structure,
+    /// committed starts, the header joins its kept callback reads; header joins as their entry
+    /// values), where known. A value made past the walk that comes around an enclosing loop
+    /// into the walk is observed only if it is one of these: the walk's other code is the
+    /// query's, and every value the walk leaves is the query's result or a constant.
+    pub own_inputs: Option<&'r HashSet<Value>>,
+}
+
+impl Replaced<'_> {
+    /// Whether values `reads`, made past the walk and read again inside it (an enclosing loop),
+    /// reach only code the query replaces ([`Replaced::own_inputs`]).
+    fn only_walk_internal(&self, reads: impl IntoIterator<Item = Value>) -> bool {
+        only_walk_internal(self.own_inputs, super::super::shader::rt_spill_exception(), reads)
+    }
+}
+
+/// [`Replaced::only_walk_internal`]: none of `reads` is an input of the walk's query (`inputs`,
+/// unknown: refused). Not with the spill exception, whose live-out takes the walk's entry value.
+pub(super) fn only_walk_internal(inputs: Option<&HashSet<Value>>, spill_exception: bool, reads: impl IntoIterator<Item = Value>) -> bool {
+    let Some(inputs) = inputs else { return false };
+    !spill_exception && reads.into_iter().all(|a| !inputs.contains(&a))
 }
 
 /// Whether `inst` at `site` overwrites VGPR `reg` whole in every lane that runs it, so the
@@ -5663,7 +5706,7 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                     continue;
                 }
                 if inside {
-                    if reads.iter().any(|(_, a)| past.contains(a)) {
+                    if reads.iter().any(|(_, a)| past.contains(a)) && !r.only_walk_internal(reads.iter().map(|&(_, a)| a).chain([ph.value])) {
                         return Ok(Err(format!("B{bb}: a join of the walk takes it (an enclosing loop)")));
                     }
                     continue;
@@ -5777,7 +5820,7 @@ fn observed_past_once(p: &Program, starts: &[Value], start_in_walk: bool, r: &Re
                     continue;
                 }
                 if inside {
-                    if reads.iter().any(|(a, _)| past.contains(a)) {
+                    if reads.iter().any(|(a, _)| past.contains(a)) && !r.only_walk_internal(reads.iter().map(|&(a, _)| a)) {
                         return Ok(Err(format!("B{bb} {:#x} {} in the walk reads it (an enclosing loop)", inst.machine.offset, inst.name())));
                     }
                     continue;
@@ -6258,6 +6301,7 @@ fn find_merged_attr_loads(
         let db = ir.def_inst.get(&v).map(|s| s.0).or_else(|| ir.def_phi.get(&v).map(|d| d.0));
         pragmatic && db.is_some_and(|db| ir.rpo[db] < first_walk)
     };
+    let merge_heuristic: std::cell::RefCell<Vec<(usize, String)>> = std::cell::RefCell::new(Vec::new());
     let resolve_unique_query = |start: Value,
                                 owner: &HashMap<Value, usize>,
                                 merge_block: usize,
@@ -6294,6 +6338,7 @@ fn find_merged_attr_loads(
                 if why {
                     eprintln!("HWRT-MERGE-HEURISTIC B{merge_block}: {v:?}, made before every walk, taken as no query");
                 }
+                merge_heuristic.borrow_mut().push((merge_block, format!("{v:?}, made before every walk, taken as no query")));
                 saw_zero = true;
                 continue;
             }
@@ -6825,7 +6870,8 @@ fn find_merged_attr_loads(
                 }
             }
         }
-    }
+    }    let mut seen = HashSet::new();
+    plan.merge_heuristic.extend(merge_heuristic.into_inner().into_iter().filter(|(b, _)| seen.insert(*b)));
 }
 
 /// Builds the execution condition `(reach ∧ guard)` holding at `site`.

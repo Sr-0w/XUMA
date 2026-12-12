@@ -287,6 +287,7 @@ fn ray_query_program_with(positions: bool) -> HostShader {
             lifted: [1, 0],
             heuristic: 0,
             why: None,
+            ..Default::default()
         },
     }
 }
@@ -557,4 +558,21 @@ fn hit_markers_tell_a_hit_and_which_query() {
             }
         }
     }
+}
+
+/// C10, a walk in an enclosing loop: a value the walk leaves that comes around the enclosing loop
+/// into the walk again reaches only the code the query replaces, unless the query reads it (its
+/// ray, TMin, TMax, mask, flags, structure, committed starts, what its kept callback reads). The
+/// replaced walk reads nothing else, and every value it leaves is the query's result or a
+/// constant. Unknown inputs, an input among the reads, or the spill exception (whose live-out
+/// carries the entry value through) keep the refusal.
+#[test]
+fn a_value_back_into_the_replaced_walk_is_observed_only_through_its_inputs() {
+    use super::rayquery::only_walk_internal;
+    use crate::ir::Value;
+    let inputs: std::collections::HashSet<Value> = [Value(10), Value(11)].into_iter().collect();
+    assert!(only_walk_internal(Some(&inputs), false, [Value(3), Value(4)]));
+    assert!(!only_walk_internal(Some(&inputs), false, [Value(3), Value(11)]), "a ray input");
+    assert!(!only_walk_internal(None, false, [Value(3)]), "inputs not known");
+    assert!(!only_walk_internal(Some(&inputs), true, [Value(3)]), "the spill exception");
 }

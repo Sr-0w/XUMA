@@ -378,6 +378,10 @@ pub struct RayQueries {
     pub heuristic: u16,
     /// Why the first loop not lifted was not (short).
     pub why: Option<String>,
+    /// Every unproven substitution of the lifted queries and merges, one line each.
+    pub heuristics: Vec<String>,
+    /// Cross-query merges resting on a heuristic (pragmatic mode).
+    pub merge_heuristic: u16,
 }
 
 impl RayQueries {
