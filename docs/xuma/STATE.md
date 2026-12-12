@@ -1,5 +1,41 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 night: first integration run (xr80): lit, textured world; no device loss in 420 s
+
+Build: xuma/integration d588e1e. It merges the descriptors, commands, memory and stream-rt audits.
+The translator is not merged yet: it needs a rebake.
+
+### Fixed
+- **Lighting tiles shade.** Probe 2285 counts 3.7 M fragments over 28 class draws; xr77 counted 0.
+  - Cause: the title writes the D16S8 class buffer through R16 and R8 UAV views of its planes.
+  - Fix: colour twins per plane, copied directly through maintenance8.
+- **The opening scene displays lit and textured.** Screenshots xr80/s150 and s156 show Lucia's face
+  in the cutscene, then the mangrove with sky and vegetation.
+- **No device loss in 420 s.** xr76 and xr77 lost the device after 3-4 min.
+
+### Open
+1. **Characters stay in bind pose.** Watch probe on mesh 244ca58c:
+   - the palette t0[4] holds real rows, but the same bytes from frame to frame, and nothing writes it;
+   - the per-instance records (root SRV 3) read all zeros.
+
+   The producer is being traced in Ghidra and the ISA (translator agent).
+2. **Washed-out image** (white veil in the cutscene) and **purple fringes on the clouds**.
+3. **Dark ground or water.**
+4. **VRAM**: heap 1 at 12.6/15.4 GB, of which:
+   - texture copies 10.2 GB;
+   - own targets 2.6 GB;
+   - twins 0.33 GB.
+
+   The census counts:
+   - 245k GPU->GPU overlaps (nearly all partial, through page aliases);
+   - 264k GPU->copy overlaps;
+   - 507 declared reuses, 14k discards;
+   - 250 title writes over GPU textures.
+
+   Owners: memory session 2 (M20, M7) and the umem windows (b995dabe).
+5. Since this build, the commands audit removed the per-Execute barrier, which the console
+   evidence proved needless: the console issues no flush at an ExecuteCommandList boundary.
+
 ## 2026-12-12 evening: gameplay runs suspended; completeness and wiring audit in five domains
 
 ### What the runs showed
