@@ -2802,7 +2802,11 @@ fn find_leaf_fetch_info(
         }
         let block = &ir.p.blocks[b];
         for (i, inst) in block.insts.iter().enumerate() {
-            if inst.name() == "global_load_dwordx4" {
+            // The leaf fetch reads at the node's own address (`node | 48`, no instruction
+            // offset); a load at an offset reads another node field (the console's compiler
+            // reads the triangle node's words at `inst_offset` from the node address).
+            let at_node = matches!(inst.fields, Fields::Flat { offset: 0, .. });
+            if inst.name() == "global_load_dwordx4" && at_node {
                 if found.is_some() {
                     return Err("multiple global_load_dwordx4 inside BVH loop".to_owned());
                 }

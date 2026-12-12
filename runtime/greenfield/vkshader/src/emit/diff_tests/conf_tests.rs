@@ -825,7 +825,6 @@ pub(super) const KNOWN: &[(&str, &str, &str)] = &[
     // "cannot determine TMin", "tlas_base_lo has no def"). The programs still translate, with the
     // software walk over the console's structure. Not a mistranslation: a limit of the lifter's
     // genericity (docs/xuma/shader-conformance.md, "Ray queries").
-    ("rt/shadow ray", "vulkan", "the loop is found, not lifted"),
     ("rt/candidates accepted by the shader", "vulkan", "the loop is found, not lifted"),
 ];
 
