@@ -101,6 +101,9 @@ pub struct Rec {
     arm: Option<(f64, f64, f64)>,
     /// gpuprof runs for the current frame because of the window.
     pub profiling: bool,
+    /// Every thread's CPU time by group (`tcpu=`, threadcpu.rs), made at the first record.
+    #[cfg(windows)]
+    threads: Option<crate::threadcpu::Census>,
 }
 
 /// What the present step does with gpuprof after [`Rec::at_present`].
@@ -176,6 +179,11 @@ impl Rec {
         if !own.is_empty() {
             line.push(' ');
             line.push_str(own);
+        }
+        #[cfg(windows)]
+        {
+            line.push(' ');
+            line.push_str(&self.threads.get_or_insert_with(crate::threadcpu::Census::new).words());
         }
         line.push_str(" |");
         for &crate::lat::Label { k, t, n: cnt, own } in &prof {

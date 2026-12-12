@@ -8,6 +8,7 @@
 //! - [`prio`]: Renderer thread priority.
 //! - [`lat`]: Latency event trace (`VKB_LAT`).
 //! - [`frec`]: Frame flight recorder (`OP_LIVE_FRAME` and per-frame counters).
+//! - [`threadcpu`]: Every thread's CPU time by group, for the frame record.
 
 pub mod cpusync;
 pub mod frec;
@@ -16,3 +17,4 @@ pub mod maporder;
 pub mod prio;
 pub mod queue;
 pub mod texwatch;
+pub mod threadcpu;

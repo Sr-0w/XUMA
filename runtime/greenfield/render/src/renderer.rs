@@ -128,6 +128,15 @@ pub struct Counts {
     pub stores: crate::stores::StoreCounts,
     pub buffers_over_textures: u64,
     pub pipeline_wait_us: u64,
+    /// Of the setup (µs, the frame record's split of `setup_us`): the copies' bookkeeping (made,
+    /// named, registered, put off), RT planning and its maintenance, the lists' preparation
+    /// (pipelines asked, targets made), the setup's fills (first fills, refills, flush); and the
+    /// write-backs after the submission (outside the setup).
+    pub setup_copies_us: u64,
+    pub setup_rt_us: u64,
+    pub setup_prepare_us: u64,
+    pub setup_fill_us: u64,
+    pub back_us: u64,
 }
 
 /// A title pipeline as created: its shaders (stage, container hash) and graphics state.
@@ -1004,7 +1013,9 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.submit_parts_inner(parts, sent, ordered);
         // Read textures the submission may have written go back into title memory (back.rs).
+        let t_back = std::time::Instant::now();
         self.write_back_ahead();
+        self.counts.back_us += t_back.elapsed().as_micros() as u64;
         self.counts.submit_us += t0.elapsed().as_micros() as u64;
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
@@ -1014,15 +1025,20 @@ impl Renderer {
 
     fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64], ordered: &[bool]) {
         let t_setup = std::time::Instant::now();
+        let us = |t: std::time::Instant| t.elapsed().as_micros() as u64;
         self.take_made();
+        let t = std::time::Instant::now();
         // The textures made when views named them since the last Execute; then those the
         // lists' copies name (renderer/copies.rs).
         self.adopt_named();
         for (_, r, _) in parts {
             self.ensure_copied(r);
         }
+        self.counts.setup_copies_us += us(t);
+        let t = std::time::Instant::now();
         // A load burst's first fills in submissions of their own (renderer/copies.rs).
         self.fill_ahead();
+        self.counts.setup_fill_us += us(t);
         let value = self.serial + 1;
         // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals
         // at most `value`; title memory dying meanwhile keeps its pages until the timeline passed
@@ -1031,17 +1047,23 @@ impl Renderer {
         self.g.mem.reader_reserve(value);
         // SAFETY: a timeline query on a live semaphore.
         let done_now = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        let t = std::time::Instant::now();
         if let Some(r) = self.rt.as_mut() {
             r.round(&self.g, value, done_now);
         }
+        self.counts.setup_rt_us += us(t);
         self.t.rt.clear();
         for (pos, (l, r, range)) in parts.iter().enumerate() {
+            let t = std::time::Instant::now();
             self.prepare(r);
             if self.dumper.as_ref().is_some_and(|d| d.due()) || self.pixprobe.active() {
                 self.trace_draws(pos as u32, *l, r, range.clone());
             }
             self.watch_ranges_list(*l, r);
+            self.counts.setup_prepare_us += us(t);
+            let t = std::time::Instant::now();
             self.plan_rt(pos as u32, *l, r, range.clone(), sent.get(pos).copied().unwrap_or(u64::MAX));
+            self.counts.setup_rt_us += us(t);
         }
         let recs: Vec<&crate::stream::ListRec> = parts.iter().map(|p| p.1).collect();
         self.wait_pipelines(&recs);
@@ -1049,6 +1071,7 @@ impl Renderer {
         // Setup: the empty top level once, the top levels forgotten pointed at it; new images to
         // GENERAL, then their fills.
         let mut setup = self.tapes.take();
+        let t = std::time::Instant::now();
         // (RT taken out of `self` while it plans: its allocations ask the reclaimer, `Renderer::room`.)
         if let Some(mut rt) = self.rt.take() {
             let g = self.g.clone();
@@ -1072,9 +1095,13 @@ impl Renderer {
             }
             self.rt = Some(rt);
         }
+        self.counts.setup_rt_us += us(t);
+        let t = std::time::Instant::now();
         // The copies made since the last Execute: registered and guarded before their fills.
         self.retry_put_off();
         self.settle_copies();
+        self.counts.setup_copies_us += us(t);
+        let t = std::time::Instant::now();
         self.fill_fresh(&mut setup, value, u64::MAX);
         // Copies whose title memory changed since they were filled.
         self.reach();
@@ -1088,6 +1115,7 @@ impl Renderer {
             }
         }
         self.fills.flush(&mut setup);
+        self.counts.setup_fill_us += us(t);
         // The lists built and recorded on the workers (the front works too), in parallel.
         let refs: Vec<(u64, &crate::stream::ListRec, std::ops::Range<usize>)> = parts.to_vec();
         let n = refs.len();

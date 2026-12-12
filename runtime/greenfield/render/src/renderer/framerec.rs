@@ -64,7 +64,7 @@ pub(super) struct FrameRec {
 }
 
 /// How many counts a frame record carries.
-const COUNTS: usize = 11;
+const COUNTS: usize = 20;
 
 /// The counts a frame record carries, with their names: the renderer's, then the frame's draws
 /// (direct and indirect) and the title bytes its fills staged (KiB). A loading stretch shows as
@@ -80,6 +80,15 @@ fn counts(c: &Counts, draws: u64, fill_bytes: u64) -> [(&'static str, u64); COUN
         ("recus", c.record_us),
         ("fillus", c.fill_us),
         ("pipewaitus", c.pipeline_wait_us),
+        ("placedus", c.placed_us),
+        ("imgus", c.image_make_us),
+        ("regus", c.register_us),
+        ("copyus", c.setup_copies_us),
+        ("rtus", c.setup_rt_us),
+        ("prepus", c.setup_prepare_us),
+        ("fillsetus", c.setup_fill_us),
+        ("queueus", c.queue_us),
+        ("backus", c.back_us),
         ("draws", draws),
         ("fillkb", fill_bytes >> 10),
     ]
