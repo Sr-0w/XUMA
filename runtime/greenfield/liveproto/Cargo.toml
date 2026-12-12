@@ -1,0 +1,18 @@
+[package]
+name = "xuma-liveproto"
+version = "0.1.0"
+edition = "2024"
+description = "Shared in-process protocols between the title side (vkback-bridge) and the renderers (xuma-render, vkback)"
+publish = false
+
+[dependencies]
+ash = "=0.38.0"
+umem = { path = "../umem" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
