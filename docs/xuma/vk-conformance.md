@@ -164,6 +164,13 @@ Protocol for the integrator (who runs the game, one run at a time, on a warm cac
 * Fix: `umem::features::drop_unmet` turns it off in the queried chain (909514b).
 * Test: `umem features::tests::no_mesh_shading_rate_without_the_shading_rate_extension`.
 
+### F10. Cube views of images that are not cube-compatible
+
+* VUID-VkImageViewCreateInfo-image-01003: a cube view needs a `CUBE_COMPATIBLE` image.
+* Call: `vkCreateImageView` (images.rs `view_key`, after F7 made only square images cube-compatible).
+* Fix: a cube view of a non-square image is refused and counted (`refused_view`): the API's cubes
+  are square (d8ab694). Test: `images::tests::no_cube_view_of_an_image_that_is_not_cube_compatible`.
+
 ## Checked by reading, found clean
 
 * Graphics pipelines (gfx.rs): dynamic states per stage set (after 6550dc1), vertex input against
@@ -198,4 +205,22 @@ Protocol for the integrator (who runs the game, one run at a time, on a warm cac
   break `minStorageBufferOffsetAlignment` (VUID-VkDescriptorGetInfoEXT-type-12266).
 * `xr-format-probe`'s list: a depth format without depth-attachment support (D16_UNORM_S8_UINT
   for the console's 16-bit depth with stencil, ac8f346) would be invalid image creation.
-* Everything only synchronization and GPU-assisted validation can see.
+* Copies between a depth image and a colour image (the API copies between a depth resource and a
+  colour texture of its family, e.g. R32 typeless and R32 float): without `VK_KHR_maintenance8`,
+  depth formats are compatible only with themselves and the aspects must match
+  (VUID-vkCmdCopyImage-srcImage-01548 and the aspect rules). `copy_resource` and `copy_texture`
+  pass the images' own aspects; if the core run shows it, the device's maintenance8 is the
+  translation (it defines these copies), else a copy through a buffer.
+* Formats the device cannot sample (`xr-format-probe`): e.g. three-channel 32-bit formats, which
+  the API may hold as textures.
+* What synchronization validation is expected to find, from the design: the API orders render
+  target and depth writes across draws, passes and lists without barriers; Vulkan orders
+  attachment accesses only inside one render pass instance. A pass begun again over attachments an
+  earlier pass instance wrote, with no title barrier between (a pass cut by a label write, a copy,
+  a query, a probe, or a new list), is a write-after-write or read-after-write hazard to Vulkan.
+  The translation is a dependency at the pass's begin from the attachment stages' writes to its
+  load and writes, emitted only when one of its attachments was written by an earlier instance
+  since the last barrier that covers it (rule 4: a real dependency, not a global one). Not
+  changed before the sync run shows it.
+* Everything only GPU-assisted validation can see (shader reads by address out of bounds, indirect
+  arguments past their limits).
