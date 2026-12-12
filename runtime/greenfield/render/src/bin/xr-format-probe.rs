@@ -4,8 +4,12 @@
 //! attribute, and a texel buffer (desc.rs `buffer_format`). A use the device does not support is
 //! invalid usage the layer would report when it happens (an image or view made in a format
 //! without the feature, a pipeline that blends into a target that cannot blend). Prints one line
-//! per unsupported use; exit code 0 always (a report, not a check: a format the title never uses
-//! is harmless).
+//! per unsupported use (a report: a format the title never uses is harmless).
+//!
+//! Then the device features the core's recording relies on (the regression check of
+//! docs/xuma/vk-conformance.md F8 and F6): dynamicRenderingUnusedAttachments (passes and pipelines
+//! with different attachments) and nullDescriptor (unbound vertex slots). Exit code 1 if one is
+//! missing.
 
 use std::sync::Arc;
 
@@ -49,4 +53,11 @@ fn main() {
         println!("{l}");
     }
     println!("{} unsupported uses", lines.len());
+    let required = [("VK_EXT_dynamic_rendering_unused_attachments", umem::dynamic_rendering_unused_attachments()), ("robustness2 nullDescriptor", umem::null_descriptor())];
+    let mut missing = 0;
+    for (what, on) in required {
+        println!("device {what}: {}", if on { "on" } else { "MISSING" });
+        missing += usize::from(!on);
+    }
+    std::process::exit(i32::from(missing > 0));
 }

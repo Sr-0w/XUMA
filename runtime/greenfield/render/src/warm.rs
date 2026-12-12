@@ -27,6 +27,10 @@ const PART_LIMIT: u64 = 1_400 << 20;
 /// Warms every recorded pipeline of `store` with the translations of `db`, which states the
 /// contract named `contract`.
 pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> Result<(), String> {
+    // The shared cache is the run's pipelines: under the validation layer GPU-assisted checks
+    // instrument every shader (the cache would hold pipelines no plain run makes), and the others
+    // only slow the warm down.
+    refuse_under_validation(umem::validation::requested())?;
     let rect_tool = xuma_translate::contract::translator_source()[..16].to_owned();
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let src = rusqlite::Connection::open_with_flags(store.join("source.sqlite"), flags).map_err(|e| format!("source database: {e}"))?;
@@ -197,4 +201,24 @@ pub fn current(store: &Path, db: &Path, contract: &str) -> bool {
     let Ok(rects) = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|tr| rect_stages(&tr)) else { return false };
     let parts = (0..CACHE_PARTS).all(|k| crate::pipelines::cache_file(k).is_some_and(|p| p.is_file()));
     parts && std::fs::read_to_string(store.join("xuma-render-warm.txt")).ok().as_deref() == Some(stamp(n as usize, db, rects).as_str())
+}
+
+/// A warm made under `XUMA_VK_VALIDATION` is refused (`run`).
+fn refuse_under_validation(v: Option<umem::validation::Mode>) -> Result<(), String> {
+    match v {
+        Some(m) => Err(format!("xuma-warm: refused under XUMA_VK_VALIDATION ({m:?}): warm the pipeline cache without the validation layer")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use umem::validation::Mode;
+
+    #[test]
+    fn no_warm_under_the_validation_layer() {
+        assert!(super::refuse_under_validation(None).is_ok());
+        assert!(super::refuse_under_validation(Some(Mode { core: false, sync: false, gpuav: true })).is_err());
+        assert!(super::refuse_under_validation(Some(Mode { core: true, sync: false, gpuav: false })).is_err());
+    }
 }

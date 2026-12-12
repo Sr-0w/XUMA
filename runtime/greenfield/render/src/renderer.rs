@@ -280,6 +280,10 @@ impl Renderer {
         if !umem::dynamic_rendering_unused_attachments() {
             umem::loud::fail("xuma-render: the device has no VK_EXT_dynamic_rendering_unused_attachments", || "draws whose pipeline and pass name different attachments are invalid usage".into());
         }
+        // Unbound vertex slots and null views are bound to no buffer (front.rs `ready_to_draw`, heap.rs).
+        if !umem::null_descriptor() {
+            umem::loud::fail("xuma-render: the device has no robustness2 nullDescriptor", || "null vertex bindings and descriptors are invalid usage".into());
+        }
         let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };

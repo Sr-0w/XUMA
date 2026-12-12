@@ -169,6 +169,12 @@ pub struct ListStats {
     /// Query results written that were not measured (occlusion: every sample passed; pipeline
     /// statistics: zero), as the imported renderer writes them: a stand-in, counted.
     pub queries_not_measured: u64,
+    /// Vertex slots a pipeline reads that the title left without a buffer: bound to no buffer
+    /// (reads give zero, the API's unbound slot) and counted.
+    pub vertex_unbound_reads: u64,
+    /// Draws not made: a vertex buffer the title gave is not in title memory the device maps
+    /// (rule 32).
+    pub vertex_unlocated: u64,
 }
 
 impl ListStats {
@@ -198,6 +204,8 @@ impl ListStats {
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
         self.generated += o.generated;
+        self.vertex_unbound_reads += o.vertex_unbound_reads;
+        self.vertex_unlocated += o.vertex_unlocated;
         self.rt_postbuild += o.rt_postbuild;
         self.rt_postbuild_unknown += o.rt_postbuild_unknown;
         self.rt_builds_pending += o.rt_builds_pending;
@@ -1366,27 +1374,29 @@ impl ListBuilder {
             dirty |= D_VERTEX;
         }
         if vertices && dirty & D_VERTEX != 0 {
+            // Each slot up to the last one the pipeline reads or the title gave: the title's buffer
+            // (its address, size and stride), or no buffer where the title gave none (reads give
+            // zero: robustness2's null binding, the API's unbound slot).
             let mut bufs = [(vk::Buffer::null(), 0u64, 0u64, 0u64); 16];
-            // Up to the last slot the pipeline reads, even where the title gave no buffer.
-            let mut n = 16 - p.vertex_slots.leading_zeros() as usize;
-            for (slot, v) in self.gfx.vertex.iter().enumerate() {
-                let entry = v.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, u64::from(v.size), u64::from(v.stride))));
-                if let Some(e) = entry {
-                    bufs[slot] = e;
-                    n = n.max(slot + 1);
-                } else if p.vertex_slots & (1 << slot) != 0 {
-                    self.stats.unknown_buffer += 1;
+            let given = self.gfx.vertex.iter().rposition(Option::is_some).map_or(0, |k| k + 1);
+            let n = given.max(16 - p.vertex_slots.leading_zeros() as usize);
+            for slot in 0..n {
+                match self.gfx.vertex[slot] {
+                    Some(v) => match cat.locate(v.address, u64::from(v.size).max(1)) {
+                        Some((b, o)) => bufs[slot] = (b, o, u64::from(v.size), u64::from(v.stride)),
+                        None => {
+                            // Not drawn rather than drawn from other bytes.
+                            self.stats.vertex_unlocated += 1;
+                            umem::loud::fail("xuma-render: a vertex buffer outside the title memory the device maps (draw not made)", || format!("slot {slot} address {:#x} size {} stride {}", v.address, v.size, v.stride));
+                            self.gfx.dirty |= dirty & (D_VERTEX | D_INDEX);
+                            return false;
+                        }
+                    },
+                    None if p.vertex_slots & (1 << slot) != 0 => self.stats.vertex_unbound_reads += 1,
+                    None => {}
                 }
             }
-            // Slots without a buffer read nothing (the API reads zeros from an unbound slot):
-            // VK_WHOLE_SIZE of a null buffer is not allowed, so they get the first located buffer
-            // with size 0 (robust reads return 0), or the null buffer when none is located
-            // (robustness2's nullDescriptor: reads return 0).
             if n > 0 {
-                let fill = bufs[..n].iter().find(|b| b.0 != vk::Buffer::null()).map_or(vk::Buffer::null(), |b| b.0);
-                for b in bufs[..n].iter_mut().filter(|b| b.0 == vk::Buffer::null()) {
-                    *b = (fill, 0, 0, 0);
-                }
                 self.tape.vertex_buffers(0, &bufs[..n]);
             }
             self.gfx.vertex_bound = ((1u32 << n) - 1) as u16;
@@ -1858,8 +1868,9 @@ mod tests {
         assert_eq!(binds.len(), 2, "the second pipeline reads slot 2: bound again");
         assert_eq!(binds[0].len(), 1);
         assert_eq!(binds[1].len(), 3);
-        assert!(binds[1].iter().all(|b| b.0 != vk::Buffer::null()), "slots 1 and 2 take the located buffer with size 0");
-        assert_eq!((binds[1][2].2, binds[1][2].3), (0, 0));
+        assert_eq!(binds[1][0], (vk::Buffer::from_raw(1), 0x1000, 4096, 16), "slot 0: the title's buffer");
+        assert!(binds[1][1..].iter().all(|b| *b == (vk::Buffer::null(), 0, 0, 0)), "slots 1 and 2: no buffer, reads give zero");
+        assert_eq!(b.stats.vertex_unbound_reads, 1, "slot 2 is read and unbound");
     }
 
     /// A catalog whose targets are layered or depth slices by their resource number: 42 a plain

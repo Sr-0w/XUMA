@@ -49,6 +49,7 @@ pub use binds::READER_OPEN;
 pub mod inplace;
 pub use inplace::{InPlace, InPlacePages};
 mod create;
+mod features;
 mod extents;
 pub(crate) use extents::try_alloc_extents;
 pub mod switches;
@@ -1560,6 +1561,14 @@ pub(crate) static UNUSED_ATTACHMENTS: std::sync::atomic::AtomicBool = std::sync:
 /// and the pipelines drawn in it may differ where one side has no attachment.
 pub fn dynamic_rendering_unused_attachments() -> bool {
     UNUSED_ATTACHMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) static NULL_DESCRIPTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device took robustness2's nullDescriptor (a renderer device): null vertex
+/// bindings and descriptors, read as zero.
+pub fn null_descriptor() -> bool {
+    NULL_DESCRIPTOR.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `VKB_BREADCRUMB=1`: GPU breadcrumbs (diagnostics, off by default). Read once.
