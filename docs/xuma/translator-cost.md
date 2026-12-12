@@ -306,6 +306,96 @@ pattern counts are in scratch alongside the converted modules.
   released after the run.
 
 Frame time and fidelity in the title remain integration measurements.
-The aligned-bias change requires the converter owner to update and
-rebuild `dxil-spirv`. The renderer's all-entry descriptor target would
-remove the remaining placed-table route at its source.
+The aligned-bias change follows in the converter (next section). The
+renderer's all-entry descriptor target would remove the remaining
+placed-table route at its source.
+
+## Converter: the title base added as constants
+
+Every access through the wide root space (the title space, C2) adds a
+64-bit byte offset to the title base. The base is a constant of the shader
+(`--title-base`, `0x200000000000` in a run). The converter used to build it
+as a vector, extract its words, add the low coordinate with a carry,
+rebuild a vector, extract it again and add the high coordinate: six
+extracts, an add with carry, two adds and two constructs per access.
+`emit_wide_root_address` (in `xuma.patch`) now adds the base's words as
+constants: a zero low word passes the low coordinate through (adding zero
+never carries), a zero high word adds nothing. A run's base leaves one add
+(high coordinate + `0x2000`) and one construct. A base with a non-zero low
+word keeps the add with carry; its high sum is the same sum in another
+order, modulo 2^32.
+
+Console semantics checked on the reference disassembly of a vertex, a
+pixel, a compute and a mesh program (`88b52b58`, `398971d1`, `f133e35e`,
+`5bd95fde`): the descriptors and tables are read by `s_load_dwordx4/x8`
+from a 64-bit SGPR pair whose high word the code sets to zero
+(`s_mov_b32 s57, 0` after `s_mov_b32 s56, s9`, s9 the user SGPR of the
+table parameter, as in the translation's user data). The translation reads
+the same title address through the wide root; the SPIR-V of the same
+access in `88b52b58` goes from `(0 + lo, 0x2000 + carry + hi)` to
+`(lo, hi + 0x2000)`. The user data, root views and outputs are the
+translator's and do not change: across the 243 sampled modules and 30
+large vertex programs (273 modules), the only opcode changes are 6
+extracts, one add with carry, one add and one construct per site
+(365,650 sites), and every module passes `spirv-val`.
+
+| Cohort | Shaders | Before bytes | After bytes | Before instructions | After instructions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compute | 200 | 676,150,352 | 616,661,252 | 33,132,794 | 30,158,339 |
+| Pixel | 22 | 29,379,048 | 27,075,948 | 1,467,379 | 1,352,224 |
+| Mesh | 21 | 21,675,504 | 19,830,864 | 1,061,785 | 969,553 |
+| Total | 243 | 727,204,904 | 663,568,064 | 35,661,958 | 32,480,116 |
+| Matched pixel | 20 | 28,178,524 | 25,975,864 | 1,408,368 | 1,298,235 |
+| Matched mesh | 20 | 21,489,192 | 19,661,292 | 1,052,565 | 961,170 |
+| Vertex (30 largest) | 30 | 22,861,240 | 20,681,080 | | |
+
+The same DXIL feeds both arms (translator 16, render-core settings); only
+the converter differs. The before arm reproduced the recorded totals of
+the address pass byte for byte. No module grew. In the matched pixel
+group the pass removes exactly the 73,422 extracts and 12,237 sequences
+traced above. Since the old store's 8.9 MB, the 243 modules went from
+974 MB to 664 MB over the three passes.
+
+Tests: the CPU unit pass (337), the 96-case corpus under both settings
+(95 translate, the known `wave/prefix products` refusal), `xuma-translate`
+(5), the GPU unit suite (402) and GPU conformance (86 pass, the same ten
+known exceptions, no new failure), all with the new `dxil-probe`
+(`XUMA_DXIL_PROBE`). The Vulkan test host's title base has a non-zero low
+word (`0x200b40000`), so the GPU runs exercised the carrying branch; the
+zero-low-word branch is proven by the addition itself and by the opcode
+check above.
+
+## Growth from the old store, by feature
+
+The old store's translations are reproduced by today's translator with
+direct descriptors off and the 16-bit rounding fix left out, converted by
+today's converter: all 43 historical entries match in size and opcode
+histogram, 36 byte for byte. Each feature is then switched off in turn
+from the current render-core translation (a scratch build reads the
+switches; nothing of it is committed): placed lookups, then by-address
+views, then the slot record and entry index (`XUMA_DIRECT_DESC` off),
+then the conformance fixes (`XUMA_CONF_WITHOUT`). The rows add up to the
+whole growth.
+
+| Feature | Pixel bytes (20) | Pixel instructions | Mesh bytes (20) | Mesh instructions | Required by | What could still go |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Placed lookups (`direct_index` probes) | 8,258,576 (48.2%) | 399,784 | 4,172,100 (34.1%) | 201,975 | C7: a placed record (the title's streamed textures) names the view the renderer made for its content; `direct_lanes_load_and_store_by_address_through_the_view_their_arm_chose`, `desc` cases | All of it once every record names an entry (the renderer's all-entry target). Until then: lookups in sibling blocks without a dominating one, and the four key loads on the entry path. |
+| By-address buffer views (`direct_view`) | 2,673,156 (15.6%) | 122,075 | 4,426,292 (36.2%) | 203,759 | C7 exact bytes and bounds; `direct_raw_buffers_are_read_and_written_by_address_from_their_records`, `direct_constants_named_whole_are_read_by_address_within_their_size`, `mem` cases | The per-dword end checks where alignment and size are known; shape decoding shared across blocks. |
+| Slot record read and entry index | 6,136,492 (35.8%) | 305,548 | 3,584,380 (29.3%) | 173,205 | C7, C9.4: descriptor content at the command's queue position, read on the GPU instead of the slot mirror the render core removed | The window check and record decode where a dominating read exists; the record of a table read at a constant offset could be read once per table. |
+| 16-bit rounding to nearest even | 52,052 (0.3%) | 2,672 | 59,404 (0.5%) | 3,034 | `conv/half arithmetic`; `a_float_converts_to_16_bits_to_nearest_even`, `a_16_bit_sum_rounds_to_nearest` | A native 16-bit conversion with round-to-nearest-even float controls, where the driver honours them. |
+| Masked constant-buffer rows, loop regions, mesh lanes, spilled user data | 0 | 0 | 0 | 0 | `mem/constant buffers`, `wave/prefixes and lanes`, the mesh cases, the spill cases | Nothing to remove: no change in these programs. |
+| Total growth | 17,120,276 | 830,079 | 12,242,176 | 581,973 | | |
+
+Old store: pixel 8,855,588 bytes and 468,156 instructions; mesh 7,419,116
+and 379,197. Today: pixel 25,975,864 and 1,298,235; mesh 19,661,292 and
+961,170. The placed lookups are mostly integer adds, extracts, compares,
+selects and two multiplies per hash (14,106 lookups left in the pixel
+group, 7,125 in the mesh group); the views and the record path are mostly
+selects, masks, adds and unsigned compares (window and size checks). Use
+marks are no longer in the render-core translation; with them (vkback,
+`XUMA_MATTRACK_SPV=1`) the slot path would add 1,662,204 pixel bytes.
+
+Direct descriptors are therefore over 99% of the remaining growth, and the
+placed lookups alone a third to a half of it. The structural removal is on
+the renderer's side (records that name entries); the translator-side
+remainders are the sharing listed in the last column.

@@ -173,7 +173,7 @@ index 690e7650..17ad7e5b 100644
  		bool descriptor_qa_sink_handles = true;
  		bool min_precision_prefer_native_16bit = false;
 diff --git a/opcodes/dxil/dxil_buffer.cpp b/opcodes/dxil/dxil_buffer.cpp
-index 4ae32f08..872675c6 100644
+index 4ae32f08..f1cc256d 100644
 --- a/opcodes/dxil/dxil_buffer.cpp
 +++ b/opcodes/dxil/dxil_buffer.cpp
 @@ -649,6 +649,8 @@ static spv::Id build_physical_pointer_address_for_raw_load_store(Converter::Impl
@@ -181,7 +181,7 @@ index 4ae32f08..872675c6 100644
  
  	spv::Id index_id = impl.get_id_for_value(instruction->getOperand(2));
 +	if (meta.wide_address)
-+		return emit_u32x2_u64_add(impl, ptr_id, index_id, impl.get_id_for_value(instruction->getOperand(3)));
++		return emit_wide_root_address(impl, index_id, impl.get_id_for_value(instruction->getOperand(3)));
  	spv::Id element_offset = 0;
  	if (meta.stride != 0)
  		element_offset = impl.get_id_for_value(instruction->getOperand(3));
@@ -201,7 +201,7 @@ index 4ae32f08..872675c6 100644
 -	if (meta.kind == DXIL::ResourceKind::StructuredBuffer || meta.kind == DXIL::ResourceKind::RawBuffer ||
 +	if (meta.wide_address)
 +	{
-+		image_id = emit_u32x2_u64_add(impl, image_id, impl.get_id_for_value(instruction->getOperand(3)),
++		image_id = emit_wide_root_address(impl, impl.get_id_for_value(instruction->getOperand(3)),
 +		                              impl.get_id_for_value(instruction->getOperand(4)));
 +		coords[0] = builder.makeUintConstant(0);
 +		num_coords = 1;
@@ -218,7 +218,7 @@ index 4ae32f08..872675c6 100644
 -	if (meta.kind == DXIL::ResourceKind::StructuredBuffer ||
 +	if (meta.wide_address)
 +	{
-+		image_id = emit_u32x2_u64_add(impl, image_id, impl.get_id_for_value(instruction->getOperand(2)),
++		image_id = emit_wide_root_address(impl, impl.get_id_for_value(instruction->getOperand(2)),
 +		                              impl.get_id_for_value(instruction->getOperand(3)));
 +		coords[0] = builder.makeUintConstant(0);
 +		num_coords = 1;
@@ -229,35 +229,58 @@ index 4ae32f08..872675c6 100644
  	    meta.kind == DXIL::ResourceKind::TypedBuffer)
  	{
 diff --git a/opcodes/dxil/dxil_common.cpp b/opcodes/dxil/dxil_common.cpp
-index 878d49f3..9cda57f3 100644
+index 878d49f3..6d72dff1 100644
 --- a/opcodes/dxil/dxil_common.cpp
 +++ b/opcodes/dxil/dxil_common.cpp
-@@ -88,6 +88,31 @@ spv::Id emit_u32x2_u32_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id u
+@@ -88,6 +88,54 @@ spv::Id emit_u32x2_u32_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id u
  	return addr_vec;
  }
  
-+spv::Id emit_u32x2_u64_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id lo_value, spv::Id hi_value)
++// The wide root's base is a constant of the shader: add its words as constants. A zero low word
++// carries nothing (the low coordinate passes through); a zero high word adds nothing.
++spv::Id emit_wide_root_address(Converter::Impl &impl, spv::Id lo_value, spv::Id hi_value)
 +{
 +	auto &builder = impl.builder();
 +	spv::Id uint_type = builder.makeUintType(32);
-+	spv::Id sum = emit_u32x2_u32_add(impl, u32x2_value, lo_value);
++	uint32_t base_lo = impl.options.wide_root_base[0];
++	uint32_t base_hi = impl.options.wide_root_base[1];
 +
-+	auto *lo = impl.allocate(spv::OpCompositeExtract, uint_type);
-+	lo->add_id(sum);
-+	lo->add_literal(0);
-+	impl.add(lo);
++	spv::Id lo_id = lo_value;
++	spv::Id hi_id = hi_value;
++	if (base_lo != 0)
++	{
++		auto *add_op = impl.allocate(spv::OpIAddCarry, impl.get_struct_type({ uint_type, uint_type }, 0, "AddCarry"));
++		add_op->add_ids({ builder.makeUintConstant(base_lo), lo_value });
++		impl.add(add_op);
 +
-+	auto *hi = impl.allocate(spv::OpCompositeExtract, uint_type);
-+	hi->add_id(sum);
-+	hi->add_literal(1);
-+	impl.add(hi);
++		auto *lo_op = impl.allocate(spv::OpCompositeExtract, uint_type);
++		lo_op->add_id(add_op->id);
++		lo_op->add_literal(0);
++		impl.add(lo_op);
 +
-+	auto *hi_sum = impl.allocate(spv::OpIAdd, uint_type);
-+	hi_sum->add_id(hi->id);
-+	hi_sum->add_id(hi_value);
-+	impl.add(hi_sum);
++		auto *carry_op = impl.allocate(spv::OpCompositeExtract, uint_type);
++		carry_op->add_id(add_op->id);
++		carry_op->add_literal(1);
++		impl.add(carry_op);
 +
-+	spv::Id elems[2] = { lo->id, hi_sum->id };
++		auto *hi_op = impl.allocate(spv::OpIAdd, uint_type);
++		hi_op->add_id(hi_id);
++		hi_op->add_id(carry_op->id);
++		impl.add(hi_op);
++
++		lo_id = lo_op->id;
++		hi_id = hi_op->id;
++	}
++	if (base_hi != 0)
++	{
++		auto *hi_op = impl.allocate(spv::OpIAdd, uint_type);
++		hi_op->add_id(hi_id);
++		hi_op->add_id(builder.makeUintConstant(base_hi));
++		impl.add(hi_op);
++		hi_id = hi_op->id;
++	}
++
++	spv::Id elems[2] = { lo_id, hi_id };
 +	return impl.build_vector(uint_type, elems, 2);
 +}
 +
@@ -265,15 +288,15 @@ index 878d49f3..9cda57f3 100644
  {
  	if (const auto *vec = llvm::dyn_cast<llvm::VectorType>(type))
 diff --git a/opcodes/dxil/dxil_common.hpp b/opcodes/dxil/dxil_common.hpp
-index 5bcdd15c..b17789b3 100644
+index 5bcdd15c..a81a368a 100644
 --- a/opcodes/dxil/dxil_common.hpp
 +++ b/opcodes/dxil/dxil_common.hpp
 @@ -31,6 +31,8 @@ namespace dxil_spv
  {
  bool get_constant_operand(const llvm::Instruction *value, unsigned index, uint32_t *operand);
  spv::Id emit_u32x2_u32_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id u32_value);
-+// u32x2 + (hi:lo), a 64-bit add (Victory: a wide root descriptor's 64-bit byte offset).
-+spv::Id emit_u32x2_u64_add(Converter::Impl &impl, spv::Id u32x2_value, spv::Id lo_value, spv::Id hi_value);
++// The wide root's base + (hi:lo), a 64-bit add (Victory: a wide root descriptor's 64-bit byte offset).
++spv::Id emit_wide_root_address(Converter::Impl &impl, spv::Id lo_value, spv::Id hi_value);
  unsigned get_type_scalar_alignment(Converter::Impl &impl, const llvm::Type *type);
  
  spv::Id get_buffer_alias_handle(Converter::Impl &impl, const Converter::Impl::ResourceMeta &meta,
