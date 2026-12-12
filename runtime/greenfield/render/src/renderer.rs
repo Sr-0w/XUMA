@@ -270,7 +270,7 @@ impl Renderer {
         // Decided before any pipeline or image is made (images.rs).
         crate::images::alpha8_native(&g);
         let heap = Arc::new(Heap::new(&g)?);
-        let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
+        let lim = SamplerLimits::of(&g);
         for l in crate::pipelines::claim_cache(&g, contract)? {
             eprintln!("xuma-render: {l}");
         }
@@ -501,7 +501,7 @@ impl Renderer {
                     // A shader-visible sampler heap (flag 1): the shaders index its slots.
                     if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
                         self.review.sampler_heap_made(made);
-                        self.sampler_heap = Some((start, (frame::rd::u32_at(d, 4) as usize).min(crate::heap::SAMPLERS as usize)));
+                        self.sampler_heap = Some((start, crate::sampler::heap_slots(frame::rd::u32_at(d, 4))));
                         self.sampler_words.iter_mut().for_each(|w| *w = [0; 3]);
                     }
                 }
@@ -638,7 +638,7 @@ impl Renderer {
             let s = match self.samplers.get(&key) {
                 Some(&s) => s,
                 None => {
-                    let lim = SamplerLimits { max_aniso: self.g.limits.max_sampler_anisotropy, max_bias: self.g.limits.max_sampler_lod_bias, custom_border: true };
+                    let lim = SamplerLimits::of(&self.g);
                     match crate::sampler::make(&self.g.dev, &crate::sampler::state(&desc, &lim)) {
                         Ok(s) => {
                             self.samplers.insert(key, s);
@@ -1392,6 +1392,7 @@ impl Renderer {
         // destroyed (docs/xuma/resource-lifetime.md).
         let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
         self.views.sweep(done.saturating_sub(64), done, &mut w);
+        self.placed_completed(done);
         self.images.set_submitted(self.serial);
         self.images.completed(&self.g, done);
         self.entries_lost();
@@ -1437,7 +1438,7 @@ impl Renderer {
             // View-table entries whose view is not made now (their resource is missing or its
             // image failed): a state. The attempts (`textures_pending`, `resource_missing` in the
             // entry counters) also count views made later, and sampler entries are served by the
-            // sampler heap's sync (`samplers_pending` counted every one of them): as sums in
+            // sampler heap's sync (`sampler_entries` counts every one of them): as sums in
             // this list they could never return to zero.
             ("view_entries_waiting_now", self.views.pending_entries().count() as u64),
             ("images_refused_format", i.refused_format),

@@ -194,7 +194,7 @@ impl Renderer {
         }
         for v in shown.views {
             if let Some(k) = self.aliases.views.remove(&v) {
-                self.views.release_placed(k, self.serial);
+                self.placed_release_slot(k);
             }
         }
     }
