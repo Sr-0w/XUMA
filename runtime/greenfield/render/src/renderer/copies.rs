@@ -77,4 +77,66 @@ impl Renderer {
         // write report: a copy is never between two registrations when a change is told.
         self.settle_copies();
     }
+
+    /// The images made since the last submission moved to `GENERAL` and filled from title
+    /// memory, recorded into `setup` (the submission of timeline value `value`): those whose
+    /// fills stage at most `limit` bytes together.
+    pub(super) fn fill_fresh(&mut self, setup: &mut crate::tape::Tape, value: u64, limit: u64) {
+        use ash::vk;
+        let mut fresh = Vec::new();
+        self.images.take_new(limit, &mut fresh);
+        for &(_, image, aspect) in &fresh {
+            let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+            setup.barrier(
+                &[],
+                &[crate::tape::ImageBarrier {
+                    mem: crate::tape::MemBarrier { src_stage: vk::PipelineStageFlags2::NONE, src_access: vk::AccessFlags2::NONE, dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE },
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::GENERAL,
+                    image,
+                    range,
+                }],
+            );
+        }
+        for (id, ..) in fresh {
+            if let Some(i) = self.images.get(id) {
+                let t_fill = std::time::Instant::now();
+                self.fills.fill(&self.g, setup, i, value);
+                self.counts.fill_us += t_fill.elapsed().as_micros() as u64;
+            }
+            self.refill.retain(|&r| r != id);
+            self.print_fill(id);
+            if xuma_debug::on(xuma_debug::Cat::Fill) {
+                xuma_debug::record(xuma_debug::Cat::Fill, "fill", id, value, 0);
+            }
+        }
+    }
+
+    /// A load burst: while the images made since the last submission would stage more than
+    /// [`FILL_AHEAD`] bytes, their first fills go out in submissions of their own, [`FILL_CHUNK`]
+    /// at a time, ahead of the Execute that follows. The staging ring's bound holds only
+    /// between submissions (a fill cannot wait for the submission it is recorded in): one
+    /// Execute after a scene load staged 3.3 GiB in 13 blocks by itself (xr58). The old
+    /// renderer sent the setup work recorded so far and waited (`gpu_fill_prepare`). The fills
+    /// stay ahead of the lists that may name their textures: same queue, earlier submissions.
+    pub(super) fn fill_ahead(&mut self) {
+        while self.images.fresh_bytes() > FILL_AHEAD {
+            self.settle_copies();
+            let value = self.serial + 1;
+            self.g.mem.reader_reserve(value);
+            let mut setup = self.tapes.take();
+            self.fill_fresh(&mut setup, value, FILL_CHUNK);
+            self.counts.fills_ahead += 1;
+            self.submit(setup, Vec::new(), value, "first fills of a load burst".into());
+            if self.serial != value {
+                // (The submission failed: the rest goes with the Execute, as before.)
+                break;
+            }
+        }
+    }
 }
+
+/// Bytes the fresh images' fills may stage before they go out ahead of their Execute, and the
+/// bytes of each such submission (two staging blocks).
+const FILL_AHEAD: u64 = 768 << 20;
+const FILL_CHUNK: u64 = 512 << 20;

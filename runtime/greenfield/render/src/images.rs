@@ -56,6 +56,9 @@ pub struct Image {
     /// The title's level that is this image's level 0 (`Images::make_from`): a placed texture the
     /// title holds from a level other than 0 has an image of those levels only. 0 otherwise.
     pub base: u32,
+    /// Bytes of device memory it takes, and whether it is a colour attachment (its class).
+    bytes: u64,
+    target: bool,
     pub samples: vk::SampleCountFlags,
     pub info: TextureInfo,
     /// Made by `Images::make`, waiting for the layout change to `GENERAL` (`take_new`).
@@ -85,6 +88,16 @@ pub struct ImageStats {
     pub limit_waits: u64,
     pub limit_wait_us: u64,
     pub limit_overruns: u64,
+    /// Allocations the device refused (after the wait for retiring memory and a second try).
+    pub device_refused: u64,
+    /// What the images alive hold, by class (count, bytes): textures in the shared blocks;
+    /// with memory of their own: render targets, depth, large textures. And the textures (not
+    /// attachments) no view was ever made of: made, filled, and so far named by nothing.
+    pub shared: (u64, u64),
+    pub own_targets: (u64, u64),
+    pub own_depth: (u64, u64),
+    pub own_large: (u64, u64),
+    pub unviewed: (u64, u64),
 }
 
 struct Gone {
@@ -108,6 +121,9 @@ impl Mem {
         }
     }
 }
+
+/// Completions without a new allocation asked of a device that refused one.
+const DEVICE_FULL_ROUNDS: u32 = 240;
 
 /// Images up to this size share blocks; larger ones get their own allocation.
 const SHARED_MAX: u64 = 64 << 20;
@@ -140,13 +156,16 @@ impl Blocks {
         None
     }
 
-    /// The same in a new block.
-    fn alloc_new(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
+    /// The same in a new block (`Err`: the device's refusal).
+    fn alloc_new(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Result<(usize, vk::DeviceMemory, u64, (u64, u64)), vk::Result> {
         let (align, take) = (align.max(1), size);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(ty);
-        let mem = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy).ok()?;
+        let mem = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy)?;
         let mut list = crate::rt::FreeList::new(BLOCK);
-        let at = list.alloc_aligned(take, align)?;
+        let Some(at) = list.alloc_aligned(take, align) else {
+            umem::budget::free_memory(&g.dev, mem);
+            return Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY);
+        };
         let b = match self.blocks.iter().position(Option::is_none) {
             Some(b) => b,
             None => {
@@ -155,7 +174,7 @@ impl Blocks {
             }
         };
         self.blocks[b] = Some((mem, ty, list));
-        Some((b, mem, at, (at, take)))
+        Ok((b, mem, at, (at, take)))
     }
 
     /// Gives a range back; a block left empty goes back to the device unless it is the last of
@@ -179,6 +198,14 @@ pub struct Images {
     by_id: HashMap<u64, Image, BuildHasherDefault<Fx>>,
     blocks: Blocks,
     retiring: RetireQueue<Gone>,
+    /// The images made and not yet handed to their first submission (`take_new`), and the bytes
+    /// of title memory their fills will stage.
+    fresh: Vec<u64>,
+    fresh_bytes: u64,
+    /// The device refused an allocation: no new one is asked of it for this many completions
+    /// yet, or until memory went back to it (a refused `vkAllocateMemory` is slow, and a load
+    /// burst asked thousands in a row: xr58, 7,592 images refused, 17.9 s in image making).
+    device_full: u32,
     /// The renderer's timeline: waited on at the card's limit (`make_room`).
     timeline: vk::Semaphore,
     pub stats: ImageStats,
@@ -197,6 +224,22 @@ pub fn alpha8_native(g: &Gpu) -> bool {
 /// The decision of [`alpha8_native`] where no device is at hand (false until it was made).
 pub fn alpha8_decided() -> bool {
     ALPHA8.get().copied().unwrap_or(false)
+}
+
+/// An image joins (`add`) or leaves the counts by class.
+fn census(stats: &mut ImageStats, img: &Image, add: bool) {
+    let class = match (&img.mem, img.depth, img.target) {
+        (Mem::Block(..), _, _) => &mut stats.shared,
+        (Mem::Own(_), true, _) => &mut stats.own_depth,
+        (Mem::Own(_), false, true) => &mut stats.own_targets,
+        (Mem::Own(_), false, false) => &mut stats.own_large,
+    };
+    let step = |c: &mut (u64, u64)| *c = if add { (c.0 + 1, c.1 + img.bytes) } else { (c.0.saturating_sub(1), c.1.saturating_sub(img.bytes)) };
+    step(class);
+    // A texture nothing made a view of (when it leaves: only if it still had none).
+    if !img.target && !img.depth && img.views.is_empty() {
+        step(&mut stats.unviewed);
+    }
 }
 
 /// The depth format of a depth-stencil resource's DXGI format (typeless families included). 24-bit
@@ -235,6 +278,12 @@ impl Images {
         if books.fits_type(bytes, ty) {
             return false;
         }
+        self.wait_retiring(g)
+    }
+
+    /// Waits for the newest submission an ended image is behind and gives their memory back.
+    /// False when nothing is retiring (or no timeline, or the wait failed).
+    fn wait_retiring(&mut self, g: &Gpu) -> bool {
         let (Some(value), false) = (self.retiring.newest(), self.timeline == vk::Semaphore::null()) else { return false };
         let t0 = std::time::Instant::now();
         let (sems, vals) = ([self.timeline], [value]);
@@ -360,15 +409,35 @@ impl Images {
                 if got.is_none() {
                     self.past_limit(g, BLOCK, ty_index);
                 }
-                match got.or_else(|| self.blocks.alloc_new(g, ty_index, req.size, req.alignment)) {
-                    Some((b, memory, offset, (at, take))) => {
+                let mut got = match got {
+                    Some(x) => Ok(x),
+                    None if self.device_full > 0 => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+                    None => self.blocks.alloc_new(g, ty_index, req.size, req.alignment),
+                };
+                // The device refused the block though the budget held it (its own count of what
+                // the card holds is the truth): the memory of ended images, then a second try.
+                // (Once per refusal: while the device is known full, the memory of ended images
+                // comes back by the renderer's own retirements.)
+                if got.is_err() && self.device_full == 0 && self.wait_retiring(g) {
+                    got = match self.blocks.alloc_in(ty_index, req.size, req.alignment) {
+                        Some(x) => Ok(x),
+                        None if self.device_full > 0 => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+                        None => self.blocks.alloc_new(g, ty_index, req.size, req.alignment),
+                    };
+                }
+                if got.is_err() {
+                    self.device_full = DEVICE_FULL_ROUNDS;
+                }
+                match got {
+                    Ok((b, memory, offset, (at, take))) => {
                         self.stats.block_bytes_used += take;
                         self.stats.blocks = self.blocks.blocks.iter().filter(|x| x.is_some()).count() as u64;
                         (Mem::Block(b, at, take), memory, offset)
                     }
-                    None => {
+                    Err(e) => {
+                        self.stats.device_refused += 1;
                         g.dev.destroy_image(image, None);
-                        return Err(format!("image memory {} B: no block", req.size));
+                        return Err(format!("image memory {} B: no block ({e}; {} blocks, {} B of their ranges taken)", req.size, self.stats.blocks, self.stats.block_bytes_used));
                     }
                 }
             } else {
@@ -376,9 +445,14 @@ impl Images {
                 self.past_limit(g, req.size, ty_index);
                 let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
                 let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
-                match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
+                let mut got = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy);
+                if got.is_err() && self.wait_retiring(g) {
+                    got = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy);
+                }
+                match got {
                     Ok(m) => (Mem::Own(m), m, 0),
                     Err(e) => {
+                        self.stats.device_refused += 1;
                         g.dev.destroy_image(image, None);
                         return Err(format!("image memory {} B: {e}", req.size));
                     }
@@ -394,8 +468,16 @@ impl Images {
                 return Err(format!("bind image memory: {e}"));
             }
             let mips = info.mips.max(1) - base;
-            if let Some(old) = self.by_id.insert(id, Image { image, mem, format, depth, stencil, ty, extent, mips, layers: layers.max(1), base, samples, info, fresh: true, views: Vec::new() }) {
+            let made = Image { image, mem, format, depth, stencil, ty, extent, mips, layers: layers.max(1), base, bytes: req.size, target: usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT), samples, info, fresh: true, views: Vec::new() };
+            census(&mut self.stats, &made, true);
+            self.fresh.push(id);
+            self.fresh_bytes += made.info.contents_bytes;
+            if let Some(old) = self.by_id.insert(id, made) {
                 // The id was made again without a GONE between: the old image goes after the GPU.
+                census(&mut self.stats, &old, false);
+                if old.fresh {
+                    self.fresh_bytes = self.fresh_bytes.saturating_sub(old.info.contents_bytes);
+                }
                 self.retiring.push(0, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
             }
         }
@@ -408,12 +490,35 @@ impl Images {
         self.by_id.iter().find(|(_, i)| i.image == image).map(|(&id, _)| id)
     }
 
-    /// The images made since the last call, for their move to `GENERAL` (whole image).
-    pub fn take_new(&mut self, out: &mut Vec<(vk::Image, vk::ImageAspectFlags)>) {
-        for img in self.by_id.values_mut().filter(|i| i.fresh) {
+    /// The images made since the last call, for their move to `GENERAL` (whole image) and their
+    /// first fill: (id, image, aspects). At most those whose fills stage `limit` bytes of title
+    /// memory together (one more than fit: at least one is handed out); the rest wait for the
+    /// next call. (A list of the fresh ones: every image was looked at at every Execute, and
+    /// each fresh one then found again by its handle among all of them.)
+    pub fn take_new(&mut self, limit: u64, out: &mut Vec<(u64, vk::Image, vk::ImageAspectFlags)>) {
+        let mut staged = 0;
+        let mut taken = 0;
+        for &id in &self.fresh {
+            if staged >= limit {
+                break;
+            }
+            taken += 1;
+            // (An image that ended, or was made again, since: its later entry stands for it.)
+            let Some(img) = self.by_id.get_mut(&id).filter(|i| i.fresh) else { continue };
             img.fresh = false;
-            out.push((img.image, aspect_all(img)));
+            staged += img.info.contents_bytes;
+            out.push((id, img.image, aspect_all(img)));
         }
+        self.fresh.drain(..taken);
+        self.fresh_bytes = self.fresh_bytes.saturating_sub(staged);
+        if self.fresh.is_empty() {
+            self.fresh_bytes = 0;
+        }
+    }
+
+    /// Bytes of title memory the fills of the images not yet taken will stage.
+    pub fn fresh_bytes(&self) -> u64 {
+        self.fresh_bytes
     }
 
     /// The view of image `id` that view words `d` describe (`srv`: a shader resource view, else an
@@ -437,6 +542,9 @@ impl Images {
             .push_next(&mut usage);
         // SAFETY: object creation on a live device; the image is alive.
         let v = unsafe { g.dev.create_image_view(&ci, None) }.ok()?;
+        if img.views.is_empty() && !img.target && !img.depth {
+            self.stats.unviewed = (self.stats.unviewed.0.saturating_sub(1), self.stats.unviewed.1.saturating_sub(img.bytes));
+        }
         img.views.push((key, v));
         self.stats.views += 1;
         Some(v)
@@ -445,12 +553,19 @@ impl Images {
     /// The title let image `id` go; work up to timeline value `last_use` may still read it.
     pub fn gone(&mut self, id: u64, last_use: u64) {
         if let Some(img) = self.by_id.remove(&id) {
+            census(&mut self.stats, &img, false);
+            if img.fresh {
+                self.fresh_bytes = self.fresh_bytes.saturating_sub(img.info.contents_bytes);
+            }
             self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views: img.views.into_iter().map(|v| v.1).collect() });
         }
     }
 
     /// Destroys the images the GPU is done with.
     pub fn completed(&mut self, g: &Gpu, done: u64) {
+        let blocks_before = self.stats.blocks;
+        let mut own_freed = false;
+        self.device_full = self.device_full.saturating_sub(1);
         let stats = &mut self.stats;
         let blocks = &mut self.blocks;
         self.retiring.drain(done, |x| {
@@ -462,10 +577,15 @@ impl Images {
             if let Mem::Block(_, _, take) = x.mem {
                 stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
             }
+            own_freed |= matches!(x.mem, Mem::Own(_));
             x.mem.release(g, blocks);
             stats.blocks = blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
             stats.destroyed += 1;
         });
+        // Memory went back to the device: it may take an allocation again.
+        if own_freed || self.stats.blocks < blocks_before {
+            self.device_full = 0;
+        }
     }
 }
 
@@ -659,6 +779,8 @@ mod tests {
             mips: 13 - base,
             layers: 1,
             base,
+            bytes: 0,
+            target: false,
             samples: vk::SampleCountFlags::TYPE_1,
             info,
             fresh: false,
@@ -740,5 +862,38 @@ mod tests {
         // R, R, R, one (a luminance texture's mapping).
         let m = components(0 | 0 << 3 | 0 << 6 | 5 << 9);
         assert_eq!((m.g, m.a), (vk::ComponentSwizzle::R, vk::ComponentSwizzle::ONE));
+    }
+
+    /// The fresh images are handed out in the order made, by chunks of staged bytes; one that
+    /// ended before its turn is skipped, and the count of bytes still to stage follows.
+    #[test]
+    fn fresh_images_are_taken_in_order_by_chunks() {
+        let mut images = Images::default();
+        let each = image_from(0).info.contents_bytes;
+        assert!(each > 0);
+        for id in 1..=6u64 {
+            let mut i = image_from(0);
+            i.fresh = true;
+            images.by_id.insert(id, i);
+            images.fresh.push(id);
+            images.fresh_bytes += each;
+        }
+        // Image 2 ends before any submission took it.
+        images.gone(2, 0);
+        assert_eq!(images.fresh_bytes(), 5 * each);
+        let mut out = Vec::new();
+        images.take_new(2 * each, &mut out);
+        assert_eq!(out.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 3], "two images' worth, the ended one skipped");
+        assert_eq!(images.fresh_bytes(), 3 * each);
+        out.clear();
+        images.take_new(1, &mut out);
+        assert_eq!(out.iter().map(|x| x.0).collect::<Vec<_>>(), [4], "at least one, whatever the limit");
+        out.clear();
+        images.take_new(u64::MAX, &mut out);
+        assert_eq!(out.iter().map(|x| x.0).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(images.fresh_bytes(), 0);
+        out.clear();
+        images.take_new(u64::MAX, &mut out);
+        assert!(out.is_empty(), "taken once");
     }
 }
