@@ -14,8 +14,8 @@ Symptoms (xr89 contact sheet, seconds of the run):
 
 | Row | Mechanism | Status | Fix | Test |
 |---|---|---|---|---|
-| F1 | Placed views over GPU-written R32 textures read in R9G9B9E5 | fixed (CPU tests; the run below decides S1/S2) | this branch | `images::tests::a_written_r32_texture_lists_the_shared_exponent_format_its_views_read` |
-| F2 | Exposure chain (metering, exposure pair, adaptation) | traced from the title's ISA; no defect of ours found in its wiring; waits for the F1 run | none yet | run R1, then probe R2 if S1 stays |
+| F1 | Placed views over GPU-written R32 textures read in R9G9B9E5 | fixed, validated on the GPU (xr90) | 5f82996 | `images::tests::a_written_r32_texture_lists_the_shared_exponent_format_its_views_read` |
+| F2 | Exposure chain (metering, exposure pair, adaptation) | traced from the title's ISA; one white frame left (xr90 s228) | open | probe R2 |
 
 ## F1: R9G9B9E5 views over R32 textures the GPU writes
 
@@ -98,3 +98,12 @@ and of the lighting.
   the metering passes' buffers at the draw, at the frame's end and one frame later. It tells
   whether the metering average is near zero (an upstream zero input: the luminance source) or
   sane (then the pair or its read).
+
+## Results
+
+- **xr90** (R1: local merge of 5f82996 and audit-memory 1b18789): 0 `cast family` lines (16 a run
+  before); no crash, no device loss. S2 gone (skin and faces lit, s162-s192), S1 reduced to one
+  white frame (s228, right after the dark loading shot at s222), S3 not seen (s204, s246: clouds
+  and water clean). F1 was therefore the cause of S2, S3 and most of S1.
+- Still open: s228 (R2 decides), and characters in a bind pose in s222, s234, s240 and s246 (in
+  xr89 the same character walked with its arms down at s240): see R2.
