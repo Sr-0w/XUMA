@@ -107,6 +107,8 @@ struct BufView {
     unordered: bool,
     range: (u64, u64),
     extent: (u64, u64),
+    /// Bytes per element (4 for a constant buffer's dwords).
+    element: u64,
     /// The record's words and the view the renderer makes of them (`ViewSpan`), for the watch.
     words: String,
 }
@@ -386,7 +388,7 @@ impl Renderer {
 }
 
 /// Records of a table read for its buffer views: a draw's (as its trace) and a dispatch's.
-const DRAW_RECORDS: u32 = 8;
+const DRAW_RECORDS: u32 = 16;
 const DISPATCH_RECORDS: u32 = 16;
 
 impl Renderer {
@@ -411,43 +413,49 @@ impl Renderer {
         self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect::<Vec<_>>().join(" ")).unwrap_or_else(|| format!("pipeline {pipeline:#x}"))
     }
 
-    fn is_compute(&self, pipeline: u64) -> bool {
+    pub(super) fn is_compute(&self, pipeline: u64) -> bool {
         self.sources.get(&pipeline).is_some_and(|s| s.graphics.is_none())
     }
 
     /// The buffer views among the first `n` records of the table at title address `handle`.
     fn table_buffers(&self, handle: u64, n: u32) -> Vec<BufView> {
+        (0..n).filter_map(|index| self.record_view(handle + 32 * u64::from(index), index)).collect()
+    }
+
+    /// The buffer or constant-buffer view of the descriptor record at title address `at` (a
+    /// table's record, or a view heap's entry the program picks by index), as `index`.
+    fn record_view(&self, at: u64, index: u32) -> Option<BufView> {
         use frame::views::{ResolvedRef, View, VIEW_TAG};
-        let mut out = Vec::new();
-        for index in 0..n {
-            let mut b = [0u8; 12];
-            if !crate::selfread::read(handle + 32 * u64::from(index), &mut b) {
-                continue;
-            }
-            let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-            if w(0) != VIEW_TAG {
-                continue;
-            }
-            let (unordered, base, size, words, record) = match self.table.resolve_ref([w(0), w(1), w(2)]) {
-                ResolvedRef::Borrowed(View::Shader { resource, desc: Some(d) }) => match self.t.res.buffer(*resource) {
-                    Some(r) => (false, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1))),
-                    None => continue,
-                },
-                ResolvedRef::Borrowed(View::Unordered { resource, desc: Some(d), .. }) => match self.t.res.buffer(*resource) {
-                    Some(r) => (true, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1))),
-                    None => continue,
-                },
-                ResolvedRef::Placed { unordered, resource, rest, address } if resource[0] == crate::desc::DIM_BUFFER => {
-                    (unordered, address, u64::from(resource[4]) | u64::from(resource[5]) << 32, rest[..10].try_into().expect("a placed description has 14 words"), format!("placed ({:#x} {:#x}) resource {:x?}", w(1), w(2), &resource[..6]))
-                }
-                _ => continue,
-            };
-            if let Some(span) = crate::probe::buffer_view_span(base, size, unordered, &words) {
-                let words = format!("[{record} buffer {base:#x}+{size:#x} desc {words:x?}: {span}]");
-                out.push(BufView { index, unordered, range: (span.at, span.len), extent: (base, size), words });
-            }
+        let mut b = [0u8; 12];
+        if !crate::selfread::read(at, &mut b) {
+            return None;
         }
-        out
+        let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+        if w(0) != VIEW_TAG {
+            return None;
+        }
+        let (unordered, base, size, words, record) = match self.table.resolve_ref([w(0), w(1), w(2)]) {
+            ResolvedRef::Borrowed(View::Shader { resource, desc: Some(d) }) => {
+                let r = self.t.res.buffer(*resource)?;
+                (false, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1)))
+            }
+            ResolvedRef::Borrowed(View::Unordered { resource, desc: Some(d), .. }) => {
+                let r = self.t.res.buffer(*resource)?;
+                (true, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1)))
+            }
+            ResolvedRef::Placed { unordered, resource, rest, address } if resource[0] == crate::desc::DIM_BUFFER => {
+                (unordered, address, u64::from(resource[4]) | u64::from(resource[5]) << 32, rest[..10].try_into().expect("a placed description has 14 words"), format!("placed ({:#x} {:#x}) resource {:x?}", w(1), w(2), &resource[..6]))
+            }
+            // A constant buffer: read by address, its dwords.
+            ResolvedRef::Constant { address, size } | ResolvedRef::Borrowed(&View::Constant { address, size }) => {
+                let words = format!("[constant ({:#x} {:#x}) {address:#x}+{size:#x}]", w(1), w(2));
+                return Some(BufView { index, unordered: false, range: (address, u64::from(size)), extent: (address, u64::from(size)), element: 4, words });
+            }
+            _ => return None,
+        };
+        let span = crate::probe::buffer_view_span(base, size, unordered, &words)?;
+        let words = format!("[{record} buffer {base:#x}+{size:#x} desc {words:x?}: {span}]");
+        Some(BufView { index, unordered, range: (span.at, span.len), extent: (base, size), element: span.element, words })
     }
 
     fn watch_log(&mut self, recs: Vec<WriteRec>) {
@@ -575,11 +583,9 @@ impl Renderer {
     /// the frame, its pages' marks, the derived objects over it and its first bytes; then the
     /// draw's own unordered writes join the log.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn watch_draw(&mut self, at: (u32, bool), list_id: u64, ix: u32, draw: u32, pipeline: u64, tables: &std::collections::BTreeMap<u32, u64>, roots: &std::collections::BTreeMap<u32, u64>) {
-        // A compute pipeline's indirect dispatch: `watch_call` has it.
-        if self.is_compute(pipeline) {
-            return;
-        }
+    pub(super) fn watch_draw(&mut self, at: (u32, bool), list_id: u64, ix: u32, draw: u32, pipeline: u64, tables: &std::collections::BTreeMap<u32, u64>, roots: &std::collections::BTreeMap<u32, u64>, heap: Option<u64>) {
+        // (A compute program's dispatch comes here with its compute tables and roots: watched, it
+        // gets the same lines; its unordered writes are `watch_call`'s.)
         let views: Vec<(u32, BufView)> = tables.iter().flat_map(|(&t, &h)| self.table_buffers(h, DRAW_RECORDS).into_iter().map(move |v| (t, v))).collect();
         let shaders = self.shader_names(pipeline);
         let execute = self.counts.executes;
@@ -621,7 +627,7 @@ impl Renderer {
             for (&s, &a) in roots {
                 self.ask_at_draw(at, ix, format!("e{execute} list {list_id:#x} call {ix} rv{s} {a:#x}+{ROOT_BYTES:#x}"), a, ROOT_BYTES);
             }
-            lines.extend(self.watch_reads_at(at, execute, list_id, ix, &views, &mut ranges));
+            lines.extend(self.watch_reads_at(at, execute, list_id, ix, &views, heap, &shaders, &mut ranges));
             let watch = &mut self.pixprobe.watch;
             watch.lines.extend(lines.into_iter().take(WATCH_LINES.saturating_sub(watch.lines.len())));
             for r in ranges {
@@ -763,7 +769,9 @@ impl Renderer {
     /// The draw's dwords and indexed reads (`XUMA_PROBE_DWORDS`, `XUMA_PROBE_INDEXED`) over its
     /// table views `views` (root table slot, view): lines; each indexed range is also followed to
     /// the frame's end and the next frame (`ranges`) and copied on the GPU at the draw.
-    fn watch_reads_at(&mut self, at: (u32, bool), execute: u64, list_id: u64, ix: u32, views: &[(u32, BufView)], ranges: &mut Vec<(u64, usize, Vec<u8>)>) -> Vec<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn watch_reads_at(&mut self, at: (u32, bool), execute: u64, list_id: u64, ix: u32, views: &[(u32, BufView)], heap: Option<u64>, shaders: &str, ranges: &mut Vec<(u64, usize, Vec<u8>)>) -> Vec<String> {
+        use crate::probe::IndexedInto;
         let (dwords, indexed) = watch_reads();
         let view = |t: crate::probe::TableView| views.iter().find(|(s, v)| *s == t.table && v.index == t.index).map(|(_, v)| v.range);
         let read = |d: &crate::probe::Dwords| -> Option<Vec<u32>> {
@@ -775,6 +783,7 @@ impl Renderer {
             let b = Self::read_cpu(a + off, 4 * d.count as usize)?;
             Some(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
         };
+        let one = |d: &crate::probe::Dwords| read(&crate::probe::Dwords { count: 1, ..*d }).and_then(|w| w.first().copied());
         let mut out = Vec::new();
         let head = format!("watch e{execute} list {list_id:#x} call {ix}");
         for d in dwords {
@@ -784,24 +793,64 @@ impl Renderer {
                 None => format!("{head} {name}: not read (no such view, or past its end, or unreadable)"),
             });
         }
+        let mut writes = Vec::new();
         for x in indexed {
-            let name = format!("t{}[{}] dword {} -> t{}[{}] stride {} x{}", x.from.view.table, x.from.view.index, x.from.dword, x.into.table, x.into.index, x.stride, x.count);
-            let Some(index) = read(&crate::probe::Dwords { count: 1, ..x.from }).and_then(|w| w.first().copied()) else {
-                out.push(format!("{head} {name}: the index not read"));
+            let src = format!("t{}[{}] dword {}", x.from.view.table, x.from.view.index, x.from.dword);
+            let Some(index) = one(&x.from) else {
+                out.push(format!("{head} {src}: the index not read"));
                 continue;
             };
-            let Some(range) = view(x.into).and_then(|v| crate::probe::element_range(v, index, x.stride, x.count)) else {
-                out.push(format!("{head} {name}: index {index:#x} ({}) not in the view", index as i32));
+            // The view the dword picks, the element it starts at and the element size.
+            let (name, range, first, element, unordered) = match x.into {
+                IndexedInto::View { view: v, stride } => {
+                    let name = format!("{src} -> t{}[{}] stride {stride} x{}", v.table, v.index, x.count);
+                    let Some(r) = view(v) else {
+                        out.push(format!("{head} {name}: no such view"));
+                        continue;
+                    };
+                    (name, r, index, stride, false)
+                }
+                IndexedInto::Heap { base } => {
+                    let Some(h) = heap else {
+                        out.push(format!("{head} {src} -> heap entry {index}: no view heap bound"));
+                        continue;
+                    };
+                    let Some(v) = self.record_view(h + 32 * u64::from(index), index) else {
+                        out.push(format!("{head} {src} -> heap entry {index} at {:#x}: not a buffer view (or not readable)", h + 32 * u64::from(index)));
+                        continue;
+                    };
+                    let first = match base {
+                        Some(b) => match one(&b) {
+                            Some(f) => f,
+                            None => {
+                                out.push(format!("{head} {src} -> heap entry {index}: the base t{}[{}] dword {} not read", b.view.table, b.view.index, b.dword));
+                                continue;
+                            }
+                        },
+                        None => 0,
+                    };
+                    let name = format!("{src} -> heap entry {index} {} {} from element {first} x{}", if v.unordered { "uav" } else { "srv" }, v.words, x.count);
+                    if v.unordered {
+                        // The program writes through it: the frame's writes over its range say so.
+                        writes.push(WriteRec { at: v.range.0, len: v.range.1, what: Wrote::HeapUav { shaders: shaders.to_owned(), index }, execute, list: list_id, call: ix });
+                    }
+                    (name, v.range, first, v.element, v.unordered)
+                }
+            };
+            let Some(range) = crate::probe::element_range(range, first, element, x.count) else {
+                out.push(format!("{head} {name}: element {first:#x} ({}) not in the view", first as i32));
                 continue;
             };
             let len = range.1.min(INDEXED_BYTES);
             let cpu = Self::read_cpu(range.0, len as usize);
-            out.push(format!("{head} {name}: index {index} at {:#x}+{len:#x} | cpu at draw {}", range.0, cpu.as_ref().map_or("unreadable".to_owned(), |b| crate::probe::float4_rows(b))));
+            let rows = |b: &Vec<u8>| if element == 4 { crate::probe::dword_rows(b) } else { crate::probe::float4_rows(b) };
+            out.push(format!("{head} {name}: at {:#x}+{len:#x}{} | cpu at the call {}", range.0, if unordered { " (written by the call)" } else { "" }, cpu.as_ref().map_or("unreadable".to_owned(), rows)));
             if let Some(b) = cpu {
                 ranges.push((range.0, len as usize, b));
             }
-            self.ask_at_draw(at, ix, format!("e{execute} list {list_id:#x} call {ix} {name} index {index}"), range.0, len);
+            self.ask_at_draw(at, ix, format!("e{execute} list {list_id:#x} call {ix} {name}"), range.0, len);
         }
+        self.watch_log(writes);
         out
     }
 

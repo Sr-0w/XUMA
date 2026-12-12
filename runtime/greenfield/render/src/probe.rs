@@ -88,15 +88,24 @@ pub struct Dwords {
     pub count: u32,
 }
 
-/// An indexed read (`XUMA_PROBE_INDEXED=T:I:D>T2:I2:S:N,...`): dword `D` of view (T, I) is an
-/// element index into view (T2, I2) of stride `S`; `N` elements from it are read (a palette's
-/// rows from its base, a remap table's entries).
+/// An indexed read (`XUMA_PROBE_INDEXED=...`), from dword `D` of view (T, I):
+/// - `T:I:D>T2:I2:S:N`: the dword is an element index into view (T2, I2) of stride `S`; `N`
+///   elements from it are read (a palette's rows from its base, a remap table's entries);
+/// - `T:I:D>H:N[@T3:I3:D3]`: the dword is an index into the view heap the list bound (a
+///   descriptor the program picks from the heap); `N` elements of that view are read, of its own
+///   element size, from element 0 or from the element index dword `D3` of view (T3, I3) gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indexed {
     pub from: Dwords,
-    pub into: TableView,
-    pub stride: u64,
+    pub into: IndexedInto,
     pub count: u32,
+}
+
+/// Where an indexed read's dword points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexedInto {
+    View { view: TableView, stride: u64 },
+    Heap { base: Option<Dwords> },
 }
 
 fn nums(s: &str) -> Option<Vec<u64>> {
@@ -126,8 +135,16 @@ pub fn parse_indexed(text: &str) -> Vec<Indexed> {
         .filter_map(|s| {
             let (a, b) = s.split_once('>')?;
             let from = dwords_of(a)?;
+            if let Some(h) = b.strip_prefix("H:") {
+                let (n, base) = match h.split_once('@') {
+                    Some((n, base)) => (n, Some(dwords_of(base)?)),
+                    None => (h, None),
+                };
+                let count: u32 = n.trim().parse().ok().filter(|&n| n > 0)?;
+                return Some(Indexed { from, into: IndexedInto::Heap { base }, count });
+            }
             match nums(b)?.as_slice() {
-                &[t, i, stride, n] if stride > 0 && n > 0 => Some(Indexed { from, into: TableView { table: t as u32, index: i as u32 }, stride, count: n as u32 }),
+                &[t, i, stride, n] if stride > 0 && n > 0 => Some(Indexed { from, into: IndexedInto::View { view: TableView { table: t as u32, index: i as u32 }, stride }, count: n as u32 }),
                 _ => None,
             }
         })
@@ -537,6 +554,9 @@ pub enum Wrote {
     /// A compute dispatch or a draw through an unordered-access view over the range (table slot,
     /// record index).
     Uav { shaders: String, table: u32, index: u32 },
+    /// An unordered view the program picked from the view heap by index (the descriptor a
+    /// constant buffer's dword names), over the range.
+    HeapUav { shaders: String, index: u32 },
     /// A compute dispatch with a root view at the address: its class (SRV or UAV) and length are
     /// the shader's; a candidate only.
     RootView { shaders: String, slot: u32 },
@@ -587,6 +607,7 @@ impl std::fmt::Display for WriteRec {
             Wrote::Label => write!(f, "label {place} at {:#x}+{len}", self.at),
             Wrote::Immediate => write!(f, "query resolve {place} at {:#x}+{len}", self.at),
             Wrote::Uav { shaders, table, index } => write!(f, "uav t{table}[{index}] {place} at {:#x}+{len} by {shaders}", self.at),
+            Wrote::HeapUav { shaders, index } => write!(f, "heap uav entry {index} {place} at {:#x}+{len} by {shaders}", self.at),
             Wrote::RootView { shaders, slot } => write!(f, "root view rv{slot} {place} at {:#x} (class and length the shader's) by {shaders}", self.at),
         }
     }
@@ -609,6 +630,11 @@ pub fn page_parts(at: u64, len: u64, page: u64) -> Vec<(u64, u64, u64)> {
 /// A short fingerprint of bytes (FNV-1a), to tell reads through several addresses apart.
 pub fn print(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Bytes as dwords, for the watch lines of typed and raw reads (a remap table's entries).
+pub fn dword_rows(b: &[u8]) -> String {
+    b.chunks_exact(4).map(|c| format!("{:#x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
 }
 
 /// Bytes as float4 rows, for the watch lines.
@@ -669,8 +695,15 @@ mod tests {
         ]);
         let x = parse_indexed("1:0:12>0:4:48:16,1:0:29>1:2:4:16,1:0:12>0:4:0:16,x");
         assert_eq!(x.len(), 2, "a zero stride is refused");
-        assert_eq!(x[0], Indexed { from: Dwords { view: TableView { table: 1, index: 0 }, dword: 12, count: 1 }, into: TableView { table: 0, index: 4 }, stride: 48, count: 16 });
-        assert_eq!((x[1].into, x[1].stride), (TableView { table: 1, index: 2 }, 4));
+        assert_eq!(x[0], Indexed { from: Dwords { view: TableView { table: 1, index: 0 }, dword: 12, count: 1 }, into: IndexedInto::View { view: TableView { table: 0, index: 4 }, stride: 48 }, count: 16 });
+        assert_eq!(x[1].into, IndexedInto::View { view: TableView { table: 1, index: 2 }, stride: 4 });
+        // The heap: a descriptor picked by a constant buffer's dword 17, its first 16 elements or
+        // those from the base dword 12 of record 0.
+        let h = parse_indexed("1:8:17>H:16, 1:8:17>H:16@1:0:12, 1:8:17>H:0, 1:8:17>H:x");
+        assert_eq!(h.len(), 2, "a count of 0 or not a number is refused");
+        assert_eq!(h[0], Indexed { from: Dwords { view: TableView { table: 1, index: 8 }, dword: 17, count: 1 }, into: IndexedInto::Heap { base: None }, count: 16 });
+        assert_eq!(h[1].into, IndexedInto::Heap { base: Some(Dwords { view: TableView { table: 1, index: 0 }, dword: 12, count: 1 }) });
+        assert_eq!(dword_rows(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]), "0x1 0xffffffff");
     }
 
     #[test]

@@ -162,6 +162,9 @@ impl Renderer {
         // The compute state a dispatch runs with: tables, root views and constants, by root slot.
         let (mut ctables, mut croots, mut cconstants): (std::collections::BTreeMap<u32, u64>, std::collections::BTreeMap<u32, u64>, std::collections::BTreeMap<u32, String>) = Default::default();
         let mut dispatch = 0u32;
+        // The view heap the list bound (`SetDescriptorHeaps`): the descriptors a program picks
+        // from it by index (the watch's heap reads).
+        let mut heap: Option<u64> = None;
         let mut tables: std::collections::BTreeMap<u32, u64> = Default::default();
         let mut pipeline = 0u64;
         let mut draw = 0u32;
@@ -237,6 +240,14 @@ impl Renderer {
                         let fixed: Vec<String> = cconstants.iter().map(|(k, v)| format!("rc{k} {v}")).chain(croots.iter().map(|(k, &a)| format!("rv{k} {}", floats(a, 32)))).collect();
                         lines.push(format!("list {list_id:#x} dispatch {dispatch} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), self.table_parts(&ctables).join(" "), fixed.join(" ")));
                     }
+                    // A watched program's dispatch: the same watch as a draw's, over its compute
+                    // tables and roots.
+                    if watching && self.is_watched(pipeline) {
+                        self.watch_draw((pos, range.contains(&ix)), list_id, ix as u32, dispatch, pipeline, &ctables, &croots, heap);
+                    }
+                }
+                Call::Heaps(ref hs) => {
+                    heap = hs.iter().find_map(|h| self.t.view_heaps.get(h).copied());
                 }
                 Call::SetPipeline(p) => pipeline = p,
                 ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. }) => {
@@ -251,7 +262,10 @@ impl Renderer {
                         if watched { always.push(line) } else { lines.push(line) }
                     }
                     if watching {
-                        self.watch_draw((pos, range.contains(&ix)), list_id, ix as u32, draw, pipeline, &tables, &roots);
+                        // (A compute program's indirect dispatch reads its compute tables and roots.)
+                        let compute = self.is_compute(pipeline);
+                        let (t, r) = if compute { (&ctables, &croots) } else { (&tables, &roots) };
+                        self.watch_draw((pos, range.contains(&ix)), list_id, ix as u32, draw, pipeline, t, r, heap);
                     }
                 }
                 _ => {}

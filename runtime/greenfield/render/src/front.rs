@@ -510,7 +510,14 @@ impl ListBuilder {
             Call::Draw { .. } | Call::DrawIndexed { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } | Call::ExecuteIndirect { .. } => cat.pipeline(self.pipeline).filter(|p| p.point == vk::PipelineBindPoint::GRAPHICS),
             _ => None,
         };
-        let Some(p) = graphics else { return self.call_inner(call, cat, list) };
+        let Some(p) = graphics else {
+            self.call_inner(call, cat, list);
+            // A watched program's dispatch: the bytes the watch asked, copied right after it.
+            if matches!(call, Call::Dispatch { .. } | Call::DispatchX(_) | Call::ExecuteIndirect { .. }) {
+                self.probe_bytes(&cfg, cat);
+            }
+            return;
+        };
         // (A vertex or a mesh draw's statistics, each from its pool: probe.rs `take_query`.)
         let query = cfg.take_query(p.stages);
         if let Some((pool, query)) = query.map(|q| cfg.pool_of(q)) {
