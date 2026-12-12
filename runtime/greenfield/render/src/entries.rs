@@ -56,6 +56,8 @@ pub struct EntryStats {
     pub constants: u64,
     pub structures: u64,
     pub unaligned_null: u64,
+    /// Raw and structured views off the alignment, read by address through the tables.
+    pub by_address: u64,
     pub format_null: u64,
     pub textures: u64,
     pub textures_pending: u64,
@@ -65,6 +67,31 @@ pub struct EntryStats {
     pub resource_missing: u64,
     /// Views of no resource (a null resource with a description): the null descriptor, made.
     pub null_resource: u64,
+}
+
+/// Where a buffer view's bytes are read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Its descriptor (and the tables).
+    Descriptor,
+    /// The tables alone: the view does not start on the device's alignment, and with direct
+    /// descriptors a raw or structured view is read and written by address from its very byte
+    /// (vkshader `buffer_view_by_address`; the console's buffer descriptor holds a byte address).
+    /// The old renderer did the same (vkback `bufview.rs` `write_buffer_at`).
+    ByAddress,
+    /// Nothing can show it: a typed view (the driver converts its texels) off the alignment.
+    Null,
+}
+
+/// The [`Placement`] of a buffer view at title address `at`.
+pub fn placement(at: u64, align: u64, access: &Access, direct: bool) -> Placement {
+    if at % align == 0 {
+        Placement::Descriptor
+    } else if direct && matches!(access, Access::Raw | Access::Structured(_)) {
+        Placement::ByAddress
+    } else {
+        Placement::Null
+    }
 }
 
 /// How a view is made in the heap, decided from its words alone (no device): the one place that
@@ -143,10 +170,23 @@ impl EntryWriter<'_> {
         let off = r.first.saturating_mul(element);
         let len = r.count.saturating_mul(element).min(size.saturating_sub(off));
         let at = base + off;
-        if at % self.align != 0 {
-            self.stats.unaligned_null += 1;
-            self.heap.null_view(slot);
-            return true;
+        match placement(at, self.align, &access, vkshader::emit::direct_desc()) {
+            Placement::Descriptor => {}
+            Placement::ByAddress => {
+                // No descriptor can start there; the shaders read and write the view from its
+                // very byte through the tables (its address, stride word and size).
+                self.heap.null_view(slot);
+                self.heap.set_table(slot, access.stride_word(format), at);
+                self.entry_size(slot, len);
+                self.stats.by_address += 1;
+                return true;
+            }
+            Placement::Null => {
+                self.stats.unaligned_null += 1;
+                umem::loud::fail("xuma-render: a typed or constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {at:#x} format {format}"));
+                self.heap.null_view(slot);
+                return true;
+            }
         }
         let texel = match access {
             Access::Typed(f) => Some(Texel { format: f.vk, bytes: f.bytes }),
@@ -165,6 +205,7 @@ impl EntryWriter<'_> {
         }
         if address % self.align != 0 {
             self.stats.unaligned_null += 1;
+            umem::loud::fail("xuma-render: a constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {address:#x}"));
             self.heap.null_view(slot);
             return true;
         }
@@ -298,6 +339,24 @@ mod tests {
         assert_eq!(placed(&resource, &rest), "structure 0x100000");
         resource[0] = 3;
         assert_eq!(placed(&resource, &rest), "placed texture");
+    }
+
+    /// A raw or structured view that does not start on the alignment (16-bit data at an address
+    /// ending in 2) keeps its address, stride and size for the shaders' by-address reads; it read
+    /// zero (its tables nulled) before. A typed one reads null, loudly.
+    #[test]
+    fn an_unaligned_raw_or_structured_view_is_read_by_address() {
+        let typed = Access::of(42, &BufferRange { first: 0, count: 1, stride: 0, raw: false }).unwrap();
+        for (at, access, direct, want) in [
+            (0x1000, Access::Raw, true, Placement::Descriptor),
+            (0x1002, Access::Raw, true, Placement::ByAddress),
+            (0x1002, Access::Structured(6), true, Placement::ByAddress),
+            (0x1002, typed, true, Placement::Null),
+            (0x1002, Access::Raw, false, Placement::Null),
+            (0x1004, typed, true, Placement::Descriptor),
+        ] {
+            assert_eq!(placement(at, 4, &access, direct), want, "{at:#x} {access:?} direct {direct}");
+        }
     }
 
     impl Plan<'_> {
