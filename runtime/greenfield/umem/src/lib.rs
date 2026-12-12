@@ -49,6 +49,7 @@ pub use binds::READER_OPEN;
 pub mod inplace;
 pub use inplace::{InPlace, InPlacePages};
 mod create;
+mod features;
 mod extents;
 pub(crate) use extents::try_alloc_extents;
 pub mod switches;
