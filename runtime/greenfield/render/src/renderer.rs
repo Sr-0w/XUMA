@@ -563,33 +563,23 @@ impl Renderer {
             self.texture_spans.insert(a, (a + n.max(1), id));
             self.span_of.insert(id, a);
         }
-        let format = info.format;
-        // A texture the GPU does not write takes its contents from title memory: registered with
-        // the derived registry, filled again when its memory changes (C8).
-        let from_title = match info.source {
-            frame::texture::Source::TitleMemory { address, tiled_bytes } if d.flags & 7 == 0 => Some((address, tiled_bytes)),
-            _ => None,
-        };
+        // A texture the title made as an object, that the GPU does not write and that takes its
+        // contents from title memory: its image is made when a view or a copy first names it
+        // (`Images::declare`; renderer/copies.rs `adopt_named`), not here.
+        let lazy = base == 0 && matches!(info.key, frame::texture::TexKey::Object(_)) && matches!(info.source, frame::texture::Source::TitleMemory { .. }) && d.flags & 7 == 0;
+        if lazy {
+            self.images.declare(id, info, base);
+            return;
+        }
         let t_make = std::time::Instant::now();
         let made = self.images.make_from(&self.g, id, info, base);
         self.counts.image_make_us += t_make.elapsed().as_micros() as u64;
-        if let Err(e) = made {
-            self.counts.images_failed += 1;
-            self.first_image_error.get_or_insert(e);
-        } else if let Some(i) = self.images.get(id) {
-            let aspect = match (i.depth, i.stencil) {
-                (true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-                (true, false) => vk::ImageAspectFlags::DEPTH,
-                _ => vk::ImageAspectFlags::COLOR,
-            };
-            self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format, samples: i.samples.as_raw() });
-            // Written by the GPU: what views placed at its address show (alias.rs).
-            self.written_made(id, &d, address);
-            if let Some(range) = from_title {
-                let t_reg = std::time::Instant::now();
-                self.register(id, range);
-                self.counts.register_us += t_reg.elapsed().as_micros() as u64;
+        match made {
+            Err(e) => {
+                self.counts.images_failed += 1;
+                self.first_image_error.get_or_insert(e);
             }
+            Ok(()) => self.texture_adopted(id),
         }
     }
 
@@ -964,6 +954,12 @@ impl Renderer {
     fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
         let t_setup = std::time::Instant::now();
         self.take_made();
+        // The textures made when views named them since the last Execute; then those the
+        // lists' copies name (renderer/copies.rs).
+        self.adopt_named();
+        for (_, r, _) in parts {
+            self.ensure_copied(r);
+        }
         // A load burst's first fills in submissions of their own (renderer/copies.rs).
         self.fill_ahead();
         let value = self.serial + 1;

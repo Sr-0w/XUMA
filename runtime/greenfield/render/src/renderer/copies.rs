@@ -78,6 +78,78 @@ impl Renderer {
         self.settle_copies();
     }
 
+    /// Texture `id`'s image exists from now on: the workers' table names it, what views placed
+    /// at its address show follows (a GPU-written one), and a texture the GPU does not write is
+    /// registered as a copy of its title memory.
+    pub(super) fn texture_adopted(&mut self, id: u64) {
+        use ash::vk;
+        let Some(i) = self.images.get(id) else { return };
+        let aspect = match (i.depth, i.stencil) {
+            (true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            (true, false) => vk::ImageAspectFlags::DEPTH,
+            _ => vk::ImageAspectFlags::COLOR,
+        };
+        let (d, address) = (i.info.desc, i.info.address);
+        let from_title = match i.info.source {
+            frame::texture::Source::TitleMemory { address, tiled_bytes } if d.flags & 7 == 0 => Some((address, tiled_bytes)),
+            _ => None,
+        };
+        self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format: i.info.format, samples: i.samples.as_raw() });
+        self.written_made(id, &d, address);
+        if let Some(range) = from_title {
+            let t_reg = std::time::Instant::now();
+            self.register(id, range);
+            self.counts.register_us += t_reg.elapsed().as_micros() as u64;
+        }
+    }
+
+    /// The textures made when something named them (a view: `Images::view`; a copy:
+    /// `ensure_copied`) join the renderer's books, before the submission that may use them is
+    /// built: registered and guarded with its batch, filled in its setup.
+    pub(super) fn adopt_named(&mut self) {
+        let (made, errors) = self.images.take_named();
+        for id in made {
+            self.texture_adopted(id);
+        }
+        for e in errors {
+            self.counts.images_failed += 1;
+            self.first_image_error.get_or_insert(e);
+        }
+    }
+
+    /// The textures `list`'s copies and resolves name are made if they were only declared (the
+    /// workers read the images' table; they make nothing).
+    pub(super) fn ensure_copied(&mut self, list: &crate::stream::ListRec) {
+        use vicrec::Entry;
+        if self.images.stats.declared_waiting == 0 {
+            return;
+        }
+        let mut named = false;
+        for c in &list.calls {
+            if c.entry != Entry::CopyTextureRegion as u16 && c.entry != Entry::CopyResource as u16 && c.entry != Entry::Resolve as u16 {
+                continue;
+            }
+            let Ok(rec) = frame::decode::decode_call(c.entry, 0, list.args(c)) else { continue };
+            let ids: [Option<u64>; 2] = match rec.call {
+                frame::decode::Call::CopyTextureRegion { dst, src, .. } => [dst.map(|l| l.resource), src.map(|l| l.resource)],
+                frame::decode::Call::CopyResource { dst, src } => [Some(dst), Some(src)],
+                frame::decode::Call::Resolve { dst, src, .. } => [Some(dst), Some(src)],
+                _ => [None, None],
+            };
+            for id in ids.into_iter().flatten() {
+                if self.images.waits(id) {
+                    let t_make = std::time::Instant::now();
+                    self.images.ensure(&self.g, id);
+                    self.counts.image_make_us += t_make.elapsed().as_micros() as u64;
+                    named = true;
+                }
+            }
+        }
+        if named {
+            self.adopt_named();
+        }
+    }
+
     /// The images made since the last submission moved to `GENERAL` and filled from title
     /// memory, recorded into `setup` (the submission of timeline value `value`): those whose
     /// fills stage at most `limit` bytes together.

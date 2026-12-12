@@ -43,6 +43,42 @@ memory back, the total under the budget before any eviction.
 | texture copies 10.6 GB with placed textures at 229 MB | not known from xr58's counters. By arithmetic: 29 blocks (7.4 GB) of textures that are not placed ones, so title resource objects, made and filled at their creation and never ended; about 789 allocations of their own (3.2 GB): render targets, depth, large textures | the image stats count by class now: `shared`, `own_targets`, `own_depth`, `own_large` (count, bytes) and `unviewed`: textures no view was ever made of. If `unviewed` is large, object textures are to be made when first named, as the old renderer made them (`ensure_image_or`), not at creation: the creation path is `renderer.rs` `create`, to agree with its owner |
 | every image looked at at every Execute, and each fresh one found again by its handle among all | `Images::take_new` scanned the map; the fill loop called `id_of` per fresh image (quadratic at a load) | a list of fresh ids (rule 2) |
 
+### Object textures made when first named (on the branch until xr59's `unviewed` confirms it)
+
+The old renderer made a texture's image when a slot or a copy named it (`ensure_image_or`), and
+let go of the ones nothing named. The render core made and filled every texture the title
+created as an object, at its creation.
+
+Now (`Images::declare` / `ensure`; `renderer.rs` `texture_made`; `renderer/copies.rs`
+`texture_adopted`, `adopt_named`, `ensure_copied`):
+* which: a texture the title made as an object (not a placed one: those are made when named
+  already), that takes its contents from title memory and that the GPU does not write
+  (resource flags without render target, depth-stencil or unordered access). Render targets,
+  depth and GPU-written textures are made at creation as before;
+* declared at creation: its description kept, its title span booked; no image, no memory, no
+  registration, no fill;
+* made when named: by a view (`Images::view`, the one place views are made: a view-table event,
+  ahead in the stream of the Execute that uses it) or by a copy or resolve of a list
+  (`ensure_copied`, on the front before the workers build the lists: the workers read the
+  images' table and make nothing). The renderer adopts what was made before the next
+  submission is built: the workers' table, the registration and guard with the batch, the first
+  fill in the setup (or ahead of it at a burst);
+* ended before it was named: never made.
+
+Rules: nothing per draw; a texture is resolved once (rule 2); the workers still make nothing and
+take no lock (rule 3). What it rests on: every use of such a texture names it through a view or
+one of the three copy calls. A use that does not (none found in `front.rs`: its `cat.image` calls
+are those copies) would find no image, as for any texture that failed to be made, and is counted
+there.
+
+Counters: `declared_waiting` (declared, not made), `made_when_named`, `named_failed` in the
+image stats. Files outside mine, given by the main agent for this: `renderer.rs`
+(`texture_made`'s tail, two calls at the top of `submit_parts_inner`).
+
+Tested on the GPU (`xr-image-probe`): a declared texture has no image and no memory; one that
+ended is never made; its first view makes it and the owner is told once; it is in the next
+submission's fresh images.
+
 ### Against the render core's design rules (render-core.md)
 
 A vkback mechanism that only made the slot mirror, per-frame descriptor writes, holds released
