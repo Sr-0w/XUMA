@@ -15,31 +15,37 @@ dependencies), never vkback's structure. Every gap found is fixed here, with its
 
 | Status | Rows |
 |---|---|
-| complete (parity or beyond, checked) | 33 |
-| fixed by this audit | 11 |
+| complete (parity or beyond, checked) | 34 |
+| fixed by this audit | 11 (one of them, F8, withdrawn as no dependency: copies are complete) |
 | incomplete, missing, not wired, violating an invariant | 0 |
 
 Fixes, in order: 045717e, 75e1d64, c3e5518, 9f517c8, 8f4e604, c1d4261, 762093f, 3386fa9,
-5d393e9. Tests: xuma-render unit tests, 135, all pass, and the allocation tests (`no_alloc`,
+5d393e9, 2c33856, 61447c7, c340f3a (the last two narrow the first versions to their real
+dependencies, after the integrator's review). Tests: xuma-render unit tests, 137, all pass, and the allocation tests (`no_alloc`,
 `list::a_warm_list_builder_does_not_allocate`). GPU runs: below, for the integrator.
 
 ## Fixes (proof, gap, test)
 
-### F1. A full barrier at every list start, every part after a cut, every value wait (045717e)
-* **Proof.** D3D12 states decay at an ExecuteCommandLists boundary: the GPU completes an
-  Execute's work, caches written back, before the next one's (implicit state transitions; our
-  C9.6 counts a list boundary, a submission and a wait as title-ordered points). vkback records a
-  full barrier before each list's first op (`execworker.rs` `need_barrier: true`, `lib.rs`
-  direct mode), and its coherence audit counts it as what covers implicit decay across lists.
-* **Gap.** xuma-render recorded nothing between lists or submissions. On its one Vulkan queue,
-  submission order does not order execution: a list could overlap the work it was ordered behind
-  (an earlier Execute, another title queue's work behind a fence Wait, the label that met a value
-  wait). A met value wait inside a submission recorded nothing either (`WaitValue => {}`).
-* **Fix.** `ListBuilder::boundary` (ALL_COMMANDS/MEMORY_WRITE to ALL_COMMANDS/READ|WRITE), called
-  by the worker after `begin`/`resume` and by the front at a value wait. About 9 a title Execute
-  (141,824 lists for 15,160 Executes in xr76).
-* **Tests.** `front::tests::a_value_wait_and_a_list_start_are_full_barriers`.
-* A device-loss candidate (world mesh draws reading what the previous list wrote), not proven.
+### F1. A full barrier at every Execute's start and at every value wait (045717e, narrowed c340f3a)
+* **Proof.** D3D12 completes an ExecuteCommandLists' work, its resources' states decaying, before
+  the queue runs its next one (implicit state transitions); a title fence Wait sits between two
+  Executes of its queue and orders what follows it behind the signalling queue's work. A value
+  wait orders what follows it behind the write that meets it, which on the console lands after all
+  the work before that write (end-of-pipe). The lists of one Execute are ordered by the title's
+  own barriers only: no barrier there (C9.6: where neither the title nor the console orders, none
+  is added).
+* **Gap.** xuma-render recorded nothing at those points. On its one Vulkan queue, submission
+  order orders nothing: an Execute could overlap the one before it, or the other queue's work its
+  fence Wait was behind, and the work after a met value wait could run before the label's
+  producers.
+* **Fix.** `ListBuilder::boundary` (ALL_COMMANDS writes to ALL_COMMANDS reads and writes) at an
+  Execute's first list (`parallel::starts_execute`: about 1.3 a submission, 15,160 in xr76) and at
+  a value wait. The source is every earlier command because the Execute boundary and the
+  end-of-pipe write are exactly that. A first version put one at every list (141,824 in xr76):
+  narrowed, since nothing orders lists within an Execute.
+* **Tests.** `parallel::tests::an_execute_starts_with_its_first_list_only`,
+  `front::tests::a_value_wait_and_a_list_start_are_full_barriers`.
+* A device-loss candidate (draws reading what the previous Execute or queue wrote), not proven.
 
 ### F2. DispatchX runs (045717e)
 * **Proof.** The console's `DispatchX(x, y, z, flags)`: flag `USE_THREAD_DIMENSIONS` (0x20) means
@@ -72,14 +78,16 @@ Fixes, in order: 045717e, 75e1d64, c3e5518, 9f517c8, 8f4e604, c1d4261, 762093f, 
 * **Tests.** `barrier::tests::a_split_barrier_waits_at_its_second_half`,
   `front::tests::a_split_transition_waits_at_its_end`.
 
-### F5. Labels and query results release to the host (75e1d64)
+### F5. Labels and query results release to the host; later work does not wait (75e1d64, narrowed c340f3a)
 * **Proof.** A bottom-of-pipe write is the console's end-of-pipe write with its cache
-  write-back; the title polls it from the CPU and reuses the memory it guards at once. vkback's
-  `label_release` takes the host domain on both barriers (its "crash G" fix, 2026-12-09).
-* **Gap.** xuma-render's barriers ended at the copy stage: earlier GPU writes were not made
-  available to the host before the label landed.
-* **Fix.** `barrier::label_release`, vkback's two barriers, for labels, postbuild answers and
-  query resolves.
+  write-back: written once every earlier command is done, the title polling it from the CPU and
+  reusing the memory it guards at once (vkback's `label_release`, its "crash G" fix). It holds
+  nothing after it.
+* **Gap.** xuma-render's barriers did not take the host domain, and its after barrier held every
+  later command until the label was written.
+* **Fix.** `barrier::label_release`: before, every earlier command's writes to the copy stage and
+  the host; after, the copy to the host only. A value wait the label meets orders what follows it
+  (F1); other submissions are ordered by the timeline.
 * **Test.** `front::tests::a_label_releases_earlier_writes_to_the_host`.
 
 ### F6. Passes over one image ordered (c3e5518)
@@ -100,15 +108,20 @@ Fixes, in order: 045717e, 75e1d64, c3e5518, 9f517c8, 8f4e604, c1d4261, 762093f, 
 * **Gap.** xuma-render wrote nothing when the flags were not 0 (`label_stamps_pending`, removed).
 * **Test.** Covered by `a_label_releases_earlier_writes_to_the_host` (the Write32 path).
 
-### F8. The title's copies between full barriers (9f517c8)
-* **Proof.** vkback's copy class: a full barrier before every copy (buffer, texture, resource,
-  resolve, memory to memory) and one after it (`sync.rs` `pre_op_precise`, `after_barrier`).
-  The title's state barriers do not name the copy path in every case (a buffer copied as a
-  resource; `CopyMemoryToMemoryX`, a command processor copy on the console).
-* **Gap.** xuma-render recorded copies bare.
-* **Fix.** `copy_begin`/`copy_end`; the trailing barrier only when the copy was made; a barrier
-  is not recorded twice in a row (`emit`), so copies in a row share theirs.
-* **Test.** `front::tests::copies_run_between_full_barriers`.
+### F8. Copies: no barrier of their own (9f517c8, withdrawn c340f3a)
+* vkback bracketed every copy with full barriers; a first fix ported that. No console ordering
+  stands behind it: a copy is ordered by the title's COPY_SOURCE/COPY_DEST transitions (the
+  transfer stages, `barrier::state_scope`) and, for a resource used in its common state, by the
+  Execute boundary (F1). Withdrawn; copies run bare as before, ordered by those.
+
+### F8b. Clears ordered in the attachment and clear stages only (c340f3a)
+* **Proof.** D3D12 orders ClearRenderTargetView/ClearDepthStencilView with the target's draws and
+  clears; the title's barriers into and out of the target state name the attachment stages. The
+  host clear runs in the attachment stages (in a pass) or the clear stage (an image clear).
+* **Gap.** xuma-render ordered every clear with full barriers on both sides.
+* **Fix.** `barrier::clear_order` before and after: the attachment and clear stages, attachment
+  and transfer writes. The title's barriers chain through the attachment stages to and from it.
+* **Test.** `front::tests::a_clear_is_ordered_in_the_attachment_and_clear_stages`.
 
 ### F9. A render target range binds every target (8f4e604)
 * **Proof.** `OMSetRenderTargets` with `RTsSingleHandleToDescriptorRange`: the targets follow the
@@ -120,22 +133,26 @@ Fixes, in order: 045717e, 75e1d64, c3e5518, 9f517c8, 8f4e604, c1d4261, 762093f, 
 * **Fix.** The range expanded on the stack (8 at most), then the ordinary path.
 * **Test.** `front::tests::a_target_range_binds_every_target`.
 
-### F10. Every indirect record held to what can run; the rewrite at the epoch start (c1d4261, 762093f, 5d393e9)
-* **Proof.** vkback clamped every ExecuteIndirect record before the GPU read it (`clamp.comp`:
-  garbage in slots the title has not filled must not hang the GPU; draws of 2^23 vertices or more
-  run empty, instances capped; dispatch sizes capped; mesh groups over 65,535 run empty), in each
-  epoch's prologue, so draws stayed in their pass.
-* **Gap.** xuma-render read plain draw signatures and single plain dispatches as the title wrote
-  them, unclamped; and every rewritten call broke the render pass at the call.
-* **Fix.** Every signature goes through the GPU rewrite (`indirect.comp`, whose limits are
-  vkback's). Its compute pass goes to the start of the epoch (the ops since the last barrier,
-  outside any pass): the arguments cannot change within an epoch, since a GPU write to them needs
-  a barrier, and copies and labels are bracketed by barriers. The compute pipeline, compute
-  descriptor offsets and push block the passes disturb are put back after them; one barrier
-  (`indirect::PASSES_DONE`) follows all of an epoch's passes. Placing them is a rotate of the
-  op vector, no allocation.
-* **Test.** `front::tests::indirect_rewrites_go_to_the_epoch_start_and_the_compute_state_is_put_back`
-  (exact op order with two rewrites in one epoch); `xr-indirect-probe` (GPU, below).
+### F10. Indirect execution: plain signatures native, the rewrite at the epoch start (c1d4261, 762093f, 5d393e9, 61447c7)
+* **Proof.** The console's command processor reads an indirect record as the title wrote it,
+  the count being min(count, max); it clamps nothing. vkback's clamp (`clamp.comp`) mattered for
+  the mesh records: the console's carry x only, y and z left as found, and unfilled all-ones slots
+  (the shoreline fix). A garbage draw record would be a fault at its source (stale or unwritten
+  arguments), not one to mask.
+* **Gap.** Every rewritten call (mesh, root constants, views, several commands) broke the render
+  pass at the call, a compute pass inside the draw sequence.
+* **Fix.** Draw-only signatures and one plain dispatch are the native indirect draws and dispatch
+  (a first version sent them through the rewrite too, for vkback's clamp: withdrawn, 61447c7, as no
+  console semantic asks for it and it cost a compute pass for each of 1.38 M calls). The other
+  signatures keep the rewrite (`indirect.comp`, sizes held as vkback's for mesh records); its
+  compute pass goes to the start of the epoch (the ops since the last barrier, outside any pass):
+  the arguments cannot change within an epoch, since a GPU write to them needs a barrier, and
+  labels are ordered at their value waits. The compute pipeline, compute descriptor offsets and
+  push block the passes disturb are put back after them; one barrier (`indirect::PASSES_DONE`)
+  follows all of an epoch's passes. Placing them is a rotate of the op vector, no allocation.
+* **Tests.** `front::tests::a_draw_only_signature_is_a_native_indirect_draw`,
+  `front::tests::indirect_rewrites_go_to_the_epoch_start_and_the_compute_state_is_put_back`;
+  `xr-indirect-probe` on the GPU: exit 0, no validation error (integrator, 2c33856).
 
 ### F11. AllocateUpload and ListResetX are no work (3386fa9)
 * They fell into the pending calls. An upload block handed out runs nothing (vkback: nothing);
@@ -168,21 +185,20 @@ Fixes, in order: 045717e, 75e1d64, c3e5518, 9f517c8, 8f4e604, c1d4261, 762093f, 
   fixed arrays and in-place rotation; `no_alloc` and the warm builder test pass.
 * Nothing resolved again: no new per-draw lookup.
 * No global lock on the recording path: none added.
-* Synchronisation from real dependencies: each barrier added stands for a console ordering point
-  (Execute boundary, value wait, D3D12's ordering of draws to one target, copies, labels), the
-  same points vkback ordered.
+* Synchronisation from real dependencies: each barrier stands for a console ordering point and is
+  no wider than it: the Execute boundary and a value wait (every earlier command, as the console);
+  D3D12's ordering of draws and clears on one target (attachment and clear stages, only when a
+  pass reopens over an image written since the last such barrier); a label's end-of-pipe write
+  (holds nothing after it). Copies and the lists of one Execute get none of their own.
 
 ## GPU runs for the integrator
 
-1. `xr-indirect-probe` (the rewrite pass with its barrier recorded apart now):
-   `runtime/target-gf/release/xr-indirect-probe.exe` (exit 0 = every command ran with its state,
-   the unfilled record ran empty).
+1. `xr-indirect-probe`: done at 2c33856 (exit 0, no validation error, no rule-32).
 2. A STRICT validation window: `XUMA_VK_VALIDATION=sync runtime/scripts/xuma/run.sh xr78-sync 120`
    with the boat save: no hazard between lists, copies, passes over one image, labels.
 3. The device-loss run: `runtime/scripts/xuma/run.sh xr79 600` (no validation, breadcrumbs on:
    `VKB_BREADCRUMB=1`). Expected: past the 3-4 minutes of xr76/xr77; `boundaries`,
-   `attachment_orders` and `indirect` in the list counts; GPU time of the rewrite passes now run
-   for every ExecuteIndirect (1.38 M in xr76) read in the profile line.
+   `attachment_orders` and `indirect`/`generated` in the list counts; the profile line.
 4. The picture: the console | A | B sheet at the boat (multiple render targets given as one range
    are now all written, F9).
 

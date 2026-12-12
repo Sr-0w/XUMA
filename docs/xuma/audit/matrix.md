@@ -25,21 +25,21 @@ Receivers: `front` = `render/src/front.rs` `ListBuilder::call_inner` (on a worke
 | `DispatchX` | groups, or threads (flag 0x20) as whole groups | commands | `dispatch_x` | **fixed** (was dropped) |
 | `DispatchMesh` | `vkCmdDrawMeshTasksEXT(x, 1, 1)` | commands | same | complete |
 | `DispatchMeshX` | direct: mesh draw of `groups`; count in GPU memory: not run, rule 32 | commands | same | **fixed** (was only counted) |
-| `ExecuteIndirect` | GPU rewrite (sizes held) at the epoch start, then indirect draw/dispatch or generated commands | commands | clamp prologue per epoch | **fixed** (plain signatures were unclamped) |
-| `CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`, `Resolve`, `CopyMemory` | copies between full barriers | commands (copies' derived side: memory) | copy class: full barriers around | **fixed** (were bare) |
+| `ExecuteIndirect` | draw-only signatures and one plain dispatch native; others: GPU rewrite (sizes held) at the epoch start, then indirect draws/dispatches or generated commands | commands | clamp prologue per epoch | **fixed** (rewrite no longer breaks the pass) |
+| `CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`, `Resolve`, `CopyMemory` | copies, ordered by the title's transitions and the Execute boundary | commands (copies' derived side: memory) | copy class: full barriers around | complete (no console ordering behind vkback's bracket) |
 | `CopyTextureRegionX`, `CopyResourceX` | nothing: the plain record beside them runs | commands | same | complete |
 | `Barrier` | one global memory barrier per call from the D3D12 states; BEGIN_ONLY halves skipped | commands | full barrier | complete (split halves **fixed**) |
 | `BarrierGroupsFull` | one global barrier from the sync/access bits; SPLIT halves | commands | full barrier | complete (SPLIT **fixed**) |
 | `BarrierGroups` (count only) | full barrier (recordings before the full form only; live always records the full form) | commands | full barrier | complete |
 | `Sync` (SyncTop/BottomOfPipeX) | full barrier | commands | full barrier | complete |
-| `Write32`, `Write64` | label: release barrier (host domain), update, barrier; timestamps rewritten by the CPU after the list ran | commands | `write_label`, `label_release` | **fixed** (host domain; Write32 with flags wrote nothing) |
+| `Write32`, `Write64` | label: every earlier command to the copy and the host, update, copy to the host; timestamps rewritten by the CPU after the list ran | commands | `write_label`, `label_release` | **fixed** (host domain; Write32 with flags wrote nothing) |
 | `WaitValue`, `WaitValue64` | `sched` cuts the list at an unmet wait (GPU-side order); a full barrier at the wait | commands | CPU hold released at a present (the hang design) | **fixed** (no barrier at a met wait) |
 | `QueryMark` | nothing; results made at the resolve | commands | nothing | complete (parity) |
 | `ResolveQueries` | stand-in results (occlusion all passed, statistics 0), timestamps from the clock | commands | same | complete (parity, counted `queries_not_measured`) |
 | `Topology`, `Viewports`, `Scissors`, `BlendFactor`, `StencilRef`, `DepthBounds` | dynamic state, on change only | commands | same | complete |
 | `IndexBuffer`, `VertexBuffers` | bound on change through the title window | commands | same | complete |
 | `Targets` | attachments from target records; one range expanded a descriptor apart | commands | expands the range | **fixed** (only the first target of a range was bound) |
-| `ClearRtv`, `ClearDsv` | image clear, or attachment clear in a pass, between barriers | commands | same | complete |
+| `ClearRtv`, `ClearDsv` | image clear, or attachment clear in a pass, between attachment/clear-stage barriers | commands | full barriers | **fixed** (narrowed) |
 | `SetPipeline` | bound at the next draw/dispatch, on change | commands / pipelines | same | complete |
 | `Heaps` | the view heap's start for table offsets | descriptors | same | see descriptors.md |
 | `Compute/GraphicsTable`, `Compute/GraphicsConstant(s)`, `Compute/GraphicsView` | the push program fills the block, written on change | commands (push) / descriptors (what a table names) | slot reads | complete (push); descriptors.md |
@@ -50,7 +50,7 @@ Receivers: `front` = `render/src/front.rs` `ListBuilder::call_inner` (on a worke
 
 | Call | Received | Executes | Owner | vkback | Status |
 |---|---|---|---|---|---|
-| `Execute` | `stream` -> `sched` -> `submit_parts` | lists built in parallel, one submission per run of parts, timeline value; every list or part starts with a full barrier | commands | serial or parallel record, barrier at list start | **fixed** (no barrier between lists) |
+| `Execute` | `stream` -> `sched` -> `submit_parts` | lists built in parallel, one submission per run of parts, timeline value; an Execute's first list starts with a full barrier | commands | barrier at every list start | **fixed** (no barrier between Executes) |
 | `Signal` | `sched::signal` | title fence answered when the timeline reaches the submission | commands | same | complete |
 | `Wait` | `sched::wait` | the queue is held until the fence is met; the next part starts with a barrier | commands | CPU hold released at a present | complete (new design, `sched` tests) |
 | `FenceSignal` | `sched::fence_signal` | CPU signal; held queues looked at again | commands | same | complete |
