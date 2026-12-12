@@ -90,17 +90,28 @@ checks. GPU: `xr-indirect-probe` passed (integrator, 2c33856).
 * **Gap.** DriverHintX was not captured; ResetX's flags never reached the list (the capture
   recorded them before the reset it makes, which cleared them); copies and clears were not
   serialised (first state), then over-narrowed (c340f3a).
+* **Scope.** The guide to the console's GPU performance: the driver "inserts its own hidden
+  synchronization after each Copy or Clear", not knowing the operation's dependencies, and "must
+  complete the operation before allowing a queue to proceed"; the synchronisation guide: a
+  partial flush blocks every later packet. So before the operation every earlier command
+  completes, and after it every later command waits for it; the exact flush bits are not
+  documented, and these two ends are the scope.
 * **Fix.** DriverHintX captured (`Entry::DriverHint`) and decoded; ResetX recorded after its
-  reset, the intake keeping it; `barrier::serialized` before and after each clear and copy
-  outside the no-sync modes, a barrier at each hint, none in between.
+  reset, the intake keeping it. Outside the no-sync modes: `barrier::serialized_before(op)`,
+  every earlier command to the operation's own stages (copy: transfer; image clear: clear stage;
+  clear in its own pass: attachment stages), and `serialized_after(op)`, the operation's stages
+  to every later command; a serialised operation right after another needs no barrier before
+  it. Going into a no-sync mode, the mode's operations wait for everything before; going out,
+  everything after waits for them; nothing in between.
 * **Test.** `front::tests::clears_and_copies_are_serialised_outside_the_no_sync_modes`.
 
 ### O5. Split barriers (045717e, 649342d)
 * **Console.** Doc (enhanced barriers): split barriers are converted to immediate barriers on the
   near side (the first call), the far side ignored, blocking every later command.
-* **Fix.** Legacy: the BEGIN_ONLY half records the transition, END_ONLY nothing. Enhanced: the
-  first call (SyncAfter SPLIT) waits for its work before, for every later command; the second
-  records nothing.
+* **Fix.** Legacy: the BEGIN_ONLY half records the transition (its states after give the
+  destination), END_ONLY nothing. Enhanced: the first call (SyncAfter SPLIT, its accesses after
+  named) waits for its work before, for the stages that make its accesses after
+  (`barrier::access_stages`, the console's access enum); the second records nothing.
 * **Tests.** `barrier::tests::a_split_barrier_is_immediate_at_its_first_half`,
   `front::tests::a_split_transition_waits_at_its_begin`.
 
@@ -117,7 +128,8 @@ checks. GPU: `xr-indirect-probe` passed (integrator, 2c33856).
 * **Fix.** `barrier::state_scope` and `sync_stages` read the console's values (PRESERVE ignored,
   PRESENT a copy read, video nothing, COMMON every stage, any other bit said aloud);
   `barrier::sync` waits for the work its flushes name, nothing for cache operations alone,
-  everything for IDLE; aliasing keeps a full barrier; a barrier of no D3D12 type is said aloud.
+  everything for IDLE, every later command waiting (the synchronisation guide: the micro-engine
+  blocks every later packet until the flushed stage has drained); aliasing keeps a full barrier; a barrier of no D3D12 type is said aloud.
 * **Tests.** `barrier::tests::console_states_are_read_by_their_values`,
   `barrier::tests::a_sync_waits_for_the_work_it_flushes`.
 

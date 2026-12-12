@@ -275,6 +275,8 @@ pub struct ListBuilder {
     epoch_state: EpochState,
     /// The bind point of `bound`.
     bound_point: vk::PipelineBindPoint,
+    /// The tape's length right after a serialised operation's barrier (`serialize_after`).
+    serialized_at: usize,
     /// The console's no-sync modes the list is in (`NO_SYNC_CLEAR`, `NO_SYNC_COPY`): its clears or
     /// copies get no synchronisation of their own (`DriverHintX`, ResetX flags).
     no_sync: u8,
@@ -405,6 +407,7 @@ impl Default for ListBuilder {
             epoch: 0,
             epoch_state: EpochState::default(),
             bound_point: vk::PipelineBindPoint::GRAPHICS,
+            serialized_at: usize::MAX,
             no_sync: 0,
         }
     }
@@ -452,6 +455,7 @@ impl ListBuilder {
         self.attached_len = 0;
         self.attached_full = false;
         self.no_sync = 0;
+        self.serialized_at = usize::MAX;
         self.new_epoch();
     }
 
@@ -867,7 +871,15 @@ impl ListBuilder {
                 };
                 if bits != 0 {
                     self.end_pass();
-                    self.emit(barrier::serialized());
+                    // Going in: the operations of the mode wait for everything before the hint;
+                    // going out: everything after the hint waits for them.
+                    let mut op = (vk::PipelineStageFlags2::empty(), vk::AccessFlags2::empty());
+                    for (bit, o) in [(NO_SYNC_CLEAR, barrier::CLEAR_IMAGE_OP), (NO_SYNC_CLEAR, barrier::CLEAR_PASS_OP), (NO_SYNC_COPY, barrier::COPY_OP)] {
+                        if bits & bit != 0 {
+                            op = (op.0 | o.0, op.1 | o.1);
+                        }
+                    }
+                    if *value != 0 { self.serialize_before(op) } else { self.serialize_after(op) }
                     if *value != 0 { self.no_sync |= bits } else { self.no_sync &= !bits }
                 }
             }
@@ -1508,15 +1520,12 @@ impl ListBuilder {
         self.stats.passes += 1;
     }
 
-    /// A barrier into the tape (not again when the tape's last op is the same barrier: two copies
-    /// in a row share theirs). One whose source covers attachment output orders every attachment
-    /// write before it: the pass written images are forgotten.
     /// Before a title copy: the console's copy synchronisation (outside the no-sync copy mode).
     /// Returns the copies made so far (`copy_end`).
     fn copy_begin(&mut self) -> u64 {
         self.end_pass();
         if self.no_sync & NO_SYNC_COPY == 0 {
-            self.emit(barrier::serialized());
+            self.serialize_before(barrier::COPY_OP);
         }
         self.stats.copies
     }
@@ -1524,10 +1533,28 @@ impl ListBuilder {
     /// After a title copy (when one was made, outside the no-sync copy mode).
     fn copy_end(&mut self, copies: u64) {
         if self.stats.copies != copies && self.no_sync & NO_SYNC_COPY == 0 {
-            self.emit(barrier::serialized());
+            self.serialize_after(barrier::COPY_OP);
         }
     }
 
+    /// Before a serialised operation of stages and accesses `op`: every earlier command done.
+    /// Not again right after the previous serialised operation's own barrier: that operation
+    /// waited for everything before it and everything after it waits for it.
+    fn serialize_before(&mut self, op: (vk::PipelineStageFlags2, vk::AccessFlags2)) {
+        if self.tape.ops.len() != self.serialized_at {
+            self.emit(barrier::serialized_before(op));
+        }
+    }
+
+    /// After a serialised operation: every later command waits for it.
+    fn serialize_after(&mut self, op: (vk::PipelineStageFlags2, vk::AccessFlags2)) {
+        self.emit(barrier::serialized_after(op));
+        self.serialized_at = self.tape.ops.len();
+    }
+
+    /// A barrier into the tape (not again when the tape's last op is the same barrier). One whose
+    /// source covers attachment output orders every attachment write before it: the pass written
+    /// images are forgotten.
     fn emit(&mut self, m: MemBarrier) {
         // (Behind the empty epoch mark the last barrier recorded.)
         let ops = &self.tape.ops;
@@ -1752,8 +1779,8 @@ impl ListBuilder {
         // clear with a dispatch while draws to the target are in flight), unless the list is in
         // the no-sync clear mode, where the title answers for the hazards.
         let sync = self.no_sync & NO_SYNC_CLEAR == 0;
-        let before = barrier::serialized();
-        let after = barrier::serialized();
+        // (Its stages: those of an attachment clear in a pass of its own, or of an image clear.)
+        let op = if !rects.is_empty() || t.slices { barrier::CLEAR_PASS_OP } else { barrier::CLEAR_IMAGE_OP };
         if !rects.is_empty() || t.slices {
             let whole = [frame::d3d::Rect { left: 0, top: 0, right: t.extent.width as i32, bottom: t.extent.height as i32 }];
             let rects = if rects.is_empty() { &whole[..] } else { rects };
@@ -1766,7 +1793,7 @@ impl ListBuilder {
             } else {
                 self.end_pass();
                 if sync {
-                    self.emit(before);
+                    self.serialize_before(op);
                 }
                 let att = attachment_of(Some(t));
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: t.extent };
@@ -1801,7 +1828,7 @@ impl ListBuilder {
             if !in_pass {
                 self.tape.op(Op::EndPass);
                 if sync {
-                    self.emit(after);
+                    self.serialize_after(op);
                 }
             }
             return;
@@ -1811,7 +1838,7 @@ impl ListBuilder {
         // The clear writes after what came before and before what follows: a pass loading the
         // image after it read it unsynchronised (read after write, sync validation in xr17).
         if sync {
-                    self.emit(before);
+                    self.serialize_before(op);
                 }
         // SAFETY: plain union reads of the value this clear made for its own aspect.
         if depth {
@@ -1820,7 +1847,7 @@ impl ListBuilder {
             self.tape.op(Op::ClearColor { image: t.image, value: unsafe { v.color }, range });
         }
         if sync {
-                    self.emit(after);
+                    self.serialize_after(op);
                 }
     }
 }
@@ -2111,7 +2138,10 @@ mod tests {
         let shape = |t: &Tape| t.flat().map(|o| match o { Op::Barrier { .. } => 'B', Op::ClearColor { .. } => 'L', Op::CopyBuffer { .. } => 'C', _ => '?' }).collect::<String>();
         let t = b.finish();
         assert_eq!(shape(&t), "BLBCB", "one barrier shared between the clear and the copy");
-        assert!(barriers(&t).iter().all(|m| *m == barrier::serialized()));
+        // The clear waited for everything and everything waits for it, in its own stages; the copy
+        // after it needs no barrier before it (the clear's covers it), one after.
+        assert_eq!(barriers(&t), [barrier::serialized_before(barrier::CLEAR_IMAGE_OP), barrier::serialized_after(barrier::CLEAR_IMAGE_OP), barrier::serialized_after(barrier::COPY_OP)]);
+        assert!(!barriers(&t)[0].dst_stage.intersects(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::FRAGMENT_SHADER));
         // DONT_SYNC_ON_CLEAR_OR_COPY (4): a barrier at the hint going in and going out only.
         let mut b = ListBuilder::default();
         b.begin(Tape::default(), 7, 0);

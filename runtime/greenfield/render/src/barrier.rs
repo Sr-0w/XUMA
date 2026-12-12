@@ -131,8 +131,10 @@ pub fn sync_stages(sync: u32) -> S {
 /// pipeline synchronisation. Its partial flushes wait for the shader work of their kind (compute,
 /// vertex, pixel), its block flushes for the colour and depth back-ends, `SYNC_CPDMA` for the
 /// command processor's copies, `IDLE` for everything; its cache invalidations and write-backs
-/// order no work of their own (what they make visible was completed by a wait or a flush). Every
-/// later command waits for the work named. `None`: nothing to wait for.
+/// order no work of their own (what they make visible was completed by a wait or a flush). While
+/// it waits, the command processor's micro-engine blocks every later packet (the console's
+/// synchronisation guide: a partial flush blocks all subsequent packets until the shader stage has
+/// drained): every later command waits. `None`: nothing to wait for.
 pub fn sync(flags: u32) -> Option<MemBarrier> {
     const IDLE: u32 = 0x8000_0000;
     let mut s = S::empty();
@@ -158,9 +160,9 @@ pub fn sync(flags: u32) -> Option<MemBarrier> {
 ///
 /// A split barrier (`D3D12_BARRIER_SYNC_SPLIT`) is two calls: the first names its work before and
 /// `SPLIT` after, the second `SPLIT` before and its work after. The console makes it an immediate
-/// barrier at its near side, the first call, and ignores the far side; not knowing the work after,
-/// it blocks everything. So the first call waits for its work before, for every later command,
-/// and the second records nothing.
+/// barrier at its near side, the first call, and ignores the far side. The first call names its
+/// accesses after (only its sync after is `SPLIT`): its work before is waited for by the stages
+/// that make those accesses; the second call records nothing.
 pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     const NO_ACCESS: u32 = 0x8000_0000;
     const SPLIT: u32 = 0x8000_0000;
@@ -168,8 +170,7 @@ pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
         return None;
     }
     let src = sync_stages(sync[0]);
-    let dst = if sync[1] == SPLIT { S::ALL_COMMANDS } else { sync_stages(sync[1]) };
-    let access = if sync[1] == SPLIT { [access[0], 0] } else { access };
+    let dst = if sync[1] == SPLIT { access_stages(access[1]) } else { sync_stages(sync[1]) };
     if src.is_empty() && dst.is_empty() {
         return None;
     }
@@ -195,11 +196,54 @@ pub fn label_release(writeback: bool) -> (MemBarrier, MemBarrier) {
     (before, after)
 }
 
-/// The console's clear and copy synchronisation (outside the no-sync mode): before the operation
-/// every earlier command done and its writes visible, after it its writes visible to every later
-/// command ("all clear/copy work is serialized").
-pub fn serialized() -> MemBarrier {
-    transition(0, 0)
+/// The stages and accesses of a copy (buffer, image, resolve, memory to memory).
+pub const COPY_OP: (S, A) = (S::ALL_TRANSFER, A::from_raw(A::TRANSFER_READ.as_raw() | A::TRANSFER_WRITE.as_raw()));
+/// Of an image clear outside a pass.
+pub const CLEAR_IMAGE_OP: (S, A) = (S::CLEAR, A::TRANSFER_WRITE);
+/// Of a clear made in a pass of its own (rectangles, depth slices: attachment loads and clears).
+pub const CLEAR_PASS_OP: (S, A) = (
+    S::from_raw(S::COLOR_ATTACHMENT_OUTPUT.as_raw() | S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw()),
+    A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()),
+);
+
+/// The console's serialisation of a clear or copy (outside the no-sync modes), before it: the
+/// driver does not know what in-flight work the operation depends on, so every earlier command
+/// completes, its writes visible to the operation (`op`: its stages and accesses).
+pub fn serialized_before(op: (S, A)) -> MemBarrier {
+    MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: op.0, dst_access: op.1 }
+}
+
+/// After it: the driver completes the operation before the queue proceeds (its command processor
+/// blocks every later packet), its writes visible to every later command.
+pub fn serialized_after(op: (S, A)) -> MemBarrier {
+    MemBarrier { src_stage: op.0, src_access: op.1 & writes(), dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }
+}
+
+/// The stages a `D3D12_BARRIER_ACCESS` (the console's enum) is made in; `COMMON` (0) every stage,
+/// `NO_ACCESS` none.
+pub fn access_stages(access: u32) -> S {
+    if access & 0x8000_0000 != 0 {
+        return S::empty();
+    }
+    if access == 0 {
+        return S::ALL_COMMANDS;
+    }
+    let mut s = S::empty();
+    let mut add = |bits: u32, st: S| {
+        if access & bits != 0 {
+            s |= st;
+        }
+    };
+    add(0x1, S::VERTEX_INPUT | SHADERS);
+    add(0x2 | 0x10 | 0x80 | 0x100 | 0x1_0000, SHADERS);
+    add(0x4, S::INDEX_INPUT | SHADERS);
+    add(0x8, S::COLOR_ATTACHMENT_OUTPUT);
+    add(0x20 | 0x40, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS);
+    add(0x200, S::DRAW_INDIRECT | SHADERS);
+    add(0x400 | 0x800 | 0x1000 | 0x2000, S::ALL_TRANSFER);
+    add(0x4000, S::ACCELERATION_STRUCTURE_BUILD_KHR | SHADERS);
+    add(0x8000, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_TRANSFER);
+    s
 }
 
 /// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title
@@ -244,9 +288,12 @@ mod tests {
         const SPLIT: u32 = 0x8000_0000;
         const COMPUTE: u32 = 0x80;
         const UAV: u32 = 0x8;
-        let begin = group([COMPUTE, SPLIT], [UAV, UAV]).unwrap();
-        assert!(begin.src_stage.contains(S::COMPUTE_SHADER) && begin.dst_stage == S::ALL_COMMANDS);
+        const SHADER_RESOURCE: u32 = 0x80;
+        const RENDER_TARGET: u32 = 0x8;
+        let begin = group([COMPUTE, SPLIT], [UAV, SHADER_RESOURCE]).unwrap();
+        assert!(begin.src_stage.contains(S::COMPUTE_SHADER) && begin.dst_stage == SHADERS, "waited for by the stages of its access after");
         assert!(begin.src_access.contains(A::MEMORY_WRITE) && begin.dst_access.contains(A::MEMORY_READ));
+        assert_eq!(group([COMPUTE, SPLIT], [UAV, RENDER_TARGET]).unwrap().dst_stage, S::COLOR_ATTACHMENT_OUTPUT);
         assert!(group([SPLIT, COMPUTE], [UAV, UAV]).is_none());
     }
 
