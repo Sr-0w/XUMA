@@ -251,9 +251,159 @@ pub fn lines(sites: &mut [ProbeSite], data: &[u8], name: &dyn Fn(vk::Image) -> u
     out
 }
 
+// Watched draws (`XUMA_PROBE_SHADERS=<hash prefix>,...`): in a probe frame, the buffer views
+// and root views of the draws whose shaders match are followed. For each, the last write the
+// renderer saw over its range before the draw, in the order the frame's work reached it, and its
+// first bytes at the draw, at the frame's end and one frame later (an animated buffer changes).
+
+/// The shader hash prefixes of `XUMA_PROBE_SHADERS` (commas or spaces between them; lower case).
+pub fn watch_filter(text: &str) -> Vec<String> {
+    text.split([',', ' ', ';']).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).collect()
+}
+
+/// Whether a pipeline's shaders (stage, hash) include one the filter names.
+pub fn watched(filter: &[String], shaders: &[(String, String)]) -> bool {
+    shaders.iter().any(|(_, h)| {
+        let h = h.to_ascii_lowercase();
+        filter.iter().any(|f| h.starts_with(f.as_str()))
+    })
+}
+
+/// The title range of a buffer view (an SRV's or a UAV's ten description words) over a buffer
+/// at `base` of `size` bytes, as the shaders see it (renderer.rs `shape_row`): `None` for a
+/// view that is no buffer or a structure, or of a format no buffer takes.
+pub fn buffer_view_range(base: u64, size: u64, unordered: bool, words: &[u32; 10]) -> Option<(u64, u64)> {
+    if words[1] != crate::desc::DIM_BUFFER {
+        return None;
+    }
+    let r = crate::desc::buffer(!unordered, words);
+    let e = crate::desc::Access::of(words[0], &r)?.element();
+    let off = r.first.saturating_mul(e);
+    let len = r.count.saturating_mul(e).min(size.saturating_sub(off));
+    Some((base + off, len))
+}
+
+/// What wrote title memory, as the renderer saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wrote {
+    /// The title's CPU, a store the page guards saw in a guarded block (stream position).
+    CpuStore { seq: u64 },
+    /// `CopyBufferRegion` / `CopyResource` / `CopyMemory` from title address `src`.
+    Copy { src: u64 },
+    /// A texture copied into the buffer's footprint.
+    TextureToBuffer { texture: u64 },
+    /// The title's immediate writes (`Write32` / `Write64`) and query resolves.
+    Immediate,
+    /// A compute dispatch or a draw through an unordered-access view over the range (table slot,
+    /// record index).
+    Uav { shaders: String, table: u32, index: u32 },
+    /// A compute dispatch with a root view at the address: its class (SRV or UAV) and length are
+    /// the shader's; a candidate only.
+    RootView { shaders: String, slot: u32 },
+}
+
+/// One write the renderer saw in a probe frame: the range (`len` 0: from `at`, length not known),
+/// what wrote it and where (Execute, list, call index; Execute 0 for CPU stores).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteRec {
+    pub at: u64,
+    pub len: u64,
+    pub what: Wrote,
+    pub execute: u64,
+    pub list: u64,
+    pub call: u32,
+}
+
+/// The last write of `log` (kept in the order the frame's work reached the renderer) over
+/// `range`. A write of unknown length counts when it starts inside `extent` (the buffer the view
+/// shows) and before the range ends.
+pub fn last_writer(log: &[WriteRec], range: (u64, u64), extent: (u64, u64)) -> Option<&WriteRec> {
+    let (a, end) = (range.0, range.0 + range.1.max(1));
+    log.iter().rev().find(|w| {
+        if w.len == 0 {
+            w.at >= extent.0 && w.at < extent.0 + extent.1.max(1) && w.at < end
+        } else {
+            w.at < end && a < w.at + w.len
+        }
+    })
+}
+
+impl std::fmt::Display for WriteRec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = if self.len == 0 { "?".to_owned() } else { format!("{:#x}", self.len) };
+        let place = format!("e{} list {:#x} call {}", self.execute, self.list, self.call);
+        match &self.what {
+            Wrote::CpuStore { seq } => write!(f, "cpu store (guarded block {:#x}+{len}, stream {seq})", self.at),
+            Wrote::Copy { src } => write!(f, "copy {place} into {:#x}+{len} from {src:#x}", self.at),
+            Wrote::TextureToBuffer { texture } => write!(f, "texture copy {place} into {:#x}+{len} from texture {texture:#x}", self.at),
+            Wrote::Immediate => write!(f, "immediate write {place} at {:#x}+{len}", self.at),
+            Wrote::Uav { shaders, table, index } => write!(f, "uav t{table}[{index}] {place} at {:#x}+{len} by {shaders}", self.at),
+            Wrote::RootView { shaders, slot } => write!(f, "root view rv{slot} {place} at {:#x} (class and length the shader's) by {shaders}", self.at),
+        }
+    }
+}
+
+/// Bytes as float4 rows, for the watch lines.
+pub fn float4_rows(b: &[u8]) -> String {
+    b.chunks(16)
+        .map(|row| format!("({})", row.chunks_exact(4).map(|c| format!("{:.4}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watch_filter_takes_hash_prefixes() {
+        let f = watch_filter("9C21ED0B, 244ca58c;; zz ");
+        assert_eq!(f, ["9c21ed0b", "244ca58c"]);
+        let shaders = vec![("vs".to_owned(), "aaaa".to_owned()), ("ms".to_owned(), "9c21ed0b8e1a3435ed054dad6e953ae5".to_owned())];
+        assert!(watched(&f, &shaders));
+        assert!(!watched(&f, &shaders[..1]));
+        assert!(!watched(&[], &shaders));
+    }
+
+    #[test]
+    fn a_structured_view_covers_its_elements() {
+        // An SRV of 64 elements of 48 bytes (a palette of 16 bones of 3 float4) from element 2:
+        // over a buffer of 2 KiB it ends with the buffer, over a larger one with its elements.
+        let srv = [0, crate::desc::DIM_BUFFER, 0x1688, 0, 2, 0, 64, 48, 0, 0];
+        assert_eq!(buffer_view_range(0x1000_0000, 0x800, false, &srv), Some((0x1000_0000 + 96, 0x800 - 96)));
+        assert_eq!(buffer_view_range(0x1000_0000, 0x10000, false, &srv), Some((0x1000_0000 + 96, 64 * 48)));
+        // A raw UAV (format R32_TYPELESS, raw flag) of 16 words.
+        let uav = [39, crate::desc::DIM_BUFFER, 0, 0, 16, 0, 0, 0, 1, 0];
+        assert_eq!(buffer_view_range(0x2000, 0x1000, true, &uav), Some((0x2000, 64)));
+        // A texture view is no range.
+        assert_eq!(buffer_view_range(0x2000, 0x1000, false, &[28, 4, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn the_last_writer_is_the_latest_over_the_range() {
+        let w = |at, len, what| WriteRec { at, len, what, execute: 1, list: 2, call: 3 };
+        let log = vec![
+            w(0x1000, 0x100, Wrote::CpuStore { seq: 5 }),
+            w(0x1080, 0x10, Wrote::Copy { src: 0x9000 }),
+            w(0x2000, 0x100, Wrote::Immediate),
+            w(0x1000, 0, Wrote::RootView { shaders: "cs:x".into(), slot: 1 }),
+        ];
+        // The root view starts in the buffer, before the range's end: the latest candidate.
+        assert_eq!(last_writer(&log, (0x1080, 0x40), (0x1000, 0x1000)).map(|r| &r.what), Some(&Wrote::RootView { shaders: "cs:x".into(), slot: 1 }));
+        // Another buffer: the root view does not count; the copy is the latest over the range.
+        assert_eq!(last_writer(&log, (0x1080, 0x40), (0x1080, 0x40)).map(|r| &r.what), Some(&Wrote::Copy { src: 0x9000 }));
+        // Past the copy, the CPU store.
+        assert_eq!(last_writer(&log, (0x10c0, 0x10), (0x10c0, 0x10)).map(|r| &r.what), Some(&Wrote::CpuStore { seq: 5 }));
+        // Nothing wrote there.
+        assert_eq!(last_writer(&log, (0x3000, 0x10), (0x3000, 0x10)), None);
+        assert!(log[1].to_string().starts_with("copy e1 list 0x2 call 3 into 0x1080+0x10 from 0x9000"));
+    }
+
+    #[test]
+    fn rows_are_float4s() {
+        let b: Vec<u8> = [1.0f32, 0.0, 0.0, 2.5, 0.5, 1.0, 0.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert_eq!(float4_rows(&b), "(1.0000 0.0000 0.0000 2.5000) (0.5000 1.0000 0.0000 0.0000)");
+    }
 
     #[test]
     fn parses_points() {

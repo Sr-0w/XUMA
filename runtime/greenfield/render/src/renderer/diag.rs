@@ -165,8 +165,14 @@ impl Renderer {
         let mut constants: std::collections::BTreeMap<u32, String> = Default::default();
         // The root views (by address) the title set last, by root slot, with their first bytes.
         let mut roots: std::collections::BTreeMap<u32, u64> = Default::default();
-        for c in &list.calls {
+        // A watched probe frame follows the list's writes (probe_frame.rs; off: one test a list).
+        let watching = self.pixprobe.watching();
+        let mut watch = super::probe_frame::ListWatch::default();
+        for (ix, c) in list.calls.iter().enumerate() {
             let Ok(rec) = decode::decode_call(c.entry, list_id, list.args(c)) else { continue };
+            if watching {
+                self.watch_call(&mut watch, list_id, ix as u32, &rec.call);
+            }
             match rec.call {
                 Call::VertexBuffers { start, views, .. } => {
                     for (k, v) in views.iter().enumerate() {
@@ -232,6 +238,9 @@ impl Renderer {
                         let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
                         let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(constants.iter().map(|(k, v)| format!("rc{k} {v}"))).chain(roots.iter().map(|(k, &a)| format!("rv{k} {}", floats(a, 32)))).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
                         lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" ")));
+                    }
+                    if watching {
+                        self.watch_draw(list_id, ix as u32, draw, pipeline, &tables, &roots);
                     }
                 }
                 _ => {}

@@ -472,6 +472,7 @@ impl Renderer {
                     .map(|c| (frame::rd::u64_at(c, 0) & ((1 << 48) - 1), frame::rd::u64_at(c, 8)))
                     .collect();
                 umem::derived::wrote_all_at(&r, seq, umem::derived::Writer::TitlePage);
+                self.probe_written(&r, seq);
                 self.counts.written += r.len() as u64;
                 self.poll_held();
             }

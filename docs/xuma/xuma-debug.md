@@ -75,6 +75,28 @@ from the reference's, on the same frame of the title, is where the cause is.
     shader hashes.
   * vkback: `<VKB_LIVE_SHOT>.probe` (pixprobe.rs) writes the same lines.
   * The probe is invasive and labelled as such: every draw ends its pass, and the frame is slower.
+  * **Watched draws** (`XUMA_PROBE_SHADERS=<hash prefix>,...`, xuma-render): in a probe frame,
+    each draw whose shaders match gets `watch ...` lines after the `in e...` and `state ...`
+    lines. Each line covers one buffer view among the first 8 records of each bound table, and
+    each root view (its first 0x80 bytes). It gives:
+    * the title range;
+    * the last write over that range in the frame, before the draw, in the order the renderer
+      reached the work. A write is one of:
+      * a CPU store the page guards saw (guarded blocks only);
+      * a buffer or memory copy, with its source address;
+      * a texture copy into the buffer's footprint;
+      * an immediate write or query resolve;
+      * a dispatch or draw through an unordered view over the range;
+      * a compute root view inside the same buffer (a candidate: class and length are the
+        shader's).
+    * the page's synchronisation marks and the derived objects over the range;
+    * the first 12 float4 at the draw.
+
+    At the frame's end the same bytes are read again (`watch bytes`: changed since the draw or
+    not). One frame later, after a GPU wait, they are read once more and appended to the file
+    (`watch next`: changed means animated). With no write seen in the frame, the bytes come
+    from an unguarded CPU store or an earlier frame; `watch next` tells which. Off, the
+    renderer pays one test per traced list and per `WRITTEN` batch.
 * **The comparison.** `runtime/scripts/xuma/probediff.py REFERENCE TEST` matches the two
   histories by shader hashes and target format family; pipeline ids and image ids differ between
   renderers, shader hashes do not. For each point it prints the first reference write the test
