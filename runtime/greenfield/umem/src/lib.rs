@@ -9,6 +9,7 @@ pub mod budget;
 /// `VK_EXT_device_generated_commands`, generated from Khronos vk.xml (`tools/gen_vk_ext.py`).
 pub mod vkext_dgc;
 pub mod objnames;
+pub mod validation;
 pub mod c9exec;
 pub mod freelist;
 pub mod derived;

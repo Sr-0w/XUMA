@@ -1423,12 +1423,18 @@ impl Renderer {
     }
 
     fn report_counts(&self) -> String {
-        format!(
+        let mut s = format!(
             "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}; rt {:?} (first error: {}; unresolved: {})",
             self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats,
             self.rt.as_ref().map(|r| r.stats), self.rt.as_ref().and_then(|r| r.first_error.as_deref()).unwrap_or("none"),
             self.rt.as_ref().map(|r| r.unresolved_sample()).unwrap_or_default()
-        )
+        );
+        // `XUMA_VK_VALIDATION` (umem validation.rs): the layer's messages so far.
+        if let Some(v) = umem::validation::summary() {
+            s.push_str("; ");
+            s.push_str(&v);
+        }
+        s
     }
 }
 

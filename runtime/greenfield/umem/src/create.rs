@@ -23,7 +23,24 @@ impl Memory {
             // `VKB_NAME_PIPELINES=1` (debug): objects named for profilers (RGP), `objnames.rs`.
             let names = crate::objnames::requested() && ihas(ash::ext::debug_utils::NAME);
             if va_report || names { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
-            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
+            // `XUMA_VK_VALIDATION` (diagnostics): the Khronos validation layer, its messages counted
+            // and each logged once (validation.rs).
+            let validation = crate::validation::requested();
+            let layer_settings = match validation {
+                Some(_) => crate::validation::prepare(&entry, &mut iexts).map_err(Error::Setup)?,
+                None => false,
+            };
+            let layers = [crate::validation::LAYER.as_ptr()];
+            let settings = crate::validation::settings(validation.unwrap_or_default());
+            let mut settings_ci = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+            let mut messenger_ci = crate::validation::messenger_info();
+            let mut ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts);
+            if validation.is_some() {
+                ici = ici.enabled_layer_names(&layers).push_next(&mut messenger_ci);
+                if layer_settings { ici = ici.push_next(&mut settings_ci); }
+            }
+            let instance = entry.create_instance(&ici, None)?;
+            if validation.is_some() { crate::validation::attach(&entry, &instance); }
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
             let pdev = match cfg.device_index {
