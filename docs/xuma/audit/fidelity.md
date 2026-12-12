@@ -163,3 +163,23 @@ vertex the same bone. Candidates, in order: the heap-picked remap reading zero o
 heap entry, its typed decode from the raw view by the slot's stride word, or its bound), the
 palette rows all equal, or the mesh reading a pool range the compute did not write this frame.
 Probe R5 decides between them.
+
+## F4: the dark shot's water renders black, and the white frame after it (open)
+
+xr96 (R4, integration a8a1297): the five probe frames are presents 2184-2190, six frames of game
+time (each probe frame slows the game to about 5 s a frame), all in the dark shot before the white
+frame: the character on the left, everything below the horizon black.
+- Below the horizon is water: one indirect draw of the water surface resolve writes the same
+  G-buffer value (1.0, 0.969, 0.498, 0.502) at four points across it (depth 0.0017-0.0035); the
+  class buffer there stays at its cleared 1.0 (water is not lit by the lighting tiles, which do
+  run: 120 tile draws, 530,617 fragments).
+- The water's lighting inputs are present: the screen-probe and lighting buffers hold 6-35 at
+  the water points (about the sky's 6-23), and an R32 texture written in the same step as the
+  scene colour holds shared-exponent radiance of 16-32 there.
+- The scene colour of the water stays at 0.04-0.08 red, 0.09-0.19 green, 0.25-0.53 blue, against
+  32-43 for the sky in the same frame: about 150 times darker. The water's composition does not
+  add its reflection and scattering.
+- Every frame of the shot runs the exposure reset shader (the EV snaps to the metering of a mostly
+  black picture); the next shot then starts from that EV, white until it adapts. The white frame
+  is a consequence of the black water: one defect, not two.
+Next: probe R6 on the water's own passes.
