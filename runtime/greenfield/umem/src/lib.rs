@@ -8,6 +8,7 @@
 pub mod budget;
 /// `VK_EXT_device_generated_commands`, generated from Khronos vk.xml (`tools/gen_vk_ext.py`).
 pub mod vkext_dgc;
+pub mod vkext_m8;
 pub mod objnames;
 pub mod validation;
 
@@ -410,6 +411,8 @@ struct State {
     pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
     /// Opaque binds of images over title pages (`bind_image_pages`), flushed with `pending`.
     pub(crate) image_pending: Vec<(vk::Image, vk::SparseMemoryBind)>,
+    /// Level binds of sparse resident images, flushed with the others.
+    pub(crate) level_pending: Vec<(vk::Image, vk::SparseImageMemoryBind)>,
     /// True if `pending` contains any unbind (NULL) or overwrite requiring a reader timeline wait.
     pub(crate) pending_needs_reader_wait: bool,
     /// Title ranges of `pending` (start -> end): a range changed twice goes in a flush of its own.
@@ -473,7 +476,7 @@ impl State {
 
     pub(crate) fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), image_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), image_pending: Vec::new(), level_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
@@ -963,6 +966,9 @@ impl Memory {
         let w = Window { buffer, da };
         st.windows.insert(idx, w);
         eprintln!("umem: window {idx:#x} at {da:#x}");
+        if idx == 0 {
+            self.log_window_conformance(flags_of_window(self.sparse_aliased()));
+        }
         // The title windows all at once, first (they are one flat device range: `title_window`).
         if idx == 0 {
             for k in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
@@ -1401,7 +1407,7 @@ impl Drop for Memory {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             for (&s, m) in st.maps.iter() { let _ = os::map_none(s, m.len); } // teardown: a failure is loud in map_none (C0)
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
-            st.pending.clear(); st.image_pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
+            st.pending.clear(); st.image_pending.clear(); st.level_pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
             let ids: Vec<u32> = st.chunks.keys().copied().collect();
             for id in ids { self.destroy_chunk(&mut st, id); }
@@ -1415,6 +1421,7 @@ impl Drop for Memory {
             budget::unregister_device(self.device.handle());
             self.device.destroy_device(None);
             bindlog::detach(&self.instance);
+            crate::validation::detach(&self.instance);
             self.instance.destroy_instance(None);
         }
     }
@@ -1548,6 +1555,14 @@ pub fn gpu_done_frame() -> u64 {
 
 static BUFFER_MARKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static DEVICE_GENERATED_COMMANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// VK_KHR_maintenance8 enabled with its feature (depth/stencil <-> colour image copies).
+pub(crate) static MAINTENANCE8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device copies between depth or stencil aspects and colour images of the same texel
+/// size (VK_KHR_maintenance8, enabled at creation when offered).
+pub fn has_maintenance8() -> bool {
+    MAINTENANCE8.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether the device was made with `VK_EXT_device_generated_commands` (full-feature devices that
 /// have it).
@@ -1601,5 +1616,37 @@ mod title_usage_tests {
         for u in [U::STORAGE_BUFFER, U::UNIFORM_BUFFER, U::UNIFORM_TEXEL_BUFFER, U::STORAGE_TEXEL_BUFFER, U::VERTEX_BUFFER, U::INDEX_BUFFER, U::INDIRECT_BUFFER] {
             assert!(super::TITLE_BUFFER_USAGE.contains(u), "{u:?}");
         }
+    }
+}
+
+/// A title window's creation flags (`Memory::window`).
+fn flags_of_window(aliased: bool) -> vk::BufferCreateFlags {
+    vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY | if aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() }
+}
+
+impl Memory {
+    /// What the device advertises for the title windows, said once at their creation (CONTRACTS
+    /// C1, the lead's decision pending; docs/xuma/audit/memory.md M10, M11): whether host
+    /// allocations (every umem chunk on Windows is one, `os_win::make_chunk`) may be imported
+    /// into a buffer of the windows' flags (VUID-VkSparseMemoryBind-memory-02731), and the
+    /// largest buffer it makes against a window's size (VUID-VkBufferCreateInfo-size-06409).
+    fn log_window_conformance(&self, flags: vk::BufferCreateFlags) {
+        let info = vk::PhysicalDeviceExternalBufferInfo::default().flags(flags).usage(TITLE_BUFFER_USAGE).handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut out = vk::ExternalBufferProperties::default();
+        // SAFETY: queries on the live physical device.
+        unsafe { self.instance.get_physical_device_external_buffer_properties(self.pdev, &info, &mut out) };
+        let p = out.external_memory_properties;
+        let import = p.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) && p.compatible_handle_types.contains(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m4);
+        unsafe { self.instance.get_physical_device_properties2(self.pdev, &mut p2) };
+        eprintln!(
+            "umem: title windows: host allocations importable into a sparse window: {} (driver: {:?}); window {} GiB, maxBufferSize {} GiB{}",
+            if import { "yes" } else { "NO, bound all the same (VUID 02731, outside what the driver advertises)" },
+            p.external_memory_features,
+            WIN_SIZE >> 30,
+            m4.max_buffer_size >> 30,
+            if m4.max_buffer_size < WIN_SIZE { " (VUID 06409: the window is past it)" } else { "" }
+        );
     }
 }

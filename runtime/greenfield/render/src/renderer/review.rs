@@ -196,9 +196,8 @@ const SYNC_PUBLISHED: u64 = 2;
 impl Renderer {
     /// A synchronisation request before a CPU store (`vicrec::event::SYNC`: token, what, pages),
     /// at its position of the stream. The thread that sent it waits for the answer: it is always
-    /// given. The core writes no GPU-written copy back into title memory yet, so the answer is
-    /// "nothing to wait for" and the request is counted (rule 32); before this the event was
-    /// dropped and the title's thread would have waited for good.
+    /// given: the timeline value of the write-backs it needed (renderer/back.rs
+    /// `sync_cpu_access`), 0 when none.
     pub(super) fn cpu_sync(&mut self, payload: &[u8]) {
         if payload.len() < 16 {
             self.review.syncs_malformed += 1;
@@ -207,20 +206,23 @@ impl Renderer {
         let token = frame::rd::u64_at(payload, 0);
         if frame::rd::u64_at(payload, 8) == SYNC_PUBLISHED {
             self.review.syncs_published += 1;
+            self.cpu_write_published(token);
             return;
         }
         self.review.syncs_answered += 1;
+        let serial = self.sync_cpu_access(payload);
         if let Some(f) = self.on_sync.as_mut() {
-            f(token, 0);
+            f(token, serial);
         }
     }
 
     /// A line (with its leading newline) of the review's counters and first examples.
     pub(super) fn review_line(&self) -> String {
         format!(
-            "\nxuma-render review: {:?} | write-backs {:?} | first image error: {} | views over written textures {:?} first mismatch: {:?} first not made: {:?} written over written: {:?}{}",
+            "\nxuma-render review: {:?} | write-backs {:?} | room {:?} | first image error: {} | views over written textures {:?} first mismatch: {:?} first not made: {:?} written over written: {:?}{}",
             self.review,
             self.back.stats,
+            self.room_stats,
             self.first_image_error.as_deref().unwrap_or("none"),
             self.aliases.stats,
             self.aliases.first_mismatch,

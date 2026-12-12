@@ -90,6 +90,8 @@ pub(super) struct PlacedStats {
     pub textures_ended: u64,
     /// Ends under pressure (idle textures), and the pressure checks that found none to end.
     pub evicted: u64,
+    /// Placed textures ended because the same texture was made held from a lower level.
+    pub superseded_by_levels: u64,
     /// Ends on a write: contested (another placed texture over its bytes) or unnamed.
     pub ended_contested: u64,
     pub ended_unnamed: u64,
@@ -372,6 +374,15 @@ impl Renderer {
         self.placed.by_id.insert(id, (address, end, key, Vec::new(), self.presents, Vec::new()));
         self.placed.starts.entry(address).or_default().push(id);
         self.placed.stats.textures_made += 1;
+        // The same texture held from a higher level (fewer levels streamed when it was made): this
+        // one holds its levels too, so it ends now (its records are made again, over this one, when
+        // next named: `placed_view` looks for a base at or below the view's). Kept until idle
+        // under pressure, every streamed texture had a copy per level step it streamed through.
+        let older: Vec<u64> = (key.2 + 1..=MAX_BASE).filter_map(|b| self.placed.textures.get(&(key.0, key.1, b)).copied()).collect();
+        for o in older {
+            self.end_placed(o);
+            self.placed.stats.superseded_by_levels += 1;
+        }
         if xuma_debug::on(xuma_debug::Cat::Placed) {
             xuma_debug::record(xuma_debug::Cat::Placed, "texture made", id, address, end - address);
         }
@@ -406,6 +417,8 @@ impl Renderer {
     }
 }
 
+/// The highest base level a placed texture is held from (a 2^15 side).
+const MAX_BASE: u32 = 15;
 /// Presents without a record named after which a written placed texture ends.
 const IDLE_WRITTEN: u64 = 60;
 /// umem's VRAM room under which idle placed textures end, and the room they end up to.
@@ -441,6 +454,27 @@ const IDLE_PRESENTS: u64 = 600;
 /// The inline arena's use above which idle placed textures end, and the use they end down to.
 const HIGH_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 4;
 const LOW_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 5;
+
+impl Renderer {
+    /// The reclaimer (renderer/room.rs): placed textures no record named for [`IDLE_WRITTEN`]
+    /// Presents end, the idle longest first, until about `bytes` are let go. Returns the bytes let go
+    /// (their memory comes back once the GPU passed the work submitted so far).
+    pub(super) fn placed_evict_idle(&mut self, bytes: u64) -> u64 {
+        let now = self.presents;
+        let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
+        idle.sort_unstable();
+        let mut freed = 0;
+        for (_, id, n) in idle {
+            if freed >= bytes {
+                break;
+            }
+            self.end_placed(id);
+            self.placed.stats.evicted_for_room += 1;
+            freed += n;
+        }
+        freed
+    }
+}
 
 impl Renderer {
     /// At each Present: under pressure (the inline arena three quarters full), the placed textures

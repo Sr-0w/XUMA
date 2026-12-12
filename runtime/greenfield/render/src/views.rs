@@ -359,6 +359,28 @@ impl ViewCache {
         });
     }
 
+    /// Inline slots made null because the image they showed ended (images.rs): their views are
+    /// forgotten (made again from their words when next named) and the slots go back to the
+    /// arena once the GPU passed `last_use`. Kept, a later lookup of the same words found the null
+    /// slot (`stale_inline`, xr76).
+    pub fn forget_slots(&mut self, slots: &[u32], last_use: u64) {
+        if slots.is_empty() {
+            return;
+        }
+        let arena = &mut self.arena;
+        let mut gone = 0;
+        self.inline.retain(|_, e| {
+            if slots.contains(&e.slot) {
+                arena.release(e.slot, last_use);
+                gone += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.stats.inline_let_go += gone;
+    }
+
     /// Inline views alive (made and not let go).
     pub fn inline_views(&self) -> usize {
         self.inline.len()
@@ -504,6 +526,27 @@ mod tests {
         c.sweep(10, 9, &mut w);
         assert_eq!(w.nulls, [100], "free: it shows nothing");
         assert_eq!(c.inline_slot(other, v, 11, &mut w), Lookup::Slot(100));
+    }
+
+    /// An inline view whose image ended (its slot made null by the image's retirement) is
+    /// forgotten: the next lookup of its words makes it again, never finds the null slot (the
+    /// `stale_inline` of xr76).
+    #[test]
+    fn an_inline_view_whose_image_ended_is_made_again() {
+        let mut c = ViewCache::new(0, 8, 100, 2);
+        let mut w = Rec::default();
+        let words = [VIEW_TAG, 0x1234, 0x4000_0001];
+        let v = ViewRef::Constant { address: 0x1000, size: 256 };
+        assert_eq!(c.inline_slot(words, v, 5, &mut w), Lookup::Slot(100));
+        c.forget_slots(&[100], 6);
+        assert_eq!(c.inline_views(), 0);
+        assert_eq!(c.inline_slot(words, v, 7, &mut w), Lookup::Slot(101), "made again in another slot");
+        assert_eq!(w.writes, [100, 101]);
+        // The forgotten slot comes back once the GPU passed 6; nothing else is forgotten.
+        c.forget_slots(&[], 9);
+        c.sweep(0, 6, &mut w);
+        assert_eq!(w.nulls, [100]);
+        assert_eq!(c.inline_slot(words, v, 8, &mut w), Lookup::Slot(101));
     }
 
     /// A placed view's slot is pinned; released, it keeps its descriptor while the work

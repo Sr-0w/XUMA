@@ -125,6 +125,7 @@ impl Renderer {
 
     /// The image writes of a list built for this Execute.
     pub(super) fn coherence_list(&mut self, w: &crate::coherence::Writes) {
+        self.gpu_wrote(&w.written);
         if !self.coherence.on {
             return;
         }
@@ -133,7 +134,8 @@ impl Renderer {
         for &id in &w.written {
             let Some(&(d, (address, len))) = self.coherence.by_texture.get(&id) else { continue };
             self.coherence.stats.lookups += 1;
-            for other in umem::derived::over(address, len) {
+            // Through every address that shows the same pages at the renderer's position.
+            for other in umem::derived::over_at_position(address, len) {
                 if other == d {
                     continue;
                 }

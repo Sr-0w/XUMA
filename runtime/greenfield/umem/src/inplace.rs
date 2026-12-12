@@ -186,4 +186,21 @@ impl Memory {
         }
         self.order().mark_dirty();
     }
+
+    /// Binds memory into a sparse resident image (a streamed texture: one image, its levels bound
+    /// as the title makes them resident): `opaque` binds at the image's own offsets (its mip tail),
+    /// `levels` binds of whole levels (`memory` null: unbound). Queued with the windows' binds:
+    /// ordered with every bind before them, and every submission after them waits for them
+    /// (`bind_wait`). An unbind (a null memory) waits for the readers submitted so far, as the
+    /// windows' unbinds do (C4: work that may read the level runs before it goes).
+    pub fn bind_image_levels(&self, image: vk::Image, opaque: &[vk::SparseMemoryBind], levels: &[vk::SparseImageMemoryBind]) {
+        let _send = self.send_after();
+        let mut st = self.lock_state();
+        st.image_pending.extend(opaque.iter().map(|b| (image, *b)));
+        st.level_pending.extend(levels.iter().map(|b| (image, *b)));
+        if opaque.iter().any(|b| b.memory == vk::DeviceMemory::null()) || levels.iter().any(|b| b.memory == vk::DeviceMemory::null()) {
+            st.pending_needs_reader_wait = true;
+        }
+        self.order().mark_dirty();
+    }
 }

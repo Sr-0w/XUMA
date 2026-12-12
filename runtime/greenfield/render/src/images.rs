@@ -47,6 +47,11 @@ pub struct ViewKey {
     pub base_layer: u32,
     pub layers: u32,
     pub mapping: u32,
+    /// The view's minimum LOD (ResourceMinLODClamp, VK_EXT_image_view_min_lod) in 1/256 levels; 0:
+    /// none.
+    pub min_lod: u32,
+    /// The clamp lies past the view's last level: the null view (no view is made).
+    pub null: bool,
 }
 
 pub struct Image {
@@ -75,6 +80,18 @@ pub struct Image {
     attachments: Vec<vk::ImageView>,
     /// The descriptor slots its views were written to.
     shown_at: crate::heap::ShownAt,
+    /// A depth texture viewed for unordered access: the colour twins of its planes (twin.rs).
+    twin: Option<Box<TwinOwned>>,
+}
+
+/// The twins of a depth image and what they hold: one colour image per plane, the buffer the
+/// copies go through, and what the lists are given (`take_twins`).
+struct TwinOwned {
+    planes: Vec<(vk::Image, vk::DeviceMemory)>,
+    /// None when the device copies depth and colour directly (VK_KHR_maintenance8).
+    buffer: Option<crate::gpu::Buffer>,
+    bytes: u64,
+    public: crate::twin::Twin,
 }
 
 /// What images were made and what was refused, counted (rule 5).
@@ -88,6 +105,8 @@ pub struct ImageStats {
     pub refused_unsupported: u64,
     pub refused_view: u64,
     pub min_lod_ignored: u64,
+    /// Shader views whose clamp lies past their last level: the null view.
+    pub min_lod_null: u64,
     pub destroyed: u64,
     /// Time (microseconds): vkCreateImage, memory taken, memory bound.
     pub create_us: u64,
@@ -128,6 +147,10 @@ pub struct ImageStats {
     pub remade: u64,
     /// Attachment views made of images, and destroyed with them.
     pub attachments: u64,
+    /// Depth textures viewed for unordered access given colour twins (count, bytes alive), and
+    /// unordered views of a depth texture refused (rule 32: no twin for its format, or not made).
+    pub twins: (u64, u64),
+    pub twins_refused: u64,
 }
 
 struct Gone {
@@ -136,6 +159,7 @@ struct Gone {
     /// Every view of it: those descriptors may show, then its attachment views.
     views: Vec<vk::ImageView>,
     shown_at: crate::heap::ShownAt,
+    twin: Option<Box<TwinOwned>>,
 }
 
 /// An image's memory: `(block, offset, bytes taken)` of a shared block, or its own allocation.
@@ -235,6 +259,9 @@ pub struct Images {
     heap: Option<std::sync::Arc<crate::heap::Heap>>,
     /// View-table entry slots made null because the image they showed ended (`take_unshown`).
     unshown: Vec<u32>,
+    /// Inline slots made null because the image they showed ended (`take_unshown_inline`): their
+    /// owner forgets them, so that no lookup finds a null slot for a view it would make again.
+    unshown_inline: Vec<u32>,
     /// The last value submitted to the renderer's timeline.
     submitted: u64,
     /// The images made and not yet handed to their first submission (`take_new`), and the bytes
@@ -256,6 +283,12 @@ pub struct Images {
     timeline: vk::Semaphore,
     /// The device's limits for an image of (format, type, usage, flags): asked once each.
     support: HashMap<(i32, i32, u32, u32), Option<vk::ImageFormatProperties>>,
+    /// Twin images made since the owner last took them (for their move to `GENERAL`), and the
+    /// depth textures whose twins the lists are to be given (`take_twins`).
+    fresh_twins: Vec<vk::Image>,
+    /// Whether the device has VK_EXT_image_view_min_lod (asked once).
+    min_lod_ext: Option<bool>,
+    made_twins: Vec<u64>,
     pub stats: ImageStats,
 }
 
@@ -644,6 +677,7 @@ impl Images {
                 views: Vec::new(),
                 attachments: Vec::new(),
                 shown_at: Default::default(),
+                twin: None,
             };
             census(&mut self.stats, &made, true);
             self.fresh.push(id);
@@ -696,19 +730,29 @@ impl Images {
 
     /// The view of image `id` that view words `d` describe (`srv`: a shader resource view, else an
     /// unordered access view; `None`: the resource's own format and whole range), made once.
-    pub fn view(&mut self, g: &Gpu, id: u64, srv: bool, d: Option<&[u32; 10]>) -> Option<vk::ImageView> {
+    pub fn view(&mut self, g: &Gpu, id: u64, srv: bool, d: Option<&[u32; 10]>) -> Option<TexView> {
         // A view names the texture: made now if it was only declared.
         if !self.ensure(g, id) {
             return None;
         }
+        let min_lod_ext = *self.min_lod_ext.get_or_insert_with(|| g.mem.has_min_lod());
         let img = self.by_id.get_mut(&id)?;
-        let Some(key) = view_key(img, srv, d, &mut self.stats) else {
+        let Some(key) = view_key(img, srv, d, min_lod_ext, &mut self.stats) else {
             self.stats.refused_view += 1;
             return None;
         };
-        if let Some(&(_, v)) = img.views.iter().find(|(k, _)| *k == key) {
-            return Some(v);
+        if key.null {
+            self.stats.min_lod_null += 1;
+            return Some(TexView::Null);
         }
+        // Every unordered view of a depth texture is a view of a colour twin (no storage depth).
+        if twin_routed(img.depth, &key) {
+            return self.twin_view(g, id, key, d).map(TexView::View);
+        }
+        if let Some(&(_, v)) = img.views.iter().find(|(k, _)| *k == key) {
+            return Some(TexView::View(v));
+        }
+        let mut lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if key.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
         let ci = vk::ImageViewCreateInfo::default()
             .image(img.image)
@@ -717,14 +761,175 @@ impl Images {
             .components(components(key.mapping))
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: key.aspect, base_mip_level: key.base_mip, level_count: key.mips, base_array_layer: key.base_layer, layer_count: key.layers })
             .push_next(&mut usage);
+        let ci = if key.min_lod != 0 { ci.push_next(&mut lod) } else { ci };
         // SAFETY: object creation on a live device; the image is alive.
-        let v = unsafe { g.dev.create_image_view(&ci, None) }.ok()?;
+        let v = match unsafe { g.dev.create_image_view(&ci, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                self.stats.refused_view += 1;
+                umem::loud::fail("xuma-render: an image view the device refused (its descriptor is not written)", || format!("texture {id:#x} {key:?}: {e}"));
+                return None;
+            }
+        };
         if img.views.is_empty() && !img.target && !img.depth {
             self.stats.unviewed = (self.stats.unviewed.0.saturating_sub(1), self.stats.unviewed.1.saturating_sub(img.bytes));
         }
         img.views.push((key, v));
         self.stats.views += 1;
-        Some(v)
+        Some(TexView::View(v))
+    }
+
+    /// An unordered view of depth texture `id` (`key`: its plane by aspect, levels and layers):
+    /// the same view of that plane's colour twin, in the view's format where it is one of the
+    /// plane's size (twin.rs). Made once; the twins are made with the first such view. A view
+    /// that cannot be given a twin is refused aloud (rule 32), never made over the depth image
+    /// (which has no storage usage: the writes went nowhere, the lighting tiles of xr77).
+    fn twin_view(&mut self, g: &Gpu, id: u64, key: ViewKey, d: Option<&[u32; 10]>) -> Option<vk::ImageView> {
+        let refuse = |stats: &mut ImageStats, why: String| {
+            stats.twins_refused += 1;
+            umem::loud::fail("xuma-render: an unordered view of a depth texture without a colour twin (its writes would be lost)", || why);
+            None
+        };
+        if self.by_id.get(&id).is_some_and(|i| i.twin.is_none()) {
+            if let Err(e) = self.make_twin(g, id) {
+                return refuse(&mut self.stats, format!("texture {id:#x}: {e}"));
+            }
+        }
+        let img = self.by_id.get_mut(&id)?;
+        let plane = usize::from(key.aspect == vk::ImageAspectFlags::STENCIL);
+        let twin = img.twin.as_ref().expect("made above");
+        let Some(p) = twin.public.planes.get(plane) else {
+            return refuse(&mut self.stats, format!("texture {id:#x} {:?}: no plane {plane}", img.format));
+        };
+        let (texel, plane_image, plane_format) = (crate::twin::plane_format(img.format, plane as u32).map_or(0, |x| x.1), p.image, p.format);
+        // The view's own format where it has the plane's texel size (R16_UINT of a 16-bit plane).
+        let format = match d.map_or(0, |d| d[0]) {
+            0 => plane_format,
+            dxgi => match (frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0 && !m.depth), frame::tiling::format(dxgi)) {
+                (Some(m), Some(f)) if u64::from(f.bytes) == texel && f.block <= 1 => vk::Format::from_raw(m.vk as i32),
+                _ => plane_format,
+            },
+        };
+        let tkey = ViewKey { format, aspect: vk::ImageAspectFlags::COLOR, ..key };
+        if let Some(&(_, v)) = img.views.iter().find(|(k, _)| *k == tkey) {
+            return Some(v);
+        }
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+        let ci = vk::ImageViewCreateInfo::default()
+            .image(plane_image)
+            .view_type(key.ty)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: key.base_mip, level_count: key.mips, base_array_layer: key.base_layer, layer_count: key.layers })
+            .push_next(&mut usage);
+        // SAFETY: object creation on a live device; the twin is alive with its depth image.
+        match unsafe { g.dev.create_image_view(&ci, None) } {
+            Ok(v) => {
+                img.views.push((tkey, v));
+                self.stats.views += 1;
+                Some(v)
+            }
+            Err(e) => refuse(&mut self.stats, format!("texture {id:#x}: twin view {format:?}: {e}")),
+        }
+    }
+
+    /// The colour twins of depth texture `id`'s planes and the buffer their copies go through.
+    fn make_twin(&mut self, g: &Gpu, id: u64) -> Result<(), String> {
+        let img = self.by_id.get(&id).ok_or("no image")?;
+        let (fmt, extent, mips, layers, ty, depth_image) = (img.format, img.extent, img.mips, img.layers, img.ty, img.image);
+        if img.samples != vk::SampleCountFlags::TYPE_1 {
+            return Err("a multisampled depth texture".into());
+        }
+        // A 24-bit depth is a 32-bit float image here: its bits are not the title's.
+        if matches!(img.info.format, 44..=47) {
+            return Err(format!("DXGI {} (24-bit depth, made {fmt:?})", img.info.format));
+        }
+        let wanted: Vec<(vk::Format, u64, vk::ImageAspectFlags)> = (0..2).filter_map(|p| crate::twin::plane_format(fmt, p)).collect();
+        if wanted.is_empty() {
+            return Err(format!("no plane of {fmt:?} has a colour form"));
+        }
+        let mut planes: Vec<(vk::Image, vk::DeviceMemory)> = Vec::new();
+        let mut public = Vec::new();
+        let mut at = 0;
+        let mut bytes = 0;
+        let undo = |g: &Gpu, planes: &[(vk::Image, vk::DeviceMemory)]| {
+            for &(i, m) in planes {
+                // SAFETY: made here, never used.
+                unsafe { g.dev.destroy_image(i, None) };
+                umem::budget::free_memory(&g.dev, m);
+            }
+        };
+        type U = vk::ImageUsageFlags;
+        let usage = U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST;
+        for &(format, texel, aspect) in &wanted {
+            let ci = vk::ImageCreateInfo::default()
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
+                .image_type(ty)
+                .format(format)
+                .extent(extent)
+                .mip_levels(mips)
+                .array_layers(layers)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            // SAFETY: object creation on a live device; undone on failure.
+            let made = unsafe {
+                let image = g.dev.create_image(&ci, None).map_err(|e| format!("twin {format:?}: {e}"))?;
+                let req = g.dev.get_image_memory_requirements(image);
+                let ty_index = (0..32).find(|&i| req.memory_type_bits & (1 << i) != 0 && g.memory_type_flags(i).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let got = ty_index.ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).and_then(|t| {
+                    let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t).push_next(&mut dedicated);
+                    umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy)
+                });
+                match got.and_then(|m| g.dev.bind_image_memory(image, m, 0).map(|()| m).inspect_err(|_| umem::budget::free_memory(&g.dev, m))) {
+                    Ok(m) => Ok((image, m, req.size)),
+                    Err(e) => {
+                        g.dev.destroy_image(image, None);
+                        Err(format!("twin {format:?} memory: {e}"))
+                    }
+                }
+            };
+            let (image, mem, size) = match made {
+                Ok(x) => x,
+                Err(e) => {
+                    undo(g, &planes);
+                    return Err(e);
+                }
+            };
+            planes.push((image, mem));
+            bytes += size;
+            let (regions, end) = crate::twin::regions(extent, mips, layers, aspect, texel, at);
+            at = end;
+            public.push(crate::twin::TwinPlane { image, format, aspect, regions });
+        }
+        // The copies go through a buffer only where the device cannot copy depth and colour into
+        // each other (VK_KHR_maintenance8).
+        let buffer = if umem::has_maintenance8() {
+            None
+        } else {
+            match g.buffer(umem::budget::Account::TextureCopy, at.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Device) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    undo(g, &planes);
+                    return Err(format!("twin buffer: {e}"));
+                }
+            }
+        };
+        bytes += buffer.as_ref().map_or(0, |b| b.size);
+        let public = crate::twin::Twin { depth: depth_image, buffer: buffer.as_ref().map_or(vk::Buffer::null(), |b| b.buf), mips, layers, planes: public };
+        self.fresh_twins.extend(planes.iter().map(|p| p.0));
+        self.made_twins.push(id);
+        self.stats.twins = (self.stats.twins.0 + 1, self.stats.twins.1 + bytes);
+        self.by_id.get_mut(&id).expect("looked up above").twin = Some(Box::new(TwinOwned { planes, buffer, bytes, public }));
+        Ok(())
+    }
+
+    /// The twin images made since the last call (for their move to `GENERAL`, before any list
+    /// uses them), and the depth textures whose twins the lists are to be given.
+    pub fn take_twins(&mut self) -> (Vec<vk::Image>, Vec<(u64, crate::twin::Twin)>) {
+        let made = std::mem::take(&mut self.made_twins).into_iter().filter_map(|id| self.by_id.get(&id).and_then(|i| i.twin.as_ref()).map(|t| (id, t.public.clone()))).collect();
+        (std::mem::take(&mut self.fresh_twins), made)
     }
 
     /// A view of image `id` was written to descriptor slot `slot` (the heap's writer tells
@@ -762,7 +967,7 @@ impl Images {
             self.fresh_bytes = self.fresh_bytes.saturating_sub(img.info.contents_bytes);
         }
         let views = img.views.into_iter().map(|v| v.1).chain(img.attachments).collect();
-        self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views, shown_at: img.shown_at });
+        self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views, shown_at: img.shown_at, twin: img.twin });
     }
 
     /// The view-table entry slots made null since the last call because the image they showed
@@ -770,6 +975,36 @@ impl Images {
     /// table says of them (the texture made again under its id), or leaves them waiting for it.
     pub fn take_unshown(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.unshown)
+    }
+
+    /// The reclaimer (renderer/room.rs): the memory of the images that ended comes back once the
+    /// GPU passed the submissions that may read them (a wait for submitted work only). True when
+    /// some came back.
+    pub fn reclaim_retiring(&mut self, g: &Gpu) -> bool {
+        self.wait_retiring(g)
+    }
+
+    /// Texture copies of title memory that only a later naming would bring back: textures the
+    /// title made as objects, that the GPU does not write, held whole (level 0 on), handed to a
+    /// submission already, and that no descriptor shows now (none of the slots their views were
+    /// written to still shows one). (id, bytes), largest first. Made again when named
+    /// (`declare`, `ensure`): evicting one changes no picture, only its next use's fill.
+    pub fn unshown_copies(&self) -> Vec<(u64, u64)> {
+        let Some(heap) = self.heap.as_ref() else { return Vec::new() };
+        let mut out: Vec<(u64, u64)> = self
+            .by_id
+            .iter()
+            .filter(|(_, i)| !i.fresh && !i.target && !i.depth && i.base == 0 && i.info.desc.flags & 7 == 0 && matches!(i.info.key, frame::texture::TexKey::Object(_)) && matches!(i.info.source, frame::texture::Source::TitleMemory { .. }))
+            .filter(|(_, i)| !i.shown_at.slots().iter().any(|&s| heap.shows(s).is_some_and(|v| i.views.iter().any(|x| x.1 == v))))
+            .map(|(&id, i)| (id, i.bytes))
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+
+    /// The inline slots made null since the last call because the image they showed ended.
+    pub fn take_unshown_inline(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.unshown_inline)
     }
 
     /// Images that ended and are not destroyed yet.
@@ -783,7 +1018,7 @@ impl Images {
         let blocks_before = self.stats.blocks;
         let mut own_freed = false;
         self.device_full = self.device_full.saturating_sub(1);
-        let (heap, stats, unshown) = (&self.heap, &mut self.stats, &mut self.unshown);
+        let (heap, stats, unshown, unshown_inline) = (&self.heap, &mut self.stats, &mut self.unshown, &mut self.unshown_inline);
         let mut free = Vec::new();
         self.retiring.drain(
             done,
@@ -799,6 +1034,7 @@ impl Images {
                             unshown.push(slot);
                         } else {
                             inline += 1;
+                            unshown_inline.push(slot);
                         }
                     }
                 }
@@ -817,6 +1053,16 @@ impl Images {
             unsafe {
                 x.views.iter().for_each(|&v| g.dev.destroy_image_view(v, None));
                 g.dev.destroy_image(x.image, None);
+                if let Some(t) = x.twin {
+                    for (image, mem) in t.planes {
+                        g.dev.destroy_image(image, None);
+                        umem::budget::free_memory(&g.dev, mem);
+                    }
+                    if let Some(b) = t.buffer {
+                        g.destroy(b);
+                    }
+                    stats.twins = (stats.twins.0.saturating_sub(1), stats.twins.1.saturating_sub(t.bytes));
+                }
             }
             if let Mem::Block(_, _, take) = x.mem {
                 stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
@@ -882,8 +1128,21 @@ pub fn components(mapping: u32) -> vk::ComponentMapping {
     vk::ComponentMapping { r: c(0), g: c(1), b: c(2), a: c(3) }
 }
 
+/// What a texture view is: a view made of the image, or the null view (a clamp past its levels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexView {
+    View(vk::ImageView),
+    Null,
+}
+
+/// Whether a view of an image is a view of its colour twin: every unordered view of a depth
+/// image (Vulkan has no storage depth image; twin.rs).
+fn twin_routed(depth: bool, key: &ViewKey) -> bool {
+    depth && key.storage
+}
+
 /// Decodes a view of `img` from its description words.
-fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStats) -> Option<ViewKey> {
+fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, min_lod_ext: bool, stats: &mut ImageStats) -> Option<ViewKey> {
     use vk::ImageViewType as T;
     let all_mips = |first: u32, n: u32| -> (u32, u32) {
         let first = first.min(img.mips - 1);
@@ -904,7 +1163,9 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
     };
     let Some(d) = d else {
         let mapping = if srv { format_mapping(img.info.format, IDENTITY_MAPPING, img.format == vk::Format::A8_UNORM_KHR) } else { IDENTITY_MAPPING };
-        return Some(ViewKey { storage: !srv, format: img.format, ty: whole_type, aspect: plane_aspect(img, 0), base_mip: 0, mips: if srv { img.mips } else { 1 }, base_layer: 0, layers: img.layers, mapping });
+        // (A storage view of an sRGB image: its linear twin, desc::storage_format.)
+        let format = if srv { img.format } else { crate::desc::storage_format(img.format) };
+        return Some(ViewKey { storage: !srv, format, ty: whole_type, aspect: plane_aspect(img, 0), base_mip: 0, mips: if srv { img.mips } else { 1 }, base_layer: 0, layers: img.layers, mapping, min_lod: 0, null: false });
     };
     let dim = d[1];
     // The view names the title's levels; the image's level 0 is the title's level `img.base`. A
@@ -950,8 +1211,21 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
             _ => return None,
         }
     };
-    if f32::from_bits(clamp) > 0.0 && f32::from_bits(clamp).is_finite() {
-        stats.min_lod_ignored += 1;
+    // A shader view's ResourceMinLODClamp (the old renderer's rule, desc::min_lod): above the
+    // first level, the view's minimum LOD (or its first level rounded down without the
+    // extension, counted as `min_lod_ignored`); past the last, the null view.
+    let (mut base_mip, mut mips, mut min_lod, mut null) = (base_mip, mips, 0u32, false);
+    if srv {
+        match crate::desc::min_lod(clamp, img.base, base_mip, mips, min_lod_ext) {
+            crate::desc::MinLod::Null => null = true,
+            crate::desc::MinLod::Levels { first, count, min_lod: m } => {
+                if (first, count) != (base_mip, mips) {
+                    stats.min_lod_ignored += 1;
+                }
+                (base_mip, mips) = (first, count);
+                min_lod = m.map_or(0, |v| (v * 256.0) as u32);
+            }
+        }
     }
     // A view type the image cannot take: a cube of a 2D image without six layers, an array view
     // of a 3D image.
@@ -964,13 +1238,19 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
         _ => ty,
     };
     let layers = if ty == T::TYPE_1D || ty == T::TYPE_2D || ty == T::TYPE_3D { 1 } else { layers };
-    let aspect = plane_aspect(img, plane);
+    // A stencil view format of a depth image reads the stencil plane, in green, whatever its
+    // plane field says (desc::stencil_read; vkback viewdesc).
+    let stencil = srv && crate::desc::stencil_read(d[0], img.depth);
+    let aspect = plane_aspect(img, if stencil { 1 } else { plane });
     let format = view_format(img, d[0], aspect)?;
     // What the view's format reads beyond its stored channels (alpha-only, no alpha).
     let dxgi = if d[0] != 0 { d[0] } else { img.info.format };
     // (A sampled view only: a storage view's texels are read and written as stored.)
     let mapping = if srv { format_mapping(dxgi, mapping, format == vk::Format::A8_UNORM_KHR) } else { mapping };
-    Some(ViewKey { storage: !srv, format, ty, aspect, base_mip, mips, base_layer, layers, mapping })
+    let mapping = if stencil { crate::desc::stencil_mapping(mapping) } else { mapping };
+    // No device stores to sRGB: a storage view is made in the linear twin (desc::storage_format).
+    let format = if srv { format } else { crate::desc::storage_format(format) };
+    Some(ViewKey { storage: !srv, format, ty, aspect, base_mip, mips, base_layer, layers, mapping, min_lod, null })
 }
 
 /// The aspect plane `plane` of the image is (depth-stencil formats: plane 1 the stencil).
@@ -1028,9 +1308,9 @@ mod tests {
         let cube = [98, 9, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0];
         let mut img = image_from(0);
         img.layers = 6;
-        assert_eq!(view_key(&img, true, Some(&cube), &mut st).map(|k| k.ty), Some(vk::ImageViewType::CUBE));
+        assert_eq!(view_key(&img, true, Some(&cube), false, &mut st).map(|k| k.ty), Some(vk::ImageViewType::CUBE));
         img.extent.height /= 2;
-        assert!(view_key(&img, true, Some(&cube), &mut st).is_none(), "a non-square array has no cube view");
+        assert!(view_key(&img, true, Some(&cube), false, &mut st).is_none(), "a non-square array has no cube view");
     }
 
     /// Only a square image of six layers or more is cube-compatible (VUID-VkImageCreateInfo-flags-08865).
@@ -1070,31 +1350,96 @@ mod tests {
             views: Vec::new(),
             attachments: Vec::new(),
             shown_at: Default::default(),
+            twin: None,
         }
     }
 
     /// A view names the title's levels; an image made from level 3 on shows them at its own
     /// levels, and refuses a view of a level it does not hold.
+    /// ResourceMinLODClamp (the old renderer's rule, desc::min_lod): the view's minimum LOD with
+    /// the extension, its first level rounded down without, the null view past its last level;
+    /// the clamp names title levels, the image starts at its base.
+    #[test]
+    fn a_shader_views_min_lod_clamp_is_applied() {
+        let mut st = ImageStats::default();
+        let srv = |clamp: f32| [98, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, clamp.to_bits(), 0, 0];
+        let img = image_from(0);
+        let k = view_key(&img, true, Some(&srv(2.5)), true, &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips, k.min_lod, k.null), (0, 13, 640, false));
+        let k = view_key(&img, true, Some(&srv(2.5)), false, &mut st).unwrap();
+        assert_eq!((k.base_mip, k.mips, k.min_lod), (2, 11, 0));
+        assert!(view_key(&img, true, Some(&srv(20.0)), true, &mut st).unwrap().null, "past the last level: the null view");
+        assert_eq!(view_key(&img, true, Some(&srv(0.0)), true, &mut st).unwrap().min_lod, 0);
+        // An image held from level 3: a clamp at title level 4 is its level 1.
+        let held = image_from(3);
+        let d = [98, 4, IDENTITY_MAPPING, 0, 3, u32::MAX, 0, 4.0f32.to_bits(), 0, 0];
+        assert_eq!(view_key(&held, true, Some(&d), true, &mut st).unwrap().min_lod, 256);
+    }
+
+    /// A stencil view format of a depth image views its stencil plane, stencil in green.
+    #[test]
+    fn a_stencil_view_reads_the_stencil_in_green() {
+        let mut st = ImageStats::default();
+        let img = Image { depth: true, stencil: true, format: vk::Format::D32_SFLOAT_S8_UINT, mips: 1, ..image_from(0) };
+        for f in [22, 47, 120] {
+            let k = view_key(&img, true, Some(&[f, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), true, &mut st).unwrap();
+            assert_eq!(k.aspect, vk::ImageAspectFlags::STENCIL, "format {f}");
+            assert_eq!(k.mapping & 0xfff, crate::desc::stencil_mapping(IDENTITY_MAPPING) & 0xfff);
+        }
+        // A depth view format keeps the depth plane.
+        let k = view_key(&img, true, Some(&[21, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), true, &mut st).unwrap();
+        assert_eq!(k.aspect, vk::ImageAspectFlags::DEPTH);
+    }
+
+    /// No device stores to sRGB: a storage view of an sRGB texture is made in its linear twin.
+    #[test]
+    fn storage_views_of_srgb_textures_are_linear() {
+        let mut st = ImageStats::default();
+        let img = Image { format: vk::Format::R8G8B8A8_SRGB, ..image_from(0) };
+        let k = view_key(&img, false, Some(&[29, 4, 0, 0, 0, 0, 0, 0, 0, 0]), false, &mut st).unwrap();
+        assert_eq!(k.format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(view_key(&img, false, None, false, &mut st).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+        // A shader view keeps its sRGB format.
+        assert_eq!(view_key(&img, true, Some(&[29, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), false, &mut st).unwrap().format, vk::Format::R8G8B8A8_SRGB);
+    }
+
+    /// Every unordered view of a depth texture, of either plane, goes to its colour twin; shader
+    /// views read the depth image.
+    #[test]
+    fn unordered_views_of_a_depth_texture_go_to_its_twin() {
+        let mut st = ImageStats::default();
+        let img = Image { depth: true, stencil: true, format: vk::Format::D16_UNORM_S8_UINT, mips: 1, ..image_from(0) };
+        for (words, aspect) in [([56, 4, 0, 0, 0, 0, 0, 0, 0, 0], vk::ImageAspectFlags::DEPTH), ([62, 4, 0, 1, 0, 0, 0, 0, 0, 0], vk::ImageAspectFlags::STENCIL)] {
+            let k = view_key(&img, false, Some(&words), false, &mut st).unwrap();
+            assert!(twin_routed(img.depth, &k) && k.aspect == aspect, "{words:?}");
+        }
+        assert!(twin_routed(img.depth, &view_key(&img, false, None, false, &mut st).unwrap()));
+        let k = view_key(&img, true, Some(&[56, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), false, &mut st).unwrap();
+        assert!(!twin_routed(img.depth, &k));
+        let colour = image_from(0);
+        assert!(!twin_routed(colour.depth, &view_key(&colour, false, Some(&[98, 4, 0, 0, 0, 0, 0, 0, 0, 0]), false, &mut st).unwrap()));
+    }
+
     #[test]
     fn views_of_an_image_made_from_a_level_on() {
         let mut st = ImageStats::default();
         let img = image_from(3);
         let srv = |first: u32, n: u32| [98, 4, IDENTITY_MAPPING, 0, first, n, 0, 0, 0, 0];
-        let k = view_key(&img, true, Some(&srv(3, u32::MAX)), &mut st).unwrap();
+        let k = view_key(&img, true, Some(&srv(3, u32::MAX)), false, &mut st).unwrap();
         assert_eq!((k.base_mip, k.mips), (0, 10));
-        let k = view_key(&img, true, Some(&srv(5, 2)), &mut st).unwrap();
+        let k = view_key(&img, true, Some(&srv(5, 2)), false, &mut st).unwrap();
         assert_eq!((k.base_mip, k.mips), (2, 2));
-        assert!(view_key(&img, true, Some(&srv(2, u32::MAX)), &mut st).is_none(), "level 2 is not in the image");
+        assert!(view_key(&img, true, Some(&srv(2, u32::MAX)), false, &mut st).is_none(), "level 2 is not in the image");
         // An unordered view's mip slice moves the same way.
-        let k = view_key(&img, false, Some(&[98, 4, 4, 0, 0, 0, 0, 0, 0, 0]), &mut st).unwrap();
+        let k = view_key(&img, false, Some(&[98, 4, 4, 0, 0, 0, 0, 0, 0, 0]), false, &mut st).unwrap();
         assert_eq!((k.base_mip, k.mips), (1, 1));
-        assert!(view_key(&img, false, Some(&[98, 4, 1, 0, 0, 0, 0, 0, 0, 0]), &mut st).is_none());
+        assert!(view_key(&img, false, Some(&[98, 4, 1, 0, 0, 0, 0, 0, 0, 0]), false, &mut st).is_none());
         // The whole image: every level it has.
-        let k = view_key(&img, true, None, &mut st).unwrap();
+        let k = view_key(&img, true, None, false, &mut st).unwrap();
         assert_eq!((k.base_mip, k.mips), (0, 10));
         // An image of the whole chain is unchanged.
         let whole = image_from(0);
-        let k = view_key(&whole, true, Some(&srv(3, u32::MAX)), &mut st).unwrap();
+        let k = view_key(&whole, true, Some(&srv(3, u32::MAX)), false, &mut st).unwrap();
         assert_eq!((k.base_mip, k.mips), (3, 10));
     }
 
@@ -1128,15 +1473,15 @@ mod tests {
         let mut img = image_from(0);
         img.format = vk::Format::R8_UNORM;
         img.info.format = 60;
-        let k = view_key(&img, true, Some(&[DXGI_A8_UNORM, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), &mut st).unwrap();
+        let k = view_key(&img, true, Some(&[DXGI_A8_UNORM, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), false, &mut st).unwrap();
         assert_eq!(k.format, vk::Format::R8_UNORM);
         let c = components(k.mapping);
         assert_eq!((c.r, c.a), (vk::ComponentSwizzle::ZERO, vk::ComponentSwizzle::R));
         img.format = vk::Format::A8_UNORM_KHR;
         img.info.format = DXGI_A8_UNORM;
-        let k = view_key(&img, true, Some(&[DXGI_A8_UNORM, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), &mut st).unwrap();
+        let k = view_key(&img, true, Some(&[DXGI_A8_UNORM, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), false, &mut st).unwrap();
         assert_eq!((k.format, k.mapping), (vk::Format::A8_UNORM_KHR, IDENTITY_MAPPING));
-        let k = view_key(&img, true, None, &mut st).unwrap();
+        let k = view_key(&img, true, None, false, &mut st).unwrap();
         assert_eq!((k.format, k.mapping), (vk::Format::A8_UNORM_KHR, IDENTITY_MAPPING));
     }
 

@@ -107,7 +107,7 @@ fn main() {
     images.set_submitted(4);
     let (entry, inline) = (VIEWS_AT + 5, VIEWS_AT + vkshader::emit::VIEW_ENTRIES + 5);
     images.make(&g, 30, info(30)).expect("image");
-    let v = images.view(&g, 30, true, None).expect("view");
+    let Some(xuma_render::images::TexView::View(v)) = images.view(&g, 30, true, None) else { panic!("view") };
     for _ in 0..10_000 {
         heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
         images.shown(30, entry);
@@ -130,7 +130,7 @@ fn main() {
     // An image no slot shows any more is destroyed when its own work is done; its attachment
     // views go with it.
     images.make(&g, 31, info(31)).expect("image");
-    let v = images.view(&g, 31, true, None).expect("view");
+    let Some(xuma_render::images::TexView::View(v)) = images.view(&g, 31, true, None) else { panic!("view") };
     heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
     images.shown(31, entry);
     heap.null_view(entry);
