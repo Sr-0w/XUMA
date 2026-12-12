@@ -78,6 +78,10 @@ void main() {
     uint cmd = gid / p.out_words;
     uint word = gid - cmd * p.out_words;
     if (cmd >= n) {
+        // Past the count: no groups, no vertices (a dispatch read without a count runs empty).
+        if (cmd < p.max) {
+            Words(p.outp + uint64_t(cmd) * uint64_t(p.out_words) * 4ul).w[word] = 0u;
+        }
         return;
     }
     Words prog = Words(p.program);

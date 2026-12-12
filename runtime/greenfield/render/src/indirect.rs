@@ -172,6 +172,9 @@ fn op(kind: u32, src: u32) -> u32 {
     kind | src << 4
 }
 
+/// Dispatches of an `ExecuteIndirect` that changes no state recorded one by one.
+const MOST_PLAIN_DISPATCHES: u32 = 16;
+
 /// The rewrite of one ExecuteIndirect's commands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Program {
@@ -189,6 +192,19 @@ pub struct Program {
 impl Program {
     pub fn out_words(&self) -> u32 {
         self.words.len() as u32
+    }
+
+    /// Whether the commands change the list's state (push words, vertex or index buffers) as well
+    /// as draw or dispatch.
+    pub fn changes_state(&self) -> bool {
+        self.push_len > 0 || !self.vertex.is_empty() || self.index
+    }
+
+    /// Whether `max` of these commands need device-generated commands: they change state, or are
+    /// more dispatches than are recorded one by one. The rest are ordinary indirect draws and
+    /// dispatches of the rewritten stream.
+    pub fn needs_generated(&self, max: u32) -> bool {
+        self.changes_state() || (self.kind == ty::DISPATCH && max > MOST_PLAIN_DISPATCHES)
     }
 
     /// Bytes of the vertex views, index view and run arguments after the push block.
@@ -315,8 +331,11 @@ pub struct Generated {
     pub layout: dgc::IndirectCommandsLayoutEXT,
     pub pipeline: vk::Pipeline,
     pub stages: vk::ShaderStageFlags,
+    /// The rewritten commands, their count right after them (`stream_size`).
     pub stream: u64,
     pub stream_size: u64,
+    pub stream_buffer: vk::Buffer,
+    pub stream_offset: u64,
     pub preprocess: u64,
     pub preprocess_size: u64,
     pub max: u32,
@@ -530,8 +549,12 @@ impl Dgc {
             kind: p.kind,
             stride: 4 * p.out_words(),
         };
-        let layout = self.layout(key, p)?;
-        let (pre_size, pre_align, pre_bits) = self.preprocess(layout, pipeline, max);
+        let (layout, (pre_size, pre_align, pre_bits)) = if p.needs_generated(max) {
+            let layout = self.layout(key, p)?;
+            (layout, self.preprocess(layout, pipeline, max))
+        } else {
+            (dgc::IndirectCommandsLayoutEXT::NULL, (0, 1, u32::MAX))
+        };
         let g = self.g.clone();
         let (value, done) = (self.value, self.done);
         // The program, into the upload ring.
@@ -545,6 +568,7 @@ impl Dgc {
         let stream_size = u64::from(max) * 4 * u64::from(p.out_words());
         let (si, so) = self.device.alloc(&g, stream_size + 16, 16, u32::MAX, value, done)?;
         let stream = self.device.buffer(si).addr + so;
+        let stream_buffer = self.device.buffer(si).buf;
         let out_count = stream + stream_size;
         // The driver's preprocess space: its size, alignment and memory types, as it asked.
         let preprocess = if pre_size > 0 {
@@ -566,7 +590,7 @@ impl Dgc {
             pass[56 + 4 * k..60 + 4 * k].copy_from_slice(&v.to_le_bytes());
         }
         pass[72..80].copy_from_slice(&self.report.addr.to_le_bytes());
-        Ok(Generated { pass, groups, layout, pipeline, stages, stream, stream_size, preprocess, preprocess_size: pre_size, max, count: out_count })
+        Ok(Generated { pass, groups, layout, pipeline, stages, stream, stream_size, stream_buffer, stream_offset: so, preprocess, preprocess_size: pre_size, max, count: out_count })
     }
 }
 

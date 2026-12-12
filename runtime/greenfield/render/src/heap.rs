@@ -347,6 +347,21 @@ impl Heap {
         unsafe { self.tables.write(u64::from(vkshader::emit::PLACED_KEYS) + u64::from(e) * 16, &bytes) };
     }
 
+    /// Placed table entry `e` as the shaders read it: the record's words, the descriptor's heap
+    /// index, and whether that descriptor is a sampled image (diagnostics: reads mapped memory).
+    pub fn placed_row(&self, e: u32) -> ([u32; 3], bool) {
+        let at = vkshader::emit::PLACED_KEYS as usize + (e % vkshader::emit::PLACED_TABLE_ENTRIES) as usize * 16;
+        // SAFETY: inside the mapped tables buffer (entry wrapped).
+        let w = unsafe { std::ptr::read_unaligned(self.tables.ptr.add(at).cast::<[u32; 3]>()) };
+        let n = self.size[0] as usize;
+        let shown = w[2] < COUNTS[0] && {
+            // SAFETY: slot `w[2]` of binding 0 of the mapped resource descriptors (checked).
+            let d = unsafe { std::slice::from_raw_parts(self.resources.ptr.add((self.offset[0] + u64::from(w[2]) * self.size[0]) as usize), n) };
+            d != &self.null[0].as_slice()[..n]
+        };
+        (w, shown)
+    }
+
     /// Placed shape `n`'s row: first element offset (low, high), bytes, stride word.
     pub fn set_shape_row(&self, n: u32, row: [u32; 4]) {
         if n >= VIEW_SHAPE_ROWS {

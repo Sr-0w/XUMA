@@ -47,6 +47,9 @@ pub struct ProbeSite {
     /// the list.
     pub execute: u64,
     pub list: u32,
+    /// The order of the squares in the list, and what they follow ("draw", "compute").
+    pub step: u32,
+    pub what: &'static str,
     pub draw: u32,
     pub pipeline: u64,
     pub image: vk::Image,
@@ -173,14 +176,14 @@ fn vals(v: &[f32]) -> String {
 /// squares that changed since the last op that read the same (image, point). `name` gives a
 /// target's title address; `pipe` a pipeline's shaders (stage:hash).
 pub fn lines(sites: &mut [ProbeSite], data: &[u8], name: &dyn Fn(vk::Image) -> u64, pipe: &dyn Fn(u64) -> Vec<String>) -> Vec<String> {
-    sites.sort_by_key(|s| (s.execute, s.list, s.draw));
+    sites.sort_by_key(|s| (s.execute, s.list, s.step));
     let mut out = Vec::new();
     let mut last: std::collections::HashMap<(vk::Image, u8), Vec<u8>> = Default::default();
     let mut named = std::collections::HashSet::new();
     let mut op = 0u64;
     let mut prev = None;
     for s in sites.iter() {
-        let key = (s.execute, s.list, s.draw);
+        let key = (s.execute, s.list, s.step);
         if prev != Some(key) {
             prev = Some(key);
             op += 1;
@@ -198,7 +201,7 @@ pub fn lines(sites: &mut [ProbeSite], data: &[u8], name: &dyn Fn(vk::Image) -> u
         if named.insert(s.pipeline) {
             out.push(format!("pipe {:#x} {:?}", s.pipeline, pipe(s.pipeline)));
         }
-        let mut line = format!("op {op} draw e{} l{} d{} pipe {:#x} | p{} img {:#x} {}x{} {:?} at {},{} {}x{}", s.execute, s.list, s.draw, s.pipeline, s.point, name(s.image), s.extent.width, s.extent.height, s.format, s.x0, s.y0, s.w, s.h);
+        let mut line = format!("op {op} {} e{} l{} d{} pipe {:#x} | p{} img {:#x} {}x{} {:?} at {},{} {}x{}", s.what, s.execute, s.list, s.draw, s.pipeline, s.point, name(s.image), s.extent.width, s.extent.height, s.format, s.x0, s.y0, s.w, s.h);
         let texels: Vec<Option<Vec<f32>>> = bytes.chunks_exact(s.bpp as usize).map(|t| decode(s.format, t)).collect();
         let centre = ((s.h / 2) * s.w + s.w / 2) as usize;
         match texels.get(centre).cloned().flatten() {
@@ -245,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_square_is_written_when_it_changes() {
-        let site = |draw, offset| ProbeSite { execute: 1, list: 0, draw, pipeline: 7, image: vk::Image::null(), format: vk::Format::R8G8B8A8_UNORM, extent: vk::Extent2D { width: 640, height: 360 }, point: 0, x0: 0, y0: 0, w: 1, h: 1, offset, bpp: 4 };
+        let site = |draw, offset| ProbeSite { execute: 1, list: 0, step: draw, what: "draw", draw, pipeline: 7, image: vk::Image::null(), format: vk::Format::R8G8B8A8_UNORM, extent: vk::Extent2D { width: 640, height: 360 }, point: 0, x0: 0, y0: 0, w: 1, h: 1, offset, bpp: 4 };
         let mut sites = vec![site(0, 0), site(1, 16), site(2, 32)];
         let mut data = vec![0u8; 48];
         data[..4].copy_from_slice(&[255, 0, 0, 255]);

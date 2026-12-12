@@ -88,7 +88,7 @@ impl Renderer {
             frame::texture::Source::TitleMemory { address, tiled_bytes } if d.flags & 7 == 0 => Some((address, tiled_bytes)),
             _ => None,
         };
-        self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format: i.info.format, samples: i.samples.as_raw() });
+        self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format: i.info.format, samples: i.samples.as_raw(), host_format: i.format });
         self.written_made(id, &d, address);
         if let Some(range) = from_title {
             let t_reg = std::time::Instant::now();

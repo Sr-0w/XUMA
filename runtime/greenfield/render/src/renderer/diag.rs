@@ -324,7 +324,18 @@ impl Renderer {
     fn placed_trace_name(&self, w0: u32, w1: u32) -> String {
         use frame::views::{ResolvedRef, VIEW_TAG};
         if let Some((id, address)) = self.placed.texture_of(w0, w1) {
-            return format!("placed at {address:#x} {}", self.texture_trace_name(id));
+            // What a shader's lookup finds, read from the table it reads.
+            let found = super::placed_table::window(w0, w1).map(|e| (e, self.heap.placed_row(e))).find(|(_, (w, _))| w[0] == w0 && w[1] == w1);
+            let found = match found {
+                Some((e, (w, true))) => format!("found at {e}, descriptor {}", w[2]),
+                Some((e, (w, false))) => format!("FOUND AT {e}, DESCRIPTOR {} NULL", w[2]),
+                None => "NOT FOUND by its probes".to_owned(),
+            };
+            let desc = match self.table.resolve_ref([VIEW_TAG, w0, w1]) {
+                ResolvedRef::Placed { rest, .. } => format!("{:x?}", &rest[..10]),
+                _ => "no shape".to_owned(),
+            };
+            return format!("placed at {address:#x} ({w0:#x} {w1:#x} {found}, view {desc}) {}", self.texture_trace_name(id));
         }
         match self.table.resolve_ref([VIEW_TAG, w0, w1]) {
             ResolvedRef::Placed { resource, .. } if resource[0] == crate::desc::DIM_BUFFER => "placed buffer".to_owned(),

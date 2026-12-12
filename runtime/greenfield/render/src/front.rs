@@ -72,6 +72,8 @@ pub struct ImageRef {
     pub format: u32,
     /// Samples per texel.
     pub samples: u32,
+    /// The image's own format (the probe reads texels with it).
+    pub host_format: vk::Format,
 }
 
 impl ImageRef {
@@ -244,6 +246,9 @@ pub struct ListBuilder {
     /// A probe frame's request (probe.rs), set by the worker for the round; the squares copied.
     pub probe: Option<std::sync::Arc<crate::probe::ProbeCfg>>,
     pub probe_sites: Vec<crate::probe::ProbeSite>,
+    /// Of a probe frame: the squares' step in the list, and the dispatches run at the last one.
+    probe_step: u32,
+    probe_ran: u64,
 }
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
@@ -328,6 +333,8 @@ impl Default for ListBuilder {
             at: 0,
             probe: None,
             probe_sites: Vec::new(),
+            probe_step: 0,
+            probe_ran: 0,
         }
     }
 }
@@ -394,35 +401,68 @@ impl ListBuilder {
     }
 
     /// Probe frame (probe.rs): after a draw, the squares at the request's points of the draw's
-    /// targets, copied to the probe buffer (the pass ends first and reopens at the next draw).
+    /// targets (the pass ends first and reopens at the next draw).
     fn probe_after_draw(&mut self) {
+        let targets: Vec<_> = self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).map(|t| {
+            let aspect = if t.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+            (t.image, t.format, t.extent, vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: t.range.base_mip_level, base_array_layer: t.range.base_array_layer, layer_count: 1 })
+        }).collect();
+        self.probe_images("draw", &targets);
+    }
+
+    /// Probe frame: after a barrier that ends shader writes, the squares of the textures it
+    /// names, when a dispatch ran since the last one.
+    fn probe_after_compute(&mut self, list: &[ResBarrier], cat: &dyn Catalog) {
+        const UNORDERED: u32 = 0x8;
+        let ran = self.stats.dispatches + self.stats.indirect;
+        if std::mem::replace(&mut self.probe_ran, ran) == ran {
+            return;
+        }
+        let mut images: Vec<(vk::Image, vk::Format, vk::Extent2D, vk::ImageSubresourceLayers)> = Vec::new();
+        for b in list {
+            let resource = match *b {
+                ResBarrier::Transition { resource, before, .. } if before & UNORDERED != 0 => resource,
+                ResBarrier::Uav { resource } => resource,
+                _ => continue,
+            };
+            if let Some(i) = cat.image(resource).filter(|i| i.samples <= 1 && i.extent.depth == 1) {
+                let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+                if i.aspect.contains(vk::ImageAspectFlags::COLOR) && !images.iter().any(|&(x, ..)| x == i.image) {
+                    images.push((i.image, i.host_format, vk::Extent2D { width: i.extent.width, height: i.extent.height }, sub));
+                }
+            }
+        }
+        self.probe_images("compute", &images);
+    }
+
+    /// The squares at the request's points of `images`, copied to the probe buffer.
+    fn probe_images(&mut self, what: &'static str, images: &[(vk::Image, vk::Format, vk::Extent2D, vk::ImageSubresourceLayers)]) {
         let Some(cfg) = self.probe.clone() else { return };
-        let targets: Vec<TargetInfo> = self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).copied().collect();
+        self.probe_step += 1;
         let mut regions = Vec::new();
-        for t in targets {
-            let bpp = crate::probe::bpp(t.format);
-            if bpp == 0 || t.extent.width < crate::probe::MIN_W || t.extent.height < crate::probe::MIN_H {
+        for &(image, format, extent, sub) in images {
+            let bpp = crate::probe::bpp(format);
+            if bpp == 0 || extent.width < crate::probe::MIN_W || extent.height < crate::probe::MIN_H {
                 continue;
             }
-            let aspect = if t.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
             for (k, &p) in cfg.points.iter().enumerate() {
-                let (x0, y0, w, h) = crate::probe::square(t.extent.width, t.extent.height, p);
+                let (x0, y0, w, h) = crate::probe::square(extent.width, extent.height, p);
                 let Some(offset) = cfg.take(u64::from(w) * u64::from(h) * u64::from(bpp)) else { continue };
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(offset)
-                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: t.range.base_mip_level, base_array_layer: t.range.base_array_layer, layer_count: 1 })
+                        .image_subresource(sub)
                         .image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
                         .image_extent(vk::Extent3D { width: w, height: h, depth: 1 }),
                 );
-                self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, draw: self.stats.draws as u32, pipeline: self.pipeline, image: t.image, format: t.format, extent: t.extent, point: k as u8, x0, y0, w, h, offset, bpp });
+                self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, step: self.probe_step, what, draw: self.stats.draws as u32, pipeline: self.pipeline, image, format, extent, point: k as u8, x0, y0, w, h, offset, bpp });
             }
             if !regions.is_empty() {
                 self.end_pass();
                 let all = vk::PipelineStageFlags2::ALL_COMMANDS;
                 let t2 = vk::PipelineStageFlags2::ALL_TRANSFER;
                 self.tape.barrier(&[crate::tape::MemBarrier { src_stage: all, src_access: vk::AccessFlags2::MEMORY_WRITE, dst_stage: t2, dst_access: vk::AccessFlags2::TRANSFER_READ }], &[]);
-                self.tape.copy_from_image(t.image, cfg.buffer, &regions);
+                self.tape.copy_from_image(image, cfg.buffer, &regions);
                 self.tape.barrier(&[crate::tape::MemBarrier { src_stage: t2, src_access: vk::AccessFlags2::TRANSFER_READ, dst_stage: all, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE }], &[]);
                 regions.clear();
             }
@@ -470,7 +510,10 @@ impl ListBuilder {
             }
             Call::Barrier(b) => {
                 self.end_pass();
-                self.barrier(b)
+                self.barrier(b);
+                if self.probe.is_some() {
+                    self.probe_after_compute(b, cat);
+                }
             }
             Call::BarrierGroupsFull { groups } => {
                 self.end_pass();
@@ -749,10 +792,10 @@ impl ListBuilder {
     /// read at `count` + `count_offset` when there is a count buffer (min(count, max)).
     ///
     /// A signature of only a draw or indexed draw is read by the GPU as it is (the native
-    /// indirect draws, the count from the buffer). Every other signature (state changes per
-    /// command, mesh dispatches, dispatches with a count, more than one command, or a shader that
-    /// reads its threads in x) runs through device-generated commands, each command with its own
-    /// state ([`crate::indirect`]). Nothing is run in part: a signature the core cannot run is
+    /// indirect draws, the count from the buffer). Every other signature is rewritten on the GPU
+    /// first ([`crate::indirect`]): its sizes held to what can run, then run as ordinary indirect
+    /// draws or dispatches when its commands change no state, or through device-generated
+    /// commands, each with its own state, when they do (a shader that reads its threads in x too). Nothing is run in part: a signature the core cannot run is
     /// refused whole and counted.
     #[allow(clippy::too_many_arguments)]
     fn indirect(&mut self, sig: u64, max: u32, args: u64, offset: u64, count: u64, count_offset: u64, cat: &dyn Catalog) {
@@ -863,13 +906,25 @@ impl ListBuilder {
             // (Counted by `ready_to_draw`; the rewrite already recorded writes only its own stream.)
             return;
         }
-        self.tape.op(Op::IndirectExecute(at));
+        // The run. Commands that only draw or dispatch change no state: an ordinary indirect draw
+        // of the rewritten stream. (As device-generated commands, their mesh dispatches were where
+        // the GPU stopped in every device loss of runs xr67 and xr68.)
+        let (buffer, offset, stride) = (generated.stream_buffer, generated.stream_offset, 4 * prog.out_words());
+        let (count, count_offset) = (buffer, offset + generated.stream_size);
+        match kind {
+            _ if prog.needs_generated(max) => self.tape.op(Op::IndirectExecute(at)),
+            crate::indirect::ty::DRAW => self.tape.op(Op::DrawIndirectCount { buffer, offset, count, count_offset, max, stride }),
+            crate::indirect::ty::DRAW_INDEXED => self.tape.op(Op::DrawIndexedIndirectCount { buffer, offset, count, count_offset, max, stride }),
+            crate::indirect::ty::DISPATCH_MESH => self.tape.op(Op::DrawMeshIndirectCount { buffer, offset, count, count_offset, max, stride }),
+            // (No count for dispatches: the commands past it are rewritten with no groups.)
+            _ => (0..max).for_each(|k| self.tape.op(Op::DispatchIndirect { buffer, offset: offset + u64::from(k * stride) })),
+        }
         self.stats.indirect += 1;
-        self.stats.generated += 1;
+        self.stats.generated += u64::from(prog.needs_generated(max));
         // After generated commands the state their tokens set is undefined (Vulkan): the list's
         // own push block, vertex and index buffers go into the tape again before the next draw.
         self.last_push_layout = vk::PipelineLayout::null();
-        if prog.push_len > 0 || !prog.vertex.is_empty() || prog.index {
+        if prog.changes_state() {
             self.gfx.dirty |= D_VERTEX | D_INDEX;
         }
     }
@@ -1760,7 +1815,7 @@ mod tests {
                 6 | 7 => 1,
                 _ => return None,
             };
-            Some(ImageRef { image: vk::Image::from_raw(id), extent: vk::Extent3D { width: 640, height: 360, depth: 1 }, mips: 1, layers: 2, aspect: vk::ImageAspectFlags::COLOR, format: 28, samples })
+            Some(ImageRef { image: vk::Image::from_raw(id), extent: vk::Extent3D { width: 640, height: 360, depth: 1 }, mips: 1, layers: 2, aspect: vk::ImageAspectFlags::COLOR, format: 28, samples, host_format: vk::Format::R8G8B8A8_UNORM })
         }
         fn signature(&self, id: u64) -> Option<&Signature> {
             self.0.signature(id)

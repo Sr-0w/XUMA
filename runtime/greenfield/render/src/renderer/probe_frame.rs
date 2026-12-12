@@ -105,7 +105,18 @@ impl Renderer {
                 }
             }
             let contents = if waited { self.image_contents(&named) } else { Vec::new() };
-            for l in inputs.iter().chain(&contents) {
+            // The title's state of each graphics pipeline the draws name.
+            let mut states: Vec<String> = Vec::new();
+            for id in inputs.iter().filter_map(|l| l.split(" pipeline 0x").nth(1)).filter_map(|t| u64::from_str_radix(t.split(' ').next()?, 16).ok()) {
+                let key = format!("state {id:#x} ");
+                if states.iter().any(|s| s.starts_with(&key)) {
+                    continue;
+                }
+                if let Some(g) = self.sources.get(&id).and_then(|s| s.graphics.as_ref()) {
+                    states.push(format!("{key}{g:?}"));
+                }
+            }
+            for l in inputs.iter().chain(&contents).chain(&states) {
                 text.push_str(l);
                 text.push('\n');
             }
