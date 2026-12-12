@@ -14,7 +14,7 @@ use ash::vk;
 use frame::hwrt::{Build, Geometry, NULL_GEOMETRY};
 use xuma_render::gpu::{Gpu, Place};
 use xuma_render::heap::Heap;
-use xuma_render::rt::Rt;
+use xuma_render::rt::{Rt, Space};
 
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_rt.spv"));
 
@@ -75,8 +75,8 @@ fn main() {
     let unused = Build { dest: 0x7_0020_0000, kind: 1, flags: 0, num_descs: 1, told: 4096, geometries: vec![tri], ..Default::default() };
 
     rt.round(&g, 1, 0);
-    let start = rt.start(&g).expect("first start").expect("empty top level");
-    let rec = rt.plan_build(&g, &[bottom, unused, top], 0, 1, u64::MAX);
+    let start = rt.start(&mut Space { g: &g, room: &mut |_, _| false }).expect("first start").expect("empty top level");
+    let rec = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[bottom, unused, top], 0, 1, u64::MAX);
     println!("planned: {} builds, table {:?}, postbuild {:?}, inputs {:?}; stats {:?}", rec.builds.len(), rec.table, rec.postbuild, rec.inputs.map(|i| (i.1, i.2)), rt.stats);
     let entry = rec.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("a top-level entry");
     let ctx = rt.ctx();
@@ -123,13 +123,13 @@ fn main() {
     rt.round(&g, 2, 1);
     let (narrowed, compactable) = (rt.stats.narrowed, rt.stats.compactions_asked);
     let compact_dest = 0x7_0030_0000u64;
-    let copy = rt.plan_copy(&g, compact_dest, blas_dest, 1, 2);
+    let copy = rt.plan_copy(&mut Space { g: &g, room: &mut |_, _| false }, compact_dest, blas_dest, 1, 2);
     let mut d2 = d.clone();
     d2[56..64].copy_from_slice(&compact_dest.to_le_bytes());
     // SAFETY: the instance buffer's first record is not read by work in flight (round 1 done).
     unsafe { inst.write(64, &d2) };
     let top2 = Build { dest: 0x7_0040_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 64, told: 4096, ..Default::default() };
-    let rec2 = rt.plan_build(&g, &[top2], 0, 2, u64::MAX);
+    let rec2 = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[top2], 0, 2, u64::MAX);
     let entry2 = rec2.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the second top level");
     // SAFETY: as round 1.
     unsafe {
@@ -175,7 +175,7 @@ fn main() {
     {
         let source_moved = rt.host_address(blas_dest).is_some() && rt.host_address(blas_dest) == rt.host_address(compact_dest);
         let again = 0x7_0050_0000u64;
-        let copy3 = rt.plan_copy(&g, again, blas_dest, 1, 3);
+        let copy3 = rt.plan_copy(&mut Space { g: &g, room: &mut |_, _| false }, again, blas_dest, 1, 3);
         let same = rt.host_address(again) == rt.host_address(compact_dest);
         println!("round 3: source names the compacted copy {source_moved}, a second compaction names it too {same}, copies recorded {}", copy3.compactions.len());
         ok &= source_moved && same && copy3.compactions.is_empty();
@@ -184,7 +184,7 @@ fn main() {
         // SAFETY: the third record of the instance buffer, read by nothing in flight.
         unsafe { inst.write(128, &d3) };
         let top3 = Build { dest: 0x7_0060_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 128, told: 4096, ..Default::default() };
-        let rec3 = rt.plan_build(&g, &[top3], 0, 3, u64::MAX);
+        let rec3 = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[top3], 0, 3, u64::MAX);
         let entry3 = rec3.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the third top level");
         // SAFETY: as round 1.
         unsafe {
@@ -281,7 +281,7 @@ fn main() {
     rt.round(&g, 4, 3);
     let blas4 = Build { dest: upd_dest, kind: 1, flags: 1, num_descs: 1, told: 4096, geometries: vec![tri], ..Default::default() };
     let top4 = Build { dest: 0x7_0080_0000, kind: 0, flags: 0, num_descs: 1, instances: inst4.addr, told: 4096, ..Default::default() };
-    let rec4 = rt.plan_build(&g, &[blas4, top4.clone()], 0, 4, u64::MAX);
+    let rec4 = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[blas4, top4.clone()], 0, 4, u64::MAX);
     let entry4 = rec4.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the fourth top level");
     let w4 = trace(&[&rec4], entry4);
     let ok4 = w4[0] == 1 && w4[4] == 0x123 && verts(&w4) == [a, b, c] && rt.stats.refits == 0;
@@ -291,7 +291,7 @@ fn main() {
     rt.round(&g, 5, 4);
     let refits = rt.stats.refits;
     let update = Build { dest: upd_dest, source: upd_dest, kind: 1, flags: 0x21, num_descs: 1, told: 4096, geometries: vec![tri2], ..Default::default() };
-    let rec5 = rt.plan_build(&g, &[update, top4], 0, 5, u64::MAX);
+    let rec5 = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[update, top4], 0, 5, u64::MAX);
     let refitted = rt.stats.refits == refits + 1 && rec5.builds.iter().any(|b| b.src != vk::AccelerationStructureKHR::null() && b.src == b.dst) && rt.stats.refits_in_place == 1 && rt.host_address(upd_dest) == host4;
     let w5 = trace(&[&rec5], entry4);
     let ok5 = refitted && w5[0] == 1 && w5[4] == 0x123 && verts(&w5) == [moved[0], moved[1], moved[2]] && rt.stats.instances_unresolved == 0;

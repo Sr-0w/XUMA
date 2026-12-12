@@ -116,8 +116,23 @@ impl Owed {
     /// copy's own addresses, when the registry says them all; else the whole texture (a new
     /// identity, or a batch whose ranges are not all known: `Invalidation::at` is only the first).
     pub fn of(inv: &umem::derived::Invalidation) -> Owed {
-        let _ = inv;
-        Owed::Whole
+        Owed::owed(inv.cause, inv.whole, &inv.ranges)
+    }
+
+    fn owed(cause: umem::derived::Cause, whole: bool, ranges: &[(u64, u64)]) -> Owed {
+        use umem::derived::Cause;
+        match cause {
+            Cause::Mapping => Owed::Whole,
+            // Every byte it was made from written exactly: no read-back is worth it.
+            Cause::Content if whole => Owed::Whole,
+            // (A content change names its bytes; none named would be a registry fault: the whole.)
+            _ if ranges.is_empty() => Owed::Whole,
+            _ => {
+                let mut o = Owed::Ranges(Vec::new());
+                o.add(Owed::Ranges(ranges.to_vec()));
+                o
+            }
+        }
     }
 
     /// `more` owed too: the union (a part beside the whole is the whole).
@@ -790,5 +805,20 @@ mod tests {
         b.owe(9, Owed::Whole);
         b.forget(9);
         assert_eq!(b.len(), 0);
+    }
+
+    /// What an invalidation owes: a new identity or a whole exact write the whole texture; a
+    /// part write, a guard block or our GPU's write the bytes the registry names, merged.
+    #[test]
+    fn an_invalidation_owes_the_bytes_it_names() {
+        use umem::derived::Cause;
+        let inv = |cause, whole, ranges: Vec<(u64, u64)>| (cause, whole, ranges);
+        let of = |(c, w, r): (Cause, bool, Vec<(u64, u64)>)| Owed::owed(c, w, &r);
+        assert_eq!(of(inv(Cause::Mapping, false, vec![])), Owed::Whole);
+        assert_eq!(of(inv(Cause::Content, true, vec![(0x1000, 0x100)])), Owed::Whole);
+        assert_eq!(of(inv(Cause::Content, false, vec![(0x1080, 0x10), (0x1000, 0x100)])), Owed::Ranges(vec![(0x1000, 0x100)]));
+        assert_eq!(of(inv(Cause::PageContent, false, vec![(0x10000, 0x10000)])), Owed::Ranges(vec![(0x10000, 0x10000)]));
+        assert_eq!(of(inv(Cause::GpuContent, false, vec![(0x20, 4), (0x40, 8)])), Owed::Ranges(vec![(0x20, 4), (0x40, 8)]));
+        assert_eq!(of(inv(Cause::Content, false, vec![])), Owed::Whole, "no bytes named: the whole");
     }
 }
