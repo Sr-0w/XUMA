@@ -70,6 +70,8 @@ pub struct FillStats {
     pub part_fills: u64,
     pub part_bytes: u64,
     pub part_none: u64,
+    /// Bytes the part refills copied out of their images and back (their boxes).
+    pub part_copied: u64,
     /// Bytes of the run tables (host memory).
     pub runs_bytes: u64,
 }
@@ -207,22 +209,68 @@ fn runs_meeting(packed: &[u64], by_tiled: &[u32], ranges: &[(u64, u64)]) -> Vec<
     out
 }
 
+/// The bytes of one subresource a part refill touches, as a box of its linear contents:
+/// bytes `x0..x1` of rows `y0..y1` of slices `z0..z1` (x aligned to the texel block and to 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bx {
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+    z0: u64,
+    z1: u64,
+}
+
+impl Bx {
+    /// The box of `len` bytes at offset `rel` of a subresource of `row` bytes a row, `rows` rows.
+    fn of(rel: u64, len: u64, row: u64, rows: u64) -> Bx {
+        let slice = row * rows;
+        let (z, zl) = (rel / slice, (rel + len - 1) / slice);
+        if z != zl {
+            return Bx { x0: 0, x1: row, y0: 0, y1: rows, z0: z, z1: zl + 1 };
+        }
+        let w = rel % slice;
+        let (y, yl) = (w / row, (w + len - 1) / row);
+        if y != yl {
+            return Bx { x0: 0, x1: row, y0: y, y1: yl + 1, z0: z, z1: z + 1 };
+        }
+        Bx { x0: w % row, x1: w % row + len, y0: y, y1: y + 1, z0: z, z1: z + 1 }
+    }
+
+    fn join(self, o: Bx) -> Bx {
+        Bx { x0: self.x0.min(o.x0), x1: self.x1.max(o.x1), y0: self.y0.min(o.y0), y1: self.y1.max(o.y1), z0: self.z0.min(o.z0), z1: self.z1.max(o.z1) }
+    }
+
+    /// Widened to whole texel blocks of `element` bytes and to 4 bytes (copy offsets), inside the row.
+    fn aligned(self, element: u64, row: u64) -> Bx {
+        let a = if element % 4 == 0 { element } else { element * 4 / gcd(element, 4) };
+        Bx { x0: self.x0 / a * a, x1: self.x1.next_multiple_of(a).min(row), ..self }
+    }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 /// A part refill's work: the packed runs meeting `rel` that land in a subresource `held` keeps,
-/// the subresources they touch, and their bytes. Contents are laid out by subresource, in order.
-fn pick(packed: &[u64], by_tiled: &[u32], rel: &[(u64, u64)], subs: &[frame::texture::Subresource], held: impl Fn(&frame::texture::Subresource) -> bool) -> (Vec<u64>, Vec<bool>, u64) {
-    let mut touched = vec![false; subs.len()];
+/// the box each subresource is touched in, and the runs' bytes. Contents are laid out by
+/// subresource, in order.
+#[allow(clippy::type_complexity)]
+fn pick(packed: &[u64], by_tiled: &[u32], rel: &[(u64, u64)], subs: &[frame::texture::Subresource], element: u64, held: impl Fn(&frame::texture::Subresource) -> bool) -> (Vec<u64>, Vec<Option<Bx>>, u64) {
+    let mut boxes: Vec<Option<Bx>> = vec![None; subs.len()];
     let mut runs: Vec<u64> = Vec::new();
     let mut bytes = 0;
     for i in runs_meeting(packed, by_tiled, rel) {
         let (a, b) = (packed[2 * i as usize], packed[2 * i as usize + 1]);
         let k = subs.partition_point(|s| s.offset + s.size <= b);
-        if subs.get(k).is_some_and(&held) {
-            touched[k] = true;
-            runs.extend_from_slice(&[a, b]);
-            bytes += (a >> 40) * 4;
-        }
+        let Some(s) = subs.get(k).filter(|s| held(s)) else { continue };
+        let len = (a >> 40) * 4;
+        let bx = Bx::of(b - s.offset, len, u64::from(s.row_bytes), u64::from(s.rows)).aligned(element, u64::from(s.row_bytes));
+        boxes[k] = Some(boxes[k].map_or(bx, |o| o.join(bx)));
+        runs.extend_from_slice(&[a, b]);
+        bytes += len;
     }
-    (runs, touched, bytes)
+    (runs, boxes, bytes)
 }
 
 /// Bytes of a block of run tables.
@@ -440,7 +488,7 @@ impl Fills {
             v
         });
         let subs = &info.subresources;
-        let (runs, touched, bytes) = pick(packed, order, &rel, subs, |s| held(img, s));
+        let (runs, boxes, bytes) = pick(packed, order, &rel, subs, u64::from(info.element_bytes.max(1)), |s| held(img, s));
         if runs.is_empty() {
             self.stats.part_none += 1;
             return Filled::Done;
@@ -449,8 +497,10 @@ impl Fills {
         if bytes * 2 >= info.contents_bytes {
             return self.fill(g, tape, img, use_value);
         }
-        let lo = subs.iter().zip(&touched).filter(|x| *x.1).map(|x| x.0.offset).min().unwrap_or(0);
-        let hi = subs.iter().zip(&touched).filter(|x| *x.1).map(|x| x.0.offset + x.0.size).max().unwrap_or(0);
+        // The staging spans the touched subresources (the detile writes runs at their contents'
+        // offsets); only their boxes go through the copies.
+        let lo = subs.iter().zip(&boxes).filter(|x| x.1.is_some()).map(|x| x.0.offset).min().unwrap_or(0);
+        let hi = subs.iter().zip(&boxes).filter(|x| x.1.is_some()).map(|x| x.0.offset + x.0.size).max().unwrap_or(0);
         let Some((staging, sbuf, saddr, soff)) = self.pool.alloc(g, hi - lo, use_value, &mut self.stats) else {
             self.stats.later += 1;
             return Filled::Later;
@@ -464,7 +514,8 @@ impl Fills {
         // SAFETY: the lease just taken, `runs.len()` words; no running work reads it.
         unsafe { rb.write(ro, std::slice::from_raw_parts(runs.as_ptr().cast::<u8>(), runs.len() * 8)) };
         let count = (runs.len() / 2) as u32;
-        let regions: Vec<vk::BufferImageCopy> = subs.iter().zip(&touched).filter(|x| *x.1).map(|(s, _)| region(img, s, soff + s.offset - lo)).collect();
+        let regions: Vec<vk::BufferImageCopy> = subs.iter().zip(&boxes).filter_map(|(s, b)| Some(region_box(img, s, soff + s.offset - lo, (*b)?))).collect();
+        self.stats.part_copied += regions.iter().map(|r| u64::from(r.image_extent.width.div_ceil(info.block.max(1))) * u64::from(info.element_bytes) * u64::from(r.image_extent.height.div_ceil(info.block.max(1))) * u64::from(r.image_extent.depth)).sum::<u64>();
         let mut push = [0u8; 28];
         push[0..8].copy_from_slice(&(g.mem.device_bias() + address).to_le_bytes());
         // Linear offsets are the contents'; the staging holds them from `lo`.
@@ -540,6 +591,24 @@ fn region(img: &Image, s: &frame::texture::Subresource, buffer_offset: u64) -> v
         image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip - img.base, base_array_layer: s.layer, layer_count: 1 },
         image_offset: vk::Offset3D::default(),
         image_extent: vk::Extent3D { width: s.width, height: s.height, depth: s.depth },
+    }
+}
+
+/// The copy of box `b` of subresource `s` of `img`, whose linear contents start at `base` in the
+/// buffer.
+fn region_box(img: &Image, s: &frame::texture::Subresource, base: u64, b: Bx) -> vk::BufferImageCopy {
+    let info = &img.info;
+    let (eb, blk) = (u64::from(info.element_bytes.max(1)), info.block.max(1));
+    let (row, slice) = (u64::from(s.row_bytes), u64::from(s.row_bytes) * u64::from(s.rows));
+    let (tx0, tx1) = ((b.x0 / eb) as u32 * blk, ((b.x1 / eb) as u32 * blk).min(s.width));
+    let (ty0, ty1) = (b.y0 as u32 * blk, (b.y1 as u32 * blk).min(s.height));
+    vk::BufferImageCopy {
+        buffer_offset: base + b.z0 * slice + b.y0 * row + b.x0,
+        buffer_row_length: s.row_bytes / info.element_bytes.max(1) * blk,
+        buffer_image_height: s.rows * blk,
+        image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: s.mip - img.base, base_array_layer: s.layer, layer_count: 1 },
+        image_offset: vk::Offset3D { x: tx0 as i32, y: ty0 as i32, z: b.z0 as i32 },
+        image_extent: vk::Extent3D { width: tx1 - tx0, height: ty1 - ty0, depth: (b.z1 - b.z0) as u32 },
     }
 }
 
@@ -744,12 +813,28 @@ mod tests {
                     let (lo, hi) = (a.max(address), (a + n).min(address + tiled_bytes));
                     (lo < hi).then(|| (lo - address, hi - lo))
                 }).collect();
-                let (runs, touched, bytes) = pick(&packed, &order, &rel, &info.subresources, |_| true);
-                // The image's touched subresources read back, the runs detiled over them, copied back.
+                let (runs, boxes, bytes) = pick(&packed, &order, &rel, &info.subresources, u64::from(info.element_bytes.max(1)), |_| true);
+                // As the pass does: the boxes read out of the image into a staging of garbage, the
+                // runs detiled over it, the boxes copied back. A run outside its box would be lost.
+                let mut staging: Vec<u8> = (0..image.len()).map(|_| rnd() as u8).collect();
+                let each = |f: &mut dyn FnMut(usize, usize)| {
+                    for (s, b) in info.subresources.iter().zip(&boxes) {
+                        let Some(b) = b else { continue };
+                        let (row, slice) = (u64::from(s.row_bytes), u64::from(s.row_bytes) * u64::from(s.rows));
+                        for z in b.z0..b.z1 {
+                            for y in b.y0..b.y1 {
+                                let at = (s.offset + z * slice + y * row + b.x0) as usize;
+                                f(at, (b.x1 - b.x0) as usize);
+                            }
+                        }
+                    }
+                };
+                each(&mut |at, n| staging[at..at + n].copy_from_slice(&image[at..at + n]));
+                detile(&runs, &after, &mut staging);
                 let mut part = image.clone();
-                detile(&runs, &after, &mut part);
-                for (s, t) in info.subresources.iter().zip(&touched) {
-                    if !t {
+                each(&mut |at, n| part[at..at + n].copy_from_slice(&staging[at..at + n]));
+                for (s, b) in info.subresources.iter().zip(&boxes) {
+                    if b.is_none() {
                         assert_eq!(part[s.offset as usize..][..s.size as usize], image[s.offset as usize..][..s.size as usize], "untouched subresource kept");
                     }
                 }
@@ -758,6 +843,10 @@ mod tests {
                 assert_eq!(part, whole, "{}x{} fmt {} round {round}", info.width, info.height, info.format);
                 if info.contents_bytes >= 1 << 20 && round % 2 == 1 {
                     assert!(bytes * 8 < info.contents_bytes, "{bytes} of {} read for three small writes", info.contents_bytes);
+                    // The boxes copied out and back: a fraction of the texture, not its levels.
+                    let mut copied = 0usize;
+                    each(&mut |_, n| copied += n);
+                    assert!((copied as u64) * 4 < info.contents_bytes, "{copied} of {} copied for three small writes", info.contents_bytes);
                 }
                 // The next round starts from what this one left.
                 image = whole;
