@@ -558,13 +558,22 @@ impl Images {
         if self.by_id.contains_key(&id) {
             return true;
         }
+        let made = self.make_declared(g, id);
+        if made {
+            self.stats.made_when_named += 1;
+        }
+        made
+    }
+
+    /// Declared texture `id` made now; the owner told (`named`) once it is. False when it is
+    /// not declared, failed, or was put off again for want of room (declared still).
+    fn make_declared(&mut self, g: &Gpu, id: u64) -> bool {
         let Some((info, base)) = self.waiting.remove(&id) else { return false };
         self.stats.declared_waiting = self.waiting.len() as u64;
         match self.make_from(g, id, info, base) {
-            // (Put off again for want of room: declared still, no image.)
             Ok(()) if !self.by_id.contains_key(&id) => false,
             Ok(()) => {
-                self.stats.made_when_named += 1;
+                self.put_off.remove(&id);
                 self.named.push(id);
                 true
             }
@@ -668,7 +677,7 @@ impl Images {
             return;
         }
         for id in std::mem::take(&mut self.put_off) {
-            if self.ensure(g, id) {
+            if self.make_declared(g, id) {
                 self.stats.put_off_made += 1;
             }
         }

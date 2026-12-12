@@ -985,6 +985,67 @@ fn addresses_in(ledger: &umem::ledger::Ledger, slice: &Slice) -> Vec<(usize, usi
         .unwrap_or_default()
 }
 
+/// Diagnostic (`XUMA_PAGE_WATCH`): every 50 ms, the first 256 bytes at each watched address as the
+/// CPU view shows them; a change is logged (time, the 16-byte rows that changed, their values as
+/// floats, the addresses the physical page is shown at). It sees every writer by its effect: CPU
+/// stores, kernel reads, DirectStorage, GPU writes into host-backed pages, page remaps.
+fn start_watch_sampler() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let at: Vec<usize> = history::WATCH_AT.clone();
+        if at.is_empty() || !*history::ON {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("xmem-page-watch".into()).spawn(move || {
+            const BYTES: usize = 256;
+            let mut last: Vec<Option<[u8; BYTES]>> = vec![None; at.len()];
+            let mut logged = vec![0u32; at.len()];
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                for (k, &a) in at.iter().enumerate() {
+                    let now = watch_read::<BYTES>(a);
+                    if now == last[k] || logged[k] >= 400 {
+                        continue;
+                    }
+                    logged[k] += 1;
+                    let rows: Vec<String> = match (&last[k], &now) {
+                        (Some(b), Some(n)) => (0..BYTES / 16).filter(|&r| b[r * 16..r * 16 + 16] != n[r * 16..r * 16 + 16]).take(6).map(|r| format!("+{:#x} {}", r * 16, floats(&n[r * 16..r * 16 + 16]))).collect(),
+                        (None, Some(n)) => (0..BYTES / 16).filter(|&r| n[r * 16..r * 16 + 16] != [0; 16]).take(6).map(|r| format!("+{:#x} {}", r * 16, floats(&n[r * 16..r * 16 + 16]))).collect(),
+                        (_, None) => vec!["unreadable".into()],
+                    };
+                    let nonzero = now.as_ref().map_or(0, |n| n.chunks(16).filter(|r| r.iter().any(|&b| b != 0)).count());
+                    let views = PHYSICAL.try_lock().ok().and_then(|ph| ph.slice_at_try(a)).and_then(|sl| umem::ledger::global().try_lock().ok().map(|l| addresses_in(&l, &sl))).map_or_else(|| "n/a".to_owned(), |v| v.iter().map(|x| format!("{:#x}", x.0)).collect::<Vec<_>>().join(" "));
+                    tracing::warn!(at = format_args!("{a:#x}"), ms = history::now(), nonzero_rows = nonzero, rows = %rows.join(" | "), views = %views, "page watch bytes changed");
+                    last[k] = now;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(%e, "page watch: no sampler thread");
+        }
+    });
+}
+
+/// `N` bytes at `a` when the CPU view there is committed and readable now.
+fn watch_read<const N: usize>(a: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE};
+    if gpu_only_space(a, N) {
+        return None;
+    }
+    // SAFETY: plain query of our own address space.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(a as *const c_void, &mut mbi, size_of_val(&mbi)) };
+    let end = mbi.BaseAddress as usize + mbi.RegionSize;
+    let ok = n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_READONLY | PAGE_READWRITE) != 0 && a + N <= end;
+    // SAFETY: committed and readable just now (a race with an unmap is the diagnostic's own risk,
+    // as the crash note's reads).
+    ok.then(|| unsafe { std::ptr::read_volatile(a as *const [u8; N]) })
+}
+
+fn floats(b: &[u8]) -> String {
+    b.chunks_exact(4).map(|c| format!("{:.4}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
+}
+
 /// Diagnostic (corruption G, `XUMA_PAGE_HISTORY=1`): the last events of each title page address
 /// and of each physical page: shown ('S', 'R' when the remapper thread applies a queue-ordered
 /// page-mapping copy), hidden ('H', 'h' by the remapper), written by DirectStorage ('D'). The crash
@@ -992,9 +1053,13 @@ fn addresses_in(ledger: &umem::ledger::Ledger, slice: &Slice) -> Vec<(usize, usi
 mod history {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{LazyLock, Mutex};
-    const KEEP: usize = 8;
+    const KEEP: usize = 32;
     pub(super) static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XUMA_PAGE_HISTORY").is_ok_and(|v| v != "0"));
     static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    /// The watched addresses as given (not page-aligned): the byte sampler reads there.
+    pub(super) static WATCH_AT: LazyLock<Vec<usize>> = LazyLock::new(|| {
+        std::env::var("XUMA_PAGE_WATCH").unwrap_or_default().split(',').filter_map(|a| usize::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect()
+    });
     type Ev = (u32, u8, usize, usize);
     pub(super) static BY_VA: LazyLock<Mutex<HashMap<usize, VecDeque<Ev>>>> = LazyLock::new(Default::default);
     pub(super) static BY_ID: LazyLock<Mutex<HashMap<(usize, usize), VecDeque<Ev>>>> = LazyLock::new(Default::default);
@@ -1023,10 +1088,15 @@ mod history {
         if w.0.is_empty() {
             return;
         }
+        super::start_watch_sampler();
         let page = va & !(super::PAGE - 1);
         let by_va = va != 0 && w.0.contains(&page);
         if by_va && section != 0 && !w.1.contains(&(section, index)) {
             w.1.push((section, index));
+            // What the physical page went through before a watched address showed it: its other
+            // views and the DirectStorage writes into it by page number (kept per page).
+            let past = BY_ID.try_lock().ok().map(|g| fmt(g.get(&(section, index)), now(), false)).unwrap_or_else(|| "locked".into());
+            tracing::warn!(va = format_args!("{va:#x}"), section = format_args!("{section:#x}"), index, ms = now(), past = %past, "page watch: a watched address shows this physical page; its events before");
         }
         if by_va || (section != 0 && w.1.contains(&(section, index))) {
             tracing::warn!(kind = %(kind as char), va = format_args!("{va:#x}"), section = format_args!("{section:#x}"), index, ms = now(), "page watch");
@@ -1053,7 +1123,7 @@ mod history {
             push(&BY_ID, (section, index), (t, kind, va, 0));
         }
     }
-    fn fmt(q: Option<&VecDeque<Ev>>, t: u32, by_va: bool) -> String {
+    pub(super) fn fmt(q: Option<&VecDeque<Ev>>, t: u32, by_va: bool) -> String {
         q.map_or_else(String::new, |q| {
             q.iter()
                 .map(|&(ms, k, a, b)| {
@@ -1380,19 +1450,6 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
-/// One page of [`write_physical`] through a view (page `i` of `slice`'s run, from `within`).
-fn write_one_page(slice: &Slice, i: usize, within: usize, data: &[u8]) -> bool {
-    if let Some(at) = slice.section.window(slice.index + i, 1) {
-        // SAFETY: committed bytes of the section's view (see `write_physical`).
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (at + within) as *mut u8, data.len()) };
-        return true;
-    }
-    let one = Slice { section: slice.section.clone(), index: slice.index + i };
-    let Some(mut view) = View::map(&one, 1) else { return false };
-    view.bytes()[within..within + data.len()].copy_from_slice(data);
-    true
-}
-
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
@@ -1570,44 +1627,6 @@ fn readable_now(at: usize, len: usize) -> bool {
         a = mbi.BaseAddress as usize + mbi.RegionSize;
     }
     true
-}
-
-/// The title addresses that show bytes `[offset, offset + len)` of `pages`
-/// now, byte for byte, as runs (address, bytes) in address order: a write
-/// to the pages through a view of our own ([`page_window`],
-/// [`write_physical`]) lands there too, and nothing that watches those
-/// addresses sees it. Empty if no view shows them. Byte for byte, not by
-/// whole pages: the title packs several small textures into one page and
-/// fills each with a request of its own.
-pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
-    let Some(end) = offset.checked_add(len) else {
-        return Vec::new();
-    };
-    let first = offset / PAGE;
-    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
-        return Vec::new();
-    };
-    let slices: Vec<Option<Slice>> = slices_of(touched);
-    let mut pieces: Vec<(usize, usize)> = Vec::new();
-    {
-        let ledger = umem::ledger::lock();
-        for (i, slice) in slices.iter().enumerate() {
-            let Some(slice) = slice else { continue };
-            // The bytes of this page that the write covers.
-            let lo = if i == 0 { offset % PAGE } else { 0 };
-            let hi = (end - (first + i) * PAGE).min(PAGE);
-            pieces.extend(addresses_in(&ledger, slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
-        }
-    }
-    pieces.sort_unstable();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (at, bytes) in pieces {
-        match runs.last_mut() {
-            Some((start, n)) if *start + *n == at => *n += bytes,
-            _ => runs.push((at, bytes)),
-        }
-    }
-    runs
 }
 
 /// Our own write into `len` bytes of physical `pages` from `offset` is about to be made through a
@@ -4208,54 +4227,6 @@ mod tests {
         );
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
-    }
-
-    /// Pages say where the title has them mapped, byte for byte (after
-    /// fork PR #571's test; its runs are whole pages).
-    #[test]
-    fn pages_say_where_they_are_mapped() {
-        let pages = allocate(3);
-        let reserve = |n: usize| {
-            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
-            assert!(!at.is_null());
-            at
-        };
-        // `b` keeps a page unmapped at either end, so that no run at `b`
-        // ever touches one at `a`, wherever the host puts the two.
-        let (a, b) = (reserve(3), reserve(4));
-        assert!(shown_at(&pages, 0, 3 * PAGE).is_empty(), "mapped nowhere");
-        // All three at `a`; the last two at `b`, from its second page on.
-        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
-        let second = b.wrapping_byte_add(PAGE);
-        assert_eq!(XMemMapPhysicalPages(second, 2, pages[1..].as_ptr()), second);
-        let (a, second) = (a as usize, second as usize);
-        let sorted = |mut runs: Vec<(usize, usize)>| {
-            runs.sort_unstable();
-            runs
-        };
-        assert_eq!(shown_at(&pages, 0, PAGE), vec![(a, PAGE)]);
-        // A request for part of a page names those bytes alone.
-        assert_eq!(shown_at(&pages, 0x4000, 0x3000), vec![(a + 0x4000, 0x3000)]);
-        // Across two pages, shown at two addresses each: one run at each.
-        assert_eq!(
-            shown_at(&pages, PAGE + 1, PAGE),
-            sorted(vec![(a + PAGE + 1, PAGE), (second + 1, PAGE)])
-        );
-        // A page unmapped in the middle of a view: the rest still shows.
-        let middle = (a + PAGE) as *mut c_void;
-        assert_eq!(XMemMapPhysicalPages(middle, 1, std::ptr::null()), middle);
-        assert_eq!(
-            shown_at(&pages, 0, 3 * PAGE),
-            sorted(vec![(a, PAGE), (a + 2 * PAGE, PAGE), (second, 2 * PAGE)])
-        );
-        // Too few pages for the bytes: nothing (the write fails too).
-        assert!(shown_at(&pages, 0, 3 * PAGE + 1).is_empty());
-        for (at, n) in [(a, 3), (second, 2)] {
-            let at = at as *mut c_void;
-            assert_eq!(XMemMapPhysicalPages(at, n, std::ptr::null()), at);
-        }
-        assert!(shown_at(&pages, 0, 3 * PAGE).is_empty());
-        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
     }
 
     #[test]
