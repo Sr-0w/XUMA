@@ -47,7 +47,6 @@ fn main() {
     let mut tr_q = tr.prepare("SELECT s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base WHERE s.hash = ?1 AND s.base = ?2").expect("tr");
     let (mut graphics, mut made, mut no_state, mut no_tr, mut rects) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut fails: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let mut made_pipes = Vec::new();
     let t0 = Instant::now();
     let changed_only = std::env::var("XR_GFX_SELECT").is_ok_and(|v| v == "changed");
     let sample: usize = std::env::var("XR_GFX_SAMPLE").ok().and_then(|v| v.parse().ok()).unwrap_or(200).max(1);
@@ -143,7 +142,11 @@ fn main() {
         match pipes.graphics(&g.dev, &refs, &state) {
             Ok(p) => {
                 made += 1;
-                made_pipes.push(p.pipeline);
+                // Checked by being made: destroyed at once, so a full run holds one pipeline at a
+                // time (keeping them all, with the validation layer's state per pipeline, grew to
+                // 19 GB after 7,000 and slowed creation to one every 2 s).
+                // SAFETY: nothing uses the pipeline.
+                unsafe { g.dev.destroy_pipeline(p.pipeline, None) };
                 features.iter().for_each(|f| by_feature.entry(f).or_default().0 += 1);
             }
             Err(e) => {
@@ -160,8 +163,6 @@ fn main() {
     println!("recorded pipelines {}: graphics tried {graphics}, made {made}; no state {no_state}, translation missing {no_tr}; in {:.1} s", lines.len(), t0.elapsed().as_secs_f64());
     println!("  of them rectangle or unknown topology types: {rects}");
     summary(graphics, made, &by_feature, &fails, true);
-    // SAFETY: nothing uses the pipelines.
-    unsafe { made_pipes.iter().for_each(|&p| g.dev.destroy_pipeline(p, None)) };
     pipes.destroy(&g.dev);
     heap.destroy(&g);
     let _ = vk::Pipeline::null();
