@@ -18,6 +18,9 @@ use crate::pipelines::{CACHE_PARTS, Pipelines, STATIC_SAMPLERS, Translation};
 use crate::sampler::SamplerLimits;
 use crate::translation;
 
+/// How often a warm writes the cache compiled so far.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The driver's limit on one part's data (~1.43 GiB, STATE.md vk24): a part near it is said aloud.
 const PART_LIMIT: u64 = 1_400 << 20;
 
@@ -60,6 +63,7 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
         }
     };
     let t0 = Instant::now();
+    let mut last_save = Instant::now();
     let (mut asked, mut untranslated, mut made, mut hits, mut cold, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut first_error: Option<String> = None;
     // Each pipeline is let go as soon as it is counted: the cache keeps its data, and 88k live
@@ -135,6 +139,12 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
                 take(r, &mut made, &mut hits, &mut cold, &mut failed, &mut first_error);
                 tell(made + failed + untranslated, false);
             }
+        }
+        // What is compiled so far is kept on disk now and then: a warm cut short (a run's time
+        // limit, xr74: 40 min lost at 96 %) starts the next time from there, not from nothing.
+        if last_save.elapsed() >= SAVE_EVERY {
+            pipes.save_cache(&g.dev)?;
+            last_save = Instant::now();
         }
         if !progress && n % 5000 == 0 {
             println!("xuma-warm: {n}/{} recorded: {made} made ({hits} from the cache, {cold} cold), {failed} failed, {untranslated} untranslated, {:.0} s", lines.len(), t0.elapsed().as_secs_f64());
