@@ -39,7 +39,7 @@ order, rebased on main 823f9da):
 | F11 | IGNORED: view entries waiting now | `renderer.rs` (`ignored`), `views.rs` | changes what three IGNORED names mean: drop if unwanted |
 | F12 | placed view of no memory = null view | | `placed.rs` (early return in `placed_view`, `null_views`) — main |
 | F13 | placed table: move an occupant | new `renderer/placed_table.rs` | `placed.rs` (`placed_table_put`, `entry_slots`, `table_moves`) — main |
-| F14 | alpha-only and no-alpha formats | `renderer/targets.rs` | `images.rs` (`format_mapping`, alpha-only format) — Fable 2 |
+| F14 | alpha-only and no-alpha formats | `renderer/targets.rs`, `gfx.rs` (target format), `renderer.rs`, `warm.rs` (decision at start) | `images.rs` (`format_mapping`, `alpha8_native`) — Fable 2 |
 | F15 | present keeps aspect ratio; planes counted | new `present_fit.rs`; `present.rs`, `renderer.rs`, `review.rs` | |
 | F16 | ResolveSubresource | `tape.rs`, `front.rs`, `renderer.rs` (`ImageRef::samples`) | |
 
@@ -115,6 +115,18 @@ counted (`images_refused_format`, 0 in xr54); depth 24 as D32F (exact).
 * **F8** SYNC events were dropped (a title thread would wait for good); now answered "nothing
   written back" and counted. Unknown and short events counted.
 * **F9–F16** as in the table and the commit messages.
+
+## The fixes against the core's design rules (render-core.md)
+
+vkback was read for its semantics only; none of its mechanisms (slot mirror, per-slot state,
+supersede rules, per-frame descriptor writes) was brought over.
+
+| Rule | How the fixes keep it |
+|---|---|
+| 1. No allocation per draw | Nothing added to a draw allocates: the topology check is a match, clears write fixed arrays in sixteens, vertex unbinding writes the list's own state. `tests/no_alloc.rs` passes with every fix. A list's target record versions go in the recording's reused vectors, one per *changed* record, not per call. |
+| 2. No repeated resolution | F1, F6, F12, F13 act when a placed record is first named (once per record), never per slot or draw; a held texture, an alias view and a null view are decided there and stay. Target views (F2) are still made once per (resource, description). The sampler sync (F10) still compares words and makes nothing for unchanged slots; an unresolved slot is read again only until it resolves. No mirror, no per-frame descriptor write was added. |
+| 3. No global lock on the workers' path | No lock added. The workers read `ListRec::target_at` (their own list) and the read-only catalog; `ListBuilder::at` is the worker's own. The alias and placed tables belong to the front thread. The alpha-only decision is a `OnceLock` read (no contention after start). |
+| 4. Synchronisation from real dependencies | No CPU hold added. The SYNC answer (F8) is given at the event's stream position and names a timeline value (0: none), the title's thread waiting on the GPU timeline as before. Clears in a pass of their own (F3) and the resolve (F16) are ordered by memory barriers at their place, as the existing clears and copies. The new GPU-write reports (F9) feed the derived registry (C8.7), which orders refills. |
 
 ## Still missing (not fixed here)
 
