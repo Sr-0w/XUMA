@@ -243,6 +243,9 @@ pub struct ListBuilder {
     /// Title memory the list's GPU work writes (copies): (address, length), told to the derived
     /// registry so the copies made from those bytes are filled again (C8.7).
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The list's image writes, for the alias census (renderer/coherence.rs): the resources it
+    /// binds as targets, the ones its barriers say were written, the destinations of its copies.
+    pub writes: crate::coherence::Writes,
     /// The list's position in its Execute and its RT calls so far (`Catalog::rt_record`).
     list_pos: u32,
     rt_ordinal: u32,
@@ -341,6 +344,7 @@ impl Default for ListBuilder {
             dgc: None,
             indirect_error: None,
             gpu_writes: Vec::new(),
+            writes: Default::default(),
             list_pos: 0,
             rt_ordinal: 0,
             at: 0,
@@ -378,6 +382,7 @@ impl ListBuilder {
         self.rt_ordinal = 0;
         self.at = 0;
         self.gpu_writes.clear();
+        self.writes.clear();
         self.compute.reset();
         self.graphics.reset();
         self.pipeline = initial_pipeline;
@@ -398,6 +403,7 @@ impl ListBuilder {
     pub fn resume(&mut self, tape: Tape) -> Tape {
         self.end_pass();
         self.gpu_writes.clear();
+        self.writes.clear();
         self.stamps.clear();
         self.stats = ListStats::default();
         self.indirect_error = None;
@@ -548,6 +554,7 @@ impl ListBuilder {
             Call::Barrier(b) => {
                 self.end_pass();
                 self.barrier(b);
+                self.writes.barriers(b);
                 if self.probe.is_some() {
                     const UNORDERED: u32 = 0x8;
                     let written: Vec<u64> = b.iter().filter_map(|b| match *b {
@@ -577,6 +584,7 @@ impl ListBuilder {
                     self.tape.barrier(&[m], &[]);
                     self.stats.barriers += 1;
                 }
+                self.writes.groups(groups);
                 if self.probe.is_some() {
                     // (The access bit of unordered access.)
                     const UNORDERED: u32 = 0x10;
@@ -992,6 +1000,9 @@ impl ListBuilder {
     /// A texture copy region: between images, from a buffer footprint into an image, or out of an
     /// image into a buffer footprint.
     fn copy_texture(&mut self, dst: Option<frame::d3d::TexLoc>, at: [u32; 3], src: Option<frame::d3d::TexLoc>, bx: Option<frame::d3d::Box3>, cat: &dyn Catalog) {
+        if let Some(d) = dst {
+            self.writes.copy(d.resource);
+        }
         use frame::d3d::TexLocKind as K;
         let (Some(d), Some(s)) = (dst, src) else {
             self.stats.unknown_buffer += 1;
@@ -1090,6 +1101,7 @@ impl ListBuilder {
     /// normalised and float formats, one sample for integer ones). A source with one sample is
     /// copied (the API's rule). A depth or stencil resolve is not a device resolve: counted.
     fn resolve(&mut self, dst: u64, dst_sub: u32, src: u64, src_sub: u32, cat: &dyn Catalog) {
+        self.writes.copy(dst);
         let (Some(di), Some(si)) = (cat.image(dst), cat.image(src)) else {
             self.stats.unknown_buffer += 1;
             return;
@@ -1118,6 +1130,7 @@ impl ListBuilder {
 
     /// A whole resource copied: buffer to buffer, or every subresource of an image.
     fn copy_resource(&mut self, dst: u64, src: u64, cat: &dyn Catalog) {
+        self.writes.copy(dst);
         if let (Some(d), Some(s)) = (cat.buffer(dst), cat.buffer(src)) {
             return self.copy(dst, 0, src, 0, d.size.min(s.size), cat);
         }
@@ -1241,7 +1254,7 @@ impl ListBuilder {
     /// The list's targets from their records (`depth`: the depth target's slot, if any).
     fn targets(&mut self, handles: &[u64], depth: Option<u64>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let at = self.at;
-        let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<TargetInfo> {
+        let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<(TargetInfo, u64)> {
             let Some(r) = list.and_then(|l| l.target_at(h, at)) else {
                 stats.target_no_record += 1;
                 return None;
@@ -1250,14 +1263,20 @@ impl ListBuilder {
             if t.is_none() {
                 stats.unknown_target += 1;
             }
-            t
+            t.map(|t| (t, r.resource))
         };
         let mut colors = [None; 8];
         let n = handles.len().min(8);
         for (k, &h) in handles.iter().take(n).enumerate() {
-            colors[k] = resolve(h, false, &mut self.stats);
+            colors[k] = resolve(h, false, &mut self.stats).map(|(t, r)| {
+                self.writes.target(r);
+                t
+            });
         }
-        let d = depth.and_then(|h| resolve(h, true, &mut self.stats));
+        let d = depth.and_then(|h| resolve(h, true, &mut self.stats)).map(|(t, r)| {
+            self.writes.target(r);
+            t
+        });
         if colors[..n] != self.gfx.colors[..self.gfx.color_count] || n != self.gfx.color_count || d != self.gfx.depth {
             self.end_pass();
             self.gfx.colors = colors;

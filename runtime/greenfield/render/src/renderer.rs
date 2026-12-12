@@ -28,6 +28,7 @@ use crate::front::{Catalog, PipelineEntry, TargetInfo};
 mod alias;
 mod back;
 mod census;
+mod coherence;
 mod diag;
 mod copies;
 mod held;
@@ -218,6 +219,7 @@ pub struct Renderer {
     placed: placed::Placed,
     /// Placed views over textures the GPU writes (renderer/alias.rs).
     aliases: alias::Aliases,
+    coherence: coherence::Coherence,
     /// Write-backs of GPU-written textures read through their title memory (renderer/back.rs).
     back: back::Back,
     /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
@@ -410,6 +412,7 @@ impl Renderer {
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
             aliases: alias::Aliases::default(),
+            coherence: coherence::Coherence::new(),
             back: back::Back::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
@@ -668,6 +671,7 @@ impl Renderer {
         self.t.res.gone(id);
         self.review.sampler_heap_gone(id);
         self.written_gone(id);
+        self.coherence_gone(id);
         if let Some(a) = self.span_of.remove(&id) {
             if self.texture_spans.get(&a).is_some_and(|v| v.1 == id) {
                 self.texture_spans.remove(&a);
@@ -1084,6 +1088,7 @@ impl Renderer {
             }
             // The renderer's own writes into title memory, at this Execute's position: the copies
             // made from those bytes are filled again before later work (C8.7).
+            self.coherence_list(&b.writes);
             if !b.gpu_writes.is_empty() {
                 umem::derived::wrote_all_at(&b.gpu_writes, self.position, umem::derived::Writer::Gpu);
                 self.counts.gpu_writes += b.gpu_writes.len() as u64;

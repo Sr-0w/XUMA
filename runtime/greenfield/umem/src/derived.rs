@@ -66,9 +66,12 @@ pub enum Kind {
     /// A page of a replica of title memory at its own address (ARCHITECTURE.md 13.2; vkback
     /// derived/replica.rs, its memory replica.rs).
     Replica,
+    /// A texture the renderer's GPU work writes (render target, depth, unordered access), by the
+    /// title memory it stands for: the image, not the page, holds what that work wrote.
+    GpuImage,
 }
 
-const KINDS: [Kind; 9] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput, Kind::CardCopy, Kind::Replica];
+const KINDS: [Kind; 10] = [Kind::InPlaceImage, Kind::TextureCopy, Kind::WriteBack, Kind::BufferView, Kind::ExactHome, Kind::RtStructure, Kind::RtInput, Kind::CardCopy, Kind::Replica, Kind::GpuImage];
 
 impl Kind {
     fn index(self) -> usize {
@@ -192,8 +195,8 @@ struct PageChange {
 /// Counters, since the start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    pub registered: [u64; 9],
-    pub invalidated: [u64; 9],
+    pub registered: [u64; 10],
+    pub invalidated: [u64; 10],
     pub transitions: u64,
     /// Registrations made while a change over their pages was pending.
     pub registered_behind: u64,
