@@ -86,6 +86,23 @@ lands.
   reads and writes that page. No permanent copy holds the page's content.
 * **Owner**: `umem` (`maps`, `Lookup`). Consumers: xmem (title calls), vkback (views, images), RT.
 * **Check**: umem unit tests; run-time stray-write detector.
+* **Declared Vulkan deviation (lead, 2026-12-12; [umem-conformance-study.md](umem-conformance-study.md)),
+  provisional.**
+  * *What.* Title memory that the CPU and the GPU both see is a Windows section, imported with
+    VK_EXT_external_memory_host and bound sparse into the title windows. This breaks
+    VUID-VkSparseMemoryBind-memory-02731: AMD's Windows driver reports no external handle type
+    compatible with sparse buffers, though it implements the bind.
+  * *Scope.* Only CPU/GPU-shared title memory, only on AMD's Windows driver. Memory Vulkan
+    allocates (GPU-only title memory, once its contract is proven) is bound conformantly. On RADV
+    the same design is conformant.
+  * *Check.*
+    * Start-up probe (umem `os_win.rs` `probe_host_sparse`): a section page bound sparse shows the
+      same bytes CPU (through an alias view) -> GPU and GPU -> CPU, and a remap of the sparse page
+      shows the new page. A failure is a rule-32 error and refuses the start.
+    * The validation layer's 02731 messages are not filtered: they stay counted and listed in every
+      validation report.
+  * *Way out.* AMD reporting HOST_ALLOCATION_EXT as compatible with sparse buffers, or
+    VK_EXT_map_memory_placed on Windows (report draft outside the repository; the lead decides).
 * **Gaps**: identity also kept by xmem `PHYSICAL`/`PAGES`/`SHOWN`, gpu-vk range tables, a Windows
   section per allocation (D/G); texture arena copies, depth twins, re-tiling copies (C).
 * **Driver facts (E3 S1, `vk-linprobe`, RX 7800 XT, 2026-12-07; output
@@ -106,11 +123,20 @@ lands.
   bound over its own pages (E3 S5); a copy of one is a C1 gap, not a constraint.
 
 ## C2. Addressing
-* **Contract**: GPU address of title address `a` = `bias + a` (sparse title window, 2^37 bytes),
-  stable for the process; a shader reaches title memory only through it (one root constant).
-  CPU address = `a`. Buffers and root views are BDA into the window.
+* **Contract**: GPU address of title address `a` = `bias + a`, stable for the process; a shader
+  reaches title memory only through it (one root constant). CPU address = `a`. Buffers and root
+  views are BDA into the window.
+  * The title window (2^37 bytes) is 64 sparse windows of 2 GiB (maxBufferSize), back to back by
+    capture-replay: one flat device range. Window `a >> 31` holds `a` at offset `a & (2^31 - 1)`.
+  * A buffer range over a window border (vertex, index, indirect, copy, views) is answered by
+    `locate_span` in a seam. A seam is a sparse buffer of a window's size centred on the border,
+    bound to the same pages as the windows (umem `seams.rs`): a second GPU view, never a copy.
+  * A range longer than a seam reaches is answered in its window with `remaining` cut at the border.
+    A caller that needs the whole range in one buffer checks `remaining`.
 * **Owner**: `umem` (`BIAS_REQUEST`, `title_window`), `TITLE_ADDRESS_BITS` (vkshader `shader.rs`).
-* **Check**: `flatviews.rs` test (constants), run-time bias check (logged).
+* **Check**: `flatviews.rs` test (constants), run-time bias check (logged); umem `seams` unit tests
+  and GPU test `seams.rs` (a range over a border read and written through its seam, remap after the
+  seam was made); start-up refusal when maxBufferSize is below a window.
 * **Gaps**: probe default `--title-base` used where the flag is not passed (`tools.rs:841`,
   `vk-xlcost.rs:97`); the run-time bias mismatch is only logged (should refuse).
 

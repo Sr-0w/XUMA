@@ -1,0 +1,277 @@
+//! Seams: GPU ranges over a window border (docs/xuma/umem-conformance-study.md, "B in detail").
+//!
+//! Title memory is reached on the GPU through windows of `WIN_SIZE` bytes (2 GiB: maxBufferSize on
+//! the target driver, VUID-VkBufferCreateInfo-size-06409), back to back at `bias + a`. A load by
+//! address needs nothing more: the device range is flat. A buffer range handed to a command
+//! (vertex, index, indirect, copy, texel and storage views) must lie in one buffer. A range over a
+//! border is given a seam instead: one sparse buffer of a window's size, centred on border k
+//! (`[k*S - S/2, k*S + S/2)`), bound to the SAME pages as the windows. It is a second GPU view of
+//! the pages, never a copy (C1).
+//!
+//! A seam is made the first time a range crosses its border (`Memory::seam`). It then gets every
+//! bind of its range (`mirror`, from `queue_bind`, the single path of window binds). At its
+//! creation it gets what the windows hold, from the window binding book (`Book`): what each title
+//! range is bound to, as queued, which is what the windows show once the flushes ran.
+//!
+//! Seams take fixed addresses by capture-replay from their own region below the windows, in the
+//! order they are made, so a seam made late never takes an address a window will ask for.
+
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Half a seam: a range over a border fits a seam when it reaches at most this far on each side.
+pub(crate) const HALF: u64 = WIN_SIZE / 2;
+
+/// Where seams' capture-replay addresses start (below `BIAS_REQUEST`, above what the driver gives
+/// buffers without a chosen address), and how many fit before the windows.
+const SEAM_REGION: u64 = 0x1000_0000_0000;
+const SEAM_CAP: u64 = (BIAS_REQUEST - SEAM_REGION) / WIN_SIZE;
+
+/// Seam index of title address `a` (the border it is nearest to).
+#[inline]
+pub(crate) fn seam_of(a: u64) -> u64 {
+    (a + HALF) >> WIN_SHIFT
+}
+
+/// First title address of seam `k`.
+#[inline]
+pub(crate) fn seam_base(k: u64) -> u64 {
+    (k << WIN_SHIFT) - HALF
+}
+
+/// The seam that holds `[a, a + len)` when the range crosses a window border and fits one; None if
+/// it does not cross. `Err(k)`: it crosses border k but is longer than a seam reaches.
+pub(crate) fn crossing(a: u64, len: u64) -> Option<std::result::Result<u64, u64>> {
+    let end = a.checked_add(len)?;
+    let next = ((a >> WIN_SHIFT) + 1) << WIN_SHIFT;
+    if len == 0 || end <= next {
+        return None;
+    }
+    let k = next >> WIN_SHIFT;
+    Some(if a >= seam_base(k) && end <= seam_base(k) + WIN_SIZE { Ok(k) } else { Err(k) })
+}
+
+/// The window binding book: what each title range is bound to (memory, offset in it), as queued.
+/// Unbound ranges are absent. Disjoint entries keyed by start.
+#[derive(Default)]
+pub(crate) struct Book {
+    map: BTreeMap<u64, (u64, vk::DeviceMemory, u64)>,
+}
+
+impl Book {
+    /// `[s, e)` is now bound to `memory` at `moff` (null: unbound).
+    pub(crate) fn set(&mut self, s: u64, e: u64, memory: vk::DeviceMemory, moff: u64) {
+        if s >= e {
+            return;
+        }
+        // An entry starting before s that reaches into [s, e): keep its head, and its tail past e.
+        if let Some((&a, &(b, m, o))) = self.map.range(..s).next_back() {
+            if b > s {
+                self.map.insert(a, (s, m, o));
+                if b > e {
+                    self.map.insert(e, (b, m, o + (e - a)));
+                }
+            }
+        }
+        // Entries starting in [s, e): gone, except a tail past e.
+        let inside: Vec<u64> = self.map.range(s..e).map(|(&a, _)| a).collect();
+        for a in inside {
+            let (b, m, o) = self.map.remove(&a).unwrap();
+            if b > e {
+                self.map.insert(e, (b, m, o + (e - a)));
+            }
+        }
+        if memory != vk::DeviceMemory::null() {
+            self.map.insert(s, (e, memory, moff));
+        }
+    }
+
+    /// The bound pieces within `[lo, hi)`: (start, end, memory, offset of start).
+    pub(crate) fn within(&self, lo: u64, hi: u64) -> Vec<(u64, u64, vk::DeviceMemory, u64)> {
+        let mut out = Vec::new();
+        let first = self.map.range(..lo).next_back().filter(|(_, &(b, _, _))| b > lo).map(|(&a, _)| a);
+        let iter = first.into_iter().chain(self.map.range(lo..hi).map(|(&a, _)| a));
+        for a in iter {
+            let (b, m, o) = self.map[&a];
+            let (s, e) = (a.max(lo), b.min(hi));
+            if s < e {
+                out.push((s, e, m, o + (s - a)));
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn entries(&self) -> Vec<(u64, u64, u64)> {
+        self.map.iter().map(|(&a, &(b, _, o))| (a, b, o)).collect()
+    }
+}
+
+/// The seams made so far, published for the lock-free lookup: entry k holds seam k's buffer (raw;
+/// 0: not made). Title and host addresses lie below 2^47, so 2^(47 - WIN_SHIFT) entries.
+pub(crate) struct Published(Box<[AtomicU64]>);
+
+impl Published {
+    pub(crate) fn new() -> Published {
+        Published((0..1u64 << (47 - WIN_SHIFT)).map(|_| AtomicU64::new(0)).collect())
+    }
+    #[inline]
+    pub(crate) fn get(&self, k: u64) -> Option<vk::Buffer> {
+        let raw = self.0.get(k as usize)?.load(Ordering::Acquire);
+        (raw != 0).then(|| <vk::Buffer as vk::Handle>::from_raw(raw))
+    }
+    fn set(&self, k: u64, b: vk::Buffer) {
+        self.0[k as usize].store(vk::Handle::as_raw(b), Ordering::Release);
+    }
+}
+
+impl Memory {
+    /// Seam `k`, made (and given what the windows hold over its range) if it is not yet.
+    pub(crate) fn seam(&self, st: &mut State, k: u64) -> Result<vk::Buffer> {
+        if let Some(&b) = st.seams.get(&k) {
+            return Ok(b);
+        }
+        if k == 0 || k as usize >= self.seam_pub.0.len() {
+            return Err(Error::Invalid("no seam for this border"));
+        }
+        let n = st.seams.len() as u64;
+        if n >= SEAM_CAP {
+            return Err(Error::Setup(format!("the seam region is full ({SEAM_CAP} seams)")));
+        }
+        let want = SEAM_REGION + n * WIN_SIZE;
+        let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
+        let buffer = unsafe {
+            self.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(WIN_SIZE)
+                    .flags(
+                        vk::BufferCreateFlags::SPARSE_BINDING
+                            | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                            | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+                            | if self.sparse_aliased() { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() },
+                    )
+                    .usage(TITLE_BUFFER_USAGE)
+                    .push_next(&mut cap),
+                None,
+            )
+        }
+        .map_err(|e| {
+            crate::loud::fail("a seam buffer could not be made", || format!("umem: seam {k} at {want:#x}: {e:?}"));
+            Error::from(e)
+        })?;
+        // What is queued goes into its own flush first: the seam's replay binds are then the only
+        // ones of their title ranges in the batch they join (a range bound twice in one batch is
+        // undefined), and every later bind of the range is mirrored after them.
+        self.flush_binds(st);
+        let base = seam_base(k);
+        for (s, e, m, o) in st.book.within(base, base + WIN_SIZE) {
+            st.pending.push((buffer, vk::SparseMemoryBind { resource_offset: s - base, size: e - s, memory: m, memory_offset: o, flags: vk::SparseMemoryBindFlags::empty() }));
+            st.pending_ranges.insert(s, e);
+        }
+        st.seams.insert(k, buffer);
+        st.stats.seams_made += 1;
+        self.seam_pub.set(k, buffer);
+        self.order().mark_dirty();
+        crate::bindlog::line(format_args!("seam {k} made at {want:#x} over {base:#x}..{:#x}", base + WIN_SIZE));
+        Ok(buffer)
+    }
+
+    /// The window bind `[s, e)` -> (`memory`, `moff`) also goes to every made seam over it.
+    pub(crate) fn mirror(&self, st: &mut State, s: u64, e: u64, memory: vk::DeviceMemory, moff: u64) {
+        if st.seams.is_empty() {
+            return;
+        }
+        let mut at = s;
+        while at < e {
+            let k = seam_of(at);
+            let hi = e.min(seam_base(k) + WIN_SIZE);
+            if let Some(&b) = st.seams.get(&k) {
+                st.pending.push((b, vk::SparseMemoryBind {
+                    resource_offset: at - seam_base(k),
+                    size: hi - at,
+                    memory,
+                    memory_offset: if memory == vk::DeviceMemory::null() { 0 } else { moff + (at - s) },
+                    flags: vk::SparseMemoryBindFlags::empty(),
+                }));
+            }
+            at = hi;
+        }
+    }
+
+    /// Pending seam binds overlapping `[s, e)` trimmed (as the windows' are in `clip_pending_overlap`).
+    pub(crate) fn clip_seams(st: &mut State, s: u64, e: u64) {
+        if st.seams.is_empty() {
+            return;
+        }
+        let mut at = s;
+        while at < e {
+            let k = seam_of(at);
+            let hi = e.min(seam_base(k) + WIN_SIZE);
+            if let Some(&b) = st.seams.get(&k) {
+                binds::clip_window_binds(&mut st.pending, b, at - seam_base(k), hi - seam_base(k));
+            }
+            at = hi;
+        }
+    }
+
+    /// The seam buffer for `[a, a + len)` over a border (made on first use; lock-free once made).
+    pub(crate) fn seam_for(&self, a: u64, len: u64) -> Option<std::result::Result<(vk::Buffer, u64), u64>> {
+        let k = match crossing(a, len)? {
+            Ok(k) => k,
+            Err(k) => return Some(Err(k)),
+        };
+        let b = match self.seam_pub.get(k) {
+            Some(b) => b,
+            None => {
+                let mut st = crate::lockwait::lock(&self.state).unwrap();
+                self.seam(&mut st, k).ok()?
+            }
+        };
+        Some(Ok((b, a - seam_base(k))))
+    }
+
+    /// Seams made so far.
+    pub fn seams_made(&self) -> usize {
+        self.lock_state().seams.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(x: u64) -> vk::DeviceMemory {
+        <vk::DeviceMemory as vk::Handle>::from_raw(x)
+    }
+
+    #[test]
+    fn crossing_names_the_border_and_whether_a_seam_holds_the_range() {
+        let s = WIN_SIZE;
+        assert_eq!(crossing(0, s), None, "a whole window does not cross");
+        assert_eq!(crossing(s - 4, 4), None, "ending at the border does not cross");
+        assert_eq!(crossing(s - 4, 8), Some(Ok(1)));
+        assert_eq!(crossing(5 * s - HALF, WIN_SIZE), Some(Ok(5)), "a seam's own range");
+        assert_eq!(crossing(5 * s - HALF - 1, 2), None, "inside window 4");
+        assert_eq!(crossing(5 * s - HALF - 1, HALF + 2), Some(Err(5)), "starts before the seam");
+        assert_eq!(crossing(5 * s - 8, HALF + 8), Some(Ok(5)), "ends at the seam's end");
+        assert_eq!(crossing(5 * s - 8, HALF + 9), Some(Err(5)), "ends past the seam");
+        assert_eq!(seam_of(5 * s - HALF), 5);
+        assert_eq!(seam_of(5 * s - HALF - 1), 4);
+    }
+
+    #[test]
+    fn the_book_keeps_disjoint_ranges_with_their_offsets() {
+        let mut b = Book::default();
+        b.set(0x10000, 0x50000, m(1), 0x1000_0000);
+        b.set(0x20000, 0x30000, m(2), 0);
+        assert_eq!(b.entries(), vec![(0x10000, 0x20000, 0x1000_0000), (0x20000, 0x30000, 0), (0x30000, 0x50000, 0x1002_0000)]);
+        b.set(0x18000, 0x38000, vk::DeviceMemory::null(), 0);
+        assert_eq!(b.entries(), vec![(0x10000, 0x18000, 0x1000_0000), (0x38000, 0x50000, 0x1002_8000)]);
+        let w = b.within(0x14000, 0x40000);
+        assert_eq!(w.len(), 2);
+        assert_eq!((w[0].0, w[0].1, w[0].3), (0x14000, 0x18000, 0x1000_4000));
+        assert_eq!((w[1].0, w[1].1, w[1].3), (0x38000, 0x40000, 0x1002_8000));
+        b.set(0, 0x100000, vk::DeviceMemory::null(), 0);
+        assert!(b.entries().is_empty());
+    }
+}

@@ -601,6 +601,9 @@ impl Memory {
             st.pending_needs_reader_wait = true;
         }
         st.pending_ranges.insert(s, e);
+        // The window binding book and the seams over the range follow every window bind (seams.rs).
+        st.book.set(s, e, memory, moff);
+        self.mirror(st, s, e, memory, moff);
         while s < e {
             let idx = s >> WIN_SHIFT;
             let hi = e.min((idx + 1) << WIN_SHIFT);
@@ -629,6 +632,7 @@ impl Memory {
             }
             idx += 1;
         }
+        Memory::clip_seams(st, s, e);
     }
 
     /// Prepares a flush of the queued binds (`prepare`); `send` hands it to the sparse queue.
@@ -918,7 +922,7 @@ fn clip_pending_ranges(pending_ranges: &mut std::collections::BTreeMap<u64, u64>
 
 /// Trims or splits queued binds of `buf` that overlap `[lo, hi)`, adjusting `memory_offset` for
 /// right-hand remnants on non-null bindings.
-fn clip_window_binds(pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>, buf: vk::Buffer, lo: u64, hi: u64) {
+pub(crate) fn clip_window_binds(pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>, buf: vk::Buffer, lo: u64, hi: u64) {
     let null = vk::DeviceMemory::null();
     let mut out = Vec::with_capacity(pending.len());
     for (b, bind) in pending.drain(..) {

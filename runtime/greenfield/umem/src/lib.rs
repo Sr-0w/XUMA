@@ -57,6 +57,7 @@ pub mod cardcopy;
 pub mod replica;
 mod mapping;
 mod publish;
+mod seams;
 pub use publish::observe_publications;
 pub mod loud;
 pub mod osfault;
@@ -292,6 +293,8 @@ pub struct Stats {
     /// Lock-free lookups that answered "not mapped" for a mapping caught in a change
     /// (`Lookup::busy_answers`, audit U3).
     pub lookup_busy: u64,
+    /// Seams made (`seams.rs`): window borders a GPU range crossed.
+    pub seams_made: u64,
 }
 
 /// A chunk's Vulkan objects before they are booked (`Memory::make_chunk`, `Memory::enter_chunk`).
@@ -392,12 +395,13 @@ pub(crate) unsafe fn content_hash(p: *const u8, len: usize) -> u64 {
 #[derive(Clone, Copy)]
 struct Window { buffer: vk::Buffer, da: u64 }
 
-/// One window is the title window ([`TITLE_ADDRESS_BITS`]); the HLE's pool window (`host_range`) is another.
-/// AMD's Windows driver makes a capture-replay sparse buffer of at most 16 GiB (32 GiB:
-/// VK_ERROR_UNKNOWN; vk-poc 2026-12-04), so the title space is 8 back-to-back windows there, one
-/// flat device range (`title_window` makes them all).
-pub(crate) const WIN_SHIFT: u32 = 34;
-const WIN_SIZE: u64 = 1 << WIN_SHIFT;
+/// The title space is back-to-back windows of `WIN_SIZE` bytes at `bias + k * WIN_SIZE`, one flat
+/// device range (`title_window` makes them all); the HLE's pool window (`host_range`) is in further
+/// ones. A window is no larger than maxBufferSize (2 GiB on the target driver;
+/// VUID-VkBufferCreateInfo-size-06409; checked at start, `create.rs`). A GPU range over a border
+/// gets a seam (`seams.rs`). docs/xuma/umem-conformance-study.md.
+pub(crate) const WIN_SHIFT: u32 = 31;
+pub(crate) const WIN_SIZE: u64 = 1 << WIN_SHIFT;
 
 struct State {
     next_block: u64,
@@ -407,6 +411,9 @@ struct State {
     chunks: HashMap<u32, Chunk>,
     pools: HashMap<u64, PoolState>,
     windows: HashMap<u64, Window>,
+    /// The seams made so far (border -> buffer; `seams.rs`), and what the windows are bound to.
+    seams: HashMap<u64, vk::Buffer>,
+    book: seams::Book,
     pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
     /// Opaque binds of images over title pages (`bind_image_pages`), flushed with `pending`.
     pub(crate) image_pending: Vec<(vk::Image, vk::SparseMemoryBind)>,
@@ -473,7 +480,7 @@ impl State {
 
     pub(crate) fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), image_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(), seams: HashMap::new(), book: seams::Book::default(), pending: Vec::new(), image_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
@@ -523,6 +530,8 @@ pub struct Memory {
     used: [std::sync::atomic::AtomicU64; 3],
     /// Monotonic lock-free cache of registered `host_range` `(start, end)` intervals.
     host_cache: HostCache,
+    /// The seams, for the lock-free lookup (`seams.rs`).
+    seam_pub: seams::Published,
 }
 
 /// Fixed 16-slot monotonic atomic `(start, end)` cache for `Memory::host_range`.
@@ -1256,16 +1265,34 @@ impl Memory {
     /// `locate`, with `remaining` reaching as far as `span_of` when `len` goes past the first mapping:
     /// one lookup for both.
     #[inline]
+    ///
+    /// A range over a window border that a seam holds (at most `WIN_SIZE / 2` on each side) is answered
+    /// in its seam (`seams.rs`: a buffer over the same pages, made on first use), its `device_address`
+    /// still the flat `bias + cpu`, `remaining` reaching to the seam's end. A longer one is answered in
+    /// the window, `remaining` cut at the window's end.
     pub fn locate_span(&self, cpu: usize, len: u64) -> Option<GpuLocation> {
         let d = self.lookup.get(cpu as u64)?;
         let delta = cpu as u64 - d.start;
         let offset = d.buffer_offset + delta;
+        let device_address = d.device_base + offset;
+        match self.seam_for(cpu as u64, len) {
+            Some(Ok((buffer, soff))) => {
+                let limit = seams::seam_base(seams::seam_of(cpu as u64)) + WIN_SIZE;
+                let remaining = (d.len - delta).max(self.committed_from(cpu, len, limit));
+                return Some(GpuLocation { buffer, offset: soff, device_address, remaining });
+            }
+            // Longer than a seam reaches: the window, `remaining` cut at its end as before (a caller
+            // that walks a range takes `remaining` and asks again past it; one that needs all of
+            // `len` in one buffer must check `remaining`).
+            Some(Err(_)) | None => {}
+        }
         let mut remaining = d.len - delta;
         if len > remaining {
             let run = d.run - delta;
-            remaining = remaining.max(if len > run { self.committed_from(cpu, len) } else { run });
+            let window_end = ((cpu as u64 >> WIN_SHIFT) + 1) << WIN_SHIFT;
+            remaining = remaining.max(if len > run { self.committed_from(cpu, len, window_end) } else { run });
         }
-        Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset, device_address: d.device_base + offset, remaining })
+        Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset, device_address, remaining })
     }
 
     /// Sparse-window mode, for a view longer than its run: the committed bytes from `cpu` on, looked at up to `len`, in
@@ -1278,9 +1305,10 @@ impl Memory {
     /// under the state lock before: 5.4 % of the renderer thread in the world (perf5 f1, whole-buffer views over
     /// pools), and the lock is the one title threads map under. A record read while its mapping is replaced reads as
     /// a hole, as `locate` and `span_of` do.
-    fn committed_from(&self, cpu: usize, len: u64) -> u64 {
+    /// `limit`: the end of the buffer the answer is in (the window's, or the seam's).
+    fn committed_from(&self, cpu: usize, len: u64, limit: u64) -> u64 {
         let cpu = cpu as u64;
-        let win = WIN_SIZE - (cpu & (WIN_SIZE - 1));
+        let win = limit - cpu;
         let want = len.min(win);
         let Some(d) = self.lookup.get(cpu) else { return 0 };
         let mut end = d.start + d.run;
@@ -1410,6 +1438,7 @@ impl Drop for Memory {
             self.card_teardown(&mut st);
             self.replica_teardown(&mut st);
             for (_, w) in st.windows.drain() { self.device.destroy_buffer(w.buffer, None); }
+            for (_, b) in st.seams.drain() { self.device.destroy_buffer(b, None); }
             self.order.destroy(&self.device);
             drop(st);
             budget::unregister_device(self.device.handle());
