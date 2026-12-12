@@ -268,6 +268,30 @@ fn marker_tag(qidx: usize) -> u32 {
     (qidx as u32 + 1) << 16
 }
 
+/// The dwords a `global_load_dword*` reads.
+fn load_words(op: &str) -> Option<u32> {
+    Some(match op {
+        "global_load_dword" => 1,
+        "global_load_dwordx2" => 2,
+        "global_load_dwordx3" => 3,
+        "global_load_dwordx4" => 4,
+        _ => return None,
+    })
+}
+
+/// The compression parameters of an instance whose structure is neither scaled, translated nor
+/// rotated: the unscaled exponents, no flag bits (the console's `XDXR_UNSCALED_PACKED_EXPONENTS`).
+pub(super) const UNTRANSFORMED_INSTANCE: u32 = 0x007F_7F7F;
+
+/// The world-to-object matrix element (row, column) of each word of the instance node's three
+/// uint4 at offsets 64, 80, 96: the console's instance layout keeps the translation first (its
+/// traversal header's `XdxrMatrix_UnpackInstanceWorldToObject`).
+pub(super) const WORLD_TO_OBJ_PACKED: [[(u8, u8); 4]; 3] = [
+    [(0, 3), (1, 3), (2, 3), (0, 0)],
+    [(0, 1), (0, 2), (1, 0), (1, 1)],
+    [(1, 2), (2, 0), (2, 1), (2, 2)],
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttrKind {
     InstanceId,
@@ -276,6 +300,20 @@ pub(super) enum AttrKind {
     GeometryIndexShl8,
     PrimitiveIndex,
     ObjToWorldRow(u8),
+    /// `count` words from word `first` of the instance node's object-to-world transform (node
+    /// bytes 0-47, three rows of four), read in any width.
+    ObjToWorldWords(u8, u8),
+    /// `count` words from word `first` of the instance node's world-to-object transform (node
+    /// bytes 64-111), in the console's packed order ([`WORLD_TO_OBJ_PACKED`]).
+    WorldToObjPacked(u8, u8),
+    /// The instance node's compression parameters (offset 120), given as "not transformed": the
+    /// host's world-to-object matrix is already in object space, so none of the console's
+    /// corrections (scale, translation to the bounds' centre, rotation) applies.
+    UntransformedInstance,
+    /// `n` words of a bottom level's scene bounds (header bytes 16-39), which the console's code
+    /// reads only for a translated instance: proven never to run once the instance's compression
+    /// parameters are [`UNTRANSFORMED_INSTANCE`] (`finalize_candidate`); zeros.
+    UnreadBounds(u8),
     /// The committed (or candidate) triangle's vertex 0, 1 or 2 in the structure's index order,
     /// object space (position fetch; the role proven by `rq_vertices::vertex_roles`).
     TriVertex(u8),
@@ -2172,6 +2210,34 @@ fn finalize_candidate(
         }
     }
 
+    // 15b. A bottom level's scene bounds, read by the console's code only for a translated
+    //      instance: never run once the instance's compression parameters are given as
+    //      "not transformed" (the world-to-object matrix is the host's, in object space).
+    let bounds: Vec<Site> = attr_loads.iter().filter(|(_, al)| matches!(al.kind, AttrKind::UnreadBounds(_))).map(|&(s, _)| s).collect();
+    if !bounds.is_empty() {
+        let params: Vec<Value> = attr_loads
+            .iter()
+            .filter(|(_, al)| matches!(al.kind, AttrKind::UntransformedInstance))
+            .filter_map(|&(site, _)| primary_write(ir.inst(site)))
+            .collect();
+        let skip: HashSet<usize> = cand.loop_blocks.iter().chain(other_skipped).copied().collect();
+        // Not strict: the console's code computes its correction from these words (a scale of
+        // exactly 1 for the unscaled exponents, no translation, no rotation), which the lift
+        // gives as they are; only the bounds loads must not run.
+        let proven = super::rq_vertices::decided_by(p, ir, st, &params, UNTRANSFORMED_INSTANCE, &skip, "the instance's compression parameters", false)
+            .map_err(|e| format!("the instance's compression parameters: {e}"))
+            .and_then(|decided| match bounds.iter().find(|&&s| !super::rq_vertices::never_runs(st, s, &decided)) {
+                Some(s) => Err(format!("a scene-bounds load at B{}:{} runs for an untransformed instance", s.0, s.1)),
+                None => Ok(()),
+            });
+        if let Err(why) = proven {
+            if !pragmatic {
+                return Err(why);
+            }
+            heuristic.push(why);
+        }
+    }
+
     // 14. The loads the lift drops (a bottom level's base through a node pointer it gives as
     //     another value): nothing observable depends on what they would have read.
     for &site in &dead_sites_raw {
@@ -3403,10 +3469,13 @@ fn find_triangle_hit_info(
                     // `K > t` against a literal: the running TMax is a loop join, never a
                     // constant, so the literal is the query's TMin.
                     tmin = Some(TMin::Const(k));
-                } else if let Some(tv) = s0
-                    && is_tmax_val(tv)
-                {
-                    tmax_in_tri = Some(tv);
+                } else if let Some(tv) = s0 {
+                    if is_tmax_val(tv) {
+                        tmax_in_tri = Some(tv);
+                    } else if !ir.def_block.get(&tv).is_some_and(|b| loop_blocks.contains(b)) {
+                        // `tmin > t` with TMin a value from before the loop (a root constant).
+                        tmin = Some(TMin::Value(tv));
+                    }
                 }
             }
             // `0 <= t` (hit if non-negative) -> tmin = 0.0
@@ -6002,6 +6071,17 @@ fn find_attr_loads(
                     attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::ObjToWorldRow(2) }));
                     handled_loads.insert(site);
                 }
+                ("global_load_dword", 120) => {
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::UntransformedInstance }));
+                    handled_loads.insert(site);
+                }
+                // Any other width or place inside the two transforms: word by word.
+                (op, off) if load_words(op).is_some_and(|n| off % 4 == 0 && ((off < 48 && off / 4 + n <= 12) || (64..112).contains(&off) && (off - 64) / 4 + n <= 12)) => {
+                    let n = load_words(op).unwrap_or(1) as u8;
+                    let kind = if off < 48 { AttrKind::ObjToWorldWords((off / 4) as u8, n) } else { AttrKind::WorldToObjPacked(((off - 64) / 4) as u8, n) };
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind }));
+                    handled_loads.insert(site);
+                }
                 (op, off) => {
                     return Err(format!("unsupported instance node load {op} at offset {off}"));
                 }
@@ -6057,6 +6137,10 @@ fn find_attr_loads(
                         tid_vals.push(w);
                     }
                     dead_sites.push(site);
+                    handled_loads.insert(site);
+                }
+                (op, TriNodeOff::BlasHeader(off)) if (16..40).contains(&off) && load_words(op).is_some_and(|n| off + 4 * n <= 40) => {
+                    attr_loads.push((site, AttrLoad { source: AttrSource::Single(0), candidate, kind: AttrKind::UnreadBounds(load_words(op).unwrap_or(1) as u8) }));
                     handled_loads.insert(site);
                 }
                 ("global_load_dword", TriNodeOff::BlasHeader(60)) if !candidate => {
@@ -8247,6 +8331,8 @@ impl<'a> Lower<'a> {
                 vec![w[k], w[k + 1], w[k + 2]]
             }
             AttrKind::UnquantisedHeader => vec![self.s.m.i32(super::rq_vertices::UNQUANTISED_HEADER)],
+            AttrKind::UntransformedInstance => vec![self.s.m.i32(super::rayquery::UNTRANSFORMED_INSTANCE)],
+            AttrKind::UnreadBounds(n) => vec![self.s.m.i32(0); usize::from(n)],
             AttrKind::ObjToWorldRow(row) => {
                 let op = if candidate {
                     rq_op::CANDIDATE_OBJ_TO_WORLD_3X4
@@ -8255,6 +8341,22 @@ impl<'a> Lower<'a> {
                 };
                 (0..4u8)
                     .map(|col| {
+                        let f = self.s.ray_query_state_matrix_f32(c, rq, op, row, col);
+                        self.as_int(f)
+                    })
+                    .collect()
+            }
+            AttrKind::ObjToWorldWords(first, n) | AttrKind::WorldToObjPacked(first, n) => {
+                let packed = matches!(kind, AttrKind::WorldToObjPacked(..));
+                let op = match (packed, candidate) {
+                    (false, true) => rq_op::CANDIDATE_OBJ_TO_WORLD_3X4,
+                    (false, false) => rq_op::COMMITTED_OBJ_TO_WORLD_3X4,
+                    (true, true) => rq_op::CANDIDATE_WORLD_TO_OBJ_3X4,
+                    (true, false) => rq_op::COMMITTED_WORLD_TO_OBJ_3X4,
+                };
+                (first..first + n)
+                    .map(|w| {
+                        let (row, col) = if packed { super::rayquery::WORLD_TO_OBJ_PACKED[usize::from(w / 4)][usize::from(w % 4)] } else { (w / 4, w % 4) };
                         let f = self.s.ray_query_state_matrix_f32(c, rq, op, row, col);
                         self.as_int(f)
                     })
@@ -8308,6 +8410,8 @@ impl<'a> Lower<'a> {
                 };
                 let word_count = match al.kind {
                     AttrKind::ObjToWorldRow(_) => 4,
+                    AttrKind::UnreadBounds(n) => usize::from(n),
+                    AttrKind::ObjToWorldWords(_, n) | AttrKind::WorldToObjPacked(_, n) => usize::from(n),
                     AttrKind::TriVertex(_) => 3,
                     _ => 1,
                 };

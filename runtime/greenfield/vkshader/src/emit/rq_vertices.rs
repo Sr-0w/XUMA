@@ -148,7 +148,26 @@ pub(super) const UNQUANTISED_HEADER: u32 = 0x00FF_FFFF;
 /// reads them, or what is computed from them, is either a compare decided by that word, or
 /// lies where such a compare's other outcome is required (`Bools::forced`).
 pub(super) fn header_unread(p: &Program, ir: &IrIndex<'_>, st: &Structured, h: &[Value], skip: &HashSet<usize>) -> Result<(), String> {
-    let env: HashMap<Value, u32> = h.iter().map(|&v| (v, UNQUANTISED_HEADER)).collect();
+    decided_by(p, ir, st, h, UNQUANTISED_HEADER, skip, "the quantisation header", true).map(|_| ())
+}
+
+/// Whether the instruction at `site` runs only where one of the compares `decided` (value, its
+/// outcome) came out the other way: it never runs.
+pub(super) fn never_runs(st: &Structured, (bb, i): (usize, usize), decided: &[(Value, bool)]) -> bool {
+    let mut when = vec![(st.reach[bb], true)];
+    if let Some(g) = st.guards[bb][i] {
+        when.push((g, true));
+    }
+    decided.iter().any(|&(w, out)| st.bools.forced(&when, Atom::Lane(w)) == Some(!out) || st.bools.forced(&when, Atom::Uniform(w)) == Some(!out))
+}
+
+/// [`header_unread`] for any words `h` the lift gives as `word`: every instruction outside the
+/// replaced walks that reads them, or what is computed from them, is a compare `word` decides or
+/// lies where such a compare's other outcome is required. The compares decided, with their
+/// outcomes. `strict` false: other readers are allowed (the word is the one the program is
+/// meant to compute with), only the compares are collected.
+pub(super) fn decided_by(p: &Program, ir: &IrIndex<'_>, st: &Structured, h: &[Value], word: u32, skip: &HashSet<usize>, what: &str, strict: bool) -> Result<Vec<(Value, bool)>, String> {
+    let env: HashMap<Value, u32> = h.iter().map(|&v| (v, word)).collect();
     // The compares decided: their result values and outcomes.
     let mut decided: Vec<(Value, bool)> = Vec::new();
     let mut dep: HashSet<Value> = h.iter().copied().collect();
@@ -164,7 +183,10 @@ pub(super) fn header_unread(p: &Program, ir: &IrIndex<'_>, st: &Structured, h: &
                 }
                 if let Some(out) = compare_decided(ir, inst, &env) {
                     for &(r, w) in &inst.writes {
-                        if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && !decided.iter().any(|d| d.0 == w) {
+                        // A compare written into EXEC (`v_cmpx`) leaves EXEC as it was where it
+                        // holds, so only its false outcome decides EXEC: no lane runs after it.
+                        let exec = matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+                        if (!exec || !out) && !decided.iter().any(|d| d.0 == w) {
                             decided.push((w, out));
                             grew = true;
                         }
@@ -187,11 +209,13 @@ pub(super) fn header_unread(p: &Program, ir: &IrIndex<'_>, st: &Structured, h: &
                     grew |= dep.insert(inst.writes[0].1);
                     continue;
                 }
-                return Err(format!("B{bb} {:#x} {} reads the quantisation header where it runs", inst.machine.offset, inst.name()));
+                if strict {
+                    return Err(format!("B{bb} {:#x} {} reads {what} where it runs", inst.machine.offset, inst.name()));
+                }
             }
         }
         if !grew {
-            return Ok(());
+            return Ok(decided);
         }
     }
 }
