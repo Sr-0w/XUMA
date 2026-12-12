@@ -281,6 +281,13 @@ pub fn depth_format(dxgi: u32) -> Option<vk::Format> {
     })
 }
 
+/// Whether an image may be viewed as cubes: a single-sampled 2D image of six layers or more, square
+/// (a cube-compatible image must be: VUID-VkImageCreateInfo-flags-08865; an array of other shapes
+/// has no cube view).
+fn cube_compatible(ty: vk::ImageType, extent: vk::Extent3D, layers: u32, samples: u32) -> bool {
+    ty == vk::ImageType::TYPE_2D && layers >= 6 && samples <= 1 && extent.width == extent.height
+}
+
 fn has_stencil(f: vk::Format) -> bool {
     matches!(f, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D16_UNORM_S8_UINT | vk::Format::S8_UINT)
 }
@@ -458,7 +465,7 @@ impl Images {
         if flags & ALLOW_DEPTH_STENCIL != 0 && !depth {
             return Err(format!("a depth-stencil resource of colour format {}", info.format));
         }
-        if ty == vk::ImageType::TYPE_2D && layers >= 6 && info.samples <= 1 {
+        if cube_compatible(ty, extent, layers, info.samples) {
             create |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         if ty == vk::ImageType::TYPE_3D && !depth {
@@ -880,6 +887,17 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// Only a square image of six layers or more is cube-compatible (VUID-VkImageCreateInfo-flags-08865).
+    #[test]
+    fn only_square_arrays_are_cube_compatible() {
+        use ash::vk;
+        let e = |w, h| vk::Extent3D { width: w, height: h, depth: 1 };
+        assert!(super::cube_compatible(vk::ImageType::TYPE_2D, e(256, 256), 6, 1));
+        assert!(!super::cube_compatible(vk::ImageType::TYPE_2D, e(512, 256), 8, 1), "a non-square array");
+        assert!(!super::cube_compatible(vk::ImageType::TYPE_2D, e(256, 256), 4, 1));
+        assert!(!super::cube_compatible(vk::ImageType::TYPE_2D, e(256, 256), 6, 4));
+    }
+
     use super::*;
 
     /// An image of a 4096x4096 BC7 chain (13 levels) from the title's level `base` on.

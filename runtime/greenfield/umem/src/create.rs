@@ -23,7 +23,24 @@ impl Memory {
             // `VKB_NAME_PIPELINES=1` (debug): objects named for profilers (RGP), `objnames.rs`.
             let names = crate::objnames::requested() && ihas(ash::ext::debug_utils::NAME);
             if va_report || names { iexts.push(ash::ext::debug_utils::NAME.as_ptr()); }
-            let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None)?;
+            // `XUMA_VK_VALIDATION` (diagnostics): the Khronos validation layer, its messages counted
+            // and each logged once (validation.rs).
+            let validation = crate::validation::requested();
+            let layer_settings = match validation {
+                Some(_) => crate::validation::prepare(&entry, &mut iexts).map_err(Error::Setup)?,
+                None => false,
+            };
+            let layers = [crate::validation::LAYER.as_ptr()];
+            let settings = crate::validation::settings(validation.unwrap_or_default());
+            let mut settings_ci = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+            let mut messenger_ci = crate::validation::messenger_info();
+            let mut ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts);
+            if validation.is_some() {
+                ici = ici.enabled_layer_names(&layers).push_next(&mut messenger_ci);
+                if layer_settings { ici = ici.push_next(&mut settings_ci); }
+            }
+            let instance = entry.create_instance(&ici, None)?;
+            if validation.is_some() { crate::validation::attach(&entry, &instance); }
             if va_report { bindlog::attach(&entry, &instance); }
             let pdevs = instance.enumerate_physical_devices()?;
             let pdev = match cfg.device_index {
@@ -96,6 +113,7 @@ impl Memory {
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                 let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
                 let mut mprio = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+                let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
                 if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
@@ -128,6 +146,18 @@ impl Memory {
                 // docs/xuma/pipeline-compile.md): one pipeline per shaders and attachment formats,
                 // not one per rasterizer, depth-stencil and blend description.
                 if has(ash::ext::extended_dynamic_state3::NAME) { exts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr()); g2 = g2.push_next(&mut eds3); }
+                // Passes and pipelines whose attachments differ where one side has none, as the
+                // title's do (a pipeline state's target formats against the targets bound: a target
+                // bound that the state does not name, or named and not bound, takes no writes; the
+                // counts may differ). Without it each such draw is invalid usage
+                // (VUID-vkCmdDraw-colorAttachmentCount-06179, -dynamicRenderingUnusedAttachments-08912/08913/08916).
+                let unused_ok = has(ash::ext::dynamic_rendering_unused_attachments::NAME) && {
+                    let mut f = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f));
+                    f.dynamic_rendering_unused_attachments == vk::TRUE
+                };
+                UNUSED_ATTACHMENTS.store(unused_ok, std::sync::atomic::Ordering::Relaxed);
+                if unused_ok { exts.push(ash::ext::dynamic_rendering_unused_attachments::NAME.as_ptr()); g2 = g2.push_next(&mut unused); }
                 // Allocation priorities by the budget's account (budget.rs `priority`, larp City's
                 // residency tiers): with VRAM at its limit, the OS pages the low ones out first.
                 let prio_ok = has(ash::ext::memory_priority::NAME) && {
