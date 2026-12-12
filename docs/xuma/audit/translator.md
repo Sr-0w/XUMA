@@ -98,8 +98,20 @@ torn geometry) means the palette's bytes hold rest-pose matrices when the mesh r
 | # | Per-access work | Console reference | Change | Effect (243 containers, render-core settings) | Status | Fix | Test |
 |---|---|---|---|---|---|---|---|
 | 5.1 | A table's descriptor at a fixed place: slot, record read, placed probes, view decode made again in every block that used it | ISA `9c21ed0b`: the bone palette's descriptor load (`s_load_dwordx4 s[8:11], s[16:17], 0x80`) sits after the program's first `s_cbranch_execz`, next to its use: the console compiler places descriptor loads in the branches and loops that use them | made once in the entry block (`fixed_table_load`: a root table, fixed offset, base a user word), merged by value numbering; the records are stable for the command (C9.4) | SPIR-V bytes: compute -27.0%, pixel -29.0%, mesh -23.2%; instructions -26.7 / -28.1 / -23.0% (table in the commit) | complete (fixed) | 5ff8c2f | `a_fixed_table_descriptor_is_looked_up_in_the_entry_block` (4 late reads before, 0 after) |
+| 5.1b | A constant-buffer record's decode (kind, size, high address word) per use | as 5.1 | with its record, in the entry block | CS -0.2% bytes, PS and MS under 0.1% | complete (fixed) | 3aa1fd6 | 5.1's test; `direct_constants_named_whole_*` (GPU, passed) |
 | 5.2 | The placed-table lookup itself | render-core.md 2026-12-11: placed and constant records stay self-describing (the title copies records as bytes; an entry could not be freed safely) | kept: a lookup per distinct descriptor per invocation | - | complete (by decision) | - | `two_texel_reads_of_one_descriptor_share_the_placed_lookup` |
 | 5.3 | Dual-source Index 1 move | 1.2 above: the console exports MRT1 as source 1 | a per-pipeline rewrite of six words of decoration, made once at pipeline creation, no shader instruction | 0 | complete | c40d43c | 1.2 |
+
+## 6. Conformance exceptions (lead: defects, not baselines)
+
+From the last full GPU conformance (translator-opt, `XUMA_SHADER_HOSTS=d3d12,vulkan`): 86 pass,
+10 exceptions.
+
+| # | Case | Cause | Status | Plan |
+|---|---|---|---|---|
+| 6.1 | `mem/structured and typed loads`, `mem/size of typed and structured buffers` | the Vulkan path (production) is equal; the D3D12 test host's structured view disagrees (0x410 against 0x4010 at the structured slots) | incomplete (test host) | fix the D3D12 host's structured view in `emit/host.rs` |
+| 6.2 | `wave/prefix products` | translator refusal: a step of the whole-wave section (the product prefix's lane network) that the simulation does not follow | incomplete | extend the whole-wave section simulation from the case's ISA |
+| 6.3 | `rt/*` (7) | the ray-query lifter does not recognise the console compiler's traversal loop of these cases: instance mask in the instance-node block (5), TMin in the triangle block (1), the node read as two x4 loads (1), the top-level base without a definition (1). Same lifter as the title's (376 of 407 loops lifted); an unlifted loop walks structures nobody writes with the title's builder off (rule 32 in hwrt.rs) | incomplete | read each case's ISA for where mask, TMin and base come from, extend `rayquery.rs`, one regression per cause, then the title's 31 unlifted loops |
 
 ## Routed to other domains
 
