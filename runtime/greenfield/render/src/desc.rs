@@ -155,6 +155,56 @@ impl Access {
     }
 }
 
+/// What a texture SRV's `ResourceMinLODClamp` makes of its levels (the rule of the old renderer,
+/// vkback `slotwrite.rs`, itself vkd3d-proton's `vkd3d_setup_texture_view`). A streaming title
+/// clamps sampling above the levels it has not loaded yet: their memory holds other bytes, so a
+/// view that ignores the clamp samples them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MinLod {
+    /// The view's levels, and the minimum LOD it samples at (image levels; `None`: no clamp).
+    Levels { first: u32, count: u32, min_lod: Option<f32> },
+    /// The clamp lies past the view's last level: the null view.
+    Null,
+}
+
+/// The clamp `clamp_bits` (the description's float, title levels) applied to a view of image
+/// levels `[first, first + count)` of an image whose level 0 is the title's level `base`. With
+/// `min_lod_ext` (VK_EXT_image_view_min_lod) a clamp above the first level becomes the view's
+/// `minLod`, in 1/256 steps; without it the first level rounds down to the clamp.
+pub fn min_lod(clamp_bits: u32, base: u32, first: u32, count: u32, min_lod_ext: bool) -> MinLod {
+    let raw = f32::from_bits(clamp_bits);
+    let clamp = if raw.is_finite() && raw > 0.0 { (raw - base as f32).max(0.0) } else { 0.0 };
+    let unchanged = MinLod::Levels { first, count, min_lod: None };
+    if clamp <= 0.0 || count == 0 {
+        return unchanged;
+    }
+    let fixed = |v: f32| (v * 256.0) as i64;
+    if fixed(clamp) > fixed((first + count - 1) as f32) {
+        return MinLod::Null;
+    }
+    if clamp <= first as f32 {
+        return unchanged;
+    }
+    if min_lod_ext {
+        MinLod::Levels { first, count, min_lod: Some(fixed(clamp) as f32 / 256.0) }
+    } else {
+        let at = clamp as u32;
+        MinLod::Levels { first: at, count: count - (at - first), min_lod: None }
+    }
+}
+
+/// The format a storage (unordered) view of a texture is made in: an sRGB format in its linear
+/// twin (no device stores to sRGB; the API's unordered views of sRGB textures write the encoded
+/// bytes as UNORM), as the old renderer (vkback `uav.rs` `uav_key`, shaderstore `linear_of`).
+pub fn storage_format(f: vk::Format) -> vk::Format {
+    match f {
+        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+        vk::Format::A8B8G8R8_SRGB_PACK32 => vk::Format::A8B8G8R8_UNORM_PACK32,
+        _ => f,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +228,32 @@ mod tests {
         assert_eq!(t.element(), 4);
         assert_eq!(t.stride_word(42), 4 | vkshader::emit::VIEW_INTEGER);
         assert_eq!(Access::of(9999, &r), None);
+    }
+
+    /// The clamp as the old renderer applied it: nothing at or below the first level, the null
+    /// view past the last, `minLod` between (or the first level rounded down without the
+    /// extension); title levels made image levels by the image's base.
+    #[test]
+    fn min_lod_clamp_follows_the_old_renderer() {
+        let c = |v: f32| v.to_bits();
+        let lv = |first, count, min_lod| MinLod::Levels { first, count, min_lod };
+        assert_eq!(min_lod(0, 0, 0, 10, true), lv(0, 10, None));
+        assert_eq!(min_lod(c(f32::NAN), 0, 0, 10, true), lv(0, 10, None));
+        assert_eq!(min_lod(c(-1.0), 0, 0, 10, true), lv(0, 10, None));
+        assert_eq!(min_lod(c(2.0), 0, 3, 4, true), lv(3, 4, None), "below the first level");
+        assert_eq!(min_lod(c(3.5), 0, 0, 10, true), lv(0, 10, Some(3.5)));
+        assert_eq!(min_lod(c(3.5), 0, 0, 10, false), lv(3, 7, None));
+        assert_eq!(min_lod(c(9.0), 0, 0, 10, true), lv(0, 10, Some(9.0)), "at the last level");
+        assert_eq!(min_lod(c(9.5), 0, 0, 10, true), MinLod::Null, "past the last level");
+        // An image held from title level 4: a clamp of 6 is image level 2.
+        assert_eq!(min_lod(c(6.0), 4, 0, 6, true), lv(0, 6, Some(2.0)));
+        assert_eq!(min_lod(c(3.0), 4, 0, 6, true), lv(0, 6, None));
+    }
+
+    #[test]
+    fn storage_views_of_srgb_are_linear() {
+        assert_eq!(storage_format(vk::Format::R8G8B8A8_SRGB), vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(storage_format(vk::Format::B8G8R8A8_SRGB), vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(storage_format(vk::Format::R16G16B16A16_SFLOAT), vk::Format::R16G16B16A16_SFLOAT);
     }
 }
