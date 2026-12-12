@@ -921,7 +921,8 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
         (vk::ImageType::TYPE_3D, T::TYPE_3D) => ty,
         (vk::ImageType::TYPE_3D, _) => return None,
         (_, T::TYPE_3D) => return None,
-        (_, T::CUBE | T::CUBE_ARRAY) if img.layers < 6 => return None,
+        // (Only a square image is cube-compatible, `cube_compatible`; the API's cubes are square.)
+        (_, T::CUBE | T::CUBE_ARRAY) if !cube_compatible(img.ty, img.extent, img.layers, img.samples.as_raw()) => return None,
         _ => ty,
     };
     let layers = if ty == T::TYPE_1D || ty == T::TYPE_2D || ty == T::TYPE_3D { 1 } else { layers };
@@ -967,6 +968,18 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// A cube view of an image that is not cube-compatible is refused (VUID-VkImageViewCreateInfo-image-01003).
+    #[test]
+    fn no_cube_view_of_an_image_that_is_not_cube_compatible() {
+        let mut st = ImageStats::default();
+        let cube = [98, 9, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0];
+        let mut img = image_from(0);
+        img.layers = 6;
+        assert_eq!(view_key(&img, true, Some(&cube), &mut st).map(|k| k.ty), Some(vk::ImageViewType::CUBE));
+        img.extent.height /= 2;
+        assert!(view_key(&img, true, Some(&cube), &mut st).is_none(), "a non-square array has no cube view");
+    }
+
     /// Only a square image of six layers or more is cube-compatible (VUID-VkImageCreateInfo-flags-08865).
     #[test]
     fn only_square_arrays_are_cube_compatible() {
