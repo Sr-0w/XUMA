@@ -117,6 +117,27 @@ pub fn parse(meta: &[u8], spirv_bytes: &[u8], push_base: u32) -> Result<Translat
 mod tests {
     use super::*;
 
+    /// Offline check of a translation store (`XUMA_TR_DB=<db/tr-<key>.sqlite>`; nothing without
+    /// it): every row the renderer would read parses. A meta field read in a shape the store does
+    /// not write refuses every translation (0 pipelines in a run); this finds that on the CPU.
+    #[test]
+    fn every_row_of_a_translation_store_parses() {
+        let Ok(path) = std::env::var("XUMA_TR_DB") else { return };
+        let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("the store opens");
+        let mut q = db.prepare("SELECT s.hash, s.base, s.meta, c.code FROM shaders s JOIN spirv c ON c.hash = s.hash AND c.base = s.base").expect("the renderer's query");
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?))).expect("rows");
+        let (mut ok, mut failed) = (0usize, Vec::new());
+        for row in rows {
+            let (hash, base, meta, code) = row.expect("a row");
+            match super::parse(&meta, &code, base) {
+                Ok(_) => ok += 1,
+                Err(e) => failed.push(format!("{hash} base {base}: {e}")),
+            }
+        }
+        eprintln!("{path}: {ok} rows parse, {} do not", failed.len());
+        assert!(ok > 0 && failed.is_empty(), "{} rows do not parse, first: {:?}", failed.len(), &failed[..failed.len().min(5)]);
+    }
+
     #[test]
     fn a_meta_as_the_translator_writes_it() {
         let meta = br#"{"stage":"CS","user_data":[[0,0,0,0],[1,2,2,0],[2,0,262,0]],"user_dwords":4,"root_cbvs":[],"root_srvs":[255,3],"root_uavs":[1],"samplers":[{"filter":21,"address":[1,1,3],"bias":0.0,"aniso":1,"cmp":8,"border":0,"min_lod":0.0,"max_lod":3.4e38}],"threads":[64,1,1],"waves":{"wave":[32,32,32],"hwave":[0,0]}}"#;
