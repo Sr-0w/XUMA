@@ -84,12 +84,10 @@ pub struct Image {
     twin: Option<Box<TwinOwned>>,
 }
 
-/// The twins of a depth image and what they hold: one colour image per plane, the buffer the
-/// copies go through, and what the lists are given (`take_twins`).
+/// The twins of a depth image and what they hold: one colour image per plane, and what the lists
+/// are given (`take_twins`).
 struct TwinOwned {
     planes: Vec<(vk::Image, vk::DeviceMemory)>,
-    /// None when the device copies depth and colour directly (VK_KHR_maintenance8).
-    buffer: Option<crate::gpu::Buffer>,
     bytes: u64,
     public: crate::twin::Twin,
 }
@@ -259,6 +257,10 @@ pub struct Images {
     heap: Option<std::sync::Arc<crate::heap::Heap>>,
     /// View-table entry slots made null because the image they showed ended (`take_unshown`).
     unshown: Vec<u32>,
+    /// The image each view is of (views by their handle), and the texture copies no slot shows
+    /// (`unshown_copies`), kept as slots change instead of looked for over every image.
+    view_owner: HashMap<u64, u64, BuildHasherDefault<Fx>>,
+    idle: IdleCopies,
     /// Inline slots made null because the image they showed ended (`take_unshown_inline`): their
     /// owner forgets them, so that no lookup finds a null slot for a view it would make again.
     unshown_inline: Vec<u32>,
@@ -308,6 +310,41 @@ pub fn alpha8_decided() -> bool {
 }
 
 /// An image joins (`add`) or leaves the counts by class.
+/// Whether image `i` is a texture copy the reclaimer may let go when no slot shows it: a texture
+/// the title made as an object, that the GPU does not write, held whole, of title memory.
+fn idle_kind(i: &Image) -> bool {
+    !i.target && !i.depth && i.base == 0 && i.info.desc.flags & 7 == 0 && matches!(i.info.key, frame::texture::TexKey::Object(_)) && matches!(i.info.source, frame::texture::Source::TitleMemory { .. })
+}
+
+/// Texture copies no slot shows, by size: added and taken out one at a time.
+#[derive(Default)]
+struct IdleCopies {
+    by_size: std::collections::BTreeSet<(u64, u64)>,
+    size_of: HashMap<u64, u64, BuildHasherDefault<Fx>>,
+}
+
+impl IdleCopies {
+    fn insert(&mut self, id: u64, bytes: u64) {
+        if let Some(old) = self.size_of.insert(id, bytes) {
+            self.by_size.remove(&(old, id));
+        }
+        self.by_size.insert((bytes, id));
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(b) = self.size_of.remove(&id) {
+            self.by_size.remove(&(b, id));
+        }
+    }
+
+    /// (id, bytes), largest first (ties: the lower id first).
+    fn largest_first(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = self.by_size.iter().rev().map(|&(b, id)| (id, b)).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+}
+
 fn census(stats: &mut ImageStats, img: &Image, add: bool) {
     let class = match (&img.mem, img.depth, img.target) {
         (Mem::Block(..), _, _) => &mut stats.shared,
@@ -441,18 +478,19 @@ impl Images {
     }
 
     /// At the card's limit: `bytes` of memory type `ty` are about to be allocated and the budget
-    /// does not hold them. The memory of the images that ended comes back only when the GPU
-    /// completed the last submission that may read them: that submission is waited for (it is
-    /// submitted: the wait ends) and their memory given back, so that the caller finds room in
-    /// the blocks or under the limit instead of passing it. (The old renderer's reclaim at the
-    /// limit, residency.rs: evict, wait for the GPU, try again. What may be evicted is its
-    /// owners' choice, made before the limit; this is the wait.) True when memory came back.
+    /// does not hold them. The memory of the images that ended and that the GPU already passed
+    /// comes back now, without a wait on the submit path (the reclaimer lets idle memory go one
+    /// Present ahead, renderer/room.rs); what work in flight may still read comes back later.
+    /// True when memory came back. (A wait remains only where the device itself refuses an
+    /// allocation, `wait_retiring`: the device's out-of-memory answer, not the budget's.)
     fn make_room(&mut self, g: &Gpu, bytes: u64, ty: u32) -> bool {
         let Some(books) = umem::budget::for_device(g.dev.handle()) else { return false };
-        if books.fits_type(bytes, ty) {
+        if books.fits_type(bytes, ty) || self.timeline == vk::Semaphore::null() {
             return false;
         }
-        self.wait_retiring(g)
+        // SAFETY: a query of the renderer's live timeline.
+        let done = unsafe { g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        self.reclaim_done(g, done.min(self.submitted))
     }
 
     /// Waits for the newest submission an ended image is behind and gives their memory back.
@@ -713,6 +751,9 @@ impl Images {
             // (An image that ended, or was made again, since: its later entry stands for it.)
             let Some(img) = self.by_id.get_mut(&id).filter(|i| i.fresh) else { continue };
             img.fresh = false;
+            if idle_kind(img) && img.views.is_empty() {
+                self.idle.insert(id, img.bytes);
+            }
             staged += img.info.contents_bytes;
             out.push((id, img.image, aspect_all(img)));
         }
@@ -775,6 +816,7 @@ impl Images {
             self.stats.unviewed = (self.stats.unviewed.0.saturating_sub(1), self.stats.unviewed.1.saturating_sub(img.bytes));
         }
         img.views.push((key, v));
+        self.view_owner.insert(ash::vk::Handle::as_raw(v), id);
         self.stats.views += 1;
         Some(TexView::View(v))
     }
@@ -832,8 +874,12 @@ impl Images {
         }
     }
 
-    /// The colour twins of depth texture `id`'s planes and the buffer their copies go through.
+    /// The colour twins of depth texture `id`'s planes, copied to and from them directly
+    /// (VK_KHR_maintenance8; without it no twin is made: refused aloud by the caller).
     fn make_twin(&mut self, g: &Gpu, id: u64) -> Result<(), String> {
+        if !umem::has_maintenance8() {
+            return Err("the device has no VK_KHR_maintenance8 (depth/stencil <-> colour copies)".into());
+        }
         let img = self.by_id.get(&id).ok_or("no image")?;
         let (fmt, extent, mips, layers, ty, depth_image) = (img.format, img.extent, img.mips, img.layers, img.ty, img.image);
         if img.samples != vk::SampleCountFlags::TYPE_1 {
@@ -849,7 +895,6 @@ impl Images {
         }
         let mut planes: Vec<(vk::Image, vk::DeviceMemory)> = Vec::new();
         let mut public = Vec::new();
-        let mut at = 0;
         let mut bytes = 0;
         let undo = |g: &Gpu, planes: &[(vk::Image, vk::DeviceMemory)]| {
             for &(i, m) in planes {
@@ -860,7 +905,7 @@ impl Images {
         };
         type U = vk::ImageUsageFlags;
         let usage = U::STORAGE | U::SAMPLED | U::TRANSFER_SRC | U::TRANSFER_DST;
-        for &(format, texel, aspect) in &wanted {
+        for &(format, _, aspect) in &wanted {
             let ci = vk::ImageCreateInfo::default()
                 .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
                 .image_type(ty)
@@ -899,29 +944,14 @@ impl Images {
             };
             planes.push((image, mem));
             bytes += size;
-            let (regions, end) = crate::twin::regions(extent, mips, layers, aspect, texel, at);
-            at = end;
+            let regions = crate::twin::regions(extent, mips, layers, aspect);
             public.push(crate::twin::TwinPlane { image, format, aspect, regions });
         }
-        // The copies go through a buffer only where the device cannot copy depth and colour into
-        // each other (VK_KHR_maintenance8).
-        let buffer = if umem::has_maintenance8() {
-            None
-        } else {
-            match g.buffer(umem::budget::Account::TextureCopy, at.max(16), vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Device) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    undo(g, &planes);
-                    return Err(format!("twin buffer: {e}"));
-                }
-            }
-        };
-        bytes += buffer.as_ref().map_or(0, |b| b.size);
-        let public = crate::twin::Twin { depth: depth_image, buffer: buffer.as_ref().map_or(vk::Buffer::null(), |b| b.buf), mips, layers, planes: public };
+        let public = crate::twin::Twin { depth: depth_image, mips, layers, planes: public };
         self.fresh_twins.extend(planes.iter().map(|p| p.0));
         self.made_twins.push(id);
         self.stats.twins = (self.stats.twins.0 + 1, self.stats.twins.1 + bytes);
-        self.by_id.get_mut(&id).expect("looked up above").twin = Some(Box::new(TwinOwned { planes, buffer, bytes, public }));
+        self.by_id.get_mut(&id).expect("looked up above").twin = Some(Box::new(TwinOwned { planes, bytes, public }));
         Ok(())
     }
 
@@ -937,6 +967,7 @@ impl Images {
     #[inline]
     pub fn shown(&mut self, id: u64, slot: u32) {
         let (Some(img), Some(heap)) = (self.by_id.get_mut(&id), self.heap.as_ref()) else { return };
+        self.idle.remove(id);
         let views = &img.views;
         img.shown_at.add(slot, |s| heap.shows(s).is_some_and(|v| views.iter().any(|x| x.1 == v)));
     }
@@ -958,6 +989,7 @@ impl Images {
         if let Some(img) = self.by_id.remove(&id) {
             self.end(img, last_use);
         }
+        self.idle.remove(id);
     }
 
     /// Image `img` (out of the table already) ended; work up to `last_use` may use it.
@@ -965,6 +997,9 @@ impl Images {
         census(&mut self.stats, &img, false);
         if img.fresh {
             self.fresh_bytes = self.fresh_bytes.saturating_sub(img.info.contents_bytes);
+        }
+        for v in &img.views {
+            self.view_owner.remove(&ash::vk::Handle::as_raw(v.1));
         }
         let views = img.views.into_iter().map(|v| v.1).chain(img.attachments).collect();
         self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, views, shown_at: img.shown_at, twin: img.twin });
@@ -977,11 +1012,13 @@ impl Images {
         std::mem::take(&mut self.unshown)
     }
 
-    /// The reclaimer (renderer/room.rs): the memory of the images that ended comes back once the
-    /// GPU passed the submissions that may read them (a wait for submitted work only). True when
-    /// some came back.
-    pub fn reclaim_retiring(&mut self, g: &Gpu) -> bool {
-        self.wait_retiring(g)
+    /// The reclaimer (renderer/room.rs): the memory of the images that ended and that the GPU
+    /// already passed (`done`, the value the timeline reached) comes back now. Never a wait: what
+    /// work in flight may still read comes back at a later call. True when some came back.
+    pub fn reclaim_done(&mut self, g: &Gpu, done: u64) -> bool {
+        let before = self.retiring.len();
+        self.completed(g, done);
+        self.retiring.len() < before
     }
 
     /// Texture copies of title memory that only a later naming would bring back: textures the
@@ -989,17 +1026,20 @@ impl Images {
     /// submission already, and that no descriptor shows now (none of the slots their views were
     /// written to still shows one). (id, bytes), largest first. Made again when named
     /// (`declare`, `ensure`): evicting one changes no picture, only its next use's fill.
-    pub fn unshown_copies(&self) -> Vec<(u64, u64)> {
+    ///
+    /// Kept as the slots change: a copy joins the set when a slot stops showing its last view
+    /// (the heap's `take_left`) or when it is handed out unviewed, and leaves it when a view of it
+    /// is written or it ends. The cost is that of the slots that changed, not of the images.
+    pub fn unshown_copies(&mut self) -> Vec<(u64, u64)> {
         let Some(heap) = self.heap.as_ref() else { return Vec::new() };
-        let mut out: Vec<(u64, u64)> = self
-            .by_id
-            .iter()
-            .filter(|(_, i)| !i.fresh && !i.target && !i.depth && i.base == 0 && i.info.desc.flags & 7 == 0 && matches!(i.info.key, frame::texture::TexKey::Object(_)) && matches!(i.info.source, frame::texture::Source::TitleMemory { .. }))
-            .filter(|(_, i)| !i.shown_at.slots().iter().any(|&s| heap.shows(s).is_some_and(|v| i.views.iter().any(|x| x.1 == v))))
-            .map(|(&id, i)| (id, i.bytes))
-            .collect();
-        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        out
+        for raw in heap.take_left() {
+            let Some(&id) = self.view_owner.get(&raw) else { continue };
+            let Some(i) = self.by_id.get(&id) else { continue };
+            if !i.fresh && idle_kind(i) && !i.shown_at.slots().iter().any(|&s| heap.shows(s).is_some_and(|v| i.views.iter().any(|x| x.1 == v))) {
+                self.idle.insert(id, i.bytes);
+            }
+        }
+        self.idle.largest_first()
     }
 
     /// The inline slots made null since the last call because the image they showed ended.
@@ -1057,9 +1097,6 @@ impl Images {
                     for (image, mem) in t.planes {
                         g.dev.destroy_image(image, None);
                         umem::budget::free_memory(&g.dev, mem);
-                    }
-                    if let Some(b) = t.buffer {
-                        g.destroy(b);
                     }
                     stats.twins = (stats.twins.0.saturating_sub(1), stats.twins.1.saturating_sub(t.bytes));
                 }
@@ -1286,6 +1323,21 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// The reclaimer's set of unshown copies is kept one change at a time: a copy enters and
+    /// leaves by its id, the largest come first.
+    #[test]
+    fn unshown_copies_are_kept_one_change_at_a_time() {
+        let mut c = super::IdleCopies::default();
+        c.insert(1, 100);
+        c.insert(2, 300);
+        c.insert(3, 300);
+        c.insert(1, 50);
+        assert_eq!(c.largest_first(), [(2, 300), (3, 300), (1, 50)]);
+        c.remove(2);
+        c.remove(9);
+        assert_eq!(c.largest_first(), [(3, 300), (1, 50)]);
+    }
+
     /// An image past what the device makes is refused, with the reason (the device's limits for its
     /// format, usage and flags: none at all, or extent, levels, layers, samples past them).
     #[test]

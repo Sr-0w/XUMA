@@ -102,6 +102,10 @@ pub struct Heap {
     limits: Limits,
     /// The image view each slot shows.
     shown: Shown,
+    /// Image views that stopped being shown by a slot since the last `take_left` (the slot was
+    /// written again or made null): what the reclaimer's set of unshown copies is kept from.
+    /// One writer (the front thread): the lock is never contended.
+    left: std::sync::Mutex<Vec<u64>>,
 }
 
 /// The image view each slot shows (its handle; 0: none), one word per slot, written with the
@@ -123,6 +127,12 @@ impl Shown {
         if let Some(s) = self.by_slot.get(i as usize) {
             s.store(view, Ordering::Relaxed);
         }
+    }
+
+    /// Slot `i` shows `view` from now on; what it showed before.
+    #[inline]
+    pub fn swap(&self, i: u32, view: u64) -> u64 {
+        self.by_slot.get(i as usize).map_or(0, |s| s.swap(view, Ordering::Relaxed))
     }
 
     /// The view slot `i` shows (0: none).
@@ -247,6 +257,7 @@ impl Heap {
                 null: [Blob { len: 0, bytes: [0; DESC_MAX] }; 7],
                 limits,
                 shown: Shown::new(RAW_TWIN),
+                left: Default::default(),
             };
             h.null = std::array::from_fn(|b| h.make(g, b as u32, None));
             // Everything starts null: the mapped memory is not zero-filled, and a zero descriptor
@@ -314,7 +325,10 @@ impl Heap {
 
     /// Slot `i` shows nothing: null in every binding, its twin and its table words.
     pub fn null_view(&self, i: u32) {
-        self.shown.set(i, 0);
+        let was = self.shown.swap(i, 0);
+        if was != 0 {
+            self.left.lock().unwrap_or_else(|e| e.into_inner()).push(was);
+        }
         for b in 0..7u32 {
             self.put(b, i, self.null[b as usize].as_slice());
         }
@@ -380,6 +394,12 @@ impl Heap {
 
     /// The image view slot `i` shows (`None`: a buffer view, a structure or nothing).
     #[inline]
+    /// The image views that stopped being shown by a slot since the last call (some may be
+    /// shown by another slot still).
+    pub fn take_left(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.left.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn shows(&self, i: u32) -> Option<vk::ImageView> {
         use ash::vk::Handle;
         Some(self.shown.get(i)).filter(|&v| v != 0).map(vk::ImageView::from_raw)
