@@ -167,6 +167,8 @@ pub fn topology(t: u32) -> Option<vk::PrimitiveTopology> {
         3 => P::LINE_STRIP,
         4 => P::TRIANGLE_LIST,
         5 => P::TRIANGLE_STRIP,
+        // The console's triangle fan (an extension of the API's list; the hardware draws it).
+        6 => P::TRIANGLE_FAN,
         // The console's rectangle list: three vertices a rectangle, completed by the pipeline's
         // geometry stage (`rect-gs`); without it each rectangle draws as its first triangle.
         17 => P::TRIANGLE_LIST,
@@ -241,7 +243,68 @@ pub fn dynamic_states(mesh: bool) -> &'static [vk::DynamicState] {
 /// 2: the console's 16-bit depth with stencil is 16-bit (images.rs `depth_format`).
 /// 3: mesh pipelines without vertex dynamic state.
 /// 4: no blending into integer targets.
-pub const STATE_RULES: u32 = 4;
+/// 5: depth clamped to the viewport's range with clipping apart, conservative rasterization,
+///    dual-source blending (target 0's second source, the other attachments unwritten).
+pub const STATE_RULES: u32 = 5;
+
+/// The device's rasterizer extensions the pipelines use, decided once per process
+/// ([`raster_native`]) before any pipeline is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Raster {
+    /// VK_EXT_depth_clip_enable: depth clipping apart from depth clamping.
+    pub depth_clip: bool,
+    /// VK_EXT_conservative_rasterization.
+    pub conservative: bool,
+}
+
+static RASTER: std::sync::OnceLock<Raster> = std::sync::OnceLock::new();
+
+/// Decides (once) and tells the device's rasterizer extensions.
+pub fn raster_native(g: &crate::gpu::Gpu) -> Raster {
+    *RASTER.get_or_init(|| Raster { depth_clip: g.mem.has_depth_clip_enable(), conservative: g.mem.has_conservative() })
+}
+
+/// The decision of [`raster_native`] where no device is at hand (neither extension until it was
+/// made: pipelines stay valid on any device).
+pub fn raster_decided() -> Raster {
+    RASTER.get().copied().unwrap_or_default()
+}
+
+/// Depth clamp and depth clip of a pipeline. The API always clamps a fragment's depth to the
+/// viewport's range and clips against the near and far planes only with DepthClipEnable; Vulkan
+/// clamps only with depthClampEnable, which also turns clipping off unless
+/// VK_EXT_depth_clip_enable sets it apart. Without that extension a pipeline that clips cannot
+/// clamp (the clamp only matters for depths the clip would have removed or a shader's own depth).
+pub fn depth_clamp_clip(clip: bool, r: Raster) -> (bool, Option<bool>) {
+    if r.depth_clip { (true, Some(clip)) } else { (!clip, None) }
+}
+
+/// Whether the pipeline rasterizes conservatively (D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON),
+/// `Err` where the device cannot: a state the title asked for and the host cannot give is an
+/// error (rule 32), not a pipeline drawn without it.
+pub fn conservative(mode: u32, r: Raster) -> Result<bool, String> {
+    match (mode, r.conservative) {
+        (0, _) => Ok(false),
+        (1, true) => Ok(true),
+        (1, false) => Err("conservative rasterization without VK_EXT_conservative_rasterization".into()),
+        (m, _) => Err(format!("conservative rasterization mode {m} outside the API's 0..1")),
+    }
+}
+
+/// The colour blend attachments of `g` for `colors`: per target its blend (integer targets never
+/// blend); with dual-source blending on target 0 the other targets take no writes, as the API's
+/// dual-source rule writes target 0 only.
+pub fn blend_attachments(g: &GraphicsState, colors: &[vk::Format]) -> Vec<vk::PipelineColorBlendAttachmentState> {
+    let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
+    (0..colors.len())
+        .map(|i| {
+            if dual && i > 0 {
+                return vk::PipelineColorBlendAttachmentState::default();
+            }
+            attachment(&g.blend[if g.independent_blend { i } else { 0 }], colors[i])
+        })
+        .collect()
+}
 
 /// The vertex input of `g` against the vertex shader's input signature: bindings (strides set
 /// per draw), attributes, and the slots read. Elements the shader does not read are left out.
@@ -299,7 +362,18 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
 
         let count = (g.rt_count as usize).min(8);
         let colors: Vec<vk::Format> = (0..count).map(|i| target_format(g.rt_formats[i])).collect();
-        let blends: Vec<vk::PipelineColorBlendAttachmentState> = (0..count).map(|i| attachment(&g.blend[if g.independent_blend { i } else { 0 }], colors[i])).collect();
+        let blends = blend_attachments(g, &colors);
+        let raster = raster_decided();
+        let (clamp, clip) = depth_clamp_clip(g.depth_clip, raster);
+        let conservative = conservative(g.conservative, raster)?;
+        // Dual-source blending: the pixel stage's second target becomes source 1 in this
+        // pipeline's copy of its module (dualsrc.rs).
+        let dual = crate::dualsrc::is_dual_source(&g.blend[0]);
+        let mut codes: Vec<std::borrow::Cow<'_, [u32]>> = Vec::with_capacity(stages.len());
+        for t in stages {
+            let moved = if dual && t.stage == vk::ShaderStageFlags::FRAGMENT { crate::dualsrc::apply(&t.spirv)? } else { None };
+            codes.push(moved.map_or(std::borrow::Cow::Borrowed(&t.spirv[..]), std::borrow::Cow::Owned));
+        }
         // The same depth format the depth image was made with (images.rs).
         let depth_format = if g.depth_format == 0 { vk::Format::UNDEFINED } else { crate::images::depth_format(g.depth_format).unwrap_or_else(|| target_format(g.depth_format)) };
         let stencil_format = match depth_format {
@@ -324,8 +398,8 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
         // the modules go once the pipeline is made.
         unsafe {
             let mut modules = Vec::with_capacity(stages.len());
-            for t in stages {
-                match dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&t.spirv), None) {
+            for code in &codes {
+                match dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) {
                     Ok(m) => modules.push(m),
                     Err(e) => {
                         modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
@@ -346,8 +420,10 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
             let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&binds).vertex_attribute_descriptions(&attrs);
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology_class(g.topology));
             let vp = vk::PipelineViewportStateCreateInfo::default();
-            let mut clip = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(g.depth_clip);
-            let rs = vk::PipelineRasterizationStateCreateInfo::default()
+            let mut clip_ci = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(clip.unwrap_or(false));
+            let mut cons_ci = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default().conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+            let mut rs = vk::PipelineRasterizationStateCreateInfo::default()
+                .depth_clamp_enable(clamp)
                 .polygon_mode(if g.fill_mode == 2 { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
                 .cull_mode(match g.cull_mode {
                     2 => vk::CullModeFlags::FRONT,
@@ -359,8 +435,13 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
                 .depth_bias_constant_factor(g.depth_bias as f32)
                 .depth_bias_clamp(g.depth_bias_clamp)
                 .depth_bias_slope_factor(g.slope_scaled_bias)
-                .line_width(1.0)
-                .push_next(&mut clip);
+                .line_width(1.0);
+            if clip.is_some() {
+                rs = rs.push_next(&mut clip_ci);
+            }
+            if conservative {
+                rs = rs.push_next(&mut cons_ci);
+            }
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples).sample_mask(&sample_mask).alpha_to_coverage_enable(g.alpha_to_coverage);
             let ds = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(g.depth_enable)
@@ -458,6 +539,59 @@ mod tests {
         assert_eq!(sc[0].extent.width, 0);
     }
 
+    /// The API clamps every fragment's depth to the viewport's range and clips only with
+    /// DepthClipEnable: with VK_EXT_depth_clip_enable the clamp is always on and the clip follows
+    /// the state; without it a clipping pipeline cannot clamp and a non-clipping one clamps.
+    #[test]
+    fn depth_is_clamped_as_the_api_clamps() {
+        let ext = Raster { depth_clip: true, conservative: false };
+        assert_eq!(depth_clamp_clip(true, ext), (true, Some(true)));
+        assert_eq!(depth_clamp_clip(false, ext), (true, Some(false)));
+        let none = Raster::default();
+        assert_eq!(depth_clamp_clip(true, none), (false, None));
+        assert_eq!(depth_clamp_clip(false, none), (true, None));
+    }
+
+    /// ConservativeRaster ON rasterizes conservatively; a device without the extension refuses
+    /// the pipeline rather than drawing it without (rule 32).
+    #[test]
+    fn conservative_rasterization_is_made_or_refused() {
+        let ext = Raster { depth_clip: true, conservative: true };
+        assert_eq!(conservative(0, ext), Ok(false));
+        assert_eq!(conservative(1, ext), Ok(true));
+        assert!(conservative(1, Raster { conservative: false, ..ext }).is_err());
+        assert!(conservative(2, ext).is_err());
+        assert_eq!(conservative(0, Raster::default()), Ok(false));
+    }
+
+    /// With a source-1 factor on target 0, only target 0 is written and blended.
+    #[test]
+    fn dual_source_blending_writes_target_0_only() {
+        let mut g = state();
+        g.rt_count = 2;
+        g.blend[0] = RtBlend { blend_enable: true, logic_enable: false, src: 2, dst: 18, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 4, write_mask: 15 };
+        let colors = [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8G8B8A8_UNORM];
+        let b = blend_attachments(&g, &colors);
+        assert_eq!(b[0].blend_enable, vk::TRUE);
+        assert_eq!(b[0].dst_color_blend_factor, vk::BlendFactor::SRC1_ALPHA);
+        assert_eq!((b[1].blend_enable, b[1].color_write_mask), (vk::FALSE, vk::ColorComponentFlags::empty()));
+        // Without a source-1 factor the second target keeps the shared description.
+        g.blend[0].dst = 6;
+        let b = blend_attachments(&g, &colors);
+        assert_eq!((b[1].blend_enable, b[1].color_write_mask), (vk::TRUE, vk::ColorComponentFlags::RGBA));
+    }
+
+    /// The console's topologies the host draws as they are; the line loop and quads have no
+    /// Vulkan topology and are refused (the draw is counted, not drawn as something else).
+    #[test]
+    fn console_topologies() {
+        assert_eq!(topology(6), Some(vk::PrimitiveTopology::TRIANGLE_FAN));
+        assert_eq!(topology(17), Some(vk::PrimitiveTopology::TRIANGLE_LIST));
+        for t in [0, 7, 18, 19, 20, 21] {
+            assert_eq!(topology(t), None, "{t}");
+        }
+    }
+
     #[test]
     fn blend_factors_and_alpha() {
         assert_eq!(blend_factor(5), vk::BlendFactor::SRC_ALPHA);
@@ -486,10 +620,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vertex_inputs_follow_the_signature_and_append_aligned() {
+    fn state() -> GraphicsState {
         let b = RtBlend { blend_enable: false, logic_enable: false, src: 2, dst: 1, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 4, write_mask: 15 };
-        let mut g = GraphicsState {
+        GraphicsState {
             alpha_to_coverage: false,
             independent_blend: false,
             blend: [b; 8],
@@ -523,7 +656,12 @@ mod tests {
             host_depth_format: 0,
             samples: 1,
             sample_quality: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn vertex_inputs_follow_the_signature_and_append_aligned() {
+        let mut g = state();
         g.inputs = vec![
             InputElement { name: "POSITION".into(), semantic_index: 0, format: 6, slot: 0, offset: u32::MAX, class: 0, step_rate: 0 },
             InputElement { name: "UNREAD".into(), semantic_index: 0, format: 16, slot: 0, offset: u32::MAX, class: 0, step_rate: 0 },

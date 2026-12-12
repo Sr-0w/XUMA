@@ -45,6 +45,7 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
     let g = Arc::new(Gpu::new(mem));
     // The same target formats as the run's pipelines (images.rs).
     crate::images::alpha8_native(&g);
+    crate::gfx::raster_native(&g);
     let heap = Heap::new(&g)?;
     let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
     for l in crate::pipelines::claim_cache(&g, contract)? {

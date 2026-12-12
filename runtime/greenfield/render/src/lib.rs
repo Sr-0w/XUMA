@@ -29,6 +29,7 @@ pub mod compile;
 pub mod contract;
 pub mod crumbs;
 pub mod desc;
+pub mod dualsrc;
 pub mod dump;
 pub mod entries;
 pub mod fill;
