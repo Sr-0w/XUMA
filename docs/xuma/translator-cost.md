@@ -175,3 +175,137 @@ path from the renderer's shaders.
 The campaign measured offline code size and instruction counts. The
 integrator owns the bake, the `xuma-warm` profile selection, and the frame-time
 and fidelity measurements.
+
+## Where the remaining pixel instructions come from
+
+The first v16 result for the 20 matched pixel shaders still had 166,632 more
+`OpCompositeExtract`, 119,754 more `OpIAdd` and 108,096 more `OpSelect`
+instructions than the old store. To trace them, the offline analysis followed
+value IDs through the converter's address sequence and through the operands of
+selects in those same modules. These are counts of the recognised patterns.
+
+| Pattern in the first v16 pixel cohort | Count | Source and invariant | Opportunity |
+| --- | ---: | --- | --- |
+| Wide title-address sequence | 12,237 | `slot_record_at` and the by-address memory paths pass a low and high byte coordinate to `Shader::op`. The converter's `build_physical_pointer_address_for_raw_load_store` calls `emit_u32x2_u64_add`. C2 requires the address to be `bias + a`. | Every matched bias has low word zero and high word `0x2000`. Adding the bias needs only the high-word addition and packing the two words. The converter can avoid the generic low-word carry path for this constant. |
+| Extracts and adds inside those sequences | 73,422 extracts, 24,474 adds | The two converter helpers extract the base words, unpack the low add and carry, pack an intermediate pair, then unpack it again to add the high coordinate. The sequence accounts for 44% of the net extract increase and 20% of the net integer-add increase. It occurs zero times in the old cohort. | The generic sequence is needed for an arbitrary bias. The aligned constant case belongs at the converter's wide-root address builder. |
+| Data components extracted from the corresponding wide loads | 33,021 extracts | `slot_record_at` extracts descriptor words and `exact_dwords` extracts the dwords that cover the requested byte range. C7 requires exact bytes, including for a view beginning inside a dword. | The load's extra surrounding dword can be skipped when the byte address is provably aligned. The retained components carry actual descriptor or buffer values. |
+| Address adds feeding a recognised window check | 5,281 adds | `slot_record_at`, `constant_by_address` and `direct_memory` add a byte offset to an address. The low word can overflow into the high word. This carry is distinct from the converter's add of the aligned bias. | Dynamic offsets still need the carry where wrap is possible. The split address and size encoded in an immutable record can be decoded before the access-specific work and reused. |
+| Paired selects feeding a wide address under a recognised window check | 10,582 selects | `slot_record_at` and `memory` substitute the null address outside the 37-bit window. This prevents a read outside the buffer. A 47-bit inline record also needs to reject high bits before the 40-bit address path can truncate them. See C2, C7 and the out-of-window cases in [pass-b.md](pass-b.md). | The slot check can directly compare the full high word with 32. In-range high words already fit the eight-bit mask used by the old test. The null substitution stays. |
+| Aligned-value selects in the unaligned reconstruction | 11,798 selects | `exact_dwords` formerly selected the unshifted word after constructing the two-word result. C7 requires the same result at each of the four byte alignments. | A bitfield insert with width zero preserves the input word at alignment zero. The same operation combines the two words at the other three alignments. |
+| Descriptor-table arithmetic | 20,221 table-base adds and 14,106 probe-step adds | `direct_index` computes the four scattered key positions and `decode_direct_view` adds the offsets of the entry and shape tables. The offsets and probe order agree with the host's C7 table layout. | A still-live lookup needs those positions. Reusing the whole lookup eliminates the arithmetic. A direct-handle record avoids the probe sequence entirely. |
+| Descriptor kind and hit selection | 13,643 kind selects and 18,808 key-hit selects | `direct_index` and `decode_direct_view` use the tag, kind and key comparison to choose the entry, placed view or fallback. The 18,808 key-hit selects are four per 4,702 lookup sequences. | The choices are required while those record kinds share the same interface. Repeated equivalent lookups remain shareable wherever their definitions dominate. |
+| Complete-dword selection after reconstructed reads | 11,798 selects, including 3,868 distinct adds into recognised end-offset comparisons | `constant_by_address` and `direct_load` put zero in a component outside the view. C7 and the raw- and constant-buffer tests require that result. | Keep the zero selection. A raw load can compute the remaining size once instead of adding and checking every dword's end offset. |
+
+The wide-load payload extracts are a count within the v16 title-memory path.
+The old shader could load equivalent values by another path, so this number
+is separate from the net increase in extracts.
+
+DXIL disassembly identifies the records behind that load cost. The pixel
+cohort has 24,923 raw reads of the host's t255 tables and 45,144 DXIL
+extracts from them. The lookup arguments identify 18,808 placed-key reads
+and 4,702 selected-index reads in `direct_index`. The remaining 1,413
+inputs are addresses, sizes and shape rows in `decode_direct_view`. There
+are also 15,843 extracts from 5,281 slot-record reads and 17,931 from title
+data reads. The old cohort has 5,470 extracts from raw heap loads. The
+texture sample count is 4,119 in both cohorts and the extracts from those
+samples total 6,579 in each. The heap constant-buffer extracts change from
+6,242 to 6,328. These counts locate the extra raw reads in descriptor and
+memory lowering, with only a small increase in the constant-buffer heap arm.
+Each table load that resolves a live view serves C7. Repeating the lookup
+after a branch where the previous result has no dominating definition is
+the remaining opportunity on the translator side.
+
+The buffer view also checks how much of a load is inside the view. C7 requires
+a complete dword for each result and a complete range for a store. The tests
+`direct_raw_buffers_are_read_and_written_by_address_from_their_records` and
+`direct_constants_named_whole_are_read_by_address_within_their_size` exercise
+partial reads, inline constants, placed views, nulls and heap fallback. A
+single remaining-byte calculation can serve all the results of a raw load.
+It also preserves the rule that a wide access cannot wrap back into the view.
+
+The per-lane constant-buffer guard that redirects inactive lanes to row zero
+serves `a_masked_constant_buffer_load_does_not_index_with_a_lane_left_out`
+and `mem/constant buffers`. It stays. The loop region serves
+`a_lane_read_in_a_loop_reads_lanes_that_left_it` and `wave/prefixes and lanes`.
+Half rounding serves `a_float_converts_to_16_bits_to_nearest_even` and the
+half cases in `conv`. Those algorithms and the spilled-root handling stay.
+The historical conformance audit measured a 1.9% DXIL increase for the
+translations changed by its whole pass. Its denominator is different from
+these 20 SPIR-V modules. [Conformance regressions and attribution](shader-conformance.md)
+
+The inline constant path now decodes the size and high address word before
+the two arms. The existing value numbering can share that decode when
+the same record dominates a later access. A single conditional and join
+carry the values from the inline load or the heap load. The heap arm keeps
+the masked-index rule. Unaligned dwords use integer loads and the DXIL
+bitfield insert, with a direct read of just the requested words if known
+bits prove alignment. [DXIL bitfield insert](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bfi)
+
+### Before and after this address pass
+
+Both arms use the same 243 containers, direct-descriptor settings, converter
+and shader push bases as the first pass. The before arm is the recorded,
+fresh translation of the committed v16 code. The after arm translated and
+converted all 243 containers, with no translation failures. Both arms
+declare translator version 16.
+
+| Cohort | Shaders | Before bytes | After bytes | Before instructions | After instructions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Compute | 200 | 693,862,076 | 676,150,352 | 34,513,808 | 33,132,794 |
+| Pixel | 22 | 30,462,640 | 29,379,048 | 1,541,604 | 1,467,379 |
+| Mesh | 21 | 22,043,748 | 21,675,504 | 1,096,028 | 1,061,785 |
+| Total | 243 | 746,368,464 | 727,204,904 | 37,151,440 | 35,661,958 |
+| Matched pixel | 20 | 29,229,400 | 28,178,524 | 1,480,164 | 1,408,368 |
+| Matched mesh | 20 | 21,855,840 | 21,489,192 | 1,086,591 | 1,052,565 |
+
+No shader in the sample increased in byte size or instruction count. The
+paired pixel group sheds 1,050,876 bytes and 71,796 instructions, or 5.2% of
+the remaining byte growth and 7.1% of the remaining instruction growth over
+the old store.
+
+| Opcode in the matched pixel group | Old store | First v16 pass | Address pass |
+| --- | ---: | ---: | ---: |
+| CompositeExtract | 14,893 | 181,525 | 181,525 |
+| IAdd | 6,861 | 126,615 | 122,835 |
+| Select | 31,848 | 139,944 | 127,754 |
+| Bitcast | 59,020 | 108,438 | 90,507 |
+| BitFieldInsert | 0 | 0 | 11,798 |
+| Phi | 49,969 | 63,386 | 57,058 |
+| BranchConditional | 9,641 | 15,845 | 12,754 |
+
+The trace recognises the same 12,237 wide-address sequences, 33,021
+wide-load components and 10,582 window selects after the pass. It finds
+zero unaligned-word selects and zero adds in the previously recognised
+end-offset checks. All 11,798 complete-dword selects still have a zero
+arm. Integer loads remove 17,931 pixel bitcasts. Sharing inline metadata
+and emitting one conditional per inline/heap choice reduces the branch
+and phi counts. The remaining extract growth calls first for the aligned
+bias specialisation in the converter. The descriptor-table reads also
+remain a separate cost until their address and view records can be reused
+or named more directly.
+
+The per-shader before/after byte and instruction counts are in
+`translator-cost-scratch/v16-address-cost.tsv`. Opcode histograms and
+pattern counts are in scratch alongside the converted modules.
+
+### Address-pass validation
+
+- The CPU unit pass ran 337 tests successfully, including the two
+  descriptor regressions from the first v16 pass. Device tests were
+  filtered during the warm lock. The 96-case corpus was checked with the
+  standard host settings and with render-core direct descriptors. Both
+  translated 95 cases and reported the known `wave/prefix products` refusal.
+- `xuma-translate` passed five tests. The resulting area and version
+  fingerprints still describe the new shader source with version 16.
+- Once the warm lock cleared, the Vulkan test host passed all three
+  focused regressions. These covered all four alignments for an inline
+  constant view, raw range and wrap checks, and lane-specific placed
+  buffer reads and stores.
+- The full GPU conformance run reported 86 passing cases, the same ten
+  established exceptions, and zero new failures. The GPU lock was
+  released after the run.
+
+Frame time and fidelity in the title remain integration measurements.
+The aligned-bias change requires the converter owner to update and
+rebuild `dxil-spirv`. The renderer's all-entry descriptor target would
+remove the remaining placed-table route at its source.

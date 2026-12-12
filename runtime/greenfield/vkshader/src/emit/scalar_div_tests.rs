@@ -329,8 +329,10 @@ fn direct_constants_named_whole_are_read_by_address_within_their_size() {
         ("no record at the slot: the host's descriptor", vec![(0x1000u64, &in_title_memory[..])], [0xAAAA_0002u32, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
         ("a record naming 32 bytes: title memory", vec![(0, &record(32)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0x7171_0004, 0x7171_0005]),
         ("a record naming 16 bytes: the dwords past them read 0", vec![(0, &record(16)[..]), (0x1000, &in_title_memory[..])], [0x7171_0002, 0x7171_0003, 0, 0]),
-        // A view that begins two bytes into a dword: the console reads from that very byte.
-        ("a record naming 32 bytes at an address not on 4 bytes: title memory from that byte", vec![(0, &[tag, 0x1002u32, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0x0003_7171, 0x0004_7171, 0x0005_7171, 0x0006_7171]),
+        // The aligned case above and these three cases cover every bitfield width.
+        ("an inline view one byte into a dword", vec![(0, &[tag, 0x1001u32, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0x0371_7100, 0x0471_7100, 0x0571_7100, 0x0671_7100]),
+        ("an inline view two bytes into a dword", vec![(0, &[tag, 0x1002u32, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0x0003_7171, 0x0004_7171, 0x0005_7171, 0x0006_7171]),
+        ("an inline view three bytes into a dword", vec![(0, &[tag, 0x1003u32, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0x7100_0371, 0x7100_0471, 0x7100_0571, 0x7100_0671]),
         ("bytes that are no record (no tag): the host's descriptor", vec![(0, &[7u32, 0x1000, 1 << 30 | 32 << 15][..]), (0x1000, &in_title_memory[..])], [0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005]),
     ] {
         // The results' buffer is written by address (item 2): its slot holds the record of a raw
@@ -436,7 +438,9 @@ fn direct_raw_buffers_are_read_and_written_by_address_from_their_records() {
         let b = byte as usize;
         if b + 4 <= bytes { u32::from_le_bytes(image[base + b..base + b + 4].try_into().unwrap()) } else { 0 }
     };
-    for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
+    // A wide access at the end of the u32 offset space cannot wrap its
+    // later dwords into the first bytes of the view.
+    for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12), (u32::MAX - 3, 44)] {
         let dispatch = Dispatch {
             roots: vec![(0, Root::Constants(vec![s0, s1, 0, 0, 0]))],
             views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(32)],

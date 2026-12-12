@@ -4173,28 +4173,26 @@ impl<'a> Lower<'a> {
     /// around the byte are read and shifted by its place in its dword. (The slot path gives
     /// such a view a copy of its bytes, `exact.rs`.)
     fn exact_dwords(&mut self, h: V, byte: V, count: u32) -> Vec<V> {
-        // One form, no branch: the dwords around the byte (one more than asked for) and a shift
-        // by the byte's place in its dword, which is no shift where the byte is on 4. (A first
-        // form took a branch for each case and loaded the dwords in both arms: the driver's
-        // code of 150 compute programs had 51 times the by-address loads of the slot path's.)
         let c = self.cur;
-        let (k3, zero, k31) = (self.s.m.i32(3), self.s.m.i32(0), self.s.m.i32(31));
+        let (known, low_bits) = self.s.m.low_bits(byte, 8);
+        if known >= 2 && low_bits & 3 == 0 {
+            return self.raw_words(h, byte, count, true);
+        }
+
+        // Read the surrounding dwords once. Insert the next dword's low bits
+        // above the shifted current dword. Width zero preserves the current
+        // dword, and masking the offset keeps it legal in that case too.
+        let (k3, k31, k32) = (self.s.m.i32(3), self.s.m.i32(31), self.s.m.i32(32));
         let within = self.s.m.bin(c, Bin::And, byte, k3);
-        let on4 = self.s.m.cmp(c, pred::EQ, within, zero);
         let aligned = self.title_and(byte, !3);
-        let around = self.raw_dwords(h, aligned, count + 1);
-        let c = self.cur;
-        let k32 = self.s.m.i32(32);
+        let around = self.raw_words(h, aligned, count + 1, true);
         let down = self.s.m.bin(c, Bin::Shl, within, k3);
-        // (32 - down, kept below 32: where the byte is on 4 the high part is not used.)
         let up = self.s.m.bin(c, Bin::Sub, k32, down);
         let up = self.s.m.bin(c, Bin::And, up, k31);
         (0..count as usize)
             .map(|k| {
                 let low = self.s.m.bin(c, Bin::LShr, around[k], down);
-                let high = self.s.m.bin(c, Bin::Shl, around[k + 1], up);
-                let joined = self.s.m.bin(c, Bin::Or, low, high);
-                self.s.m.select(c, on4, around[k], joined)
+                self.s.op(c, "quaternary.i32", Attr::ReadNone, self.s.t.i32, 53, &[down, up, around[k + 1], low])
             })
             .collect()
     }
@@ -8079,8 +8077,18 @@ impl<'a> Lower<'a> {
     /// `x = 0` are one dword out of the view and its first one, where one
     /// call from `x - 4` on would read both out of it.
     fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        self.raw_words(h, addr, count, false)
+    }
+
+    fn raw_words(&mut self, h: V, addr: V, count: u32, integer: bool) -> Vec<V> {
         let c = self.cur;
-        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let i32t = self.s.t.i32;
+        let (op, ret) = if integer {
+            ("rawBufferLoad.i32", self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]))
+        } else {
+            ("rawBufferLoad.f32", self.s.t.res_ret)
+        };
+        let (u, al) = (self.s.m.undef(i32t), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
@@ -8088,15 +8096,15 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
-                "rawBufferLoad.f32",
+                op,
                 Attr::ReadOnly,
-                self.s.t.res_ret,
+                ret,
                 139,
                 &[h, a, u, mask, al],
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                out.push(if integer { x } else { self.as_int(x) });
             }
         }
         out
@@ -8352,12 +8360,9 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Pass B: `count` dwords at byte `addr` of the constant buffer view a kind-1 record names
-    /// (xuma-gpu-vk `descriptor::views::constant_words`: `w0` = address bits 0-31, `w1` bits
-    /// 0-14 = address bits 32-46, bits 15-29 the size code: below 2^14 bytes, else
-    /// `(code & 0x3fff) << 8`), read from title memory; a dword past the view's size reads 0, as a
-    /// constant buffer read past its end does.
-    fn constant_by_address(&mut self, w0: V, w1: V, addr: V, count: u32) -> Vec<V> {
+    /// Decode the kind-1 record's address bits 32-46 and size. Bits 15-29
+    /// of `w1` hold a byte count below 2^14, otherwise bits 15-28 count 256-byte units.
+    fn constant_address_and_size(&mut self, w1: V) -> (V, V) {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (m15, k15, k14, k8) = (k(self, 0x7fff), k(self, 15), k(self, 1 << 14), k(self, 8));
@@ -8369,6 +8374,13 @@ impl<'a> Lower<'a> {
         let units = self.s.m.bin(c, Bin::And, code, m14);
         let big = self.s.m.bin(c, Bin::Shl, units, k8);
         let size = self.s.m.select(c, small, code, big);
+        (hi, size)
+    }
+
+    /// Read dwords from an inline constant view. Dwords past its size read zero.
+    fn constant_by_address(&mut self, w0: V, hi: V, size: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let lo = self.s.m.bin(c, Bin::Add, w0, addr);
         let carry = self.s.m.cmp(c, pred::IULT, lo, w0);
         let (one, zero) = (k(self, 1), k(self, 0));
@@ -10156,14 +10168,7 @@ impl<'a> Lower<'a> {
         let p_hi = self.s.m.bin(c, Bin::Add, p_hi, carry);
         // A constant buffer view named whole (`constant_by_address`'s decoding).
         let is_const = of_kind(self, 1);
-        let (m15, k15, k14, m14) = (k(self, 0x7fff), k(self, 15), k(self, 1 << 14), k(self, 0x3fff));
-        let c_hi = self.s.m.bin(c, Bin::And, w1, m15);
-        let code = self.s.m.bin(c, Bin::LShr, w1, k15);
-        let code = self.s.m.bin(c, Bin::And, code, m15);
-        let small = self.s.m.cmp(c, pred::IULT, code, k14);
-        let units = self.s.m.bin(c, Bin::And, code, m14);
-        let big = self.s.m.bin(c, Bin::Shl, units, k8);
-        let c_size = self.s.m.select(c, small, code, big);
+        let (c_hi, c_size) = self.constant_address_and_size(w1);
         let pick = |l: &mut Self, entry: V, placed: V, constant: V| {
             let x = l.s.m.select(c, is_const, constant, zero);
             let x = l.s.m.select(c, is_placed, placed, x);
@@ -10237,20 +10242,21 @@ impl<'a> Lower<'a> {
     /// view's bytes reads 0, as the console's range-checked load and the host's descriptor give
     /// it. Goes on in another block.
     fn direct_load(&mut self, view: &DirectView, off: V, count: u32, guard: Option<V>) -> Vec<V> {
-        let (h, byte, _) = self.direct_memory(view, off, 4, guard, false, false);
+        let (h, byte, inside) = self.direct_memory(view, off, 4, guard, false, false);
         let words = self.exact_dwords(h, byte, count);
         let c = self.cur;
         let zero = self.s.m.i32(0);
+        // Share the offset check across all returned dwords. With `off` inside,
+        // subtracting it from size also rules out wrap of `off + end`.
+        let remaining = self.s.m.bin(c, Bin::Sub, view.size, off);
+        let remaining = self.s.m.select(c, inside, remaining, zero);
         words
             .into_iter()
             .enumerate()
             .map(|(k, x)| {
                 let end = self.s.m.i32(4 * k as u32 + 4);
-                let need = self.s.m.bin(c, Bin::Add, off, end);
-                let fits = self.s.m.cmp(c, pred::IULE, need, view.size);
-                let no_wrap = self.s.m.cmp(c, pred::IUGE, need, off);
-                let inside = self.s.m.bin(c, Bin::And, fits, no_wrap);
-                self.s.m.select(c, inside, x, zero)
+                let fits = self.s.m.cmp(c, pred::IULE, end, remaining);
+                self.s.m.select(c, fits, x, zero)
             })
             .collect()
     }
@@ -10332,21 +10338,33 @@ impl<'a> Lower<'a> {
         let is_view = self.s.m.cmp(c, pred::EQ, tag, tagk);
         let kind_one = self.s.m.cmp(c, pred::EQ, kind, one);
         let is_constant = self.s.m.bin(c, Bin::And, is_view, kind_one);
-        let at = self.begin_guarded(Some(is_constant));
-        let values = self.constant_by_address(w0, w1, addr, count);
-        let zero = self.s.m.i32(0);
-        let pairs: Vec<(V, V)> = values.iter().map(|&x| (x, zero)).collect();
-        let by_address = self.end_guarded(at, &pairs);
-        let c = self.cur;
-        let t = self.s.m.bool(true);
-        let other = self.s.m.bin(c, Bin::Xor, is_constant, t);
-        let handled = self.begin_guarded(Some(other));
+        // Decode the immutable fields before branching, so a later access can
+        // reuse the decode regardless of which arm the earlier access took.
+        let (hi, size) = self.constant_address_and_size(w1);
+        let m = &mut self.s.m;
+        let (inline, heap, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(c, Term::CondBr(is_constant, inline, heap));
+
+        self.cur = inline;
+        let by_address = self.constant_by_address(w0, hi, size, addr, count);
+        let inline_tail = self.cur;
+        self.s.m.terminate(inline_tail, Term::Br(join));
+
+        self.cur = heap;
         let through_heap = through(self)?;
         if through_heap.len() != by_address.len() {
             return Err("a constant buffer read of two lengths");
         }
-        let pairs: Vec<(V, V)> = through_heap.iter().zip(&by_address).map(|(&a, &b)| (a, b)).collect();
-        Ok(self.end_guarded(handled, &pairs))
+        let heap_tail = self.cur;
+        self.s.m.terminate(heap_tail, Term::Br(join));
+
+        self.cur = join;
+        let m = &mut self.s.m;
+        Ok(by_address.into_iter().zip(through_heap).map(|(a, b)| {
+            let phi = m.phi(join, m.type_of(a));
+            m.set_phi(phi, vec![(a, inline_tail), (b, heap_tail)]);
+            phi
+        }).collect())
     }
 
     /// Read the descriptor record `[tag, w0, w1]` at heap byte offset `byte`,
@@ -10371,13 +10389,10 @@ impl<'a> Lower<'a> {
         // record) instead of a raw device address past the window's buffers (GPU page fault:
         // device loss vk117-vk123, with every entry descriptor null).
         let c = self.cur;
-        let (k8, end) = (self.s.m.i32(0xFF), self.s.m.i32(1 << (super::shader::TITLE_ADDRESS_BITS - 32)));
-        let high = self.s.m.bin(c, Bin::And, hi, k8);
-        let inside = self.s.m.cmp(c, pred::IULT, high, end);
-        let inside_hi = self.s.m.cmp(c, pred::EQ, hi, high);
-        let inside = self.s.m.bin(c, Bin::And, inside, inside_hi);
+        let end = self.s.m.i32(1 << (super::shader::TITLE_ADDRESS_BITS - 32));
+        let inside = self.s.m.cmp(c, pred::IULT, hi, end);
         let at = self.s.m.select(c, inside, at, zero);
-        let hi = self.s.m.select(c, inside, high, zero);
+        let hi = self.s.m.select(c, inside, hi, zero);
         let h = self.s.title_handle(if self.memory_read_only { 0 } else { 1 });
         self.s.hi_of.insert(at, hi);
         let [tag, w0, w1] = self.descriptor_dwords(h, at, Tag::DescriptorLoad);
