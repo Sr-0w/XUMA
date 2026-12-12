@@ -423,8 +423,9 @@ pub fn buffer_view_range(base: u64, size: u64, unordered: bool, words: &[u32; 10
 }
 
 /// A buffer view as the renderer makes it: its first element, element count and size, the title
-/// range it shows, and whether the resource's size cut it (the description asks for more bytes
-/// than the resource holds past its first element).
+/// range it shows (its elements: `desc::buffer_span`), and whether that range reaches past the
+/// resource's bytes (counted by the renderer, never cut: the shaders bound their reads by the
+/// elements).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewSpan {
     pub first: u64,
@@ -432,11 +433,11 @@ pub struct ViewSpan {
     pub element: u64,
     pub at: u64,
     pub len: u64,
-    pub clamped: bool,
+    pub past_resource: bool,
 }
 
 /// The [`ViewSpan`] of a buffer view (an SRV's or a UAV's ten description words) over a buffer at
-/// `base` of `size` bytes, as `EntryWriter::buffer` computes it.
+/// `base` of `size` bytes, as `EntryWriter::buffer` computes it (`desc::buffer_span`).
 pub fn buffer_view_span(base: u64, size: u64, unordered: bool, words: &[u32; 10]) -> Option<ViewSpan> {
     if words[1] != crate::desc::DIM_BUFFER {
         return None;
@@ -444,16 +445,15 @@ pub fn buffer_view_span(base: u64, size: u64, unordered: bool, words: &[u32; 10]
     let r = crate::desc::buffer(!unordered, words);
     let e = crate::desc::Access::of(words[0], &r)?.element();
     let off = r.first.saturating_mul(e);
-    let want = r.count.saturating_mul(e);
-    let len = want.min(size.saturating_sub(off));
-    Some(ViewSpan { first: r.first, count: r.count, element: e, at: base + off, len, clamped: len < want })
+    let len = r.count.saturating_mul(e);
+    Some(ViewSpan { first: r.first, count: r.count, element: e, at: base + off, len, past_resource: off.saturating_add(len) > size })
 }
 
 impl std::fmt::Display for ViewSpan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "first {} count {} x{} -> {:#x}+{:#x}", self.first, self.count, self.element, self.at, self.len)?;
-        if self.clamped {
-            write!(f, " CLAMPED by the resource (asked {:#x})", self.count * self.element)?;
+        if self.past_resource {
+            write!(f, " PAST THE RESOURCE")?;
         }
         Ok(())
     }
@@ -562,17 +562,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_view_says_when_its_resource_cut_it() {
+    fn a_view_holds_its_elements_and_says_when_it_passes_its_resource() {
         // A typed R32 view (format 42, 4 bytes) of 1799 elements from element 10 over a resource
-        // of 0xf60 bytes: it asks 0x1c1c bytes, the resource holds 0xf60 - 40 past its first one.
+        // of 0xf60 bytes: it holds its 0x1c1c bytes (as the renderer makes it, desc::buffer_span),
+        // past the resource's end.
         let srv = [42, crate::desc::DIM_BUFFER, 0x1688, 0, 10, 0, 1799, 0, 0, 0];
         let s = buffer_view_span(0x1000, 0xf60, false, &srv).unwrap();
-        assert_eq!((s.first, s.count, s.element, s.at, s.len, s.clamped), (10, 1799, 4, 0x1000 + 40, 0xf60 - 40, true));
-        assert!(s.to_string().contains("CLAMPED by the resource (asked 0x1c1c)"));
-        // The same view of 974 elements over a large resource: whole, not clamped.
+        assert_eq!((s.first, s.count, s.element, s.at, s.len, s.past_resource), (10, 1799, 4, 0x1000 + 40, 0x1c1c, true));
+        assert!(s.to_string().ends_with("PAST THE RESOURCE"));
+        let r = crate::desc::buffer(true, &srv);
+        assert_eq!(crate::desc::buffer_span(&r, &crate::desc::Access::of(42, &r).unwrap(), 0xf60), (40, s.len), "the renderer's span");
+        // The same view of 974 elements over a large resource: inside it.
         let srv = [42, crate::desc::DIM_BUFFER, 0x1688, 0, 0, 0, 974, 0, 0, 0];
         let s = buffer_view_span(0x1000, 0x10000, false, &srv).unwrap();
-        assert_eq!((s.len, s.clamped), (0xf38, false));
+        assert_eq!((s.len, s.past_resource), (0xf38, false));
         assert_eq!(buffer_view_range(0x1000, 0x10000, false, &srv), Some((0x1000, 0xf38)));
     }
 
@@ -641,9 +644,9 @@ mod tests {
     #[test]
     fn a_structured_view_covers_its_elements() {
         // An SRV of 64 elements of 48 bytes (a palette of 16 bones of 3 float4) from element 2:
-        // over a buffer of 2 KiB it ends with the buffer, over a larger one with its elements.
+        // it holds its elements, over a buffer of 2 KiB as over a larger one (desc::buffer_span).
         let srv = [0, crate::desc::DIM_BUFFER, 0x1688, 0, 2, 0, 64, 48, 0, 0];
-        assert_eq!(buffer_view_range(0x1000_0000, 0x800, false, &srv), Some((0x1000_0000 + 96, 0x800 - 96)));
+        assert_eq!(buffer_view_range(0x1000_0000, 0x800, false, &srv), Some((0x1000_0000 + 96, 64 * 48)));
         assert_eq!(buffer_view_range(0x1000_0000, 0x10000, false, &srv), Some((0x1000_0000 + 96, 64 * 48)));
         // A raw UAV (format R32_TYPELESS, raw flag) of 16 words.
         let uav = [39, crate::desc::DIM_BUFFER, 0, 0, 16, 0, 0, 0, 1, 0];
