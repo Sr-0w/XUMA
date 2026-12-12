@@ -3,8 +3,8 @@
 What vkback did that was measured and kept, and where each item stands in xuma-render: present,
 made unnecessary, incompatible, or missing (and then re-implemented here, on umem's ledger and
 budget, not as vkback did it). Branch `xuma/memory-conformance`. It changes with the code.
-**Status: section 1 (card memory) done for staging, tables and alignment; the residency policy
-and the rest of the inventory are in progress.**
+**Status: section 1 (card memory) ported: staging, run tables, alignment, the wait at the limit;
+section 2 is the inventory, with what was not checked said in each table.**
 
 ## 1. Card memory: pressure and residency
 
@@ -63,13 +63,101 @@ inventory. What this step ports, by rule:
 * GPU: `xr-fill-probe` (9 shapes, 0 bytes differ) with the host run tables and the aligned image
   ranges; xuma-render lib 59 passed; policy 7.
 
-## 2. Inventory (in progress)
+## 2. Inventory by area
 
-To cover next, in this order: allocation and sub-allocation (arena classes and lifetimes), staging
-and upload rings, hot-path locks and allocations, copies / barriers / submissions, caches (detile
-runs, views, samplers, pipelines), RDNA2 specifics. Sources: `vkback/src`, the Git history of
-vkback, umem and xuma-gpu-vk, `docs/xuma/runs/`, pass-a*.md, texture-latency.md, refill-volume.md,
-streaming.md, larp-audit.md, STATE.md.
+Status words: **present** (in xuma-render or in a component both renderers share), **obsolete**
+(it only made a mechanism the render core does not have cheaper: the slot mirror, per-frame
+descriptor writes, holds released at presents, global bind waits), **ported** (re-implemented
+here), **missing** (to port, with what decides it), **to measure** (a counter of the report says
+whether it matters). Evidence is the code named; "checked" means read in both renderers, "not
+checked" means the render side was not read yet.
+
+### 2.1 Texture memory: allocation, sub-allocation, classes, lifetimes
+
+| Optimization (vkback) | Measure that validated it | In xuma-render |
+|---|---|---|
+| Images suballocated from large device-local blocks, one `vkAllocateMemory` per block (`arena.rs`) | tex-r10: an allocation per image was most of an image's creation | **present** (`images.rs` `Blocks`, 256 MiB; xr46) |
+| Free ranges found in O(log n), exact size at the alignment | xr50 (32 s of allocation in 3 minutes with the linear list) | **present** + **ported** (`alloc_aligned`, section 1) |
+| Render targets, depth and large images on memory of their own (the driver's dedicated allocations) | `imgmake.rs` | **present** (`images.rs`: attachments and > 64 MiB) |
+| Buffers suballocated from blocks: the AMD Windows driver allows a few thousand live allocations (`bufheap.rs`) | vk130: 104,495 RT builds dropped at 9,662 structures | **present** for RT (`rt.rs` `AsHeap`, lease heaps) and, since section 1, for the run tables; **to watch**: every `Gpu::buffer` is one allocation (the report's object counts per account) |
+| The next block made ahead, off the renderer's thread, only while it fits the budget (`arena.rs` maker, `allocate_memory_within`) | step 4 | **to measure**: `memory_us` in the image stats. Rule 3 allows it (the maker shares no lock with the workers) |
+| Classes by lifetime (streamed textures apart from long-lived ones, so that blocks empty whole) | none found: vkback's arena had one class; its evacuation existed because blocks did not empty | **not a vkback acquis**. A design question for the render core: placed (streamed) textures and object textures share blocks today |
+| Block evacuation (`residency.rs` `evacuate`) | `memory_contracts.rs` P1-11 | **missing**, deferred: xr56's blocks were full; decided by `blocks` x 256 MiB against `block_bytes_used` in the next runs |
+
+### 2.2 Residency and card-memory pressure
+
+Section 1, plus:
+| Optimization | Measure | In xuma-render |
+|---|---|---|
+| One budget for all card memory, by account, limits from the device's budget (`umem::budget`) | M5, remediation step 4 | **present** (shared; every allocation of the render core goes through `budget::allocate_memory`) |
+| Residency priorities per account (`VK_EXT_memory_priority`: what the card reads every frame first, transfer memory last; larp City's tiers) | larp-audit.md; `budget::priority` | **present** (applied inside `budget::allocate_memory`: the render core's accounts get them) |
+| The reserve search only when something may have become evictable (`Reserve`, `ReserveStamp`) | audit C3: 6-31 ms a present; pass D: 35 ms a frame at the boat | **obsolete as written** (it made the old slot-named eviction search cheap). The render core's eviction (`placed.rs` `placed_pressure`) must keep the property: no scan of every texture at every present when nothing can go. Main agent's file: to check there |
+| Title write-combined memory on the card, spill to GTT (`TITLE_VRAM_MAX`) | boxon-hle `umem.rs` | **present** (section 1) |
+| Card copies and replicas of title pages the card reads steadily (`cardcopy.rs`, `replica.rs`) | vk427: two programs 1.48 -> 1.22 and 1.35 -> 1.01 ms | **missing, and not to port as it was**: they rest on the slot path's views. The render core reads title buffers by address through the window; whether a steady-read set should live on the card is pass A's open question, to decide on a GPU profile of the render core, not by porting |
+
+### 2.3 Staging, uploads, buffer reuse
+
+| Optimization | Measure | In xuma-render |
+|---|---|---|
+| Bounded fill ring with waits (`fill.rs`) | vk309 | **ported** (section 1) |
+| Run tables off the card, shared | `fill.rs` | **ported** (section 1) |
+| Detile runs cached by shape | vk309: 21 us a texture | **present** (`fill.rs` `runs`) |
+| Fills as a GPU detile batched in the setup job ahead of the lists | texture-latency.md, streaming.md 1 | **present** (`fill.rs`, the setup tape) |
+| Refills put off when the ring is busy (`Prepared::Busy`, `defer`) instead of waiting | `fill.rs`: ring waits 0-171 against 276-291 ms per 45 s | **missing**: the staging bound waits for first fills and refills alike. To port if `waits at the bound` shows up in a run: a refill may wait one Execute, a first fill may not |
+| Upload ring for CPU uploads (a buffer per upload was GTT that grew) | `fill.rs` `upload_info` | not checked (`render/src/ring.rs`) |
+| Zero pieces shared (`ZERO_BYTES`), row tables | `fill.rs` | not checked |
+
+### 2.4 Hot paths: allocations and locks
+
+| Optimization | Measure | In xuma-render |
+|---|---|---|
+| Lists recorded on workers (tapes) | perf-spikes hand-off 10-11; render-core.md | **present** by design (`parallel.rs`, rule 3) |
+| Derived registrations and guard requests by the batch | vk309: 123 us + 46 us a texture | **ported** (pass 1: umem `regbatch`) |
+| Registry lookups indexed, batches applied in linear time | pass 1 | **ported** |
+| Slot cache, slot store, slot release, per-slot state machine (`slotcache.rs`, `slotstore.rs`, `slotwrite.rs`, `slotrelease.rs`, `slotstable.rs`, `descjob.rs`) and everything that made them cheaper | vk452: 238k slot reads a frame | **obsolete** (rule 2: the render core has no slot mirror) |
+| Lock waits instrumented (`umem::lockwait`) | vk314: 20 s of the renderer off the CPU | **present** (shared) |
+| Renderer and recorder threads at above normal (`prio.rs`, `XUMA_RENDER_PRIORITY=1`, off by default) | issue #1; never made the default | **present** for the renderer's thread (the bridge raises it), **missing** for the render core's list and pipeline workers under the switch. An opt-in A/B, not an acquis: low priority |
+
+### 2.5 Copies, barriers, submissions
+
+| Optimization | Measure | In xuma-render |
+|---|---|---|
+| Exact barriers between barrier points (`sync.rs`, `barsites.rs`) | contract C9 | **present** by design (`barrier.rs`, rule 4): not compared site by site |
+| Submission off the renderer's thread (`submit.rs` `start_submitter`) | stream-spikes: binds sent by the next submission cost up to 120-140 ms p99 | **to measure**: `queue_us` in the report (the front submits itself). umem's bind sender thread, which was the larger part, is **present** (shared, `binds.rs`) |
+| Command buffers recorded and freed by their worker, pools trimmed (`cbpool.rs`) | cmdpool-fault diagnostics | **present** (`parallel.rs`: each worker's own transient pool; freed by the timeline) |
+| Sparse binds coalesced, merged, sent by a thread, ordered against submissions (`binds.rs`) | streaming hand-offs 3-4, stream-spikes | **present** (umem, shared). Rule 4 asks for binds ordered by range, not one global dependency: `submit_wait` is one dependency per submission; to look at with a run that shows bind waits |
+| Queue-ordered page-mapping copies at their event | pass 2 (D16) | **ported** |
+| Holds released by the real writer, not at presents | render-core.md | **present** (pass 2: `sched.rs`) |
+
+### 2.6 Caches and reuse
+
+| Optimization | Measure | In xuma-render |
+|---|---|---|
+| Pipelines made on workers, draws wait (no drops), cache on disk in shards (`pipejob.rs`, `pipewait.rs`) | verify r1; vk24-vk25 (shard size) | **present** (`compile.rs`, `pipelines.rs`, `wait_pipelines`, `warm.rs`) |
+| Views made once per image and description | rule 2 | **present** (`images.rs` `views`, `views.rs`) |
+| Samplers made once per description | | **present** (`renderer.rs` `sync_samplers`, `sampler.rs`) |
+| Detile runs per shape | vk309 | **present** |
+| Placed views shared per texture and view | xr46 | **present** (`placed.rs`) |
+
+### 2.7 RDNA2 and the AMD Windows driver
+
+| Fact or optimization | Evidence | In xuma-render |
+|---|---|---|
+| Sparse binds take effect without waiting for their wait semaphores: the bind sender meets each batch's dependencies on the CPU | memory-tests.md T2 (5-9 of 64 pages wrong without) | **present** (umem `binds.rs`) |
+| A few thousand live allocations at most | vk130 | **present** (blocks; 2.1) |
+| No D24 attachments: 24-bit depth as D32 float | `images.rs` `depth_format` | **present** |
+| Pipeline cache data past a size is saved in part only: shards | pipelines.rs (vk24-vk25) | **present** |
+| CPU reads of card memory are very slow (0.01 GB/s): nothing the CPU reads lives there | umem `Config::force_kind` note; pass A | **present** (placement by attribute); the run tables keep it (host memory, written once) |
+| Device-generated commands for ExecuteIndirect, descriptor buffers, memory priority | `indirect.rs`, `heap.rs`, `budget.rs` | **present** |
+| Card memory oversubscribed pages to system memory and the GPU falls to 1 fps before any error | xr51 (16.4 of 15 GB, 1.3 fps, then lost) | **the reason for section 1**: the budget's limit must hold before the driver's |
+
+### What is left to do, in order
+
+1. Read the next run's numbers (section 1's expectations) and decide: evacuation, the owners'
+   eviction called from `make_room`, refills put off at the staging bound.
+2. `memory_us` and `queue_us`: blocks made ahead, a submission thread, only if they show.
+3. Not checked yet: the upload ring (`ring.rs`), zero pieces, barriers site by site, the
+   census's cost in `placed.rs` (main agent's).
 
 ## Coordination
 
