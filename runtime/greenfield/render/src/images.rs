@@ -83,6 +83,9 @@ pub struct ImageStats {
     pub made: u64,
     pub views: u64,
     pub refused_format: u64,
+    /// Images refused because the device cannot make them so (format, usage and flags, or
+    /// extent, levels, layers, samples past its limits for them): rule 32.
+    pub refused_unsupported: u64,
     pub refused_view: u64,
     pub min_lod_ignored: u64,
     pub destroyed: u64,
@@ -251,6 +254,8 @@ pub struct Images {
     device_full: u32,
     /// The renderer's timeline: waited on at the card's limit (`make_room`).
     timeline: vk::Semaphore,
+    /// The device's limits for an image of (format, type, usage, flags): asked once each.
+    support: HashMap<(i32, i32, u32, u32), Option<vk::ImageFormatProperties>>,
     pub stats: ImageStats,
 }
 
@@ -300,6 +305,26 @@ pub fn depth_format(dxgi: u32) -> Option<vk::Format> {
         53 | 55 | 56 => vk::Format::D16_UNORM,
         _ => return None,
     })
+}
+
+/// Whether the device's limits `props` for an image's format, type, usage and flags (None: the
+/// device does not make it at all) hold an image of this extent, levels, layers and samples.
+fn image_fits(props: Option<&vk::ImageFormatProperties>, extent: vk::Extent3D, mips: u32, layers: u32, samples: vk::SampleCountFlags) -> Result<(), String> {
+    let Some(p) = props else { return Err("the device does not make this format with this usage and flags".into()) };
+    let m = p.max_extent;
+    if extent.width > m.width || extent.height > m.height || extent.depth > m.depth {
+        return Err(format!("extent past the device's {}x{}x{}", m.width, m.height, m.depth));
+    }
+    if mips > p.max_mip_levels {
+        return Err(format!("{mips} levels, the device {}", p.max_mip_levels));
+    }
+    if layers > p.max_array_layers {
+        return Err(format!("{layers} layers, the device {}", p.max_array_layers));
+    }
+    if !p.sample_counts.contains(samples) {
+        return Err(format!("{samples:?} samples, the device {:?}", p.sample_counts));
+    }
+    Ok(())
 }
 
 /// Whether an image may be viewed as cubes: a single-sampled 2D image of six layers or more, square
@@ -492,6 +517,19 @@ impl Images {
             create |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
         let samples = vk::SampleCountFlags::from_raw(info.samples.max(1));
+        // The device must be able to make it so (VUID-VkImageCreateInfo-imageCreateMaxMipLevels-02251,
+        // -extent-02252..02254, -mipLevels-02255, -arrayLayers-02256, -samples-02258): an image it
+        // cannot make is refused, said, never made in another form.
+        let props = *self.support.entry((format.as_raw(), ty.as_raw(), usage.as_raw(), create.as_raw())).or_insert_with(|| {
+            // SAFETY: a query on the live physical device.
+            unsafe { g.instance.get_physical_device_image_format_properties(g.pdev, format, ty, vk::ImageTiling::OPTIMAL, usage, create) }.ok()
+        });
+        if let Err(why) = image_fits(props.as_ref(), extent, info.mips.max(1) - base, layers.max(1), samples) {
+            self.stats.refused_unsupported += 1;
+            let what = format!("image {}x{}x{} {format:?} {ty:?} usage {usage:?} flags {create:?}: {why}", extent.width, extent.height, extent.depth);
+            umem::loud::fail("xuma-render: an image the device cannot make (not made)", || what.clone());
+            return Err(what);
+        }
         let ci = vk::ImageCreateInfo::default()
             .flags(create)
             .image_type(ty)
@@ -968,6 +1006,21 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// An image past what the device makes is refused, with the reason (the device's limits for its
+    /// format, usage and flags: none at all, or extent, levels, layers, samples past them).
+    #[test]
+    fn an_image_the_device_cannot_make_is_refused() {
+        let e = |w, h, d| vk::Extent3D { width: w, height: h, depth: d };
+        let p = vk::ImageFormatProperties { max_extent: e(16384, 16384, 1), max_mip_levels: 15, max_array_layers: 2048, sample_counts: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4, max_resource_size: u64::MAX };
+        let one = vk::SampleCountFlags::TYPE_1;
+        assert!(image_fits(Some(&p), e(4096, 4096, 1), 13, 1, one).is_ok());
+        assert!(image_fits(None, e(4, 4, 1), 1, 1, one).is_err(), "a format the device does not make (three-channel 32-bit as a sampled image)");
+        assert!(image_fits(Some(&p), e(32768, 16, 1), 1, 1, one).is_err());
+        assert!(image_fits(Some(&p), e(16, 16, 1), 16, 1, one).is_err());
+        assert!(image_fits(Some(&p), e(16, 16, 1), 1, 4096, one).is_err());
+        assert!(image_fits(Some(&p), e(16, 16, 1), 1, 1, vk::SampleCountFlags::TYPE_8).is_err());
+    }
+
     /// A cube view of an image that is not cube-compatible is refused (VUID-VkImageViewCreateInfo-image-01003).
     #[test]
     fn no_cube_view_of_an_image_that_is_not_cube_compatible() {
