@@ -116,6 +116,47 @@ counted (`images_refused_format`, 0 in xr54); depth 24 as D32F (exact).
   written back" and counted. Unknown and short events counted.
 * **F9–F16** as in the table and the commit messages.
 
+## Second round (after the first 20 commits were integrated, main ea9eb4e)
+
+Claims (ownership matrix): new files `render/src/writeback.rs`, `renderer/back.rs`,
+`bin/xr-writeback-probe.rs`; small edits in `renderer.rs` (two hook lines, fields), `alias.rs`,
+`review.rs`, `present.rs`, `gfx.rs`; title side `crates/xuma-gpu-vk/src/queue.rs` (`present`
+only) and `frame` (`decode.rs` Present, `d3d.rs` `present_planes`). Nothing in `images.rs`,
+`fill.rs`, `placed.rs`, `census.rs`, `sync_samplers`, the translator.
+
+| # | What | Files |
+|---|---|---|
+| W1 | Write-back of a GPU-written texture into title memory: mechanism (reverse of a fill, swapped detile runs) and GPU probe | `writeback.rs`, `bin/xr-writeback-probe.rs` |
+| W2 | When: only a written texture known to be read through title memory (a placed view of another shape over it), only after a submission whose lists may write it (the title's barriers, copies, resolves, target records); the write is told to the derived registry, which refills the reader | `renderer/back.rs`, hooks |
+| P1 | Present planes recorded whole on the title side (72-byte plane parameters, every plane's resources and source rectangles, read guarded); decoded (`present_planes`); the core shows the first plane's source rectangle, counts other colour spaces and extra planes | `queue.rs`, `frame`, `review.rs`, `present.rs` |
+| G1 | `ALPHA_FACTOR` blend factors multiplied colour by the constant's colour, not its alpha | `gfx.rs` |
+
+Design rules: W2 looks at a list's calls only while a read texture exists (nothing per frame
+otherwise), writes back in a submission of its own ordered by memory barriers on the queue (no
+CPU hold, no lock), and leaves refills to the registry's rule. P1 costs one small record per
+present.
+
+W1/W2 limits, to do next (needs the written copies in the derived registry by page, an edit of
+`texture_made`/`gone`/`reach` to agree with Fable 2):
+* the SYNC before a CPU store (`over_pages_at_position` -> write back the copies ahead -> answer
+  the token with the submission's value; then the store is applied to the image by a fill);
+  today answered "nothing written back" and counted. The title side marks the textures a
+  list's copies write at each Execute (`pagesync::early`), so SYNC events can come under the
+  core; xr54's stall dumps show no thread waiting on one (checked), so none came in that run;
+* a CPU *read* of a written texture: no fact tells it (reads are not guarded); vkback used a
+  fixed list of shapes, which is not generic and was not brought over;
+* a reader that is itself a placed texture over a placed written texture is "contested" by the
+  placed rule and ends at each write-back instead of refilling (it is made again when named).
+
+Reviewed in this round, no defect found: `gfx.rs` raster, depth, stencil, logic-op, compare and
+cull mappings (winding is right with the flipped viewport); `push.rs` (root tables are offsets
+from the view heap's start for sampler tables too, as vkback: parity, not checked against the
+translator). Noted, not fixed: depth bias of 24-bit depth made 32-bit float keeps the title's
+integer bias (another unit near 0); no tessellation state (a patch pipeline fails, counted);
+conservative raster and forced sample count ignored without a count. `indirect.rs`: argument
+types and refusals read (every refusal counted); `rt.rs` not read; video: not looked at (lowest
+priority).
+
 ## The fixes against the core's design rules (render-core.md)
 
 vkback was read for its semantics only; none of its mechanisms (slot mirror, per-slot state,
@@ -130,12 +171,14 @@ supersede rules, per-frame descriptor writes) was brought over.
 
 ## Still missing (not fixed here)
 
-1. **Write-back of GPU-written textures into title memory** (C1; `vkback` texback/cpusync): the
-   core writes none. A title CPU read, or a view of *another shape* over a written texture,
+1. **Write-back of GPU-written textures into title memory** (C1; `vkback` texback/cpusync):
+   second round W1/W2 does the case of a placed view of another shape; the SYNC and CPU-read
+   cases remain (see "Second round"). Before that: the core wrote none. A title CPU read, or a view of *another shape* over a written texture,
    reads title memory that does not hold the GPU's result (counted:
    `placed_views_over_written_mismatched`, `cpu_syncs_without_write_back`). If the black loading
    images persist after F1/F6, the review line's `first mismatch` names the shapes.
-2. **Present parameters (title side, `xuma-gpu-vk/src/queue.rs` `present`)**: plane parameters are
+2. (Done in the second round, P1, except composing a second plane and converting colour spaces.)
+   **Present parameters (title side, `xuma-gpu-vk/src/queue.rs` `present`)**: plane parameters are
    recorded with a 24-byte stride where the console's structure is 72 bytes, so source
    rectangles (a title that renders a part of its image), colour space, scale filter and every
    plane after the first never reach a renderer. To do with whoever owns the title side: record,
