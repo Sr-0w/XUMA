@@ -134,16 +134,29 @@ pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     Some(MemBarrier { src_stage, src_access, dst_stage, dst_access })
 }
 
-/// The barriers around a label (or a query result) the renderer writes into title memory: a
-/// release, the console's end-of-pipe write with its cache write-back. Every write recorded
-/// before it reaches memory, for the host too, before the label does; the label then reaches the
-/// host and the work after it. A title that polls the label reuses the memory it guards at once
-/// (vkback `label_release`, its "crash G" fix of 2026-12-09: without the host domain a GPU write
-/// could land after the label, in memory the title had already reused).
+/// The barriers around a label (or a query result, a postbuild answer) the renderer writes into
+/// title memory: the console's end-of-pipe write with its cache write-back. The write waits for
+/// every earlier command (the end of the pipe) and makes their writes available to the host
+/// (vkback's `label_release`, its "crash G" fix: the title polls the label and reuses the memory
+/// it guards at once); then the label reaches the host. Later GPU work does not wait for it, as
+/// on the console: a value wait that the label meets orders what follows it (`front`,
+/// `WaitValue`), and the timeline orders other submissions' readers.
 pub fn label_release() -> (MemBarrier, MemBarrier) {
-    let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS | S::HOST, dst_access: A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ };
-    let after = MemBarrier { src_stage: S::ALL_TRANSFER, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS | S::HOST, dst_access: A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ };
+    let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY | S::HOST, dst_access: A::TRANSFER_WRITE | A::HOST_READ };
+    let after = MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::HOST, dst_access: A::HOST_READ };
     (before, after)
+}
+
+/// Around a clear: the attachment stages and the clear stage (an image clear), writes before,
+/// reads and writes after (`front::clear`).
+pub fn clear_order() -> MemBarrier {
+    const ATT: S = S::from_raw(S::COLOR_ATTACHMENT_OUTPUT.as_raw() | S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw() | S::CLEAR.as_raw());
+    MemBarrier {
+        src_stage: ATT,
+        src_access: A::from_raw(A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
+        dst_stage: ATT,
+        dst_access: A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
+    }
 }
 
 /// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title

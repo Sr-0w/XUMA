@@ -651,28 +651,24 @@ impl ListBuilder {
                 self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
-            // The title's copies run between full barriers, as vkback's (its copy class): a copy
-            // reads and writes through the copy engine's path, which the title's state barriers do
-            // not always name (a buffer copied as a resource, CopyMemoryToMemoryX).
+            // A copy is ordered by the title's barriers (its COPY_SOURCE/COPY_DEST transitions:
+            // the transfer stages), and by the Execute boundary for resources it uses in their
+            // common state (promotion within an Execute is only valid with no earlier access).
             Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
-                let copies = self.copy_begin();
-                self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat);
-                self.copy_end(copies);
+                self.end_pass();
+                self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat)
             }
             Call::CopyTextureRegion { dst, x, y, z, src, src_box } => {
-                let copies = self.copy_begin();
-                self.copy_texture(*dst, [*x, *y, *z], *src, *src_box, cat);
-                self.copy_end(copies);
+                self.end_pass();
+                self.copy_texture(*dst, [*x, *y, *z], *src, *src_box, cat)
             }
             Call::CopyResource { dst, src } => {
-                let copies = self.copy_begin();
-                self.copy_resource(*dst, *src, cat);
-                self.copy_end(copies);
+                self.end_pass();
+                self.copy_resource(*dst, *src, cat)
             }
             Call::Resolve { dst, dst_sub, src, src_sub, .. } => {
-                let copies = self.copy_begin();
-                self.resolve(*dst, *dst_sub, *src, *src_sub, cat);
-                self.copy_end(copies);
+                self.end_pass();
+                self.resolve(*dst, *dst_sub, *src, *src_sub, cat)
             }
             Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
                 if self.ready_to_draw(cat, true, false) {
@@ -844,9 +840,8 @@ impl ListBuilder {
             }
             // A copy between title addresses.
             Call::CopyMemory { dst, src, len, .. } => {
-                let copies = self.copy_begin();
+                self.end_pass();
                 self.copy_memory(*dst, *src, *len, cat);
-                self.copy_end(copies);
             }
             // The title's synchronisation point in the list: everything before it done and
             // visible to everything after it.
@@ -1464,21 +1459,6 @@ impl ListBuilder {
         self.stats.passes += 1;
     }
 
-    /// Before a title copy: everything before it done and visible to it.
-    fn copy_begin(&mut self) -> u64 {
-        self.end_pass();
-        self.emit(barrier::transition(0, 0));
-        self.stats.copies
-    }
-
-    /// After a title copy: its writes done and visible to everything after it (nothing when the
-    /// copy was not made: `copies` before it).
-    fn copy_end(&mut self, copies: u64) {
-        if self.stats.copies != copies {
-            self.emit(barrier::transition(0, 0));
-        }
-    }
-
     /// A barrier into the tape (not again when the tape's last op is the same barrier: two copies
     /// in a row share theirs). One whose source covers attachment output orders every attachment
     /// write before it: the pass written images are forgotten.
@@ -1490,7 +1470,9 @@ impl ListBuilder {
         }
         type S = vk::PipelineStageFlags2;
         let s = m.src_stage;
-        if s.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS) || s.contains(S::COLOR_ATTACHMENT_OUTPUT | S::LATE_FRAGMENT_TESTS) && m.src_access.contains(vk::AccessFlags2::MEMORY_WRITE) {
+        type A = vk::AccessFlags2;
+        let attachment_writes = A::MEMORY_WRITE | A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        if s.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS) || s.contains(S::COLOR_ATTACHMENT_OUTPUT | S::LATE_FRAGMENT_TESTS) && m.src_access.intersects(attachment_writes) {
             self.attached_len = 0;
             self.attached_full = false;
         }
@@ -1696,10 +1678,13 @@ impl ListBuilder {
             return;
         }
         self.stats.clears += 1;
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE };
-        let after = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE };
+        // A clear is a render-target (or depth) operation: D3D12 orders it with the target's
+        // draws and clears, and the title's barriers into and out of the target state name the
+        // attachment stages. The clear runs in the attachment stages (in a pass) or the clear
+        // stage (an image clear), so it is ordered after, and before, both: the title's barriers
+        // chain through the attachment stages to it and from it.
+        let before = barrier::clear_order();
+        let after = barrier::clear_order();
         if !rects.is_empty() || t.slices {
             let whole = [frame::d3d::Rect { left: 0, top: 0, right: t.extent.width as i32, bottom: t.extent.height as i32 }];
             let rects = if rects.is_empty() { &whole[..] } else { rects };
@@ -1752,14 +1737,14 @@ impl ListBuilder {
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.range };
         // The clear writes after what came before and before what follows: a pass loading the
         // image after it read it unsynchronised (read after write, sync validation in xr17).
-        self.emit(MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::CLEAR, dst_access: A::TRANSFER_WRITE });
+        self.emit(before);
         // SAFETY: plain union reads of the value this clear made for its own aspect.
         if depth {
             self.tape.op(Op::ClearDepth { image: t.image, value: unsafe { v.depth_stencil }, range });
         } else {
             self.tape.op(Op::ClearColor { image: t.image, value: unsafe { v.color }, range });
         }
-        self.tape.barrier(&[MemBarrier { src_stage: S::CLEAR, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.emit(after);
     }
 }
 
@@ -2013,22 +1998,24 @@ mod tests {
         type S = vk::PipelineStageFlags2;
         type A = vk::AccessFlags2;
         assert!(all[0].src_stage == S::ALL_COMMANDS && all[0].src_access.contains(A::MEMORY_WRITE));
-        assert!(all[0].dst_stage.contains(S::HOST | S::ALL_COMMANDS) && all[0].dst_access.contains(A::HOST_READ));
-        assert!(all[1].src_access.contains(A::TRANSFER_WRITE) && all[1].dst_stage.contains(S::HOST) && all[1].dst_access.contains(A::HOST_READ));
+        assert!(all[0].dst_stage == S::COPY | S::HOST && all[0].dst_access.contains(A::HOST_READ | A::TRANSFER_WRITE));
+        // Later GPU work does not wait for the label (the console's end-of-pipe write holds nothing).
+        assert!(all[1].src_access.contains(A::TRANSFER_WRITE) && all[1].dst_stage == S::HOST && all[1].dst_access == A::HOST_READ);
     }
 
-    /// Title copies run between full barriers (vkback's copy class); two in a row share one.
+    /// A clear is ordered with the attachment and clear stages only, before and after.
     #[test]
-    fn copies_run_between_full_barriers() {
-        let c = cat();
+    fn a_clear_is_ordered_in_the_attachment_and_clear_stages() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
         let mut b = ListBuilder::default();
         b.begin(Tape::default(), 7, 0);
-        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 16 }, &c, None);
-        b.call(&Call::CopyMemory { dst: 0x10_0000, src: 0x10_0100, len: 16, flags: 0 }, &c, None);
-        let t = b.finish();
-        let shape: Vec<u8> = t.ops.iter().map(|o| match o { Op::Barrier { .. } => b'B', Op::CopyBuffer { .. } => b'C', _ => b'?' }).collect();
-        assert_eq!(shape, b"BCBCB");
-        assert!(barriers(&t).iter().all(|m| m.src_stage == vk::PipelineStageFlags2::ALL_COMMANDS && m.dst_stage == vk::PipelineStageFlags2::ALL_COMMANDS));
+        b.call(&Call::ClearRtv { handle: 0x500, color: [0.0; 4], rects: vec![] }, &c, Some(&list));
+        let all = barriers(&b.finish());
+        assert_eq!(all, [barrier::clear_order(), barrier::clear_order()]);
+        assert!(!all[0].src_stage.intersects(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::COMPUTE_SHADER));
     }
 
     /// A split transition's BEGIN_ONLY half records no barrier; its END_ONLY half does.
@@ -2575,9 +2562,7 @@ mod tests {
         b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 4, src_offset: 0, len: 16 }, &c, None);
         b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, None);
         assert_eq!(b.stats.barriers, 1);
-        // The title's two barriers merged into one; then the copy's leading full barrier (the
-        // copy of an unknown buffer is not made, so no trailing one).
-        assert_eq!(b.finish().mem_barriers.len(), 2);
+        assert_eq!(b.finish().mem_barriers.len(), 1);
         // The draw without targets is drawn (a pass without attachments), counted, and its unknown
         // pipeline counted like the dispatch's.
         assert_eq!((b.stats.unknown_pipeline, b.stats.unknown_buffer, b.stats.draws_no_targets), (2, 1, 1), "a draw without targets is counted");

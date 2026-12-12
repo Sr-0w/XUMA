@@ -57,6 +57,27 @@ impl Worker {
     }
 }
 
+/// Whether part `i` of a submission is the first list of its Execute (`sent`: each part's
+/// Execute, its position in the stream): a part from its first call whose Execute is not the
+/// previous part's.
+fn starts_execute(sent: &[u64], i: usize, from: usize) -> bool {
+    let at = |k: usize| sent.get(k).copied().unwrap_or(u64::MAX);
+    from == 0 && (i == 0 || at(i) != at(i - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    /// One barrier an Execute: at its first list, not at its other lists nor at a part resumed
+    /// after a value wait.
+    #[test]
+    fn an_execute_starts_with_its_first_list_only() {
+        let sent = [10, 10, 10, 20, 20];
+        let starts: Vec<bool> = (0..5).map(|i| super::starts_execute(&sent, i, 0)).collect();
+        assert_eq!(starts, [true, false, false, true, false]);
+        assert!(!super::starts_execute(&sent, 0, 7), "a part after a cut");
+    }
+}
+
 /// A built list: its tape (for the pool) and its command buffer (null when it failed).
 pub struct Built {
     pub tape: Tape,
@@ -175,10 +196,15 @@ impl Job for ListJob {
         } else {
             w.builder.begin(tape, initial, i as u32);
         }
-        // The list (or the part after a cut) starts behind everything submitted before it: an
-        // ExecuteCommandLists boundary, another title queue's work it was ordered behind (one
-        // Vulkan queue), or the label its wait was met by (vkback: a barrier at every list start).
-        w.builder.boundary();
+        // An Execute's first list starts behind everything submitted before it: D3D12 completes
+        // an ExecuteCommandLists' work (its states decay) before the queue's next one, and a fence
+        // Wait of the title, which sits between Executes, orders what follows it behind the
+        // signalling queue's work (one Vulkan queue: submission order alone orders nothing). The
+        // lists of one Execute are ordered by the title's own barriers only; a part resumed after
+        // a value wait is ordered at the wait (`front`, `WaitValue`).
+        if starts_execute(&self.sent, i, range.start) {
+            w.builder.boundary();
+        }
         let first = range.start.min(list.calls.len());
         for (k, c) in list.calls[first..range.end.min(list.calls.len())].iter().enumerate() {
             match decode::decode_call(c.entry, id, list.args(c)) {
