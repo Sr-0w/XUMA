@@ -917,7 +917,15 @@ impl Images {
         }
         // The formats it may be viewed in (its cast family): listed, the driver keeps its colour
         // compression for them (xr-target-probe 574bf3a: a mutable image with no list loses it).
-        let listed = if create.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) { view_formats(info.format, format) } else { Vec::new() };
+        let listed = if create.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) {
+            let mut l = view_formats(info.format, format);
+            if flags & (ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS) != 0 {
+                l.extend(reinterpreted_formats(info.format));
+            }
+            l
+        } else {
+            Vec::new()
+        };
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&listed);
         let ci = vk::ImageCreateInfo::default()
             .flags(create)
@@ -1918,6 +1926,30 @@ fn view_formats(dxgi: u32, format: vk::Format) -> Vec<vk::Format> {
     out
 }
 
+/// R9G9B9E5_SHAREDEXP: a format the API lets no GPU work write (no render target, no typed
+/// unordered view). Its only producer is a shader storing the packed 32-bit words through the
+/// raw word family below, read back by a view of the same memory in this format.
+const DXGI_R9G9B9E5: u32 = 67;
+
+/// The formats a texture the GPU writes is read in besides its cast family: those of its texel's
+/// size no GPU work can write, when its family is the raw-word family of that size (R32: the
+/// integer word a shader packs them in).
+///
+/// On the console a placed view names an address, its own format and the memory's layout; any
+/// format of the texel's size reads the same bits there (the same tiling). The title packs
+/// shared-exponent colour into R32_UINT texels with compute work and reads them through such a
+/// view in R9G9B9E5 (xr87-xr89: 248-310 views over R32 textures, every one in that format). The
+/// image is made mutable with a format list (to keep the driver's compression), so the format must
+/// be in the list or the view cannot be made and reads null. The old renderer listed nothing (every
+/// format of the size class allowed) and showed these textures.
+fn reinterpreted_formats(dxgi: u32) -> Vec<vk::Format> {
+    const DXGI_R32_UINT: u32 = 42;
+    if !cast_family(dxgi).contains(&DXGI_R32_UINT) {
+        return Vec::new();
+    }
+    frame::vkformat::vk_format(DXGI_R9G9B9E5).filter(|m| m.vk != 0).map(|m| vk::Format::from_raw(m.vk as i32)).into_iter().collect()
+}
+
 fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<vk::Format> {
     if img.depth {
         // The aspect picks depth or stencil; the format stays the image's.
@@ -1966,6 +1998,23 @@ mod tests {
         assert_eq!(super::view_formats(10, F::R16G16B16A16_SFLOAT).len(), 5);
         assert_eq!(super::view_formats(39, F::R32_SFLOAT), [F::R32_SFLOAT, F::R32_UINT, F::R32_SINT], "no depth member");
         assert_eq!(super::view_formats(26, F::B10G11R11_UFLOAT_PACK32), [F::B10G11R11_UFLOAT_PACK32]);
+    }
+
+    /// xr87-xr89: compute work writes R32 textures (listed R32_UINT, R32_SFLOAT, R32_SINT) and
+    /// placed views of the same memory read them in R9G9B9E5 (DXGI 67). The view was outside the
+    /// list, never made, and read null (248-310 views a run). A texture the GPU writes in the R32
+    /// family also lists the shared-exponent format; other families do not (no compression lost
+    /// on them), and neither does any texture the GPU does not write (make_from).
+    #[test]
+    fn a_written_r32_texture_lists_the_shared_exponent_format_its_views_read() {
+        use ash::vk::Format as F;
+        for dxgi in [39, 41, 42, 43] {
+            assert_eq!(super::reinterpreted_formats(dxgi), [F::E5B9G9R9_UFLOAT_PACK32], "R32 family member {dxgi}");
+        }
+        assert_eq!(frame::tiling::format(super::DXGI_R9G9B9E5).map(|f| (f.bytes, f.block)), frame::tiling::format(42).map(|f| (f.bytes, f.block)), "same texel size and layout as the word");
+        for dxgi in [10, 24, 26, 28, 34, 53, 87] {
+            assert!(super::reinterpreted_formats(dxgi).is_empty(), "family of {dxgi}");
+        }
     }
 
     /// M7: a streamed texture binds the levels from the one named down to what is bound (the

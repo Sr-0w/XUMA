@@ -231,6 +231,27 @@ pub fn stencil_mapping(mapping: u32) -> u32 {
     out
 }
 
+/// Buffer views whose range runs past their resource's bytes (placed descriptions and resource
+/// objects alike): read through the title window as the console reads them (counted).
+pub static PAST_RESOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A buffer view's bytes: (offset from the resource's start, length). The console's buffer
+/// descriptor bounds an indexed access by its record count, which the runtime takes from the
+/// view's `NumElements` (the element size from the format, the stride or raw dwords); the
+/// resource's width does not bound it. A view of placed memory names a resource description,
+/// not an object, and the title sizes some smaller than the view reads (the skinning remap table:
+/// width 0xf38, 1948 dwords, entries read up to 1783 and beyond 974). The length is therefore the
+/// view's own; past the resource it reads the title memory there (through the window), counted.
+pub fn buffer_span(r: &BufferRange, access: &Access, resource_bytes: u64) -> (u64, u64) {
+    let element = access.element();
+    let off = r.first.saturating_mul(element);
+    let len = r.count.saturating_mul(element);
+    if off.saturating_add(len) > resource_bytes {
+        PAST_RESOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    (off, len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +330,28 @@ mod tests {
         let uav = [42, DIM_BUFFER, 0, 0, 64, 16, 0, 0, FLAG_STRIDED_TYPED | FLAG_RAW, 0];
         let r = buffer(false, &uav);
         assert!(r.strided_typed && r.raw);
+    }
+
+    /// The skinning remap table of xr88 (placed record 0x5eca4640 0x8024060d): R32_TYPELESS,
+    /// 1948 elements over a resource description 0xf38 bytes wide. The view holds 1948 dwords,
+    /// as the console's buffer descriptor does; it used to stop at 0xf38 (974 dwords), so the
+    /// element 1783 the shader reads read zero and every bone remapped to 0 (the T-pose).
+    #[test]
+    fn a_buffer_view_is_bounded_by_its_elements_not_its_resource() {
+        let d = [39, DIM_BUFFER, 0x1688, 0, 0, 0, 0x79c, 0, 0, 0];
+        let r = buffer(true, &d);
+        let access = Access::of(d[0], &r).unwrap();
+        assert_eq!(access, Access::Raw);
+        assert_eq!(access.element(), 4, "R32_TYPELESS is a dword per element");
+        let before = PAST_RESOURCE.load(std::sync::atomic::Ordering::Relaxed);
+        let (off, len) = buffer_span(&r, &access, 0xf38);
+        assert_eq!((off, len), (0, 1948 * 4));
+        assert!(1783 * 4 + 4 <= len, "the element the shader reads is inside");
+        assert!(PAST_RESOURCE.load(std::sync::atomic::Ordering::Relaxed) > before, "counted");
+        // Every typed format's element size is its texel's.
+        for (f, bytes) in [(2, 16), (6, 12), (10, 8), (16, 8), (24, 4), (26, 4), (28, 4), (34, 4), (41, 4), (42, 4), (49, 2), (54, 2), (56, 2), (61, 1), (62, 1), (87, 4)] {
+            let r = BufferRange { first: 0, count: 1, stride: 0, raw: false, strided_typed: false };
+            assert_eq!(Access::of(f, &r).map(|a| a.element()), Some(bytes), "format {f}");
+        }
     }
 }
