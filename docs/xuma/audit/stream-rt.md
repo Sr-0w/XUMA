@@ -13,7 +13,7 @@ Evidence run: xr76 (2026-12-12), final report line.
 |---|---|---|---|---|---|---|
 | Texture made over title memory (placed/committed, colour, no RT/DS/UA flags) | `copies.rs` `texture_adopted` registers the copy | `fill.rs` detile pass + buffer-to-image copy in the setup tape | complete | vkback `fill.rs` `upload` | - | `xr-fill-probe` (GPU) |
 | First fill with no staging memory now | `fill_fresh` | was: dropped, texture without contents until rewritten | **was incomplete, fixed** | vkback `Prepared::Busy`/`NotNow` retried (texwatch, backoff); xr76 145 dropped fills | adc5a78 | `staging::a_refused_block_waits_for_the_oldest_submitted_reader`; `xr-fill-probe` |
-| Refill after a write of title memory (title CPU, DirectStorage, GPU) | derived registry invalidation (`ranges`), `reach()`, `Fills::owe` | refill in the next submission's setup, before its lists, of the written runs only, copying only the boxes they touch | **done** (part refills are the path); a guard note whose bytes did not change is still refilled (at most its 64 KiB): **waits for the writer of each range** (memory interface, routed) | vkback `texwatch.rs`, refill-volume.md section 8 | 4f180b4, cc6b4b7, 660827b, 73fb091 | `fill::a_part_refill_of_the_written_runs_gives_the_whole_fill`, `an_invalidation_owes_the_bytes_it_names`, `a_refill_put_off_owes_again_what_it_owed`; `xr-fill-probe` part pass |
+| Refill after a write of title memory (title CPU, DirectStorage, GPU) | derived registry invalidation (`ranges`), `reach()`, `Fills::owe` | refill in the next submission's setup, before its lists, of the written runs only, copying only the boxes they touch | **done**: part refills are the path, never turned whole; a guard note whose bytes hash as at the copy's last refill refills nothing | vkback `texwatch.rs`, refill-volume.md section 8 | 4f180b4, cc6b4b7, 660827b, 73fb091, 1b94fe8 | `fill::a_part_refill_of_the_written_runs_gives_the_whole_fill`, `an_invalidation_owes_the_bytes_it_names`, `a_guard_block_whose_bytes_did_not_change_is_not_refilled`, `a_refill_put_off_owes_again_what_it_owed`; `xr-fill-probe` part pass |
 | Refill with no staging memory now | renderer.rs refill loop | was: dropped | **was incomplete, fixed** | as above | adc5a78 | as above |
 | Shape with no detile runs | `Fills::runs` | refused | complete; now noted with its reason (2 in xr76 had none) | - | adc5a78 | - |
 | Depth texture (XOR mode, 352 in xr76) | `fill` | not filled | complete by contract | D3D12 contract: a placed render-target or depth resource must be initialised by a clear, discard or copy before use; vkback did not fill them either | - | - |
@@ -34,8 +34,8 @@ Evidence run: xr76 (2026-12-12), final report line.
 | RT memory under the budget authority | `AsHeap` and the RT rings through `place_chunk` | card within its limit (`buffer_within`), card after `Renderer::room`, PC memory (last step, counted), refused; never past the limit | **done** | vkback `hwrt_provision_for` | 52fac66, cc6b4b7, 660827b | `rt::an_rt_chunk_goes_to_the_card_then_reclaims_then_the_pc` |
 | Probe setup (`xr-rt-probe`) | - | - | fixed: instance buffer for its three records (gpuav OOB at +0x7c), structures over committed title memory (rule-32 "pages nobody knows") | gpuav log, main f02c247 | 9ad7aa1 | `xr-rt-probe` plain and gpuav |
 
-Counts: 22 rows; complete 13 (3 by contract), fixed here 9 (including the probe setup); one part
-open: skipping a guard note whose bytes did not change waits for the writer of each range.
+Counts: 22 rows; complete 13 (3 by contract), fixed here 9 (including the probe setup); none
+open in this domain.
 
 ## Proofs, gaps, tests
 
@@ -109,9 +109,13 @@ open: skipping a guard note whose bytes did not change waits for the writer of e
 * No systematic refresh: nothing in the fill path refills on a timer or a present; a copy is
   refilled only for an invalidation (the old renderer's re-read every 30 presents of partly
   mapped textures has no counterpart: a page mapped later is a mapping invalidation).
-* Open: a guard note does not mean the bytes changed. Telling it needs the writer of each range
-  (a guard block can be checked against a hash of its bytes at the last refill; a GPU write in the
-  same batch cannot be read by the CPU before the GPU runs). Asked of the memory domain.
+* A guard note does not mean the bytes changed (1b94fe8): each range names its writer; a guard
+  block is checked against the hash of its bytes at the copy's last refill of it and refills
+  nothing when equal. Exact title writes and our GPU's are refilled as named (the CPU cannot see
+  a GPU write before the GPU runs). A hash is dropped when a certain write touches its block, at a
+  whole fill, and when a refill is put off.
+* A part is never filled whole: title memory is current only on the bytes named (a GPU-written
+  copy, a partial write-back), so `Fills::refill_owed` with ranges is their entry point too.
 
 ### Estimate on xr76's workload (to be measured on the integration run)
 
@@ -123,7 +127,8 @@ the overall mean (about 350 KB a fill) and vk179's causes.
 * Refills: about 216k, about 76 GB today. With part refills, guard reports (most of them) read at
   most 64 KiB each and exact writes their bytes; mapping refills stay whole (vk179: 6% of the
   bytes). Expected: about 5 to 15 GB read from title memory, plus the boxes copied inside the card
-  (about as much again), the count unchanged until unchanged guard blocks are skipped.
+  (about as much again); the count falls by the guard notes over unchanged bytes (read:
+  pages_unchanged; vk179: most of its 266,869 guard refills reached outside the texture).
 * In all: about 121 GB to about 50 to 60 GB, first fills then the larger part.
 * Counters to read: `fills`, `bytes`, `part_fills`, `part_bytes`, `part_copied`, `part_none`,
   `later`, and the review line's `room`.
