@@ -6,14 +6,12 @@
 //! What the old renderer's ring kept and this one lost when it became a growing ring of blocks
 //! (xr56: 12 blocks, 3 GiB of card memory held for good after the load bursts, with the textures
 //! refused for want of memory):
-//! * **bounded**: past [`MAX_BLOCKS`] the owner waits for the GPU to finish the oldest
-//!   submission that reads a block, instead of taking more card memory (the old ring: 256 MiB,
-//!   16 waits and 10 ms in 235 s of streaming, vk309). Only what one submission stages by itself
-//!   may pass the bound: nothing submitted can be waited for then;
+//! * **bounded**: past [`MAX_BLOCKS`] a fill is put off to a later submission (no CPU wait on the
+//!   submit path; the GPU frees blocks meanwhile), instead of taking more card memory;
 //! * **trimmed**: a block the GPU is done with and that no fill took for [`IDLE_ROUNDS`]
 //!   completions goes back to the device, down to [`KEEP_IDLE`] spare.
 
-/// Blocks before the owner waits for the GPU rather than take another (1 GiB).
+/// Blocks before fills are put off rather than another taken (1 GiB).
 pub const MAX_BLOCKS: usize = 4;
 /// Spare blocks kept when idle.
 pub const KEEP_IDLE: usize = 1;
@@ -36,9 +34,8 @@ pub enum Take {
     At { block: usize, offset: u64 },
     /// Make a block and call [`Ring::added`].
     New,
-    /// Wait for the GPU to complete the submission of this timeline value, call
-    /// [`Ring::completed`] and take again.
-    Wait(u64),
+    /// The ring is at its bound and no block is free: the fill goes with a later submission.
+    Full,
 }
 
 #[derive(Debug, Default)]
@@ -81,21 +78,10 @@ impl Ring {
             self.current = Some(k);
             return Take::At { block: k, offset: 0 };
         }
-        // At the bound: the oldest submission that reads a block, if one is submitted (the
-        // blocks of the submission being recorded cannot be waited for).
         if self.blocks() >= MAX_BLOCKS {
-            if let Some(v) = self.slots.iter().flatten().map(|s| s.last_use).filter(|&v| v < use_value).min() {
-                return Take::Wait(v);
-            }
+            return Take::Full;
         }
         Take::New
-    }
-
-    /// The device refused a new block (the card is full): the oldest submitted submission that
-    /// reads a block, to wait for as at the bound, whatever the number of blocks; `None` when no
-    /// block is read by a submitted one (the fill is tried again later, nothing waited for).
-    pub fn refused(&self, use_value: u64) -> Option<u64> {
-        self.slots.iter().flatten().map(|s| s.last_use).filter(|&v| v < use_value).min()
     }
 
     /// The owner made a block: its index; the fill takes `bytes` at its start.
@@ -141,24 +127,6 @@ impl Ring {
 mod tests {
     use super::*;
 
-    /// A block the device refused: the owner waits for the oldest submitted reader of a block,
-    /// below the bound too, and is told when there is none to wait for.
-    #[test]
-    fn a_refused_block_waits_for_the_oldest_submitted_reader() {
-        let mut r = Ring::new(100);
-        assert_eq!(r.refused(1), None, "no block: nothing to wait for");
-        assert_eq!(r.take(80, 1), Take::New);
-        r.added(80, 1);
-        assert_eq!(r.take(80, 2), Take::New, "below the bound a fill asks for a block");
-        assert_eq!(r.refused(2), Some(1), "refused: the reader of submission 1 is waited for");
-        assert_eq!(r.refused(1), None, "the submission being recorded is not waited for");
-        r.completed(1);
-        assert_eq!(r.take(80, 2), Take::At { block: 0, offset: 0 }, "after the wait the block is used again");
-    }
-
-    /// Generated fills, submissions and completions against a model of the GPU: no byte of a
-    /// block is handed out again before the GPU completed the submission that reads it; the ring
-    /// passes its bound only for what one submission stages by itself; idle blocks go.
     #[test]
     fn the_ring_is_bounded_trimmed_and_never_reuses_bytes_in_flight() {
         const BLOCK: u64 = 1 << 20;
@@ -173,15 +141,14 @@ mod tests {
         // Per block: the ranges taken and the timeline value that reads each.
         let mut live: Vec<Vec<(u64, u64, u64)>> = Vec::new();
         let (mut value, mut done) = (1u64, 0u64);
-        let (mut waits, mut trimmed, mut peak, mut over_bound) = (0u64, 0u64, 0usize, 0u64);
+        let (mut full, mut trimmed, mut peak) = (0u64, 0u64, 0usize);
         for step in 0..300_000u64 {
             // Bursts (a scene load) and calm stretches.
             let burst = (step / 5_000) % 4 == 0;
             match rnd(if burst { 12 } else { 400 }) {
                 0..=7 => {
                     let bytes = (1 + rnd(if burst { 600 } else { 64 })) * 1024;
-                    let mut staged_alone = false;
-                    loop {
+                    {
                         match ring.take(bytes, value) {
                             Take::At { block, offset } => {
                                 assert!(offset + bytes <= BLOCK, "step {step}: past the block");
@@ -189,7 +156,6 @@ mod tests {
                                 ranges.retain(|r| r.2 > done);
                                 assert!(ranges.iter().all(|&(a, n, _)| offset + bytes <= a || a + n <= offset), "step {step}: bytes of block {block} handed out while a submission in flight reads them");
                                 ranges.push((offset, bytes, value));
-                                break;
                             }
                             Take::New => {
                                 let k = ring.added(bytes, value);
@@ -198,24 +164,17 @@ mod tests {
                                 }
                                 assert!(live[k].is_empty(), "step {step}: a block made over one that is alive");
                                 live[k].push((0, bytes, value));
-                                if ring.blocks() > MAX_BLOCKS {
-                                    staged_alone = true;
-                                    // Past the bound: every block is read by this submission.
-                                    assert!(live.iter().all(|b| b.iter().map(|r| r.2).max().is_none_or(|last| last == value || last <= done)), "step {step}: the ring passed its bound though a submitted block could be waited for");
-                                }
-                                break;
+                                assert!(ring.blocks() <= MAX_BLOCKS, "step {step}: the ring passed its bound");
                             }
-                            Take::Wait(v) => {
-                                assert!(v > done && v < value, "step {step}: a wait for {v} with the GPU at {done} and the recording at {value}");
-                                waits += 1;
-                                done = v;
-                                for k in ring.completed(done) {
-                                    live[k].clear();
-                                }
+                            // Full: the fill is put off (no wait); only at the bound, with no
+                            // block the GPU is done with.
+                            Take::Full => {
+                                assert_eq!(ring.blocks(), MAX_BLOCKS, "step {step}: full below the bound");
+                                assert!(live.iter().all(|b| b.iter().any(|r| r.2 > done)), "step {step}: full though a block was free");
+                                full += 1;
                             }
                         }
                     }
-                    over_bound += u64::from(staged_alone);
                     peak = peak.max(ring.blocks());
                 }
                 8 | 9 => value += 1,
@@ -230,7 +189,7 @@ mod tests {
                 }
             }
         }
-        assert!(waits > 100 && trimmed > 10 && peak >= MAX_BLOCKS, "{waits} waits, {trimmed} blocks trimmed, peak {peak} blocks, {over_bound} fills past the bound");
+        assert!(full > 100 && trimmed > 10 && peak == MAX_BLOCKS, "{full} fills put off, {trimmed} blocks trimmed, peak {peak} blocks");
         // A calm stretch leaves the spare blocks only.
         for _ in 0..2 * IDLE_ROUNDS {
             ring.completed(value);

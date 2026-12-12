@@ -188,6 +188,7 @@ impl Renderer {
                 xuma_debug::record(xuma_debug::Cat::Fill, "fill", id, value, 0);
             }
         }
+        self.fills.flush(setup);
     }
 
     /// A load burst: while the images made since the last submission would stage more than
