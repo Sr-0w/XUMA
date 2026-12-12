@@ -31,7 +31,7 @@ fn main() {
     // The console structures' addresses are title memory, as the title's are: committed, so the
     // ledger knows their pages when the builds register them (a structure registered over pages
     // the ledger does not know is a rule-32 error in production).
-    let span: u64 = 8 << 20;
+    let span: u64 = 16 << 20;
     let base = umem::reserve(Some(0x7_0000_0000), span).expect("reserve");
     assert_eq!(base, 0x7_0000_0000, "the structures' addresses below are in this range");
     let _block = g.mem.commit(umem::Kind::GttCached, base, span).expect("commit");
