@@ -1,7 +1,7 @@
-//! Diagnostics: a timeline of a few frames. `BOXON_TIMELINE=<file>` writes
-//! one, from the first present after `BOXON_TIMELINE_AT` seconds (60) on
-//! and for `BOXON_TIMELINE_FRAMES` frames (3);
-//! `BOXON_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of
+//! Diagnostics: a timeline of a few frames. `XUMA_TIMELINE=<file>` writes
+//! one, from the first present after `XUMA_TIMELINE_AT` seconds (60) on
+//! and for `XUMA_TIMELINE_FRAMES` frames (3);
+//! `XUMA_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of
 //! the times (each in a file of its own, the second in its name): a Chrome trace (JSON, for
 //! `chrome://tracing` or Perfetto) and beside it a text summary (`.txt`)
 //! with the chain of work and waits each frame's present came out of.

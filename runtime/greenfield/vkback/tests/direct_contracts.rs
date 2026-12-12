@@ -1,6 +1,6 @@
 //! Contracts of direct descriptors (pass B, docs/xuma/pass-b.md) on the production entry points
 //! of `VulkanBackend`, with the rig of memory_contracts.rs. A process of its own: the renderer
-//! reads `BOXON_DIRECT_DESC` and `BOXON_DIRECT_SKIP` once, so they are set here before anything
+//! reads `XUMA_DIRECT_DESC` and `XUMA_DIRECT_SKIP` once, so they are set here before anything
 //! of it runs, and the tests are plain functions run one after the other (`harness = false`).
 //! GPU needed (the same as memory_contracts.rs).
 
@@ -11,8 +11,8 @@ mod rig;
 fn main() {
     // SAFETY: no other thread exists yet.
     unsafe {
-        std::env::set_var("BOXON_DIRECT_DESC", "1");
-        std::env::set_var("BOXON_DIRECT_SKIP", "1");
+        std::env::set_var("XUMA_DIRECT_DESC", "1");
+        std::env::set_var("XUMA_DIRECT_SKIP", "1");
     }
     let filter: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let mut failed = 0;

@@ -93,7 +93,7 @@ Changes in files other agents own, each in a commit of its own, minimal and sepa
 * `render/src/renderer/hold.rs`, `renderer.rs` (three lines), `vkback-bridge/src/lib.rs` (the
   render core's loop): `Labels`, `holding`, `poll_held` (D11, D12).
 
-* xmem (`crates/boxon-hle/src/modules/vk_hle/xmem.rs`): `view_insert` follows `show_extent`'s new
+* xmem (`crates/xuma-hle/src/modules/vk_hle/xmem.rs`): `view_insert` follows `show_extent`'s new
   return value (one line).
 
 ## Guarantees the suite gives (and their limits)
@@ -142,8 +142,8 @@ Limits, declared:
    `over_pages_at_position`, and `inplace.rs`. `texpath.rs` stays. Nothing was deleted: vkback
    still compiles against all of it.
 2. **D1** has no test (it needs 2^21 live pages).
-3. **Boxon names.** `xmem.rs` (`crates/boxon-hle`) and `maporder.rs` (`crates/xuma-gpu-vk`) were
-   changed by one call site each. The rename of `boxon-hle` to XUMA is not done here: it touches
+3. **Boxon names.** `xmem.rs` (`crates/xuma-hle`) and `maporder.rs` (`crates/xuma-gpu-vk`) were
+   changed by one call site each. The rename of `xuma-hle` to XUMA is not done here: it touches
    every crate of the runtime workspace and both other branches; to do in one commit on main.
 4. **The C0 checks in a run.** Both halves are rule-32 errors a run will list if the title breaks
    its rule or if a class of access is noted that the title does not treat as a use (the
@@ -266,7 +266,7 @@ Defects of the hold logic the model found (all in the code it replaces):
 | umem `contracts` / `contracts_ext` / `publication` / `sparse_mode` / `gpu` / `budget` | 4 / 7 (2 ignored) / 2 / 17 (1 ignored) / 12 / 2 passed | the same, all passed |
 | umem `cardcopy` / `replica` / `mattrack` | 6 / 3 / 6 passed | not rerun |
 | vkback `memory_contracts` | 46 passed, 1 ignored (T13's model) | 46 passed, 1 ignored |
-| boxon-hle `xmem_pool` | 6 passed | 6 passed |
+| xuma-hle `xmem_pool` | 6 passed | 6 passed |
 | vkback `policy`; xuma-render lib (the scheduler's checks among them) | | 7 passed; 57 passed |
 
 ### Coordination (pass 2): files of other owners touched

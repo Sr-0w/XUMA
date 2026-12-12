@@ -23,17 +23,17 @@ pub mod structure;
 /// change that changes the translation of a shader** (its DXIL or what the
 /// host binds for it). Changes that do not (speed, diagnostics, tests,
 /// shaders that did not translate before) leave it, and every shader
-/// translated before is kept across the rebuild. `boxon shaders`
+/// translated before is kept across the rebuild. `xuma shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
 pub const TRANSLATOR_VERSION: u32 = 15;
 
 pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
     let suffix = key
-        .strip_prefix("BOXON_")
+        .strip_prefix("XUMA_")
         .or_else(|| key.strip_prefix("VICTORY_"))
         .unwrap_or(key);
-    match std::env::var(format!("BOXON_{suffix}")) {
+    match std::env::var(format!("XUMA_{suffix}")) {
         Ok(v) => Ok(v),
         Err(std::env::VarError::NotPresent) => std::env::var(format!("VICTORY_{suffix}")),
         Err(e) => Err(e),
@@ -42,10 +42,10 @@ pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
 
 pub(crate) fn env_var_os(key: &str) -> Option<std::ffi::OsString> {
     let suffix = key
-        .strip_prefix("BOXON_")
+        .strip_prefix("XUMA_")
         .or_else(|| key.strip_prefix("VICTORY_"))
         .unwrap_or(key);
-    std::env::var_os(format!("BOXON_{suffix}"))
+    std::env::var_os(format!("XUMA_{suffix}"))
         .or_else(|| std::env::var_os(format!("VICTORY_{suffix}")))
 }
 

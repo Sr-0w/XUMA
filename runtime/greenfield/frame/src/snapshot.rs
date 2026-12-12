@@ -96,7 +96,7 @@ pub fn walk(path: &Path, mem: &mut SparseMemory) -> io::Result<SnapshotInfo> {
     let v2 = match &magic {
         b"VICMEM02" => true,
         b"VICMEM01" => false,
-        _ => return Err(io::Error::other("not a Boxon memory snapshot")),
+        _ => return Err(io::Error::other("not a XUMA memory snapshot")),
     };
     let mut info = SnapshotInfo::default();
     let mut index: HashMap<u64, (u64, u32, u32)> = HashMap::new();

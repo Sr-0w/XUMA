@@ -46,7 +46,7 @@ reported (no title code).
 * Console counts: `isa-disasm` of each container; instructions without scheduling hints (`s_nop`,
   `s_waitcnt*`, `s_delay_alu`, `s_clause`, `s_inst_prefetch`, `s_code_end`); console VGPRs = the
   highest VGPR the code names + 1 (a lower bound of its allocation).
-* Host: `translate-dir` (this branch, `BOXON_SHADER_LOOP_LIMIT=4096` as `run.sh`) then
+* Host: `translate-dir` (this branch, `XUMA_SHADER_LOOP_LIMIT=4096` as `run.sh`) then
   `vk-xlcost --isa` (the run's own pipeline, the driver's statistics and gfx1101 ISA); same
   instruction filter. "Lane spills": `v_readlane_b32` + `v_writelane_b32` (SGPR spills to VGPR
   lanes; the console's own lane reads and writes are counted on its side).
@@ -116,7 +116,7 @@ Effect: 231d2daa/d0130073 vector loads 742 -> 302 (console 287); b671c90c 327 ->
 1e1d0a49 312 -> 218; scratch gone in b671c90c and some others. Instructions +6.5 % on
 231d2daa/d0130073 alone: the scalar loads are single dwords (`s_buffer_load_b32` each with its
 `s_add`, where the console loads x4), and more SGPR lane spills (cause 3). The `WIDE` load option
-(`BOXON_SHADER_OPT` 64) was measured on top: no gain (+0.3 %), so not taken.
+(`XUMA_SHADER_OPT` 64) was measured on top: no gain (+0.3 %), so not taken.
 
 ### 2. Per-descriptor index scaffolding (fixed: `TABLE_SLOTS` and the heap's null run)
 

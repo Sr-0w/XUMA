@@ -1,0 +1,235 @@
+//! Our implementation of the Xbox system API surface.
+//!
+//! A title imports from three kinds of DLLs, and each gets its own policy:
+//!
+//! | kind | examples | handled by |
+//! |------|----------|------------|
+//! | Windows API sets the console shares with PC | `api-ms-win-core-synch-*`, `ws2_32.dll` | host pass-through, overridden here where console behaviour differs (paths, memory) |
+//! | console-only system APIs | `xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll` | implemented here, in [`modules`] |
+//! | anything else | | an unimplemented-import stub from the loader |
+//!
+//! Resolution order for every import: an implementation in [`modules`],
+//! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+
+mod host;
+#[cfg(windows)]
+mod image_watch;
+#[cfg(windows)]
+pub mod loud;
+pub mod modules;
+mod registry;
+pub mod runtime;
+
+pub use xuma_gpu_vk::console;
+pub use host::HostPolicy;
+pub use registry::{HleExport, HleModule, exports_of, registry, set_wrapped, wrapped, wraps};
+
+/// Sets the active console profile.
+pub fn set_console(c: console::Console) {
+    xuma_gpu_vk::console::set(c);
+}
+
+/// Frames the title has begun.
+pub fn frames_begun() -> u64 {
+    xuma_gpu_vk::frames_begun()
+}
+
+#[cfg(windows)]
+pub use xuma_gpu_vk::port_descriptors;
+
+use xuma_loader::{ImportResolver, Provenance, Resolution};
+use xuma_pe::ImportSymbol;
+
+/// Resolves a title's imports against our runtime and the host.
+#[derive(Debug, Default)]
+pub struct HleResolver {
+    pub host: HostPolicy,
+}
+
+impl HleResolver {
+    pub fn new(host: HostPolicy) -> Self {
+        HleResolver { host }
+    }
+
+    /// Where an import would come from, without binding anything.
+    pub fn classify(&self, dll: &str, symbol: &ImportSymbol) -> Option<Provenance> {
+        match self.resolve(dll, symbol) {
+            Resolution::Found { provenance, .. } => Some(provenance),
+            Resolution::Missing => None,
+        }
+    }
+}
+
+impl ImportResolver for HleResolver {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        // Ordinal imports look up `#n`.
+        if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
+            return Resolution::Found {
+                address,
+                provenance: Provenance::Hle,
+            };
+        }
+        match self.host.resolve(dll, symbol) {
+            Some(address) => Resolution::Found {
+                address,
+                provenance: Provenance::Host,
+            },
+            None => Resolution::Missing,
+        }
+    }
+}
+
+// The registry is code-only, so the "Missing" outcome can be checked on any
+// host; host pass-through itself needs Windows.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(n: &str) -> ImportSymbol {
+        ImportSymbol::Name {
+            hint: 0,
+            name: n.into(),
+        }
+    }
+
+    #[test]
+    fn console_api_resolves_to_hle() {
+        let r = HleResolver::new(HostPolicy::none());
+        assert_eq!(
+            r.classify("XGameRuntime.dll", &name("XGameRuntimeInitialize")),
+            Some(Provenance::Hle)
+        );
+    }
+
+    #[test]
+    fn strict_policy_reports_missing() {
+        let r = HleResolver::new(HostPolicy::none());
+        assert_eq!(
+            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_api_sets_pass_through_to_host() {
+        let r = HleResolver::default();
+        assert_eq!(
+            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
+            Some(Provenance::Host)
+        );
+        // Console-only DLLs never pass through.
+        assert_eq!(
+            r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overrides_win_over_host() {
+        let r = HleResolver::default();
+        assert_eq!(
+            r.classify(
+                "api-ms-win-core-libraryloader-l1-2-0.dll",
+                &name("GetModuleHandleW")
+            ),
+            Some(Provenance::Hle)
+        );
+    }
+
+    #[test]
+    fn caption_formatting_and_hotkey_predicate() {
+        assert_eq!(format_xuma_caption(""), "XUMA — Custom Software Runtime");
+        assert_eq!(format_xuma_caption("   "), "XUMA — Custom Software Runtime");
+        assert_eq!(format_xuma_caption("XUMA"), "XUMA — Custom Software Runtime");
+        assert_eq!(format_xuma_caption("xuma"), "XUMA — Custom Software Runtime");
+        assert_eq!(
+            format_xuma_caption("XUMA —"),
+            "XUMA — Custom Software Runtime"
+        );
+        assert_eq!(
+            format_xuma_caption("XUMA — "),
+            "XUMA — Custom Software Runtime"
+        );
+        assert_eq!(
+            format_xuma_caption("XUMA -"),
+            "XUMA — Custom Software Runtime"
+        );
+        assert_eq!(
+            format_xuma_caption("XUMA - "),
+            "XUMA — Custom Software Runtime"
+        );
+        assert_eq!(
+            format_xuma_caption("  xuma —  "),
+            "XUMA — Custom Software Runtime"
+        );
+        assert_eq!(format_xuma_caption("Homebrew App"), "XUMA — Homebrew App");
+        assert_eq!(
+            format_xuma_caption("XUMA — Homebrew App"),
+            "XUMA — Homebrew App"
+        );
+        assert_eq!(format_xuma_caption("xuma — Foo"), "XUMA — Foo");
+        assert_eq!(format_xuma_caption("XUMA - Dash"), "XUMA — Dash");
+        assert_eq!(format_xuma_caption("xuma -   Dash  "), "XUMA — Dash");
+
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_SYSKEYDOWN: u32 = 0x0104;
+        const VK_RETURN: usize = 0x0D;
+        const VK_F11: usize = 0x7A;
+        assert!(is_fullscreen_hotkey(WM_SYSKEYDOWN, VK_RETURN, 1 << 29));
+        assert!(!is_fullscreen_hotkey(
+            WM_SYSKEYDOWN,
+            VK_RETURN,
+            (1 << 29) | (1 << 30)
+        ));
+        assert!(!is_fullscreen_hotkey(WM_SYSKEYDOWN, VK_RETURN, 0));
+        assert!(is_fullscreen_hotkey(WM_KEYDOWN, VK_F11, 0));
+        assert!(!is_fullscreen_hotkey(WM_KEYDOWN, VK_F11, 1 << 30));
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn format_xuma_caption(raw: &str) -> String {
+    const DEFAULT_CAPTION: &str = "XUMA — Custom Software Runtime";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("xuma") {
+        return DEFAULT_CAPTION.to_owned();
+    }
+    for prefix in ["xuma \u{2014}", "xuma -"] {
+        if trimmed.len() >= prefix.len() && trimmed.is_char_boundary(prefix.len()) {
+            let (head, tail) = trimmed.split_at(prefix.len());
+            if head.eq_ignore_ascii_case(prefix)
+                && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+            {
+                let rest = tail.trim();
+                return if rest.is_empty() {
+                    DEFAULT_CAPTION.to_owned()
+                } else {
+                    format!("XUMA — {rest}")
+                };
+            }
+        }
+    }
+    format!("XUMA — {trimmed}")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_fullscreen_hotkey(message: u32, wparam: usize, lparam: isize) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const VK_RETURN: usize = 0x0D;
+    const VK_F11: usize = 0x7A;
+    let was_down = (lparam & (1 << 30)) != 0;
+    if was_down {
+        return false;
+    }
+    match message {
+        WM_SYSKEYDOWN => {
+            let alt_down = (lparam & (1 << 29)) != 0;
+            wparam == VK_RETURN && alt_down
+        }
+        WM_KEYDOWN => wparam == VK_F11,
+        _ => false,
+    }
+}

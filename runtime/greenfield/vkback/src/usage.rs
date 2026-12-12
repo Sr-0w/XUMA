@@ -51,7 +51,7 @@ pub(crate) fn note(addr: u64, len: u64) {
     }
 }
 
-/// G investigation (`VKB_USAGE=1` + `BOXON_PAGE_USAGE=1`): pages the shaders read by address while
+/// G investigation (`VKB_USAGE=1` + `XUMA_PAGE_USAGE=1`): pages the shaders read by address while
 /// not mapped in the title window at the present (they read zeros on the GPU). Every new page is
 /// logged with the present it was first seen at (first 32 per run in full, then counts), so a broken
 /// run and a clean one compare by address and time.
@@ -119,7 +119,7 @@ pub(crate) fn gpu_stores(present: u64, pages: &[u64], mapped: impl Fn(u64) -> bo
     ))
 }
 
-/// Pages the shaders marked by address this frame (`BOXON_PAGE_USAGE`), merged into the frame's set.
+/// Pages the shaders marked by address this frame (`XUMA_PAGE_USAGE`), merged into the frame's set.
 pub(crate) fn shader_pages(pages: &[u64]) {
     if pages.is_empty() || !tracking() {
         return;
@@ -165,7 +165,7 @@ pub(crate) fn present() -> Option<String> {
             }
         }
         format!(
-            "  GPU use of title memory by address (VKB_USAGE): this frame {} MiB, steady (6 of 8 frames) {} MiB [in UAV buffers {} MiB, read-only buffers {} MiB, no buffer resource {} MiB], seen in 8 frames {} MiB; draws/dispatches given the memory base {} and page marks from shaders (BOXON_PAGE_USAGE) {} since the last line",
+            "  GPU use of title memory by address (VKB_USAGE): this frame {} MiB, steady (6 of 8 frames) {} MiB [in UAV buffers {} MiB, read-only buffers {} MiB, no buffer resource {} MiB], seen in 8 frames {} MiB; draws/dispatches given the memory base {} and page marks from shaders (XUMA_PAGE_USAGE) {} since the last line",
             mb(frame.len() as u64), mb(steady), mb(uav), mb(ro), mb(none), mb(h.len() as u64), MEM_BASE_USERS.swap(0, Relaxed), SHADER_PAGES.swap(0, Relaxed)
         )
     })
@@ -178,7 +178,7 @@ pub(crate) fn history() -> Vec<(u64, u8)> {
 }
 
 /// `VKB_WATCH_WRITER=<writer id, 8 hex digits>` (with `VKB_USAGE=1` and a translation with
-/// `BOXON_PAGE_USAGE=1`): every 30 presents, for up to 4 pages that shader stored into by address
+/// `XUMA_PAGE_USAGE=1`): every 30 presents, for up to 4 pages that shader stored into by address
 /// this present, 32 bytes at the page's start as the title's CPU sees them (its own address) and as
 /// umem's backing holds them (what the GPU wrote): equal and zero = nothing written upstream, equal
 /// and non-zero = the CPU sees the GPU's result, different = a coherence violation (CONTRACTS.md

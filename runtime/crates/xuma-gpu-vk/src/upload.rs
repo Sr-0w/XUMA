@@ -11,7 +11,7 @@
 //! copies ([`crate::shadow`]) and lives as long as the process: the directory
 //! of memory by address ([`crate::memory`]) keeps the copy it found at an
 //! address for good, so the same addresses must stay the same copy.
-//! `BOXON_UPLOAD_LOW=0`: from the process heap, as before.
+//! `XUMA_UPLOAD_LOW=0`: from the process heap, as before.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -32,7 +32,7 @@ static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
 /// umem): false if it stays ordinary memory.
 static GPU_MEMORY: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
 
-/// Sets how an arena becomes memory the card reads in place (boxon-hle `modules::umem`, when
+/// Sets how an arena becomes memory the card reads in place (xuma-hle `modules::umem`, when
 /// umem is on). Without it, or without vkback, arenas are ordinary memory the D3D12 path copies.
 pub fn gpu_memory_by(commit: fn(usize, usize) -> bool) {
     let _ = GPU_MEMORY.set(commit);
@@ -96,7 +96,7 @@ enum Kind {
 
 fn low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_UPLOAD_LOW"))
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_UPLOAD_LOW"))
 }
 
 /// The first place of `n` free blocks side by side.

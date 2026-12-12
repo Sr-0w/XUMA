@@ -9,7 +9,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use boxon_formats::texture;
+use xuma_formats::texture;
 
 use crate::object::{
     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
@@ -137,7 +137,7 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 }
 
 /// A texture's layout in console memory, as the console's layout library
-/// gives it (`boxon-hle`'s `xg` serves the same): the description's
+/// gives it (`xuma-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
@@ -672,7 +672,7 @@ pub(crate) fn many_page_mapper() -> Option<ManyPageMapper> {
     MANY_PAGE_MAPPER.get().copied()
 }
 
-/// The runtime's writer of title memory for our emulation of GPU-side writes (boxon-hle xmem
+/// The runtime's writer of title memory for our emulation of GPU-side writes (xuma-hle xmem
 /// `write_title`): bytes `data` at title address `at`, through umem's pool window where the address
 /// shows a GPU-only view (nothing mapped for the CPU there), in place elsewhere. False: not written.
 pub type TitleWriter = fn(usize, &[u8]) -> bool;
@@ -1105,11 +1105,11 @@ pub(crate) extern "system" fn create_at_address(
 
 /// Whether words 1 and 13 of a placed view's resource description, the
 /// filler of its layout, are kept in what tells textures and view shapes
-/// apart (`BOXON_PLACED_FILLER=1`, as before; off by default). See
+/// apart (`XUMA_PLACED_FILLER=1`, as before; off by default). See
 /// [`without_filler`].
 pub(crate) fn placed_filler_kept() -> bool {
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEPT.get_or_init(|| boxon_core::env::var_os("BOXON_PLACED_FILLER").is_some_and(|v| v == "1"))
+    *KEPT.get_or_init(|| xuma_core::env::var_os("XUMA_PLACED_FILLER").is_some_and(|v| v == "1"))
 }
 
 /// A resource description `desc` (as words) without the filler of its

@@ -12,7 +12,7 @@
 //! 40-byte records (MEMORY events) as it read them, between the slots and the call. Slots read
 //! outside a list call (made by index: at creations and when the heaps catch up before a
 //! submission) go right before the next Execute, the latest words of each slot.
-//! (Captures to a file, `BOXON_RECORD`, and their replay on the D3D12 path went on 2026-11-29;
+//! (Captures to a file, `XUMA_RECORD`, and their replay on the D3D12 path went on 2026-11-29;
 //! vk-replay reads the captures made before.)
 
 use std::sync::Mutex;
@@ -105,7 +105,7 @@ pub enum Entry {
     /// `BarrierGroups` with the groups and their barriers as memory
     /// (`barrier_groups`); `BarrierGroups` recordings hold the pointer only.
     BarrierGroupsFull = 49,
-    /// Pass E (`BOXON_HW_RT=1`, `hwrt.rs`): the title's structure builds, rehydrations and
+    /// Pass E (`XUMA_HW_RT=1`, `hwrt.rs`): the title's structure builds, rehydrations and
     /// their postbuild requests, as one record of bytes (`hwrt::encode_builds`).
     HwRtBuild = 50,
     /// Pass E: `CopyRaytracingAccelerationStructure`: dest (u64), source (u64), mode (u32).
@@ -435,7 +435,7 @@ pub(crate) static DRAWS_LEFT_OUT: [AtomicU64; 2] = [const { AtomicU64::new(0) };
 
 /// The state a draw's slot reads may be left out against (`draw::State::bind`): the list this
 /// thread records and the number of reads it has sent, when the slot-read dedupe is on and no
-/// mode wants every read (`BOXON_VKBACK_DEDUPE=check`, `XUMA_C9_EVIDENCE`). Two draws of one
+/// mode wants every read (`XUMA_VKBACK_DEDUPE=check`, `XUMA_C9_EVIDENCE`). Two draws of one
 /// list with the same reads (handles and words), all of them dedupable, and the same number
 /// between them: every read of the second is a repeat the dedupe drops one by one.
 pub(crate) fn draw_unchanged() -> Option<(u64, u64)> {
@@ -449,18 +449,18 @@ pub(crate) fn draw_unchanged() -> Option<(u64, u64)> {
     Some((list, SENT_SEQ.with(std::cell::Cell::get)))
 }
 
-/// `BOXON_VKBACK_DEDUPE=check`: the left-out reads are sent marked (bit 63 of the address) for
+/// `XUMA_VKBACK_DEDUPE=check`: the left-out reads are sent marked (bit 63 of the address) for
 /// vkback to verify that they would have changed nothing (no descriptor write, no depth-twin
 /// copy). Owner: live-CPU work. Reason: the proof of the dedupe (learnings vkback-live-cpu.md,
 /// p26: 11,958,258 left out, 0 changes). Remove when the depth twins or the descriptor path change
 /// shape and the check has been run once more on the new code.
 fn dedupe_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| if boxon_core::env::var("BOXON_VKBACK_DEDUPE").as_deref() == Some("check") { 2 } else { 1 })
+    *MODE.get_or_init(|| if xuma_core::env::var("XUMA_VKBACK_DEDUPE").as_deref() == Some("check") { 2 } else { 1 })
 }
 
 /// A slot read the standalone binding leaves out itself (a repeated table, `draw::State::bind`):
-/// counted with the dedupe's, and in `BOXON_VKBACK_DEDUPE=check` sent marked for vkback to
+/// counted with the dedupe's, and in `XUMA_VKBACK_DEDUPE=check` sent marked for vkback to
 /// verify, as the dedupe's own.
 pub(crate) fn slot_left_out(handle: u64, words: [u32; 3]) {
     DEDUPED_READS.fetch_add(1, Relaxed);
@@ -619,7 +619,7 @@ pub(crate) fn record_call(entry: Entry, this: *const (), args: &[&dyn Arg]) -> O
     Some(Unit(()))
 }
 
-/// Live (`BOXON_VKBACK`): a change of xuma-gpu-vk's view table, sent while the caller holds
+/// Live (`XUMA_VKBACK`): a change of xuma-gpu-vk's view table, sent while the caller holds
 /// the table's lock, so the event stream's order is the table's: the renderer applies them in
 /// order and resolves a slot's words as `descriptor::view_at` does at that point.
 pub(crate) fn view_table(entry: Entry, args: &[&dyn Arg]) {
@@ -915,7 +915,7 @@ pub(crate) fn target(handle: u64) {
 /// number, words). [`take_loose`] sorts them by handle and keeps the latest words of each.
 ///
 /// A list, not a map by handle as it was: the heap sync's jobs (`descriptor::sync_heaps`, on the
-/// submitting thread and the `boxon-records` threads) put ~96,000 slots a frame in here, one
+/// submitting thread and the `xuma-records` threads) put ~96,000 slots a frame in here, one
 /// lock and one tree insert each from four threads at once. That was the "making" of the sync
 /// line, 27.6 ms a frame of the title's submitting thread before its Executes went out
 /// (cpu-perf-1, 2026-11-28; heapsync-loose.patch, 2026-11-29). Appending is a
@@ -1148,7 +1148,7 @@ mod loose_tests {
 /// recorded. A difference is a slot the title rewrote between the two.
 pub(crate) fn c9_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // (std::env: boxon_core::env::var reads BOXON_<name>, not an XUMA_ setting.)
+    // (std::env: xuma_core::env::var reads XUMA_<name>, not an XUMA_ setting.)
     *ON.get_or_init(|| std::env::var("XUMA_C9_EVIDENCE").is_ok_and(|v| v == "1"))
 }
 

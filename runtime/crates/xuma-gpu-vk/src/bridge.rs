@@ -5,9 +5,9 @@
 //! then on calls are refused at once ([`ENDING`]), and `close` waits for the calls under way to
 //! come back (the longest wait inside is the fence watcher's, 50 ms), so no thread is inside umem
 //! or vkback when the exit goes on. Exits that call [`close`]: the title's `TerminateProcess` of
-//! itself and its unhandled-exception filter (boxon-hle kernel.rs), the end after a suspend
+//! itself and its unhandled-exception filter (xuma-hle kernel.rs), the end after a suspend
 //! (lifecycle.rs), a removed device (d3d12x.rs), and the CRT's `exit` before the other threads end
-//! (the loader's `detach_all`, through `boxon_loader::before_threads_end`). Not covered: the
+//! (the loader's `detach_all`, through `xuma_loader::before_threads_end`). Not covered: the
 //! loader's `end_process` after its 5 s detach deadline (it may not take locks or the heap) and a
 //! crash of our own code.
 //!

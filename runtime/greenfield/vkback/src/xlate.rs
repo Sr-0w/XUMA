@@ -31,7 +31,7 @@
 //! not. The reference's draws stop waiting at `wait_budget` (make.rs:281, 436) and are left out;
 //! vkback waits where the reference drops (pipewait.rs says why), so its deadline is `STUCK`.
 //!
-//! Why a fixed pool: as xuma-gpu-vk translates on its fixed set of `boxon-pipelines` threads. A
+//! Why a fixed pool: as xuma-gpu-vk translates on its fixed set of `xuma-pipelines` threads. A
 //! thread (and so a translate-dir and a dxil-probe process) per shader made 1,000 and more
 //! processes at once at the world switch, about 6 GB of RAM within seconds (live4-w6..w9: memguard
 //! ended the runs).

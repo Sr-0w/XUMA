@@ -12,7 +12,7 @@
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
-/boxon.toml
+/xuma.toml
 /victory.toml
 .env
 .env.*
@@ -49,7 +49,7 @@
 # Binary formats and media/asset containers (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
 # The one exception (docs/asset-policy.md): DirectStorage BCPack format constant tables.
-!/crates/boxon-formats/src/bcpack-tables.bin
+!/crates/xuma-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf

@@ -94,7 +94,7 @@ impl Dev {
             if has_pex {
                 f2 = f2.push_next(&mut pexf);
             }
-            // Pass E (`BOXON_HW_RT=1`): ray queries and acceleration structures, as umem's
+            // Pass E (`XUMA_HW_RT=1`): ray queries and acceleration structures, as umem's
             // full_features device enables them, so offline tools (vk-xlcost) compile the lifted
             // traversal loops (SPV_KHR_ray_query) on the same device features as a run.
             let mut accel_f = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();

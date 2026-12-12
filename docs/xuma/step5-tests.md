@@ -9,14 +9,14 @@ test run waited for them to end; one compile overlapped the start of the first o
 
 ## 1. The harness: the game's path, no test branch
 
-* **The gate is gone.** boxon-hle `umem::enabled()` returned `false` under `cfg!(test)`, so every
+* **The gate is gone.** xuma-hle `umem::enabled()` returned `false` under `cfg!(test)`, so every
   xmem test took the section path production uses only as the fallback of P1-12. It is removed: tests
   bring umem up exactly as the game does (the first physical allocation calls `OP_INIT` through
   `xuma_gpu_vk::unixgate`, the in-process bridge on Windows, which makes umem's `Memory` on a real
   device, its bind sender and its pool). No test-only branch replaces it. The xmem unit tests now run
   on the pool path; `physical_pages_are_umems_pool_pages` fails if a page is section-backed or umem
   does not map the view.
-* **Integration tests of the crate** (`crates/boxon-hle/tests/`, one process per file): they call the
+* **Integration tests of the crate** (`crates/xuma-hle/tests/`, one process per file): they call the
   title's entry points as the title does (`XMemAllocatePhysicalPages`, `XMemMapPhysicalPages`,
   `XMemMapPhysicalPagesScatter`, `XMemFreePhysicalPages`) and the page-mapping copies as the queue's
   `CopyPageMappings` does (`xmem::map_alias`, `xmem::map_aliases`). `common/mod.rs`'s `Harness`
@@ -32,9 +32,9 @@ test run waited for them to end; one compile overlapped the start of the first o
   Every physical page carries a stamp naming its number (first and last 8 bytes, written through a
   CPU view of the title's), so a view that shows *a* page but not *the* page the ledger names is caught
   on the CPU and on the GPU. Rule-32 errors are counted through `umem::loud::total()` and
-  `boxon_hle::loud::total()` (two accessors added).
+  `xuma_hle::loud::total()` (two accessors added).
 * **What it needed in production code**: `vkback_bridge::memory()` (the bridge's `Memory`, for the
-  lookup), `loud::total()` (umem and boxon-hle) and the fault injection point below. Nothing that
+  lookup), `loud::total()` (umem and xuma-hle) and the fault injection point below. Nothing that
   changes behaviour.
 * **Fault injection (P1-13)**: `umem::osfault` at the OS boundary, in `os_win.rs`, in place of the
   result of `MapViewOfFile3` (each 64 KiB view) and `UnmapViewOfFile2` (each view taken away): "the
@@ -48,7 +48,7 @@ test run waited for them to end; one compile overlapped the start of the first o
 
 ## 2. Tests added and results
 
-`cargo test --release -p boxon-hle --test xmem_pool <name>` (each in its own process: a failing test
+`cargo test --release -p xuma-hle --test xmem_pool <name>` (each in its own process: a failing test
 leaves the process-wide ledger broken, which the next test of the process would report),
 `--test xmem_pool_pressure -- --test-threads=1`. Before this step none of these existed and no test
 reached the pool path from the HLE entry points.
@@ -117,7 +117,7 @@ Runs of this branch (all pass unless said):
   (above).
 * vkback `memory_contracts` (`--test-threads=1`, `VKB_NO_PIPELINE_CACHE=1`): 19 passed (T5 x3, T6 x2,
   the C8 tests of CONTRACTS.md and one-write-path.md section 9), 1 ignored (T13 model).
-* boxon-hle lib (now on the pool path): 158 passed, 3 ignored (two benchmarks, one DualSense device
+* xuma-hle lib (now on the pool path): 158 passed, 3 ignored (two benchmarks, one DualSense device
   test), T8.1-T8.4 among them.
 * xuma-gpu-vk (`--features vklive`): `t13_present_returns_within_the_swap_depth` passes (depth 2,
   200 frames, 2 ms per frame); `release_tests` passes. That release test and T13 publish the
@@ -134,7 +134,7 @@ Runs of this branch (all pass unless said):
   (`umem::inflight::note/seal/retire`) instead of a recording renderer; "renderer held behind the
   title" (remediation step 5's last item, P0-2/P1-14) needs vkback's live renderer in this process.
   vkback's `memory_contracts.rs` still drives the renderer with its own model of the title's calls
-  (`Title`, audit P1-15); joining the two (one crate linking boxon-hle and the renderer on one device)
+  (`Title`, audit P1-15); joining the two (one crate linking xuma-hle and the renderer on one device)
   is the next piece.
 * **DirectStorage** contract tests (T8) use host buffers and never reach `derived::wrote` or the
   ledger through the pool (P1-15): not changed here.

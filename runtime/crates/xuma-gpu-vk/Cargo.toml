@@ -12,10 +12,10 @@ blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
-boxon-formats.workspace = true
-boxon-pipeline.workspace = true
+xuma-formats.workspace = true
+xuma-pipeline.workspace = true
 xuma-vkshader = { path = "../../greenfield/vkshader" }
-boxon-core.workspace = true
+xuma-core.workspace = true
 
 [build-dependencies]
 blake3.workspace = true
@@ -27,7 +27,7 @@ tempfile.workspace = true
 umem = { path = "../../greenfield/umem" }
 
 [features]
-# Live vkback transport/plumbing needed by BOXON_BACKEND=vulkan in release builds.
+# Live vkback transport/plumbing needed by XUMA_BACKEND=vulkan in release builds.
 vklive = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = ["vklive"]

@@ -885,7 +885,7 @@ impl VulkanBackend {
         let report = if report.is_empty() { report } else { format!("; device memory by owner: {report}") };
         // Placement census (row 5a, with UMEM_MEMREPORT): placed textures live now by 256 MiB of title address,
         // GPU-written (render target, depth, UAV: desc flags & 7) and sampled, in MB. Says which objects sit in which
-        // of the title's view spaces (boxon-hle viewspace.rs).
+        // of the title's view spaces (xuma-hle viewspace.rs).
         let report = if report.is_empty() { report } else {
             let mut by: std::collections::BTreeMap<u64, [u64; 2]> = Default::default();
             for (&(at, id), &end) in &self.placed_at {

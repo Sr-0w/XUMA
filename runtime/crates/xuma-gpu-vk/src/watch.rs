@@ -1,6 +1,6 @@
 //! Which title memory the title wrote since a host copy took it (decision
 //! 0007, "Copies of title memory"). The runtime reserves title GPU memory
-//! with write watching (`boxon-hle` xmem), so the kernel keeps a dirty bit
+//! with write watching (`xuma-hle` xmem), so the kernel keeps a dirty bit
 //! per 4 KiB page; asking for a range's written pages also clears them. Host
 //! copies of the same memory can overlap (nested buffers, textures in
 //! buffers), so what one asks is kept here for the others: a journal of
@@ -23,7 +23,7 @@
 //! ([`views_mapped`]). What we write ourselves is told at one address and
 //! counts at all ([`writing`], [`landed_beside`], [`wrote`]). Not so for a
 //! page shown in more than [`MANY_VIEWS`] places (what the title shows where
-//! it has nothing). `BOXON_VIEW_GUARD=0`: each address for itself, as
+//! it has nothing). `XUMA_VIEW_GUARD=0`: each address for itself, as
 //! before.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,7 +43,7 @@ const PARTS: usize = PAGE / KERNEL_PAGE;
 const WHOLE: u16 = u16::MAX;
 
 /// Whether the parts of a page that the kernel names are kept, and a refresh
-/// copies those (`BOXON_PAGE_PARTS=0`: the 64 KiB page, as before).
+/// copies those (`XUMA_PAGE_PARTS=0`: the 64 KiB page, as before).
 ///
 /// The kernel says which 4 KiB pages were written, and a copy took the 64 KiB
 /// around each: 29 MB a frame written so were most of 114 MB copied, and as
@@ -51,7 +51,7 @@ const WHOLE: u16 = u16::MAX;
 /// cpu-2). What is checked is as before, a page.
 fn parts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_PAGE_PARTS"))
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_PAGE_PARTS"))
 }
 
 impl Journal {
@@ -217,18 +217,18 @@ thread_local! {
 }
 
 /// Whether an asking walks the pages without the kernel's reset, and resets
-/// only the pages it found written after (`BOXON_ASK_NORESET=1`; off by
+/// only the pages it found written after (`XUMA_ASK_NORESET=1`; off by
 /// default). What is answered is the same: a page found written is reset
 /// before the caller copies it, so a write after the walk is in the copy or
 /// seen by the next asking; a page not found is not reset.
 fn no_reset() -> bool {
     #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("BOXON_ASK_NORESET") {
+    if let Some(on) = crate::ab::pick("XUMA_ASK_NORESET") {
         return on;
     }
     // Read here: askings that reset only what they found.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_ASK_NORESET").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| xuma_core::env::var_os("XUMA_ASK_NORESET").is_some_and(|v| v == "1"))
 }
 
 /// Resets the write watch of the 4 KiB pages at `found` (in order), a run of
@@ -458,8 +458,8 @@ impl Tracked {
             new.push((page, last.unwrap_or(0)));
         }
         // Of a page taken before, the parts written since, where they are
-        // known (`BOXON_TAKE_PARTS=0`: the page).
-        let parts = if crate::toggled!("BOXON_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
+        // known (`XUMA_TAKE_PARTS=0`: the page).
+        let parts = if crate::toggled!("XUMA_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for (&(page, last), &parts) in new.iter().zip(&parts) {
             let mut parts = if last == 0 { WHOLE } else { parts };
@@ -485,7 +485,7 @@ impl Tracked {
 const BLOCK: usize = PAGE;
 
 /// Whether the refreshes of host copies go the light way
-/// (`BOXON_LIGHT_REFRESH=0`: as before): view memory nothing wrote since
+/// (`XUMA_LIGHT_REFRESH=0`: as before): view memory nothing wrote since
 /// it was last asked about is known by its bits ([`PUBLISHED`]), a copy
 /// nothing of whose range changed is told so before any thread is woken
 /// for it (`crate::host`, `Shadow::nothing_new`), and the ends of a range,
@@ -498,7 +498,7 @@ const BLOCK: usize = PAGE;
 /// of all threads' time (run record-1), most of it waiting.
 pub(crate) fn light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_LIGHT_REFRESH"))
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_LIGHT_REFRESH"))
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -735,7 +735,7 @@ fn publish(pages: &[usize]) {
     }
 }
 
-/// Whether placeholders are known for what they are (`BOXON_KNOWN_HOLES=0`:
+/// Whether placeholders are known for what they are (`XUMA_KNOWN_HOLES=0`:
 /// every hole is looked at at every asking, as before).
 ///
 /// Most ranges asked about have holes, reservations the title maps its pages
@@ -745,12 +745,12 @@ fn publish(pages: &[usize]) {
 /// 111 ms a frame of all threads' time went into waiting for that lock.
 fn known_holes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_KNOWN_HOLES") && light())
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_KNOWN_HOLES") && light())
 }
 
 /// Whether the placeholders the runtime makes for the title are known by its
 /// word ([`title_placeholder_reserved`]), not only by Windows' answer
-/// (`BOXON_HOLES_TOLD=1`; off by default).
+/// (`XUMA_HOLES_TOLD=1`; off by default).
 ///
 /// Under Wine the answer [`placeholder`] asks for says no placeholder ever
 /// (the class of the question is not answered, or not with that flag): no
@@ -770,7 +770,7 @@ fn known_holes() -> bool {
 /// ([`title_memory_remapped`]).
 pub(crate) fn holes_told() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_HOLES_TOLD").is_some_and(|v| v == "1") && known_holes())
+    *ON.get_or_init(|| xuma_core::env::var_os("XUMA_HOLES_TOLD").is_some_and(|v| v == "1") && known_holes())
 }
 
 /// The placeholders the runtime told of ([`holes_told`]): first block → past
@@ -1016,7 +1016,7 @@ impl Iterator for BitsOf {
 
 /// Whether a write fault opens the view that was written and leaves the
 /// page's other views read-only, not clean any more
-/// (`BOXON_OPEN_ONE_VIEW=0`: opens them all, as before).
+/// (`XUMA_OPEN_ONE_VIEW=0`: opens them all, as before).
 ///
 /// The others were opened (a change of protection each, under the guards'
 /// lock, with other faults waiting) and made read-only again when the page
@@ -1024,11 +1024,11 @@ impl Iterator for BitsOf {
 /// frame opened 880 blocks (run faults-1). A write through one left as it was
 /// faults, and opens it.
 fn open_one_view() -> bool {
-    crate::toggled!("BOXON_OPEN_ONE_VIEW")
+    crate::toggled!("XUMA_OPEN_ONE_VIEW")
 }
 
 /// How long a block the title has just opened by a write is left open by
-/// those that take it (`BOXON_GUARD_REST=<microseconds>`, 3,000 unless
+/// those that take it (`XUMA_GUARD_REST=<microseconds>`, 3,000 unless
 /// given; `0`: not at all, as before).
 ///
 /// 220 of a frame's 586 faults came within 3 ms after a refresh had taken the
@@ -1046,11 +1046,11 @@ fn rest() -> std::time::Duration {
     #[cfg(not(test))]
     {
         static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        if !crate::toggled!("BOXON_GUARD_REST") {
+        if !crate::toggled!("XUMA_GUARD_REST") {
             return std::time::Duration::ZERO;
         }
         let us = *US.get_or_init(|| {
-            boxon_core::env::var("BOXON_GUARD_REST").and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
+            xuma_core::env::var("XUMA_GUARD_REST").and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
         });
         std::time::Duration::from_micros(us)
     }
@@ -1195,7 +1195,7 @@ fn guards_settled(first: usize, last: usize) -> std::sync::MutexGuard<'static, G
 }
 
 /// Whether [`guard`] makes blocks read-only with the guards' lock let go
-/// ([`protect_unlocked`]; `BOXON_GUARDS_UNLOCKED_PROTECT=1`, off by
+/// ([`protect_unlocked`]; `XUMA_GUARDS_UNLOCKED_PROTECT=1`, off by
 /// default). The title's fault handler, the refresh threads and the
 /// runtime's map and unmap calls all wait for that lock, and a refresh held
 /// it through each change of protection: 188 ms a frame of waiting for it
@@ -1203,9 +1203,9 @@ fn guards_settled(first: usize, last: usize) -> std::sync::MutexGuard<'static, G
 fn unlocked_protect() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = boxon_core::env::var_os("BOXON_GUARDS_UNLOCKED_PROTECT").is_some_and(|v| v == "1");
+        let on = xuma_core::env::var_os("XUMA_GUARDS_UNLOCKED_PROTECT").is_some_and(|v| v == "1");
         if on {
-            tracing::info!("guarded blocks are made read-only with the guards' lock let go (BOXON_GUARDS_UNLOCKED_PROTECT=1)");
+            tracing::info!("guarded blocks are made read-only with the guards' lock let go (XUMA_GUARDS_UNLOCKED_PROTECT=1)");
         }
         on
     })
@@ -1277,13 +1277,13 @@ impl std::hash::Hasher for PageHash {
 /// its copy was marked not watched for good and copied whole at every
 /// refresh, around its unmapped pages (run 54: 300 such ranges, 570 MB
 /// copied a frame for them, 255 copies a frame reading around holes).
-/// `BOXON_GUARD_HOLES=0` looks at the first address only, as before.
+/// `XUMA_GUARD_HOLES=0` looks at the first address only, as before.
 fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let holes = *HOLES.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_GUARD_HOLES"));
+    let holes = *HOLES.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_GUARD_HOLES"));
     let mut at = start;
     loop {
         // umem's mappings are shared memory Windows knows as private: they are guarded like views.
@@ -1319,7 +1319,7 @@ fn is_view(start: usize, end: usize) -> bool {
 /// noting those not committed (unmapped) absent. The same physical pages
 /// at every other view of them are made read-only too: a write through
 /// one of those is this memory written, and only a fault can say so.
-/// `BOXON_VIEW_GUARD=0` leaves the other views as they are, as before.
+/// `XUMA_VIEW_GUARD=0` leaves the other views as they are, as before.
 fn protect(g: &mut Guards, from: usize, to: usize) {
     protect_here(g, from, to);
     cover(g, from, to);
@@ -1329,10 +1329,10 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
 pub(crate) const MANY_VIEWS: usize = 64;
 
 /// Whether all the views of a guarded page are guarded together
-/// (`BOXON_VIEW_GUARD`).
+/// (`XUMA_VIEW_GUARD`).
 fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_VIEW_GUARD"))
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_VIEW_GUARD"))
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks
@@ -1456,7 +1456,7 @@ fn protect_owned(
 }
 
 /// [`protect`] with the change of protection made with the guards' lock let
-/// go (`BOXON_GUARDS_UNLOCKED_PROTECT=1`). Decided under the lock, made
+/// go (`XUMA_GUARDS_UNLOCKED_PROTECT=1`). Decided under the lock, made
 /// without it, finished under it again:
 ///
 /// 1. Under the lock: the blocks are set in [`PROTECTED`] and noted guarded
@@ -1688,7 +1688,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 // (Our own writes of title memory, the kernel's among them, pass the one pre-write entry:
 // watch/prewrite.rs, `title_write` and `title_write_pages`. Until 2026-12-07 this file had three
 // entries for them, `writing`, `about_to_write` and `kernel_writing`, of which only two
-// synchronised, and an alternative notice, `title_memory_written` with `BOXON_PAGE_WRITES`, that
+// synchronised, and an alternative notice, `title_memory_written` with `XUMA_PAGE_WRITES`, that
 // told an exact write as a store by page as well.)
 
 /// The runtime mapped a view at `[at, at + len)` (`crate::sections::title_memory_view`; the

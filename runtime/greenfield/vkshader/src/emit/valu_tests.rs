@@ -3273,7 +3273,7 @@ fn buffer_atomic_inc_dec_wrap_under_contention() {
 /// A tool (`--ignored`): how many of the title's programs in the local shader store use each
 /// buffer, global and LDS atomic, to know which refused ones matter (buffer `sub`, `inc`, `dec`
 /// were refused until 2026-12-05). The store: `XUMA_CENSUS_STORE`, else
-/// `%USERPROFILE%/.local/share/boxon/shader-store` (`source.sqlite`, read only). Prints counts and
+/// `%USERPROFILE%/.local/share/xuma/shader-store` (`source.sqlite`, read only). Prints counts and
 /// short container hashes only.
 #[test]
 #[ignore = "a tool: reads the local shader store"]
@@ -3281,7 +3281,7 @@ fn the_store_census_of_atomics() {
     use std::collections::BTreeMap;
     let dir = std::env::var_os("XUMA_CENSUS_STORE")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".local/share/boxon/shader-store")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".local/share/xuma/shader-store")))
         .expect("a store");
     let src = dir.join("source.sqlite");
     let (mut programs, mut unreadable) = (0usize, 0usize);

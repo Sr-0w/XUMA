@@ -36,7 +36,7 @@
 //! Guards carried over from xuma-gpu-vk: the work is done before the submission that reads it
 //! (`SyncedHeaps::drop` waits for the round); nothing of the recording reads the bytes (as there:
 //! "nothing of the preparing looks at them"). Left out: xuma-gpu-vk's early rounds
-//! (`BOXON_HEAP_SYNC_EARLY`): vkback gets the slots with the Execute, there is nothing to make
+//! (`XUMA_HEAP_SYNC_EARLY`): vkback gets the slots with the Execute, there is nothing to make
 //! before it. Image descriptors are made on the renderer (the job holds their bytes): an image
 //! view is destroyed by the renderer, a job holding only its handle could outlive it.
 //!

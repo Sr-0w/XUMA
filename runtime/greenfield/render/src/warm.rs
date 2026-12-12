@@ -2,7 +2,7 @@
 //! made exactly as a run makes it (the same translations database, layouts, rectangle stages,
 //! create infos and cache part), on every core, then the cache parts written to disk.
 //!
-//! Runs as `boxon xuma-warm` (later `xuma warm`): the AMD Windows driver keys its pipeline cache
+//! Runs as `xuma xuma-warm` (later `xuma warm`): the AMD Windows driver keys its pipeline cache
 //! entries by the executable's name (STATE.md vk25), so a cache warmed by another executable is
 //! not the run's. A pipeline the run finds in the cache takes well under a millisecond; a cold one
 //! about a second, and the Execute that needs it waits for it.

@@ -47,7 +47,7 @@ renderer, never changing its semantics when off. Order:
 0. Rule (lead, 2026-12-11): no visual or performance result counts while the report's
    `xuma-render: IGNORED` total is above zero; no discovery shortcut stays (ExecuteIndirect runs
    every signature's per-command state, done in 6d16f7c).
-1. Live runs with `XUMA_RENDER=1` after `boxon xuma-warm`: read the report (`xuma-render:` lines,
+1. Live runs with `XUMA_RENDER=1` after `xuma xuma-warm`: read the report (`xuma-render:` lines,
    the IGNORED line, pipeline cache hits/cold) and bring every IGNORED kind to zero, by frequency.
 2. Value waits as GPU timeline dependencies, and the title's queues on queues of their own.
 3. Hardware RT (HwRtBuild/HwRtCopy, the top-level tables).
@@ -180,7 +180,7 @@ whole. This is not a memory redesign: it uses fully what was built.
 
 **Earlier state (closed 2026-12-07):**
 * Mechanism (`umem/src/devheap.rs`, `homes.rs`), the GPU-only PoC and the diagnostics stay in the
-  tree, **off by default** (`UMEM_HOMES`, `UMEM_HOMES_POC`, `VKB_USAGE`, `BOXON_PAGE_USAGE`).
+  tree, **off by default** (`UMEM_HOMES`, `UMEM_HOMES_POC`, `VKB_USAGE`, `XUMA_PAGE_USAGE`).
 * Known limits (details in `pass-a.md`):
   * ~49 % of the per-frame GPU read set is umem memory outside the pool (XMemAllocDefault GPU
     heaps): blocks the pool's homes cannot move.
@@ -376,17 +376,17 @@ memory without permanent copies (the 9 GB of copies is the duplication C forbids
 **Run profile rule: development runs are RT OFF by default until pass E is validated (lead, 2026-12-06).**
 * **RT OFF by default** for every development run whose work does not concern ray tracing
   directly, as long as the hardware ray-tracing implementation is not finished. **Until XUMA has a real
-  RT OFF, development runs use hardware RT (`BOXON_HW_RT=1`)** (lead, 2026-12-06). A real RT OFF has
+  RT OFF, development runs use hardware RT (`XUMA_HW_RT=1`)** (lead, 2026-12-06). A real RT OFF has
   the title take its own rendering path without RT: no structure builder, no RT passes, no RT memory
-  (how the title decides is under study). `BOXON_BVH_MISS=1` is **not** an RT OFF profile and is not
+  (how the title decides is under study). `XUMA_BVH_MISS=1` is **not** an RT OFF profile and is not
   used: a pre-XUMA flag that makes the software walk miss every node, while the title's builder,
   its RT passes (on 'no hit' results) and the structures' memory stay; the title is not written for
-  'no ray hits anything'. Leaving out `BOXON_HW_RT=1` alone is not RT off either: the title's own
+  'no ray hits anything'. Leaving out `XUMA_HW_RT=1` alone is not RT off either: the title's own
   builder and translated traversal loops then run in software (software RT; vk188/vk189).
 * RT OFF runs develop, diagnose and validate the shared foundations: memory, descriptors, textures,
   geometry, streaming, synchronisation and stability.
 * The method is unchanged: non-STRICT runs inventory the violations, STRICT runs validate the fixes.
-* **RT ON** (`BOXON_HW_RT=1`) when a change concerns ray tracing directly: BLAS/TLAS, their
+* **RT ON** (`XUMA_HW_RT=1`) when a change concerns ray tracing directly: BLAS/TLAS, their
   dependencies, their lifetime, or the memory pressure they bring.
 * **Periodic RT ON validations** as well, to catch regressions across components.
 * Performance is compared only between runs with the same RT profile and equivalent conditions.
@@ -504,7 +504,7 @@ Checklist (in order):
    part) pass the pre-write entry before their bytes (step 5); the notice after the bytes neither
    synchronises nor opens a guard. Data-integrity tests with bytes checked: page-list
    destinations and partial writes (xuma-gpu-vk
-   `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`, boxon-hle dstorage
+   `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`, xuma-hle dstorage
    page-list test), aliases (`a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported`),
    pages holding newer GPU data (vkback `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both`,
    on the GPU, with the unsynchronised control).
@@ -529,7 +529,7 @@ Checklist (in order):
    synchronise), kernel reads, DirectStorage (kernel-read and copied address destinations,
    GPU-only destinations, page lists), the runtime's own writes (`write_title`: reported
    nothing before). `writing`, `about_to_write`, `kernel_writing`, `title_memory_written`,
-   `BOXON_PAGE_WRITES` and `BOXON_STREAM_NOTICE` are deleted. From a write's synchronisation to
+   `XUMA_PAGE_WRITES` and `XUMA_STREAM_NOTICE` are deleted. From a write's synchronisation to
    its publication the renderer keeps title memory the authority of the copies concerned
    (`TexWatch::cpu_writes`, closed by the `PUBLISHED` event; before, a copy synchronised for a
    kernel or DirectStorage write stayed open, refilled at every Execute, until a store by page
@@ -634,7 +634,7 @@ and 30 fps stable at native 1440p, Series X profile, hardware RT on.
 
 1. **Four officially maintained RT modes**, none a silent fallback, none a way around C0-C9:
    * **RT OFF**: the title's own rendering path without RT, where the title allows it (modest
-     hardware). Not "every ray misses" (BOXON_BVH_MISS is not this mode).
+     hardware). Not "every ray misses" (XUMA_BVH_MISS is not this mode).
    * **RT SOFTWARE**: the title's software traversal kept and maintained, for GPUs strong enough
      without compatible hardware RT.
    * **RT HARDWARE**: Vulkan hardware acceleration (pass E), the current fidelity and performance
@@ -683,8 +683,8 @@ Consequences for today's work (compatibility rules, no refactor now):
   campaigns per minor change; use build/bake/benchmark time for independent work.
 
 ## Cost note (2026-12-05)
-Every translator change (or a new translation switch value such as `BOXON_DIRECT_DESC`,
-`BOXON_HW_RT`) re-bakes ~540k driver pipelines: ~2-2.5 h on this machine (the driver's own cache keeps
+Every translator change (or a new translation switch value such as `XUMA_DIRECT_DESC`,
+`XUMA_HW_RT`) re-bakes ~540k driver pipelines: ~2-2.5 h on this machine (the driver's own cache keeps
 partial progress across restarts). Group translator changes and switch variants before a
-validation run; runtime-only switches (`BOXON_DIRECT_SKIP`, `UMEM_*`, `BOXON_PAGE_HISTORY`, logs)
+validation run; runtime-only switches (`XUMA_DIRECT_SKIP`, `UMEM_*`, `XUMA_PAGE_HISTORY`, logs)
 reuse the cache.

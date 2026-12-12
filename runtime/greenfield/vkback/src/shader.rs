@@ -48,7 +48,7 @@ pub struct Translated {
     /// (translate-dir's meta `kept_per_lane`, xuma-vkshader `HostShader::kept_per_lane`): counted
     /// when a pipeline is made with it (lib.rs, rule 32).
     pub kept_per_lane: Option<String>,
-    /// Pass E (`BOXON_HW_RT=1`): root acceleration-structure slots of lifted ray queries
+    /// Pass E (`XUMA_HW_RT=1`): root acceleration-structure slots of lifted ray queries
     /// (translate-dir's meta `ray_queries.tlas`, xuma-vkshader `RayQueries::tlas_srvs`):
     /// `(tlas_root_slot, table_root_slot, table_dword)`. The TLAS slot is an 's' root; its push-block
     /// address is the host top level of the console structure whose address is in the descriptor at
@@ -105,7 +105,7 @@ fn tlas_of(meta: &serde_json::Value) -> Vec<(u32, u32, u32)> {
 }
 
 /// Pass E: the traversal loops a translation keeps on the software walk (`ray_queries.found`
-/// beyond `ray_queries.lifted`, both kinds). With `BOXON_HW_RT=1` every loop is lifted to a ray
+/// beyond `ray_queries.lifted`, both kinds). With `XUMA_HW_RT=1` every loop is lifted to a ray
 /// query: one left on the software walk would read console structures nobody writes (the title's
 /// builder is not called), so it is a rule-32 error, never a silent fallback.
 fn software_loops(meta: &serde_json::Value) -> u64 {
@@ -344,16 +344,16 @@ fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<Pat
         dirs.push(dir.to_path_buf());
     }
     if let Some(h) = home {
-        dirs.push(h.join(".cache/boxon-vulkan/bin"));
+        dirs.push(h.join(".cache/xuma-vulkan/bin"));
     }
     if let Some(d) = xdg_data_home {
-        dirs.push(d.join("boxon/vkback"));
+        dirs.push(d.join("xuma/vkback"));
     } else if let Some(h) = home {
-        dirs.push(h.join(".local/share/boxon/vkback"));
+        dirs.push(h.join(".local/share/xuma/vkback"));
     }
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(local).join("Boxon/vkback"));
+        dirs.push(PathBuf::from(local).join("XUMA/vkback"));
     }
     if let Some(d) = xdg_data_home {
         dirs.push(d.join("victory/vkback"));
@@ -368,7 +368,7 @@ fn tool_candidates(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Vec<Pat
 }
 
 /// Finds an installed shader tool (`translate-dir`, `dxil-probe`) across:
-/// `~/.cache/boxon-vulkan/bin`, `$XDG_DATA_HOME/boxon/vkback` (or `~/.local/share/boxon/vkback`),
+/// `~/.cache/xuma-vulkan/bin`, `$XDG_DATA_HOME/xuma/vkback` (or `~/.local/share/xuma/vkback`),
 /// then legacy read-only fallback.
 pub fn installed_tool(name: &str) -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(|v| resolve_host_path(PathBuf::from(v)));
@@ -385,10 +385,10 @@ pub fn default_tool_path(name: &str) -> PathBuf {
     let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
-        .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".local/share/boxon")));
+        .map(|v| resolve_host_path(PathBuf::from(v)).join("xuma"))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".local/share/xuma")));
     #[cfg(windows)]
-    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
+    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("XUMA")));
     base.map_or_else(|| PathBuf::from(&bin), |d| d.join("vkback").join(&bin))
 }
 

@@ -49,7 +49,7 @@ impl Live {
         let warm_known = self.be.warm_loaded(s.warm);
         (self.log)(&format!("vkback live: pipeline warm-up: {warm_known} pipelines known from earlier runs (the store's recorded pipelines)"));
         self.be.sstore.started(s.known);
-        // The recorded pipelines are compiled before the title starts (boxon precompile, vk-store
+        // The recorded pipelines are compiled before the title starts (xuma precompile, vk-store
         // bake-pipelines: all of them in the pipeline cache). Making and dropping them again here
         // only took the pipeline workers from the title's own pipelines at world entry (vk22,
         // 2026-12-04: 14 workers on the warm-up while draws waited). VKB_STORE_WARM=1 brings it back.

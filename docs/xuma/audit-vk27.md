@@ -1,6 +1,6 @@
 # vk27: first gameplay inventory (non-STRICT discovery, 2026-12-04)
 
-Run: Vulkan branch at 0b124a4f + precompile as boxon.exe (125,465 pipelines), BDA shaders,
+Run: Vulkan branch at 0b124a4f + precompile as xuma.exe (125,465 pipelines), BDA shaders,
 2560x1440, Series X profile, title RT on (its own BVH4 packs, node test emulated by vkshader).
 World entry, opening cinematic, then ~10 min of real gameplay (the user played). 11,065 frames,
 no device loss, no watchdog, no dropped list, pipeline cache 79,285 hits / 0 misses.
@@ -64,7 +64,7 @@ G. Stability (vk28, RGP attached, frame ~1490): title read a garbage pointer at 
    resources (self-relative offsets, magic 0x7b6a09ad at +0x31a60ac) in both the pool's CPU views
    (0x629..-0x62d..) and umem-committed 0x22004 memory (0xd..). Ruled out: DirectStorage queue
    self-submits (0 in every crashed run). Next evidence: the corrupted pages' bytes
-   (`BOXON_CRASH_PAGES`) and xmem's view of each page (crash page notes).
+   (`XUMA_CRASH_PAGES`) and xmem's view of each page (crash page notes).
    **Withdrawn (vk47: crash at 16.5 GB commit; vk45/vk46 were confounded), see STATE.md** ~~Resolved as minor (2026-12-04 evening, vk39-vk46)~~: G appears only when the system already
    holds ~64 GB of commit at start (leaked by killed runs; reproduced with a 48 GB commit hog,
    gone after a reboot: vk44 played 3+ min). Commit limit not reached (peak 100.7/127.9 GB). Lead:

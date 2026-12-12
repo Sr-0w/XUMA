@@ -3,7 +3,7 @@
 Read [AGENTS.md](AGENTS.md) too: its rules apply to every agent.
 
 XUMA (Xbox Unified Memory Architecture) runs a retail Xbox Series title natively on Windows with a
-Vulkan renderer: an independent compatibility layer, built from open-source bases (Victory, Boxon,
+Vulkan renderer: an independent compatibility layer, built from open-source bases (Victory, XUMA,
 VKtory, xcl) whose licences, copyrights and attributions it keeps. Code: `runtime/` (repository
 `github.com/Sr-0w/XUMA`, branch `main`, remote `origin`). Docs: [docs/xuma/](docs/xuma/):
 * [STATE.md](docs/xuma/STATE.md): where the work is (read first after a compaction);
@@ -15,7 +15,7 @@ VKtory, xcl) whose licences, copyrights and attributions it keeps. Code: `runtim
 * `pass-*.md`, `runs/` (run logs), `profile-*.md`.
 
 This repository holds XUMA only. The earlier implementations (the Victory D3D12 tree and
-`docs/victory/`, Boxon's Linux/Wine transport and launch scripts) stay, frozen, in the
+`docs/victory/`, XUMA's Linux/Wine transport and launch scripts) stay, frozen, in the
 Victory-Native repository (`github.com/Sr-0w/Victory-Native`, branch `vulkan/xmem-windows`), where
 XUMA was developed until its import here ([docs/xuma/migration.md](docs/xuma/migration.md)).
 References to `docs/victory/` in older XUMA documents point there.
@@ -148,14 +148,18 @@ correctly) until parity is validated, then it is deleted with its specific depen
 
 ## Working on XUMA
 
-* Build the runtime: `cd runtime && GLSLC=<glslc.exe> cargo build --release -p boxon`
-  (`runtime/target/release/boxon.exe`). vkback, umem, vkshader tests and tools:
+* Build the runtime: `cd runtime && GLSLC=<glslc.exe> cargo build --release -p xuma`
+  (`runtime/target/release/xuma.exe`). vkback, umem, vkshader tests and tools:
   `cd runtime/greenfield && GLSLC=<glslc.exe> cargo test --release -p vkback --target-dir ../target-gf`.
-  The translator `translate-dir` (`runtime/greenfield/vkback/translate`) is its own cargo
-  workspace: **after any change to vkshader, run `runtime/scripts/xuma/tools.sh`** (builds and
-  installs it with `rect-gs` in `%USERPROFILE%\.local\share\boxon\vkback\`, dated backup kept).
-  The host's shaders come from it; the precompile refuses one built from another source.
-  `dxil-probe` is installed there too. dxil-spirv: `runtime/third_party/dxil-spirv/`.
+  The shader translator is part of the executable (`greenfield/translate`, run as
+  `xuma translate-dir ...` by itself). The one tool apart is `dxil-probe` with `dxil-spirv` (C++),
+  installed in `%USERPROFILE%\.local\share\xuma\vkback\` by
+  `runtime/third_party/dxil-spirv/build-dxil-probe.ps1`.
+* **The shader contract** (`greenfield/translate/src/contract.rs`): translator, converter,
+  translation store, descriptors and pipeline cache state their versions and the fingerprints of
+  their sources, checked at every start. A cache of another contract is set aside or deleted; a part
+  that is not this runtime's refuses the start. `xuma contract` prints and checks it without a run.
+  A new cache or external tool states its contract from its first commit.
 * Defaults are the baseline (2026-12-08):
   * hardware RT on with every traversal loop lifted;
   * the title's BVH builder off;

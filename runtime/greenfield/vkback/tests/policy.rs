@@ -13,7 +13,7 @@
 //! Both leave out tests (rule 4): files under a `tests/` directory, `tests.rs` files and inline
 //! `#[cfg(test)] mod … { … }` blocks. A variable only tests read is not a toggle.
 //!
-//! A toggle is seen as a string literal `"BOXON_…"`, `"VICTORY_…"`, `"VKB_…"` or `"UMEM_…"` anywhere,
+//! A toggle is seen as a string literal `"XUMA_…"`, `"VICTORY_…"`, `"VKB_…"` or `"UMEM_…"` anywhere,
 //! or the literal name in `env::var("…")`, `env::var_os("…")`, `envc!("…")` or `getenv("…")`. A
 //! variable with another prefix read through a helper (`env("BIG_CARD")`) is not seen: new
 //! toggles take one of the four prefixes.
@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 const ROOTS: &[&str] = &["greenfield", "crates/xuma-gpu-vk"];
 const WARN_LINES: usize = 800;
 const FAIL_LINES: usize = 1500;
-const PREFIXES: &[&str] = &["BOXON_", "VICTORY_", "VKB_", "UMEM_"];
+const PREFIXES: &[&str] = &["XUMA_", "VICTORY_", "VKB_", "UMEM_"];
 const READERS: &[&str] = &["env::var(\"", "env::var_os(\"", "envc!(\"", "getenv(\""];
 /// The kinds a registry entry may have (see the head of toggles.txt).
 const KINDS: &[&str] = &["mode", "debug", "ab", "tune", "path", "test", "external", "gpu", "option"];
@@ -239,12 +239,12 @@ fn toggle_scan_finds_reads() {
         r#"let a = envc!("{k}A"); std::env::var_os("{h}"); x("{v}B"); y("{bx}C"); z("{v}"); w("{k}lower")"#,
         k = "VKB_",
         v = "VICTORY_",
-        bx = "BOXON_",
+        bx = "XUMA_",
         h = "HO\x4dE"
     );
     let mut m = BTreeMap::new();
     toggles_in(&text, &mut m, "f");
-    assert_eq!(m.keys().cloned().collect::<Vec<_>>(), ["BOXON_C", "HOME", "VICTORY_B", "VKB_A"]);
+    assert_eq!(m.keys().cloned().collect::<Vec<_>>(), ["HOME", "VICTORY_B", "VKB_A", "XUMA_C"]);
 }
 
 /// Every vkCmd* on a command buffer that may be a list's goes through the tape (tape.rs): a direct
@@ -291,7 +291,7 @@ fn list_commands_go_through_the_tape() {
 }
 
 /// The bridge's call codes have one definition, greenfield/vkback-bridge/src/codes.rs, which both
-/// sides use (rule 3). boxon-hle's umem.rs kept a hand copy of eleven of them until flatimpl renumbered
+/// sides use (rule 3). xuma-hle's umem.rs kept a hand copy of eleven of them until flatimpl renumbered
 /// codes.rs (2026-11-29): the copy would have sent OP_STATS to OP_GPU_COPY. Fails on a
 /// `const OP_<name>: u32 = <number>` of a codes.rs name anywhere else.
 #[test]
@@ -318,7 +318,7 @@ fn bridge_call_codes_come_from_codes_rs() {
             }
         }
     }
-    walk(&root.join("crates/boxon-hle/src"), &root, &mut hle);
+    walk(&root.join("crates/xuma-hle/src"), &root, &mut hle);
     files.extend(hle);
     let mut failures = vec![];
     for (rel, text) in files {

@@ -39,7 +39,7 @@ forward), not from a log line.
 
 | Stage | Where | What it does |
 |---|---|---|
-| Builder DLL served | `boxon-hle/src/modules/vk_hle/xboxbvh.rs` | 12 exports; with forwarding (`real()`, :32) each call also goes to the title's DLL |
+| Builder DLL served | `xuma-hle/src/modules/vk_hle/xboxbvh.rs` | 12 exports; with forwarding (`real()`, :32) each call also goes to the title's DLL |
 | Recording | `xuma-gpu-vk/src/hwrt.rs` | `Build` records in the title's list (`record_builds` :389), sizes told (`result_size` :291), copies (:481), rehydrations as builds from geometry (:459) |
 | Parsing | `greenfield/frame/src/hwrt.rs` | record to `Build` |
 | Host structures | `greenfield/vkback/src/hwrt.rs` | `map: console address -> Arc<HostAs>` (:212); prep compute (`shaders/hwrt_prep.comp`); builds; instance table; top-level table; compaction; graves |
@@ -131,7 +131,7 @@ read other bytes on the console: a title that works on the console does not do i
 
 * A copy aliases the source's host structure (hwrt.rs:1233-1268). A clone on the console is a
   snapshot; here a later **refit in place** of the source (`reuse` by `Arc::ptr_eq`, :1116,
-  whatever the reference count) also changes the clone. Only with `BOXON_HW_RT_REFIT=1`. P2.
+  whatever the reference count) also changes the clone. Only with `XUMA_HW_RT_REFIT=1`. P2.
 * Compaction is the host's own policy (30 frames, 15 %, :186-194, :1304-1355). The title is told
   the same size at prebuild and at postbuild (hwrt.rs:871-883): it sees no compaction saving
   (F6).
@@ -144,7 +144,7 @@ read other bytes on the console: a title that works on the console does not do i
 * A loop is lifted only when every value it leaves and every load of structure memory after it is
   given by the query (`rayquery.rs:16-18`). A lifted loop reads no console structure byte.
 * 35 of 397 loops in 10 of 64 programs are not lifted (pass-e.md "Open: the 10 programs").
-  What they do depends on `BOXON_HW_RT_BUILDER` (`intersect.rs:78-112`):
+  What they do depends on `XUMA_HW_RT_BUILDER` (`intersect.rs:78-112`):
   * forwarding (default `auto` while a software loop is known): they walk the console structures
     the title's builder writes: top-level nodes, instance nodes, bottom-level headers (+48 root
     pointer) and nodes. **They read console structure bytes.** So do the title's own builder
@@ -169,7 +169,7 @@ read other bytes on the console: a title that works on the console does not do i
   empty-geometry placeholders (hwrt.rs:965-971 keeps indices; no test proves it), the inactive
   conventions. CONTRACTS.md lists "BLAS/TLAS build, publish, query hit/miss: to add" (**F7**).
 * The switch that changes translation is read in three places (`umem::hw_rt_requested`,
-  `boxon_core::env`, vkshader `env_var_os`): the C7 gap already listed; names are `BOXON_`.
+  `xuma_core::env`, vkshader `env_var_os`): the C7 gap already listed; names are `XUMA_`.
 
 ### 1.8 Dependencies, barriers, queue order (C6, C9)
 
@@ -323,7 +323,7 @@ adapted adds a table of mapping facts outside the ledger.
 | F6 | P1 | The title is told XUMA's estimate, the same before and after compaction; prebuild ignores the stream description | xuma-gpu-vk hwrt.rs:285-294, 301-319; vkback hwrt.rs:871-883 | AGENTS.md rule 1 (translate the behaviour), C7 (a convention without an owner) | The title's structure arena fills differently than on the console (no compaction saving): which structures it builds may differ. Not measured | Decide and write the size contract (4.3); measure the title's arena occupancy against the console's formula |
 | F7 | P1 | No test builds a structure or traces a ray on the GPU | CONTRACTS.md table ("BLAS/TLAS build, publish, query hit/miss: to add"); pass-e.md "No vkback test runs a build" | C7, PLAN (tests before runs) | Every RT regression is found in a game run | Section 6 |
 | F8 | P2 | The CPU rehydrate and the validation export return success and do nothing; `stream_desc` of builds is dropped | xboxbvh.rs:152-165; xuma-gpu-vk hwrt.rs:218, 451 | rules 3, 8 | Silent if the title uses them | Count each; rule-32 on a CPU rehydrate with no host structure at its destination; Ghidra for what the stream description carries |
-| F9 | P2 | A refit in place of a structure that a clone aliases changes the clone | vkback hwrt.rs:1114-1118 | console copy semantics | Wrong geometry in the clone, only with `BOXON_HW_RT_REFIT=1` | A clone that is still aliased is copied on the GPU before the source is refitted (or the refit builds anew) |
+| F9 | P2 | A refit in place of a structure that a clone aliases changes the clone | vkback hwrt.rs:1114-1118 | console copy semantics | Wrong geometry in the clone, only with `XUMA_HW_RT_REFIT=1` | A clone that is still aliased is copied on the GPU before the source is refitted (or the refit builds anew) |
 | F10 | P2 | The instance table is rebuilt at every bottom-level placement, rebuilds in place included | vkback hwrt.rs:919-937, 1166-1168 | cost only | CPU time and a 16-byte-a-structure upload a frame; `keeps` clones | Bump `version` only when a table row changes (key or device address) |
 | F11 | P2 | A rebuild at a registered destination keeps the first build's span | vkback hwrt.rs:1175-1177 | C0 | Footprint stale after a larger rebuild | Register again when the footprint differs |
 | F12 | P2 | Inputs altered by the prep are not counted | hwrt_prep.comp `sane_triangle`, `sane_position`, quant24 header test | rule 8 | Triangles dropped silently; differs from the console builder's result on the same data (not known what the console does) | Count on the GPU as unresolved instances are; Ghidra/console semantics for degenerate and far vertices |

@@ -2,7 +2,7 @@
 //! state blob (source database) parsed, its stages' translations read (translation database),
 //! the pipeline made on umem's device. Prints counts and the first failures by kind.
 //!
-//! `xr-gfx-probe [STORE_DIR] [MAX]` (default: ~/.local/share/boxon/shader-store, 200).
+//! `xr-gfx-probe [STORE_DIR] [MAX]` (default: ~/.local/share/xuma/shader-store, 200).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use xuma_render::translation;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    let store = args.get(1).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| format!("{home}/.local/share/boxon/shader-store"));
+    let store = args.get(1).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| format!("{home}/.local/share/xuma/shader-store"));
     let max: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(200);
     let src = rusqlite::Connection::open_with_flags(format!("{store}/source.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("source db");
     // (Named, never guessed: several translators' databases live side by side.)

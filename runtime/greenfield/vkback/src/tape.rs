@@ -70,7 +70,7 @@ pub struct Fns {
     pub m5: Option<ash::khr::maintenance5::Device>,
     pub mesh: ash::ext::mesh_shader::Device,
     pub dbx: ash::ext::descriptor_buffer::Device,
-    /// `VK_KHR_acceleration_structure` (pass E, `BOXON_HW_RT=1` on a device that has it).
+    /// `VK_KHR_acceleration_structure` (pass E, `XUMA_HW_RT=1` on a device that has it).
     pub accel: Option<ash::khr::acceleration_structure::Device>,
     /// GPU breadcrumbs (`VKB_BREADCRUMB=1` on a device with VK_AMD_buffer_marker, `crumbs::make`).
     pub marker: Option<(ash::amd::buffer_marker::Device, vk::Buffer)>,

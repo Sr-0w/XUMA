@@ -30,7 +30,7 @@ struct LiveGuards {
     /// is told, as the store it is or may be ([`live_take_written`]).
     fresh_put_off: BTreeMap<usize, Option<u64>>,
     /// Blocks of other views made read-only for a vkback block ([`live_cover`]), with that block.
-    /// A write through one opens only it ([`open`] with `BOXON_OPEN_ONE_VIEW`, the default), and
+    /// A write through one opens only it ([`open`] with `XUMA_OPEN_ONE_VIEW`, the default), and
     /// is noted at its own address, which is no block of vkback's: this says which block to guard
     /// again (and so cover again) and tell as written. Stale entries (the block no longer
     /// vkback's) are skipped.
@@ -139,7 +139,7 @@ static LIVE: Mutex<LiveGuards> = Mutex::new(LiveGuards {
 /// wait for [`LIVE`], which the renderer holds while it guards blocks again (a `VirtualProtect` per
 /// run of blocks, [`live_take_written`]). A note that comes while it does goes with the next batch,
 /// as one that waited for [`LIVE`] did. (DirectStorage's workers waited 0.3-0.45 ms a request for
-/// [`LIVE`] during streaming, dstor m3; the A/B switch `BOXON_LIVE_NOTE_SPLIT` was removed in the
+/// [`LIVE`] during streaming, dstor m3; the A/B switch `XUMA_LIVE_NOTE_SPLIT` was removed in the
 /// merge, rule 28: live wait 132 -> 0 us a request, kept under rule 26, dstorage.md.)
 static LIVE_WRITTEN: Mutex<Vec<(usize, usize, u16)>> = Mutex::new(Vec::new());
 
@@ -744,7 +744,7 @@ pub(crate) fn live_guard(ranges: &[(u64, u64)]) {
     // the map has grown to twice what the last pruning kept, the cost stays a constant per entry.
     // (The old rule pruned whenever the map held more than 65,536 entries: with more live entries than
     // that, a `retain` over the whole map at every batch, 10-14 % of the title's submitting thread in the
-    // streaming, twait t2. The A/B switch `BOXON_LIVE_PRUNE_GROW` was removed in the merge, rule 28:
+    // streaming, twait t2. The A/B switch `XUMA_LIVE_PRUNE_GROW` was removed in the merge, rule 28:
     // prunings 7.5-7.9 s -> 0 per 45 s of stream-in, title-waits.md.)
     let floor = (2 * l.covers_kept).max(1 << 16);
     if l.covers.len() > floor {

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use vicrec::event::{Parsed, Reader};
 
 fn folder() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/boxon/captures/rec5-v2");
+    let p = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/xuma/captures/rec5-v2");
     p.join("events.bin").exists().then_some(p)
 }
 

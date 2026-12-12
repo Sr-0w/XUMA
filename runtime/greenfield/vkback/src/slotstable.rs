@@ -2,7 +2,7 @@
 //! docs/xuma/pass-b.md "The stability check").
 //!
 //! On the console the GPU reads a heap slot's record when it executes the work. With direct
-//! descriptors (`BOXON_DIRECT_DESC=1`) our GPU does the same, but later relative to the title's
+//! descriptors (`XUMA_DIRECT_DESC=1`) our GPU does the same, but later relative to the title's
 //! CPU: a record the title rewrites after it recorded a call and before the submission that runs
 //! the call has completed is read with its new words by work recorded with the old ones. Nothing
 //! on the host stands in between (no slot write, no slot scope), so the guarantee is checked
@@ -23,7 +23,7 @@
 //!
 //! What it cannot see: slots a program picks by an index it computes (no call names them), and a
 //! record changed and changed back inside the window. And, with direct descriptors and the skip
-//! (`BOXON_DIRECT_SKIP=1`), the reads the PE side no longer sends: those of views the shaders
+//! (`XUMA_DIRECT_SKIP=1`), the reads the PE side no longer sends: those of views the shaders
 //! read from the record alone and at whose read the renderer does nothing (xuma-gpu-vk
 //! `descriptor::read_is_sent`). Under `VKB_STRICT` and with `XUMA_C9_EVIDENCE=1` every read is
 //! sent, so that the check covers every record a call reads: the validation runs' form.

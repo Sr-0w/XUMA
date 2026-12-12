@@ -63,7 +63,7 @@ These matter more than the 35 refused loops, because they concern loops that are
    - This rule gives `DeadZero` (the value 0) for a live-out that is read after the loop, whenever its loop definitions lie outside the hit and callback blocks.
    - Its stated justification ("a register clobbered inside the walk cannot hold a live pre-loop variable") is an assumption, not a proof.
    - MiniVI hit one failure of it: a mutated ray origin was zeroed. They now protect ray inputs (`ray_input_vals`).
-   - The census of the store's lifts (`BOXON_HW_RT_WHY=1`, `HWRT-SHAPE`) shows `DeadZero` is by far the most common live-out kind. The count includes retries.
+   - The census of the store's lifts (`XUMA_HW_RT_WHY=1`, `HWRT-SHAPE`) shows `DeadZero` is by far the most common live-out kind. The count includes retries.
    - **To do:** gate every `DeadZero` of a value that is read after the loop on a proof:
      - the dependence closure (`unobservable_past_loop`), or
      - the lane-disjointness proof.

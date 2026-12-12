@@ -166,7 +166,7 @@ pub fn render_menu(
         8 * s,
         6 * s,
         s,
-        "BOXON QUALITY & GRAPHICS OVERLAY",
+        "XUMA QUALITY & GRAPHICS OVERLAY",
         accent,
     );
     draw_text(

@@ -5,11 +5,11 @@
 
 use super::*;
 
-/// Whether [`sync_heaps`] is done (`BOXON_HEAP_SYNC=0`: not).
+/// Whether [`sync_heaps`] is done (`XUMA_HEAP_SYNC=0`: not).
 fn sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // The new render core reads the records where the title put them (`xuma_render`).
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_HEAP_SYNC") && !crate::xuma_render())
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_HEAP_SYNC") && !crate::xuma_render())
 }
 
 /// Where [`sync_heaps`] sends what it finds of a heap: vkback, through the heap's
@@ -51,7 +51,7 @@ impl<'a> Sink<'a> {
 /// Upstream counts 1,300 to 14,400 such slots a frame in complex workloads,
 /// against a few hundred views made by calls; without it those slots stayed
 /// null in vkback, or went on showing what they showed before.
-/// `BOXON_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
+/// `XUMA_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
@@ -313,7 +313,7 @@ pub(crate) fn sync_heaps() {
     SYNC_SHORT.fetch_add(short, Relaxed);
 }
 
-/// Pass B census (`BOXON_DESC_CENSUS=1`, off): the kinds of the records mirrored to vkback,
+/// Pass B census (`XUMA_DESC_CENSUS=1`, off): the kinds of the records mirrored to vkback,
 /// since the last frame line: no view, constant buffer view, placed buffer, placed texture,
 /// table entry: constant / shader resource buffer / shader resource texture / unordered buffer /
 /// unordered texture / sampler / stale. Which record kinds the shaders must decode directly.
@@ -325,7 +325,7 @@ const CENSUS_NAMES: [&str; 11] = ["none", "constant", "placed", "-", "table", "-
 fn direct_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        boxon_core::env::var_os("BOXON_DIRECT_DESC").is_some_and(|v| v == "1") && boxon_core::env::var_os("BOXON_DIRECT_SKIP").is_some_and(|v| v == "1")
+        xuma_core::env::var_os("XUMA_DIRECT_DESC").is_some_and(|v| v == "1") && xuma_core::env::var_os("XUMA_DIRECT_SKIP").is_some_and(|v| v == "1")
     })
 }
 
@@ -335,7 +335,7 @@ fn direct_entry(w: [u32; 3]) -> bool {
     w[0] == crate::descriptor::VIEW_TAG && w[2] >> super::views::KIND_SHIFT == 0 && w[1] < xuma_vkshader::emit::VIEW_ENTRIES
 }
 
-/// Pass B (`BOXON_DIRECT_DESC=1 BOXON_DIRECT_SKIP=1`): a record the shaders read themselves, for
+/// Pass B (`XUMA_DIRECT_DESC=1 XUMA_DIRECT_SKIP=1`): a record the shaders read themselves, for
 /// which the renderer keeps nothing at the slot: a view-table entry (its descriptor is at the
 /// entry's own index, written once) or a buffer view read by address. `sent::host_view` leaves
 /// such slots out of what is sent: no slot work on either side for them.
@@ -360,7 +360,7 @@ fn by_address(w: [u32; 3]) -> bool {
 
 fn census_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_DESC_CENSUS").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| xuma_core::env::var_os("XUMA_DESC_CENSUS").is_some_and(|v| v != "0"))
 }
 
 fn census(loose: &[(u64, u64, [u32; 3])]) {
@@ -412,7 +412,7 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static SYNC_JOBS_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Pages and records [`sync_heaps`] gives a thread at a time
-/// (`BOXON_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
+/// (`XUMA_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
 /// otherwise [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
 ///
 /// A round for a submission finds a dozen pages or so: by eight a job that
@@ -421,10 +421,10 @@ static SYNC_JOBS_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 fn sync_jobs() -> (usize, usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(feature = "diagnostics")]
-    let picked = crate::ab::pick("BOXON_SYNC_FINE");
+    let picked = crate::ab::pick("XUMA_SYNC_FINE");
     #[cfg(not(feature = "diagnostics"))]
     let picked = None;
-    let fine = picked.unwrap_or_else(|| *ON.get_or_init(|| boxon_core::env::var_os("BOXON_SYNC_FINE").is_some_and(|v| v != "0")));
+    let fine = picked.unwrap_or_else(|| *ON.get_or_init(|| xuma_core::env::var_os("XUMA_SYNC_FINE").is_some_and(|v| v != "0")));
     if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) }
 }
 
@@ -491,7 +491,7 @@ pub(crate) fn sync_line(frames: f64) {
         return;
     }
     tracing::info!(
-        "the heaps' records' jobs per frame (BOXON_SYNC_FINE={}): on all threads {:.2} ms reading pages, \
+        "the heaps' records' jobs per frame (XUMA_SYNC_FINE={}): on all threads {:.2} ms reading pages, \
          {:.2} comparing (in place: reading too), {:.2} sorting out; {} pages read in place not all there",
         u8::from(sync_jobs().0 == SYNC_PAGES_FINE),
         jobs[0],
@@ -500,7 +500,7 @@ pub(crate) fn sync_line(frames: f64) {
         short
     );
     tracing::info!(
-        "descriptor records the title copied into its heap as bytes (BOXON_HEAP_SYNC=0: not looked for): per frame \
+        "descriptor records the title copied into its heap as bytes (XUMA_HEAP_SYNC=0: not looked for): per frame \
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \

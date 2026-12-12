@@ -1,4 +1,4 @@
-//! Reader for Boxon's console-level capture format (`VICREC02`) and a
+//! Reader for XUMA's console-level capture format (`VICREC02`) and a
 //! restore of the capture's title memory at the recorded addresses.
 //!
 //! Format definitions are copied from the user's own capture branch

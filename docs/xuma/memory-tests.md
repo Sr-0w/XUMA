@@ -19,7 +19,7 @@ paths), T5/T6/T13 models (M4/M3), T8.2-8.4 (M3); and `the_title_window_holds_eve
 Synthetic, title-independent tests of the memory redesign (PLAN.md "Memory redesign M0-M5",
 CONTRACTS.md C0, memory-architecture-study.md 6.1). They need the GPU: never run them during a game
 run. Files: `umem/tests/contracts.rs` (T1, T2, T3, T7), `umem/tests/contracts_ext.rs` (T4, T9-T12),
-`vkback/tests/memory_contracts.rs` (T5, T6, T13), `boxon-hle/src/modules/vk_hle/dstorage/contract_tests.rs` (T8).
+`vkback/tests/memory_contracts.rs` (T5, T6, T13), `xuma-hle/src/modules/vk_hle/dstorage/contract_tests.rs` (T8).
 
 ## Results on today's code (RX 7800 XT, AMD Windows driver, release)
 

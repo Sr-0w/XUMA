@@ -1,7 +1,7 @@
 # Pass E: hardware ray tracing on Vulkan (design and status)
 
 Branch `vulkan/hwrt` (worktree `wt-vk-hwrt`), on top of `vulkan/xmem-windows`.
-Everything is behind `BOXON_HW_RT=1`, **off by default**. With the switch off the
+Everything is behind `XUMA_HW_RT=1`, **off by default**. With the switch off the
 translation of every shader is byte for byte what it was (checked on the 2682 compute
 containers of the store, DXIL and meta).
 
@@ -27,7 +27,7 @@ frame, plus the title's 52 builder programs (run translated today, `Entry::Pipel
 `greenfield/vkshader/src/emit/rayquery.rs` (ported whole) finds the console traversal loops
 (per-lane `image_bvh64_intersect_ray`, wave-shared pairs `image_bvh_intersect_ray`) and lifts
 a loop to a DXR 1.1 `RayQuery` only where every value the loop leaves behind is accounted
-for. A loop that is not keeps the software walk; with `BOXON_HW_RT=1` that walk misses every
+for. A loop that is not keeps the software walk; with `XUMA_HW_RT=1` that walk misses every
 node (`intersect.rs` `bvh_miss`: the console structures are never written once the builder is
 ours, a walk would read memory nobody filled). A program whose lifted form is refused by the
 lowering is lowered again without lifting.
@@ -50,8 +50,8 @@ no descriptor set, no change in the descriptor code (pass B's area).**
 
 ### 3. HLE: XboxBvhBuilder (done, step 1)
 
-`boxon-hle` `vk_hle/xboxbvh.rs` serves `xboxbvhbuilder.dll` with the DLL's 12 C++ exports,
-registered only with `BOXON_HW_RT=1` on the Vulkan backend (`modules::all`). The title's DLL
+`xuma-hle` `vk_hle/xboxbvh.rs` serves `xboxbvhbuilder.dll` with the DLL's 12 C++ exports,
+registered only with `XUMA_HW_RT=1` on the Vulkan backend (`modules::all`). The title's DLL
 is then never loaded and its 52 builder programs never run (no `Entry::PipelineBuilder`
 pipelines). `xuma-gpu-vk` `hwrt.rs` holds the DLL's ABI structures and records:
 - `Entry::HwRtBuild` (50, a list call): one record of bytes (`encode_builds`, parsed by
@@ -95,12 +95,12 @@ pipelines). `xuma-gpu-vk` `hwrt.rs` holds the DLL's ABI structures and records:
   changed (`version`), and the top level keeps the bottom levels of its table alive.
 - Scratch, prep outputs, instance copies, tables: leases from a pool, given back after the
   submission's serial (`retire`), spare bounded (256 MiB).
-- Refits only with `BOXON_HW_RT_REFIT=1` and when the source is updatable with the same
+- Refits only with `XUMA_HW_RT_REFIT=1` and when the source is updatable with the same
   primitive counts; otherwise built whole (`PERFORM_UPDATE` stripped).
 - Copies: the destination names the source's host structure (no GPU copy).
 - Device: umem's full-features device enables `VK_KHR_acceleration_structure`,
   `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and their features only with
-  `BOXON_HW_RT=1` (`umem::hw_rt_requested`, `Memory::has_ray_tracing`).
+  `XUMA_HW_RT=1` (`umem::hw_rt_requested`, `Memory::has_ray_tracing`).
 - Memory: the report line every window, "hardware RT: N structures X MiB (derived), leases
   ... builds ... empty geometries ... top levels bound (missing)".
 
@@ -118,7 +118,7 @@ and the pushed address is the host top level's device address, or the empty top 
 | step | state |
 |---|---|
 | translator lifting + tests | done, b8535547; panic fix a561c58a |
-| switch in cache keys | done: `BOXON_HW_RT`, `BOXON_HW_RT_LIFT`, `BOXON_BVH_MISS` in vkshader's `translation_fingerprint` (build.rs collects them) and xuma-gpu-vk `shader_cache` |
+| switch in cache keys | done: `XUMA_HW_RT`, `XUMA_HW_RT_LIFT`, `XUMA_BVH_MISS` in vkshader's `translation_fingerprint` (build.rs collects them) and xuma-gpu-vk `shader_cache` |
 | translate-dir meta `ray_queries` + `ray_queries.tsv` | done |
 | HLE builder + list records | done, a37fb3e7 (`Entry::HwRtBuild` 50, `HwRtCopy` 51; frame `hwrt.rs` parser) |
 | vkback AS manager | done (compiles; not run in game) |
@@ -126,12 +126,12 @@ and the pushed address is the host top level's device address, or the empty top 
 
 ### Offline results (2026-12-05, store containers, 2682 compute)
 
-- `BOXON_HW_RT=1`: 2682 translate. Off: 2682, identical (DXIL and meta) to the base translator.
+- `XUMA_HW_RT=1`: 2682 translate. Off: 2682, identical (DXIL and meta) to the base translator.
 - Programs with traversal loops: **64; lifted fully 54, partly 3, fell back 7** (0b57596e;
   was 49 / 1 / 14). The heaviest three lift fully: f22a76fc (5 loops), 6d7fe774 (7),
   3592426e (8).
 - The 14 that fell back are all wave-shared walks (`image_bvh_intersect_ray`). Diagnosed with
-  `BOXON_HW_RT_WHY=2`: the loops themselves pass the analysis; the lowering then met lane-mask
+  `XUMA_HW_RT_WHY=2`: the loops themselves pass the analysis; the lowering then met lane-mask
   joins at the loop's exit whose value on the loop edge is a mask the skipped loop blocks made
   (EXEC, and registers the walk uses as scratch masks: `s_and_b32 s, s74, exec`,
   `s_and_saveexec`, compares on its stack and node data). `Lower::lifted_exit_mask` gives
@@ -165,7 +165,7 @@ and the pushed address is the host top level's device address, or the empty top 
   as lifted loops (1250dc06 33, 43ce3255 12, 81378347 10, 881646f6 4, a96bb7e1 4, b1e1f8b5 4,
   e9c39e7e 12). dxil-probe: all to SPIR-V.
 - vkshader tests: 353 pass, 7 ignored (two need local title data:
-  `the_store_containers_lift_their_ray_queries` with `BOXON_RT_CONTAINERS`).
+  `the_store_containers_lift_their_ray_queries` with `XUMA_RT_CONTAINERS`).
 
 ### Per-query refusal and the hybrid builder (2026-12-05)
 
@@ -176,10 +176,10 @@ and the pushed address is the host top level's device address, or the empty top 
   dxil-probe: the 10 partial programs to SPIR-V; RGA gfx1101: all 10 build, each with exactly
   as many `image_bvh64_intersect_ray` as lifted loops. Off: the 64 translate byte for byte as
   the base translator.
-- **Hybrid builder** (`BOXON_HW_RT_BUILDER`, default `auto`): with `BOXON_HW_RT=1`, a loop left
+- **Hybrid builder** (`XUMA_HW_RT_BUILDER`, default `auto`): with `XUMA_HW_RT=1`, a loop left
   unlifted is the software walk itself (not the forced miss), over console structures the
   title's own builder writes:
-  - generic HLE wrapper (`boxon-hle` `registry::wraps` / `set_wrapped` / `wrapped`,
+  - generic HLE wrapper (`xuma-hle` `registry::wraps` / `set_wrapped` / `wrapped`,
     `modules::wrapping`): the app maps the title's copy of a DLL our module wraps (its imports
     still bind to our exports) and hands it the DLL's exports of the names we serve;
   - `vk_hle/xboxbvh.rs` forwards each of the 12 calls to the title's DLL as well as recording
@@ -188,11 +188,11 @@ and the pushed address is the host top level's device address, or the empty top 
   - the decision (`xuma-gpu-vk` `hwrt::builder_forwarding`, once, at the builder's
     construction): `1` always, `0` never (then unlifted loops miss: not for validation),
     `auto` forwards unless this translator build is known to leave no software loop:
-    `boxon translate --warm` writes `hwrt-complete-<build>.txt` in the shader cache folder
+    `xuma translate --warm` writes `hwrt-complete-<build>.txt` in the shader cache folder
     after translating the whole store, and every translation keeping a software loop is noted
     in `hwrt-software-<build>.txt`; complete and none noted: the title's builder is not called;
   - cost in the "hardware RT:" line: dispatches of the title's builder programs since the start
-    (the D3D12 tree measured ~13 ms of `CopyForBVHUpdate` alone in the dorm). `BOXON_HW_RT_BUILDER`
+    (the D3D12 tree measured ~13 ms of `CopyForBVHUpdate` alone in the dorm). `XUMA_HW_RT_BUILDER`
     is a translation switch (in both cache keys).
 
 ### Open: the 10 programs with loops on the software walk (the path to drop the hybrid)
@@ -223,7 +223,7 @@ combine (likely "lanes whose candidate came from this half of the pair"), give t
 hybrid builder is not called (`auto`).
 
 ### The "unrecognized live-out" loops (1250dc06, 81378347, a41f0b55: 8 loops), 2026-12-05
-`BOXON_HW_RT_WHY=2` now prints, for such a value, the reads it reaches through phi chains outside
+`XUMA_HW_RT_WHY=2` now prints, for such a value, the reads it reaches through phi chains outside
 the loop and the phi's arguments with their definitions. All 8: a loop-carried VGPR (v57-v75)
 whose header phi takes a pre-loop copy (`v_mov_b32` of another VGPR) and an update made inside the
 walk; after the loop it is read as a float (`v_mul_f32` / `v_mac_f32`). Likely an attribute
@@ -255,24 +255,24 @@ Design (2026-12-05, all on the GPU; no CPU tracking of which slot holds a struct
 4. `hwrt.rs` updates key and address of an entry with `cmd_update_buffer` in the command stream
    at each top-level build (GPU order: a query sees the table as of its place in the stream).
 
-Offline check of driver compiles: `BOXON_HW_RT=1 vk-xlcost <translate-dir out> <tsv> --only <hashes>`
+Offline check of driver compiles: `XUMA_HW_RT=1 vk-xlcost <translate-dir out> <tsv> --only <hashes>`
 (its device enables ray query with the switch since fc503346); a crash is a segfault of vk-xlcost.
 
 ## How to enable
 
 ```
-BOXON_HW_RT=1            # everything of pass E (off by default)
-BOXON_HW_RT_LIFT=0       # diagnostic: structures built, no loop lifted (every ray misses)
-BOXON_HW_RT_WHY=1        # log why a loop is not lifted (=2: more)
-BOXON_HW_RT_REFIT=1      # refit dynamic BLASes instead of building them whole
-BOXON_HW_RT_BUILDER=auto # the title's builder too where loops stay on the software walk (1 always, 0 never)
+XUMA_HW_RT=1            # everything of pass E (off by default)
+XUMA_HW_RT_LIFT=0       # diagnostic: structures built, no loop lifted (every ray misses)
+XUMA_HW_RT_WHY=1        # log why a loop is not lifted (=2: more)
+XUMA_HW_RT_REFIT=1      # refit dynamic BLASes instead of building them whole
+XUMA_HW_RT_BUILDER=auto # the title's builder too where loops stay on the software walk (1 always, 0 never)
 ```
 
 ## How to validate offline
 
 ```
 cd runtime/greenfield/vkback/translate && cargo build --release
-BOXON_HW_RT=1 translate-dir <containers dir with compute-*.bin> <out>   # ray_queries.tsv
+XUMA_HW_RT=1 translate-dir <containers dir with compute-*.bin> <out>   # ray_queries.tsv
 dxil-probe <out>/CS/<h>.dxil <h>.spv --push-base 0 --user-dwords N --title-base 0x200000000000 --root <c:/s:/u: from meta>
 C:\Tools\rga\rga.exe -s vulkan -c gfx1101 --comp <h>.spv --isa <h>.isa
 ```
@@ -290,8 +290,8 @@ C:\Tools\rga\rga.exe -s vulkan -c gfx1101 --comp <h>.spv --isa <h>.isa
 
 ## How to test in game
 
-1. `BOXON_HW_RT=1` (with the bench save, fullscreen, as every run). First run: also
-   `BOXON_HW_RT_WHY=1` to log the loops not lifted. Shader cache: the switch is in the key,
+1. `XUMA_HW_RT=1` (with the bench save, fullscreen, as every run). First run: also
+   `XUMA_HW_RT_WHY=1` to log the loops not lifted. Shader cache: the switch is in the key,
    so the trace programs translate again (lifted) on first use.
 2. Check in the log: "HLE XboxBvhBuilder constructed (pass E ...)", no
    "hardware RT unavailable", and the "hardware RT:" report line (structures, builds bottom/
@@ -299,8 +299,8 @@ C:\Tools\rga\rga.exe -s vulkan -c gfx1101 --comp <h>.spv --isa <h>.isa
    world is in.
 3. Look for rule-32 lines with "hardware RT" (records that do not parse, structures not made).
 4. Picture against the console video (`vmatch.py`): interiors lit, shadows of lamps and sun,
-   reflections. Compare with `BOXON_HW_RT_LIFT=0` (structures built, every ray misses) to see
+   reflections. Compare with `XUMA_HW_RT_LIFT=0` (structures built, every ray misses) to see
    what the lifted traversal gives.
 5. GPU profile: f22a76fc, 6d7fe774, 3592426e should drop from ~25 ms to a few ms.
-6. A device loss: run again with `BOXON_HW_RT_LIFT=0`; if it stays, it is in the structure
+6. A device loss: run again with `XUMA_HW_RT_LIFT=0`; if it stays, it is in the structure
    work (builds, preps), if it goes, in the lifted traversal.

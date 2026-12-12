@@ -11,7 +11,7 @@ instrument was built and unit-tested offline; the numbers come with the first ru
 
 | # | Stage | Where | Real dependency |
 |---|---|---|---|
-| 1 | The title enqueues DirectStorage requests for the texture's bytes | boxon-hle `dstorage.rs` `enqueue_request` | the title |
+| 1 | The title enqueues DirectStorage requests for the texture's bytes | xuma-hle `dstorage.rs` `enqueue_request` | the title |
 | 2 | A worker starts the request, reads, decompresses, writes the destination | `dstorage.rs` `work` / `execute` | a free worker, the file, M3's order between overlapping requests |
 | 3 | The title's pages are shown at the texture's addresses | xmem -> `umem::ledger` (`Shown` transitions) | the title's map calls |
 | 4 | The Vulkan image is made, or an existing one is invalidated | vkback `make_image` (at creation, at a slot naming a placed texture, or lazily when there is room), `derived_reach` | the event that names the texture; room in the texture budget |
@@ -86,7 +86,7 @@ a frame takes then.
 | Stage | By design | Waits on a timer, frame count or budget (file:what) | Verdict |
 |---|---|---|---|
 | 1-2 DS | queue: until a worker is free; read: I/O + decompression | `dstorage.rs` `page_list`: polls every 1 ms up to **1.5 s** for a page list "not filled in yet"; `write_physical` retries with sleeps 2..128 ms, 12 times (**~1.5 s**) | Polling in place of the ledger: both wait for the title's pages to be known or mapped, which is a ledger transition. To replace by a wait on the page's `Shown` (M3 lease owner) |
-| 2 -> 5 notice | the renderer learns the bytes are there | write notes ride the event stream at the head of the next batch that ends with a queue call (`xuma-gpu-vk vklive.rs`); guard "rest" **3 ms** (`watch.rs`, `BOXON_GUARD_REST`) | One batch of latency by design; the rest is a timer |
+| 2 -> 5 notice | the renderer learns the bytes are there | write notes ride the event stream at the head of the next batch that ends with a queue call (`xuma-gpu-vk vklive.rs`); guard "rest" **3 ms** (`watch.rs`, `XUMA_GUARD_REST`) | One batch of latency by design; the rest is a timer |
 | 4 image made | at the event that names it | lazy creation when "no room": `room_for_textures` answer cached **100 ms**, target bytes cached **1 s** (`residency.rs:82,105`); speculative placed images paced per present (`index_placed_over_budget`, `paced_slots`) | Cached answers and a per-present pace: a texture named at a scene change can wait for the cache to expire or for its turn. Suspect |
 | 5 first fill | once, when the bytes are in the pages | speculative first fills are deferred when the per-present refresh budget is spent (`upload`: `refresh_over_budget`); a refused fill (memory not there) is retried by `backoff`: after 1, 2, 4 ... **64 presents** (`backoff.rs` `MAX_WAIT`: 2 s at 30 fps, more in a slow scene) | The backoff waits a number of presents for pages to arrive. With M4 the copy is registered over its (partly missing) pages, so the page that arrives invalidates it and the try comes at the next present. The timer stays as a fallback only for memory the ledger does not know (memory-derived.md, request 3) |
 | 5 partial fill | zeros for the missing part, completed when the pages arrive | `PARTIAL_EVERY` = **30 presents** between two reads of a partly mapped texture "while no write is reported"; `partial_unchanged` skips a read when no more of it is mapped | Same defect and same replacement: the registration over holes. The 30-present read is then redundant for ledger pages |

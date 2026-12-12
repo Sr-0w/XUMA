@@ -922,7 +922,7 @@ fn live_entry(i: u32, generation: u32, view: &View) {
     put_view(&mut b, view);
     let bytes = Bytes(b.as_ptr(), b.len());
     crate::record::view_table(Entry::ViewEntry, &[&i as &dyn Arg, &generation, &bytes]);
-    // Pass B (`BOXON_DIRECT_DESC=1`): the entry's own descriptor, written once at its virtual slot
+    // Pass B (`XUMA_DIRECT_DESC=1`): the entry's own descriptor, written once at its virtual slot
     // (vkshader `VIRT_SLOTS`, host index `VIEWS_AT + i`): shaders read the slot's record and use it.
     // Samplers keep the sampler heap's slots (shaders index samplers by slot).
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
@@ -984,7 +984,7 @@ fn entry_acts(i: u32, acts: bool) {
 pub(crate) fn read_is_sent(words: [u32; 3]) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| {
-        let skip = direct_desc() && boxon_core::env::var_os("BOXON_DIRECT_SKIP").is_some_and(|v| v == "1");
+        let skip = direct_desc() && xuma_core::env::var_os("XUMA_DIRECT_SKIP").is_some_and(|v| v == "1");
         // (std::env: `VKB_STRICT` and `XUMA_C9_EVIDENCE` are the renderer's names, read as it reads them.)
         let strict = std::env::var("VKB_STRICT").is_ok_and(|v| v.trim() != "0" && !v.trim().is_empty());
         let evidence = std::env::var("XUMA_C9_EVIDENCE").is_ok_and(|v| v == "1");
@@ -1001,11 +1001,11 @@ pub(crate) fn read_is_sent(words: [u32; 3]) -> bool {
     }
 }
 
-/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, vkshader `direct_desc`).
+/// Pass B, direct descriptors (`XUMA_DIRECT_DESC=1`, vkshader `direct_desc`).
 #[cfg(all(windows, feature = "vklive"))]
 pub(crate) fn direct_desc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_DIRECT_DESC").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| xuma_core::env::var_os("XUMA_DIRECT_DESC").is_some_and(|v| v == "1"))
 }
 
 /// Live: shape number `at` is `shape` (called under the table's lock).

@@ -12,7 +12,7 @@
 //! - D3D12 path, mirrored here from its source (rule 9): xuma-gpu-vk resource.rs `texture_layout`
 //!   (:152), `fills` (:1559), `read_from` (:1324), `base_level` (:1336), `pc_format` (:245),
 //!   texture.rs `staging` (:1845) and `Staging::detile` (:1500: levels it does not hold are zeros)
-//!   over boxon-formats' detile; vkd3d-proton's DXGI to Vulkan table (utils.c:48-168) and view
+//!   over xuma-formats' detile; vkd3d-proton's DXGI to Vulkan table (utils.c:48-168) and view
 //!   swizzles (resource.c:5590-5730).
 //!
 //! Title memory is read at the window start (`memory.bin`). Textures the host renders (render target,
@@ -28,7 +28,7 @@ use frame::texture::{Source, TexKey, TextureInfo};
 use frame::views::{Resolved, View};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
-use boxon_formats::texture as vf;
+use xuma_formats::texture as vf;
 
 /// The D3D12 path's decisions, mirrored from xuma-gpu-vk and vkd3d-proton (each with its source).
 mod d3d12 {

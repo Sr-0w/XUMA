@@ -16,7 +16,7 @@ this is how umem gets there. Status lines at the end.
   into the title windows (8 x 16 GiB, `binds.rs`), ordered against vkback's reader timeline.
 * Title views of pool pages, census (vk55): 6.27 GB allocation shown cpu+both / gpu+both /
   cpu+gpu+both; 0.77 GB shown write-combined only. Almost every page has a CPU-reachable view
-  *somewhere*; whether the CPU really touches it is the question (`BOXON_UMEM_CPU_PROBE`, vk63).
+  *somewhere*; whether the CPU really touches it is the question (`XUMA_UMEM_CPU_PROBE`, vk63).
 
 ## Target
 
@@ -74,7 +74,7 @@ no-access placeholder; HLE writers reach it through the chunk's own host-visible
 
 1. umem: per-page home table + reverse map + VRAM chunk kind + parked CPU views (unit tests).
 2. umem: `migrate` (both ways), graveyard reuse, counters.
-3. boxon-hle: fault handler, HLE writer routing (DirectStorage), kernel-write guard.
+3. xuma-hle: fault handler, HLE writer routing (DirectStorage), kernel-write guard.
 4. Sampler + budget.
 Then B, C, D; then one non-STRICT discovery run, global analysis, STRICT validation.
 
@@ -158,7 +158,7 @@ gain) before anything moves.
 
 ## v2 PoC result (2026-12-04 night): negative, and why
 
-* Real GPU read set (vk89, `BOXON_PAGE_USAGE=1` shader page marks + declared accesses; a lower
+* Real GPU read set (vk89, `XUMA_PAGE_USAGE=1` shader page marks + declared accesses; a lower
   bound: one lane per access marks): 45-153 MiB steady per frame, 86-235 MiB over 8 frames, ~90 %
   of it memory reached by shader-computed addresses (no declared buffer resource).
 * Arm A (vk89, instrumented, nothing moves), PresentMon 120 s from fps line 62: 12.5 fps; frametime
@@ -185,7 +185,7 @@ gain) before anything moves.
 
 Pass A is closed provisionally (`PLAN.md`). Kept in the tree, all **off by default**: the migration
 mechanism (`umem/src/devheap.rs`, `homes.rs`, `UMEM_HOMES`), the GPU-only PoC (`UMEM_HOMES_POC=hot`,
-`UMEM_HOMES_CLASS=gpuonly`), the diagnostics (`VKB_USAGE`, `BOXON_PAGE_USAGE`, `UMEM_HOMES_VERIFY`,
+`UMEM_HOMES_CLASS=gpuonly`), the diagnostics (`VKB_USAGE`, `XUMA_PAGE_USAGE`, `UMEM_HOMES_VERIFY`,
 `VKB_CPU_SPACE_WRITES`). Limits recorded: umem blocks outside the pool (~49 % of the GPU read set),
 shared CPU/GPU access (~35 % of the pool part has CPU-only-space aliases), synchronisation costs
 (parking, faults, kernel pins, bind ordering) above the PCIe time saved. Reopened in pass H only if
@@ -313,7 +313,7 @@ at the boat against the baseline; VRAM within the budget.
     never a silent stale read.
 * **Measure first** (the next runs):
   * the census of title memory by attributes and CPU access (added today);
-  * the card's reads per page (`BOXON_PAGE_USAGE`);
+  * the card's reads per page (`XUMA_PAGE_USAGE`);
   * the bytes the CPU writes per frame into GPU-read pages (write-watch counts).
 
   Then the first slice: the big read-only title buffers (vertex, index, constant pools),

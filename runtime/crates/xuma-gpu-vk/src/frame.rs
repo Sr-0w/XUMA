@@ -53,7 +53,7 @@ pub(crate) extern "system" fn set_interval(
     let live = if cfg!(test) {
         None
     } else {
-        boxon_core::live_config::frame_interval_override()
+        xuma_core::live_config::frame_interval_override()
     };
     let (interval, epoch) = if let Some((ns, ep)) = live {
         (
@@ -116,7 +116,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let live = if cfg!(test) {
         None
     } else {
-        boxon_core::live_config::frame_interval_override()
+        xuma_core::live_config::frame_interval_override()
     };
     let c = clock.get_or_insert_with(|| {
         let (interval, epoch) = live.map_or((SIXTIETH, 0), |(ns, ep)| {
@@ -176,9 +176,9 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    // `BOXON_LATE_WAITS=1` sleeps to the next tick, as before.
+    // `XUMA_LATE_WAITS=1` sleeps to the next tick, as before.
     static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| boxon_core::env::var_os("BOXON_LATE_WAITS").is_some_and(|v| v == "1"))
+    if !*SLEEP.get_or_init(|| xuma_core::env::var_os("XUMA_LATE_WAITS").is_some_and(|v| v == "1"))
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {

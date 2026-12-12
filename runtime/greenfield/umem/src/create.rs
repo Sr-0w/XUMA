@@ -137,7 +137,7 @@ impl Memory {
                 };
                 if prio_ok { exts.push(ash::ext::memory_priority::NAME.as_ptr()); g2 = g2.push_next(&mut mprio); }
                 crate::budget::MEMORY_PRIORITY.store(prio_ok, std::sync::atomic::Ordering::Relaxed);
-                // Pass E (`BOXON_HW_RT=1`, off by default): hardware ray tracing. Acceleration
+                // Pass E (`XUMA_HW_RT=1`, off by default): hardware ray tracing. Acceleration
                 // structures (built by vkback `hwrt.rs` from the title's builder calls) and ray queries
                 // (the translator's lifted traversal loops: SPV_KHR_ray_query). Only with the switch:
                 // off, the device is created as before.

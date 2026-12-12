@@ -1,7 +1,7 @@
 //! The priority of the renderer's critical threads (issue #1, after victory-bogdy V1.6's raised
 //! recording threads). The title runs threads at highest and time critical (vk377: 14 threads at
 //! highest, 468 s of CPU; 7 at time critical, 147 s). With the title's priorities held at above
-//! normal (boxon-hle kernel `SetThreadPriority`), the threads the frame waits for on our side (the
+//! normal (xuma-hle kernel `SetThreadPriority`), the threads the frame waits for on our side (the
 //! renderer, the list recorders, the tape recorders, the submission and descriptor helpers) run at
 //! above normal too, on equal terms instead of behind them. `XUMA_RENDER_PRIORITY=0`: normal (A/B).
 

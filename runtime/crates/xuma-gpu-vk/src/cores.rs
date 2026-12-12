@@ -50,16 +50,16 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
 }
 
 /// Whether the submitting thread has a fast core to itself, as far as this
-/// process goes (`BOXON_LANE_CORE=1`): nothing else of it runs on the
+/// process goes (`XUMA_LANE_CORE=1`): nothing else of it runs on the
 /// core's two threads. It was the one a frame waited for, and shared
 /// its core's units with whatever ran beside it.
 fn lane_core() -> bool {
     #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("BOXON_LANE_CORE") {
+    if let Some(on) = crate::ab::pick("XUMA_LANE_CORE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_LANE_CORE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| xuma_core::env::var_os("XUMA_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
 /// Threads that asked: a handle of each, and whether it is the submitting one.
@@ -94,17 +94,17 @@ pub(crate) fn settle() {
         // SAFETY: a handle kept open, and the system's own set ids.
         unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
     }
-    tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (BOXON_LANE_CORE)");
+    tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (XUMA_LANE_CORE)");
 }
 
-/// `BOXON_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
+/// `XUMA_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
 /// one by one; 2 (the default): the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
 /// made): more threads by then than the fast cores run at a time, while the
 /// slow ones stood idle.
 fn stage() -> u32 {
     static STAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *STAGE.get_or_init(|| boxon_core::env::var("BOXON_FAST_CORES").and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *STAGE.get_or_init(|| xuma_core::env::var("XUMA_FAST_CORES").and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 
@@ -137,9 +137,9 @@ fn ask(what: &str, from: u32) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "boxon-submit"));
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "xuma-submit"));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (BOXON_FAST_CORES=0: not)");
+    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (XUMA_FAST_CORES=0: not)");
 }
 
 /// The logical processors the defaults of our thread pools were tuned on.

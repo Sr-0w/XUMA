@@ -89,12 +89,12 @@ pub fn record_by_address(words: [u32; 3], by_address: &[bool]) -> bool {
     }
 }
 
-/// Pass B step 2 (`BOXON_DIRECT_SKIP=1`, with `BOXON_DIRECT_DESC=1`; vkback only, no translation
+/// Pass B step 2 (`XUMA_DIRECT_SKIP=1`, with `XUMA_DIRECT_DESC=1`; vkback only, no translation
 /// change): a title heap slot holding a view-table entry's record is not written (direct shaders
 /// read the entry's own descriptor); its in-list reads run the slot hooks on the entry's index.
 pub fn direct_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| direct_desc() && std::env::var("BOXON_DIRECT_SKIP").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| direct_desc() && std::env::var("XUMA_DIRECT_SKIP").is_ok_and(|v| v == "1"))
 }
 
 /// Pass B: the view-table entry a slot's record words name, if the shaders reach it directly
@@ -130,10 +130,10 @@ pub fn note_virtual_desc(index: u32) {
     }
 }
 
-/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, as vkshader `direct_desc`).
+/// Pass B, direct descriptors (`XUMA_DIRECT_DESC=1`, as vkshader `direct_desc`).
 pub fn direct_desc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOXON_DIRECT_DESC").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("XUMA_DIRECT_DESC").is_ok_and(|v| v == "1"))
 }
 
 #[cfg(test)]

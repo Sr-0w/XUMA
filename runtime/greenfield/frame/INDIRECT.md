@@ -2,7 +2,7 @@
 
 Data: rec5-v2, present 3 (`frame-indirect <capture> --present 3`, output kept
 by the analysis run; code in `src/indirect.rs`, `src/bin/frame-indirect.rs`).
-Existing translation read: `crates/boxon-gpu/src/{signature.rs, list.rs,
+Existing translation read: `crates/xuma-gpu/src/{signature.rs, list.rs,
 draw.rs, indirect.rs, indirect/batch.rs}`.
 Machine: RX 9070 XT, RADV (Mesa 26.3.1), Vulkan 1.4.363.
 
@@ -17,7 +17,7 @@ Machine: RX 9070 XT, RADV (Mesa 26.3.1), Vulkan 1.4.363.
   | `0x22ae760` | 16 | 0 | Draw: vertices, instances, start_vertex, start_instance | `VkDrawIndirectCommand` |
   | `0x22ae7a0` | 20 | 1 | DrawIndexed: indices, instances, start_index, base_vertex (i32), start_instance | `VkDrawIndexedIndirectCommand` |
   | `0x22ae820` | 12 | 2 | Dispatch x,y,z | `VkDispatchIndirectCommand` |
-  | `0x22ae7e0` | 12 | 105 | console "DispatchSingle": same 12-byte x,y,z (`boxon-gpu` maps 105 to 2) | `VkDispatchIndirectCommand` |
+  | `0x22ae7e0` | 12 | 105 | console "DispatchSingle": same 12-byte x,y,z (`xuma-gpu` maps 105 to 2) | `VkDispatchIndirectCommand` |
   | `0x22ae860` | 12 | 10 | DispatchMesh x,y,z (groups, 1-D in practice) | `VkDrawMeshTasksIndirectCommandEXT` |
 
   So **no argument carries root constants, root views, vertex or index
@@ -47,12 +47,12 @@ Machine: RX 9070 XT, RADV (Mesa 26.3.1), Vulkan 1.4.363.
   11,187 indices (2), DispatchSingle median 1 group (max 7), Dispatch median 1
   (max 38,268), DispatchMesh median 2 (max 181).
 - One more oddity: topology 17 (console rect list) with Draw records of 3
-  vertices is the title's "indirect rectangles"; `boxon-gpu` completes them
+  vertices is the title's "indirect rectangles"; `xuma-gpu` completes them
   with a geometry stage (needs an equivalent in Vulkan: expand to two
   triangles in a vertex shader variant / `VK_EXT_primitive_...` is not
   available; see 4.5).
 
-## 2. How Boxon's D3D12 path translates it (D3D12 host)
+## 2. How XUMA's D3D12 path translates it (D3D12 host)
 
 - `list.rs execute_indirect`: accepts only one-argument signatures of types
   0/1/2/10/105; anything else (constant/view arguments) is dropped with a
@@ -72,7 +72,7 @@ Machine: RX 9070 XT, RADV (Mesa 26.3.1), Vulkan 1.4.363.
   driver ("run 93": records of all ones emptied a list's budget). The real
   `ExecuteIndirect` then reads the scratch copy with a host command signature
   (`host_signature(kind, stride)`).
-- Optimisations on top: **batches** (`indirect/batch.rs`, `BOXON_INDIRECT_BATCH`):
+- Optimisations on top: **batches** (`indirect/batch.rs`, `XUMA_INDIRECT_BATCH`):
   for `max == 1` without a count, the clamps of all executions between two
   points where arguments may change run in one pass, driven by a jobs table the
   CPU keeps filling (256 jobs, 32-byte slots, up to 4 source buffers);
@@ -149,7 +149,7 @@ includes the D3D12 "indirect argument" bit.
 
 Do not let the GPU consume title argument memory raw: 91 of the 350 non-empty
 first records in present 3 are garbage, and live the title relies on the
-clamp (`indirect.rs` doc). Implement a compute clamp like `boxon-gpu`'s, in
+clamp (`indirect.rs` doc). Implement a compute clamp like `xuma-gpu`'s, in
 Vulkan:
 - Scratch buffer `S` (device-local, `INDIRECT_BUFFER | STORAGE_BUFFER`), 32-byte
   slots (`batch::SLOT`).
@@ -165,7 +165,7 @@ Vulkan:
   ExecuteIndirect after any barrier/dispatch that may write arguments until
   the next such write; jobs are appended while recording (table in a
   host-visible buffer, count in the first dword) and the pass is recorded
-  before the first execution that uses it (exactly `boxon-gpu`'s scheme; windows
+  before the first execution that uses it (exactly `xuma-gpu`'s scheme; windows
   of 16..64 records ahead are an optimisation, skip at first).
 - Barriers: `COMPUTE shader write -> DRAW_INDIRECT read` after the clamp;
   the scratch stays readable until the next clamp into it.

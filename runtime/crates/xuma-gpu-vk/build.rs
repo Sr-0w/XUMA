@@ -44,7 +44,7 @@ fn main() {
         hash.update(block.as_bytes());
     }
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-env=BOXON_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=XUMA_TRANSLATOR={}", hash.finalize().to_hex());
 }
 
 /// The `[[package]]` blocks of Cargo.lock in the dependency closure of `xuma-vkshader` (the

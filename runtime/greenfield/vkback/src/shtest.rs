@@ -173,7 +173,7 @@ fn vkerr(e: vk::Result) -> String {
 }
 
 /// dxil-probe: `XUMA_DXIL_PROBE`, else where vkback installs its tools (`shader::installed_tool`),
-/// else `%USERPROFILE%/.local/share/boxon/vkback`.
+/// else `%USERPROFILE%/.local/share/xuma/vkback`.
 pub fn probe_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("XUMA_DXIL_PROBE").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
@@ -181,7 +181,7 @@ pub fn probe_path() -> Option<PathBuf> {
     if let Some(p) = crate::shader::installed_tool("dxil-probe") {
         return Some(p);
     }
-    let p = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".local/share/boxon/vkback").join(format!("dxil-probe{}", std::env::consts::EXE_SUFFIX));
+    let p = PathBuf::from(std::env::var_os("USERPROFILE")?).join(".local/share/xuma/vkback").join(format!("dxil-probe{}", std::env::consts::EXE_SUFFIX));
     p.is_file().then_some(p)
 }
 

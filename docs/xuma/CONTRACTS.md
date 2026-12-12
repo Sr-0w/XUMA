@@ -44,7 +44,7 @@ lands.
   memory whose pages the ledger does not show` (`in_place`), `C0: the page ledger refused a title
   view umem mapped`, `C0: the page ledger disagrees with xmem's tables` (an extent over a page not
   shown), the C0 check of each report window (the book's page is the ledger's, nothing in
-  transit, no extent over a hidden page). Tests: boxon-hle `ledger_publication.rs`
+  transit, no extent over a hidden page). Tests: xuma-hle `ledger_publication.rs`
   (`a_consumer_never_sees_umems_book_apart_from_the_ledger`: the observation is made at umem's
   publication step, `umem::observe_publications`; it fails on the order before),
   `the_kept_parts_of_a_split_view_never_leave_the_books`; umem `publication.rs`.
@@ -274,7 +274,7 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   `memory_contracts.rs` `a_cpu_store_through_another_view_of_a_gpu_written_copys_page_waits_and_is_merged`.
   9: xuma-gpu-vk `a_mapping_change_is_not_a_write_and_a_write_of_ours_is_reported_once`,
   `a_write_of_ours_through_another_view_leaves_the_page_guarded_and_reported`,
-  `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`; boxon-hle
+  `a_write_by_page_number_keeps_the_guards_and_is_reported_at_every_view`; xuma-hle
   `dstorage.rs` (a page-list destination announced at every view before its bytes change);
   `memory_contracts.rs` `an_exact_partial_write_over_a_page_with_newer_gpu_data_keeps_both`
   (bytes checked, with the unsynchronised control), vkback `texwatch.rs`
@@ -321,7 +321,7 @@ owner and no check; the three anomalies of vk151 are that gap, not three bugs.
   made read-only until the change is done: its page is watched by its bytes meanwhile, so a store
   through it is told but was not synchronised (the rule-32 error if its copy is ahead). Another
   view of a guarded page that a fault opened rests before it is made read-only again
-  (`BOXON_GUARD_REST`, 3 ms): stores through it in the rest are told by their bytes, not
+  (`XUMA_GUARD_REST`, 3 ms): stores through it in the rest are told by their bytes, not
   synchronised.
   Unledgered memory (commit regions) is matched by address only, so a write through an alias of it
   is not seen (request 3 of memory-derived.md). The descriptor republication of a dropped placed
@@ -407,7 +407,7 @@ record) placed by convenience, not by the dependency. C9 owns that axis; C8 keep
   object an op of the batch uses: no write of its source in the batch's write sets between its read
   and that op (per-batch sets, bounded, no permanent trace).
 * **Check of 4 for records the shaders read themselves (2026-12-08, pass B; vkback
-  `slotstable.rs`).** With direct descriptors (`BOXON_DIRECT_DESC=1`) no host write stands
+  `slotstable.rs`).** With direct descriptors (`XUMA_DIRECT_DESC=1`) no host write stands
   between a slot's record and the GPU: the op reads the record when it executes, later than the
   title's CPU would expect of the console's GPU. 4 then holds only if the title never rewrites a
   record that work in flight still reads, and that is checked, not assumed: every slot a list
@@ -446,7 +446,7 @@ Owner: vkshader `emit/rayquery.rs` (analysis, `finalize_candidate`) and its emis
 value the replaced code would have produced, and that the rest of the program can observe, is
 either what the query gives with the same meaning, or a value whose uses are proven to read only
 what the query gives. No ground, no lift: the loop stays the software walk (named in the reason,
-`BOXON_HW_RT_WHY=1`). Validation on the title's own rays: XUMA_RT_PARITY (PLAN.md G2 step 2).
+`XUMA_HW_RT_WHY=1`). Validation on the title's own rays: XUMA_RT_PARITY (PLAN.md G2 step 2).
 
 The proof tool: `observable_past` / `observed_past` (rayquery.rs), a forward dependence closure
 over the SSA form to a fixed point with the lifted program's shape (`Replaced`): the walk's
@@ -579,12 +579,12 @@ slot write made, filled, watched and superseded textures inline.
 | Test | Covers | Status |
 |---|---|---|
 | layout contract on a translated corpus (`VKB_SPIRV_DIR`) | C7 layout | **done** (catches the vk129 crash class) |
-| driver compile of lifted ray-query programs (`vk-xlcost --only`, `BOXON_HW_RT=1`) | C7 + E | done (offline tool) |
+| driver compile of lifted ray-query programs (`vk-xlcost --only`, `XUMA_HW_RT=1`) | C7 + E | done (offline tool) |
 | CPU write -> GPU read -> CPU read, window and in-place image | C1, C2, C3 | to add |
 | a descriptor record rewritten under work in flight that reads it (direct descriptors) | C9.4 | **done** as a run-time check and unit tests of its entry points (vkback `slotstable.rs`); a rig test in direct mode: to add (the switch is read once per process) |
 | free/reallocate with a pending reader | C4 | view-table entries: `release_tests` (done); descriptor slots rewritten under a batch in flight: `memory_contracts` `c4_*` (done, step 4); umem pieces: to add |
 | remap under an image/descriptor/structure | C5 | to add |
-| a consumer at the publication step of a mapping call (map, replace, copy, unmap, split; CPU and GPU-only spaces) | C0 publication | **done**: boxon-hle `ledger_publication.rs`, umem `publication.rs` (ledger-publication-audit.md) |
+| a consumer at the publication step of a mapping call (map, replace, copy, unmap, split; CPU and GPU-only spaces) | C0 publication | **done**: xuma-hle `ledger_publication.rs`, umem `publication.rs` (ledger-publication-audit.md) |
 | BLAS/TLAS build, publish, query hit/miss | E | build, instance resolution on the GPU, the ends of a structure (exact write, own pages, footprint) and altered inputs: **done** (`memory_contracts.rs` `rt_*`, on the production entry `hwrt_build`); a ray traced through the lifted query (hit/miss, T-E7 parity, T-E9 to T-E11): to add |
 | streaming: status => bytes present; pending remap over a destination | C3, G | to add |
 

@@ -1,7 +1,7 @@
-//! Pass E, hardware ray tracing (`BOXON_HW_RT=1`, off by default): the title's ray-tracing
+//! Pass E, hardware ray tracing (`XUMA_HW_RT=1`, off by default): the title's ray-tracing
 //! structures as `VK_KHR_acceleration_structure` structures.
 //!
-//! boxon-hle serves the title's `XboxBvhBuilder.dll` (`vk_hle/xboxbvh.rs`); each build,
+//! xuma-hle serves the title's `XboxBvhBuilder.dll` (`vk_hle/xboxbvh.rs`); each build,
 //! rehydration and copy arrives here in the title's list order as `Call::HwRtBuild` /
 //! `Call::HwRtCopy` (xuma-gpu-vk `hwrt.rs` records, `frame::hwrt` parses). Each console
 //! structure, by its destination address, gets a host structure: its identity is the console
@@ -19,7 +19,7 @@
 //! These are leases, reused once the timeline passed the submission that used them; nothing of
 //! title memory has a second home.
 //!
-//! Refits (`PERFORM_UPDATE`) only with `BOXON_HW_RT_REFIT=1`, as the reference (skinned
+//! Refits (`PERFORM_UPDATE`) only with `XUMA_HW_RT_REFIT=1`, as the reference (skinned
 //! characters kept an older pose with refits); otherwise an update is built whole. A copy
 //! (compaction, clone) gives the destination the same host structure (no GPU copy); a later
 //! build of either makes it a structure of its own. A top level keeps the bottom levels it may
@@ -40,16 +40,16 @@ use ash::vk;
 use frame::hwrt::{Build, Geometry, NULL_GEOMETRY};
 use std::sync::Arc;
 
-/// `BOXON_HW_RT=1` (umem enables the device extensions with the same switch).
+/// `XUMA_HW_RT=1` (umem enables the device extensions with the same switch).
 pub fn requested() -> bool {
     umem::hw_rt_requested()
 }
 
 /// Dynamic bottom levels refitted when the title asks, on by default (the baseline, 2026-12-08;
-/// RT audit F9 fixed: a refit never changes a copy). `BOXON_HW_RT_REFIT=0`: built whole (A/B).
+/// RT audit F9 fixed: a refit never changes a copy). `XUMA_HW_RT_REFIT=0`: built whole (A/B).
 fn refit_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("BOXON_HW_RT_REFIT").is_ok_and(|v| v == "0"))
+    *ON.get_or_init(|| !std::env::var("XUMA_HW_RT_REFIT").is_ok_and(|v| v == "0"))
 }
 
 /// Console index formats (DXGI numbers).
@@ -721,7 +721,7 @@ struct Planned {
     /// Leases this build uses (device local unless the flag).
     leases: Vec<(Sub, bool)>,
     flags: vk::BuildAccelerationStructureFlagsKHR,
-    /// A refit of this host structure (`BOXON_HW_RT_REFIT=1`).
+    /// A refit of this host structure (`XUMA_HW_RT_REFIT=1`).
     refit_of: Option<Arc<HostAs>>,
     /// A top level: the bottom levels its instance table names.
     keeps: Vec<Arc<HostAs>>,
@@ -743,7 +743,7 @@ impl VulkanBackend {
         if self.hwrt.is_none() && !self.hwrt_refused {
             let made = match self.vk.f.accel.clone() {
                 Some(a) => HwRt::new(&self.d, a),
-                None => Err("BOXON_HW_RT=1 without VK_KHR_acceleration_structure + VK_KHR_ray_query on this device".into()),
+                None => Err("XUMA_HW_RT=1 without VK_KHR_acceleration_structure + VK_KHR_ray_query on this device".into()),
             };
             match made {
                 Ok(h) => {

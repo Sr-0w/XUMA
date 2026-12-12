@@ -222,7 +222,7 @@ pub enum Stale {
 
 /// Presents between two reads of a partly mapped texture while no write to it is reported, as
 /// xuma-gpu-vk's `PARTIAL_EVERY` (texture.rs: 30). A write report brings it to the next present
-/// (`Backoff::hurry`, xuma-gpu-vk's `BOXON_PARTIAL_WRITTEN=1`).
+/// (`Backoff::hurry`, xuma-gpu-vk's `XUMA_PARTIAL_WRITTEN=1`).
 pub const PARTIAL_EVERY: u64 = 30;
 
 /// The order in which a refresh takes the dirty textures a slot names (`ids`, with their forced

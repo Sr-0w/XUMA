@@ -97,7 +97,7 @@ fn main() {
                 println!("  {a:#x} {}x{} fmt {} sw {:?} flags {:#x} use {} read {ok}: {nz} / {n}", i.width, i.height, i.format, i.swizzle, i.desc.flags, i.usage);
                 // With --dump: the bytes through the R_X equation as a grey PGM of each element's
                 // first byte, to see whether they are a picture (console layout) or not.
-                let eq = (i.swizzle == Some(27) && i.mips == 1 && i.layers == 1 && nz > 0).then(|| boxon_formats::xor::RenderXor::new(false, i.element_bytes, i.width, i.height)).flatten();
+                let eq = (i.swizzle == Some(27) && i.mips == 1 && i.layers == 1 && nz > 0).then(|| xuma_formats::xor::RenderXor::new(false, i.element_bytes, i.width, i.height)).flatten();
                 if let (Some(dir), Some(eq)) = (&dump, eq) {
                     std::fs::create_dir_all(dir).unwrap();
                     let e = i.element_bytes as usize;

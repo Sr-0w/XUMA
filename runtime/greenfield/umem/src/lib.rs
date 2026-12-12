@@ -164,7 +164,7 @@ pub struct Config {
     /// Enable every Vulkan 1.0-1.3 feature the device offers (a renderer shares this device).
     pub full_features: bool,
     /// Place EVERY commit in this kind whatever was asked (`UMEM_PLACE=gtt|gttwc|vram` set it until the
-    /// merge of test-1129b; placement by attribute is the default since, boxon-hle umem.rs
+    /// merge of test-1129b; placement by attribute is the default since, xuma-hle umem.rs
     /// `TITLE_VRAM_MAX`). For callers that still read the memory with the CPU (VRAM reads: 0.01 GB/s).
     /// Pools keep the kind they are created with (their creator chooses).
     pub force_kind: Option<Kind>,
@@ -176,7 +176,7 @@ impl Default for Config {
             chunk_size: 64 * MIB,
             max_bo: GIB,
             vram_headroom: GIB,
-            // The title's cap comes from the PE at init (boxon-hle umem.rs `TITLE_VRAM_MAX`; was `UMEM_VRAM_MAX_MB`).
+            // The title's cap comes from the PE at init (xuma-hle umem.rs `TITLE_VRAM_MAX`; was `UMEM_VRAM_MAX_MB`).
             vram_limit: None,
             device_index: None,
             full_features: false,
@@ -710,7 +710,7 @@ impl Memory {
     }
 
     /// Pass E: VK_KHR_acceleration_structure and VK_KHR_ray_query enabled on the device
-    /// (`BOXON_HW_RT=1`, full_features, offered by it, and both features on).
+    /// (`XUMA_HW_RT=1`, full_features, offered by it, and both features on).
     pub fn has_ray_tracing(&self) -> bool {
         if !(self.cfg.full_features && hw_rt_requested()) {
             return false;
@@ -1475,7 +1475,7 @@ fn no_gpu_range(start: u64, len: u64) -> bool {
 }
 
 /// G investigation: vkback's per-page table of the last shader that stored by address (one dword per
-/// 64 KiB title page: the container id, a prefix of the shader hash; `BOXON_PAGE_USAGE=1` shaders),
+/// 64 KiB title page: the container id, a prefix of the shader hash; `XUMA_PAGE_USAGE=1` shaders),
 /// published here so the crash report names the last GPU writer of the pages it looks at.
 static GPU_WRITERS: std::sync::atomic::AtomicPtr<u32> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static GPU_WRITERS_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1547,9 +1547,9 @@ pub fn buffer_marker_enabled() -> bool {
     BUFFER_MARKER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Pass E: hardware ray tracing, on by default (the baseline, 2026-12-08); `BOXON_HW_RT=0` turns
+/// Pass E: hardware ray tracing, on by default (the baseline, 2026-12-08); `XUMA_HW_RT=0` turns
 /// it off (A/B only). Read once.
 pub fn hw_rt_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "0"))
+    *ON.get_or_init(|| !std::env::var("XUMA_HW_RT").is_ok_and(|v| v == "0"))
 }

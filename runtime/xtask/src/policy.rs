@@ -21,7 +21,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    ".boxon-root",
+    ".xuma-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -32,7 +32,7 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[
     (
-        "crates/boxon-formats/src/bcpack-tables.bin",
+        "crates/xuma-formats/src/bcpack-tables.bin",
         "DirectStorage BCPack codec constant tables (128 rANS models, 5 rank tables, 512 BC7 control words, BCn dictionaries; 77,982 bytes, zero target binary or asset data): required to decode BCPack streams and cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
     ),
     // XUMA's own branding (owner's decision, 2026-12-09): checked by eye before being allowed,
@@ -60,7 +60,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 
 /// Text source files exempted only from the 512 KiB size limit (magic/NUL/encoded-run checks still run).
 const SIZE_EXCEPTIONS: &[&str] = &[
-    "crates/boxon-shader/src/emit/lower.rs",
+    "crates/xuma-shader/src/emit/lower.rs",
     "greenfield/vkshader/src/emit/lower.rs",
 ];
 

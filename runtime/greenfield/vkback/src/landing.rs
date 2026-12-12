@@ -8,7 +8,7 @@
 //! the title allocator's CPU-attribute blocks; since XMemAllocDefault's GPU memory types are umem's
 //! (memtimeline a38e5551b) it had no user in test runs (t4: 0 landings), and was
 //! removed (memtimeline, coordinator decision 2026-11-29). If a hit comes: find which allocation the
-//! title hands the GPU outside umem (boxon-hle memoutside line) and make it umem's.
+//! title hands the GPU outside umem (xuma-hle memoutside line) and make it umem's.
 //!
 //! Guards carried over from xuma-gpu-vk `read_back`: a texture subresource into a placed footprint
 //! only; the destination must hold every row (`footprint_span` / `locate_span`); the twin and title

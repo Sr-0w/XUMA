@@ -133,7 +133,7 @@ impl VulkanBackend {
         if let Some(&(s, e)) = self.view_heaps.iter().max_by_key(|&&(s, e)| e - s) {
             self.view_addr.set_fast_range(s, e);
         }
-        // Pass B (`BOXON_DIRECT_DESC=1`): the view-table entries' virtual slots, so that the slot at
+        // Pass B (`XUMA_DIRECT_DESC=1`): the view-table entries' virtual slots, so that the slot at
         // `VIRT_SLOTS + 32 i` resolves to host index `VIEWS_AT + i` (the range starts VIEWS_AT slots
         // below VIRT_SLOTS; nothing lies there). After the title's heaps: `slot_index` finds those first.
         if crate::direct_desc() {

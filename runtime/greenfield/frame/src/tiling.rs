@@ -1,5 +1,5 @@
 //! Console texture layouts (GFX10.3 / addrlib): ported unchanged from
-//! `boxon-formats` (`crates/boxon-formats/src/texture.rs`), minus its tests.
+//! `xuma-formats` (`crates/xuma-formats/src/texture.rs`), minus its tests.
 
 //! Texture layouts of the console GPU (RDNA2, GFX10.3): a texture's size and
 //! alignment, where each mip and array slice starts, the address of each
@@ -64,7 +64,7 @@ impl Swizzle {
             5 | 6 | 21..=23 => 12,
             9 | 10 | 17 | 18 | 24..=27 => 16,
             // Variable blocks (`VAR_Z_X`, `VAR_R_X`): 16 KiB per pipe.
-            28 | 31 => boxon_formats::xor::var_block_log2(SERIES_S),
+            28 | 31 => xuma_formats::xor::var_block_log2(SERIES_S),
             _ => return None,
         })
     }
@@ -182,9 +182,9 @@ pub struct Layout {
     /// Byte offsets inside a block of each element coordinate bit, per
     /// axis; empty for linear and unsupported modes.
     pattern: [Vec<u32>; 3],
-    /// The pipe/bank XOR address equation of an XOR mode ([`boxon_formats::xor`]): 2D,
+    /// The pipe/bank XOR address equation of an XOR mode ([`xuma_formats::xor`]): 2D,
     /// single-sampled; then `pattern` is empty.
-    xor: Option<&'static boxon_formats::xor::Equation>,
+    xor: Option<&'static xuma_formats::xor::Equation>,
 }
 
 /// Whether XOR textures get addresses (`VKB_XOR_DETILE`, default on; `=0` = before tex-xor: every
@@ -517,11 +517,11 @@ impl Layout {
         } else {
             Default::default()
         };
-        // The XOR modes' equations (boxon_formats::xor): 2D, single-sampled, every mip, array
+        // The XOR modes' equations (xuma_formats::xor): 2D, single-sampled, every mip, array
         // slice and element size. The equation's block must be this layout's (rule 3: refuse,
         // not guess).
         let xor = (d.swizzle.xor() && d.dimension == Dimension::Tex2d && d.samples == 1 && xor_detile())
-            .then(|| boxon_formats::xor::Equation::get(SERIES_S, d.swizzle.0, d.element_bytes))
+            .then(|| xuma_formats::xor::Equation::get(SERIES_S, d.swizzle.0, d.element_bytes))
             .flatten()
             .filter(|e| e.block_log2 == block_log2);
         Layout {
@@ -541,7 +541,7 @@ impl Layout {
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
     /// linear and the modes without pipe or bank XOR, single-sampled, and
-    /// the 2D XOR modes of [`boxon_formats::xor`] (every mip and slice).
+    /// the 2D XOR modes of [`xuma_formats::xor`] (every mip and slice).
     ///
     /// shortcut: no addressing for MSAA and 3D XOR layouts (addrlib's 3D
     /// equations differ); titles use them for render targets the host renders.
@@ -553,7 +553,7 @@ impl Layout {
     /// ones take: the smaller a mip, the nearer the start it lies, so a
     /// title that streams textures has memory for the smaller mips only and
     /// another texture right behind them. All of the layout where slices
-    /// follow each other (each holds its whole chain). As boxon-formats
+    /// follow each other (each holds its whole chain). As xuma-formats
     /// `Layout::bytes_from` (texture.rs:607).
     pub fn bytes_from(&self, first: u32) -> u64 {
         let whole = first == 0 || self.slices != 1 || self.thick || self.desc.dimension == Dimension::Tex3d || self.desc.samples != 1 || first >= self.desc.mips;
@@ -626,7 +626,7 @@ impl Layout {
     /// XOR layout: its block in the mip, then what the equation gives for its coordinates shifted
     /// by the mip's tail position and its slice (addrlib `ComputeSurfaceAddrFromCoordMacroTiled`).
     #[inline]
-    fn xor_offset(&self, e: &boxon_formats::xor::Equation, m: &Mip, slice: u32, x: u32, y: u32) -> u64 {
+    fn xor_offset(&self, e: &xuma_formats::xor::Equation, m: &Mip, slice: u32, x: u32, y: u32) -> u64 {
         let [bw, bh, _] = self.block;
         let block = u64::from(y / bh) * u64::from(m.pitch / bw) + u64::from(x / bw);
         let (tx, ty) = m.tail.map_or((0, 0), |t| (t.x, t.y));
@@ -766,7 +766,7 @@ impl Layout {
             .and_then(|offset| offset.checked_add(slice_bytes))
             .ok_or(Error::TooSmall)?;
         // A texture of which only the smaller mips are there (a streaming title's) detiles from
-        // its start: those mips lie first (boxon-formats texture.rs).
+        // its start: those mips lie first (xuma-formats texture.rs).
         let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);

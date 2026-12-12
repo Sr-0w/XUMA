@@ -290,7 +290,7 @@ impl Written {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
         // The GPU's write on the console: it may land in a GPU-only view, which has no CPU mapping here,
-        // so it goes through the runtime's writer (boxon-hle xmem `write_title`).
+        // so it goes through the runtime's writer (xuma-hle xmem `write_title`).
         let le = value.to_le_bytes();
         match crate::resource::title_writer() {
             Some(write) => {
@@ -350,7 +350,7 @@ extern "system" fn present(
             now_drawn.saturating_sub(PREV_DRAWN.swap(now_drawn, Ordering::Relaxed))
         }
     };
-    boxon_core::frame_clock::note_present(frame_draws);
+    xuma_core::frame_clock::note_present(frame_draws);
     #[cfg(all(windows, feature = "vklive"))]
     crate::record::at_present(frame);
     #[cfg(all(windows, feature = "vklive"))]
@@ -536,7 +536,7 @@ unsafe fn read_batches(count: u32, batches: *const PageBatch, pool: u64, pool_pa
     ops
 }
 
-/// Maps the operations (boxon-hle xmem `map_alias` / `map_aliases`), in order.
+/// Maps the operations (xuma-hle xmem `map_alias` / `map_aliases`), in order.
 pub(crate) fn apply_page_mappings(pool: u64, ops: &[PageOp]) {
     let Some(map) = crate::resource::page_mapper() else { return };
     let many = crate::resource::many_page_mapper();

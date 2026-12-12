@@ -7,7 +7,7 @@
 //! with its vertex input already worked out.
 //!
 //! The `VkPipelineCache` is shared by the workers (it is internally synchronised) and saved to
-//! `~/.cache/boxon/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
+//! `~/.cache/xuma/vkback/` (`$XDG_CACHE_HOME` first); the driver checks that saved data
 //! belongs to this device and driver and ignores it otherwise.
 use ash::vk;
 use std::path::PathBuf;
@@ -763,9 +763,9 @@ fn pid_alive(pid: u32) -> bool {
 pub fn cache_path(props: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
-        .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".cache").join("boxon")));
-    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
+        .map(|v| resolve_host_path(PathBuf::from(v)).join("xuma"))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".cache").join("xuma")));
+    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("XUMA")));
     let base = base?;
     let uuid: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
     Some(base.join("vkback").join(format!("pipelines-{:04x}-{:04x}-{uuid}.bin", props.vendor_id, props.device_id)))
@@ -925,14 +925,14 @@ pub fn save_cache(dev: &ash::Device, cache: vk::PipelineCache, path: &PathBuf) -
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_cache_lives_under_boxon_vkback_and_names_the_device() {
+    fn the_cache_lives_under_xuma_vkback_and_names_the_device() {
         let mut p = ash::vk::PhysicalDeviceProperties::default();
         p.vendor_id = 0x1002;
         p.device_id = 0x7550;
         p.pipeline_cache_uuid[0] = 0xab;
         let path = super::cache_path(&p).unwrap();
         let s = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        assert!(s.contains("boxon/vkback/pipelines-1002-7550-ab00"), "{s}");
+        assert!(s.contains("xuma/vkback/pipelines-1002-7550-ab00"), "{s}");
     }
 
     #[test]

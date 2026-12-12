@@ -7,13 +7,25 @@
   textures that exist, are in the placed table and whose title memory holds data, and still
   write zero. Their SPIR-V has no placed-table lookup: the renderer's translation store was last
   written on 2026-12-10. `translate-dir`, which makes the host's DXIL, is a separate cargo
-  workspace that `cargo build -p boxon` does not build; the installed one was of 2026-12-11
+  workspace that `cargo build -p xuma` does not build; the installed one was of 2026-12-11
   02:58. Translator versions 12 to 14 (placed views, the conformance fixes) had never reached
   the GPU. **Every picture, VRAM and performance judgement of xr30-xr63 was made with stale
   shaders.**
-* **Fix.** `runtime/scripts/xuma/tools.sh` builds and installs the tool before each run; the
-  precompile compares the tool's source hash with the runtime's and stops the run when they
-  differ.
+* **Fix: the shader contract** (lead, 2026-12-12; `greenfield/translate/src/contract.rs`).
+  * The translator is inside the executable; the separate tool is gone.
+  * `dxil-probe` (C++) states the hashes of its sources, its library and its bindings; one that is
+    not this runtime's refuses the start.
+  * The translation store is named by its contract and carries it; another contract's is set aside.
+  * The renderer's descriptors are compared with the translator's at start.
+  * The pipeline cache is deleted when translations, descriptors, device or driver changed.
+  * The title side's cache never serves another translator's entry, and keys on every switch the
+    translator reads (a hand-kept list had missed `XUMA_LOWER` and the ray-query lift mode).
+  * The launcher refuses a failed build (xr59 ran an old executable after one).
+  * Found on the way: vkback kept its own copy of the view table's size (782,335 entries, the
+    translator 520,191). Such constants are imported now.
+* **Renamed.** Everything named boxon is xuma: the executable (`xuma.exe`), crates, switches
+  (`XUMA_*`), data folders. Kept: the upstream project's name in CREDITS and the README's licence
+  line, dated reports.
 * **VRAM.** The driver (Windows, AMD) reports a constant budget and a usage of 0; the OS counters
   show 1.4 GB held by other processes. The budget now takes a device refusal as the heap's limit
   for 10 s. With it and object textures made when first named, xr63 had no refusal and no image
@@ -84,9 +96,9 @@
   ExecuteIndirect with every signature's per-command state through VK_EXT_device_generated_commands
   (a rewrite pass into the core's push layout; bindings generated from pinned Khronos vk.xml with
   layout asserts; xr-indirect-probe passes on the GPU); no draw skipped for a cold pipeline (the
-  Execute waits); pipeline cache in 8 parts warmed by `boxon xuma-warm` (AMD keys its cache by
+  Execute waits); pipeline cache in 8 parts warmed by `xuma xuma-warm` (AMD keys its cache by
   executable; ~1.43 GiB per cache); an IGNORED line in the report.
-* Rule (lead): no result is valid while IGNORED > 0. Later `boxon xuma-warm` becomes `xuma warm`.
+* Rule (lead): no result is valid while IGNORED > 0. Later `xuma xuma-warm` becomes `xuma warm`.
 * Evening: xr8 (DGC, warmed cache: 1,035,826 generated ExecuteIndirect, 0 cold pipelines, video
   right) stuck on a white fade: the title waits on hardware RT the core did not have. Built the
   core's own RT (3d578f5: plan/record split, one-dispatch inputs, books by counts with narrowing,
@@ -160,7 +172,7 @@
 * CPU: the renderer is busy the whole frame, mostly mirroring descriptor slots (vk451 window:
   serial slot reads 1,040 ms, descriptor writes 550 ms, by kind placed buffer views 732, not a view
   364, buffer views 362, texture views 344, constant views 302). Direct mode as it stands is not
-  the cure: vk460 (`BOXON_DIRECT_DESC=1 BOXON_DIRECT_SKIP=1`) cut scenes 19.2 fps, boat 7.6, recording
+  the cure: vk460 (`XUMA_DIRECT_DESC=1 XUMA_DIRECT_SKIP=1`) cut scenes 19.2 fps, boat 7.6, recording
   32 ms a frame, 54 C9.4 rewrites, 1 device loss; vk459 with `XUMA_PRESENT_DEPTH=1` stalls the
   present 10 s a frame (the title's previous frame is not submitted yet) and still has C9.4
   rewrites, so they are not our GPU's lag. The C9.4 check compares against the words at the call:
@@ -174,9 +186,9 @@
   submission" (the console's GPU also reads the last one for both calls when both writes precede
   the Execute: the slot path is the one that differs). One device loss with every breadcrumbed
   draw and dispatch finished: the fault is in unmarked work (prologues, copies, binds, present).
-  Note: a crashed run can leave its boxon.exe alive holding VRAM (vk463 ran with half the budget);
+  Note: a crashed run can leave its xuma.exe alive holding VRAM (vk463 ran with half the budget);
   check for it before a run.
-* Direct mode's two halves (vk465, `BOXON_DIRECT_DESC=1` without the skip): recording falls (cut
+* Direct mode's two halves (vk465, `XUMA_DIRECT_DESC=1` without the skip): recording falls (cut
   scenes 6.1 ms a frame against about 8, boat 19.8 against about 25) but the frame does not: cut
   scenes 19.0 fps, boat 8.8 (default about 21.5 / 15). The GPU pays more than the CPU saves; the
   shaders now read every record from the title's heap through the window. The GPU hang comes at
@@ -204,7 +216,7 @@
   RGP only: frame at the boat ours ~60-65 ms with the GPU idle ~37 % (busy ~40 ms), LarpCity ~26 ms
   with the GPU idle 5 % (busy ~25 ms). So the GPU gap is about 1.6x and the larger share of the
   frame is the GPU waiting for our CPU: the renderer's recording (descriptor mirroring) comes first.
-* Direct mode with direct placed views (vk467, `BOXON_DIRECT_PLACED=1`): no C6 given up any more,
+* Direct mode with direct placed views (vk467, `XUMA_DIRECT_PLACED=1`): no C6 given up any more,
   but the bind time-outs (6) and the device loss remain, so the C6 release is not the hang's only
   path; and recording rose to 186 ms a frame in the cut scenes (placed views' direct path), 3.2 fps
   at the boat. The hang is to be found from the GPU side (which submission never completes), not
@@ -410,7 +422,7 @@ This entry comes before the earlier ones, which stay as they were.
   * vkback makes a translation keeping software loops a rule-32 error (39281297).
   * vk259 (builder still on): clean to the boat, 0 rule-32 errors, GPU median 111 ms, about
     8 fps at the boat.
-  * vk260 (`BOXON_HW_RT_BUILDER=0`) running.
+  * vk260 (`XUMA_HW_RT_BUILDER=0`) running.
 * **Pass B.** vk258's crash is the title's 30 s stall watchdog during a burst of direct-mode
   pipeline compiles (`pass-b.md`). The fix is cheaper direct-mode programs; compile cost is now
   measured by `vk-xlcost` (`compile_ms`).
@@ -469,9 +481,9 @@ deleted.** Details, acceptance table and runs: [pass-b.md](pass-b.md) "Second br
 * Suites on the branch's last code commit, with vulkan/xmem-windows 7b2e565b merged
   (CARGO_BUILD_JOBS=4, no game run): xuma-vkshader 373 passed, vkback 264 with policy,
   `memory_contracts` and the new `direct_contracts` on the RX 7800 XT, umem 160, frame 19,
-  xuma-gpu-vk `--features vklive --lib` 148, boxon-hle 175; 0 failed.
-* Offline (private `translate-dir`, the store's 25,889 containers, `BOXON_HW_RT=1`): 25,694
-  translated and 195 refused without direct mode; the same with `BOXON_DIRECT_DESC=1`, identical
+  xuma-gpu-vk `--features vklive --lib` 148, xuma-hle 175; 0 failed.
+* Offline (private `translate-dir`, the store's 25,889 containers, `XUMA_HW_RT=1`): 25,694
+  translated and 195 refused without direct mode; the same with `XUMA_DIRECT_DESC=1`, identical
   failure lists. Item 2 changes no translation without direct mode (all 25,694 byte-identical
   before and after it). **The first whole-store direct translation of item 2 refused 490
   programs more** (the title window's handle of a buffer access leaked into the next image
@@ -519,9 +531,9 @@ second branch".
   piece count out of step says "arena: a piece given back to a block that counts none taken"
   (rule 32c). Both are in the run's log if they happened.
 * Offline, before the merge of G1 (private `translate-dir`, the store's 25,889 containers,
-  `BOXON_HW_RT=1`): without direct mode 25,694 translated, 195 refused, and **every one of the
+  `XUMA_HW_RT=1`): without direct mode 25,694 translated, 195 refused, and **every one of the
   25,694 translations is byte-identical to the merged first branch's** (the two commits change
-  nothing without `BOXON_DIRECT_DESC=1`); with it 25,694 translated, the same 195 refused. Driver
+  nothing without `XUMA_DIRECT_DESC=1`); with it 25,694 translated, the same 195 refused. Driver
   compiles (private `vk-xlcost`, a copy of the probe): 60 direct compute translations compile on
   the RX 7800 XT; the tool then dies (segmentation fault) at the same program on the direct and
   on the classic translations alike: not followed up, not direct mode's.
@@ -530,7 +542,7 @@ second branch".
   translations themselves are G1's and G2's from here: not compared byte for byte any more).
 * Suites before the merge: xuma-vkshader 371 passed, vkback 261 (policy and `memory_contracts`
   on the RX 7800 XT included), umem 160, frame 19, xuma-gpu-vk `--features vklive --lib` 147,
-  boxon-hle 175; 0 failed. After the merges of vulkan/xmem-windows
+  xuma-hle 175; 0 failed. After the merges of vulkan/xmem-windows
   (G1 942f9ab9, G2 9de58f8b): the same counts, 0 failed.
 **2026-12-08 04:20 (latest): where things stand.**
 * **Validated in STRICT (vk250).** The merged tree (6c67e166 + later G2 commits; pass B
@@ -546,7 +558,7 @@ second branch".
   - Details: g2-ray-queries.md.
 * **XUMA_RT_PARITY.** vk251 (diagnostic, its own bake) is running: the first in-game parity.
 * **Pass B (not closed).**
-  - Fable's items 1, 2 and 4 are merged behind BOXON_DIRECT_DESC/SKIP.
+  - Fable's items 1, 2 and 4 are merged behind XUMA_DIRECT_DESC/SKIP.
   - Item 3: the Ghidra audit is done (pass-b.md, "Item 3"): buffer views live in kept tables
     rewritten per update with four versions, textures are kept per texture object and rewritten
     at streaming changes. The design key is written; nothing is built yet.
@@ -587,7 +599,7 @@ g2-external-review.md.
   tests are cut. Result: 22 of 407 loops lifted. Next: committed-attribute rules, then walks fed
   by walks. Details: g2-ray-queries.md.
 * Fable's pass B (xuma/pass-b2, 42da2396): items 1, 2 and 4 are built behind
-  BOXON_DIRECT_DESC/SKIP (off by default), with classic translations byte-identical. Item 3
+  XUMA_DIRECT_DESC/SKIP (off by default), with classic translations byte-identical. Item 3
   waits on my Ghidra audit: Fable's 4 questions are in its report, in pass-b.md. The slot
   pipeline is not deleted. No acceptance criterion is measured. Risk: about 50x more by-address
   operations in direct mode, so sharing descriptor reads may come first. B is NOT closed. The
@@ -603,7 +615,7 @@ g2-external-review.md.
   every 150 presents (vkback flatviews.rs `rt_parity_report`; a functional divergence is a
   rule-32 error once per loop). Candidate callbacks covered (lowered again for the query on
   fresh blocks). Not covered: exits shared with other code, several entries (named at
-  translation, BOXON_HW_RT_WHY=1). All 10 lifted loops of the store are covered; every parity
+  translation, XUMA_HW_RT_WHY=1). All 10 lifted loops of the store are covered; every parity
   translation validates (dxil.dll). Suites: vkshader 369, vkback 209 + integration, 0 failed.
 * Fable: pass B continues to its full closure on xuma/pass-b2 (lead 2026-12-08); audit before
   the merge, then the common bake (B, G1, G2) with performance runs kept apart from RT
@@ -649,16 +661,16 @@ and the runs to make: [pass-b.md](pass-b.md) "Prerequisites and audit (2026-12-0
   entries with a release rule, the slot-read hooks re-keyed by image, then the deletions. The
   audit's acceptance (0 slot reads for directly read kinds, under 5 ms) needs them. Direct mode
   stays off by default.
-* **Translator changed** (direct mode only; translations without `BOXON_DIRECT_DESC=1` are the
+* **Translator changed** (direct mode only; translations without `XUMA_DIRECT_DESC=1` are the
   same code paths): the first run after the merge re-translates. The three commits before it
   (check, host fixes, C3) change no translation.
-* Offline (a private build of `translate-dir`, the store's 25,889 containers, `BOXON_HW_RT=1`, four
-  threads): without direct mode 25,694 translated, 195 refused (663 s); with `BOXON_DIRECT_DESC=1`
+* Offline (a private build of `translate-dir`, the store's 25,889 containers, `XUMA_HW_RT=1`, four
+  threads): without direct mode 25,694 translated, 195 refused (663 s); with `XUMA_DIRECT_DESC=1`
   25,694 translated, the same 195 refused (the two failure lists are identical; 631 s). No driver
   compile of the direct translations was made.
 * Suites on the branch's last code commit (CARGO_BUILD_JOBS=4, no game run on the machine): umem
   160 passed, vkback 259 (policy and `memory_contracts` on the RX 7800 XT included), xuma-vkshader
-  369, frame 19, xuma-gpu-vk `--features vklive --lib` 147, boxon-hle 175; 0 failed. The four
+  369, frame 19, xuma-gpu-vk `--features vklive --lib` 147, xuma-hle 175; 0 failed. The four
   code commits were not built one by one, only the last tree.
 * Tests added: vkback `slotstable` (6), `direct` (1), arena piece counts, signatures,
   memory_contracts `c3_the_reserve_searches_only_when_a_copy_may_have_become_evictable`;
@@ -706,8 +718,8 @@ performance-architecture-audit.md (branch xuma/performance-audit).
   (stores until the next batch were not synchronised); a view opened for our own write through
   an alias was dropped from the guards' books and stayed writable; a new block the kernel was
   writing when its guard was asked was never guarded afterwards. Removed: `writing`,
-  `about_to_write`, `kernel_writing`, `title_memory_written`, `BOXON_PAGE_WRITES`,
-  `BOXON_STREAM_NOTICE`, the `SYNC` guard-request flag, DirectStorage's own report in `work`.
+  `about_to_write`, `kernel_writing`, `title_memory_written`, `XUMA_PAGE_WRITES`,
+  `XUMA_STREAM_NOTICE`, the `SYNC` guard-request flag, DirectStorage's own report in `work`.
 * **Step 6, a mapping is not a write.** A view mapped over a guarded page is covered at once
   (`live::views_mapped`, the ledger's views); an uncovered view is watched by its bytes instead
   of told as written at every batch; our own writes under way are left out of the fingerprints
@@ -738,7 +750,7 @@ performance-architecture-audit.md (branch xuma/performance-audit).
      streaming (the after-bytes notice clears their clean bits and no longer opens the blocks).
 * Suites (CARGO_BUILD_JOBS=4, game runs going on on the machine): vkback 248 passed (policy and
   `memory_contracts` on the RX 7800 XT included), xuma-gpu-vk `--features vklive --lib` 147,
-  boxon-hle 175, umem 159. umem's `t9_concurrent_reader_during_a_transition` (a reader beside
+  xuma-hle 175, umem 159. umem's `t9_concurrent_reader_during_a_transition` (a reader beside
   remaps: mapping code this branch does not touch) failed once in the first whole run ("reads of
   a stable neighbour faulted") and passed in the two whole runs and three single runs after it:
   intermittent under load, not investigated.
@@ -761,7 +773,7 @@ not run in the game).** Audit and fix of vk233's cause:
   (2b40eb44's check in the consumer) is removed: with the guarantee it could only hide its breach.
 * Also found: the in-process bridge ignored `OP_UNVIEW`'s failed-remap flag (it unviewed);
   `change` took GPU-only unmaps for done before their batch ran.
-* Suites green (umem, vkback with policy, boxon-hle). To do: merge, a non-STRICT run (the lock
+* Suites green (umem, vkback with policy, xuma-hle). To do: merge, a non-STRICT run (the lock
   report's `held pool_view`, rule-32 counts), then STRICT.
 
 **2026-12-07 afternoon, after vk231 (latest): RT step 2, residency, STRICT.**
@@ -863,7 +875,7 @@ CONTRACTS.md C9, remediation.md "C9", ARCHITECTURE.md section 10).
   the redesign is not closed until C9 is implemented and checked. Next: C9-0 evidence counters,
   C9-1 console descriptor semantics (Ghidra), then the queue-order module.
 * vk191-vk193: headless characters and RT/shadow flicker predate P1-10 and BVH_MISS (vk193: slot
-  store reverted, both present). BVH_MISS is no RT OFF profile: dev runs use `BOXON_HW_RT=1` until a
+  store reverted, both present). BVH_MISS is no RT OFF profile: dev runs use `XUMA_HW_RT=1` until a
   real RT OFF exists (the title makes its builder unconditionally; its RT switch not found yet).
 * P1-11 at-limit test: the overrun came from the arena's block made ahead at the limit (thread
   vkback-arena), not the reclaimer: `budget::allocate_memory_within` (a prediction never passes a
@@ -928,7 +940,7 @@ vk171 (STRICT): 25 min, 0 rule-32, 15.4 fps (not an acceptance, see above).
 section "Memory redesign M0-M5", CONTRACTS.md C0, ARCHITECTURE.md section 8). Study verdict: memory
 architecture not sound (memory-architecture-study.md). G is base-rate (vk140 = exact vk135 binary
 also crashes); vk141: RT compaction works (3.2 GiB saved, 5.67 GiB), 14.9 fps, no G, no water.
-M0 in progress: DS ledger (`BOXON_DS_LEDGER`, 57ba8795) + E3 order check (851d87f4), vk142 measuring;
+M0 in progress: DS ledger (`XUMA_DS_LEDGER`, 57ba8795) + E3 order check (851d87f4), vk142 measuring;
 next: E1, E2, E4, E6 instruments and tests T1-T13 (T1/T2 gate the primitives).
 
 
@@ -957,21 +969,21 @@ folded into the passes. In progress.
   in-game HW RT run.
 * GPU breadcrumbs (`VKB_BREADCRUMB=1`, f0c29b84): VK_AMD_buffer_marker around every live
   draw/dispatch; at a device loss, the ops started and not finished (pipeline, kind, present). Next
-  direct-mode run (pass B device loss) uses it; boxon.exe to rebuild after vk130.
+  direct-mode run (pass B device loss) uses it; xuma.exe to rebuild after vk130.
 
 **Morning 2026-12-05:**
 * Pass E merged into `vulkan/xmem-windows` (be634605, off by default): 54 of 64 trace programs fully
   lifted, 10 partly, 0 fall back; the 35 software loops walk real structures (hybrid builder: the
-  title's XboxBvhBuilder still called). Full store translates with BOXON_HW_RT=1 (195 geometry
+  title's XboxBvhBuilder still called). Full store translates with XUMA_HW_RT=1 (195 geometry
   refused, as always). vkshader 354 tests pass. First in-game test: vk129 (bake first).
-* Pass B direct mode (`BOXON_DIRECT_DESC=1`, off): renders (vk117) after two fixes (entry indices
+* Pass B direct mode (`XUMA_DIRECT_DESC=1`, off): renders (vk117) after two fixes (entry indices
   written; constant path tag), but **device loss ~200-350 presents after world entry** in every direct
   run (vk110, vk117-vk127): not the entry descriptors (all null still loses), not pass C, window bound
   added; RGD unusable on this machine. Open; next tool: a GPU breadcrumb of the last op.
 * Runs need an idle machine (heavy jobs trip the title's 30 s watchdogs +0x2215c35 / +0x23cf683).
 
 **Night 2026-12-04/05 (read `runs/2026-12-05-night.md`):**
-* Pass B step 1 done (off by default, `BOXON_DIRECT_DESC=1`): shaders read the heap slot's record
+* Pass B step 1 done (off by default, `XUMA_DIRECT_DESC=1`): shaders read the heap slot's record
   and use one host descriptor per view-table entry (virtual index); CONSTANT views by address in the
   scalar constant path. Full store translates (25,694; the same 195 geometry containers fail).
   Validation run vk106. Step 2 (stop per-slot host work) needs the slot-read hooks (texback, depth
@@ -982,14 +994,14 @@ folded into the passes. In progress.
   pages, GPU by-address stores into the CPU heap, in-place image writes, early fences, DS notify
   before write. Crash pages are physical pages just mapped and DirectStorage-filled; the title's
   resource link step (FUN_14546a510) follows/writes pointers from loaded data. Next: bytes linked vs
-  file bytes; Ghidra on the loader. Instruments: `BOXON_PAGE_HISTORY`, `BOXON_CRASH_PAGES`,
-  `BOXON_PEEK`, store/last-writer marks (`BOXON_PAGE_USAGE` + `VKB_USAGE`), `UMEM_TIMELINE`.
+  file bytes; Ghidra on the loader. Instruments: `XUMA_PAGE_HISTORY`, `XUMA_CRASH_PAGES`,
+  `XUMA_PEEK`, store/last-writer marks (`XUMA_PAGE_USAGE` + `VKB_USAGE`), `UMEM_TIMELINE`.
 * Crash classes: +0x2215c35 (thread watchdog) and +0x23cf683 (main-loop watchdog) are 30 s STALLS
   (vk92, vk93, vk108), not G. G = garbage/zero pointers in title objects (vk85, 86, 91, 95-105).
-* Pass B step 2/3 implemented (`BOXON_DIRECT_SKIP=1`, vkback + PE filter), placed views as table
+* Pass B step 2/3 implemented (`XUMA_DIRECT_SKIP=1`, vkback + PE filter), placed views as table
   entries in direct mode; pass C in-place images invalidated at each Execute from umem unmap events.
   Validation run vk109 (direct mode, step 2 off).
-* Pass E host side ported on `vulkan/hwrt` (HEAD 92190c4d, `BOXON_HW_RT=1`, off; see that branch's
+* Pass E host side ported on `vulkan/hwrt` (HEAD 92190c4d, `XUMA_HW_RT=1`, off; see that branch's
   docs/xuma/pass-e.md): HLE XboxBvhBuilder -> list calls, vkback BLAS/TLAS (prep shader: index clamp,
   meshlet/quant24 decode, instance remap), TLAS as root BDA. 50 of 64 trace programs lift (the three
   heaviest included; ISA has image_bvh64_intersect_ray); **14 wave-shared pairs do not lift yet: with
@@ -1046,12 +1058,12 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
 ## Layout
 * `greenfield/vk-poc`: the feasibility probe (all PASS, `feasibility.md`).
 * `runtime/`: Boxon (GPL-3, CaullenOmdahl/Boxon ff58dcd, VKtory greenfield) imported by
-  `git subtree`; build `cd runtime && GLSLC=/c/tools/msys-shaderc/ucrt64/bin/glslc.exe cargo build --release -p boxon`.
-  Tools vkback needs at run time, in `%USERPROFILE%\.local\share\boxon\vkback\`: `dxil-probe.exe`
+  `git subtree`; build `cd runtime && GLSLC=/c/tools/msys-shaderc/ucrt64/bin/glslc.exe cargo build --release -p xuma`.
+  Tools vkback needs at run time, in `%USERPROFILE%\.local\share\xuma\vkback\`: `dxil-probe.exe`
   + `dxil-spirv-c-shared.dll` (dxil-spirv b540c8a, MIT, built with MSVC: scratchpad `build_dxil.bat`),
   `translate-dir.exe`, `rect-gs.exe` (`runtime/greenfield/vkback/translate`, cargo).
-* Run: `BOXON_BACKEND=vulkan RUST_LOG=info runtime/target/release/boxon.exe run <game exe> --execute`.
-  `BOXON_KEYS=20:Enter,...` scripted keys (Enter = A). `BOXON_TRACE_AT=<hex>` CPU map trace.
+* Run: `XUMA_BACKEND=vulkan RUST_LOG=info runtime/target/release/xuma.exe run <game exe> --execute`.
+  `XUMA_KEYS=20:Enter,...` scripted keys (Enter = A). `XUMA_TRACE_AT=<hex>` CPU map trace.
 
 ## Done
 1. umem Windows: 16 GiB windows at 0x2000_0000_0000 (driver: <=16 GiB, <2^48); placeholders from
@@ -1080,10 +1092,10 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
 * RTSS: telemetry through PresentMon (ETW, no hook) instead; an A/B with RTSS once gameplay is
   stable, to tell whether its hook or our sparse windows are at fault.
 
-6. Precompile (lead 2026-12-04: no compile as the game goes): `boxon precompile <title dir>` and
-   every Vulkan `boxon run` first put the whole shader set (shaders.rpf, 25,889 unique containers)
+6. Precompile (lead 2026-12-04: no compile as the game goes): `xuma precompile <title dir>` and
+   every Vulkan `xuma run` first put the whole shader set (shaders.rpf, 25,889 unique containers)
    through console->DXIL, DXIL->SPIR-V and the recorded pipelines, behind the XUMA loading screen
-   (`apps/boxon/src/precompile.rs`, GDI+, English, elapsed + remaining time; `BOXON_FULLSCREEN=1`
+   (`apps/xuma/src/precompile.rs`, GDI+, English, elapsed + remaining time; `XUMA_FULLSCREEN=1`
    borderless fullscreen for it and the title). Commit 8575d2e1.
 7. True BDA (commit 513b7ebd): by-address accesses go through vkshader `TITLE_SPACE` (space 2,
    structured buffers of dwords, coordinates = 64-bit title address); dxil-spirv's wide root space
@@ -1114,12 +1126,12 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
   (`pipejob::SHARDS`, `<cache>-s<k>.bin`), the same in bake and run.
 * vk25: sharded cache, still 51,543 misses. The AMD Windows driver keys pipeline cache entries by
   the executable's name: same binary, same cache, 1,500/1,500 hits as vk-store.exe, 42 as
-  boxon.exe. Fix: vk-store is built into boxon (`boxon vk-store <args>`), the precompile bakes as
-  boxon.exe.
+  xuma.exe. Fix: vk-store is built into boxon (`xuma vk-store <args>`), the precompile bakes as
+  xuma.exe.
 * vk26 (boxon's own entries from vk25): 145 misses, 4 s compiling, yet the watchdog at frame 1615:
   two queues "hold a submission of 1 lists behind waits", the host loop stops 30 s, no compile.
   The world-entry blocker is a wait never signalled, not compiles.
-* vk27 (2026-12-04 15:00, precompile as boxon.exe, 125,465 pipelines): world entry PASSED, first
+* vk27 (2026-12-04 15:00, precompile as xuma.exe, 125,465 pipelines): world entry PASSED, first
   3D cinematic rendered right with BDA shaders, pipeline cache hits 79,285 misses 0. ~7 fps in the
   world: ~80 ms/frame "preparing" (vkback recording+submitting, CPU) and ~80 ms on the GPU,
   ~1,500 draws + ~2,000 dispatches/frame. Next: profile both halves (CPU recording first).
@@ -1145,7 +1157,7 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
   (`Physical.views`) still puts that page there (STALE otherwise) and whether the OS shows the
   same bytes. Next: if STALE -> our hide/unmap misses a view (fix in xmem); if the title meant
   it -> the writer through the both-space view is legitimate and the bug is ordering.
-* Tools: `BOXON_CRASH_PAGES=<dir>` saves the 64 KiB pages registers point into.
+* Tools: `XUMA_CRASH_PAGES=<dir>` saves the 64 KiB pages registers point into.
 
 ### Corruption G, evening update (vk33-vk38)
 
@@ -1163,7 +1175,7 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
 
 ### Corruption G, vk39-vk41 (2026-12-04 evening)
 
-* vk39 (`BOXON_DSTORAGE_LOG` with physical page identities at enqueue and completion): 0 address
+* vk39 (`XUMA_DSTORAGE_LOG` with physical page identities at enqueue and completion): 0 address
   requests whose pages changed between enqueue and write (MOVED 0 of 64,627). The crash page
   (section page 90070) was written by 7 requests; their bytes, decompressed from levels.rpf, match
   the page except where the title itself relocated pointers afterwards (0x5000xxxx file offsets ->
@@ -1217,13 +1229,13 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
   reboot), both likely started with levels.rpf (76 GB) out of the Windows file cache: slow
   DirectStorage reads. Warm cache = reads complete almost at once, far faster than the console.
   Hypothesis: a race in streaming completion exposed by instant reads. vk48 tests it with
-  `BOXON_DSTORAGE_IO=direct` (reads past the file cache).
+  `XUMA_DSTORAGE_IO=direct` (reads past the file cache).
 * vk47 gpuprof, present 1599 (95.2 ms GPU): dispatch 61.7, draw 18.6, barriers + descriptor
   copies 13.5 ms; one compute pass 11.5 ms (21 ops), one dispatch 8.0 ms.
 
 ### Corruption G, vk48-vk53 (2026-12-04 evening)
 
-* vk48 (`BOXON_DSTORAGE_IO=direct`, reads past the file cache) lived past world entry; vk49, same
+* vk48 (`XUMA_DSTORAGE_IO=direct`, reads past the file cache) lived past world entry; vk49, same
   setting, crashed (`+0x3de2cd7`). The file cache / read speed is not the cause.
 * vk50 (`VKB_NO_TEXBACK=1`, texture write-back off) crashed (int3 `+0xb59278`): not texback.
 * vk51: DirectStorage address destinations checked against queued page-mapping copies
@@ -1245,10 +1257,10 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
 ### Corruption G, vk53-vk60: GPU writes into the title's cached-CPU space (2026-12-04 night)
 
 * vk53: no pending page-mapping copy over any crash page (title assert, allocator range check).
-* vk54/vk55 (`BOXON_REMAP_SYNC=1`: CopyPageMappings returns once applied, CPU and GPU together):
+* vk54/vk55 (`XUMA_REMAP_SYNC=1`: CopyPageMappings returns once applied, CPU and GPU together):
   vk54 lived, vk55 crashed (null + 0x18). **The deferred-remap lead is dropped** (two negative
   tests); no transactional remap is built on it.
-* vk56 (`BOXON_PAGE_HISTORY=1`): crash object at 0x629c1ca28 holds vertex-like bytes; the page
+* vk56 (`XUMA_PAGE_HISTORY=1`): crash object at 0x629c1ca28 holds vertex-like bytes; the page
   was mapped there once (1.46 s before), written by DirectStorage, GPU view applied after.
 * vk57 (DS log): the crash (animation track lookup, two threads at once) reads a hash table at
   0x56d2dcd90 in the title's CPU heap (protection-0x4 space 0x1_0000_0000..0x7_0000_0000)
@@ -1284,11 +1296,11 @@ place by use, stable GPU VA, one source of truth, no directory, no Legacy/VKD3D/
   fps/frametimes, VRAM kept, returns and waits, integrity, fidelity; PresentMon is installed), and
   generalize only after a net reproducible gain; if negative, explain why first.
 * vk85 (VKB_USAGE): declared GPU reads of title memory are ~10 MiB/frame; ~360 draws/dispatches
-  per frame read by shader-computed addresses (memory base). vk86/vk87: `BOXON_PAGE_USAGE=1`
+  per frame read by shader-computed addresses (memory base). vk86/vk87: `XUMA_PAGE_USAGE=1`
   instruments translated by-address reads (page bitmap); the vkback translator is the separate
-  `greenfield/vkback/translate` workspace, installed as ~/.local/share/boxon/vkback/translate-dir.exe
+  `greenfield/vkback/translate` workspace, installed as ~/.local/share/xuma/vkback/translate-dir.exe
   (rebuild + copy after any vkshader change; backup translate-dir.exe.bak-2026-12-04).
-* User rules this session: runs fullscreen (vkrun.sh sets BOXON_FULLSCREEN=1); precompiles through
+* User rules this session: runs fullscreen (vkrun.sh sets XUMA_FULLSCREEN=1); precompiles through
   boxon run with the progress window; the beach sunset shot = loading fallback; opening scene order
   in memory (opening-scene-order).
 * Validation rule (lead, 2026-12-04): graphical fidelity is a criterion of every optimization, like

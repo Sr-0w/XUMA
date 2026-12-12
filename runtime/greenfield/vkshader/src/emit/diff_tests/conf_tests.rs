@@ -9,8 +9,8 @@
 //!
 //! The suite itself needs no console tools: console containers are fixtures read from
 //! `XUMA_CONF_FIXTURES` (a folder outside the repository), named by a hash of the exact source and
-//! flags, so a stale fixture is never used. With `BOXON_CONSOLE_DXC` (and a PC `dxc.exe`,
-//! `BOXON_PC_DXC` or the newest Windows SDK's) a missing fixture is compiled and stored there:
+//! flags, so a stale fixture is never used. With `XUMA_CONSOLE_DXC` (and a PC `dxc.exe`,
+//! `XUMA_PC_DXC` or the newest Windows SDK's) a missing fixture is compiled and stored there:
 //! that run is the regeneration. A case without fixture nor compiler is reported "no fixture".
 //!
 //! The cases are text files, `vkshader/conformance/<family>.conf` ([`parse`]), read when the test
@@ -300,8 +300,8 @@ pub(super) struct Tools {
 pub(super) fn tools() -> Tools {
     let exists = |p: PathBuf| p.exists().then_some(p);
     Tools {
-        console: crate::env_var_os("BOXON_CONSOLE_DXC").map(PathBuf::from).and_then(exists),
-        pc: crate::env_var_os("BOXON_PC_DXC").map(PathBuf::from).or_else(|| Some(crate::emit::validator::Validator::default_path()?.with_file_name("dxc.exe"))).and_then(exists),
+        console: crate::env_var_os("XUMA_CONSOLE_DXC").map(PathBuf::from).and_then(exists),
+        pc: crate::env_var_os("XUMA_PC_DXC").map(PathBuf::from).or_else(|| Some(crate::emit::validator::Validator::default_path()?.with_file_name("dxc.exe"))).and_then(exists),
         fixtures: std::env::var_os("XUMA_CONF_FIXTURES").map(PathBuf::from),
     }
 }

@@ -1,0 +1,52 @@
+[package]
+name = "xuma"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `xuma vk-store`: the shader store's tool in this executable (the driver's pipeline cache is per
+# executable name: the precompile's bake must run as xuma.exe).
+vkback = { path = "../../greenfield/vkback" }
+# `xuma xuma-warm`: the render core's pipeline cache, warmed as xuma.exe.
+vkback-bridge = { path = "../../greenfield/vkback-bridge" }
+frame = { path = "../../greenfield/frame" }
+# The shader translator as subcommands of this executable, and the shader contract.
+xuma-translate = { path = "../../greenfield/translate" }
+umem = { path = "../../greenfield/umem" }
+ash = "=0.38.0"
+xuma-core.workspace = true
+xuma-pe.workspace = true
+xuma-loader.workspace = true
+xuma-hle.workspace = true
+xuma-gpu-vk = { workspace = true, features = ["vklive"] }
+xuma-vkshader.workspace = true
+xuma-game.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "xuma-core/diagnostics",
+    "xuma-hle/diagnostics",
+    "xuma-loader/diagnostics",
+    "xuma-gpu-vk/diagnostics",
+]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+# The sources' fingerprint (build.rs `identity`).
+blake3.workspace = true

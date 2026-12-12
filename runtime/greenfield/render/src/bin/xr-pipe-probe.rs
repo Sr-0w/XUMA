@@ -3,7 +3,7 @@
 //! pipelines made on umem's device with the heap's layout. Prints the counts and the first
 //! failures; exit code 0 when nothing failed.
 //!
-//! `xr-pipe-probe [DB_DIR] [MAX_COMPUTE]` (default: ~/.local/share/boxon/shader-store/db, 400).
+//! `xr-pipe-probe [DB_DIR] [MAX_COMPUTE]` (default: ~/.local/share/xuma/shader-store/db, 400).
 
 use std::sync::Arc;
 use std::time::Instant;

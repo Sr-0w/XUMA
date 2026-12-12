@@ -580,7 +580,7 @@ come back. Demonstrable only by the PoC.
 (1) Each by-address access (or run of loads) goes through `memory` (`lower.rs:3800-3890`): masks
 the high bits, compares with the window end, applies two selects, then runs a per-lane branch
 (`begin_guarded(past)`) holding two atomics and two stores that count past-the-window addresses
-per shader (`FLAT_PAST`, `FLAT_PAST_TABLE`). With `BOXON_PAGE_USAGE=1` it also marks pages. That is
+per shader (`FLAT_PAST`, `FLAT_PAST_TABLE`). With `XUMA_PAGE_USAGE=1` it also marks pages. That is
 ~6 ALU, one divergent branch (saveexec + exec restore) and two extra live values per access or run.
 (2) Ours (a rule 5/32 run-time check). ARCHITECTURE.md section 5 says "diagnostics are switches
 outside production shaders".

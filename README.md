@@ -53,9 +53,9 @@ flowchart LR
         T["x64 game code"]
     end
 
-    subgraph Boxon["boxon.exe"]
-        L["Loader<br/><sub>boxon-loader</sub>"]
-        H["Platform services<br/><sub>boxon-hle: OS, GDK, XAsync,<br/>storage, input, audio</sub>"]
+    subgraph XUMA["xuma.exe"]
+        L["Loader<br/><sub>xuma-loader</sub>"]
+        H["Platform services<br/><sub>xuma-hle: OS, GDK, XAsync,<br/>storage, input, audio</sub>"]
         G["GPU front end<br/><sub>xuma-gpu-vk: command lists,<br/>heaps, fences</sub>"]
     end
 
@@ -176,7 +176,7 @@ The full plan and its order: [PLAN.md](docs/xuma/PLAN.md). Day-to-day state: [ST
 
 | Path | What |
 |---|---|
-| [`runtime/apps/boxon`](runtime/apps/boxon) | The executable |
+| [`runtime/apps/xuma`](runtime/apps/xuma) | The executable |
 | [`runtime/crates/`](runtime/crates) | Loader, platform services (HLE), GPU front end, formats, pipeline |
 | [`runtime/greenfield/vkback`](runtime/greenfield/vkback) | The Vulkan renderer, and `translate/`, the offline shader translator |
 | [`runtime/greenfield/vkshader`](runtime/greenfield/vkshader) | Console shader translation: structuriser, lowering, DXIL emission |
@@ -193,7 +193,7 @@ hardware ray tracing.
 
 ```sh
 # the runtime
-cd runtime && GLSLC=<path to glslc.exe> cargo build --release -p boxon
+cd runtime && GLSLC=<path to glslc.exe> cargo build --release -p xuma
 
 # the offline shader translator
 cd runtime/greenfield/vkback/translate && cargo build --release

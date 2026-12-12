@@ -1,0 +1,17 @@
+//! Vulkan (`vkback` + `umem`) console API modules, active when `XUMA_BACKEND=vulkan`.
+
+pub mod d3d12x;
+pub mod xboxbvh;
+#[cfg(windows)]
+pub mod dstorage;
+#[cfg(windows)]
+pub mod xmem;
+
+#[cfg(windows)]
+pub(crate) mod cpuprobe;
+pub(crate) mod e1watch;
+#[cfg(windows)]
+pub(crate) mod memoutside;
+#[cfg(windows)]
+pub(crate) mod umem;
+pub(crate) mod viewspace;

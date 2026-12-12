@@ -1,5 +1,5 @@
 //! Diagnostics: switches that change while the title runs, so that one run
-//! measures both sides in the same scene. `BOXON_AB=<seconds>,<switch>[,<switch>..]`:
+//! measures both sides in the same scene. `XUMA_AB_SWITCHES=<seconds>,<switch>[,<switch>..]`:
 //! every so many seconds, at a present, the next phase begins; switch number
 //! n is on in the phases whose number has bit n, so that all combinations
 //! come one after another, again and again. Each phase's frame times are
@@ -23,7 +23,7 @@ fn parse(text: &str) -> Option<Asked> {
 
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
-    ASKED.get_or_init(|| parse(&boxon_core::env::var("BOXON_AB")?)).as_ref()
+    ASKED.get_or_init(|| parse(&xuma_core::env::var("XUMA_AB_SWITCHES")?)).as_ref()
 }
 
 /// The switches that are on now, a bit each.

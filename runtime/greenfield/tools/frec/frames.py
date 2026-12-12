@@ -253,7 +253,7 @@ frames = [x for x in frames if not fresh(x)]
 
 # --- perf samples ---------------------------------------------------------------------------------------------
 samples = []   # (t_ns, comm, leaf, first known caller)
-# Code perf cannot name: our PE (boxon.exe, symbols from its PDB next to the run's copy or the build's) and the
+# Code perf cannot name: our PE (xuma.exe, symbols from its PDB next to the run's copy or the build's) and the
 # title's code (the largest anonymous executable mapping: the loader maps the title image anonymously).
 pe_rng = None; title_rng = None
 p_ = os.path.join(D, 'maps.txt')
@@ -262,10 +262,10 @@ if os.path.exists(p_):
     for l in open(p_):
         q = l.split()
         lo_, hi_ = (int(v, 16) for v in q[0].split('-'))
-        if len(q) >= 6 and q[5].endswith('/boxon.exe') and pe_rng is None:
+        if len(q) >= 6 and q[5].endswith('/xuma.exe') and pe_rng is None:
             try:
                 import struct
-                h = open(os.path.join(D, 'boxon.exe'), 'rb').read(4096); o_ = struct.unpack_from('<I', h, 0x3c)[0]
+                h = open(os.path.join(D, 'xuma.exe'), 'rb').read(4096); o_ = struct.unpack_from('<I', h, 0x3c)[0]
                 pe_rng = (lo_, lo_ + struct.unpack_from('<I', h, o_ + 24 + 56)[0])
             except (OSError, struct.error):
                 pass
@@ -283,18 +283,18 @@ def name_ip(ip, sym, dso):
 
 
 def pe_names(addrs):
-    """boxon.exe addresses -> function names (llvm-symbolizer reads the PDB beside the exe)."""
-    exe = os.path.join(D, 'boxon.exe')
+    """xuma.exe addresses -> function names (llvm-symbolizer reads the PDB beside the exe)."""
+    exe = os.path.join(D, 'xuma.exe')
     if not os.path.exists(exe[:-4] + '.pdb'):
         alt = os.environ.get('FREC_PDB_DIR', '')
-        if os.path.exists(os.path.join(alt, 'boxon.pdb')) and os.path.getsize(os.path.join(alt, 'boxon.exe')) == os.path.getsize(exe):
-            exe = os.path.join(alt, 'boxon.exe')
+        if os.path.exists(os.path.join(alt, 'xuma.pdb')) and os.path.getsize(os.path.join(alt, 'xuma.exe')) == os.path.getsize(exe):
+            exe = os.path.join(alt, 'xuma.exe')
     try:
         r = subprocess.run(['llvm-symbolizer', '--obj=' + exe, '--no-inlines', '--functions=short'], input='\n'.join(f'0x{a:x}' for a in addrs),
                            capture_output=True, text=True, timeout=600).stdout.split('\n\n')
     except (OSError, subprocess.SubprocessError):
         return {}
-    return {a: (r[i].split('\n')[0] if i < len(r) and not r[i].startswith('??') else f'[boxon.exe {a:x}]') + ' (boxon.exe)' for i, a in enumerate(addrs)}
+    return {a: (r[i].split('\n')[0] if i < len(r) and not r[i].startswith('??') else f'[xuma.exe {a:x}]') + ' (xuma.exe)' for i, a in enumerate(addrs)}
 
 
 pd = os.path.join(D, 'perf.data'); cache = os.path.join(D, 'perf.leaf.txt')

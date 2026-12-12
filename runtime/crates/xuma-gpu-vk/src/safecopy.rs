@@ -9,46 +9,46 @@
 //! [`copy`] is one `rep movsb`. A fault in it is taken by the handler of
 //! [`crate::watch`] (`on_write`, the first in the process), which opens a
 //! block we guard ourselves and lets the copy go on, and otherwise sends it
-//! to its failing exit. `BOXON_SAFE_COPY=0`: through the kernel, as before.
+//! to its failing exit. `XUMA_SAFE_COPY=0`: through the kernel, as before.
 
 use std::sync::OnceLock;
 
 const _: () = assert!(crate::descriptor::VIEW_TAG == 0x45495676);
 
 std::arch::global_asm!(
-    ".globl boxon_vk_safe_copy",
-    ".globl boxon_vk_safe_copy_at",
-    ".globl boxon_vk_safe_copy_after",
-    ".globl boxon_vk_safe_copy_failed",
+    ".globl xuma_vk_safe_copy",
+    ".globl xuma_vk_safe_copy_at",
+    ".globl xuma_vk_safe_copy_after",
+    ".globl xuma_vk_safe_copy_failed",
     // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
     // A leaf that leaves the stack alone (the two registers it must give
     // back are kept in volatile ones), so a stack walk through it works.
-    "boxon_vk_safe_copy:",
+    "xuma_vk_safe_copy:",
     "mov r10, rsi",
     "mov r11, rdi",
     "mov rdi, rcx",
     "mov rsi, rdx",
     "mov rcx, r8",
-    "boxon_vk_safe_copy_at:",
+    "xuma_vk_safe_copy_at:",
     "rep movsb",
-    "boxon_vk_safe_copy_after:",
+    "xuma_vk_safe_copy_after:",
     "mov eax, 1",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
-    "boxon_vk_safe_copy_failed:",
+    "xuma_vk_safe_copy_failed:",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
-    ".globl boxon_vk_safe_put",
-    ".globl boxon_vk_safe_put_at",
-    ".globl boxon_vk_safe_put_after",
-    ".globl boxon_vk_safe_put_failed",
+    ".globl xuma_vk_safe_put",
+    ".globl xuma_vk_safe_put_at",
+    ".globl xuma_vk_safe_put_after",
+    ".globl xuma_vk_safe_put_failed",
     // rcx destination, rdx what was there, r8 what is to be there, r9 blocks
     // of eight dwords: stores the dwords in which the two differ, and no
     // other byte. eax: whether all could be stored.
-    "boxon_vk_safe_put:",
+    "xuma_vk_safe_put:",
     "test r9, r9",
     "jz 4f",
     "vpcmpeqd ymm3, ymm3, ymm3",
@@ -59,9 +59,9 @@ std::arch::global_asm!(
     "cmp eax, 255",
     "je 3f",
     "vpxor ymm2, ymm2, ymm3",
-    "boxon_vk_safe_put_at:",
+    "xuma_vk_safe_put_at:",
     "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
-    "boxon_vk_safe_put_after:",
+    "xuma_vk_safe_put_after:",
     "nop",
     "3:",
     "add rcx, 32",
@@ -73,14 +73,14 @@ std::arch::global_asm!(
     "4:",
     "mov eax, 1",
     "ret",
-    "boxon_vk_safe_put_failed:",
+    "xuma_vk_safe_put_failed:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
-    ".globl boxon_vk_safe_merge",
-    ".globl boxon_vk_safe_merge_at",
-    ".globl boxon_vk_safe_merge_after",
-    ".globl boxon_vk_safe_merge_failed",
+    ".globl xuma_vk_safe_merge",
+    ".globl xuma_vk_safe_merge_at",
+    ".globl xuma_vk_safe_merge_after",
+    ".globl xuma_vk_safe_merge_failed",
     // rcx title memory, rdx what the card holds, r8 what it held when last
     // looked at, r9 blocks of 32 bytes, fifth where the two counts go. Where
     // a byte of the second differs from the third, it goes into title memory
@@ -89,7 +89,7 @@ std::arch::global_asm!(
     // is written. rax: the blocks left when a page of title memory could not
     // be read or written (0: all done). The counts: blocks in which the
     // second and third differed, dwords stored in title memory.
-    "boxon_vk_safe_merge:",
+    "xuma_vk_safe_merge:",
     "xor r10d, r10d",
     "xor r11d, r11d",
     "test r9, r9",
@@ -101,7 +101,7 @@ std::arch::global_asm!(
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
     "je 5f",
-    "boxon_vk_safe_merge_at:",
+    "xuma_vk_safe_merge_at:",
     "vmovdqu ymm2, ymmword ptr [rcx]",
     "vpblendvb ymm3, ymm0, ymm2, ymm1",
     "vpcmpeqd ymm4, ymm3, ymm2",
@@ -115,7 +115,7 @@ std::arch::global_asm!(
     "jmp 7f",
     "3:",
     "vmovdqu ymmword ptr [rcx], ymm3",
-    "boxon_vk_safe_merge_after:",
+    "xuma_vk_safe_merge_after:",
     "7:",
     "popcnt eax, eax",
     "add r11, rax",
@@ -129,30 +129,30 @@ std::arch::global_asm!(
     "dec r9",
     "jnz 2b",
     "6:",
-    "boxon_vk_safe_merge_failed:",
+    "xuma_vk_safe_merge_failed:",
     "vzeroupper",
     "mov rax, qword ptr [rsp + 40]",
     "mov qword ptr [rax], r10",
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
-    ".globl boxon_vk_safe_changed",
-    ".globl boxon_vk_safe_changed_at",
-    ".globl boxon_vk_safe_changed_after",
-    ".globl boxon_vk_safe_changed_failed",
+    ".globl xuma_vk_safe_changed",
+    ".globl xuma_vk_safe_changed_at",
+    ".globl xuma_vk_safe_changed_after",
+    ".globl xuma_vk_safe_changed_failed",
     // rcx title memory, rdx what was last seen there, r8 records of 32
     // bytes, r9 a bit per record (zeroed by the caller): each record of
     // title memory is read once; where it differs from the one last seen it
     // goes over that one, and then its bit is set. eax: whether all could
     // be read (where one could not, those before it are done).
-    "boxon_vk_safe_changed:",
+    "xuma_vk_safe_changed:",
     "xor r10d, r10d",
     "test r8, r8",
     "jz 3f",
     "2:",
-    "boxon_vk_safe_changed_at:",
+    "xuma_vk_safe_changed_at:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
-    "boxon_vk_safe_changed_after:",
+    "xuma_vk_safe_changed_after:",
     "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
     "vpmovmskb eax, ymm1",
     "cmp eax, -1",
@@ -175,27 +175,27 @@ std::arch::global_asm!(
     "vzeroupper",
     "mov eax, 1",
     "ret",
-    "boxon_vk_safe_changed_failed:",
+    "xuma_vk_safe_changed_failed:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
 );
 
 unsafe extern "system" {
-    fn boxon_vk_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    fn boxon_vk_safe_copy_at();
-    fn boxon_vk_safe_copy_after();
-    fn boxon_vk_safe_copy_failed();
-    fn boxon_vk_safe_put_at();
-    fn boxon_vk_safe_put_after();
-    fn boxon_vk_safe_put_failed();
-    fn boxon_vk_safe_merge_at();
-    fn boxon_vk_safe_merge_after();
-    fn boxon_vk_safe_merge_failed();
-    fn boxon_vk_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
-    fn boxon_vk_safe_changed_at();
-    fn boxon_vk_safe_changed_after();
-    fn boxon_vk_safe_changed_failed();
+    fn xuma_vk_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn xuma_vk_safe_copy_at();
+    fn xuma_vk_safe_copy_after();
+    fn xuma_vk_safe_copy_failed();
+    fn xuma_vk_safe_put_at();
+    fn xuma_vk_safe_put_after();
+    fn xuma_vk_safe_put_failed();
+    fn xuma_vk_safe_merge_at();
+    fn xuma_vk_safe_merge_after();
+    fn xuma_vk_safe_merge_failed();
+    fn xuma_vk_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn xuma_vk_safe_changed_at();
+    fn xuma_vk_safe_changed_after();
+    fn xuma_vk_safe_changed_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -212,7 +212,7 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     assert!(bits.len() >= records.div_ceil(64));
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { boxon_vk_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    unsafe { xuma_vk_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
 }
 
 
@@ -239,7 +239,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = boxon_core::env::enabled_unless_zero("BOXON_SAFE_COPY");
+        let on = xuma_core::env::enabled_unless_zero("XUMA_SAFE_COPY");
         if on {
             crate::watch::install();
         }
@@ -257,26 +257,26 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { boxon_vk_safe_copy(dst, src, len) != 0 }
+    unsafe { xuma_vk_safe_copy(dst, src, len) != 0 }
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
-    let (from, to) = (boxon_vk_safe_copy_at as *const () as usize, boxon_vk_safe_copy_after as *const () as usize);
+    let (from, to) = (xuma_vk_safe_copy_at as *const () as usize, xuma_vk_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
-        return Some(boxon_vk_safe_copy_failed as *const () as usize);
+        return Some(xuma_vk_safe_copy_failed as *const () as usize);
     }
-    let (from, to) = (boxon_vk_safe_put_at as *const () as usize, boxon_vk_safe_put_after as *const () as usize);
+    let (from, to) = (xuma_vk_safe_put_at as *const () as usize, xuma_vk_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
-        return Some(boxon_vk_safe_put_failed as *const () as usize);
+        return Some(xuma_vk_safe_put_failed as *const () as usize);
     }
-    let (from, to) = (boxon_vk_safe_changed_at as *const () as usize, boxon_vk_safe_changed_after as *const () as usize);
+    let (from, to) = (xuma_vk_safe_changed_at as *const () as usize, xuma_vk_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
-        return Some(boxon_vk_safe_changed_failed as *const () as usize);
+        return Some(xuma_vk_safe_changed_failed as *const () as usize);
     }
-    let (from, to) = (boxon_vk_safe_merge_at as *const () as usize, boxon_vk_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(boxon_vk_safe_merge_failed as *const () as usize)
+    let (from, to) = (xuma_vk_safe_merge_at as *const () as usize, xuma_vk_safe_merge_after as *const () as usize);
+    (from..to).contains(&at).then_some(xuma_vk_safe_merge_failed as *const () as usize)
 }
 
 #[cfg(test)]

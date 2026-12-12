@@ -9,7 +9,7 @@ Victory-Native repository.
 ## XUMA is an independent project (lead, 2026-12-05)
 
 The old method of minimal changes existed to make pull requests acceptable to upstream projects
-(Victory, Boxon, VKtory, xcl). That constraint is gone: XUMA is our own independent project, built
+(Victory, XUMA, VKtory, xcl). That constraint is gone: XUMA is our own independent project, built
 from their open-source bases, whose licences, copyrights and attributions we keep. We do not
 contribute patches back.
 * Do not limit the scope of a change to stay compatible with upstream or to keep the diff small.
@@ -18,7 +18,7 @@ contribute patches back.
 * When the right design needs several crates changed, interfaces redesigned, our own version of a
   dependency maintained, or inherited mechanisms removed, do it, with all consumers, in one
   coherent change (grouped with its pass).
-* Always choose the best architecture for XUMA, not the least invasive change to Boxon.
+* Always choose the best architecture for XUMA, not the least invasive change to XUMA.
 * Unchanged: every licence, copyright, attribution and provenance stays; the measurement,
   fidelity and Native Only rules stay.
 
@@ -42,7 +42,7 @@ make a mismatch disappear: a broken invariant is said aloud (rule 32).
 ## Ray tracing in development runs
 
 Hardware RT is the default since the baseline (2026-12-08): every traversal loop is lifted to a
-ray query, and the title's BVH builder is off. `BOXON_HW_RT=0` exists for A/B only. It is not an
+ray query, and the title's BVH builder is off. `XUMA_HW_RT=0` exists for A/B only. It is not an
 "RT off" profile, since the title still runs its RT passes. Performance is compared only between
 runs with the same profile.
 
@@ -63,7 +63,7 @@ synchronisation, streaming and system APIs.
    result; prove it with a test, a comparison or an A/B run.
 7. A problem is fixed when measurements show it. Until then, say "not fixed" or "not proven".
 8. Never hide an error, a crash, an incompatibility or a regression. Log it, list it, report
-   it. In code: a rule-32 error (`umem::loud::fail`, `boxon_hle::loud`), counted, and an abort
+   it. In code: a rule-32 error (`umem::loud::fail`, `xuma_hle::loud`), counted, and an abort
    under `VKB_STRICT=1`.
 
 Inherited code that breaks the rule is not extended: it is replaced with the real implementation,
@@ -129,10 +129,10 @@ repeat a run without a new hypothesis, change or measurement goal. Details in CL
 ## Measuring
 
 - Runs: `runtime/scripts/xuma/run.sh` (CLAUDE.md). A run is comparable only to a run on the same
-  machine, reference save, scripted input (`BOXON_KEYS`, set by the script), switches, build and
+  machine, reference save, scripted input (`XUMA_KEYS`, set by the script), switches, build and
   pipeline cache (after a translator change the first run re-bakes: never measure that run's
   loading).
-- The frame time from the run's host lines (`boxon_gpu::host: N fps, T ms/frame (P preparing:
+- The frame time from the run's host lines (`xuma_gpu::host: N fps, T ms/frame (P preparing:
   vkback recording and submitting; G on the GPU)`): say which side limits it. GPU passes:
   `profile-*.md`, offline shader cost: `vk-xlcost`.
 - Fidelity is a criterion like frame time: console | A | B sheets aligned on visual landmarks

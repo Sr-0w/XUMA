@@ -129,7 +129,7 @@ with a long frame.
 mirrors descriptors per draw. Its heaps are in the console's format, and a record copied into a
 draw's table is pointed at a view made once. XUMA mirrors every read slot: vk419 counted 1.647
 billion slot reads a run, record::slot about 19 s of the title's threads (vk409), and about 20 s
-of renderer CPU in slow frames. XUMA's pass B direct mode (BOXON_DIRECT_DESC/SKIP) is the
+of renderer CPU in slow frames. XUMA's pass B direct mode (XUMA_DIRECT_DESC/SKIP) is the
 equivalent; it was set aside on 2026-12-08 (driver compiles x6.6, about 50x more by-address
 operations). Reconsidered now (lead): a bake and a discovery run in direct mode measure what
 disappears on the CPU, what the shaders' resolution costs on the GPU, and how C9.4 holds.

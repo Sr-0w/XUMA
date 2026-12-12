@@ -65,7 +65,7 @@ fn compute(words: &[u32], used: &[(ResourceType, u32)]) -> crate::emit::vkhost_t
 
 /// The LLVM text of a DXIL container (`dxc -dumpbin`), when a PC dxc is installed.
 fn text(container: &[u8]) -> Option<String> {
-    let dxc = match crate::env_var_os("BOXON_PC_DXC") {
+    let dxc = match crate::env_var_os("XUMA_PC_DXC") {
         Some(p) => std::path::PathBuf::from(p),
         None => validator::Validator::default_path()?.with_file_name("dxc.exe"),
     };

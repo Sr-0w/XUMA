@@ -28,11 +28,11 @@ In any form (files, string literals, fixtures, snapshots, docs):
 
 ## The one exception
 
-`crates/boxon-formats/src/bcpack-tables.bin` (77,982 bytes / ~76 KiB): the
+`crates/xuma-formats/src/bcpack-tables.bin` (77,982 bytes / ~76 KiB): the
 standard DirectStorage BCPack codec constant tables (128 rANS frequency
 models, 5 index rank tables, 512 BC7 control words, and BC1/BC3/BC4/BC5/BC6H/BC7
 block dictionaries). A BCPack stream cannot be decoded without exactly these
-tables and they cannot be derived, so they ship with Boxon by the project
+tables and they cannot be derived, so they ship with XUMA by the project
 owner's decision (2026-11-23), entered as an exception in
 `xtask/src/policy.rs`. This file has been audited to contain zero target
 binary data or title metadata. They are part of the format, not our work, and
@@ -41,13 +41,13 @@ accepted.
 
 ## Where data lives
 
-Outside the repository, configured in `boxon.toml`: `game_dir` (the
+Outside the repository, configured in `xuma.toml`: `game_dir` (the
 user's external target binary / software directory), `test_titles`
 (additional D3D12.X test binaries / homebrew workloads), `cache_dir` for
-everything derived (default `%LOCALAPPDATA%\Boxon\cache` on Windows /
-`~/.cache/boxon/cache` on Linux), and `data_dir` for persistent runtime
-storage (default `%LOCALAPPDATA%\Boxon\data` on Windows /
-`~/.local/share/boxon/data` on Linux).
+everything derived (default `%LOCALAPPDATA%\XUMA\cache` on Windows /
+`~/.cache/xuma/cache` on Linux), and `data_dir` for persistent runtime
+storage (default `%LOCALAPPDATA%\XUMA\data` on Windows /
+`~/.local/share/xuma/data` on Linux).
 
 ## Enforcement
 
@@ -58,7 +58,7 @@ storage (default `%LOCALAPPDATA%\Boxon\data` on Windows /
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls
-   `boxon_core::ensure_outside_repo`.
+   `xuma_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 

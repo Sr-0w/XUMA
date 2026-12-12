@@ -2,7 +2,7 @@
 """names.py [out.tsv]: shader hash -> entry name (the title's function name embedded in each console container,
 e.g. MSNC_VS_TransformSkin_eb34a03f_Wrapped), for every container in the shader store. Read-only."""
 import re, sqlite3, sys, os
-db = sqlite3.connect(f"file:{os.path.expanduser('~/.local/share/boxon/shader-store/source.sqlite')}?mode=ro", uri=True)
+db = sqlite3.connect(f"file:{os.path.expanduser('~/.local/share/xuma/shader-store/source.sqlite')}?mode=ro", uri=True)
 pat = re.compile(rb'([A-Za-z][A-Za-z0-9_]{3,120}_[0-9a-f]{8}(?:_Wrapped)?)\x00')
 out = open(sys.argv[1] if len(sys.argv) > 1 else '/dev/stdout', 'w')
 n = miss = 0

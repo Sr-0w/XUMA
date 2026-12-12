@@ -1,9 +1,9 @@
 //! Renderer port #2: the title's writes of descriptor records into its
 //! shader-visible heap say which slots they wrote, and the per-frame look at
-//! every changed heap page goes (on by default; `BOXON_PORT_DESCRIPTORS=0`
+//! every changed heap page goes (on by default; `XUMA_PORT_DESCRIPTORS=0`
 //! to disable; read in [`on`]).
 //!
-//! What the title does (<target exe>; `boxon-loader`'s
+//! What the title does (<target exe>; `xuma-loader`'s
 //! `descriptor_sites` has the code): its placed shader-visible view heap is
 //! the memory of its frame allocator, which hands out the
 //! draws' and dispatches' descriptor tables and much else (constants, list
@@ -37,14 +37,14 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
-/// Whether renderer port #2 is on (default on; `BOXON_PORT_DESCRIPTORS=0` to disable).
+/// Whether renderer port #2 is on (default on; `XUMA_PORT_DESCRIPTORS=0` to disable).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #2.
-    *ON.get_or_init(|| boxon_core::env::var("BOXON_PORT_DESCRIPTORS").is_none_or(|v| v.trim() != "0"))
+    *ON.get_or_init(|| xuma_core::env::var("XUMA_PORT_DESCRIPTORS").is_none_or(|v| v.trim() != "0"))
 }
 
-/// What the patched stores read (`boxon_loader::descriptor_sites`,
+/// What the patched stores read (`xuma_loader::descriptor_sites`,
 /// `MARKS_LEN` bytes): the heap's first byte, its length (0: none), the map
 /// of slots, the map of chunks of [`CHUNK`] slots.
 #[repr(C)]
@@ -138,7 +138,7 @@ fn adopt_now(start: u64, count: u32) -> bool {
         start = format_args!("{start:#x}"),
         count,
         stores = IMAGE[2].load(Relaxed),
-        "renderer port 2: the title's view heap's slots are told by its record stores and our calls, not looked for on its pages (BOXON_PORT_DESCRIPTORS)"
+        "renderer port 2: the title's view heap's slots are told by its record stores and our calls, not looked for on its pages (XUMA_PORT_DESCRIPTORS)"
     );
     true
 }
@@ -254,17 +254,17 @@ pub(crate) fn faulted(at: usize, rip: usize) {
 }
 
 /// Frames between askings of the write watch for the fallback
-/// (`BOXON_PORT_DESCRIPTORS_EVERY=<frames>`, 8 if not given).
+/// (`XUMA_PORT_DESCRIPTORS_EVERY=<frames>`, 8 if not given).
 fn check_every() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| boxon_core::env::var("BOXON_PORT_DESCRIPTORS_EVERY").and_then(|v| v.trim().parse().ok()).unwrap_or(8u64).max(1))
+    *N.get_or_init(|| xuma_core::env::var("XUMA_PORT_DESCRIPTORS_EVERY").and_then(|v| v.trim().parse().ok()).unwrap_or(8u64).max(1))
 }
 
-/// Pages the fallback looks at a frame (`BOXON_PORT_DESCRIPTORS_CHECK=<pages>`,
+/// Pages the fallback looks at a frame (`XUMA_PORT_DESCRIPTORS_CHECK=<pages>`,
 /// 16 if not given; 0: none).
 fn check_budget() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| boxon_core::env::var("BOXON_PORT_DESCRIPTORS_CHECK").and_then(|v| v.trim().parse().ok()).unwrap_or(16usize))
+    *N.get_or_init(|| xuma_core::env::var("XUMA_PORT_DESCRIPTORS_CHECK").and_then(|v| v.trim().parse().ok()).unwrap_or(16usize))
 }
 
 /// The fallback's pages: those the watch said were written, not looked at yet;
@@ -499,7 +499,7 @@ pub(crate) fn line(frames: f64) {
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
     if !working() {
-        tracing::info!("renderer port 2 (BOXON_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
+        tracing::info!("renderer port 2 (XUMA_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
         return;
     }
     let writers = {
@@ -509,7 +509,7 @@ pub(crate) fn line(frames: f64) {
         v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
-        "renderer port 2 (BOXON_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
+        "renderer port 2 (XUMA_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; by kind: cbv={} srv={} uav={} sampler={} placed_srv={} placed_uav={} stale={}; their writers: {}",
         taken as f64 / frames,
@@ -572,15 +572,15 @@ mod tests {
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {
-        assert_eq!(size_of::<Marks>(), boxon_loader_marks_len());
+        assert_eq!(size_of::<Marks>(), xuma_loader_marks_len());
         assert_eq!(std::mem::offset_of!(Marks, start), 0);
         assert_eq!(std::mem::offset_of!(Marks, len), 8);
         assert_eq!(std::mem::offset_of!(Marks, slots), 16);
         assert_eq!(std::mem::offset_of!(Marks, chunks), 24);
     }
 
-    /// `boxon_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
-    fn boxon_loader_marks_len() -> usize {
+    /// `xuma_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
+    fn xuma_loader_marks_len() -> usize {
         32
     }
 

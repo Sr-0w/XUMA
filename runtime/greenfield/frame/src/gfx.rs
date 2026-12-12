@@ -285,7 +285,7 @@ impl GraphicsState {
 mod tests {
     use super::*;
 
-    /// The PE side's blob (boxon-gpu `pipeline/host.rs` `GraphicsState::to_bytes`) with no input
+    /// The PE side's blob (xuma-gpu `pipeline/host.rs` `GraphicsState::to_bytes`) with no input
     /// elements: a D16S8 depth target (118, sent as D24S8 45) and a B5G5R5A1 target (86, sent as its
     /// stand-in 28).
     fn blob() -> Vec<u8> {

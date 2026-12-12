@@ -1,10 +1,10 @@
 # greenfield / umem: title memory that is GPU memory
 
 The greenfield workspace (`umem`, `vkback`, `vkshader`, `vkback-bridge`, `frame`, `vicrec`): its
-own Cargo workspace, used by the main workspace (boxon.exe) by path. Build and test on Windows:
+own Cargo workspace, used by the main workspace (xuma.exe) by path. Build and test on Windows:
 `cargo test --release -p vkback -p umem` (repository CLAUDE.md, "Working on XUMA").
 
-`vkback-bridge` is the in-process call bridge between the runtime (xuma-gpu-vk, boxon-hle) and
+`vkback-bridge` is the in-process call bridge between the runtime (xuma-gpu-vk, xuma-hle) and
 umem + vkback: one call code per operation and one argument block (`vkback-bridge/src/codes.rs`).
 
 > **History.** umem began as a native Linux library on RADV (amdgpu dma-buf buffer objects mapped
@@ -106,8 +106,8 @@ read-only pages for the bounded-stores guard.)
 ## The title's page pool on umem (historical: as first built under Wine; today umem's views replace placeholders with `MapViewOfFile3`)
 
 No umem API change: it uses `create_pool` / `pool_view` / `unview` / `pool_release` (OP 11/12/8/13) as they are.
-Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_pool`, `hide`, `Section::pool`).
-- One umem pool of 64 GiB of offsets, GTT cached (chunks first shown write-combined go to VRAM since the merge of test-1129b), chunks of `BOXON_UMEM_POOL_CHUNK_MB`
+Code: `crates/xuma-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_pool`, `hide`, `Section::pool`).
+- One umem pool of 64 GiB of offsets, GTT cached (chunks first shown write-combined go to VRAM since the merge of test-1129b), chunks of `XUMA_UMEM_POOL_CHUNK_MB`
   (default 4) backed on the first view. Each `XMemAllocatePhysicalPages` allocation gets a chunk-aligned range of
   offsets of its own; the range is released (BOs freed, `pool_release`) when its section object drops, i.e. when every
   page is freed AND no view shows one. No page is handed out twice before that, so new pages read zeros.
@@ -123,7 +123,7 @@ Code: `crates/boxon-hle/src/modules/umem.rs` (pool part) and `xmem.rs` (`show_po
   pages `pool_view`ed there on first use.
 - GPU side: every pool view is bound into the windows at its title address (the pool window's own views too).
 - RAM: the title maps nearly all its physical pages into views at load (7.1 GB of chunks backed within 20 s), and a
-  GTT BO is resident from allocation, so lazy chunks save little. `BOXON_UMEM_POOL_MAX_MB` (default 4096) leaves
+  GTT BO is resident from allocation, so lazy chunks save little. `XUMA_UMEM_POOL_MAX_MB` (default 4096) leaves
   allocations past it on sections; in the title that takes the 712 + 188 MB allocations and leaves the 6236 MB one out.
 - Lifetime for a future live backend: `pool_release` frees at once; the backend must make release wait for the last
   submission that used the range (not done; the D3D12 path does not read umem through the GPU).

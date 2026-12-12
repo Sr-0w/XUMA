@@ -28,7 +28,7 @@
 //! opened again after a remapping, a fault that met a mapping change), kernel reads (files.rs),
 //! DirectStorage (address destinations read by the kernel or copied by a worker, GPU-only
 //! destinations, page lists whole and in part), the runtime's own writes of title memory
-//! (boxon-hle xmem `write_title`: the GPU writes we emulate). A mapping change is not a write
+//! (xuma-hle xmem `write_title`: the GPU writes we emulate). A mapping change is not a write
 //! and does not pass here (step 6).
 //!
 //! Never after the bytes: a synchronisation made once they are in the page writes the copy back

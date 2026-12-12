@@ -4,7 +4,7 @@ vk150 (`XUMA_TEXPATH=1`, docs/xuma/texture-latency.md) located the texture laten
 renderer: the renderer's share is about 0 ms, while a request waits in our DirectStorage queue a
 median of 11 ms, P95 157 ms, max 834 ms before a worker starts it, and a texture's bytes are spread
 over its requests (first started -> last done P95 41 s, part of it the title's own progressive
-streaming). This file says where that queueing can come from in `boxon-hle dstorage.rs`, what the
+streaming). This file says where that queueing can come from in `xuma-hle dstorage.rs`, what the
 console does instead, and the design that removes what we add. **Nothing here is measured beyond
 vk150's figures; each cause below has the measurement that confirms or clears it.**
 
@@ -22,7 +22,7 @@ Where a request can wait before it starts, in the code:
 1. **Every worker is busy decoding.** The pool is as wide as the machine, and the same cores run the
    title's threads, the renderer, the list stage, the bind sender and the fence watcher. A BCPack
    stream is decoded serially (12 or 16 interleaved rANS lanes with a fixed byte schedule and
-   back references to the last 256 blocks: `boxon-formats/src/bcpack.rs`), so one large stream holds
+   back references to the last 256 blocks: `xuma-formats/src/bcpack.rs`), so one large stream holds
    one worker for its whole length. On the console this work costs the title nothing.
 2. **The staging gate.** `Lanes::start` refuses a start when `staged + staging > self.staging`
    (32 MiB unless the title set it). The console's gate bounds hardware memory; ours bounds nothing

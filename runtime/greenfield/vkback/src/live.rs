@@ -202,7 +202,7 @@ pub struct Live {
     frame_all: Vec<f32>,
     gpu_ms: f64,
     pub log: Box<dyn FnMut(&str) + Send>,
-    /// Standalone (`BOXON_VKBACK=2`): called with (serial, fence, value) at each queue signal;
+    /// Standalone (`XUMA_VKBACK=2`): called with (serial, fence, value) at each queue signal;
     /// the fence is reached when the timeline passes `serial`.
     pub on_signal: Option<Box<dyn FnMut(u64, u64, u64) + Send>>,
     /// Standalone: called with the serial of each submit.
@@ -248,7 +248,7 @@ pub struct Live {
     frec_window: bool,
     /// Event counts since the last profile line (slot read, list call, view table, other call, replayed slot reads, replayed list calls).
     ev_counts: [u64; 9],
-    /// Left-out slot reads checked (`BOXON_VKBACK_DEDUPE=check`): seen, would have written,
+    /// Left-out slot reads checked (`XUMA_VKBACK_DEDUPE=check`): seen, would have written,
     /// would have touched a depth twin.
     dedupe_check: [u64; 3],
 }
@@ -1318,7 +1318,7 @@ impl Live {
                 }
                 Call::Sync { a, b, c, d } => be.sync(a, b, c, d),
                 Call::AllocateUpload { size, alignment, address } => be.allocate_upload(size, alignment, address),
-                // Pass E (`BOXON_HW_RT=1`): the title's structure builds and copies (hwrt.rs).
+                // Pass E (`XUMA_HW_RT=1`): the title's structure builds and copies (hwrt.rs).
                 Call::HwRtBuild(record) => be.hwrt_build(record),
                 Call::HwRtCopy { dest, src, mode } => be.hwrt_copy(dest, src, mode),
                 other => {

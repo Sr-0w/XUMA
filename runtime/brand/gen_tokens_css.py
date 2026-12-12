@@ -36,7 +36,7 @@ def main():
                 lines.append(f"  --{tok['name']}: {css_value(v)};")
         return "\n".join(lines)
 
-    out = ["/* Boxon — generated from tokens.json by gen_tokens_css.py. Do not edit by hand. */"]
+    out = ["/* XUMA — generated from tokens.json by gen_tokens_css.py. Do not edit by hand. */"]
     out.append(f':root, [data-theme="{first}"] {{\n  color-scheme: {first};\n{theme_block(first)}\n}}')
     for th in themes[1:]:
         block = theme_block(th)

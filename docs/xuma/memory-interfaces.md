@@ -140,4 +140,4 @@ the renderer act at "before the next recording" (which is never later than today
   shared files are small and grouped, so that merges stay simple.
 * No legacy fallback, no global GPU synchronisation, no loosened invariant to make a test pass
   (CLAUDE.md, AGENTS.md). Tests go through the production entry points.
-* No heavy build or GPU test while `boxon.exe` runs (`tasklist | grep -i boxon.exe` first).
+* No heavy build or GPU test while `xuma.exe` runs (`tasklist | grep -i xuma.exe` first).

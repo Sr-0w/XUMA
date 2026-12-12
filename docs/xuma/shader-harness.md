@@ -28,7 +28,7 @@ the current memory architecture (capture to file removed 2026-11-29, record.rs h
 
 2. **Dispatch replay with real inputs** (the PoC shaders). A dispatch reads title memory by address
    anywhere, so a full memory snapshot is out of reach; the page-usage marks give exactly the pages
-   one dispatch reads and writes (`BOXON_PAGE_USAGE=1` translation, `VKB_USAGE=1`: read and store
+   one dispatch reads and writes (`XUMA_PAGE_USAGE=1` translation, `VKB_USAGE=1`: read and store
    bitmaps per 64 KiB page, usage.rs, flatviews.rs). Capture, in a diagnostic run, for a watched
    pipeline (container hash): the push block words, the bound descriptor slots' records (and the
    view-table entries they name), and, after the dispatch completes, the read pages' contents
@@ -79,7 +79,7 @@ into xuma-vkshader (`emit::vkback_meta`, `emit/meta.rs`, unchanged) so translate
 use one definition of the interface a run reads (C7).
 
 **Switches.** `XUMA_SHADER_HOSTS` (`d3d12`, `vulkan`, comma list; default both). `XUMA_DXIL_PROBE`
-(else vkback's tool folders, else `%USERPROFILE%/.local/share/boxon/vkback`). `XUMA_SHTEST_KEEP=<dir>`
+(else vkback's tool folders, else `%USERPROFILE%/.local/share/xuma/vkback`). `XUMA_SHTEST_KEEP=<dir>`
 keeps each pipeline's DXIL, SPIR-V and meta. Diagnostic `XUMA_SHTEST_NAN_PRESERVE=1` (off by
 default, said on stderr): adds SignedZeroInfNanPreserve to the module (see the finding below).
 Without a Vulkan device or dxil-probe the Vulkan runs are skipped with a line on stderr, as the
@@ -164,8 +164,8 @@ that gives its own `t255` (the picked-view-address test) keeps it.
 | intersect_tests | 6 (node test 64/32-bit, host buffer and title memory by address; picked view address; mask on a joined number) + 2 lowering-only | 6 | 0 | - |
 | size_tests | 7 + 1 lowering-only | 7 | 0 | - |
 | wave64_tests | 16 + 7 lowering-only | 16 | 0 | - |
-| rayquery_tests | 1 pipeline (with `BOXON_HW_RT=1`: the device has ray queries only then) + 6 lowering-only, 2 ignored tools | 1 (pipeline made) | 0 | - |
-| diff_tests | 2 compute (float semantics; translated vs PC, ours on Vulkan against the PC program on D3D12) | not run here | - | needs `BOXON_CONSOLE_DXC` (absent on this machine); draws and mesh out of scope |
+| rayquery_tests | 1 pipeline (with `XUMA_HW_RT=1`: the device has ray queries only then) + 6 lowering-only, 2 ignored tools | 1 (pipeline made) | 0 | - |
+| diff_tests | 2 compute (float semantics; translated vs PC, ours on Vulkan against the PC program on D3D12) | not run here | - | needs `XUMA_CONSOLE_DXC` (absent on this machine); draws and mesh out of scope |
 | probe_tests | - | - | - | an ignored tool over DXIL from elsewhere (no translate-dir meta): not ported |
 
 The whole crate on both hosts: 360 passed, 7 ignored (after the tolerance below); vkback 189 passed.
@@ -214,7 +214,7 @@ All pass on Vulkan and D3D12 (hardware and, where they run there, WARP).
   `valu_div_f32_sequence_executes_on_gpu`, the ignored `div_fixup_corner_program_executes_on_gpu`):
   editing `mod.rs` changes the translator's source hash (a re-bake), so they are not ported here; moving them to a `*_tests.rs` module belongs with the
   next grouped translation change.
-* `diff_tests` compute ports run only with the console compiler (`BOXON_CONSOLE_DXC`).
+* `diff_tests` compute ports run only with the console compiler (`XUMA_CONSOLE_DXC`).
 * Draw and mesh tests (`diff_tests`, `rect.rs`, `mod.rs` quad/edge tests): out of level 1's scope.
 * The C backend (direct SPIR-V) plugs into `Host::compute` beside dxil-probe; level 2 (dispatch
   replay) as planned above.

@@ -1,4 +1,4 @@
-//! Hardware ray tracing (`BOXON_HW_RT=1`, `lower/rayquery.rs`): the
+//! Hardware ray tracing (`XUMA_HW_RT=1`, `lower/rayquery.rs`): the
 //! lifting of the console's traversal loops to DXR 1.1 `RayQuery`.
 //!
 //! - A node test that is not a traversal loop (the synthetic program of
@@ -86,7 +86,7 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert_ne!(missed, off, "the miss form is not the walk");
     // Without the title's builder (the default): the walk's miss form.
     assert_eq!(on, missed, "the program falls back to the software walk's miss form");
-    // With it (`BOXON_HW_RT_BUILDER=1`, a diagnostic): the walk itself.
+    // With it (`XUMA_HW_RT_BUILDER=1`, a diagnostic): the walk itself.
     let with_builder = {
         let _g = HwRt::on(true);
         let _b = Builder::on();
@@ -95,7 +95,7 @@ fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     assert_eq!(with_builder, off, "the program keeps the software walk");
 }
 
-/// `BOXON_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
+/// `XUMA_HW_RT_LIFT=0` (#3706 diagnostic): with hardware ray tracing on,
 /// no loop is lifted and the program is the software walk's forced-miss
 /// form, both node-test forms.
 #[test]
@@ -120,7 +120,7 @@ fn with_hw_rt_lift_0_the_program_is_the_fallback_miss_form() {
     }
 }
 
-/// `TEST_BUILDER` set for the scope (as `BOXON_HW_RT_BUILDER=1`).
+/// `TEST_BUILDER` set for the scope (as `XUMA_HW_RT_BUILDER=1`).
 struct Builder(bool);
 
 impl Builder {
@@ -135,7 +135,7 @@ impl Drop for Builder {
     }
 }
 
-/// With hardware ray tracing and the title's builder run on request (`BOXON_HW_RT_BUILDER=1`,
+/// With hardware ray tracing and the title's builder run on request (`XUMA_HW_RT_BUILDER=1`,
 /// a diagnostic), a loop left unlifted is the software walk itself, as without the switch.
 #[test]
 fn with_hardware_ray_tracing_and_the_title_builder_the_fallback_is_the_walk() {
@@ -154,7 +154,7 @@ fn with_hardware_ray_tracing_and_the_title_builder_the_fallback_is_the_walk() {
     }
 }
 
-/// `TEST_MISS` set for the scope (as `BOXON_BVH_MISS=1`).
+/// `TEST_MISS` set for the scope (as `XUMA_BVH_MISS=1`).
 struct Miss(bool);
 
 impl Miss {
@@ -169,9 +169,9 @@ impl Drop for Miss {
     }
 }
 
-/// With `BOXON_HW_RT=1` (the title's builder off, the default) the title's builder never runs, so the console
+/// With `XUMA_HW_RT=1` (the title's builder off, the default) the title's builder never runs, so the console
 /// structures are never written: a loop left on the software walk misses
-/// every node even with `BOXON_BVH_MISS=0` (here: `TEST_MISS` off, the
+/// every node even with `XUMA_BVH_MISS=0` (here: `TEST_MISS` off, the
 /// switch unset), or it would walk memory nobody filled (#3706: a device
 /// removal after about 100 s). Both node-test forms.
 #[test]
@@ -310,9 +310,9 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
         Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
     // vkback: the same DXIL through dxil-probe (the structure as a root view address), the
-    // pipeline on the device as a run makes it. The device has ray queries with `BOXON_HW_RT=1`
+    // pipeline on the device as a run makes it. The device has ray queries with `XUMA_HW_RT=1`
     // only (as a run's), set for the test process.
-    if std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "1") {
+    if std::env::var("XUMA_HW_RT").is_ok_and(|v| v == "1") {
         let both = super::vkhost_tests::Both { d3d12: cs.clone(), vulkan: Ok(cs.clone()) };
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         match super::vkhost_tests::Vulkan::new(&both) {
@@ -320,7 +320,7 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
             None => eprintln!("no Vulkan test host; pipeline not made there"),
         }
     } else {
-        eprintln!("vulkan: BOXON_HW_RT=1 not set (the device has no ray queries without it); not made");
+        eprintln!("vulkan: XUMA_HW_RT=1 not set (the device has no ray queries without it); not made");
     }
     if !super::vkhost_tests::d3d12_on() {
         return;
@@ -347,7 +347,7 @@ fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
 /// G2 step 3: the committed triangle's vertices read by a query (NVAPI's position sequence on
 /// `RT_POSITIONS_SPACE`) validate, and dxil-probe turns them into SPIR-V's position fetch
 /// (`OpRayQueryGetIntersectionTriangleVertexPositionsKHR`, 5340) on a pipeline the device makes
-/// (with `BOXON_HW_RT=1`, as a run's device; `XUMA_DXIL_PROBE` to try a probe not installed).
+/// (with `XUMA_HW_RT=1`, as a run's device; `XUMA_DXIL_PROBE` to try a probe not installed).
 #[test]
 fn a_ray_query_reads_the_hit_triangles_vertices_by_position_fetch() {
     let mut cs = ray_query_program_with(true);
@@ -355,8 +355,8 @@ fn a_ray_query_reads_the_hit_triangles_vertices_by_position_fetch() {
         Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the position reads"),
         Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
     }
-    if !std::env::var("BOXON_HW_RT").is_ok_and(|v| v == "1") {
-        eprintln!("vulkan: BOXON_HW_RT=1 not set; the pipeline and its SPIR-V not checked");
+    if !std::env::var("XUMA_HW_RT").is_ok_and(|v| v == "1") {
+        eprintln!("vulkan: XUMA_HW_RT=1 not set; the pipeline and its SPIR-V not checked");
         return;
     }
     let both = super::vkhost_tests::Both { d3d12: cs.clone(), vulkan: Ok(cs.clone()) };
@@ -456,16 +456,16 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
 }
 
 /// Pass E, the store's containers (never in the repository):
-/// `BOXON_RT_CONTAINERS=<dir of compute-*.bin> cargo test -p xuma-vkshader --release rayquery_tests::the_store -- --ignored --nocapture`.
+/// `XUMA_RT_CONTAINERS=<dir of compute-*.bin> cargo test -p xuma-vkshader --release rayquery_tests::the_store -- --ignored --nocapture`.
 /// Every program translates with hardware ray tracing (no panic: a lifted form the lowering
 /// cannot write is refused, never written), and none is refused for a lane mask its walk left at
 /// the exit that the lift gives (EXEC as it came in, a mask the walk does not change, a register
 /// the walk leaves undefined, one nothing reads: `Lower::lifted_exit_mask`). Prints the counts.
 #[test]
-#[ignore = "reads the title's shader containers (BOXON_RT_CONTAINERS)"]
+#[ignore = "reads the title's shader containers (XUMA_RT_CONTAINERS)"]
 fn the_store_containers_lift_their_ray_queries() {
-    let Some(dir) = std::env::var_os("BOXON_RT_CONTAINERS") else {
-        eprintln!("BOXON_RT_CONTAINERS not set: skipped");
+    let Some(dir) = std::env::var_os("XUMA_RT_CONTAINERS") else {
+        eprintln!("XUMA_RT_CONTAINERS not set: skipped");
         return;
     };
     let _g = HwRt::on(true);

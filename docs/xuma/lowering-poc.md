@@ -61,8 +61,8 @@ spill traffic to VGPR lanes (`v_writelane`/`v_readlane`). Console: GFX10 disasse
 | c4183d3c (wave64) | 2,331 | 4,586 | 4,309 | -6.0 % | (not taken: needs 64-lane host waves) | 158 / 144 | 106 / 106 | 36 / 36 | 9 / 10 |
 | f22a76fc | 3,759 | 7,072 | 6,759 | -4.4 % | 9,927 | 107 / 104 | 86 / 82 | 0 / 0 | 12 / 12 |
 | 6d7fe774 | 8,863 | 15,098 | 14,409 | -4.6 % | 26,303 | 128 / 123 | 107 / 107 | 79 / 50 | 10 / 10 |
-| f22a76fc lifted (`BOXON_HW_RT=1`) | - | 3,641 | 3,640 | 0 % | - | 86 / 86 | 69 / 69 | 0 / 0 | 16 / 16 |
-| 6d7fe774 lifted (`BOXON_HW_RT=1`) | - | 9,692 | 9,680 | -0.1 % | - | 116 / 116 | 107 / 107 | 9 / 9 | 12 / 12 |
+| f22a76fc lifted (`XUMA_HW_RT=1`) | - | 3,641 | 3,640 | 0 % | - | 86 / 86 | 69 / 69 | 0 / 0 | 16 / 16 |
+| 6d7fe774 lifted (`XUMA_HW_RT=1`) | - | 9,692 | 9,680 | -0.1 % | - | 116 / 116 | 107 / 107 | 9 / 9 | 12 / 12 |
 
 Scratch: a47d0bb7 48 bytes in A, 0 in A+; a5dcdb5a 0 in A, 48 in A+ (stack spills of a few
 dwords). spirv-val (`--target-env vulkan1.3`): every SPIR-V of every variant clean (7 x 7, and the

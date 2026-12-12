@@ -198,8 +198,8 @@ switches `VKB_TEXTURE_ROOM` and `VKB_TEXTURE_SWEEP`, the `force` argument of `en
 | vkback `memory_contracts` | 19 passed, 1 ignored | 22 passed | 24 passed |
 | vkback `budget_sites` | 1 passed | 1 passed | 1 passed |
 | umem (all) | all but `sparse_mode::the_title_window_holds_every_title_address_at_its_own_offset` | the same | the same |
-| vkback `policy` | 3 fail (file sizes, unregistered `BOXON_*` toggles, shtest's direct commands) | the same 3 | the same 3 |
-| `cargo build --release -p boxon` | builds | builds | builds |
+| vkback `policy` | 3 fail (file sizes, unregistered `XUMA_*` toggles, shtest's direct commands) | the same 3 | the same 3 |
+| `cargo build --release -p xuma` | builds | builds | builds |
 
 ## 5. The validation run to make
 

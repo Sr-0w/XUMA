@@ -63,7 +63,7 @@ pub fn index(path: &Path) -> io::Result<HostIndex> {
     let packed = match &magic {
         m if m == MAGIC => true,
         m if m == MAGIC_V1 => false,
-        _ => return Err(io::Error::other("not a Boxon host-state file")),
+        _ => return Err(io::Error::other("not a XUMA host-state file")),
     };
     let mut pos = 8u64;
     let mut textures = Vec::new();

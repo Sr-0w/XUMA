@@ -2,7 +2,7 @@
 //! cache folder, keyed by the container's content, by the translator's
 //! version ([`xuma_vkshader::TRANSLATOR_VERSION`]) and by its settings, as the translator itself
 //! states them (`emit::translation_fingerprint`: every switch its source reads).
-//! Entries go through `boxon-pipeline`'s content-addressed cache, which writes them atomically; an
+//! Entries go through `xuma-pipeline`'s content-addressed cache, which writes them atomically; an
 //! entry that does not read back is translated again.
 //!
 //! Each entry also names the build of the translator that made it (the BLAKE3 of its sources,
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// The encoding of entries ([`encode`]), part of the key.
 const FORMAT: u32 = 2;
 
-use boxon_pipeline::{Cache, Converter};
+use xuma_pipeline::{Cache, Converter};
 use xuma_vkshader::emit::{HostShader, StaticSampler, UserData};
 use xuma_vkshader::resource::RootIndexedView;
 use xuma_vkshader::{HwStage, RootType};
@@ -37,7 +37,7 @@ static REFRESHED: AtomicU64 = AtomicU64::new(0);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
 
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
-const SOURCE: &str = env!("BOXON_TRANSLATOR");
+const SOURCE: &str = env!("XUMA_TRANSLATOR");
 
 /// The translator this cache's entries are made by and checked against: (version, source build).
 pub fn translator() -> (u32, &'static str) {
@@ -79,7 +79,7 @@ fn build() -> [u8; 32] {
     LIMIT.call_once(|| {
         let limit = xuma_vkshader::emit::loop_limit();
         if limit != xuma_vkshader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(limit, "BOXON_SHADER_LOOP_LIMIT: translated loops stop sooner");
+            tracing::warn!(limit, "XUMA_SHADER_LOOP_LIMIT: translated loops stop sooner");
         }
     });
     let mut hash = blake3::Hasher::new();
@@ -97,7 +97,7 @@ fn build() -> [u8; 32] {
 }
 
 /// Puts the translation of `container` into the cache before any title asks
-/// for it (`boxon shaders`): whether it was there already, or why it does
+/// for it (`xuma shaders`): whether it was there already, or why it does
 /// not translate.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     crate::pipeline::translator_settings();
@@ -199,7 +199,7 @@ fn cached_by(
                 }
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::info!("shader translations of an earlier build of the translator (same version) are served; `boxon shaders` translates them again");
+                    tracing::info!("shader translations of an earlier build of the translator (same version) are served; `xuma shaders` translates them again");
                 }
             }
             if let Some(old) = old.take() {
@@ -260,7 +260,7 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// With `BOXON_HW_RT=1`: the ray queries' record after the rest, none for
+/// With `XUMA_HW_RT=1`: the ray queries' record after the rest, none for
 /// a program without any (so the entries of every other one are as before).
 /// (Ported from the Victory D3D12 tree, after SandBar-developer/VIctory-SandBar.)
 fn has_ray_queries(q: &xuma_vkshader::emit::RayQueries) -> bool {

@@ -1,6 +1,6 @@
 @import url("https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@700;800&family=Inter:wght@500;600;700&family=JetBrains+Mono:wght@600;700&display=swap");
 
-/* Boxon component styles (prefix bx-). Load after tokens.css; every value comes from its custom properties. */
+/* XUMA component styles (prefix bx-). Load after tokens.css; every value comes from its custom properties. */
 
 .bx-page { margin: 0; background: var(--ground); color: var(--ink); font-family: var(--font-sans); }
 .bx-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }

@@ -205,7 +205,7 @@ impl Names {
                 || ["timeline::hooks::", "timeline::record::"].iter().any(|p| name.contains(p))
                 || ["KERNEL", "ntdll", "kernel"].iter().any(|p| name.starts_with(p));
             if !skipped {
-                parts.push(name.replace("boxon_gpu::", "").replace("boxon_hle::", "hle::"));
+                parts.push(name.replace("xuma_gpu::", "").replace("xuma_hle::", "hle::"));
             }
             if parts.len() == 3 {
                 break;

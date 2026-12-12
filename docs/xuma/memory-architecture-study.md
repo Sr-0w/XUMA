@@ -2,8 +2,8 @@
 
 Independent audit of the memory system of the Vulkan branch (`vulkan/xmem-windows`, code read at
 57ba8795; c46d63b8 on top of it changes docs only). Scope: `runtime/greenfield/umem`,
-`runtime/greenfield/vkback`, `runtime/crates/xuma-gpu-vk`, `runtime/crates/boxon-hle/src/modules/vk_hle`,
-`runtime/crates/boxon-loader/src/crash.rs`, the vk130-vk141 run logs and the saved crash pages.
+`runtime/greenfield/vkback`, `runtime/crates/xuma-gpu-vk`, `runtime/crates/xuma-hle/src/modules/vk_hle`,
+`runtime/crates/xuma-loader/src/crash.rs`, the vk130-vk141 run logs and the saved crash pages.
 Nothing from `docs/victory/`, the `nat*` runs or the D3D12 implementation is used as evidence.
 
 All code paths below are relative to `runtime/`.
@@ -217,7 +217,7 @@ There is no record of a physical page's owner or state, so no transition can be 
 * **Frame- or time-based triggers** [R]: guard "rest" of 3 ms (`watch.rs:1041-1057`), texture
   eviction idle 4 frames / 5 s (`residency.rs:124-135`), source sweep 6 s (`srclife.rs:25`), fence
   poll of 200 µs up to 20 s (`fence.rs:163-169`), remap give-up after 5 s (`vkback/src/maporder.rs:113`),
-  `BOXON_REMAP_SYNC` give-up after 2 s (`xuma-gpu-vk/src/maporder.rs:72-101`), DirectStorage kernel-read
+  `XUMA_REMAP_SYNC` give-up after 2 s (`xuma-gpu-vk/src/maporder.rs:72-101`), DirectStorage kernel-read
   retries with sleeps (`dstorage.rs:1596-1616`). CONTRACTS.md names `COOL_FRAMES`; that symbol is
   no longer in the tree [R].
 * `bufheap.free` reuses at once; discipline is left to the caller (`bufheap.rs:82-87`) [R].
@@ -252,7 +252,7 @@ Other ordering faults [R]:
 [R] unless marked:
 * **No landing order between overlapping requests**: an older, slower request can overwrite a
   newer one on the same destination. The status order guarantees only that earlier requests
-  finished. The existing detector needs `BOXON_DSTORAGE_TRACE` and sees page lists only
+  finished. The existing detector needs `XUMA_DSTORAGE_TRACE` and sees page lists only
   (`dstorage.rs:1090-1131`).
 * **Destination identity is not pinned** between enqueue and write, nor during the copy.
   `write_title` drops `PHYSICAL` before copying (`xmem.rs:2992-3007` [V]). A remap during a copy
@@ -330,7 +330,7 @@ Vulkan [GK]:
   unmap-then-map sequence plus a fault handler stands in for it.
 * **Title-specific constants** [R]: 21-bit page numbers (`xmem.rs:796-799`), `TITLE_VRAM_MAX`
   3,584 MiB (`vk_hle/umem.rs:103-115`), always-`GRAPHICS` query answer (`xmem.rs:297-300`), the
-  `arrange` page swap under `BOXON_PORT_CONSTANTS` (`xmem.rs:1714-1744`), texture write-back by
+  `arrange` page swap under `XUMA_PORT_CONSTANTS` (`xmem.rs:1714-1744`), texture write-back by
   kind (`texback.rs:47`), meshlet and 24-bit formats in `hwrt.rs:55-58`, invented query results
   (`landing.rs:101-107`), the 11,900 MiB ceiling (`residency.rs:91`).
 
@@ -388,7 +388,7 @@ Limits of the instruments [R]:
 * The DirectStorage ledger hashes the decoded buffer, not the destination after the copy; it
   covers address requests only and records the landing order without lane or request sequence.
 * `remap_pending_over` tests destinations only, once, before the write.
-* `BOXON_REMAP_SYNC` gives up after 2 s and blocks only the calling thread.
+* `XUMA_REMAP_SYNC` gives up after 2 s and blocks only the calling thread.
 
 ### 3.2 Reading
 
@@ -408,7 +408,7 @@ ordering fault in DirectStorage: live data differs between runs by itself.
 | Symptom | Mechanisms that could produce it | For | Against / refuted | Decides it |
 |---|---|---|---|---|
 | Other-kind structured data where a byte-code header is expected (vk138, vk140) | (a) GPU write recorded against one mapping, run against another (2.3); (b) GPU or CPU write by the title through the linear view after the title recycled the pages, the title relying on console pacing (2.7); (c) in-place image writing physical pages (2.2); (d) older overlapping DirectStorage request landing last (2.4); (e) shape Q | GPU-like data; 4 KiB start; ~1 run in 2 | (c) vk101: no in-place image was unordered; (d) only if the "other" data is file data, which its run-to-run change argues against | E1, E2 |
-| `-1` in pooled LOD lists, past the logged request's range (vk136, vk139) | Older bytes or never-fixed bytes: (d); a status seen before the bytes (entry reuse); a page list aimed at the same physical page (not in the ledger); title-level reuse (b) | Address is past the request's range | Short streams 0 (counter exists only with `BOXON_DS_KEEP`, address requests only) | E1, E3 |
+| `-1` in pooled LOD lists, past the logged request's range (vk136, vk139) | Older bytes or never-fixed bytes: (d); a status seen before the bytes (entry reuse); a page list aimed at the same physical page (not in the ledger); title-level reuse (b) | Address is past the request's range | Short streams 0 (counter exists only with `XUMA_DS_KEEP`, address requests only) | E1, E3 |
 | Raw resource-relative words (vk137b) | Bytes arrived after the fix-up pass: (d), entry reuse; fix-ups written through a destination of a deferred `CopyPageMappings` not yet applied, landing in the old page | 103 of 256 blocks did change: a fix-up ran on that page | Pending copies at DS writes 0 (destinations only) | E1, E3 |
 | Zero span crossing 64 KiB, ending on 4 KiB (vk103) | Decommit memset racing a recommit (`xmem.rs:3314`); a GPU copy whose **source** was unbound when it ran (zeros copied, mappings 4 KiB-granular); a failed kernel read chunk | Granularity matches | Partial decommits 0 in the runs checked then; reads failed 0 | E2, decommit log |
 | 16-byte records aligned on 256 over a CPU-heap hash table (vk57) | GPU write through an alias (a/b); RT instance table has that geometry (`hwrt.rs:254-256`, `581-588`) but lives in our buffers | Shape | Census of the CPU space found no writer (blind to aliases) | E2 |

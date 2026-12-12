@@ -33,7 +33,7 @@ as stated by the project (contract text and owner only).
 `runtime/` of this worktree. The memory chain lives mainly in:
 * `runtime/greenfield/umem/` (title memory: pools, chunks, views, sparse binds, ledger, derived
   registry, in-flight tracking, budget, homes);
-* `runtime/crates/boxon-hle/src/modules/vk_hle/` (the title's memory calls: xmem, umem glue,
+* `runtime/crates/xuma-hle/src/modules/vk_hle/` (the title's memory calls: xmem, umem glue,
   DirectStorage);
 * `runtime/crates/xuma-gpu-vk/` (the title's GPU command stream, queues, Present, descriptors,
   page-mapping copies);

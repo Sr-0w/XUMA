@@ -243,8 +243,8 @@ pub(super) fn only_raises_flags(p: &Program, st: &Structured, blocks: &[usize]) 
             }
         }
     }
-    // `BOXON_WAVE_WHY=1`: why a program keeps 64-lane waves (here: the flag region's verdict)
-    if crate::env_var_os("BOXON_WAVE_WHY").is_some() {
+    // `XUMA_WAVE_WHY=1`: why a program keeps 64-lane waves (here: the flag region's verdict)
+    if crate::env_var_os("XUMA_WAVE_WHY").is_some() {
         eprintln!("WAVE64-LDS-FLAGS blocks={blocks:?} flag={flags:?} stored={stored:?} leaks={leaks:?}");
     }
     leaks.is_empty()

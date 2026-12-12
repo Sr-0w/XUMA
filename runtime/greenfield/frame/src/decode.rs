@@ -131,7 +131,7 @@ pub enum Call<'a> {
     PipelineBuilder { pipeline: u64, builder: bool },
     /// A view of placed memory a record names: the record's two words after its tag.
     ViewPlaced { w0: u32, w1: u32 },
-    /// Pass E (`BOXON_HW_RT=1`): the title's structure builds as xuma-gpu-vk `hwrt.rs` records
+    /// Pass E (`XUMA_HW_RT=1`): the title's structure builds as xuma-gpu-vk `hwrt.rs` records
     /// them, the record's bytes ([`crate::hwrt::parse_builds`]).
     HwRtBuild(&'a [u8]),
     /// Pass E: a structure copy (compaction, clone): console dest and source, the D3D12 mode.

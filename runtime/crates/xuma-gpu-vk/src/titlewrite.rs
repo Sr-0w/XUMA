@@ -13,11 +13,11 @@
 //! reference count, the link of a free list.
 //!
 //! - [`import`]: the title's `memcpy`, `memmove` and `memset` are ours
-//!   (`BOXON_COPY_BESIDE=1`; off unless asked for). They look at the bits
+//!   (`XUMA_COPY_BESIDE=1`; off unless asked for). They look at the bits
 //!   of the blocks they write and go to the runtime's own, but for the parts
 //!   that lie in guarded blocks.
 //! - [`store`]: a store that faults is done here, and the thread goes on
-//!   behind it (`BOXON_STORE_BESIDE=1`; off unless asked for). Nothing of
+//!   behind it (`XUMA_STORE_BESIDE=1`; off unless asked for). Nothing of
 //!   the title's code is known ahead: the instruction is read where it
 //!   faulted, and one that is not understood opens the block as before. So
 //!   does a block's fifth store since it was taken, and one at a place in the
@@ -40,7 +40,7 @@ fn add(what: usize) {
     DONE[what].fetch_add(1, Relaxed);
 }
 
-/// A switch that is off unless its variable is `1` (or `BOXON_AB` names it:
+/// A switch that is off unless its variable is `1` (or `XUMA_AB_SWITCHES` names it:
 /// on and off while the title runs).
 macro_rules! asked_for {
     ($name:literal) => {{
@@ -50,7 +50,7 @@ macro_rules! asked_for {
             if let Some(bit) = crate::ab::bit($name) {
                 return Err(bit);
             }
-            Ok(boxon_core::env::var_os($name).is_some_and(|v| v == "1"))
+            Ok(xuma_core::env::var_os($name).is_some_and(|v| v == "1"))
         });
         match *asked {
             Ok(on) => on,
@@ -67,7 +67,7 @@ fn copies_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("BOXON_COPY_BESIDE")
+    asked_for!("XUMA_COPY_BESIDE")
 }
 
 fn stores_on() -> bool {
@@ -75,7 +75,7 @@ fn stores_on() -> bool {
     if ON_IN_TEST.get() {
         return true;
     }
-    asked_for!("BOXON_STORE_BESIDE")
+    asked_for!("XUMA_STORE_BESIDE")
 }
 
 #[cfg(test)]
@@ -100,7 +100,7 @@ pub fn import(name: &str, address: usize) -> usize {
         _ => return address,
     };
     #[cfg(feature = "diagnostics")]
-    let on = crate::ab::bit("BOXON_COPY_BESIDE").is_some() || copies_on();
+    let on = crate::ab::bit("XUMA_COPY_BESIDE").is_some() || copies_on();
     #[cfg(not(feature = "diagnostics"))]
     let on = copies_on();
     if !on {
@@ -174,7 +174,7 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
 
 /// Bytes of the title's that we put into its memory for it (a descriptor it
 /// has copied): as a copy of its own, but what is there already is never
-/// written (`BOXON_SAME_RECORDS=0`: always).
+/// written (`XUMA_SAME_RECORDS=0`: always).
 ///
 /// # Safety
 /// `[from, from + n)` and `[to, to + n)` are the title's.
@@ -182,7 +182,7 @@ pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
     // SAFETY: by the caller.
     unsafe {
         let there = || std::slice::from_raw_parts(to.cast_const(), n) == std::slice::from_raw_parts(from, n);
-        if crate::toggled!("BOXON_SAME_RECORDS") && there() {
+        if crate::toggled!("XUMA_SAME_RECORDS") && there() {
             add(8);
             return;
         }
@@ -259,9 +259,9 @@ fn sparse(counts: u64) -> bool {
 static LEARNED: [(AtomicUsize, AtomicU64); 1 << 9] = [const { (AtomicUsize::new(0), AtomicU64::new(0)) }; 1 << 9];
 
 /// A store at `rip` would leave the memory as it is, or not. With
-/// `BOXON_WRITE_SITES=<file>`, a place that can be made to look first
+/// `XUMA_WRITE_SITES=<file>`, a place that can be made to look first
 /// (`can_look`) and mostly left it is written into that file, for the next
-/// start (`boxon_loader::write_sites`).
+/// start (`xuma_loader::write_sites`).
 fn learn(rip: usize, same: bool, can_look: bool) {
     let slot = &LEARNED[(rip as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 55 & 511];
     let there = slot.0.compare_exchange(0, rip, Relaxed, Relaxed).unwrap_or_else(|there| there);
@@ -273,7 +273,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
     if !same || !can_look || stayed != 256 || changed * 4 > stayed {
         return;
     }
-    let Some(file) = boxon_core::env::var_os("BOXON_WRITE_SITES") else {
+    let Some(file) = xuma_core::env::var_os("XUMA_WRITE_SITES") else {
         return;
     };
     // (Not here, under a fault of the title's.)

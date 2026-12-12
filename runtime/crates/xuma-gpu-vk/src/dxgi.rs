@@ -146,7 +146,7 @@ extern "system" fn adapter_description(_: This, out: *mut AdapterDescription) ->
         return E_INVALIDARG;
     }
     let mut name = [0; 128];
-    for (slot, unit) in name.iter_mut().zip("Boxon Console GPU".encode_utf16()) {
+    for (slot, unit) in name.iter_mut().zip("XUMA Console GPU".encode_utf16()) {
         *slot = unit;
     }
     // shortcut: memory sizes are the title's split (GPU-optimal, standard),
@@ -230,7 +230,7 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: `BOXON_DISPLAY_MODE=WxH`
+/// The size of the display the console reports: `XUMA_DISPLAY_MODE=WxH`
 /// if set (as a console reports the television it is plugged into: a
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
@@ -238,7 +238,7 @@ const _: () = assert!(size_of::<Mode>() == 32);
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = boxon_core::env::var("BOXON_DISPLAY_MODE").and_then(|v| {
+        let asked = xuma_core::env::var("XUMA_DISPLAY_MODE").and_then(|v| {
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
@@ -337,7 +337,7 @@ mod tests {
         // SAFETY: written above.
         let desc = unsafe { description.assume_init() };
         assert_eq!(desc.vendor, AMD);
-        let expected: Vec<u16> = "Boxon Console GPU".encode_utf16().collect();
+        let expected: Vec<u16> = "XUMA Console GPU".encode_utf16().collect();
         assert_eq!(&desc.name[..expected.len()], expected.as_slice());
         assert_eq!(desc.name[expected.len()], 0);
 

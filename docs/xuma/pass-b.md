@@ -39,7 +39,7 @@ Map of today's path (Explore agent, file:line in the session; summary):
   Execute + 8 ms descriptor-bytes helper).
 * GPU "sync" class is barriers + exact copies of unaligned buffer views, not descriptor copies.
 
-Target (`BOXON_DIRECT_DESC=1`, translation switch in the shader-cache key, off until validated):
+Target (`XUMA_DIRECT_DESC=1`, translation switch in the shader-cache key, off until validated):
 1. **The shader reads the record at the slot's title address**, as the console reads its V#
    with `s_load` at that address: heap title base (new host word) + the byte offset `heap_index`
    already computes; one 8-byte scalar load (`Lower::memory`, title space) when uniform.
@@ -59,12 +59,12 @@ Target (`BOXON_DIRECT_DESC=1`, translation switch in the shader-cache key, off u
 4. vkback: `live/slots.rs` slot pipeline, `slotwrite.rs`, `descjob.rs` per-slot jobs, `exact.rs`
    unaligned copies go away for direct shaders; view-table writer added.
 
-Order: census first (which kinds the 72k/frame are, `BOXON_DESC_CENSUS=1`, run vk93), then
+Order: census first (which kinds the 72k/frame are, `XUMA_DESC_CENSUS=1`, run vk93), then
 CONSTANT + PLACED buffers (shader-only, no host change), then TABLE indexing, then retiring the
 slot pipeline. Each step translates all store containers offline (`translate-dir`, failures = 0)
 before a game run.
 
-## Step 1 implemented (2026-12-05, `BOXON_DIRECT_DESC=1`, off by default, in the shader cache key)
+## Step 1 implemented (2026-12-05, `XUMA_DIRECT_DESC=1`, off by default, in the shader cache key)
 * Census (vk94, gameplay, mirrored records per frame): nulled 17-22k, CONSTANT 12-15k, PLACED
   16-35k, TABLE 15-17k.
 * Translator: `heap_index` (the one place every view-heap access gets its index: handles, raw twins,
@@ -89,7 +89,7 @@ before a game run.
   and the G page marks in the tree. Full-store direct translation: 25,694 translated, the same 195
   geometry containers refused as without it.
 
-## Step 2 implemented (vkback only, `BOXON_DIRECT_SKIP=1` with `BOXON_DIRECT_DESC=1`, off)
+## Step 2 implemented (vkback only, `XUMA_DIRECT_SKIP=1` with `XUMA_DIRECT_DESC=1`, off)
 * A title view-heap slot read whose record names a view-table entry the shaders reach directly
   (`direct_entry`: tag, kind 0, `i < VIEW_ENTRIES`; the same test as vkshader's `heap_index`) is no
   longer resolved or written, in the serial slot path (`live/slots.rs`) and in the parallel lists'
@@ -99,10 +99,10 @@ before a game run.
 * No translation change: A/B against step 1 on the same pipeline cache.
 * Left for step 3: the PE side still compares heap pages and sends those slots (9.6 ms/frame of
   its sync); PLACED views (largest share) still per slot (by address with a GPU shape table).
-* Step 3 (part, PE): with `BOXON_DIRECT_SKIP=1` the heap sync no longer sends slots whose record
+* Step 3 (part, PE): with `XUMA_DIRECT_SKIP=1` the heap sync no longer sends slots whose record
   names a directly read view-table entry (`descriptor/sync.rs`); in-list reads are still sent (they
   drive the hooks). The page comparison itself goes only when every kind is read directly.
-* Placed views (largest share): with `BOXON_DIRECT_DESC=1` a placed view is a view-table entry,
+* Placed views (largest share): with `XUMA_DIRECT_DESC=1` a placed view is a view-table entry,
   keyed by address and shape without filler words, so the direct path covers placed buffers and
   textures alike (no shape table needed). Entries are never forgotten: a view names an address and
   stays valid across remaps (texture refills are pass C's); a full virtual range keeps the inline
@@ -127,7 +127,7 @@ loss of vk110-vk127. Paths below are relative to `runtime/`.
   behind it move afterwards, so a write of the title after it has learnt of the completion is
   never counted), the same slots are read again from title memory, a 4 KiB page at a time, on
   the watcher's thread (never the renderer).
-* **Direct mode** (`BOXON_DIRECT_DESC=1`): always on; three rule-32 kinds (an abort under
+* **Direct mode** (`XUMA_DIRECT_DESC=1`): always on; three rule-32 kinds (an abort under
   `VKB_STRICT=1`): a record rewritten before its submission completed; one slot read with two
   records by calls of one submission; a call that reads a record naming a view-table entry at an
   older generation (the slot path shows nothing there, a direct shader does not see generations
@@ -207,7 +207,7 @@ Not done (the remaining work of the audit's C1 "Solution", in dependency order):
    raw twins, the record count `descriptor_data` rebuilds, unordered stores and counters), each
    with the view's bound (the console's range rule, C7). This is the largest share of the 71 k
    records a frame (16-35 k) and the reason exact copies exist.
-3. **PLACED textures as entries with a release rule.** `BOXON_DIRECT_PLACED=1` makes every
+3. **PLACED textures as entries with a release rule.** `XUMA_DIRECT_PLACED=1` makes every
    placed view an entry that is never freed (vk109: the range filled in three minutes, mostly
    frame-ring buffers). With 2 done only textures remain; they need a rule for the end of an
    entry (the title copies records as bytes, so nothing says when the last one is gone).
@@ -221,13 +221,13 @@ Not done (the remaining work of the audit's C1 "Solution", in dependency order):
    samples it; write-backs by the image's GPU writes, not by reads; exact homes go with 2; and
    "in use" for the budget cannot come from slots any more: it needs either the entries'
    lifetime (resources) plus a use mark for placed textures written by the shaders (one bit per
-   entry, as `BOXON_PAGE_USAGE` does per page), or the draws' reflection. Not designed further
+   entry, as `XUMA_PAGE_USAGE` does per page), or the draws' reflection. Not designed further
    here: it decides what the budget evicts and needs the lead's choice.
 5. **Deletions**, once 1-4 are validated by runs: `sync_heaps`' page comparison and the heap
    page guards (xuma-gpu-vk `descriptor/sync.rs`, `watch.rs`), SLOTS events for shader reads
    (`record.rs`), the slot cache and `slot_reads` at the Execute (`live/slots.rs`,
    `slotcache.rs`), per-slot `descjob` work, `exact.rs`, `slotstore` shrunk to the entry tables;
-   `PARALLEL_SLOTS_MIN`, `BOXON_DIRECT_SKIP`, the dedupe. Then direct is the only path.
+   `PARALLEL_SLOTS_MIN`, `XUMA_DIRECT_SKIP`, the dedupe. Then direct is the only path.
 
 Why 1-4 are not in this branch: each is a translator or residency design whose result only a
 picture and a STRICT run can validate, and 2 alone touches every buffer access form of a
@@ -239,12 +239,12 @@ picture and a STRICT run can validate, and 2 alone touches every buffer access f
   buffers of vk109), before a rule is chosen. Fable's proposal (released with its image, the
   generation in the record, C9.4's third kind as the guard) stands as the candidate.
 * Item 4 ("in use" for the budget without per-slot events): **a use bit per entry written by the
-  shaders** (as `BOXON_PAGE_USAGE` does per page), with the entries' lifetime for resources: the
+  shaders** (as `XUMA_PAGE_USAGE` does per page), with the entries' lifetime for resources: the
   use measured on the GPU, not the draws' reflection.
 
 ### Second branch (2026-12-08, `xuma/pass-b2`, not run in the game)
-Paths relative to `runtime/`. Everything below is behind `BOXON_DIRECT_DESC=1` (the translation)
-and `BOXON_DIRECT_SKIP=1` (the host and PE leaving the slot work out), both off by default.
+Paths relative to `runtime/`. Everything below is behind `XUMA_DIRECT_DESC=1` (the translation)
+and `XUMA_DIRECT_SKIP=1` (the host and PE leaving the slot work out), both off by default.
 
 **What a direct shader reads, by record kind.**
 
@@ -320,7 +320,7 @@ views.rs` (`shape_limit`, `SHAPE_BY_ADDRESS`), `sync.rs` (`read_directly`), `sen
 With 1-3 the candidate rule can be judged: a placed texture is a view-table entry keyed by
 (address, shape); the entry is released when its copy is let go for a source that is gone or
 superseded at its address; the generation in the record and C9.4's third kind guard a stale
-record. The code path exists (`BOXON_DIRECT_PLACED=1`, `descriptor/views.rs`), without a release.
+record. The code path exists (`XUMA_DIRECT_PLACED=1`, `descriptor/views.rs`), without a release.
 
 **Deletions, not done, and why.** With items 1, 2 and 4 the slot pipeline has no work left for
 the kinds above, but it still carries placed textures and typed placed buffers, and it is the
@@ -336,13 +336,13 @@ picture of. The order that closes B without a period with no validated path:
    `copied.rs`, SLOTS events (`record.rs`) but the store-reflection reads, `live/slots.rs`,
    `slotcache.rs`, `slotwrite.rs` but the entry writer, per-slot `descjob`, the raw twins
    (`RAW_TWIN`, `raw_views`), `exact.rs`, `slotstore` shrunk to the entry tables,
-   `PARALLEL_SLOTS_MIN`, the dedupe, `BOXON_DIRECT_*` and `BOXON_VIEW_INLINE`.
+   `PARALLEL_SLOTS_MIN`, the dedupe, `XUMA_DIRECT_*` and `XUMA_VIEW_INLINE`.
 
 ### Acceptance (performance-architecture-audit.md), state after the second branch
 | Criterion | State | Evidence |
 |---|---|---|
 | C1: 0 slot reads for directly read kinds | **met by construction for entries, constants, raw and structured buffers; not met for placed textures and typed placed buffers (item 3); not measured** | host: `live/slots.rs` skip (`DIRECT_SKIPPED`, `DIRECT_BY_ADDRESS`); PE: `sent::host_view`, `read_is_sent` (`READS_NOT_SENT`); the run's lines give the counts |
-| C1: "slot reads at the Execute" under 5 ms p50, under 15 ms at scene changes | **not measured; cannot be met before item 3** if placed textures are a large share of the 16-35 k placed records a frame (the census does not split them: `BOXON_DESC_CENSUS=1` in run 3 does, with this branch's "placed" count against "left out as buffer views read by address") | none yet |
+| C1: "slot reads at the Execute" under 5 ms p50, under 15 ms at scene changes | **not measured; cannot be met before item 3** if placed textures are a large share of the 16-35 k placed records a frame (the census does not split them: `XUMA_DESC_CENSUS=1` in run 3 does, with this branch's "placed" count against "left out as buffer views read by address") | none yet |
 | C1: no new rule-32 class | **not measured**; new classes exist by design and must stay at 0: the three C9.4 kinds, "a shape of placed views past the shape rows", "a texture copy the budget evicted as idle was sampled", an atomic at a byte off 4 (counted past the window) | unit and GPU tests only |
 | C1: picture equal | **not measured** | GPU tests of each access form on the Vulkan test host; no game frame |
 | C3: Present under 2 ms p50 with VRAM at the limit; evictions and overruns unchanged | **built (first branch), not measured** | `c3_the_reserve_searches_only_when_a_copy_may_have_become_evictable`; the direct contract test: 5 searches, 277 presents left out |
@@ -358,14 +358,14 @@ items 1, 2 and 4, and must show in addition:
   shaders carry more by-address code: see Acceptance). If the GPU side is slower by more than
   the run-to-run noise, stop there: the record and table reads must be shared between a
   descriptor's accesses (and `XUMA_LOWER`'s NO_DIAG taken) before the pass is judged.
-* Run 2 (`BOXON_DIRECT_DESC=1 VKB_BREADCRUMB=1 XUMA_C9_EVIDENCE=1 BOXON_DESC_CENSUS=1`): the
+* Run 2 (`XUMA_DIRECT_DESC=1 VKB_BREADCRUMB=1 XUMA_C9_EVIDENCE=1 XUMA_DESC_CENSUS=1`): the
   picture equal with buffers and constants read by address (geometry, skinning, lights and
   culling read buffers: a wrong bound or address shows at once); "addresses past the title
   window" not higher than without direct mode, and its per-shader table empty of new programs
   (an atomic at a byte off 4 and an address past 40 bits are counted there); the "pass B use
   marks" line: "marked" and "of them view-table entries" above 0; no "a shape of placed views
   past the shape rows".
-* Run 3 (`+ BOXON_DIRECT_SKIP=1`, still with `XUMA_C9_EVIDENCE=1` so that every read is sent
+* Run 3 (`+ XUMA_DIRECT_SKIP=1`, still with `XUMA_C9_EVIDENCE=1` so that every read is sent
   and checked): "slot reads left out" and "left out as buffer views read by address" grow;
   "slots whose earlier view was let go" small; the PE's sync line "whose record was new and was
   mirrored" lower by the entries, constants and placed buffers; "slot reads at the Execute"
@@ -377,7 +377,7 @@ items 1, 2 and 4, and must show in addition:
   sent" grows; `run_list`'s "slot reads in lists" falls; picture and rule-32 inventory as run 3.
 * Run 4 (`VKB_STRICT=1` on run 3's switches): only when 2 and 3 show no new rule-32 class.
 
-### Runs to make (in order; each on the reference save, `BOXON_HW_RT=1`)
+### Runs to make (in order; each on the reference save, `XUMA_HW_RT=1`)
 1. **Evidence, slot path, no bake** (commits without the translator change): `XUMA_C9_EVIDENCE=1`,
    non-STRICT. Read the "C9.4 records read by calls (slot path: evidence)" line: "changed since
    the call" and "read with two records in one submission" over "compared". 0 or a handful of
@@ -385,11 +385,11 @@ items 1, 2 and 4, and must show in addition:
    before the Execute) before any bake. Also the memory line's "reserve searches at presents N,
    left out with nothing changed M" and the profile's `present: pipelines` against vk230
    (audit C3 acceptance: Present under 2 ms p50 at the limit; evictions and overruns unchanged).
-2. **Direct, step 1** (bake): `BOXON_DIRECT_DESC=1 VKB_BREADCRUMB=1`, non-STRICT. Picture equal
+2. **Direct, step 1** (bake): `XUMA_DIRECT_DESC=1 VKB_BREADCRUMB=1`, non-STRICT. Picture equal
    (console | A | B), "descriptors written at view-table entry indices" > 0, the three C9.4
    kinds in the rule-32 inventory, and either no loss past present ~2,000 after world entry or
    the loss report (open programs, serials).
-3. **Direct, step 2** (same bake): add `BOXON_DIRECT_SKIP=1`. "slot reads left out" grows,
+3. **Direct, step 2** (same bake): add `XUMA_DIRECT_SKIP=1`. "slot reads left out" grows,
    "slots whose earlier view was let go for an entry" is small and stops growing, picture
    equal, "slot reads at the Execute" lower by the TABLE share (15-17 k of 71 k a frame).
 4. **STRICT** of 3 (`VKB_STRICT=1`) only when 2 and 3 show no new rule-32 class.

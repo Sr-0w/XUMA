@@ -155,7 +155,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `BOXON_SHADER_LOOP_LIMIT` (decimal or
+/// With the `diagnostics` feature, `XUMA_SHADER_LOOP_LIMIT` (decimal or
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
@@ -165,7 +165,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(crate::env_var("BOXON_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(crate::env_var("XUMA_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -173,11 +173,11 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
-/// lane's (`lower.rs` `first_lane`); on unless `BOXON_HELPER_OWN=0`. Part of the translation:
+/// lane's (`lower.rs` `first_lane`); on unless `XUMA_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_HELPER_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::env_var_os("XUMA_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -277,7 +277,7 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// reaches is undefined on the host, and NVIDIA's wait is for every
 /// thread: the group stands until Windows resets the card. (The console's
 /// barrier is the wave's, whatever lanes are live, and a wave that ended
-/// is not waited for.) `BOXON_GROUP_SYNC`:
+/// is not waited for.) `XUMA_GROUP_SYNC`:
 /// - unset or `2`: every barrier waits, as before.
 /// - `1`: the title's `s_barrier` waits only in a block every lane runs,
 ///   in a program no lane can be cut out of at the iteration limit.
@@ -291,7 +291,7 @@ pub fn early_depth_counts() -> [u64; 3] {
 /// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match crate::env_var("BOXON_GROUP_SYNC").ok().as_deref().map(str::trim) {
+    *MODE.get_or_init(|| match crate::env_var("XUMA_GROUP_SYNC").ok().as_deref().map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
         _ => 2,
@@ -303,9 +303,9 @@ thread_local! {
     /// A test's choice for [`hw_rt`], for its thread only.
     pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
-/// Whether a ray's node test misses every node: `BOXON_BVH_MISS=1` with the
+/// Whether a ray's node test misses every node: `XUMA_BVH_MISS=1` with the
 /// title's structure builder off, and always with hardware ray tracing
-/// ([`hw_rt`], `BOXON_HW_RT=1`), whose loops left unlifted would otherwise
+/// ([`hw_rt`], `XUMA_HW_RT=1`), whose loops left unlifted would otherwise
 /// walk console structures that are never written. Part of the translation
 /// (its switches are in the shader cache's key).
 pub fn bvh_miss() -> bool {
@@ -313,7 +313,7 @@ pub fn bvh_miss() -> bool {
 }
 
 
-/// `BOXON_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// `XUMA_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The console's traversal loops of the title's ray-tracing compute programs
 /// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
 /// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
@@ -321,7 +321,7 @@ pub fn bvh_miss() -> bool {
 /// (`intersect.rs`). The host builds the acceleration structures from the
 /// title's `XboxBvhBuilder` calls (`victory-gpu` `hwrt.rs`) and reads this
 /// same variable (`victory_gpu::hwrt::requested`). Not with
-/// `BOXON_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
+/// `XUMA_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
 /// the translation: the shader cache keys on it. (Ported from
 /// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
 /// 85b0b11b, ecc49d5b and 72f8316a.)
@@ -331,7 +331,7 @@ pub fn hw_rt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::env_var_os("BOXON_HW_RT").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| !crate::env_var_os("XUMA_HW_RT").is_some_and(|v| v == "0"))
 }
 
 #[cfg(test)]
@@ -340,14 +340,14 @@ thread_local! {
     pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `BOXON_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the
+/// `XUMA_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the
 /// loops are lifted as before): with [`hw_rt`], no traversal loop is lifted
 /// to `RayQuery`, so every ray takes the software walk's forced miss
 /// ([`bvh_miss`]), while the host keeps everything else of the hardware path
 /// (the HLE builder, bottom/top level builds and refits, the instances'
 /// remap, the index/vertex copies). It tells a device removal in the
 /// structure building from one in the lifted traversal. The loops are still
-/// found and counted (`lifted 0 of N`, reason `BOXON_HW_RT_LIFT=0`). Part of
+/// found and counted (`lifted 0 of N`, reason `XUMA_HW_RT_LIFT=0`). Part of
 /// the translation: the shader cache keys on it when set to 0.
 pub fn hw_rt_lift() -> bool {
     #[cfg(test)]
@@ -355,7 +355,7 @@ pub fn hw_rt_lift() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !crate::env_var_os("BOXON_HW_RT_LIFT").is_some_and(|v| v == "0"))
+    *ON.get_or_init(|| !crate::env_var_os("XUMA_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
@@ -393,27 +393,27 @@ impl RayQueries {
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
-/// two fences (`BOXON_BVH_FENCES=0`: they do not). Part of the
+/// two fences (`XUMA_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_BVH_FENCES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::env_var_os("XUMA_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
-/// (`BOXON_BVH_BOUNDS=0`: neither). Part of the translation: the shader
+/// (`XUMA_BVH_BOUNDS=0`: neither). Part of the translation: the shader
 /// cache keys on it.
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_BVH_BOUNDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::env_var_os("XUMA_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
-/// `BOXON_SHADER_OPT`:
+/// `XUMA_SHADER_OPT`:
 /// - unset: every pass but the last one below (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
@@ -428,14 +428,14 @@ pub fn builder_bounds() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("BOXON_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| parse_shader_opt(crate::env_var("XUMA_SHADER_OPT").ok().as_deref()))
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
-/// `BOXON_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
+/// `XUMA_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
 /// of them when it is unset, `0` none. Nothing on other hosts.
 ///
 /// Measured on an RX 7900 XTX (a full frame replayed turn by turn with
@@ -448,7 +448,7 @@ pub fn shader_opt() -> u32 {
 pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
-        let value = crate::env_var("BOXON_RDNA_FLOAT").ok();
+        let value = crate::env_var("XUMA_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
     })
 }
@@ -620,7 +620,7 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
-/// `BOXON_*` switch it reads, the host facts the device hands it (widest
+/// `XUMA_*` switch it reads, the host facts the device hands it (widest
 /// wave, view heap limit, how title memory is read by address, the early
 /// depth test) and the settings above. The shader cache keys on
 /// this instead of on the whole executable, so a rebuild that leaves the
@@ -630,10 +630,10 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 /// (`a_hosts_setting_moves_the_fingerprint` lists them).
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(env!("BOXON_SHADER_SOURCE_HASH").as_bytes());
+    out.extend_from_slice(env!("XUMA_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("BOXON_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in env!("XUMA_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = crate::env_var_os(name) {
@@ -649,7 +649,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(u8::from(early_depth()));
-    // The material tracker's level 3 (`XUMA_MATTRACK_SPV`): not a `BOXON_*` switch, so not in the
+    // The material tracker's level 3 (`XUMA_MATTRACK_SPV`): not a `XUMA_*` switch, so not in the
     // build's list.
     out.push(shader::mattrack_spv());
     // (XUMA_RT_PARITY: only when set, so an unset switch keeps today's key)
@@ -670,7 +670,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
-/// `BOXON_SHADER_OPT`'s value; every pass when it is unset or
+/// `XUMA_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -682,7 +682,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
-/// `BOXON_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+/// `XUMA_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
@@ -867,9 +867,9 @@ thread_local! {
 }
 
 /// Runs `f` (a translation) with the wave-wide form of a wave64 compute
-/// program on a host of 32-lane waves allowed, as `BOXON_WAVE_WIDE=1`
+/// program on a host of 32-lane waves allowed, as `XUMA_WAVE_WIDE=1`
 /// allows it for all, for one program chosen by its hash
-/// (`xuma-gpu-vk`'s `BOXON_WAVE_WIDE_ONLY`). The form is still tried only
+/// (`xuma-gpu-vk`'s `XUMA_WAVE_WIDE_ONLY`). The form is still tried only
 /// after the exact ones. (After upstream PR #823: volumetrics, particle visibility,
 /// and reflection tiling passes come out of it with 32-lane waves.)
 pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -912,7 +912,7 @@ fn emit_inner(
     // takes them ([`widen`] seeded with them). Where they cannot be, the per-lane form below
     // stays, which gives the lanes that skipped the region their old value: said on stderr
     // (rule 32), not hidden. Its
-    // `BOXON_SCALAR_SPLITS` off-switch and `BOXON_WAVE_WIDE=1` gate are left out (rule 2:
+    // `XUMA_SCALAR_SPLITS` off-switch and `XUMA_WAVE_WIDE=1` gate are left out (rule 2:
     // `widen` itself refuses where a console wave runs as two host waves in a bigger group).
     // Where they cannot be, the translation says so in [`HostShader::kept_per_lane`], which the
     // renderer counts when it makes the pipeline (rule 32: loud at run time, not only here).
@@ -927,7 +927,7 @@ fn emit_inner(
     {
         let seed: Vec<usize> = (0..st.wave_any.len()).filter(|&b| st.wave_any[b].is_some()).collect();
         if !seed.is_empty() {
-            match widen(c, native, p, &seed, crate::env_var_os("BOXON_WAVE_WHY").is_some()) {
+            match widen(c, native, p, &seed, crate::env_var_os("XUMA_WAVE_WHY").is_some()) {
                 Ok((shader, wave)) if wave != Some(64) || !native.wave64 => {
                     WAVE_TAKEN.set(Some(Ok(seed.len() as u32)));
                     return Ok(shader);
@@ -941,7 +941,7 @@ fn emit_inner(
     if native.stage == HwStage::Cs {
         let splits = lower::scalar_splits(p, st).unwrap_or_default();
         if !splits.is_empty() {
-            let why = crate::env_var_os("BOXON_WAVE_WHY").is_some();
+            let why = crate::env_var_os("XUMA_WAVE_WHY").is_some();
             let halves = native.wave64 && lower::host_max_wave() == 32;
             let try_widen = |p: &ir::Program, st: &structure::Structured| -> Result<Option<HostShader>, Result<(HostShader, Option<u32>), ShaderError>> {
                 let splits = lower::scalar_splits(p, st).unwrap_or_default();
@@ -1017,7 +1017,7 @@ fn emit_forms(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = crate::env_var_os("BOXON_WAVE_WHY").is_some();
+        let why = crate::env_var_os("XUMA_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
@@ -1029,13 +1029,13 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = crate::env_var_os("BOXON_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = crate::env_var_os("XUMA_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
-        // `BOXON_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = crate::env_var_os("BOXON_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // `XUMA_WAVE_LOCAL=idiom` refuses those instead.
+        let strict = crate::env_var_os("XUMA_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1068,12 +1068,12 @@ fn emit_forms(
                 }
             }
         }
-        // Off unless asked for (`BOXON_WAVE_WIDE=1`), for a console wave run as two host
+        // Off unless asked for (`XUMA_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = crate::env_var_os("BOXON_WAVE_WIDE").is_some_and(|v| v == "1") || WAVE_WIDE_HERE.get();
+        let wide_on = crate::env_var_os("XUMA_WAVE_WIDE").is_some_and(|v| v == "1") || WAVE_WIDE_HERE.get();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1082,8 +1082,8 @@ fn emit_forms(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`BOXON_WAVE_DEEP_SKIPS=0` and `BOXON_WAVE_WIDE=0` turn the two off.)
-                let deep_on = crate::env_var_os("BOXON_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                // (`XUMA_WAVE_DEEP_SKIPS=0` and `XUMA_WAVE_WIDE=0` turn the two off.)
+                let deep_on = crate::env_var_os("XUMA_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -1163,9 +1163,9 @@ fn emit_forms(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && crate::env_var_os("BOXON_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && crate::env_var_os("XUMA_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, &[], crate::env_var_os("BOXON_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], crate::env_var_os("XUMA_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1377,7 +1377,7 @@ fn emit_program(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = crate::env_var_os("BOXON_WAVE_WHY").is_some();
+    let why = crate::env_var_os("XUMA_WAVE_WHY").is_some();
     match again {
         Ok((shader, Some(w))) if w <= *wave => {
             if why {
@@ -1690,14 +1690,14 @@ mod tests {
     /// is installed.
     #[cfg(windows)]
     fn dump_dxil(container: &[u8]) -> Option<String> {
-        let dxc = match crate::env_var_os("BOXON_PC_DXC") {
+        let dxc = match crate::env_var_os("XUMA_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
         };
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("boxon-interp-{}.dxil", std::process::id()));
+        let file = std::env::temp_dir().join(format!("xuma-interp-{}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -2545,8 +2545,8 @@ mod tests {
                 stores: crate::emit::stores::UNKNOWN,
             })
         };
-        let ps = file("BOXON_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
-        let vs = file("BOXON_REF_VS", crate::HwStage::Vs)
+        let ps = file("XUMA_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
+        let vs = file("XUMA_REF_VS", crate::HwStage::Vs)
             .unwrap_or_else(|| super::host::stub_vs(&ps).unwrap());
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),

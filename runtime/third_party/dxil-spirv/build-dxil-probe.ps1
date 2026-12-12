@@ -2,7 +2,7 @@
 #   pwsh build-dxil-probe.ps1 -Source <dxil-spirv checkout> [-Out <folder>]
 # The tool carries the hashes of its sources and of the library it is built with: the runtime checks
 # them at every start (greenfield/translate contract.rs, which hashes the same files the same way).
-param([Parameter(Mandatory)][string]$Source, [string]$Out = "$env:USERPROFILE\.local\share\boxon\vkback")
+param([Parameter(Mandatory)][string]$Source, [string]$Out = "$env:USERPROFILE\.local\share\xuma\vkback")
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $probe = (Resolve-Path "$here\..\..\greenfield\vkback\tools\probe.cpp").Path

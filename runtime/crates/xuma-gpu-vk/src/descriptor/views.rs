@@ -25,7 +25,7 @@ use super::*;
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// buffers, however often it moves them).
-/// `BOXON_VIEW_INLINE=0`: every view is an entry, as before.
+/// `XUMA_VIEW_INLINE=0`: every view is an entry, as before.
 pub(super) struct Views {
     /// Each entry's view and generation.
     pub(super) list: Vec<(View, u32)>,
@@ -116,16 +116,16 @@ pub(super) fn shape_by_address((unordered, resource, rest): &Shape) -> bool {
 pub(super) type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// Whether constant buffer views and views of placed memory are named whole
-/// in their records ([`Views`]). On by default; `BOXON_VIEW_INLINE=0`
+/// in their records ([`Views`]). On by default; `XUMA_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
-/// Pass B: placed views as table entries (`BOXON_DIRECT_PLACED=1` with `BOXON_DIRECT_DESC=1`, off).
+/// Pass B: placed views as table entries (`XUMA_DIRECT_PLACED=1` with `XUMA_DIRECT_DESC=1`, off).
 /// Off by default since vk109: the title makes ~780k distinct placed views in 3 minutes (frame-ring
 /// memory), entries are never freed and the virtual range fills; needs a release rule first.
 fn direct_placed() -> bool {
     #[cfg(all(windows, feature = "vklive"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        return super::direct_desc() && *ON.get_or_init(|| boxon_core::env::var_os("BOXON_DIRECT_PLACED").is_some_and(|v| v == "1"));
+        return super::direct_desc() && *ON.get_or_init(|| xuma_core::env::var_os("XUMA_DIRECT_PLACED").is_some_and(|v| v == "1"));
     }
     #[cfg(not(all(windows, feature = "vklive")))]
     false
@@ -136,7 +136,7 @@ pub(crate) static PLACED_ENTRIES: std::sync::atomic::AtomicU64 = std::sync::atom
 
 pub(super) fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::enabled_unless_zero("BOXON_VIEW_INLINE"))
+    *ON.get_or_init(|| xuma_core::env::enabled_unless_zero("XUMA_VIEW_INLINE"))
 }
 
 /// Views named whole in their records since the start: constant buffer

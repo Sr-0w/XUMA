@@ -129,7 +129,7 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`BOXON_VIEW_THREADS`; with this one, 4, 12
+/// kept for making descriptors (`XUMA_VIEW_THREADS`; with this one, 4, 12
 /// for records, on 24 logical processors, scaled to these: 3 and 8 on 16;
 /// 1: on this one alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
@@ -138,8 +138,8 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = boxon_core::env::var("BOXON_VIEW_THREADS").and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| crate::cores::scaled(if records { 12 } else { 4 }, 1));
-            Pool::new(if records { "boxon-records" } else { "boxon-views" }, threads.clamp(1, 16))
+            let threads = xuma_core::env::var("XUMA_VIEW_THREADS").and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| crate::cores::scaled(if records { 12 } else { 4 }, 1));
+            Pool::new(if records { "xuma-records" } else { "xuma-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
 }

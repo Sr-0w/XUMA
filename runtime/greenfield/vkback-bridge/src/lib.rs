@@ -1,4 +1,4 @@
-//! The in-process bridge between the runtime (xuma-gpu-vk, boxon-hle) and umem + vkback:
+//! The in-process bridge between the runtime (xuma-gpu-vk, xuma-hle) and umem + vkback:
 //! umem with its own Vulkan device, and vkback rendering the title's GPU calls live on that same
 //! device (`OP_LIVE_EVENTS`, a renderer thread; see `vkback::live`). Callers reach it through
 //! [`dispatch`] with a call code and a [`Call`] block ([`codes`]: one definition for both sides).
@@ -45,7 +45,7 @@ fn fail(e: Error) -> i64 {
 fn mem() -> Option<&'static Memory> { MEM.get().map(|a| &**a) }
 
 /// The process's umem once `OP_INIT` made it (None before): for in-process callers that hold Rust types
-/// rather than call codes (boxon-hle's integration tests compare umem's lookup with the page ledger and
+/// rather than call codes (xuma-hle's integration tests compare umem's lookup with the page ledger and
 /// the OS, docs/xuma/step5-tests.md).
 pub fn memory() -> Option<&'static Memory> {
     mem()
@@ -557,7 +557,7 @@ fn log_contract(c: &xuma_translate::contract::Contract) {
 
 /// The render core's inputs: the shader store and the translations database of this runtime's
 /// shader contract, checked: the database states it, and the render core's descriptors are the
-/// ones the shaders assume. `Err` names what is not. The run and `boxon xuma-warm` take the same.
+/// ones the shaders assume. `Err` names what is not. The run and `xuma xuma-warm` take the same.
 pub fn xuma_translations() -> Result<(std::path::PathBuf, std::path::PathBuf, xuma_translate::contract::Contract), String> {
     let store = vkback::shaderstore::dir().ok_or("no shader store")?;
     xuma_translate::contract::descriptors().agree("the translator", &xuma_render::contract::descriptors(), "the renderer").map_err(|e| format!("descriptor contract broken: {e}"))?;
@@ -572,7 +572,7 @@ pub fn xuma_warm_current() -> bool {
     xuma_translations().is_ok_and(|(s, d, c)| xuma_render::warm::current(&s, &d, &c.key()))
 }
 
-/// `boxon xuma-warm`: every recorded pipeline made into the render core's pipeline cache, under
+/// `xuma xuma-warm`: every recorded pipeline made into the render core's pipeline cache, under
 /// this executable's name (the AMD driver keys its cache entries by executable). Later `xuma warm`.
 pub fn xuma_warm() -> Result<(), String> {
     let (store, db, contract) = xuma_translations()?;

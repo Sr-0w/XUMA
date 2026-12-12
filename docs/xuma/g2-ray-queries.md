@@ -39,7 +39,7 @@ The lead accepts the drop until step 4.
 
 ### What stops the others
 
-Every refusal names its first observable read and the chain that reaches it (`BOXON_HW_RT_WHY=1`, `HWRT-DZ`, `HWRT-HIT`, `HWRT-CB`).
+Every refusal names its first observable read and the chain that reaches it (`XUMA_HW_RT_WHY=1`, `HWRT-DZ`, `HWRT-HIT`, `HWRT-CB`).
 
 **Dominant reasons:**
 - a walk value that reaches an EXEC write (`s_and_saveexec`, `v_cmpx`) or a load address;

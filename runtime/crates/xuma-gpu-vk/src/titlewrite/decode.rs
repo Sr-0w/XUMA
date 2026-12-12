@@ -435,7 +435,7 @@ impl Store {
     }
 
     /// Whether the loader may make it look before it writes
-    /// (`boxon_loader::write_sites`, which looks itself): an `or` of a byte
+    /// (`xuma_loader::write_sites`, which looks itself): an `or` of a byte
     /// with a constant, a move of 4 bytes or more; of the five bytes a jump
     /// needs.
     pub(super) fn can_look(&self, code: &[u8]) -> bool {

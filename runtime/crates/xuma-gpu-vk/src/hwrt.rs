@@ -1,6 +1,6 @@
-//! Pass E, hardware ray tracing (`BOXON_HW_RT=1`, off by default): the title side.
+//! Pass E, hardware ray tracing (`XUMA_HW_RT=1`, off by default): the title side.
 //!
-//! With the switch on, boxon-hle serves `XboxBvhBuilder.dll` itself (`vk_hle/xboxbvh.rs`): the
+//! With the switch on, xuma-hle serves `XboxBvhBuilder.dll` itself (`vk_hle/xboxbvh.rs`): the
 //! title's DLL is never loaded and its 52 builder programs never run. Each build, rehydration
 //! and copy the title asks of the builder is recorded into the title's command list, in its
 //! order, as a list call (`record.rs` [`Entry::HwRtBuild`], [`Entry::HwRtCopy`]) with every
@@ -25,16 +25,16 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// `BOXON_HW_RT=1`: pass E (the title's structure builder replaced, structures built by the
+/// `XUMA_HW_RT=1`: pass E (the title's structure builder replaced, structures built by the
 /// host, traversal loops lifted to `RayQuery`: xuma-vkshader `emit::hw_rt`, the same variable).
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !boxon_core::env::var("BOXON_HW_RT").is_some_and(|v| v == "0");
+        let on = !xuma_core::env::var("XUMA_HW_RT").is_some_and(|v| v == "0");
         if on {
             tracing::info!(
                 lift = xuma_vkshader::emit::hw_rt_lift(),
-                "BOXON_HW_RT=1: the title's XboxBvhBuilder is ours (host acceleration structures, ray queries lifted)"
+                "XUMA_HW_RT=1: the title's XboxBvhBuilder is ours (host acceleration structures, ray queries lifted)"
             );
         }
         on
@@ -51,8 +51,8 @@ static SOFTWARE: std::sync::Mutex<Option<std::collections::HashSet<[u8; 16]>>> =
 /// Their number (also in [`calls`]' report).
 static SOFTWARE_PROGRAMS: AtomicU64 = AtomicU64::new(0);
 
-/// A translation was made or served: with `BOXON_HW_RT=1`, one that keeps a loop on the
-/// software walk is counted and, unless the title's builder runs (`BOXON_HW_RT_BUILDER=1`), is a
+/// A translation was made or served: with `XUMA_HW_RT=1`, one that keeps a loop on the
+/// software walk is counted and, unless the title's builder runs (`XUMA_HW_RT_BUILDER=1`), is a
 /// rule-32 error: its rays would read console structures nobody writes (RT audit F4; never a
 /// silent fallback). vkback's translations are checked the same way when it reads their meta.
 pub(crate) fn note_translation(container: &[u8], shader: &xuma_vkshader::emit::HostShader) {
@@ -72,7 +72,7 @@ pub(crate) fn note_translation(container: &[u8], shader: &xuma_vkshader::emit::H
     }
 }
 
-/// Builder calls forwarded to the title's DLL since the start (`BOXON_HW_RT_BUILDER=1` only).
+/// Builder calls forwarded to the title's DLL since the start (`XUMA_HW_RT_BUILDER=1` only).
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 
 pub fn note_forwarded() {
@@ -89,8 +89,8 @@ pub fn software_programs() -> u64 {
     SOFTWARE_PROGRAMS.load(Relaxed)
 }
 
-/// Whether the title's own builder runs beside ours (boxon-hle keeps its DLL loaded behind our
-/// module and forwards every call): `BOXON_HW_RT=1` and `BOXON_HW_RT_BUILDER=1`, a diagnostic
+/// Whether the title's own builder runs beside ours (xuma-hle keeps its DLL loaded behind our
+/// module and forwards every call): `XUMA_HW_RT=1` and `XUMA_HW_RT_BUILDER=1`, a diagnostic
 /// for A/B comparisons only. Off by default: every traversal loop is lifted to a ray query over
 /// the host's structures, and nothing reads the console structures (vk260, 2026-12-08: the same
 /// picture, GPU -10 ms). The translator reads the same switch (xuma-vkshader
@@ -98,13 +98,13 @@ pub fn software_programs() -> u64 {
 pub fn builder_forwarding() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = requested() && boxon_core::env::var("BOXON_HW_RT_BUILDER").is_some_and(|v| v == "1");
-        tracing::info!(forward = on, "hardware RT: the title's own structure builder {}", if on { "runs too (BOXON_HW_RT_BUILDER=1, a diagnostic)" } else { "is not called" });
+        let on = requested() && xuma_core::env::var("XUMA_HW_RT_BUILDER").is_some_and(|v| v == "1");
+        tracing::info!(forward = on, "hardware RT: the title's own structure builder {}", if on { "runs too (XUMA_HW_RT_BUILDER=1, a diagnostic)" } else { "is not called" });
         on
     })
 }
 
-/// Whether boxon-hle keeps the title's builder DLL loaded behind its module: [`builder_forwarding`].
+/// Whether xuma-hle keeps the title's builder DLL loaded behind its module: [`builder_forwarding`].
 pub fn builder_allowed() -> bool {
     builder_forwarding()
 }

@@ -521,7 +521,7 @@ impl Memory {
         self.unclaim(&mut st, claim);
         for (dst, len, chunk, chunk_off, _) in &pieces[..mapped] {
             // A CPU view replaced by a GPU-only one leaves its old CPU mapping behind; the callers unview
-            // first (boxon-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
+            // first (xuma-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
             // The CPU views are mapped already: a books failure from here leaves a mapping no book
             // knows (audit P1-13). Loud, then returned.
             let old = self.carve(&mut st, *dst, *dst + *len as usize, false).inspect_err(|e| {
@@ -736,7 +736,7 @@ impl Memory {
 
     /// [`Self::pool_view_as`] for the GPU alone: the range is bound in the title window, nothing is
     /// mapped for the CPU (whatever reservation the caller has there stays). For views in the title's
-    /// GPU-only view spaces (console protection 0x800: no CPU access on the console either, boxon-hle
+    /// GPU-only view spaces (console protection 0x800: no CPU access on the console either, xuma-hle
     /// viewspace.rs): each CPU view was an mmap now and a map_none at its unview, ~5-15k a second during
     /// streaming. Our own writers reach such pages through the pool window; a CPU read
     /// of one goes through [`Self::read_backing`].
@@ -745,7 +745,7 @@ impl Memory {
     }
 
     /// [`Self::pool_view`], with the kind for the chunks this view backs (`None`: the pool's kind). The caller
-    /// knows how the title reaches the pages through this view (boxon-hle viewspace.rs: a GPU-only or
+    /// knows how the title reaches the pages through this view (xuma-hle viewspace.rs: a GPU-only or
     /// write-combined view space asks for VRAM, a cached CPU one for GTT cached); a chunk keeps the kind it
     /// was first backed in. VRAM spills to GTT write-combined when full, as for the pool's own kind.
     pub fn pool_view_as(&self, pool: Pool, offset: u64, len: u64, at: usize, want: Option<Kind>) -> Result<()> {

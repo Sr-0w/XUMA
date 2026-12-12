@@ -1,13 +1,13 @@
 //! The shader store: every console shader and every pipeline a draw used, kept in their original
-//! form, independent of the build, the run and the version of Boxon, so a new build's caches can
+//! form, independent of the build, the run and the version of XUMA, so a new build's caches can
 //! be filled before (and while) it runs. Like Fossilize for D3D12/Vulkan titles, but one level
 //! earlier: the console's own shader containers and the title's pipeline descriptions, not
 //! SPIR-V or Vulkan state, so a changed translator or renderer still uses all of it.
 //! User request 2026-11-27 ("like fossilize ... store all the shaders we come across in their
-//! original form somewhere independent of the build and run and version of Boxon and then we can
+//! original form somewhere independent of the build and run and version of XUMA and then we can
 //! warm up the cache before each run").
 //!
-//! Layout (`VKB_SHADER_STORE`, default `~/.local/share/boxon/shader-store/`), two kinds of
+//! Layout (`VKB_SHADER_STORE`, default `~/.local/share/xuma/shader-store/`), two kinds of
 //! SQLite file (shaderdb.rs; until 2026-11-28 a file per container, state and translation, and
 //! every run folder hard-linked ~12,000 of them):
 //! - `source.sqlite`, what the title gave, independent of the translator, the renderer and the
@@ -76,7 +76,7 @@ fn resolve_host_path(p: PathBuf) -> PathBuf {
 }
 
 /// The store's folder: `VKB_SHADER_STORE` (`0`: no store, nothing recorded or warmed), else
-/// `$XDG_DATA_HOME/boxon/shader-store` or `~/.local/share/boxon/shader-store`.
+/// `$XDG_DATA_HOME/xuma/shader-store` or `~/.local/share/xuma/shader-store`.
 /// Owner: cold-cache agent (2026-11-27). Reason: runs that must start cold (a cold-cache test)
 /// and tools pointed at another store. Removal: not planned (a path, not an A/B switch).
 pub fn dir() -> Option<PathBuf> {
@@ -87,7 +87,7 @@ pub fn dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let out = out.or_else(|| {
         (vkb.as_deref() != Some(std::ffi::OsStr::new("0")))
-            .then(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon/shader-store")))
+            .then(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("XUMA/shader-store")))
             .flatten()
     });
     out
@@ -100,7 +100,7 @@ fn dir_from(vkb_shader_store: Option<&std::ffi::OsStr>, xdg_data_home: Option<&P
         _ => xdg_data_home
             .map(Path::to_path_buf)
             .or_else(|| home.map(|h| h.join(".local/share")))
-            .map(|d| d.join("boxon/shader-store")),
+            .map(|d| d.join("xuma/shader-store")),
     }
 }
 

@@ -606,10 +606,10 @@ impl VmTracker {
     }
 }
 
-/// `BOXON_TRACE_AT=<hex>`: every CPU map/unmap that covers that address is printed.
+/// `XUMA_TRACE_AT=<hex>`: every CPU map/unmap that covers that address is printed.
 fn traced(at: usize, len: usize) -> bool {
     static T: OnceLock<usize> = OnceLock::new();
-    let t = *T.get_or_init(|| std::env::var("BOXON_TRACE_AT").ok().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    let t = *T.get_or_init(|| std::env::var("XUMA_TRACE_AT").ok().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
     t != 0 && at <= t && t < at + len
 }
 

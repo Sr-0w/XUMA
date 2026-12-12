@@ -7,6 +7,6 @@ publish = false
 
 [dependencies]
 vicrec = { path = "../vicrec" }
-boxon-formats = { path = "../../crates/boxon-formats" }
+xuma-formats = { path = "../../crates/xuma-formats" }
 blake3 = "1"
 lz4_flex = "0.14"

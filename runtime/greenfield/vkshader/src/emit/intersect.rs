@@ -37,11 +37,11 @@ thread_local! {
     /// byte. (The card tests have no title window.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
-    /// The tests' way to translate as with `BOXON_BVH_MISS=1`
+    /// The tests' way to translate as with `XUMA_BVH_MISS=1`
     /// ([`bvh_miss`]).
     pub(in crate::emit) static TEST_MISS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// The tests' way to translate as with `BOXON_HW_RT_BUILDER=1` ([`hw_rt_builder`]).
+    /// The tests' way to translate as with `XUMA_HW_RT_BUILDER=1` ([`hw_rt_builder`]).
     pub(in crate::emit) static TEST_BUILDER: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -66,7 +66,7 @@ struct Ray {
     inverse: [V; 3],
 }
 
-/// `BOXON_BVH_MISS=1`: the node test misses every node. While the title's
+/// `XUMA_BVH_MISS=1`: the node test misses every node. While the title's
 /// structure builder is off its structures are never built, and a walk of
 /// what lies in their memory brings back garbage light (purple/magenta on
 /// plants). (From SandBar-developer/VIctory-SandBar 41c11df7, after
@@ -80,11 +80,11 @@ pub(in crate::emit) fn bvh_miss() -> bool {
     if TEST_MISS.get() {
         return true;
     }
-    // With `BOXON_HW_RT=1` (`hw_rt`) the title's own builder is not called
-    // (unless `BOXON_HW_RT_BUILDER=1`, a diagnostic): the console structures are
+    // With `XUMA_HW_RT=1` (`hw_rt`) the title's own builder is not called
+    // (unless `XUMA_HW_RT_BUILDER=1`, a diagnostic): the console structures are
     // never written, and a loop left unlifted would read memory nobody filled
     // (garbage nodes, a walk that may not end: a device removal), so it misses,
-    // whatever `BOXON_BVH_MISS` says; such a translation is a rule-32 error
+    // whatever `XUMA_BVH_MISS` says; such a translation is a rule-32 error
     // where it is loaded (vkback `shader::parse`, xuma-gpu-vk `hwrt`).
     if crate::emit::hw_rt() {
         if !hw_rt_builder() {
@@ -92,15 +92,15 @@ pub(in crate::emit) fn bvh_miss() -> bool {
         }
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Never while the title's own builder runs (BOXON_BVH_BUILDER=1, the F1
+    // Never while the title's own builder runs (XUMA_BVH_BUILDER=1, the F1
     // menu's ray tracing): then the structures are real.
     *ON.get_or_init(|| {
-        crate::env_var_os("BOXON_BVH_MISS").is_some_and(|v| v == "1")
-            && !crate::env_var_os("BOXON_BVH_BUILDER").is_some_and(|v| v == "1")
+        crate::env_var_os("XUMA_BVH_MISS").is_some_and(|v| v == "1")
+            && !crate::env_var_os("XUMA_BVH_BUILDER").is_some_and(|v| v == "1")
     })
 }
 
-/// `BOXON_HW_RT_BUILDER=1` (with `BOXON_HW_RT=1`, a diagnostic for A/B comparisons): the
+/// `XUMA_HW_RT_BUILDER=1` (with `XUMA_HW_RT=1`, a diagnostic for A/B comparisons): the
 /// title's structure builder runs beside the host's (xuma-gpu-vk `hwrt::builder_forwarding`),
 /// so a loop left on the software walk walks real structures. Unset (the default), it never
 /// runs, and such loops miss every node. Part of the translation.
@@ -110,7 +110,7 @@ pub(in crate::emit) fn hw_rt_builder() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_HW_RT_BUILDER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::env_var_os("XUMA_HW_RT_BUILDER").is_some_and(|v| v == "1"))
 }
 
 impl<'a> Lower<'a> {
@@ -190,8 +190,8 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         if bvh_miss() {
-            // No console structures (`BOXON_HW_RT=1`: the builder is ours,
-            // or `BOXON_BVH_MISS=1`): a box enters no child, anything else
+            // No console structures (`XUMA_HW_RT=1`: the builder is ours,
+            // or `XUMA_BVH_MISS=1`): a box enters no child, anything else
             // is missed. Nothing is read, nothing asked of title memory.
             let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
             let pair = self.s.m.bin(c, Bin::And, pointer, k6);

@@ -656,7 +656,7 @@ impl crate::VulkanBackend {
                 self.derived.replicas.stats.checked += 1;
                 if let Some(at) = copy.iter().zip(ram).position(|(a, b)| a != b) {
                     self.derived.replicas.stats.differ += 1;
-                    let writer = umem::last_gpu_writer(p).map(|w| format!("{w:08x}")).unwrap_or_else(|| "not known (BOXON_PAGE_USAGE shaders name it)".into());
+                    let writer = umem::last_gpu_writer(p).map(|w| format!("{w:08x}")).unwrap_or_else(|| "not known (XUMA_PAGE_USAGE shaders name it)".into());
                     let word = |b: &[u8]| u32::from_le_bytes(b[at & !3..(at & !3) + 4].try_into().unwrap());
                     umem::loud::fail("replica differs from title memory", || format!("page {p:#x}, first difference at +{at:#x}: copy {:#010x}, title memory {:#010x}; last shader that stored there by address: {writer}", word(copy), word(ram)));
                     if let Some(st) = self.derived.replicas.of_page(p) {

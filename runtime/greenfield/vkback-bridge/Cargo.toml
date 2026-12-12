@@ -2,7 +2,7 @@
 name = "vkback-bridge"
 version = "0.1.0"
 edition = "2021"
-description = "The in-process call bridge between the runtime (xuma-gpu-vk, boxon-hle) and umem + vkback."
+description = "The in-process call bridge between the runtime (xuma-gpu-vk, xuma-hle) and umem + vkback."
 
 [lib]
 name = "vkback_bridge"

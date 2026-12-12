@@ -67,7 +67,7 @@ pub fn vkback_meta(s: &HostShader, threads: Option<[u32; 3]>) -> String {
     }
     // Contract C9.5: the kinds of memory stores the program makes (vkback: the op's writer set).
     write!(o, ",\"stores\":{}", s.stores).unwrap();
-    // Pass E (`BOXON_HW_RT=1`): the traversal loops found and lifted to `RayQuery`, and the root
+    // Pass E (`XUMA_HW_RT=1`): the traversal loops found and lifted to `RayQuery`, and the root
     // acceleration-structure SRVs the host fills (xuma-vkshader `HostShader::ray_queries`):
     // `[tlas_root_slot, table_root_slot, table_dword]`; the TLAS slot is also in `root_srvs`, so
     // dxil-probe gives it a push-block root address (OpConvertUToAccelerationStructureKHR).

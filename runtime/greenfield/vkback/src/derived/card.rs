@@ -504,7 +504,7 @@ impl crate::VulkanBackend {
                 if let Some(at) = copy.iter().zip(ram).position(|(a, b)| a != b) {
                     self.derived.cards.stats.differ += 1;
                     let views = m.card_views(*n).map(|v| v.0).unwrap_or_default();
-                    let writer = views.iter().find_map(|&v| umem::last_gpu_writer(v).map(|w| format!("{w:08x}"))).unwrap_or_else(|| "not known (BOXON_PAGE_USAGE shaders name it)".into());
+                    let writer = views.iter().find_map(|&v| umem::last_gpu_writer(v).map(|w| format!("{w:08x}"))).unwrap_or_else(|| "not known (XUMA_PAGE_USAGE shaders name it)".into());
                     let word = |b: &[u8]| u32::from_le_bytes(b[at & !3..(at & !3) + 4].try_into().unwrap());
                     umem::loud::fail("card copy differs from title memory", || format!("page {n:#x}, views {views:x?}, first difference at +{at:#x}: copy {:#010x}, title memory {:#010x}; last shader that stored there by address: {writer}", word(copy), word(ram)));
                     self.card_evict(*n, Evict::GpuWrite);

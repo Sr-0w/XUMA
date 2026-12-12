@@ -1,8 +1,8 @@
 //! Hotkeys while playing: the one place that maps keys to actions.
 //!
-//! The PE side's input poll thread (boxon-hle gameinput `Hub::poll`) sends every F1-F12 key that goes
+//! The PE side's input poll thread (xuma-hle gameinput `Hub::poll`) sends every F1-F12 key that goes
 //! down (`OP_LIVE_HOTKEY`, [`key`]): a key in the active window (any run, play or agent; the old KDE F9 global
-//! shortcut was removed 2026-11-29), or a `BOXON_KEYS_FILE` line (`F9`). [`key`] only counts a request (an atomic add); the renderer takes it at its next
+//! shortcut was removed 2026-11-29), or a `XUMA_KEYS_FILE` line (`F9`). [`key`] only counts a request (an atomic add); the renderer takes it at its next
 //! present ([`take`]), so nothing here runs on the title's threads.
 //!
 //! Actions:

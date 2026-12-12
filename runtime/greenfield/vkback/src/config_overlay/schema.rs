@@ -322,13 +322,13 @@ pub fn discover_and_load_schema(
     if let Some(p) = override_path {
         return load_schema_file(p);
     }
-    if let Some(env_path) = std::env::var_os("BOXON_OVERLAY_SCHEMA").filter(|v| !v.is_empty()) {
+    if let Some(env_path) = std::env::var_os("XUMA_OVERLAY_SCHEMA").filter(|v| !v.is_empty()) {
         return load_schema_file(Path::new(&env_path));
     }
     if cfg!(test) {
         return None;
     }
-    let title_id = std::env::var_os("BOXON_TITLE_ID")
+    let title_id = std::env::var_os("XUMA_TITLE_ID")
         .filter(|v| !v.is_empty())
         .map(|v| v.to_string_lossy().into_owned())
         .or_else(|| infer_title_id(storage_hint))?;
@@ -363,7 +363,7 @@ fn resolve_host_path(p: PathBuf) -> PathBuf {
 
 fn profile_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(d) = std::env::var_os("BOXON_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(d) = std::env::var_os("XUMA_DATA_DIR").filter(|v| !v.is_empty()) {
         dirs.push(resolve_host_path(PathBuf::from(d)).join("profiles"));
     }
     let xdg_data = std::env::var_os("XDG_DATA_HOME")
@@ -371,17 +371,17 @@ fn profile_search_dirs() -> Vec<PathBuf> {
         .map(|v| resolve_host_path(PathBuf::from(v)))
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".local/share")));
     if let Some(d) = xdg_data {
-        dirs.push(d.join("boxon/profiles"));
+        dirs.push(d.join("xuma/profiles"));
     }
     let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(|v| resolve_host_path(PathBuf::from(v)))
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".config")));
     if let Some(c) = xdg_cfg {
-        dirs.push(c.join("boxon/profiles"));
+        dirs.push(c.join("xuma/profiles"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(local).join("Boxon/profiles"));
+        dirs.push(PathBuf::from(local).join("XUMA/profiles"));
     }
     dirs
 }
@@ -417,18 +417,18 @@ pub fn resolve_target_path(schema: &ExternalConfigSchema, storage_hint: Option<&
         return None;
     }
     let mut data_roots = Vec::new();
-    if let Some(d) = std::env::var_os("BOXON_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(d) = std::env::var_os("XUMA_DATA_DIR").filter(|v| !v.is_empty()) {
         data_roots.push(resolve_host_path(PathBuf::from(d)));
     }
     if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        data_roots.push(resolve_host_path(PathBuf::from(d)).join("boxon/data"));
+        data_roots.push(resolve_host_path(PathBuf::from(d)).join("xuma/data"));
     } else if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        data_roots.push(resolve_host_path(PathBuf::from(h)).join(".local/share/boxon/data"));
+        data_roots.push(resolve_host_path(PathBuf::from(h)).join(".local/share/xuma/data"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        data_roots.push(PathBuf::from(local).join("Boxon/data"));
+        data_roots.push(PathBuf::from(local).join("XUMA/data"));
     }
-    let title_id = std::env::var_os("BOXON_TITLE_ID").filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned());
+    let title_id = std::env::var_os("XUMA_TITLE_ID").filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned());
     resolve_target_in_roots(&data_roots, title_id.as_deref(), &schema.target_rel_path)
 }
 
@@ -669,11 +669,11 @@ choices = ["1", "2", "4", "8"]
     #[test]
     fn infer_title_id_and_storage_hint_paths() {
         assert_eq!(
-            infer_title_id(Some("Z:\\home\\user\\.local\\share\\boxon\\data\\ABCD1234\\storage")),
+            infer_title_id(Some("Z:\\home\\user\\.local\\share\\xuma\\data\\ABCD1234\\storage")),
             Some("ABCD1234".to_owned())
         );
         assert_eq!(
-            infer_title_id(Some("/data/boxon/0000CAFE/storage")),
+            infer_title_id(Some("/data/xuma/0000CAFE/storage")),
             Some("0000CAFE".to_owned())
         );
         assert_eq!(infer_title_id(Some("/data/custom")), None);
@@ -890,7 +890,7 @@ max = 16
             .collect();
         assert_eq!(entries, vec!["storage"]);
 
-        // BOXON_TITLE_ID scoping: must NOT leak across titles when title_id is Some
+        // XUMA_TITLE_ID scoping: must NOT leak across titles when title_id is Some
         let title_b_cfg = dir.join("TITLE_B/storage/cfg/user.ini");
         std::fs::create_dir_all(title_b_cfg.parent().unwrap()).unwrap();
         std::fs::write(&title_b_cfg, "[Graphics]\nvsync = true\n").unwrap();

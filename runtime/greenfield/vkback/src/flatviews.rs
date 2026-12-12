@@ -104,7 +104,7 @@ impl VulkanBackend {
     /// address, and per shader (the first 8 hex digits of its shader-store key) since the last report,
     /// the eight with the most. A rule-32 error (`umem::loud`: logged, counted, an abort under
     /// VKB_STRICT=1).
-    /// Diagnostic `BOXON_PAGE_USAGE=1`: the pages the shaders marked since the last present, taken and
+    /// Diagnostic `XUMA_PAGE_USAGE=1`: the pages the shaders marked since the last present, taken and
     /// cleared (the marks of work still running land in the next frame's set).
     pub(crate) fn take_page_marks(&mut self) -> Vec<u64> {
         self.take_marks_at(PAGE_USAGE_AT)

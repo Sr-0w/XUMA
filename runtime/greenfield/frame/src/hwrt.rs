@@ -1,4 +1,4 @@
-//! Pass E (`BOXON_HW_RT=1`): the records of the title's structure builds (xuma-gpu-vk
+//! Pass E (`XUMA_HW_RT=1`): the records of the title's structure builds (xuma-gpu-vk
 //! `hwrt.rs` `encode_builds`, the one definition of the layout), parsed for vkback's
 //! acceleration-structure manager (`vkback/src/hwrt.rs`).
 

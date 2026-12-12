@@ -58,7 +58,7 @@ impl MemReader {
         let v2 = match &magic {
             m if m == V2 => true,
             m if m == V1 => false,
-            _ => return Err(io::Error::other("not a Boxon memory snapshot")),
+            _ => return Err(io::Error::other("not a XUMA memory snapshot")),
         };
         Ok(MemReader {
             file,

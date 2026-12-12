@@ -31,7 +31,7 @@ the driver folds `0.0 + c` and `c == 0.0 ? 0.0 : c` to `c` even under `precise`)
 (`Lower::dx9_operands`), the factors' abs on the sign bit (`fsrc_with`, `fabs_bits`; neg already
 was, `fneg`). The static shortcuts (a factor proven finite, constants) are unchanged. A host whose
 driver does not recognise the idiom runs the selects and the product as written (portable; a zero
-factor's sign may then differ, as with `rdna::LEGACY`; `BOXON_RDNA_FLOAT` sets the bits).
+factor's sign may then differ, as with `rdna::LEGACY`; `XUMA_RDNA_FLOAT` sets the bits).
 Tests: vkshader's GPU tests of the legacy forms pass unchanged
 (`legacy_multiply_zero_times_anything_is_plus_zero` with VOP2, VOP3, -a, |b|;
 `legacy_mad_fuses_its_product_and_flushes_its_sources`; `rdna_forms_give_what_the_spelled_out_ones_give`).

@@ -1085,7 +1085,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return None;
         }
         if stalls(b, target, first, &inside) {
-            if crate::env_var_os("BOXON_WAVE_WHY").is_some() {
+            if crate::env_var_os("XUMA_WAVE_WHY").is_some() {
                 eprintln!(
                     "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
                     p.blocks[target].offset.min(p.blocks[first].offset)

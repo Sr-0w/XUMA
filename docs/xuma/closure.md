@@ -131,7 +131,7 @@ at its source; no crash or corruption tied to it so far.
 
 Pre-existing, not E3: `vkback/tests/policy.rs` fails on file sizes (vkback lib.rs 3,551 lines,
 umem lib.rs, live.rs, execworker.rs, gpu-vk watch.rs), unregistered toggles read by gpu-vk
-(BOXON_HW_RT, BOXON_DIRECT_*, BOXON_BVH_MISS...) and three direct `cmd_*` calls in shtest.rs:
+(XUMA_HW_RT, XUMA_DIRECT_*, XUMA_BVH_MISS...) and three direct `cmd_*` calls in shtest.rs:
 debt to clear with the closure's code cleanup (S6).
 
 ## Group DS (after A-E)
@@ -226,7 +226,7 @@ completion sequencer, DS-4 cancellation and API surface (dstorage-integration-au
 
 ## Validation
 
-After each group: memory_contracts + vkback lib + umem + boxon-hle tests; one non-STRICT run
+After each group: memory_contracts + vkback lib + umem + xuma-hle tests; one non-STRICT run
 (inventory), fixes, then STRICT runs (`VKB_STRICT=1`, several consecutive, scene changes) for the
 closure.
 

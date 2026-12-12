@@ -1,12 +1,12 @@
 //! Hardware DXR 1.1 `RayQuery` lifting for GFX10 BVH traversal loops
-//! (`BOXON_HW_RT=1`).
+//! (`XUMA_HW_RT=1`).
 //!
 //! Console ray-tracing compute shaders expand HLSL `RayQuery::TraceRayInline` /
 //! `Proceed` into explicit BVH traversal loops built around
 //! `image_bvh64_intersect_ray` (Template A: per-lane stack traversal) or
 //! `image_bvh_intersect_ray` (Template B: wave-shared TLAS + per-lane BLAS).
 //!
-//! When `BOXON_HW_RT=1` is active, this module recognizes those traversal
+//! When `XUMA_HW_RT=1` is active, this module recognizes those traversal
 //! loops before lowering, extracts each query's TLAS table binding, ray
 //! parameters (`Origin`, `Direction`, `TMin`, `TMax`), `InstanceMask`,
 //! `RAY_FLAG_*`, optional inlined non-opaque candidate callback subgraph, and
@@ -48,10 +48,10 @@ pub(super) mod ray_flag {
     pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
-/// Whether diagnostic lifting logs are enabled (`BOXON_HW_RT_WHY=1`).
+/// Whether diagnostic lifting logs are enabled (`XUMA_HW_RT_WHY=1`).
 pub(super) fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_HW_RT_WHY").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| crate::env_var_os("XUMA_HW_RT_WHY").is_some_and(|v| v != "0"))
 }
 
 /// Ray TMin operand.
@@ -804,7 +804,7 @@ pub(super) fn analyze_excluding(parts: &Parts<'_>, excluded: &HashSet<usize>, wh
     why_heuristics(best)
 }
 
-/// `BOXON_HW_RT_WHY`: the unproven substitutions of the plan kept (one line each).
+/// `XUMA_HW_RT_WHY`: the unproven substitutions of the plan kept (one line each).
 fn why_heuristics(plan: Plan) -> Plan {
     if why_enabled() {
         for (qidx, q) in plan.query_list.iter().enumerate() {
@@ -936,11 +936,11 @@ fn analyze_assuming(parts: &Parts<'_>, excluded: &HashSet<usize>, why_excluded: 
         }
     }
 
-    // `BOXON_HW_RT_LIFT=0` (`hw_rt_lift`): the loops found stay counted, none
+    // `XUMA_HW_RT_LIFT=0` (`hw_rt_lift`): the loops found stay counted, none
     // is lifted, so every one keeps the software walk, whose node test misses
     // with hardware ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
-        plan.first_skip = Some("BOXON_HW_RT_LIFT=0: no loop lifted".to_owned());
+        plan.first_skip = Some("XUMA_HW_RT_LIFT=0: no loop lifted".to_owned());
         return plan;
     }
 
@@ -6156,7 +6156,7 @@ fn find_merged_attr_loads(
 
     // Pragmatic mode: a value made before every lifted walk (the register's value where no walk
     // ran) cannot hold a committed pointer; the merge takes its path as "no query" (attributes 0)
-    // without proving that path's loads unreached (a heuristic, told with BOXON_HW_RT_WHY).
+    // without proving that path's loads unreached (a heuristic, told with XUMA_HW_RT_WHY).
     let pragmatic = !super::super::shader::rt_lift_proven();
     let first_walk = plan.query_list.iter().map(|q| ir.rpo[q.header]).min().unwrap_or(usize::MAX);
     let before_walks = |v: Value| {
@@ -7408,7 +7408,7 @@ fn blas_base_has_unhandled_load(
                 }
                 if ui.name().starts_with("global_load_") {
                     if !handled_loads.contains(&u) {
-                        if crate::env_var("BOXON_HW_RT_WHY").ok().as_deref() == Some("2") {
+                        if crate::env_var("XUMA_HW_RT_WHY").ok().as_deref() == Some("2") {
                             eprintln!(
                                 "  HWRT-WHY2 unhandled BLAS load at B{}:{} ({:#x}) {}",
                                 u.0, u.1, ui.machine.offset, ui.name()

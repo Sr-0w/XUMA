@@ -13,10 +13,10 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // first one's state, and a guarded view is one long run of read-only
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards" (run 58).
-    // `BOXON_GUARD_ASK=1` asks every time, as before.
+    // `XUMA_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| boxon_core::env::var_os("BOXON_GUARD_ASK").is_some_and(|v| v == "1"))
+    let known = !*ASK.get_or_init(|| xuma_core::env::var_os("XUMA_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)

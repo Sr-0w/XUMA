@@ -2,12 +2,12 @@
 //!
 //! Tier 1 (`vkback` live): PresentMode, Forced Anisotropic Filtering, Mip LOD Bias, Present
 //! Sharpening, Streaming Detile Budget (`VKB_REFRESH_MB`), and Mini-HUD (`Off`/`Compact`/`Detailed`).
-//! Tier 2 (`boxon-loader` / `xuma-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
+//! Tier 2 (`xuma-loader` / `xuma-gpu-vk` live + `[Restart]`): live Render Scale (`0.50..=1.00`,
 //! clamped `>= 0.67` on FSR Upscaler 7), live FPS Limit (`30`/`40`/`60`/`90`/`120`/`Uncapped`),
-//! plus `[Restart]` Output Resolution and Console Profile persisted to `~/.config/boxon/overlay.conf`.
+//! plus `[Restart]` Output Resolution and Console Profile persisted to `~/.config/xuma/overlay.conf`.
 //! Tier 3 (`ExternalConfig`): optional, schema-driven atomic config editor for D3D12.X custom
-//! software and homebrew test workloads, loaded dynamically from `BOXON_OVERLAY_SCHEMA` or
-//! `~/.local/share/boxon/profiles/<title_id>.overlay.{toml,json}`.
+//! software and homebrew test workloads, loaded dynamically from `XUMA_OVERLAY_SCHEMA` or
+//! `~/.local/share/xuma/profiles/<title_id>.overlay.{toml,json}`.
 
 mod schema;
 mod target;
@@ -203,13 +203,13 @@ fn ensure_init(s: &mut OverlayState) {
     {
         REFRESH_MB.store(mb.clamp(16, 1024), Ordering::Relaxed);
     }
-    if let Ok(v) = std::env::var("BOXON_UPSCALER").or_else(|_| std::env::var("VICTORY_UPSCALER"))
+    if let Ok(v) = std::env::var("XUMA_UPSCALER").or_else(|_| std::env::var("VICTORY_UPSCALER"))
         && let Ok(k) = v.trim().parse::<u32>()
         && matches!(k, 6 | 7)
     {
         UPSCALER.store(k, Ordering::Relaxed);
     }
-    if let Ok(v) = std::env::var("BOXON_RENDER_SCALE").or_else(|_| std::env::var("VICTORY_RENDER_SCALE"))
+    if let Ok(v) = std::env::var("XUMA_RENDER_SCALE").or_else(|_| std::env::var("VICTORY_RENDER_SCALE"))
         && let Ok(sc) = v.trim().parse::<f32>()
         && (0.5..=1.0).contains(&sc)
     {
@@ -280,7 +280,7 @@ fn format_conf(s: &OverlayState) -> String {
     let console = if s.console_profile == 1 { "series-s" } else { "series-x" };
     let scale = f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed));
     let mut out = format!(
-        "# Boxon in-game overlay configuration\n\
+        "# XUMA in-game overlay configuration\n\
          present_mode = {}\n\
          aniso = {aniso}\n\
          mip_lod_bias = {bias:.2}\n\
@@ -315,10 +315,10 @@ fn resolve_host_path(p: PathBuf) -> PathBuf {
 fn default_conf_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
-        .map(|v| resolve_host_path(PathBuf::from(v)).join("boxon"))
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".config").join("boxon")));
+        .map(|v| resolve_host_path(PathBuf::from(v)).join("xuma"))
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| resolve_host_path(PathBuf::from(h)).join(".config").join("xuma")));
     #[cfg(windows)]
-    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("Boxon")));
+    let base = base.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|l| PathBuf::from(l).join("XUMA")));
     Some(base?.join("overlay.conf"))
 }
 

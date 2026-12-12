@@ -14,7 +14,7 @@
 //!
 //! What stands in for another component. The title's memory calls: `Title` below does what xmem
 //! does for `XMemAllocatePhysicalPages` / `XMemMapPhysicalPages` / unmap (the ledger transaction
-//! and umem's view, in xmem's order), because boxon-hle is not a dependency of this crate. The live
+//! and umem's view, in xmem's order), because xuma-hle is not a dependency of this crate. The live
 //! loop's event decoding: the tests call the backend as `live.rs` does for the events of their
 //! stream (an object made alive when an event names it, `tick` with the event's sequence number).
 //!
@@ -442,9 +442,9 @@ fn rig() -> Rig {
     // Image arena blocks of 4 MiB (the renderer's own switch; 256 MiB in a run): the budget tests
     // fill and empty whole blocks with a few megabytes of textures.
     unsafe { std::env::set_var("VKB_ARENA_BLOCK_MB", "4") };
-    // The device as the game makes it with hardware RT (`BOXON_HW_RT=1`, umem reads it once): the
+    // The device as the game makes it with hardware RT (`XUMA_HW_RT=1`, umem reads it once): the
     // RT heaps exist for the tests that need them (closure E2).
-    unsafe { std::env::set_var("BOXON_HW_RT", "1") };
+    unsafe { std::env::set_var("XUMA_HW_RT", "1") };
     // The device as the renderer needs it (descriptor buffers and the rest: `full_features`).
     let cfg = Config { chunk_size: 16 * MIB, vram_headroom: 256 * MIB, full_features: true, log: Arc::new(|s| println!("    [log] {s}")), ..Default::default() };
     let mem = Arc::new(Memory::new(cfg).expect("Memory::new"));
@@ -2985,7 +2985,7 @@ fn rt_inputs_the_prep_alters_are_counted_on_the_gpu_and_said_aloud() {
     assert_eq!(dirty.1, said + 1, "F12: altered inputs were not said aloud");
 }
 
-/// Contracts of direct descriptors (pass B) on this rig. They need `BOXON_DIRECT_DESC=1` in the
+/// Contracts of direct descriptors (pass B) on this rig. They need `XUMA_DIRECT_DESC=1` in the
 /// process before the renderer is first used, which reads its switches once: run by
 /// tests/direct_contracts.rs, a process of its own, never by this file's tests.
 #[allow(dead_code)]
@@ -3105,7 +3105,7 @@ pub mod direct_mode {
 fn rt_a_refit_of_a_copied_structure_leaves_the_copy_alone() {
     // SAFETY: read once by vkback (`refit_enabled`); no other test of this binary updates a
     // structure.
-    unsafe { std::env::set_var("BOXON_HW_RT_REFIT", "1") };
+    unsafe { std::env::set_var("XUMA_HW_RT_REFIT", "1") };
     let mut r = rig();
     if r.be().hwrt_heap_room().is_none() {
         r.end();
@@ -3134,7 +3134,7 @@ fn rt_a_refit_of_a_copied_structure_leaves_the_copy_alone() {
     let after = (r.be().hwrt_host_address(src as u64), r.be().hwrt_host_address(copy as u64), r.be().hwrt_counts().unwrap());
     title.end();
     r.end();
-    unsafe { std::env::remove_var("BOXON_HW_RT_REFIT") };
+    unsafe { std::env::remove_var("XUMA_HW_RT_REFIT") };
     assert!(before.0.is_some() && before.0 == before.1, "the copy does not show the source's structure: {before:x?}");
     assert_eq!(after.2.refits - start.refits, 1, "the update was not a refit");
     assert_eq!(after.1, before.1, "F9: the copy's structure changed with the source's refit");

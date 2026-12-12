@@ -117,142 +117,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ash",
- "blake3",
- "boxon-core",
- "boxon-game",
- "boxon-hle",
- "boxon-loader",
- "boxon-pe",
- "clap",
- "frame",
- "memchr",
- "umem",
- "vkback",
- "vkback-bridge",
- "walkdir",
- "windows-sys",
- "xuma-gpu-vk",
- "xuma-translate",
- "xuma-vkshader",
-]
-
-[[package]]
-name = "boxon-bench"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "rusqlite",
- "serde",
- "tempfile",
-]
-
-[[package]]
-name = "boxon-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "tracing-subscriber",
- "windows-sys",
-]
-
-[[package]]
-name = "boxon-formats"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide 0.9.1",
-]
-
-[[package]]
-name = "boxon-game"
-version = "0.1.0"
-dependencies = [
- "boxon-core",
- "memchr",
- "miniz_oxide 0.9.1",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "boxon-hle"
-version = "0.1.0"
-dependencies = [
- "boxon-core",
- "boxon-formats",
- "boxon-loader",
- "boxon-pe",
- "miniz_oxide 0.9.1",
- "opus-pure",
- "tempfile",
- "tracing",
- "umem",
- "vkback-bridge",
- "windows",
- "windows-core",
- "windows-sys",
- "xuma-gpu-vk",
- "zlib-rs",
-]
-
-[[package]]
-name = "boxon-loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "boxon-core",
- "boxon-pe",
- "memchr",
- "tempfile",
- "thiserror",
- "tracing",
- "windows-sys",
-]
-
-[[package]]
-name = "boxon-pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "boxon-pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "boxon-core",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "boxon-save-tool"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "boxon-formats",
- "boxon-hle",
- "clap",
-]
-
-[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -469,9 +333,9 @@ name = "frame"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "boxon-formats",
  "lz4_flex",
  "vicrec",
+ "xuma-formats",
 ]
 
 [[package]]
@@ -1134,7 +998,6 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
- "boxon-formats",
  "frame",
  "png",
  "rusqlite",
@@ -1142,6 +1005,7 @@ dependencies = [
  "umem",
  "vicrec",
  "windows-sys",
+ "xuma-formats",
  "xuma-translate",
  "xuma-vkshader",
 ]
@@ -1312,8 +1176,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "xuma"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "blake3",
+ "clap",
+ "frame",
+ "memchr",
+ "umem",
+ "vkback",
+ "vkback-bridge",
+ "walkdir",
+ "windows-sys",
+ "xuma-core",
+ "xuma-game",
+ "xuma-gpu-vk",
+ "xuma-hle",
+ "xuma-loader",
+ "xuma-pe",
+ "xuma-translate",
+ "xuma-vkshader",
+]
+
+[[package]]
+name = "xuma-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rusqlite",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "xuma-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys",
+]
+
+[[package]]
 name = "xuma-debug"
 version = "0.1.0"
+
+[[package]]
+name = "xuma-formats"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
+
+[[package]]
+name = "xuma-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide 0.9.1",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "xuma-core",
+]
 
 [[package]]
 name = "xuma-gpu-vk"
@@ -1321,17 +1256,72 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "boxon-core",
- "boxon-formats",
- "boxon-pipeline",
  "tempfile",
  "tracing",
  "umem",
  "vkback-bridge",
  "windows",
  "windows-sys",
+ "xuma-core",
+ "xuma-formats",
+ "xuma-pipeline",
  "xuma-vkshader",
  "zlib-rs",
+]
+
+[[package]]
+name = "xuma-hle"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "umem",
+ "vkback-bridge",
+ "windows",
+ "windows-core",
+ "windows-sys",
+ "xuma-core",
+ "xuma-formats",
+ "xuma-gpu-vk",
+ "xuma-loader",
+ "xuma-pe",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xuma-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "memchr",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "xuma-core",
+ "xuma-pe",
+]
+
+[[package]]
+name = "xuma-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "xuma-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "xuma-core",
 ]
 
 [[package]]
@@ -1350,6 +1340,16 @@ dependencies = [
  "xuma-debug",
  "xuma-translate",
  "xuma-vkshader",
+]
+
+[[package]]
+name = "xuma-save-tool"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "xuma-formats",
+ "xuma-hle",
 ]
 
 [[package]]

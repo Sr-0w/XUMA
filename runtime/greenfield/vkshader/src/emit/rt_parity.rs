@@ -19,7 +19,7 @@
 //!
 //! A loop whose inputs or outputs cannot be read so (several entries, an exit shared with other
 //! code, a candidate callback: not yet) is named "not covered" at translation
-//! (`BOXON_HW_RT_WHY=1`) and never counts as validated.
+//! (`XUMA_HW_RT_WHY=1`) and never counts as validated.
 
 use super::super::shader::{self, rq_op};
 use super::{Attr, Bin, Cast, Lower, Reg, Stop, V, Val, Why, pred};

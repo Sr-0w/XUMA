@@ -1,8 +1,8 @@
-# Boxon brand
+# XUMA brand
 
-Boxon's visual identity: colors, type, spacing, the mark and the telemetry
+XUMA's visual identity: colors, type, spacing, the mark and the telemetry
 components used by status pages, docs and the HUD. The full brand book with
-live previews is the Boxon design system artifact (private; ask the owner for
+live previews is the XUMA design system artifact (private; ask the owner for
 access).
 
 ## Files
@@ -23,7 +23,7 @@ access).
 <link rel="stylesheet" href="brand/tokens.css">
 <link rel="stylesheet" href="brand/components.css">
 <body class="bx-page">
-  <img class="bx-lockup__mark" src="brand/logos/boxon-mark.svg" alt="">
+  <img class="bx-lockup__mark" src="brand/logos/xuma-mark.svg" alt="">
   <span class="bx-wordmark">BO<span class="bx-wordmark__x">X</span>ON</span>
 </body>
 ```
@@ -44,22 +44,22 @@ with no attribute, the viewer's `prefers-color-scheme` decides.
 ## Logos
 
 The mark is a thin amber layer floating above a box: the compatibility layer
-on top of the console. The wordmark is BOXON in Barlow Condensed Bold, tracked
+on top of the console. The wordmark is XUMA in Barlow Condensed Bold, tracked
 0.22em, with the X in scarlet (`--brand-x`). Letters are outlined, so the SVGs
 need no font.
 
 | File | Use |
 | --- | --- |
-| `logos/boxon-mark.svg` | The mark on dark grounds. Default. |
-| `logos/boxon-mark-light.svg` | The mark on light grounds. |
-| `logos/boxon-mark-mono-ink.svg` / `-mono-ground.svg` | One-color mark (light / dark ink), side faces split by a seam. Print, engraving, single-color overlays. |
-| `logos/boxon-wordmark-dark.svg` / `-light.svg` | Name alone, for dark / light grounds. |
-| `logos/boxon-lockup-horizontal-dark.svg` / `-light.svg` | Mark + name in a row. README banners, headers. |
-| `logos/boxon-lockup-stacked-dark.svg` / `-light.svg` | Mark over name. Splash screens, square spaces. |
-| `logos/boxon-icon-256.svg` | App icon: mark on a `panel` tile. Install as the hicolor scalable icon. |
-| `logos/boxon-icon-32.svg` | 32 px app icon. |
-| `logos/boxon-icon-16.svg` | 16 px icon drawn on its own pixel grid, no tile. |
-| `logos/boxon-symbolic.svg` | Tray / panel icon, GTK symbolic (`#2e3436`, recolored by the theme). |
+| `logos/xuma-mark.svg` | The mark on dark grounds. Default. |
+| `logos/xuma-mark-light.svg` | The mark on light grounds. |
+| `logos/xuma-mark-mono-ink.svg` / `-mono-ground.svg` | One-color mark (light / dark ink), side faces split by a seam. Print, engraving, single-color overlays. |
+| `logos/xuma-wordmark-dark.svg` / `-light.svg` | Name alone, for dark / light grounds. |
+| `logos/xuma-lockup-horizontal-dark.svg` / `-light.svg` | Mark + name in a row. README banners, headers. |
+| `logos/xuma-lockup-stacked-dark.svg` / `-light.svg` | Mark over name. Splash screens, square spaces. |
+| `logos/xuma-icon-256.svg` | App icon: mark on a `panel` tile. Install as the hicolor scalable icon. |
+| `logos/xuma-icon-32.svg` | 32 px app icon. |
+| `logos/xuma-icon-16.svg` | 16 px icon drawn on its own pixel grid, no tile. |
+| `logos/xuma-symbolic.svg` | Tray / panel icon, GTK symbolic (`#2e3436`, recolored by the theme). |
 
 Rules:
 

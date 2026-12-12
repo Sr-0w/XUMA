@@ -52,13 +52,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxon-formats"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide 0.9.1",
-]
-
-[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -207,9 +200,9 @@ name = "frame"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "boxon-formats",
  "lz4_flex",
  "vicrec",
+ "xuma-formats",
 ]
 
 [[package]]
@@ -566,7 +559,6 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
- "boxon-formats",
  "frame",
  "png",
  "rusqlite",
@@ -574,6 +566,7 @@ dependencies = [
  "umem",
  "vicrec",
  "windows-sys",
+ "xuma-formats",
  "xuma-translate",
  "xuma-vkshader",
 ]
@@ -712,6 +705,13 @@ dependencies = [
 [[package]]
 name = "xuma-debug"
 version = "0.1.0"
+
+[[package]]
+name = "xuma-formats"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
 
 [[package]]
 name = "xuma-render"

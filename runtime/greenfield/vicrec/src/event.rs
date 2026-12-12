@@ -170,12 +170,12 @@ impl Reader {
     pub fn open(path: &Path) -> io::Result<Reader> {
         let mut file = BufReader::with_capacity(8 << 20, File::open(path)?);
         let mut magic = [0u8; 8];
-        file.read_exact(&mut magic).map_err(|_| io::Error::other("not a Boxon recording"))?;
+        file.read_exact(&mut magic).map_err(|_| io::Error::other("not a XUMA recording"))?;
         if &magic == b"VICREC01" {
             return Err(io::Error::other("recording format 01 is not supported (slot reads interleaved)"));
         }
         if &magic != MAGIC {
-            return Err(io::Error::other("not a Boxon recording (bad magic)"));
+            return Err(io::Error::other("not a XUMA recording (bad magic)"));
         }
         Ok(Reader { file, buf: Vec::new(), offset: 8 })
     }

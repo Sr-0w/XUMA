@@ -27,13 +27,13 @@ const FLUSH_AT: usize = 256 << 10;
 /// Timestamps written at completion so far.
 static STAMPS: AtomicU64 = AtomicU64::new(0);
 
-/// `BOXON_VKBACK_FENCE_LOG=1` (standalone): every queue signal, CPU signal and fence the GPU
+/// `XUMA_VKBACK_FENCE_LOG=1` (standalone): every queue signal, CPU signal and fence the GPU
 /// reached is logged, to find a fence the title waits for that never moves. Owner: vkback
 /// (greenfield/main). Reason: live stalls (fixed by b4c1b1a3). Removal: once the
 /// failed-submit stall is fixed and no run stalls on a fence for two weeks.
 pub(crate) fn fence_log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| boxon_core::env::var_os("BOXON_VKBACK_FENCE_LOG").is_some())
+    *ON.get_or_init(|| xuma_core::env::var_os("XUMA_VKBACK_FENCE_LOG").is_some())
 }
 
 /// Standalone: a thread that takes the fences the GPU has reached from vkback and sets
@@ -95,7 +95,7 @@ pub(crate) fn counters() -> Option<[u64; 4]> {
     (st == 0).then(|| [call.o[3], call.o[4], call.o[5] & ((1 << 40) - 1), call.o[5] >> 40])
 }
 
-/// The title's top-level window (boxon-hle lifecycle, at its creation); 0 = none yet.
+/// The title's top-level window (xuma-hle lifecycle, at its creation); 0 = none yet.
 static TITLE_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn title_window_made(hwnd: usize) {
@@ -178,7 +178,7 @@ pub(crate) fn frame_presented() {
     let fps = frames / elapsed.as_secs_f64();
     let ms = elapsed.as_secs_f64() * 1000.0 / frames;
     tracing::info!(
-        target: "boxon_gpu::host",
+        target: "xuma_gpu::host",
         "{fps:.1} fps, {ms:.1} ms/frame ({:.1} preparing: vkback recording and submitting; {:.1} on the GPU), {:.0} draws/frame, {:.0} dispatches/frame (vkback standalone)",
         d(1) / 1000.0,
         d(2) / 1000.0,
@@ -330,7 +330,7 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
 /// in order under [`SENDING`] while the other threads append. The call returns only once its batch
 /// (and every one before it) is with vkback, as before: a queue call's batch is there when
 /// the title's call returns. (The whole hand-over under [`BUF`] made the title's five list-recording
-/// threads wait 4-10 ms a frame each, twait t2; the A/B switch `BOXON_LIVE_SEND_SPLIT` was removed in
+/// threads wait 4-10 ms a frame each, twait t2; the A/B switch `XUMA_LIVE_SEND_SPLIT` was removed in
 /// the merge, rule 28: [`BUF`] waits 52-55 -> 8 s per 45 s of stream-in, title-waits.md.)
 fn hand_over(mut b: std::sync::MutexGuard<'_, Vec<u8>>, queue: bool) {
     if b.is_empty() {
@@ -422,15 +422,15 @@ pub(crate) fn remaps_released(out: &mut [u64], wait_ms: u64, done: u64) -> Optio
 }
 
 fn sync_overlay_outputs(call: &Call) {
-    boxon_core::live_config::set_overlay_open(call.o[0] != 0);
+    xuma_core::live_config::set_overlay_open(call.o[0] != 0);
     if call.o[1] != 0 {
-        boxon_core::live_config::set_live_render_scale(f32::from_bits(call.o[1] as u32));
+        xuma_core::live_config::set_live_render_scale(f32::from_bits(call.o[1] as u32));
     }
     if call.o[2] != u64::from(u32::MAX) {
-        boxon_core::live_config::set_live_fps_limit(call.o[2] as u32);
+        xuma_core::live_config::set_live_fps_limit(call.o[2] as u32);
     }
     if call.o[3] != 0 {
-        boxon_core::live_config::set_upscaler_kind(call.o[3] as u32);
+        xuma_core::live_config::set_upscaler_kind(call.o[3] as u32);
     }
 }
 
@@ -614,7 +614,7 @@ fn send(b: &mut Vec<u8>, queue: bool) {
     // before the queue call that may read them (the notes go in front of that call's batch), and new ranges
     // vkback names are still guarded at every batch (`written_first`). Guarding again at every 256 KiB batch
     // made a block the title keeps writing fault several times a frame. The A/B switch
-    // `BOXON_LIVE_REGUARD_AT_SUBMIT` was removed in the merge (rule 28; faults opening a block 227k -> 197k
+    // `XUMA_LIVE_REGUARD_AT_SUBMIT` was removed in the merge (rule 28; faults opening a block 227k -> 197k
     // per 45 s of stream-in, kept under rule 26, title-waits.md).
     written_first(b, queue);
     let mut call = Call::default();

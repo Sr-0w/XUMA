@@ -87,7 +87,7 @@ move the bottleneck. Four rules hold from the design on, each with its mechanism
 ## View lifetime: why constant and placed views stay self-describing (2026-12-11)
 
 The validated plan was to make every constant and placed view a view-table entry. The record of
-vk109 (title side `descriptor/views.rs`, `BOXON_DIRECT_PLACED`) shows why this cannot be done as
+vk109 (title side `descriptor/views.rs`, `XUMA_DIRECT_PLACED`) shows why this cannot be done as
 plain entries. The title makes about 780,000 distinct placed views in 3 minutes (frame-ring
 memory). An entry can only be reused when no record names it any more, and the title copies its
 32-byte records wherever it wants (heaps, CPU arrays, later copies). No one can know when the
@@ -229,7 +229,7 @@ by-address path as its fallback. Work it adds to the host: fill and evict the ta
 * **Pipelines.** An Execute waits for the pipelines its lists set (`wait_pipelines`): no draw or
   dispatch is skipped while one builds; the wait is counted (`pipeline_waits`, `pipeline_wait_us`).
   Creation feedback counts cache hits and cold compiles. The cache is in 8 parts by shaders
-  (`xuma-render-s<k>.pcache`), warmed by `boxon xuma-warm` (later `xuma warm`), as boxon.exe because
+  (`xuma-render-s<k>.pcache`), warmed by `xuma xuma-warm` (later `xuma warm`), as xuma.exe because
   the AMD driver keys entries by executable name, with the run's own translations database.
 * **IGNORED.** The report sums every operation not run as asked (pending views, refused or failed
   ExecuteIndirect, ops without pipeline, target or buffer, list calls not handled, value waits not

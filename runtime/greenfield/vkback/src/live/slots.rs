@@ -913,7 +913,7 @@ impl Live {
 
     #[inline]
     pub(super) fn slot_read_one(&mut self, r: &SlotRead, seq: u64) {
-        // A read the PE side left out (`BOXON_VKBACK_DEDUPE=check`, address bit 63): not
+        // A read the PE side left out (`XUMA_VKBACK_DEDUPE=check`, address bit 63): not
         // processed (as with the dedupe on), only checked: it must neither change the slot
         // nor touch a depth twin.
         if r.addr & DEDUPED != 0 {

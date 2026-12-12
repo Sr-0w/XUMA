@@ -14,7 +14,7 @@ N=$(basename "$OUT")
 ( cd "$W/greenfield/vkback" && $B xlcost-vk-$N cargo build --release --bin vk-xlcost -j 6 ) > "$OUT/build-vk.log" 2>&1 || { tail -20 "$OUT/build-vk.log"; exit 1; }
 if [ -z "${SKIP_TR:-}" ]; then
   rm -rf "$OUT/tr"
-  $B xlcost-xl-$N env RAYON_NUM_THREADS=6 BOXON_SHADER_LOOP_LIMIT=4096 "$W/greenfield/vkback/translate/target/release/translate-dir" "$ALL" "$OUT/tr" > "$OUT/translate.log" 2>&1
+  $B xlcost-xl-$N env RAYON_NUM_THREADS=6 XUMA_SHADER_LOOP_LIMIT=4096 "$W/greenfield/vkback/translate/target/release/translate-dir" "$ALL" "$OUT/tr" > "$OUT/translate.log" 2>&1
   echo "translate: $(tail -n 1 "$OUT/translate.log"); failures $(wc -l < "$OUT/tr/failures.tsv")"
 fi
 $B xlcost-xc-$N nice -n 10 "$W/greenfield/target/release/vk-xlcost" "$OUT/tr" "$OUT/host.tsv" --jobs ${JOBS:-6} ${ISA:+--isa "$OUT/isa"} 2> "$OUT/xlcost.log"

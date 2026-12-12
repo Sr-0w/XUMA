@@ -31,7 +31,7 @@
 //! optionally merges recorded entries from another `source.sqlite`, then pre-compiles every
 //! recorded graphics and compute pipeline into `VkPipelineCache`.
 //!
-//! The store is `VKB_SHADER_STORE` or `~/.local/share/boxon/shader-store` (with legacy read-only fallback).
+//! The store is `VKB_SHADER_STORE` or `~/.local/share/xuma/shader-store` (with legacy read-only fallback).
 use ash::vk;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -47,10 +47,10 @@ fn main() {
     run(std::env::args().skip(1).collect());
 }
 
-/// The commands, from `args` (also `boxon vk-store <args>`: the AMD Windows driver keys its
+/// The commands, from `args` (also `xuma vk-store <args>`: the AMD Windows driver keys its
 /// pipeline cache entries by the executable's name, so a bake meant for the run has to run as
-/// boxon.exe; 2026-12-04, the same binary on the same cache: 1,500 of 1,500 hits as vk-store.exe,
-/// 42 as boxon.exe). Exits the process when done.
+/// xuma.exe; 2026-12-04, the same binary on the same cache: 1,500 of 1,500 hits as vk-store.exe,
+/// 42 as xuma.exe). Exits the process when done.
 pub fn run(args: Vec<String>) {
     let Some(store) = shaderstore::dir() else {
         eprintln!("vk-store: VKB_SHADER_STORE=0: no store");
@@ -160,7 +160,7 @@ fn seed(store: &Path, dirs: &[String]) -> Result<(), String> {
                 if let Some((st, h)) = container_name(&fname) {
                     seen_files += 1;
                     // Every container seeded is wanted: `warm` translates it before any run
-                    // (a game's whole shader set, `boxon shader-info --export`; lead 2026-12-04:
+                    // (a game's whole shader set, `xuma shader-info --export`; lead 2026-12-04:
                     // precompile, not compile as the game goes).
                     seeded.push((st.to_owned(), h.to_owned()));
                     if !stage_of.contains_key(h) {

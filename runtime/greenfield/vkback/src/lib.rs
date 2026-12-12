@@ -336,7 +336,7 @@ pub struct VulkanBackend {
     // objects
     pub(crate) images: HashMap<u64, Img>,
     graveyard: Vec<Img>,
-    /// Pass E (`BOXON_HW_RT=1`): the acceleration-structure manager, made at the first build.
+    /// Pass E (`XUMA_HW_RT=1`): the acceleration-structure manager, made at the first build.
     pub(crate) hwrt: Option<Box<hwrt::HwRt>>,
     /// Pass E: the manager could not be made (said once).
     pub(crate) hwrt_refused: bool,
@@ -654,7 +654,7 @@ pub struct VulkanBackend {
     pub(crate) write_origin: HashMap<u64, u16>,
     /// C8 errors by the origin mask of their note (all of them, not only the first said).
     pub conflict_origins: std::collections::BTreeMap<u16, u64>,
-    /// The pipeline cache (saved under ~/.cache/boxon/vkback, `pipejob`), and when it was last
+    /// The pipeline cache (saved under ~/.cache/xuma/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
     pcache: vk::PipelineCache,
     pcache_path: Option<PathBuf>,
@@ -869,7 +869,7 @@ impl VulkanBackend {
             // change the title makes before the first registration, ahead of the events the renderer
             // has handled, must be pending when that object is made (T6 behind the title).
             umem::derived::advance(0);
-            // Pass E: acceleration structures only with `BOXON_HW_RT=1` on a device umem made with them.
+            // Pass E: acceleration structures only with `XUMA_HW_RT=1` on a device umem made with them.
             let accel = (hwrt::requested() && d.keep.as_ref().is_some_and(|m| m.has_ray_tracing())).then(|| ash::khr::acceleration_structure::Device::new(&d.instance, &d.dev));
             let marker = crumbs::make(&d);
             let eds3 = pipejob::DYN_FIXED.load(std::sync::atomic::Ordering::Relaxed).then(|| ash::ext::extended_dynamic_state3::Device::new(&d.instance, &d.dev));

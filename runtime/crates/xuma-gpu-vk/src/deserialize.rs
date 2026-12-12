@@ -1,4 +1,4 @@
-//! `BOXON_DESERIALIZE_CENSUS=<dir>` (diagnostics builds): does every pipeline the title asks for
+//! `XUMA_DESERIALIZE_CENSUS=<dir>` (diagnostics builds): does every pipeline the title asks for
 //! through device methods 0x1c8 `DeserializeGraphicsPipelineStateX` and 0x218
 //! `DeserializeComputePipelineStateX` (both refused, `device::refused_deserialize`) get made the
 //! normal way in the same run (0x50/0x58/0x1f0/stream), from containers of the same shaders?
@@ -76,7 +76,7 @@ static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 
 fn dir() -> Option<&'static std::path::Path> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| boxon_core::env::var_os("BOXON_DESERIALIZE_CENSUS").map(Into::into)).as_deref()
+    DIR.get_or_init(|| xuma_core::env::var_os("XUMA_DESERIALIZE_CENSUS").map(Into::into)).as_deref()
 }
 
 fn read(at: u64, len: u64) -> Option<Vec<u8>> {

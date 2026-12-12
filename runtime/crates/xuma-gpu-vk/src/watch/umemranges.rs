@@ -1,12 +1,12 @@
 //! umem's ranges of title memory as the guards see them: CPU-mapped ones (`title_umem_mapped`, watched like
-//! views) and GPU-only views (C2: boxon-hle xmem `show_pool` gives a pool view in one of the
+//! views) and GPU-only views (C2: xuma-hle xmem `show_pool` gives a pool view in one of the
 //! title's GPU-only view spaces, console protection 0x800, the GPU's binding alone, with nothing mapped for
 //! the CPU; the guards keep their blocks as read-only without a VirtualProtect, [`gpu_only_blocks`]).
 use std::sync::Mutex;
 
 use super::BLOCK;
 
-/// Ranges of title memory with a GPU-only view (boxon-hle xmem `show_pool` in a GPU-only view space,
+/// Ranges of title memory with a GPU-only view (xuma-hle xmem `show_pool` in a GPU-only view space,
 /// console protection 0x800): bound on the GPU, nothing mapped for the CPU, start -> end. No CPU write can
 /// reach them (the title's faults on the console as here; our own writers go through the pool window), so
 /// the guards count their blocks as read-only without a VirtualProtect, which a placeholder refuses
@@ -14,7 +14,7 @@ use super::BLOCK;
 static GPU_ONLY: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
 static GPU_ONLY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// boxon-hle made (`on`) or took away a GPU-only view of `[at, at + len)` (see [`GPU_ONLY`]).
+/// xuma-hle made (`on`) or took away a GPU-only view of `[at, at + len)` (see [`GPU_ONLY`]).
 pub fn title_gpu_only_mapped(at: usize, len: usize, on: bool) {
     let mut m = GPU_ONLY.lock().unwrap_or_else(|e| e.into_inner());
     GPU_ONLY_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -44,7 +44,7 @@ pub(crate) fn gpu_only_blocks(from: usize, to: usize) -> bool {
 }
 
 
-/// Ranges of title memory that umem (`BOXON_UMEM`) backs with dma-buf mappings: start -> end.
+/// Ranges of title memory that umem (`XUMA_UMEM`) backs with dma-buf mappings: start -> end.
 static UMEM: Mutex<std::collections::BTreeMap<usize, usize>> = Mutex::new(std::collections::BTreeMap::new());
 static UMEM_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

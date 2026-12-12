@@ -414,14 +414,14 @@ fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED
         .get_or_init(|| {
-            let file = boxon_core::env::var_os("BOXON_TIMELINE").filter(|v| !v.is_empty())?;
-            let number = |name: &str| boxon_core::env::var(name).and_then(|v| v.trim().parse::<f64>().ok());
+            let file = xuma_core::env::var_os("XUMA_TIMELINE").filter(|v| !v.is_empty())?;
+            let number = |name: &str| xuma_core::env::var(name).and_then(|v| v.trim().parse::<f64>().ok());
             let text = file.to_string_lossy();
             let (when, file) = parse(&text);
             let (after, frames) = when.unwrap_or_else(|| {
                 (
-                    vec![number("BOXON_TIMELINE_AT").unwrap_or(60.0)],
-                    number("BOXON_TIMELINE_FRAMES").map_or(3, |n| n as u64),
+                    vec![number("XUMA_TIMELINE_AT").unwrap_or(60.0)],
+                    number("XUMA_TIMELINE_FRAMES").map_or(3, |n| n as u64),
                 )
             });
             Some(Asked {
@@ -480,9 +480,9 @@ pub(crate) fn presented() {
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (BOXON_TIMELINE)");
+        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (XUMA_TIMELINE)");
         begin();
-        if std::thread::Builder::new().name("boxon-sample".into()).spawn(sample).is_err() {
+        if std::thread::Builder::new().name("xuma-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
         frame();
@@ -515,7 +515,7 @@ pub(crate) fn presented() {
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
         stage.made += 1;
     };
-    if std::thread::Builder::new().name("boxon-timeline".into()).spawn(write).is_err() {
+    if std::thread::Builder::new().name("xuma-timeline".into()).spawn(write).is_err() {
         tracing::warn!("no thread to write the timeline");
     }
 }

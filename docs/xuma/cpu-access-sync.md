@@ -145,7 +145,7 @@ buffers and the decoder, the bridge's wait.
 
 ## 6. Results and the run to make
 
-On the branch (no game run in progress at the time): `cargo build --release -p boxon` builds;
+On the branch (no game run in progress at the time): `cargo build --release -p xuma` builds;
 umem lib 92 passed; vkback lib 192 passed, 3 ignored; `memory_contracts` 18 passed, 1 ignored (T13).
 The xuma-gpu-vk watch tests (27, with the test of the marks) pass (`--features vklive`). No game
 run was made with this branch.

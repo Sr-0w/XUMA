@@ -12,8 +12,8 @@ xuma-vkshader = { path = "../vkshader" }
 # The translator as a subcommand of this process's executable, and the shader contract.
 xuma-translate = { path = "../translate" }
 frame = { path = "../frame" }
-# The tex-diff differential (src/bin/vk-texdiff.rs) mirrors the D3D12 path over boxon-formats.
-boxon-formats = { path = "../../crates/boxon-formats" }
+# The tex-diff differential (src/bin/vk-texdiff.rs) mirrors the D3D12 path over xuma-formats.
+xuma-formats = { path = "../../crates/xuma-formats" }
 ash = "=0.38.0"
 serde_json = "1"
 png = "0.18"
@@ -40,7 +40,7 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 
 # Contracts of direct descriptors (pass B) on memory_contracts.rs's rig: a process of its own,
-# because the switches are read once per process (`BOXON_DIRECT_DESC`), with its own `main`.
+# because the switches are read once per process (`XUMA_DIRECT_DESC`), with its own `main`.
 [[test]]
 name = "direct_contracts"
 harness = false

@@ -78,7 +78,7 @@ How a slot the title writes reaches vkback:
 | Path | What it would look like | vk166 |
 |---|---|---|
 | Renderer port 2 (title stores patched, changed pages looked at 16 a frame every 8 frames) | seconds, periodic | **not in use**: "not working, no store of the title's was patched" on all 490 frame lines; every changed page is looked at every frame (232-252 pages, 650-700 k records, 8-9 ms) |
-| `BOXON_HEAP_SYNC=0` | never sent | on (default); 59 k slots sent holding a view and 16-17 k nulled per frame in the boat scene |
+| `XUMA_HEAP_SYNC=0` | never sent | on (default); 59 k slots sent holding a view and 16-17 k nulled per frame in the boat scene |
 | `Exit::Retry` (resource or image not there yet; retried after 1, 2, 4 ... 64 presents) | up to 127 presents, 8-13 s at 10-15 fps | **70 slots in the whole run**, 15 written at a retry |
 | Refused for room (`refused_slots`) | until room | 132 texture refusals in the run, "refused past both lines 0" |
 | Image-creation pacing (256 images or 4 ms per present) | seconds at a scene change | removed (ad8c5ccb); 182,005 in vk165, on slots the light mode does not see |
@@ -136,7 +136,7 @@ its memory was not mapped is black with a slot that is right. That is contract C
 
 `XUMA_TEXPATH=1 XUMA_MATTRACK=1`, non-STRICT, the reference save, through the opening scenes to
 the boat (as vk166), on a build of this branch. No re-bake: the translator is untouched, the
-pipeline cache is keyed to boxon.exe as usual. Read in `mattrack.txt`:
+pipeline cache is keyed to xuma.exe as usual. Read in `mattrack.txt`:
 
 1. `## Positions drawn without a texture id`: the `[null slot]` lines. If they are near zero, no
    table position the tracker follows is drawn null by the renderer, and the black materials are

@@ -1,7 +1,7 @@
 # The publication of a title mapping: umem's book, xmem and the ledger (audit and fix, 2026-12-07)
 
 Asked by the lead after vk233. Branch `xuma/ledger-publication` (from 2b40eb44). Not run in the
-game: the suites of umem, vkback and boxon-hle only (section 7). "Before" names the code at
+game: the suites of umem, vkback and xuma-hle only (section 7). "Before" names the code at
 2b40eb44; file:line references to it are marked (before), the others are this branch.
 
 ## 1. What happened (vk233)
@@ -51,7 +51,7 @@ registry's lock together.
 | Physical pages allocated, freed (`XMemAllocatePhysicalPages`, `XMemFreePhysicalPages`) | ledger only (`allocate`, `free`) | ledger lock | no second book: nothing to be apart from |
 | A host call fails midway (`osfault` tests) | umem's book changed, the ledger not (or the reverse); said aloud (`host_failed`) | | book and ledger apart for good |
 
-Shown by a test, not by reasoning: `boxon-hle/tests/ledger_publication.rs`
+Shown by a test, not by reasoning: `xuma-hle/tests/ledger_publication.rs`
 `a_consumer_never_sees_umems_book_apart_from_the_ledger` on 2b40eb44 (plus the step observer of
 section 5 only), 53 disagreements at umem's publication steps:
 
@@ -180,8 +180,8 @@ page at the position does not change while the owner stays at its position.
 | `umem/src/inplace.rs`, `umem/src/derived.rs` | `Memory::in_place`, `InPlace`; `with_between`, `backings_at_position`; `unknown_over` and `memory_in_place` removed; the registration error says what the ledger shows now |
 | `umem/src/mapping.rs` | the publication steps (observer calls) |
 | `greenfield/wine/codes.rs`, `vkback-bridge`, `umem-unix` | `POOL_TITLE_PAGES`, `UNVIEW_FAILED_REMAP`, `UNVIEW_KEEPS` |
-| `crates/boxon-hle/.../xmem.rs` | `view_insert`/`view_split`/`view_remove` record extents over published pages; `view_failed`, `settle_released`; `pool_hide_cut`, `show_pool(kept)`; `revert_maps`; `unmap` rewritten around the cut |
-| `crates/boxon-hle/.../umem.rs` | the pool is declared the title's pages; `pool_keep` |
+| `crates/xuma-hle/.../xmem.rs` | `view_insert`/`view_split`/`view_remove` record extents over published pages; `view_failed`, `settle_released`; `pool_hide_cut`, `show_pool(kept)`; `revert_maps`; `unmap` rewritten around the cut |
+| `crates/xuma-hle/.../umem.rs` | the pool is declared the title's pages; `pool_keep` |
 | `greenfield/vkback/src/imgmake.rs` | `make_linear_in_place` asks `Memory::in_place` |
 | `greenfield/vkback/tests/memory_contracts.rs` | the title rig follows the production contract (a title pool; umem publishes) |
 
@@ -191,7 +191,7 @@ The concurrency is reproduced by a step, not by timing: `umem::observe_publicati
 observer on the mapping thread at the first instant another thread could see a change in the book
 (the state lock just released). The observer does what a renderer thread would do there.
 
-* `boxon-hle/tests/ledger_publication.rs` (the title's calls through xmem's entry points, the
+* `xuma-hle/tests/ledger_publication.rs` (the title's calls through xmem's entry points, the
   game's path: in-process bridge, the page pool, a CPU space and a GPU-only space):
   * `a_consumer_never_sees_umems_book_apart_from_the_ledger`: map of one run, of several runs,
     scatter, scatter over mapped pages, page-mapping copy, batched copies, unmap of one view, of
@@ -221,8 +221,8 @@ No game run. On the RX 7800 XT, release builds:
 * umem: 100 unit tests, 55 integration tests passed (0 failed, 5 ignored as before);
 * vkback: 197 unit tests (3 ignored), `memory_contracts` 30 (1 ignored), `policy` 7 (file sizes,
   toggles), `live_contracts` 1, `budget_sites` 1, `vk_replay_cli` 5, vk-store 2: all passed;
-* boxon-hle: 164 unit tests (3 ignored), `ledger_publication` 2, `xmem_pool` 6,
-  `xmem_pool_pressure` 2 (1 ignored), `no_dll_planting` 1: all passed; `cargo check -p boxon`
+* xuma-hle: 164 unit tests (3 ignored), `ledger_publication` 2, `xmem_pool` 6,
+  `xmem_pool_pressure` 2 (1 ignored), `no_dll_planting` 1: all passed; `cargo check -p xuma`
   passes. `umem-unix` (the unix library, Wine) is changed like the in-process bridge and was not
   compiled here.
 

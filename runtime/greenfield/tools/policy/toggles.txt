@@ -23,7 +23,7 @@
 #   option    a kept user option (not removed when an A/B ends): a setting the user chooses, off by default
 
 # --- greenfield: vkback, umem
-VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, boxon-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
+VKB_STRICT             option 1 = every rule-32 error (umem loud.rs, xuma-hle loud.rs) aborts with its line and a stack; gates run once per branch with it (AGENTS.md rule 32d)
 VKB_FILL_PARTIAL       ab     0 = a texture fill is refused whole while any page of its memory is not mapped, instead of zeros there (fill.rs, vram-3)
 VKB_COVER              debug  coverage dump of one pipeline
 VKB_CLAMP_VERIFY       debug  1 = check indirect dispatches at risk of args read early by the epoch prologue clamp (sync.rs verify_clamp, gpu-hints #5)
@@ -70,7 +70,7 @@ VKB_ROOT_VRAM          ab     t254/scratch in BAR VRAM (replay: no difference, o
 VKB_RTCHECK            path   structure check: builder stages, header changes, bad instances per frame, to this file (rtcheck.rs, struct-writer)
 VKB_RTCHECK_OPS        debug  <frames>[:<times>]: per-op frames once a structure header is none for two frames (rtcheck.rs)
 VKB_SHADER_OVERLAY     ab     "Compiling shaders N/M" line while draws wait for pipelines (default on; 0: no line, draws wait either way)
-VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/boxon/shader-store; 0: no recording, no warm-up; shaderstore.rs)
+VKB_SHADER_STORE       path   shader store folder (default ~/.local/share/xuma/shader-store; 0: no recording, no warm-up; shaderstore.rs)
 VKB_SKIP_FILE          debug  pipelines to skip
 VKB_STATS              debug  pipeline statistics query
 VKB_SYNC               ab     global / title-all instead of precise sync (sync-bug bisect)
@@ -103,8 +103,8 @@ VKB_WINDOW             tune   collect window
 UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
 UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.rs)
 UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)
-# BOXON_SHADER_LOOP_LIMIT and the translator's other BOXON_* switches are read in greenfield/vkshader
-# (not walked here); its build.rs lists them (BOXON_SHADER_SWITCHES) and each one's value keys
+# XUMA_SHADER_LOOP_LIMIT and the translator's other XUMA_* switches are read in greenfield/vkshader
+# (not walked here); its build.rs lists them (XUMA_SHADER_SWITCHES) and each one's value keys
 # the shader cache through `translate-dir --fingerprint` (xuma-translate contract.rs).
 
 # --- external and test
@@ -118,68 +118,68 @@ MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 XDG_CONFIG_HOME                  external
 XDG_DATA_HOME                    external
-BOXON_DATA_DIR                   gpu
-BOXON_OVERLAY_SCHEMA             path      external overlay config schema (.overlay.toml / .overlay.json; config_overlay.rs)
-BOXON_RENDER_SCALE               gpu
-BOXON_TITLE_ID                   option    title identifier for external overlay schema discovery (config_overlay.rs)
-BOXON_UPSCALER                   gpu
+XUMA_DATA_DIR                   gpu
+XUMA_OVERLAY_SCHEMA             path      external overlay config schema (.overlay.toml / .overlay.json; config_overlay.rs)
+XUMA_RENDER_SCALE               gpu
+XUMA_TITLE_ID                   option    title identifier for external overlay schema discovery (config_overlay.rs)
+XUMA_UPSCALER                   gpu
 VICTORY_RENDER_SCALE             gpu
 VICTORY_UPSCALER                 gpu
 
 # --- crates/xuma-gpu-vk
-BOXON_AB                               gpu
-BOXON_ASK_NORESET                      gpu
-BOXON_COPY_BESIDE                      gpu
-BOXON_DISPLAY_MODE                     gpu
-BOXON_FAST_CORES                       gpu
-BOXON_GUARDS_UNLOCKED_PROTECT          gpu
-BOXON_GUARD_ASK                        gpu
-BOXON_GUARD_HOLES                      gpu
-BOXON_GUARD_REST                       gpu
-BOXON_HEAP_SYNC                        gpu
-BOXON_HOLES_TOLD                       gpu
-BOXON_KNOWN_HOLES                      gpu
-BOXON_LANE_CORE                        gpu
-BOXON_LATE_WAITS                       gpu
-BOXON_LIGHT_REFRESH                    gpu
-BOXON_OPEN_ONE_VIEW                    gpu
-BOXON_PAGE_PARTS                       gpu
-BOXON_PLACED_FILLER                    gpu
-BOXON_PORT_DESCRIPTORS                 gpu
-BOXON_PORT_DESCRIPTORS_CHECK           gpu
-BOXON_PORT_DESCRIPTORS_EVERY           gpu
-BOXON_SAFE_COPY                        gpu
-BOXON_SAME_RECORDS                     gpu
-BOXON_SHADER_SAVE                      gpu
-BOXON_DESERIALIZE_CENSUS               debug  <dir>: 0x1c8/0x218 descriptions vs pipelines made the normal way later (deserialize.rs, loosepipe)
-BOXON_STORE_BESIDE                     gpu
-BOXON_SYNC_FINE                        gpu
-BOXON_TAKE_PARTS                       gpu
-BOXON_TIMELINE                         gpu
-BOXON_TIMELINE_AT                      gpu
-BOXON_TIMELINE_FRAMES                  gpu
-BOXON_TRANSLATOR                       gpu
-BOXON_UPLOAD_LOW                       gpu
-BOXON_VIEW_GUARD                       gpu
-BOXON_VIEW_INLINE                      gpu
-BOXON_VIEW_THREADS                     gpu
-BOXON_VKBACK_DEDUPE                    gpu
-BOXON_VKBACK_FENCE_LOG                 gpu
-BOXON_WRITE_SITES                      gpu
+XUMA_AB_SWITCHES                               gpu
+XUMA_ASK_NORESET                      gpu
+XUMA_COPY_BESIDE                      gpu
+XUMA_DISPLAY_MODE                     gpu
+XUMA_FAST_CORES                       gpu
+XUMA_GUARDS_UNLOCKED_PROTECT          gpu
+XUMA_GUARD_ASK                        gpu
+XUMA_GUARD_HOLES                      gpu
+XUMA_GUARD_REST                       gpu
+XUMA_HEAP_SYNC                        gpu
+XUMA_HOLES_TOLD                       gpu
+XUMA_KNOWN_HOLES                      gpu
+XUMA_LANE_CORE                        gpu
+XUMA_LATE_WAITS                       gpu
+XUMA_LIGHT_REFRESH                    gpu
+XUMA_OPEN_ONE_VIEW                    gpu
+XUMA_PAGE_PARTS                       gpu
+XUMA_PLACED_FILLER                    gpu
+XUMA_PORT_DESCRIPTORS                 gpu
+XUMA_PORT_DESCRIPTORS_CHECK           gpu
+XUMA_PORT_DESCRIPTORS_EVERY           gpu
+XUMA_SAFE_COPY                        gpu
+XUMA_SAME_RECORDS                     gpu
+XUMA_SHADER_SAVE                      gpu
+XUMA_DESERIALIZE_CENSUS               debug  <dir>: 0x1c8/0x218 descriptions vs pipelines made the normal way later (deserialize.rs, loosepipe)
+XUMA_STORE_BESIDE                     gpu
+XUMA_SYNC_FINE                        gpu
+XUMA_TAKE_PARTS                       gpu
+XUMA_TIMELINE                         gpu
+XUMA_TIMELINE_AT                      gpu
+XUMA_TIMELINE_FRAMES                  gpu
+XUMA_TRANSLATOR                       gpu
+XUMA_UPLOAD_LOW                       gpu
+XUMA_VIEW_GUARD                       gpu
+XUMA_VIEW_INLINE                      gpu
+XUMA_VIEW_THREADS                     gpu
+XUMA_VKBACK_DEDUPE                    gpu
+XUMA_VKBACK_FENCE_LOG                 gpu
+XUMA_WRITE_SITES                      gpu
 XUMA_VRAM_CAP_MB       debug  cuts the VRAM limit of the budget below the device's (a run at a smaller budget: the reclaimer at work; residency.rs `budget_caps`)
 XUMA_C8_TRACE          debug  every write the guards see, to a file, for the C8 store class (watch/c8trace.rs)
 
 # --- registered 2026-12-07 (policy debt cleared; each read where noted)
-BOXON_HW_RT            ab     0 = hardware ray tracing off (on by default since the baseline, 2026-12-08; xuma-gpu-vk hwrt.rs, umem lib.rs, vkshader emit): A/B until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
-BOXON_HW_RT_BUILDER    debug  1 = the title's builder DLL runs beside ours (console structures written too): A/B diagnostic only; off by default since vk260
-BOXON_HW_RT_REFIT      ab     0 = updates built whole instead of refitted (refits on by default since the baseline, 2026-12-08; vkback hwrt.rs)
-BOXON_DESC_CENSUS      debug  descriptor census (xuma-gpu-vk descriptor/sync.rs)
-BOXON_DIRECT_DESC      gpu    direct descriptor path (xuma-gpu-vk descriptor.rs, sync.rs, shader_cache.rs; vkback direct.rs): pass B
-BOXON_DIRECT_PLACED    gpu    direct placed views (xuma-gpu-vk descriptor/views.rs): pass B
-BOXON_DIRECT_SKIP      gpu    skips of the direct path (xuma-gpu-vk descriptor/sync.rs; vkback direct.rs): pass B
-BOXON_REMAP_IDCHECK    debug  identity check of page-mapping copies (xuma-gpu-vk maporder.rs)
-BOXON_REMAP_SYNC       debug  1 = a CopyPageMappings call returns once its remap is applied (maporder.rs; corruption G causal test)
-BOXON_TRACE_AT         debug  trace of one address (umem os_win.rs)
+XUMA_HW_RT            ab     0 = hardware ray tracing off (on by default since the baseline, 2026-12-08; xuma-gpu-vk hwrt.rs, umem lib.rs, vkshader emit): A/B until the RT modes OFF/SOFTWARE/HARDWARE/AUTO exist (PLAN.md long-term)
+XUMA_HW_RT_BUILDER    debug  1 = the title's builder DLL runs beside ours (console structures written too): A/B diagnostic only; off by default since vk260
+XUMA_HW_RT_REFIT      ab     0 = updates built whole instead of refitted (refits on by default since the baseline, 2026-12-08; vkback hwrt.rs)
+XUMA_DESC_CENSUS      debug  descriptor census (xuma-gpu-vk descriptor/sync.rs)
+XUMA_DIRECT_DESC      gpu    direct descriptor path (xuma-gpu-vk descriptor.rs, sync.rs, shader_cache.rs; vkback direct.rs): pass B
+XUMA_DIRECT_PLACED    gpu    direct placed views (xuma-gpu-vk descriptor/views.rs): pass B
+XUMA_DIRECT_SKIP      gpu    skips of the direct path (xuma-gpu-vk descriptor/sync.rs; vkback direct.rs): pass B
+XUMA_REMAP_IDCHECK    debug  identity check of page-mapping copies (xuma-gpu-vk maporder.rs)
+XUMA_REMAP_SYNC       debug  1 = a CopyPageMappings call returns once its remap is applied (maporder.rs; corruption G causal test)
+XUMA_TRACE_AT         debug  trace of one address (umem os_win.rs)
 UMEM_NO_GPU_RANGE      debug  <lo hex>:<hi hex>: CPU views there not bound for the GPU (umem lib.rs; corruption G)
 USERPROFILE            external the user's profile directory (shtest.rs: the installed translator)
 VKB_BREADCRUMB         debug  breadcrumbs of umem's binds (umem lib.rs)
@@ -224,7 +224,7 @@ XUMA_SERIAL_SUBMIT     debug  1 = each submission of the new core completes befo
 XUMA_RT_AUDIT          debug  1 = the RT books recomputed and checked every round (STRICT always; greenfield/render rt.rs)
 XUMA_RT_COMPACT_REPEAT debug  1 = allow a second compaction of one RT source (device-loss investigation; greenfield/render rt.rs)
 XUMA_RT_COMPACT        ab     0 = no RT compaction, title = the title's compacting copies only, own = ours only: device-loss A/B (greenfield/render rt.rs)
-XUMA_WARM_PROGRESS     external  1 = boxon xuma-warm prints progress lines for the loading screen (set by the precompile on its child; greenfield/render warm.rs)
+XUMA_WARM_PROGRESS     external  1 = xuma xuma-warm prints progress lines for the loading screen (set by the precompile on its child; greenfield/render warm.rs)
 XUMA_DUMP_DIR          path   where the new core writes frame dumps: each frame target and the presented image as PNG with channel statistics (debug; greenfield/render dump.rs)
 XUMA_DUMP_EVERY        debug  seconds between frame dumps (default 10; greenfield/render dump.rs)
 XUMA_TARGETLESS        ab     0 = the new core skips draws with no target bound (counted); the slowdown once they ran (greenfield/render front.rs)

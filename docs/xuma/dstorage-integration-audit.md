@@ -42,13 +42,13 @@ Short answer:
 
 | | Darner | XUMA |
 |---|---|---|
-| DirectStorage HLE | `D:crates/darner-hle/src/modules/dstorage.rs` (4,922 lines, 48 tests) | `X:crates/boxon-hle/src/modules/vk_hle/dstorage.rs` (3,113 lines, 19 tests) |
+| DirectStorage HLE | `D:crates/darner-hle/src/modules/dstorage.rs` (4,922 lines, 48 tests) | `X:crates/xuma-hle/src/modules/vk_hle/dstorage.rs` (3,113 lines, 19 tests) |
 | Start order of a queue | in `Lanes::start` (head only) | `dstorage/admit.rs` (`next_startable`, 3 tests) |
 | Contract tests | none | `dstorage/contract_tests.rs` (T8.1-T8.4) |
 | Stream log | `stream_log` module inside `dstorage.rs` (1383-1476) | `dstorage/stream_log.rs` (per stage, per class) |
 | Native Windows reads | `dstorage/native_dstorage.rs` (85 lines), `D:tools/native-dstorage-bridge/bridge.cpp` (206 lines) | none |
 | Decoded-result cache | `dstorage/store.rs` (1,080 lines, 9 tests) | none |
-| BCPack decoder | `D:crates/darner-formats/src/bcpack.rs` (3,900 lines, 18 tests), `bcpack_bc2_tables.rs`, `bcpack_goldens.rs` + `bcpack_goldens/bc1..bc7.rs` (1,076 cases) | `X:crates/boxon-formats/src/bcpack.rs` (1,711 lines, 15 tests) |
+| BCPack decoder | `D:crates/darner-formats/src/bcpack.rs` (3,900 lines, 18 tests), `bcpack_bc2_tables.rs`, `bcpack_goldens.rs` + `bcpack_goldens/bc1..bc7.rs` (1,076 cases) | `X:crates/xuma-formats/src/bcpack.rs` (1,711 lines, 15 tests) |
 | BCPack tables | `bcpack-tables.bin` (77,982 bytes) | same file, **byte-identical** (SHA-256 `1f1d4760...01c36b` on both) |
 | Destination in-flight index | `IN_FLIGHT` (`dstorage.rs` 3028-3055), consumer `D:crates/darner-hle/src/pager.rs` | none (diagnostics only: `kept` ledger, `xmem::identities_at`) |
 | Write reports | `darner_gpu::stream_memory_written` / `title_memory_written` | `umem::derived::wrote` / `wrote_pages` (C8), `e1watch`, `texpath` |
@@ -309,7 +309,7 @@ XUMA (`into_destination` 1732-1880):
   for raw reads (1821-1830); pages faulted home before a kernel read (1835-1841).
 * Reports: `umem::derived::wrote` (address) or `wrote_pages` (page numbers) before the status
   (`work` 757-773), `e1watch::after_ds_write`, page history, the `kept` ring and ledger
-  (`BOXON_DS_KEEP`, `BOXON_DS_LEDGER`), a warning when a queue-ordered page-mapping copy is
+  (`XUMA_DS_KEEP`, `XUMA_DS_LEDGER`), a warning when a queue-ordered page-mapping copy is
   pending over the destination (1739-1747).
 * Identity: read for the stream log only (`Note::enqueued` 1097-1103, `destination_note`
   1968-1976: "MOVED").
@@ -463,7 +463,7 @@ executed an unrelocated value; the resource is committed memory, not a pool view
    the request at execution (`into_destination` 1842-1843). Memory freed and handed out again
    since the enqueue is written as if nothing happened.
 3. *No order between queues.* `admit::next_startable` orders overlapping address destinations
-   inside one lane only. Overlaps across lanes are counted only with `BOXON_DS_LEDGER`
+   inside one lane only. Overlaps across lanes are counted only with `XUMA_DS_LEDGER`
    (`kept::record` 2957-2982, `cross_lane`, info level); the status of one queue says nothing
    about another queue's request into the same bytes.
 4. *File object lifetime* (section 3.4): a use after free if the title releases a file with
@@ -529,7 +529,7 @@ that changes behaviour silently; diagnostics stay named and off by default.
   A difference is a counted rule-32 error naming the request, both identities and the transition
   between them.
 * Overlapping requests of different queues pending at the same time: counted always (today only
-  with `BOXON_DS_LEDGER`), rule-32.
+  with `XUMA_DS_LEDGER`), rule-32.
 * A destination page the ledger does not know: counted, rule-32 (C0: no unledgered write).
 * The C8 page-list report uses the pages the request wrote.
 * The 1,076 cases run against the present decoder, as a test (needs decision L2 c).

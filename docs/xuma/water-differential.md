@@ -11,7 +11,7 @@ is not a fill, a refusal, a forced refill, an eviction or a budget event that th
 the *contents* of something, or an order the logs do not record. Two markers tell the outcome
 within 45 s of the boat scene's start. The first-ranked cause left by the code is a write path that
 is dropped without a count (H1); its instrument is on this branch. One existing switch
-(`BOXON_PEEK`) cuts the problem in two in the same run (H2).
+(`XUMA_PEEK`) cuts the problem in two in the same run (H2).
 
 ## 1. When the water is decided
 
@@ -173,12 +173,12 @@ on the production path. Not prepared here: the hypothesis is not confirmed.
 ### H2. The top-down water height map the CPU reads is empty or wrong (the read-back chain, C3/C6)
 
 The 256x256 R32_FLOAT map at `0xfcbc60000+0x40000` is written back to title memory from F+1 in
-every run. The one run that watched it (vk98, `BOXON_PEEK`) shows zeros until F, then **all 65,536
+every run. The one run that watched it (vk98, `XUMA_PEEK`) shows zeros until F, then **all 65,536
 words equal to 1,000,000.0** for the 19 s the run lasted after F; whether that run had water is
 not known (it ended before the first boat screenshot). No run with a known outcome has this data.
 
 **Check (existing switch, no code change):**
-`BOXON_PEEK=fcbc60000:40000,dc12d0000:80000,dc08b0000:40000` (about 1 MiB read each second through
+`XUMA_PEEK=fcbc60000:40000,dc12d0000:80000,dc08b0000:40000` (about 1 MiB read each second through
 ReadProcessMemory). In a run without water (M1), from F on:
 * all words 1,000,000.0, or zeros: the height raster drew no water. The loss is upstream of the
   map: the water geometry it rasterizes or the draws themselves (H4), not the simulation's state;
@@ -205,7 +205,7 @@ effect if H2 shows the map empty from F+1 (10 s before that texture exists).
 ## 6. Next run
 
 Non-STRICT (a discovery run), on this branch's build, with
-`XUMA_TEXPATH=1 BOXON_PEEK=fcbc60000:40000,dc12d0000:80000,dc08b0000:40000` added to the usual
+`XUMA_TEXPATH=1 XUMA_PEEK=fcbc60000:40000,dc12d0000:80000,dc08b0000:40000` added to the usual
 switches. 600 s are enough: F is near `s510`, M1 answers by about `s560`. Read, in this order: M1
 (the outcome), the peek lines from F on (H2), the `guard reports over GPU-written copies` count and
 its per-texture lines against `texpath.txt` (H1), the textures made just after F (H4). The same

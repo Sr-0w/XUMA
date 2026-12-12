@@ -24,7 +24,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
-/// Hardware ray tracing (`BOXON_HW_RT=1`): the console's traversal loops
+/// Hardware ray tracing (`XUMA_HW_RT=1`): the console's traversal loops
 /// lifted to DXR 1.1 `RayQuery` (from SandBar-developer/VIctory-SandBar
 /// 1f07fbe3; ported there from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c;
 /// original by dakisback2 85b0b11b, GPL-3.0).
@@ -629,7 +629,7 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
-    /// The lifted ray queries (`BOXON_HW_RT=1`, [`rayquery`]); empty otherwise.
+    /// The lifted ray queries (`XUMA_HW_RT=1`, [`rayquery`]); empty otherwise.
     rq: rayquery::Plan,
     /// `RayQuery` handle per lifted query.
     rq_handles: HashMap<usize, V>,
@@ -1488,7 +1488,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence; the fence alone with
-/// `BOXON_GROUP_SYNC=0` ([`super::group_sync`]).
+/// `XUMA_GROUP_SYNC=0` ([`super::group_sync`]).
 fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
@@ -1667,11 +1667,11 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
 }
 
 
-/// `BOXON_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
+/// `XUMA_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var_os("BOXON_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::env_var_os("XUMA_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -1763,7 +1763,7 @@ thread_local! {
 
 /// Runs `translate` with first halves of interpolations evaluated as the
 /// pair they start: the translation of a program refused with
-/// [`FIRST_HALF`] (`BOXON_FIRST_HALF=0`: refused again, as before).
+/// [`FIRST_HALF`] (`XUMA_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let before = FIRST_HALF_PAIRS.replace(true);
     let result = translate();
@@ -2038,7 +2038,7 @@ impl<'a> Lower<'a> {
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         // The console's early depth test, where it asks for one and the
-        // switch is on (`BOXON_EARLY_DEPTH`).
+        // switch is on (`XUMA_EARLY_DEPTH`).
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
             && super::early_depth_of(*db_shader_control, &s.outputs, super::early_depth())
                 == super::EarlyDepth::Given
@@ -2165,8 +2165,8 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                // `BOXON_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                if wave == 64 && crate::env_var_os("BOXON_WAVE_WHY").is_some() {
+                // `XUMA_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
+                if wave == 64 && crate::env_var_os("XUMA_WAVE_WHY").is_some() {
                     let mut why: Vec<&str> = Vec::new();
                     for i in insts() {
                         let n = i.name();
@@ -2373,7 +2373,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && crate::env_var_os("BOXON_FIRST_HALF").is_none_or(|v| v != "0") {
+                if FIRST_HALF_PAIRS.get() && crate::env_var_os("XUMA_FIRST_HALF").is_none_or(|v| v != "0") {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -2409,7 +2409,7 @@ impl<'a> Lower<'a> {
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
-                    super::own_bits::find(p, x.st, crate::env_var_os("BOXON_WAVE_WHY").is_some())
+                    super::own_bits::find(p, x.st, crate::env_var_os("XUMA_WAVE_WHY").is_some())
                 }
                 _ => Default::default(),
             },
@@ -3064,9 +3064,9 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    /// Diagnostics only (`BOXON_HW_RT_DUMP_BLOCKS=a-b`, `BOXON_HW_RT_DUMP_REGS=r,..`, with `BOXON_HW_RT_WHY=2`).
+    /// Diagnostics only (`XUMA_HW_RT_DUMP_BLOCKS=a-b`, `XUMA_HW_RT_DUMP_REGS=r,..`, with `XUMA_HW_RT_WHY=2`).
     fn debug_dump(&self) {
-                if let Ok(r) = crate::env_var("BOXON_HW_RT_DUMP_BLOCKS") {
+                if let Ok(r) = crate::env_var("XUMA_HW_RT_DUMP_BLOCKS") {
                     let (lo, hi) = r.split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(0))).unwrap_or((0, 0));
                     for b in lo..=hi.min(self.x.p.blocks.len() - 1) {
                         let blk = &self.x.p.blocks[b];
@@ -3079,7 +3079,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                if let Ok(regs) = crate::env_var("BOXON_HW_RT_DUMP_REGS") {
+                if let Ok(regs) = crate::env_var("XUMA_HW_RT_DUMP_REGS") {
                     let want: Vec<u8> = regs.split(',').filter_map(|x| x.parse().ok()).collect();
                     for (b, blk) in self.x.p.blocks.iter().enumerate() {
                         for (i, inst) in blk.insts.iter().enumerate() {
@@ -3093,7 +3093,7 @@ impl<'a> Lower<'a> {
                 }
     }
 
-    /// Diagnostics (`BOXON_HW_RT_WHY=2`): the IR values whose lowered form is instruction `i`.
+    /// Diagnostics (`XUMA_HW_RT_WHY=2`): the IR values whose lowered form is instruction `i`.
     fn vals_debug_for(&self, i: u32) -> Vec<(Value, String)> {
         self.vals
             .iter()
@@ -3258,7 +3258,7 @@ impl<'a> Lower<'a> {
             let (rb, _) = self.s.m.where_is(read);
             let ir = rb.and_then(|d| self.block.iter().position(|x| *x == Some(d)));
             rayquery::REFUSED_QUERY.set(ir.and_then(|ir| self.rq.query_list.iter().find(|q| q.loop_blocks.contains(&ir)).map(|q| q.header)));
-            if crate::env_var("BOXON_HW_RT_WHY").ok().as_deref() == Some("2") {
+            if crate::env_var("XUMA_HW_RT_WHY").ok().as_deref() == Some("2") {
                 let ir_of = |blk: Option<usize>| blk.and_then(|d| self.block.iter().position(|x| *x == Some(d)));
                 let (rb, rop) = self.s.m.where_is(read);
                 let (bb, bop) = if by == u32::MAX { (None, "a branch".to_owned()) } else { self.s.m.where_is(by) };
@@ -4075,7 +4075,7 @@ impl<'a> Lower<'a> {
         if super::lowering() & super::lowering::NO_DIAG == 0 {
             self.count_past(lo, hi, high, end, guard);
         }
-        // Diagnostic (`BOXON_PAGE_USAGE=1`, pass A v2: what the GPU reads by address): the first
+        // Diagnostic (`XUMA_PAGE_USAGE=1`, pass A v2: what the GPU reads by address): the first
         // active lane of each access marks its 64 KiB page in a bitmap after the per-shader table
         // (`shader.rs` `PAGE_USAGE_AT`), which the host reads and clears each present.
         if super::shader::page_usage() {
@@ -5394,7 +5394,7 @@ impl<'a> Lower<'a> {
                 continue;
             }
             if let Some(inst) = blk.insts.iter().find(|inst| inst.reads.iter().any(|(_, v)| seen.contains(v))) {
-                if crate::env_var("BOXON_HW_RT_WHY").ok().as_deref() == Some("2") {
+                if crate::env_var("XUMA_HW_RT_WHY").ok().as_deref() == Some("2") {
                     eprintln!("HWRT-MASK-READ exit B{b} phi {:?} {:?}: B{bb} {:#x} {} reads {:?} (loop values {leaves:?})", phi.reg, phi.value, inst.machine.offset, inst.name(), inst.reads);
                     for l in &leaves {
                         let d = self.def_block.get(l).copied();
@@ -6305,8 +6305,8 @@ impl<'a> Lower<'a> {
             // shortcut: outputs past the cap even at the lane count are
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
-            // Experiment (`BOXON_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && crate::env_var_os("BOXON_MESH_OUTPUT_STRICT").is_some() {
+            // Experiment (`XUMA_MESH_OUTPUT_STRICT=1`): they are refused.
+            if !fits(mesh) && crate::env_var_os("XUMA_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -8063,7 +8063,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the dwords of one console load are read by one call for up
-    /// to four of them (`bitcode::opt::WIDE` of `BOXON_SHADER_OPT`), not
+    /// to four of them (`bitcode::opt::WIDE` of `XUMA_SHADER_OPT`), not
     /// by a call each.
     fn wide_loads() -> bool {
         super::shader_opt() & super::bitcode::opt::WIDE != 0
@@ -8552,7 +8552,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            if crate::env_var_os("BOXON_DESC_WHY").is_some() {
+            if crate::env_var_os("XUMA_DESC_WHY").is_some() {
                 eprintln!(
                     "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
                     inst.machine.offset,
@@ -11622,12 +11622,12 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
-                        // shortcut: `BOXON_FIRSTLANE_OWN=1` takes the host wave's own
+                        // shortcut: `XUMA_FIRSTLANE_OWN=1` takes the host wave's own
                         // first lane, exact when the value is the same in every lane of
                         // the console wave (ray-tracing builder scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if *OWN.get_or_init(|| crate::env_var_os("BOXON_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
+                        if *OWN.get_or_init(|| crate::env_var_os("XUMA_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
                             return int(self, mine);
                         }
                         need(self.cur_ir);
@@ -15976,12 +15976,12 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `BOXON_STRICT_JOINS` set (the offline pack
+        // shortcut: only with `XUMA_STRICT_JOINS` set (the offline pack
         // listing sets it to count them): programs that translate today
         // stop by name with it (e.g. interpolation-half or mesh shaders);
         // until those are lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| crate::env_var_os("BOXON_STRICT_JOINS").is_some());
+        let strict = *STRICT.get_or_init(|| crate::env_var_os("XUMA_STRICT_JOINS").is_some());
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
@@ -16706,7 +16706,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ours marks joins read through joins only with BOXON_STRICT_JOINS (some programs stop otherwise)"]
+    #[ignore = "ours marks joins read through joins only with XUMA_STRICT_JOINS (some programs stop otherwise)"]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
             0xF490_0180,

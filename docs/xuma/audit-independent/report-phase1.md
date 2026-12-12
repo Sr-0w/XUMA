@@ -7,7 +7,7 @@ report was committed. Nothing was built or run; every statement below comes from
 Method and limits. The chain is about 100,000 lines. I read in full or in large part: umem
 `ledger.rs`, `inflight.rs`, `timeline.rs`, `binds.rs`, the registry core of `derived.rs`, the
 mapping/pool/free paths of `lib.rs` and `mapping.rs`, `homes.rs` (migration), `budget.rs`
-(`allocate_memory`), `loud.rs`; boxon-hle `xmem.rs` (allocation, free, map, unmap, alias, write
+(`allocate_memory`), `loud.rs`; xuma-hle `xmem.rs` (allocation, free, map, unmap, alias, write
 paths), `umem.rs` (pool allocator); xuma-gpu-vk `maporder.rs`, `fence.rs`, `queue.rs` (signal,
 present gate, page mappings), `vklive.rs` (fence watcher); vkback `submit.rs`, `maporder.rs`,
 `live.rs` (Execute path, remaps), `derived.rs` (`derived_reach`), `refresh.rs`, `hwrt.rs` (keeps,
@@ -29,11 +29,11 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 | Fact | Where it lives (real owner) | Other holders of the same fact |
 |---|---|---|
 | Title page numbers, backing, generation, views per page | `umem::ledger::Ledger` (global mutex) | see next rows |
-| What each title address shows for the CPU (views, placeholders) | boxon-hle `xmem.rs` `PHYSICAL: Physical { views, holes }` + Windows itself | ledger `at` index (updated by `views_shown`/`views_hidden` as a *mirror*, `xmem.rs:954-1002`) |
+| What each title address shows for the CPU (views, placeholders) | xuma-hle `xmem.rs` `PHYSICAL: Physical { views, holes }` + Windows itself | ledger `at` index (updated by `views_shown`/`views_hidden` as a *mirror*, `xmem.rs:954-1002`) |
 | Section behind a backing, section lifetime | `xmem.rs` `SECTIONS` (refcount per allocation call) | ledger (page presence) |
 | What each title address shows for the GPU (sparse binds) | `umem::Memory::state` (`maps`, `chunk_maps`, `pools[].backing`, `pending`, `stale`) + lock-free `Lookup` | ledger; xmem `viewspace` |
 | Where a pool page's bytes are (RAM chunk or VRAM page) | `State::moved` / `pinned` / `PARKED` (`homes.rs`), opt-in | ledger says `Backing::Pool(offset)` regardless |
-| Pool offset allocator | boxon-hle `umem.rs` `PagePool.free` | umem `PoolState.backing` (chunks) |
+| Pool offset allocator | xuma-hle `umem.rs` `PagePool.free` | umem `PoolState.backing` (chunks) |
 | Order of binds vs GPU work | `binds.rs` `Order` (bind timeline, `reader_submitted`, `reader_reserved`) | none |
 | Retirement of memory | umem `graveyard`, `retiring`, `dev_graveyard` | budget "retiring" bookings (separate release point) |
 | Derived objects and their validity | `umem::derived::Registry` (from ledger transitions + `wrote`) | vkback `TexWatch` (`by_title`, `by_dev`, dirty/forced/deferred), `placed_ids`, `srclife` sweeps, hwrt `map` |
@@ -256,7 +256,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
   fills from title memory when its GPU work runs; the guard is armed later by a separate op; a CPU
   write in between is lost "until the next write". With a remap under way arming is deferred a
   batch.
-* (b) **Kernel reads** (`ReadFile`/`fread`): boxon-hle `files.rs` (630-658), `watch.rs`
+* (b) **Kernel reads** (`ReadFile`/`fread`): xuma-hle `files.rs` (630-658), `watch.rs`
   `kernel_writing` (1842-1872): opened before the read, nothing reported after the bytes land; for
   overlapped I/O the token is dropped when the call returns pending.
 * (c) **Notes resolved late**: `refresh.rs:75-79` + `derived.rs:444-456`: an event-stream note
@@ -369,7 +369,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 #### P1-12. Physical-page recycling is per allocation call, and a refused pool allocation falls back to a section silently (verified, demonstrated)
 
 * **Where**: `xmem.rs` `Sections::release` (828-849), `XMemFreePhysicalPages` (1103-1119),
-  `XMemAllocatePhysicalPages` (1072-1079, comment "Few (three on the title)"); boxon-hle `umem.rs`
+  `XMemAllocatePhysicalPages` (1072-1079, comment "Few (three on the title)"); xuma-hle `umem.rs`
   `pool_alloc` (544-570: rounded up to whole chunks; `None` + `tracing::warn!` "physical pages left
   on a section"), `pool_free` (576-598).
 * **Contract**: C0 (`Free` state and reuse), C1 (one identity type), brief (universal, no legacy
@@ -408,7 +408,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 #### P1-14. Queue-ordered page-mapping copies: source identity resolved at apply time, a 5 s give-up that lets the queue go on, failures logged once, and an adapter that applies unrelated transitions early (verified, demonstrated; consequence plausible)
 
 * **Where**: xuma-gpu-vk `maporder.rs` (header: "The source pool pages are read when the remap
-  runs"; `SOURCE_IDS`/`BOXON_REMAP_IDCHECK` diagnostic, off by default, warn-only); `xmem.rs`
+  runs"; `SOURCE_IDS`/`XUMA_REMAP_IDCHECK` diagnostic, off by default, warn-only); `xmem.rs`
   `map_alias` (source from `physical.slice_at(from + k)` at apply); vkback `maporder.rs`
   `wait_done` (`WAIT_LIMIT` 5 s) and `live.rs:837-839` (log line "ERROR ... its queue goes on
   without it", not `loud`); xuma-gpu-vk `queue.rs` `apply_page_mappings` (517-520: one
@@ -430,7 +430,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 
 #### P1-15. The tests do not exercise the production memory path, and the invariants are checked only in tests (verified for the two central facts, rest single pass)
 
-* **Where**: boxon-hle `umem.rs` `enabled()` (90-93: `if cfg!(test) { return false; }`): every
+* **Where**: xuma-hle `umem.rs` `enabled()` (90-93: `if cfg!(test) { return false; }`): every
   xmem unit test runs the section path that production uses only as the fallback of P1-12;
   `show_pool`, the batched pool operations, GPU-only views, `pool_free` and `Backing::Pool` have no
   test from the HLE entry points. vkback `tests/memory_contracts.rs` `Title` (345-389) calls
@@ -440,7 +440,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
   `derived::wrote`, the ledger or the guards. `Ledger::check`/`Registry::check`: tests only.
   `unbooked_calls` is a textual scan of two directories.
 * **Contract**: brief ("tests should exercise the production paths"); C0-C8 validation.
-* **Correction**: one integration crate linking boxon-hle, umem and vkback on a device, driving
+* **Correction**: one integration crate linking xuma-hle, umem and vkback on a device, driving
   `XMem*`, the DirectStorage entry points and the real renderer; invariant checks in STRICT
   production (per transaction or periodic).
 * **Test**: that crate's remap/alias/partial-failure/content cases on the pool path.
@@ -514,7 +514,7 @@ mechanism is in the code, the trigger depends on what the title does), **hypothe
 ### P3
 
 * Budget unit tests on synthetic books; two probes assert nothing; `t4_submit_race` ignored.
-* `titlewrite.rs` (`BOXON_COPY_BESIDE`/`BOXON_STORE_BESIDE`, off): inherited check-then-skip write
+* `titlewrite.rs` (`XUMA_COPY_BESIDE`/`XUMA_STORE_BESIDE`, off): inherited check-then-skip write
   path, not atomic against other writers.
 * DirectStorage `close_lane` drops unstarted reads and their statuses (console behaviour
   unverified: hypothesis).

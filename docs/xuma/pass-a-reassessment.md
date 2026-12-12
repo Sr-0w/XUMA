@@ -34,7 +34,7 @@ without a larger limit, lower fidelity, hidden overruns or more eviction).
 * Code read: `greenfield/umem/src` (homes.rs, devheap.rs, ledger.rs, inflight.rs, lib.rs
   `memory_of`, budget.rs accounts), `greenfield/vkback/src` (imgmake.rs, arena.rs, residency.rs,
   srclife.rs `texture_place`, fill.rs, dev.rs buffers, twin.rs, exact.rs, texback.rs, hwrt.rs
-  `hwrt_provision`, tmem.rs), `crates/boxon-hle/src/modules/vk_hle` (viewspace.rs, the callers of
+  `hwrt_provision`, tmem.rs), `crates/xuma-hle/src/modules/vk_hle` (viewspace.rs, the callers of
   `home_write_*`), `greenfield/frame/src/texture.rs`.
 * Logs: the periodic `memory:`, `budget:`, `budget reclaim:`, `textures watched`, `umem homes`,
   `umem pool pages by view space` lines and the rule-32 lines of vk198 to vk204 (`err.log`).
@@ -303,7 +303,7 @@ the lead adopts it.
 | Device heap for homes (`devheap.rs`) | Delete with it | 131 lines, trivial to write again as a ledger backing |
 | HLE writes by home, kernel touch (`home_write_*`, `touch_for_kernel`) | Delete with it | Dormant branches on three production write paths |
 | Hot-set PoC (`UMEM_HOMES_POC`, `set_hot_pages`) | Delete | Negative result recorded (vk90) |
-| Use diagnostics (`VKB_USAGE`, `BOXON_PAGE_USAGE`, `cpuprobe.rs`, `viewspace.rs`) | Keep | The measures pass H needs; outside production paths |
+| Use diagnostics (`VKB_USAGE`, `XUMA_PAGE_USAGE`, `cpuprobe.rs`, `viewspace.rs`) | Keep | The measures pass H needs; outside production paths |
 | In-place linear images | Keep, adapt | Generalise the gates from the driver's answers (T-A); count bytes |
 | In-place pins | Delete with homes (else adapt) | Never released; meaningless without migration |
 | Texture copies, GPU fill, watch, refresh | Keep, adapt | Conversion-only representation; staging and tables out of VRAM (R3) |
@@ -331,7 +331,7 @@ with hardware RT on (the pressure comes from RT memory too).
 | S3 | R2: arena classes; reserve and placement by largest range | `arena.rs` unit: interleaved lifetimes and sizes, then a 64 MiB piece is found without a new block; `memory_contracts`: `e2_rt_heaps_take_arena_room_at_the_limit_without_an_overrun` with fragmented copy blocks; new `e3_shown_copies_targets_and_rt_fit_at_the_limit_without_an_overrun`; the `p1_11_*` tests | E1, E2; C4 (retire by the timeline) | S0; E1, E2 done | Non-STRICT boat and cut scenes: overruns 0, fragments by class, evictions at the limit 0; then STRICT, several consecutive |
 | S4 | R4, R6: target identity by pages, first use; twins where written | `memory_contracts`: two descriptions over one page range share one piece, a write through one makes a read through the other read the authority or rule-32; an unused target holds no memory; a remap drops the piece at its position | C9.3, C1, C5 | closure B2 (title-memory footprint of images), B1; S0's figures to decide whether it is worth it | Non-STRICT: GPU-written bytes against the union of their page ranges; fidelity sheet; then STRICT |
 | S5 | R5: in-place linear images for the shapes S1 allows | `memory_contracts` `t5_*` per shape (levels, layers, block compressed, 3D, linear target): in place, the CPU's write is the GPU's read, dropped at a remap's position | C1, C8 (nothing to fill), C9 (B2 for targets) | S1; B2 for targets | Non-STRICT: in-place bytes up, copies down by the same bytes; then STRICT |
-| S6 | Delete homes, devheap, HLE home branches, PoC, pins, GTT spill; ARCHITECTURE.md section 3 states the policy of section 9 | `boxon-hle/tests/xmem_pool.rs` and `xmem_pool_pressure.rs` pass with the branches gone; `umem/tests/contracts.rs` | C0 (no page fact outside the ledger) | the lead's decision on section 9; S3 validated before the spill goes | Non-STRICT then STRICT: unchanged counters |
+| S6 | Delete homes, devheap, HLE home branches, PoC, pins, GTT spill; ARCHITECTURE.md section 3 states the policy of section 9 | `xuma-hle/tests/xmem_pool.rs` and `xmem_pool_pressure.rs` pass with the branches gone; `umem/tests/contracts.rs` | C0 (no page fact outside the ledger) | the lead's decision on section 9; S3 validated before the spill goes | Non-STRICT then STRICT: unchanged counters |
 | S7 | E3-7 | none new | all | S2, S3 at least; DS-0..DS-4 and groups A-D for the closure as a whole | STRICT runs, RT on, boat scene and cut scenes: 0 overruns, 0 waits at the limit, census: derived bytes are conversion-only |
 
 Order and reasons: S0 and S1 cost nothing and decide S4 and S5. S2 and S3 remove the deficit by

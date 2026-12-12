@@ -129,9 +129,9 @@ impl Shader {
                 TRANSLATING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let done = translate(&self.container);
                 TRANSLATING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                // `BOXON_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                // `XUMA_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = boxon_core::env::var_os("BOXON_SHADER_SAVE") {
+                if let Some(dir) = xuma_core::env::var_os("XUMA_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
@@ -223,7 +223,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// (`XboxBvhBuilder.dll`; its programs are the ones with a spilled user-data table). The
 /// decision goes to vkback with the pipeline (`Entry::PipelineBuilder`), which runs the builder;
 /// the PE side sends no slot reads for its dispatches (`draw::State::dispatch`), as before:
-/// `BOXON_BVH_BUILDER=1` (legacy D3D12 switch) is unused here.
+/// `XUMA_BVH_BUILDER=1` (legacy D3D12 switch) is unused here.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     use xuma_vkshader::{Container, FourCC};

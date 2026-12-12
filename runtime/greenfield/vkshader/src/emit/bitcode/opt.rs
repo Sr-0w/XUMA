@@ -27,7 +27,7 @@
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
 //!
-//! Which passes run is `emit::shader_opt()` (`BOXON_SHADER_OPT`), part of
+//! Which passes run is `emit::shader_opt()` (`XUMA_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
@@ -65,7 +65,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`BOXON_SHADER_OPT=127` asks
+/// which no card has shown a gain for yet (`XUMA_SHADER_OPT=127` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
 
@@ -87,7 +87,7 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
-    /// DXR 1.1 inline ray tracing (`RayQuery`, `BOXON_HW_RT`).
+    /// DXR 1.1 inline ray tracing (`RayQuery`, `XUMA_HW_RT`).
     pub raytracing_tier_1_1: bool,
 }
 

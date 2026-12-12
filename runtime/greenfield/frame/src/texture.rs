@@ -13,7 +13,7 @@
 //! Contents come from one of three sources ([`Source`]): `host.bin` (the
 //! host copy of a host-only texture at the window start), title memory
 //! (detiled with `tiling`; of the pipe/bank XOR modes only `SW_64KB_R_X`
-//! textures the GPU does not write, through boxon-formats' `xor` equation),
+//! textures the GPU does not write, through xuma-formats' `xor` equation),
 //! or none (render targets, depth and UAV textures in XOR modes: the host
 //! renders them, the capture holds them in `host.bin` or not at all; other
 //! XOR layouts have no equation).
@@ -210,7 +210,7 @@ impl TextureInfo {
             match (tiling, address, tiled_bytes) {
                 _ if desc.samples > 1 => Source::None("multisampled: not in title memory"),
                 // GPU-written XOR textures (render target, depth, UAV) are the host's: never filled
-                // from title memory, as `boxon-gpu` (`staging`: "host
+                // from title memory, as `xuma-gpu` (`staging`: "host
                 // render targets never stage title data"). The others are filled like any swizzled
                 // texture where the layout has an address equation (`SW_64KB_R_X`, tiling.rs).
                 // Depth in an XOR swizzle mode stays host-rendered (its compression and twins are
@@ -580,7 +580,7 @@ mod tests {
         let runs = info.detile_runs().unwrap();
         assert!(runs.iter().all(|r| r[0] + r[2] <= tiled_bytes && r[1] + r[2] <= info.contents_bytes));
         // The CPU detile reads the held prefix alone too (live.rs reads `tiled_bytes` of title
-        // memory), with the levels the whole texture's detile gives (boxon-formats).
+        // memory), with the levels the whole texture's detile gives (xuma-formats).
         let full: Vec<u8> = (0..whole).map(|i| (i * 7 >> 3) as u8).collect();
         let held = info.detile(&full[..tiled_bytes as usize]).unwrap();
         let whole_out = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap().detile(&full).unwrap();
@@ -602,7 +602,7 @@ mod tests {
         let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
         assert_eq!(info.tiling, Tiling::Xor(27));
         let Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!("{:?}", info.source) };
-        let eq = boxon_formats::xor::RenderXor::new(false, 4, 513, 357).unwrap();
+        let eq = xuma_formats::xor::RenderXor::new(false, 4, 513, 357).unwrap();
         assert_eq!(tiled_bytes, eq.size());
         let tiled: Vec<u8> = (0..tiled_bytes).map(|i| (i * 13 >> 2) as u8).collect();
         let out = info.detile(&tiled).unwrap();

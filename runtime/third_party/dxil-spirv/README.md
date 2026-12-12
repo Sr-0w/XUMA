@@ -9,7 +9,7 @@ for buffer loads/stores, atomic binop and cmpxchg), used by `xuma-vkshader`'s by
 signed zeros kept, as on the console's GPU: found by the Vulkan test host, shader-harness.md).
 
 The tool XUMA runs is `dxil-probe` (`runtime/greenfield/vkback/tools/probe.cpp`), linked against
-this build and installed with `dxil-spirv-c-shared.dll` in `%USERPROFILE%\.local\share\boxon\vkback\`.
+this build and installed with `dxil-spirv-c-shared.dll` in `%USERPROFILE%\.local\share\xuma\vkback\`.
 
 Rebuild (Windows, VS 2022 Build Tools, CMake, Ninja):
 1. `git clone --recursive https://github.com/HansKristian-Work/dxil-spirv <dir>`, then in `<dir>`:

@@ -158,7 +158,7 @@ pub const fn tlas_hash(lo: u32, hi: u32) -> u32 {
 /// loop of the picked view, which runs once where a wave's lanes share one
 /// slice (a view picked per lane costs nothing while the lanes share it).
 /// Title addresses the GPU reaches lie below `1 << TITLE_ADDRESS_BITS`: the
-/// one definition of that limit (`boxon-hle` xmem, `xuma-gpu-vk` upload, and
+/// one definition of that limit (`xuma-hle` xmem, `xuma-gpu-vk` upload, and
 /// umem's title window, checked by vkback's tests, derive from it).
 pub const TITLE_ADDRESS_BITS: u32 = 37;
 /// See [`TITLE_ADDRESS_BITS`]: title bytes per view (2 GiB: a view's byte
@@ -172,13 +172,13 @@ pub const FLAT_PAST: u32 = FLAT_VIEWS + 1;
 pub const FLAT_PAST_TABLE: u32 = 64;
 /// See [`TITLE_ADDRESS_BITS`]: entries of that table (16 bytes each).
 pub const FLAT_PAST_ENTRIES: u32 = 1024;
-/// Diagnostic `BOXON_PAGE_USAGE=1` (pass A v2): a bitmap of the title's 64 KiB pages read by address
+/// Diagnostic `XUMA_PAGE_USAGE=1` (pass A v2): a bitmap of the title's 64 KiB pages read by address
 /// (2^21 bits for the 2^37-byte space), from this byte of the past-the-window buffer.
 pub const PAGE_USAGE_AT: u32 = FLAT_PAST_TABLE + FLAT_PAST_ENTRIES * 16;
 pub const PAGE_USAGE_BYTES: u32 = 1 << (super::shader::TITLE_ADDRESS_BITS - 16 - 3);
 
 /// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
-/// acceleration structures (`BOXON_HW_RT=1`, `rayquery.rs`): a console
+/// acceleration structures (`XUMA_HW_RT=1`, `rayquery.rs`): a console
 /// traversal loop lifted to a DXR 1.1 `RayQuery` reads its top-level
 /// structure through a root `RaytracingAccelerationStructure` SRV here, which
 /// the host binds to the host structure it built for the console one the
@@ -322,11 +322,11 @@ thread_local! {
     pub(crate) static MATTRACK_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether translations mark the pages they read by address (`BOXON_PAGE_USAGE=1`; part of the
+/// Whether translations mark the pages they read by address (`XUMA_PAGE_USAGE=1`; part of the
 /// translation cache key, xuma-gpu-vk shader_cache.rs).
 pub fn page_usage() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var("BOXON_PAGE_USAGE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::env_var("XUMA_PAGE_USAGE").is_ok_and(|v| v == "1"))
 }
 /// See [`TITLE_ADDRESS_BITS`]: bytes of each view (the last one ends with the window).
 pub const FLAT_VIEW_BYTES: u64 = (1 << FLAT_SLICE_BITS) + (1 << 16);
@@ -389,7 +389,7 @@ pub const VIRT_SLOTS: u64 = 0x7e00_0000_0000;
 /// The record tag (xuma-gpu-vk `descriptor::VIEW_TAG`, "vVIE").
 pub const VIEW_TAG_WORD: u32 = u32::from_le_bytes(*b"vVIE");
 
-/// Pass B, direct descriptors (`BOXON_DIRECT_DESC=1`, off by default; in the translation cache key, xuma-gpu-vk
+/// Pass B, direct descriptors (`XUMA_DIRECT_DESC=1`, off by default; in the translation cache key, xuma-gpu-vk
 /// shader_cache.rs): shaders read the heap slot's record from title memory and decode it
 /// (docs/xuma/pass-b.md).
 pub fn direct_desc() -> bool {
@@ -398,7 +398,7 @@ pub fn direct_desc() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::env_var("BOXON_DIRECT_DESC").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::env_var("XUMA_DIRECT_DESC").is_ok_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -1598,7 +1598,7 @@ impl Shader {
             .m
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
-        let ident = self.m.md_str("boxon");
+        let ident = self.m.md_str("xuma");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);

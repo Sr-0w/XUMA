@@ -4,7 +4,7 @@
 //! for the CPU to read. Here a texture is an image of ours (vkback's arena, DEVICE_LOCAL, RADV's
 //! optimal tiling), so its title memory keeps what it held before. Simulation passes write
 //! a 256x256 R32_FLOAT height map and an R32G32_FLOAT displacement map that CPU
-//! code samples for heightfield physics (run rw1, `BOXON_READ_WATCH=1`: about 30 title code
+//! code samples for heightfield physics (run rw1, `XUMA_READ_WATCH=1`: about 30 title code
 //! addresses read those kinds). Without them the simulation reads stale zero heights.
 //!
 //! Mechanism: a list in which an op reads a slot holding an unordered view of a texture of the
@@ -16,7 +16,7 @@
 //! with each run's tiled and linear offsets swapped) from that buffer into the title's umem memory.
 //! The bytes are in title memory once the list has run, before the fences behind it move: no CPU
 //! landing, no host copy (unlike the D3D12 path, whose title memory is ordinary memory: there the
-//! texels go to a readback buffer and are tiled by `boxon_formats::Layout::tile` on the CPU).
+//! texels go to a readback buffer and are tiled by `xuma_formats::Layout::tile` on the CPU).
 //! Bytes of the allocation no run covers (padding) are left alone, where xuma-gpu-vk rewrites them
 //! with what it read just before.
 //!
@@ -31,12 +31,12 @@
 //! through twins); a texture whose allocation changed (released/replaced/remapped tickets) is not
 //! written: here the job is rebuilt when the image or its GPU range changes and dropped with the
 //! image (`texback_gone` from `destroy_object`). Left out: the read-back buffer pool and
-//! `Layout::tile` (no CPU step). Different: kinds are a constant, not `BOXON_TEXTURE_BACK` (no
+//! `Layout::tile` (no CPU step). Different: kinds are a constant, not `XUMA_TEXTURE_BACK` (no
 //! toggle: the mechanism is what the console does; rule 2).
 //!
 //! shortcut (as the D3D12 path's): by kind, not by texture, so textures of these kinds the title
 //! never reads are written back too (~1 MB per such list), and a slot read counts as a write
-//! (the twins' rule). What would prove the kinds complete: xuma-gpu-vk's `BOXON_READ_WATCH` on a
+//! (the twins' rule). What would prove the kinds complete: xuma-gpu-vk's `XUMA_READ_WATCH` on a
 //! longer run than rw1.
 
 use crate::*;
@@ -470,7 +470,7 @@ impl VulkanBackend {
         // would do, plan item 8).
         self.note("texback: texture written back (first use; tiling, address)", || format!("{} {:?} swizzle {:?} mips {} at {address:#x}+{tiled_bytes:#x}, {} runs", what(), info.tiling, info.swizzle, info.mips, runs.len()));
         // G investigation: every written-back texture once, in full (the note keeps 9 samples), so the
-        // title memory the CPU reads can be watched (`BOXON_PEEK`).
+        // title memory the CPU reads can be watched (`XUMA_PEEK`).
         eprintln!("texback: written back: {} at {address:#x}+{tiled_bytes:#x} {:?}", what(), info.tiling);
         let words: Vec<u32> = runs.iter().flat_map(|r| [r[1] as u32, r[0] as u32, r[2] as u32]).collect();
         let Ok(rb) = self.d.buffer(umem::budget::Account::Staging, words.len() as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, true) else { return false };

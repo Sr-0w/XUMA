@@ -23,7 +23,7 @@ an index from addresses to derived objects, and no writer has a private channel 
 |---|---|---|---|---|
 | DirectStorage, address destination | `dstorage.rs` `work`, after the request ran, **whatever its result** | the destination range (`derived::wrote`) | the title's, at the write | done, not tested for the failed request (P1-5d) |
 | DirectStorage, page list | the same place, whatever the result | the pages by number (`derived::wrote_pages`); a page the ledger does not know is a rule-32 error | the title's | done, not tested |
-| Kernel read (`ReadFile`, `fread`) | `files.rs` `kernel_read_done`, when the call returned | the whole request (`derived::wrote`); a read still pending over memory an object is made from is a rule-32 error | the title's | done (boxon-hle test) |
+| Kernel read (`ReadFile`, `fread`) | `files.rs` `kernel_read_done`, when the call returned | the whole request (`derived::wrote`); a read still pending over memory an object is made from is a rule-32 error | the title's | done (xuma-hle test) |
 | HLE writes through `kernel_will_write` / `title_memory_written` (page windows, GPU-only views, homes) | xuma-gpu-vk `watch/live.rs` `live_wrote` | the range (`derived::wrote`) | the title's | done (xuma-gpu-vk test) |
 | The title's CPU stores | the page guards note the 64 KiB block; the note travels in the event stream (`WRITTEN`); `VulkanBackend::title_written` reports it | the block, as a write **by page** (`derived::wrote_at`, `Writer::TitlePage`) | the event the batch leads | done |
 | The renderer's own GPU writes into title memory (buffer copies, labels, read-backs, write-backs, exact-home write-backs) | `derived_gpu_wrote` | the range, `Writer::Gpu`, the writing copy excepted | the event being handled | unchanged |
@@ -234,7 +234,7 @@ Requests to the ledger's owner (step 1), none of them needed for what is done he
 | P1-2 | `a_copy_destination_keeps_receiving_writes_and_remaps` | vkback `tests/memory_contracts.rs` |
 | P1-3 | `a_remap_elsewhere_is_not_a_write_of_a_gpu_written_copy` (renderer), `a_mapping_change_is_not_a_write_and_a_writer_reports_its_bytes` (the hooks) | vkback `tests/memory_contracts.rs`, xuma-gpu-vk `watch.rs` |
 | P1-4 | `a_guard_report_is_told_by_page_through_every_view` | umem `derived.rs` |
-| P1-5b | `a_kernel_read_is_reported_when_its_bytes_are_there` | boxon-hle `files.rs` |
+| P1-5b | `a_kernel_read_is_reported_when_its_bytes_are_there` | xuma-hle `files.rs` |
 | P1-5c | `a_write_reported_at_a_position_reaches_the_views_of_that_position` | umem `derived.rs` |
 | exact write coverage | `an_exact_write_says_whether_it_covers_the_object` | umem `derived.rs` |
 
@@ -243,7 +243,7 @@ Results (before and after) are in section 10.
 ## 10. Implementation status (2026-12-06)
 
 Built and run on the branch (RX 7800 XT, no game run in progress at the time):
-* `cargo build --release -p boxon`: builds.
+* `cargo build --release -p xuma`: builds.
 * `cargo test --release -p umem`: lib 90 passed; one integration test fails,
   `sparse_mode::the_title_window_holds_every_title_address_at_its_own_offset` (umem's commit and
   locate, code this branch does not touch). **Not checked against the base**: a game run started
@@ -251,7 +251,7 @@ Built and run on the branch (RX 7800 XT, no game run in progress at the time):
 * `cargo test --release -p vkback --lib`: 191 passed, 3 ignored.
 * `cargo test --release -p vkback --test memory_contracts`: 17 passed, 1 ignored (T13, as before).
 * `cargo test --release -p xuma-gpu-vk --features vklive --lib a_mapping_change_is_not_a_write`:
-  passed. `cargo test --release -p boxon-hle --lib a_kernel_read`: passed. The other tests of these
+  passed. `cargo test --release -p xuma-hle --lib a_kernel_read`: passed. The other tests of these
   two crates were **not run** (xuma-gpu-vk's tests do not compile without `--features vklive`, as
   on the base).
 

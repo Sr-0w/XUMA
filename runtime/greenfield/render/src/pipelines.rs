@@ -68,7 +68,7 @@ pub const CACHE_PARTS: usize = 8;
 /// Part `k` of the render core's pipeline cache on disk, beside the shader store's databases.
 pub fn cache_file(k: usize) -> Option<std::path::PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(std::path::PathBuf::from(home).join(format!(".local/share/boxon/shader-store/xuma-render-s{k}.pcache")))
+    Some(std::path::PathBuf::from(home).join(format!(".local/share/xuma/shader-store/xuma-render-s{k}.pcache")))
 }
 
 /// The files of the render core's pipeline cache (contract.rs).

@@ -11,7 +11,7 @@
 //! log.txt) and to the warn sink (vk.log), then the process is killed. A strict abort is a finding
 //! to report, not a run to retry. Owner: loud-fail agent (greenfield/loud-fail, 2026-11-29).
 //! Reason: rule 32d, the gates run once per branch with it. Removal: not planned (a kept option).
-//! boxon-hle (PE side, no umem) has its own copy reading the same variable: `boxon_hle::loud`.
+//! xuma-hle (PE side, no umem) has its own copy reading the same variable: `xuma_hle::loud`.
 //!
 //! Thread: any caller's. The full lines go through the warn sink (vkback-bridge: its log writer
 //! thread, rule 31); only a strict abort writes in place, as the process ends anyway.

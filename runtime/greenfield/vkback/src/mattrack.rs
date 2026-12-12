@@ -282,7 +282,7 @@ impl VulkanBackend {
             t.words_at.clear();
         }
         for s in slots {
-            // A read the PE side left out (`BOXON_VKBACK_DEDUPE=check`): what the slot showed already.
+            // A read the PE side left out (`XUMA_VKBACK_DEDUPE=check`): what the slot showed already.
             let a = s.addr & !crate::live::DEDUPED;
             t.words_at.insert(a, s.words);
         }

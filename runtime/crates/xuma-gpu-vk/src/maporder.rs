@@ -26,14 +26,14 @@ static PENDING: Mutex<BTreeMap<u64, (u64, Vec<PageOp>)>> = Mutex::new(BTreeMap::
 /// so a CPU write (DirectStorage) can tell it lands where a queue-ordered remap is still to come.
 static PENDING_DESTS: Mutex<BTreeMap<u64, Vec<(u64, u64)>>> = Mutex::new(BTreeMap::new());
 
-/// Diagnostic (corruption G, `BOXON_REMAP_IDCHECK=1`): per remap, the hash of its source pool pages'
+/// Diagnostic (corruption G, `XUMA_REMAP_IDCHECK=1`): per remap, the hash of its source pool pages'
 /// physical identities at the call, compared when it is applied: a difference means the title changed
 /// the pool's pages between its call and our (late) apply, so the copy maps other pages than at the call.
 static SOURCE_IDS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 pub(crate) fn idcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BOXON_REMAP_IDCHECK").is_ok_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var("XUMA_REMAP_IDCHECK").is_ok_and(|v| v != "0"))
 }
 
 /// The hash of the source pages' identities of `ops` (title thread, outside the event lock).
@@ -59,22 +59,22 @@ fn check_sources(seq: u64, ops: &[PageOp]) {
     if source_ids(ops) != Some(then) {
         let c = CHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if c <= 20 || c.is_power_of_two() {
-            tracing::warn!(seq, changed = c, checked = n, "BOXON_REMAP_IDCHECK: a page-mapping copy's source pool pages changed between the call and its apply");
+            tracing::warn!(seq, changed = c, checked = n, "XUMA_REMAP_IDCHECK: a page-mapping copy's source pool pages changed between the call and its apply");
         }
     } else if n.is_power_of_two() && n >= 1024 {
-        tracing::info!(checked = n, changed = CHANGED.load(std::sync::atomic::Ordering::Relaxed), "BOXON_REMAP_IDCHECK: source identities checked");
+        tracing::info!(checked = n, changed = CHANGED.load(std::sync::atomic::Ordering::Relaxed), "XUMA_REMAP_IDCHECK: source identities checked");
     }
 }
 
-/// Diagnostic (corruption G, causal test `BOXON_REMAP_SYNC=1`): the highest remap number applied.
+/// Diagnostic (corruption G, causal test `XUMA_REMAP_SYNC=1`): the highest remap number applied.
 static APPLIED: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 
-/// `BOXON_REMAP_SYNC=1`: the title's CopyPageMappings call returns only once its remap is applied
+/// `XUMA_REMAP_SYNC=1`: the title's CopyPageMappings call returns only once its remap is applied
 /// (CPU views and GPU binds together, at its queue position), up to 2 s. Diagnostic only: it
 /// removes the window where the title runs on after the call while its mapping is not there yet.
 pub(crate) fn wait_applied_if_sync(seq: u64) {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SYNC.get_or_init(|| std::env::var("BOXON_REMAP_SYNC").is_ok_and(|v| v != "0")) {
+    if !*SYNC.get_or_init(|| std::env::var("XUMA_REMAP_SYNC").is_ok_and(|v| v != "0")) {
         return;
     }
     static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -87,7 +87,7 @@ pub(crate) fn wait_applied_if_sync(seq: u64) {
         if left.is_zero() {
             let n = TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(n, seq, "BOXON_REMAP_SYNC: page-mapping copy not applied within 2 s; the call returns");
+                tracing::warn!(n, seq, "XUMA_REMAP_SYNC: page-mapping copy not applied within 2 s; the call returns");
             }
             return;
         }
@@ -96,7 +96,7 @@ pub(crate) fn wait_applied_if_sync(seq: u64) {
     drop(g);
     let n = WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
-        tracing::info!(n, ms = t0.elapsed().as_secs_f64() * 1e3, "BOXON_REMAP_SYNC: the call waited for its page-mapping copy");
+        tracing::info!(n, ms = t0.elapsed().as_secs_f64() * 1e3, "XUMA_REMAP_SYNC: the call waited for its page-mapping copy");
     }
 }
 

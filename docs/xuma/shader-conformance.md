@@ -89,7 +89,7 @@ GLSLC=<glslc.exe> cargo test --release -p xuma-vkshader --target-dir ../target-g
 
 * `XUMA_CONF_FIXTURES=<folder>`: the fixtures. A case without its fixture is reported "no
   fixture" and does not fail the run.
-* With `BOXON_CONSOLE_DXC=<the console compiler>` (and a PC `dxc.exe`: `BOXON_PC_DXC`, else the
+* With `XUMA_CONSOLE_DXC=<the console compiler>` (and a PC `dxc.exe`: `XUMA_PC_DXC`, else the
   newest Windows SDK's) a missing fixture is compiled and stored: that run regenerates them. A
   compiler that does not finish in a minute is stopped (one case's loop was unrolled without end).
 * `XUMA_CONF_ONLY=<substring of family/name>`, `XUMA_CONF_REPORT=<tsv>` (one line per case: setup,
@@ -154,7 +154,7 @@ said.
 |---|---|---|---|---|
 | 1 | Every program of a root signature past 16 user-data dwords refused; one reading a spilled root view and a group id would have mixed them | The console keeps the parameters below index 16 in registers and spills the rest; the group ids follow the user registers (s15, s16) and a spilled dword's entry value was named by its index (s16) | A spilled dword's entry register is 8 above its index (`spill::entry_sgpr`); `is_spilled` (root views by address) only when no parameter is in a register | `spill.rs` `a_spilled_dword_is_never_a_system_registers`; `spill` family |
 | 2 | Device lost (D3D12 and Vulkan) by a constant-buffer load | A constant buffer read at a per-lane index under EXEC loads in every host lane; a lane left out indexed with what its register held (loaded data after a loop); a root constant buffer has no bound | Such a lane reads row 0 (one select per guarded load) | `a_masked_constant_buffer_load_does_not_index_with_a_lane_left_out`; `mem/constant buffers` |
-| 3 | 16-bit float results one step low | The console rounds 16-bit results to nearest even; the host's `f32tof16` rounds toward zero (AMD, NVIDIA); the exact rounding was an off-by-default switch | Always the exact rounding (`f16_nearest`, rewritten: the 32-bit addition of a power of two 13 binades above the value rounds it to a half's last place, ties to even; 13 host operations where the switch's form took 25) for `v_cvt_f16_f32`, 16-bit arithmetic, packed forms, `v_fma_mix*_f16`, 16-bit interpolation; `BOXON_F16_NEAREST` removed | `a_float_converts_to_16_bits_to_nearest_even`, `wave64_tests::a_16_bit_sum_rounds_to_nearest`; `conv` halves |
+| 3 | 16-bit float results one step low | The console rounds 16-bit results to nearest even; the host's `f32tof16` rounds toward zero (AMD, NVIDIA); the exact rounding was an off-by-default switch | Always the exact rounding (`f16_nearest`, rewritten: the 32-bit addition of a power of two 13 binades above the value rounds it to a half's last place, ties to even; 13 host operations where the switch's form took 25) for `v_cvt_f16_f32`, 16-bit arithmetic, packed forms, `v_fma_mix*_f16`, 16-bit interpolation; `XUMA_F16_NEAREST` removed | `a_float_converts_to_16_bits_to_nearest_even`, `wave64_tests::a_16_bit_sum_rounds_to_nearest`; `conv` halves |
 | 4 | `WaveReadLaneAt` with a per-lane index read 0 in half the lanes | The console's loop for it reads lanes that left the loop (`v_readlane` ignores EXEC); `scalar_splits` takes such a loop wave-wide, but a loop of one block had an empty region (a block post-dominates itself) | The closing block is in its loop's region (`lane_regions`) | `a_lane_read_in_a_loop_reads_lanes_that_left_it`; `wave/prefixes and lanes` |
 
 | 5 | A mesh program drew part of its triangles (`diff_tests` "grid through shared memory", D3D12) | The console runs a mesh group as one lane per output; the current console compiler's containers hold the HLSL thread count (32 for 36 vertices and 64 primitives) and the translation ran that many lanes | The group's lanes are the largest of the thread count and the two output maxima | `diff_tests::translated_mesh_shaders_draw_as_pc_ones` (needs the console compiler) |
@@ -231,7 +231,7 @@ see "Remaining".
 ## Remaining
 
 1. Graphics stages on the Vulkan chain (the draw cases run on D3D12 only).
-2. The direct-descriptor mode (`BOXON_DIRECT_DESC`): records in title memory, the entries
+2. The direct-descriptor mode (`XUMA_DIRECT_DESC`): records in title memory, the entries
    table, constants by address, the placed table (`direct_index`): the Vulkan test host needs the
    tables; the corpus's `desc` and `mem` families are the cases to run there.
 3. Ray queries executed (above), then the equivalence of the title's lifted loops.

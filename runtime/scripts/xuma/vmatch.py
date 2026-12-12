@@ -25,7 +25,7 @@ def entry(run):
     for line in open(os.path.join(S, run, "err.log"), encoding="utf-8", errors="replace"):
         line = ansi.sub("", line)
         m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z", line)
-        d = re.search(r"boxon_gpu::host: .* (\d+) draws/frame", line)
+        d = re.search(r"xuma_gpu::host: .* (\d+) draws/frame", line)
         if m and d and int(d.group(1)) >= 1000:
             return datetime.datetime.fromisoformat(m.group(1)).replace(tzinfo=datetime.timezone.utc).timestamp() - start
     return None

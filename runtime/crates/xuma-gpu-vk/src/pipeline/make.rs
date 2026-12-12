@@ -107,7 +107,7 @@ fn workers() {
         tracing::info!(workers = n, "pipeline translation workers");
         for i in 0..n {
             let spawned = std::thread::Builder::new()
-                .name(format!("boxon-pipelines-{i}"))
+                .name(format!("xuma-pipelines-{i}"))
                 // The world's large mesh programs overflow the default 2 MiB in the translator
                 // (live3 c40f550e; greenfield/main-cpu g4/g5).
                 .stack_size(32 << 20)

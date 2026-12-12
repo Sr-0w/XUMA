@@ -27,10 +27,10 @@ fn host_shader(l: super::lower::Lowered) -> HostShader {
 
 /// `s_buffer_load_dwordx4`, `x8` and `x16` from a raw SRV read the dwords
 /// the console's range-checked load reads, a call a dword or
-/// (`BOXON_SHADER_OPT` with 64) a call for every four: also where a
+/// (`XUMA_SHADER_OPT` with 64) a call for every four: also where a
 /// call's four dwords lie across the view's end (the dwords out of it
 /// are 0, the others are read). On the software adapter only: run the
-/// test once plain and once with `BOXON_SHADER_OPT=127`.
+/// test once plain and once with `XUMA_SHADER_OPT=127`.
 /// (And on the Vulkan test host.)
 #[test]
 fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {

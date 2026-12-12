@@ -18,7 +18,7 @@ fn the_corpus_against_a_store() {
     use std::collections::BTreeMap;
     let dir = std::env::var_os("XUMA_CENSUS_STORE")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/boxon/shader-store")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/xuma/shader-store")))
         .expect("a store");
     // name -> (instructions, containers)
     let mut store: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
@@ -104,7 +104,7 @@ fn the_corpus_against_a_store() {
 fn the_store_translated() {
     let dir = std::env::var_os("XUMA_CENSUS_STORE")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/boxon/shader-store")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/share/xuma/shader-store")))
         .expect("a store");
     let out = PathBuf::from(std::env::var_os("XUMA_CONF_TRANSLATIONS").expect("XUMA_CONF_TRANSLATIONS"));
     let mut all: Vec<(String, String, Vec<u8>)> = Vec::new();

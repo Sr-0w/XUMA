@@ -36,7 +36,7 @@ pub mod pipeline;
 pub mod record;
 #[cfg(all(windows, feature = "vklive"))]
 pub(crate) mod vklive;
-/// DirectStorage requests and bytes since the last title present (boxon-hle dstorage
+/// DirectStorage requests and bytes since the last title present (xuma-hle dstorage
 /// `enqueue_request`), for the frame flight recorder (vklive.rs `frame_note`, vkback frec.rs).
 pub static FRAME_IO: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Heap-sync microseconds since the last title present (`descriptor::sync_heaps`, all threads), the same.
@@ -46,7 +46,7 @@ mod maporder;
 #[cfg(all(windows, feature = "vklive"))]
 mod deserialize;
 
-/// boxon-hle (its input poll thread): hotkey `vk` (a Windows virtual-key code, F1-F12) went down; vkback
+/// xuma-hle (its input poll thread): hotkey `vk` (a Windows virtual-key code, F1-F12) went down; vkback
 /// maps it to an action (greenfield/vkback hotkey.rs). Nothing without vkback live.
 pub fn hotkey(vk: u8) {
     #[cfg(all(windows, feature = "vklive"))]
@@ -55,11 +55,11 @@ pub fn hotkey(vk: u8) {
     let _ = vk;
 }
 
-/// Set at the title's first Present (vklive `frame_note`): boxon's loading screen stays up until then,
+/// Set at the title's first Present (vklive `frame_note`): xuma's loading screen stays up until then,
 /// so the desktop never shows between it and the game.
 pub static PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// boxon-hle: send an overlay navigation/toggle action (`OP_LIVE_OVERLAY`), returning whether the overlay is open.
+/// xuma-hle: send an overlay navigation/toggle action (`OP_LIVE_OVERLAY`), returning whether the overlay is open.
 pub fn overlay_nav(action: u64) -> bool {
     #[cfg(all(windows, feature = "vklive"))]
     return vklive::overlay_nav(action);
@@ -70,7 +70,7 @@ pub fn overlay_nav(action: u64) -> bool {
     }
 }
 
-/// boxon-hle: pass the title's storage directory path to `vkback` for external overlay configuration.
+/// xuma-hle: pass the title's storage directory path to `vkback` for external overlay configuration.
 pub fn overlay_storage(path: &str) -> bool {
     #[cfg(all(windows, feature = "vklive"))]
     return vklive::overlay_storage(path);
@@ -81,13 +81,13 @@ pub fn overlay_storage(path: &str) -> bool {
     }
 }
 
-/// boxon-hle: sync overlay state and Tier 2 live config from `vkback`.
+/// xuma-hle: sync overlay state and Tier 2 live config from `vkback`.
 pub fn overlay_sync() {
     #[cfg(all(windows, feature = "vklive"))]
     vklive::overlay_sync();
 }
 
-/// boxon-hle: the title made its top-level window `hwnd`; vkback presents into it.
+/// xuma-hle: the title made its top-level window `hwnd`; vkback presents into it.
 pub fn title_window_made(hwnd: usize) {
     #[cfg(all(windows, feature = "vklive"))]
     vklive::title_window_made(hwnd);
@@ -143,14 +143,14 @@ pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Whether `switch` is on now, if it is one of those `BOXON_AB` turns on and
+/// Whether `switch` is on now, if it is one of those `XUMA_AB_SWITCHES` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
-/// boxon-hle (xmem's page remaps): `n` more of counter `which` on the vkback stats line
+/// xuma-hle (xmem's page remaps): `n` more of counter `which` on the vkback stats line
 /// (0 page ops asked, 1 of them the page already there and skipped, 2 CopyPageMappings calls,
 /// 3 their pages, 4 of those pages kind 1, one pool page shown at many addresses).
 #[cfg(all(windows, feature = "vklive"))]
