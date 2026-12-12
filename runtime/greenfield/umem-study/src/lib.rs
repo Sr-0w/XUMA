@@ -106,6 +106,8 @@ pub struct Ctx {
     pub device: ash::Device,
     pub qf: u32,
     pub queue: vk::Queue,
+    /// Up to four queues of the family (`queue` is the first): parallel sparse binds (K7).
+    pub queues: Vec<vk::Queue>,
     pub props: vk::PhysicalDeviceProperties,
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub dev_exts: Vec<String>,
@@ -224,7 +226,8 @@ impl Ctx {
                     want_exts.push(e.as_ptr());
                 }
             }
-            let prio = [1.0f32];
+            let nq = qfs[qf as usize].queue_count.min(4) as usize;
+            let prio = vec![1.0f32; nq];
             let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
@@ -234,12 +237,13 @@ impl Ctx {
                 .push_next(&mut e13);
             let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
             let queue = device.get_device_queue(qf, 0);
+            let queues: Vec<vk::Queue> = (0..nq as u32).map(|i| device.get_device_queue(qf, i)).collect();
             let host_ptr = has(&dev_exts, ash::ext::external_memory_host::NAME).then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
             let win32 = has(&dev_exts, ash::khr::external_memory_win32::NAME).then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
             let pool = device
                 .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qf).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
                 .map_err(|e| format!("{e}"))?;
-            Ok(Ctx { entry, instance, pdev, device, qf, queue, props, mem_props, dev_exts, validation, aliased, host_ptr, win32, messenger, pool })
+            Ok(Ctx { entry, instance, pdev, device, qf, queue, queues, props, mem_props, dev_exts, validation, aliased, host_ptr, win32, messenger, pool })
         }
     }
 

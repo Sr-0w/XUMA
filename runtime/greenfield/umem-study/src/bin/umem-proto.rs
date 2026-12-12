@@ -15,6 +15,10 @@
 //!                       ranges, and into a 2 GiB window whose range a seam mirrors (each bind
 //!                       twice); K3: the device heaps' budget and use before and after the 64
 //!                       windows, 8 seams and 256 MiB of binds (windows and seams hold no memory).
+//!                       K4-K7: the structure of the bind cost (structure()): against the ranges
+//!                       bound in the target buffer and in another one, one large range against many
+//!                       small ones, the same ranges cut into 1, 4 or 16 windows, and binds into
+//!                       four windows serial on one queue against four threads on four queues.
 //! `umem-proto all`      all three.
 //!
 //! Each property prints PASS/FAIL; validation messages are listed under the step that raised them.
@@ -56,6 +60,7 @@ fn main() {
         cost(&ctx, &mut results);
         batches(&ctx, &mut results);
         budget(&ctx, &mut results);
+        structure(&ctx, &mut results);
     }
     tools.destroy(&ctx);
     let ok = report(&results);
@@ -735,10 +740,10 @@ fn cost(ctx: &Ctx, results: &mut Vec<Outcome>) {
         | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
         | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
     let vram = |bits: u32| ctx.mem_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE);
-    // 4096 timed pages (every other page of the first 512 MiB) and 16384 background pages
-    // (every other page of the next 2 GiB of a 16 GiB window; of the 2 GiB window's second half).
+    // 4096 timed pages (every other page of the first 512 MiB) and 8192 background pages
+    // (every other page of 1 GiB: the next GiB of the 16 GiB window, the 2 GiB window's second half).
     let timed = 4096u64;
-    let background = 16384u64;
+    let background = 8192u64;
     let mut lines = Vec::new();
     for (label, wsize, base) in [("16 GiB window (today, size beyond maxBufferSize)", 16 * GIB, BIAS + 0x380_0000_0000), ("2 GiB window", 2 * GIB, BIAS + 0x3c0_0000_0000)] {
         let name = format!("K1 bind cost, {label}");
@@ -808,7 +813,8 @@ fn batches(ctx: &Ctx, results: &mut Vec<Outcome>) {
         let seam = make(2 * GIB, BIAS + 0x480_0000_0000)?;
         let req = unsafe { ctx.device.get_buffer_memory_requirements(w2) };
         let ty = ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE).ok_or("no VRAM type")?;
-        let background = 16384u64;
+        // 8192 background pages: every other page of 1 GiB (the 2 GiB windows' upper half).
+        let background = 8192u64;
         // 1 GiB of background pages + 512 MiB for the timed binds (within maxMemoryAllocationSize).
         let mem = ctx.alloc(background * page + 512 * MIB, ty, true)?;
         // Title-like background: every other page of 2 GiB of the 16 GiB window, of the 2 GiB windows' upper half.
@@ -923,6 +929,162 @@ fn budget(ctx: &Ctx, results: &mut Vec<Outcome>) {
             d(&made, &allocated) / MIB as i64,
             d(&allocated, &bound) / MIB as i64
         ))
+    })();
+    outcome(results, name, r);
+}
+
+/// K4-K7: what a sparse bind's cost depends on.
+fn structure(ctx: &Ctx, results: &mut Vec<Outcome>) {
+    println!();
+    println!("== K4-K7: the structure of the bind cost");
+    let page = 64 * KIB;
+    let fl = vk::BufferCreateFlags::SPARSE_BINDING
+        | vk::BufferCreateFlags::SPARSE_RESIDENCY
+        | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+    let make = |size: u64| -> Result<vk::Buffer, String> {
+        unsafe { ctx.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(title_usage()).flags(fl), None) }.map_err(|e| format!("{e}"))
+    };
+    let ty = |b: vk::Buffer| -> Result<u32, String> {
+        let req = unsafe { ctx.device.get_buffer_memory_requirements(b) };
+        ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE).ok_or("no VRAM type".to_string())
+    };
+    let time = |b: &[(vk::Buffer, vk::SparseMemoryBind)]| -> Result<f64, String> {
+        let s = Instant::now();
+        ctx.bind(b)?;
+        Ok(s.elapsed().as_secs_f64() * 1e3)
+    };
+    let unbinds = |b: &[(vk::Buffer, vk::SparseMemoryBind)]| -> Vec<(vk::Buffer, vk::SparseMemoryBind)> { b.iter().map(|(x, m)| (*x, sparse_bind(m.resource_offset, m.size, vk::DeviceMemory::null(), 0))).collect() };
+    // Single pages at stride 2 from `base` (within the buffer).
+    let pages = |b: vk::Buffer, base: u64, n: u64, mem: vk::DeviceMemory, moff: u64| -> Vec<(vk::Buffer, vk::SparseMemoryBind)> { (0..n).map(|i| (b, sparse_bind(base + 2 * i * page, page, mem, moff + i * page))).collect() };
+    // 256 timed single-page binds + their unbinds, best of 3, ms per bind (bind and unbind each).
+    let probe = |b: vk::Buffer, mem: vk::DeviceMemory, moff: u64| -> Result<(f64, f64), String> {
+        let set = pages(b, 0, 256, mem, moff);
+        let (mut bi, mut un) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            bi = bi.min(time(&set)?);
+            un = un.min(time(&unbinds(&set))?);
+        }
+        Ok((bi / 256.0, un / 256.0))
+    };
+
+    // K4: ranges bound in the target buffer, and in another buffer.
+    let name = "K4 ms per bind against ranges bound in the target buffer / another buffer";
+    step(name);
+    let r = (|| -> Result<String, String> {
+        let (a, b) = (make(2 * GIB)?, make(2 * GIB)?);
+        let mem = ctx.alloc(8192 * page + 256 * page, ty(a)?, true)?;
+        let timed_off = 8192 * page;
+        let mut rows = Vec::new();
+        for n in [0u64, 512, 2048, 8192] {
+            let bg = pages(a, GIB, n, mem, 0);
+            if n > 0 { ctx.bind(&bg)?; }
+            let (ta, ua) = probe(a, mem, timed_off)?;
+            let (tb, ub) = probe(b, mem, timed_off)?;
+            if n > 0 { ctx.bind(&unbinds(&bg))?; }
+            let l = format!("{n:5} ranges in A: bind/unbind into A {ta:.3}/{ua:.3} ms, into empty B {tb:.3}/{ub:.3} ms");
+            println!("    {l}");
+            rows.push(l);
+        }
+        unsafe { ctx.device.free_memory(mem, None); ctx.device.destroy_buffer(a, None); ctx.device.destroy_buffer(b, None); }
+        Ok(format!("{} rows (listed above)", rows.len()))
+    })();
+    outcome(results, name, r);
+
+    // K5: the same 512 MiB bound as one range, as 8192 adjacent page binds, as 8192 separate pages.
+    let name = "K5 ms per bind after 512 MiB bound as 1 range / 8192 adjacent pages / 8192 separate pages";
+    step(name);
+    let r = (|| -> Result<String, String> {
+        let a = make(2 * GIB)?;
+        let mem = ctx.alloc(8192 * page + 256 * page, ty(a)?, true)?;
+        let timed_off = 8192 * page;
+        let mut rows = Vec::new();
+        let one = vec![(a, sparse_bind(GIB, 8192 * page, mem, 0))];
+        let adjacent: Vec<_> = (0..8192u64).map(|i| (a, sparse_bind(GIB + i * page, page, mem, i * page))).collect();
+        let separate = pages(a, GIB / 2, 8192, mem, 0);
+        for (label, bg) in [("one range", one), ("8192 adjacent page binds", adjacent), ("8192 separate pages", separate)] {
+            let tb = time(&bg)?;
+            let (t, u) = probe(a, mem, timed_off)?;
+            ctx.bind(&unbinds(&bg))?;
+            let l = format!("{label}: made in {tb:.1} ms; then bind/unbind {t:.3}/{u:.3} ms per bind");
+            println!("    {l}");
+            rows.push(l);
+        }
+        unsafe { ctx.device.free_memory(mem, None); ctx.device.destroy_buffer(a, None); }
+        Ok(format!("{} rows (listed above)", rows.len()))
+    })();
+    outcome(results, name, r);
+
+    // K6: 8192 ranges over 2 GiB of title space held by 1, 4 or 16 windows; 256 binds into one.
+    let name = "K6 ms per bind with 8192 ranges in 2 GiB held by 1 / 4 / 16 windows";
+    step(name);
+    let r = (|| -> Result<String, String> {
+        let mut rows = Vec::new();
+        for parts in [1u64, 4, 16] {
+            let size = 2 * GIB / parts;
+            let wins: Vec<vk::Buffer> = (0..parts).map(|_| make(size)).collect::<Result<_, _>>()?;
+            let mem = ctx.alloc(8192 * page + 256 * page, ty(wins[0])?, true)?;
+            // Background: every other page of the upper half of each window (8192 in all).
+            let per = 8192 / parts;
+            let bg: Vec<_> = wins.iter().enumerate().flat_map(|(k, &w)| pages(w, size / 2, per, mem, k as u64 * per * page)).collect();
+            ctx.bind(&bg)?;
+            // 256 timed binds in the lower half of window 0 (fits: 256 * 128 KiB = 32 MiB <= size / 2).
+            let (t, u) = probe(wins[0], mem, 8192 * page)?;
+            ctx.bind(&unbinds(&bg))?;
+            let l = format!("{parts:2} windows of {} MiB ({per} ranges each): bind/unbind {t:.3}/{u:.3} ms per bind", size / MIB);
+            println!("    {l}");
+            rows.push(l);
+            unsafe {
+                ctx.device.free_memory(mem, None);
+                for w in wins { ctx.device.destroy_buffer(w, None); }
+            }
+        }
+        Ok(format!("{} rows (listed above)", rows.len()))
+    })();
+    outcome(results, name, r);
+
+    // K7: 4 x 1024 binds into four windows (each holding 2048 ranges): serial on one queue, then
+    // four threads each on its own queue.
+    let name = "K7 4 x 1024 binds into four windows: one queue serial vs four threads on four queues";
+    step(name);
+    let r = (|| -> Result<String, String> {
+        if ctx.queues.len() < 4 {
+            return Err(format!("SKIP {} queues in the family", ctx.queues.len()));
+        }
+        let wins: Vec<vk::Buffer> = (0..4).map(|_| make(2 * GIB)).collect::<Result<_, _>>()?;
+        let mem = ctx.alloc(4 * (2048 + 1024) * page, ty(wins[0])?, true)?;
+        let bg: Vec<_> = wins.iter().enumerate().flat_map(|(k, &w)| pages(w, GIB, 2048, mem, k as u64 * 2048 * page)).collect();
+        ctx.bind(&bg)?;
+        let sets: Vec<Vec<(vk::Buffer, vk::SparseMemoryBind)>> = wins.iter().enumerate().map(|(k, &w)| pages(w, 0, 1024, mem, (8192 + k as u64 * 1024) * page)).collect();
+        let s = Instant::now();
+        for set in &sets { ctx.bind(set)?; }
+        let serial = s.elapsed().as_secs_f64() * 1e3;
+        for set in &sets { ctx.bind(&unbinds(set))?; }
+        let dev = ctx.device.clone();
+        let s = Instant::now();
+        let errs: Vec<String> = std::thread::scope(|sc| {
+            let hs: Vec<_> = sets.iter().zip(&ctx.queues).map(|(set, &q)| {
+                let dev = dev.clone();
+                sc.spawn(move || -> Result<(), String> {
+                    let binds: Vec<vk::SparseMemoryBind> = set.iter().map(|(_, m)| *m).collect();
+                    let info = [vk::SparseBufferMemoryBindInfo::default().buffer(set[0].0).binds(&binds)];
+                    let bi = [vk::BindSparseInfo::default().buffer_binds(&info)];
+                    unsafe {
+                        dev.queue_bind_sparse(q, &bi, vk::Fence::null()).map_err(|e| format!("{e}"))?;
+                        dev.queue_wait_idle(q).map_err(|e| format!("{e}"))
+                    }
+                })
+            }).collect();
+            hs.into_iter().filter_map(|h| h.join().ok().and_then(|r| r.err())).collect()
+        });
+        let parallel = s.elapsed().as_secs_f64() * 1e3;
+        if let Some(e) = errs.first() { return Err(e.clone()); }
+        for set in &sets { ctx.bind(&unbinds(set))?; }
+        ctx.bind(&unbinds(&bg))?;
+        unsafe {
+            ctx.device.free_memory(mem, None);
+            for w in wins { ctx.device.destroy_buffer(w, None); }
+        }
+        Ok(format!("serial {serial:.1} ms, four threads on four queues {parallel:.1} ms"))
     })();
     outcome(results, name, r);
 }

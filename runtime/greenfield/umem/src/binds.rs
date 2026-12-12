@@ -86,6 +86,28 @@ pub(crate) static MERGE: crate::switches::Switch = crate::switches::Switch::new(
 /// card's address translation reads a 64 KiB bind's pages through 64 KiB entries, a 2 MiB-aligned
 /// bind of 2 MiB or more through large ones (vk-pcie: scattered dependent reads 0.61 G/s through
 /// 64 KiB binds, 3.3 G/s through 2 MiB ones, 11.2 G/s from a plain allocation).
+/// What sparse binds cost on the CPU (each `vkQueueBindSparse` timed; docs/xuma/umem-conformance-study.md,
+/// "Bind cost"): the driver's cost per bind grows with the ranges bound in the buffer it binds into.
+pub(crate) mod bind_cost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub(crate) static CALLS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static RANGES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static NS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MAX_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) fn note(d: std::time::Duration, ranges: u64) {
+        let ns = d.as_nanos() as u64;
+        CALLS.fetch_add(1, Relaxed);
+        RANGES.fetch_add(ranges, Relaxed);
+        NS.fetch_add(ns, Relaxed);
+        MAX_NS.fetch_max(ns, Relaxed);
+    }
+    /// Every 1024 calls (the sender logs `Memory::bind_report`).
+    pub(super) fn report_due() -> bool {
+        let c = CALLS.load(Relaxed);
+        c > 0 && c % 1024 == 0
+    }
+}
+
 mod bind_sizes {
     use ash::vk;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -743,7 +765,10 @@ impl Memory {
                 let bi = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).buffer_binds(&infos).image_opaque_binds(&iinfos).signal_semaphores(&sig).push_next(&mut tsi)];
                 let r = {
                     let _t = crate::span!("bind flush: vkQueueBindSparse");
-                    unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }
+                    let t0 = std::time::Instant::now();
+                    let r = unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) };
+                    bind_cost::note(t0.elapsed(), b.sent as u64);
+                    r
                 };
                 if let Err(e) = r {
                     // The later flushes wait for this number: it is signalled without the binds, so
@@ -763,6 +788,10 @@ impl Memory {
                 }
                 o.queued.store(b.n, Ordering::Release);
                 bindlog::flushed(infos.len(), b.n, b.after, b.queued, b.sent);
+                if bind_cost::report_due() {
+                    let line = self.bind_report();
+                    self.log(&line);
+                }
             }
         }
         if o.published().is_none() {

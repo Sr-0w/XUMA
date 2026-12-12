@@ -230,6 +230,30 @@ impl Memory {
         Some(Ok((b, a - seam_base(k))))
     }
 
+    /// The bind cost and what it depends on, one line: `vkQueueBindSparse` calls, ranges sent, time
+    /// per call (mean, max) and per range; the ranges bound now (window binding book): in all, and
+    /// in the window holding most (the driver's cost per bind grows with the latter).
+    pub fn bind_report(&self) -> String {
+        use crate::binds::bind_cost::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (calls, ranges, ns, max) = (CALLS.load(Relaxed), RANGES.load(Relaxed), NS.load(Relaxed), MAX_NS.load(Relaxed));
+        let (total, windows, most, at) = {
+            let st = crate::lockwait::lock(&self.state).unwrap();
+            let mut per: HashMap<u64, usize> = HashMap::new();
+            for (s, _, _, _) in st.book.within(0, u64::MAX) {
+                *per.entry(s >> WIN_SHIFT).or_default() += 1;
+            }
+            let (at, most) = per.iter().max_by_key(|(_, &n)| n).map_or((0, 0), |(&w, &n)| (w, n));
+            (per.values().sum::<usize>(), per.len(), most, at)
+        };
+        format!(
+            "umem binds: {calls} vkQueueBindSparse, {ranges} ranges, {:.3} ms per call (max {:.1}), {:.4} ms per range | bound now: {total} ranges in {windows} windows, most {most} in window {at}",
+            ns as f64 / 1e6 / calls.max(1) as f64,
+            max as f64 / 1e6,
+            ns as f64 / 1e6 / ranges.max(1) as f64
+        )
+    }
+
     /// Seams made so far.
     pub fn seams_made(&self) -> usize {
         self.lock_state().seams.len()
