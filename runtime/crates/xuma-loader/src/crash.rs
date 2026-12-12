@@ -597,7 +597,14 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R15
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+        // The function and line (dbghelp, crate::symbols), and what is inlined there; frames past
+        // the first are return addresses.
+        let places = crate::symbols::places(pc as usize, i > 0);
+        let named = places.last().map(|p| format!("  {}", crate::symbols::describe(p))).unwrap_or_default();
+        line(format!("  #{i:<2} {}{named}", locate(pc as usize)));
+        for p in places.iter().rev().skip(1) {
+            line(format!("        inlined: {}", crate::symbols::describe(p)));
+        }
     }
     // The address notes go with every fatal report, not only the crash file: a crash on several
     // threads at once can end the process before its unhandled report (vk169, vk176 printed none).

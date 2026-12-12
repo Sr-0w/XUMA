@@ -24,6 +24,8 @@
 #[cfg(windows)]
 mod crash;
 #[cfg(windows)]
+mod symbols;
+#[cfg(windows)]
 pub mod descriptor_sites;
 #[cfg(windows)]
 mod console_insn;
