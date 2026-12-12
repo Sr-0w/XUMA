@@ -37,7 +37,7 @@ fn ops(id: u64, rec: &ListRec, from: usize, f: &mut dyn FnMut(usize, Op) -> bool
         }
         let Ok(d) = decode::decode_call(e, id, rec.args(c)) else { continue };
         let op = match d.call {
-            Call::Write32 { address, value, b: 0, .. } => Op::Write { address, value: u64::from(value) },
+            Call::Write32 { address, value, .. } => Op::Write { address, value: u64::from(value) },
             Call::Write64 { address, value, b: 0, .. } => Op::Write { address, value },
             Call::WaitValue { address, op, value } => Op::Wait { address, op, value, wide: false },
             Call::WaitValue64 { address, op, value } => Op::Wait { address, op, value, wide: true },

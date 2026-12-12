@@ -129,6 +129,11 @@ pub trait Catalog: Sync {
 pub struct ListStats {
     pub dispatches: u64,
     pub barriers: u64,
+    /// Full barriers at ordering points without a title barrier: list starts, parts after a
+    /// cut, value waits ([`ListBuilder::boundary`]).
+    pub boundaries: u64,
+    /// Barriers between two passes of a list over one image ([`ListBuilder::order_attachments`]).
+    pub attachment_orders: u64,
     pub copies: u64,
     pub pushes: u64,
     pub binds: u64,
@@ -148,7 +153,6 @@ pub struct ListStats {
     pub unknown_buffer: u64,
     pub other_pending: u64,
     pub labels: u64,
-    pub label_stamps_pending: u64,
     pub indirect: u64,
     /// ExecuteIndirect calls refused whole (an argument type or signature the core cannot run).
     pub indirect_refused: u64,
@@ -182,6 +186,8 @@ impl ListStats {
     pub fn add(&mut self, o: &ListStats) {
         self.dispatches += o.dispatches;
         self.barriers += o.barriers;
+        self.boundaries += o.boundaries;
+        self.attachment_orders += o.attachment_orders;
         self.copies += o.copies;
         self.pushes += o.pushes;
         self.binds += o.binds;
@@ -199,7 +205,6 @@ impl ListStats {
         self.unknown_buffer += o.unknown_buffer;
         self.other_pending += o.other_pending;
         self.labels += o.labels;
-        self.label_stamps_pending += o.label_stamps_pending;
         self.indirect += o.indirect;
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
@@ -258,7 +263,40 @@ pub struct ListBuilder {
     /// Of a probe frame: the squares' step in the list, and the dispatches run at the last one.
     probe_step: u32,
     probe_ran: u64,
+    /// The images attachments of the list's passes wrote since a barrier last ordered attachment
+    /// writes (`attached`; at most `ATTACHED`, `attached_full` past that).
+    attached: [vk::Image; ATTACHED],
+    attached_len: usize,
+    attached_full: bool,
+    /// Where the current epoch (the ops since the last barrier, outside any pass) starts in the
+    /// tape, the indirect rewrite passes put there so far, and the compute state at that point
+    /// (`hoist_indirect`).
+    epoch: usize,
+    epoch_passes: usize,
+    epoch_state: EpochState,
+    /// The bind point of `bound`.
+    bound_point: vk::PipelineBindPoint,
 }
+
+/// What a rewrite pass put at an epoch's start disturbs, as it was there: the compute pipeline,
+/// the compute descriptor offsets, the push block.
+#[derive(Clone, Copy)]
+struct EpochState {
+    compute: vk::Pipeline,
+    compute_layout: vk::PipelineLayout,
+    push: [u32; PUSH_WORDS],
+    push_len: u8,
+    push_layout: vk::PipelineLayout,
+}
+
+impl Default for EpochState {
+    fn default() -> Self {
+        EpochState { compute: vk::Pipeline::null(), compute_layout: vk::PipelineLayout::null(), push: [0; PUSH_WORDS], push_len: 0, push_layout: vk::PipelineLayout::null() }
+    }
+}
+
+/// Images a list remembers as written by attachments since the last barrier over them.
+const ATTACHED: usize = 32;
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
 #[derive(Clone, Copy)]
@@ -352,6 +390,13 @@ impl Default for ListBuilder {
             probe_sites: Vec::new(),
             probe_step: 0,
             probe_ran: 0,
+            attached: [vk::Image::null(); ATTACHED],
+            attached_len: 0,
+            attached_full: false,
+            epoch: 0,
+            epoch_passes: 0,
+            epoch_state: EpochState::default(),
+            bound_point: vk::PipelineBindPoint::GRAPHICS,
         }
     }
 }
@@ -395,6 +440,11 @@ impl ListBuilder {
         self.stamps.clear();
         self.stats = ListStats::default();
         self.indirect_error = None;
+        self.attached_len = 0;
+        self.attached_full = false;
+        self.epoch = 0;
+        self.epoch_passes = 0;
+        self.epoch_state = EpochState::default();
     }
 
     /// Goes on into `tape` with the state the calls so far made: for a list's part after a cut
@@ -581,7 +631,7 @@ impl ListBuilder {
                     }
                 }
                 if let Some(m) = m {
-                    self.tape.barrier(&[m], &[]);
+                    self.emit(m);
                     self.stats.barriers += 1;
                 }
                 self.writes.groups(groups);
@@ -598,9 +648,12 @@ impl ListBuilder {
             // Groups without their contents: the whole of every stage waits (correct, wide).
             Call::BarrierGroups { .. } => {
                 self.end_pass();
-                self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+                self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
+            // A copy is ordered by the title's barriers (its COPY_SOURCE/COPY_DEST transitions:
+            // the transfer stages), and by the Execute boundary for resources it uses in their
+            // common state (promotion within an Execute is only valid with no earlier access).
             Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
                 self.end_pass();
                 self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat)
@@ -634,6 +687,17 @@ impl ListBuilder {
                     self.tape.op(Op::DrawMesh { x: *x, y: *y, z: *z });
                     self.stats.draws += 1;
                 }
+            }
+            // One range (`RTsSingleHandleToDescriptorRange`): the title gives the first handle and
+            // the targets follow it a descriptor (128 bytes) apart, as the capture expands them
+            // (xuma-gpu-vk list.rs `targets`, vkback, frame replay); only the first was bound.
+            Call::Targets { count, handles, single: true, depth } => {
+                let mut range = [0u64; 8];
+                let n = if handles.is_empty() { 0 } else { (*count as usize).min(8) };
+                for (k, h) in range[..n].iter_mut().enumerate() {
+                    *h = handles[0] + 128 * k as u64;
+                }
+                self.targets(&range[..n], *depth, cat, list)
             }
             Call::Targets { handles, depth, .. } => self.targets(handles, *depth, cat, list),
             Call::ClearRtv { handle, color, rects } => self.clear(*handle, false, |_| (vk::ClearValue { color: vk::ClearColorValue { float32: *color } }, vk::ImageAspectFlags::COLOR), rects, cat, list),
@@ -694,11 +758,28 @@ impl ListBuilder {
                 }
                 self.gfx.dirty |= D_VERTEX;
             }
-            Call::DispatchMeshX { .. } => self.stats.graphics_pending += 1,
-            Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => self.indirect(*signature, *max, *args, *offset, *count, *count_offset, cat),
-            Call::Write32 { address, value, b, .. } => {
+            // The console's mesh dispatch: `groups` groups in x (the title's mesh programs are
+            // one-dimensional). Group counts read from GPU memory are not run (vkback drops them
+            // too, as the D3D12 path does): counted and said aloud (rule 32).
+            Call::DispatchMeshX { groups, b: indirect, .. } => {
+                if *indirect != 0 {
+                    self.stats.graphics_pending += 1;
+                    umem::loud::fail("xuma-render: a DispatchMeshX with its group count in GPU memory (not run)", || format!("arguments at {indirect:#x}"));
+                } else if self.ready_to_draw(cat, false, false) {
+                    self.tape.op(Op::DrawMesh { x: *groups, y: 1, z: 1 });
+                    self.stats.draws += 1;
+                }
+            }
+            Call::DispatchX(raw) => {
                 self.end_pass();
-                if *b == 0 { self.label(*address, &value.to_le_bytes(), cat) } else { self.stats.label_stamps_pending += 1 }
+                self.dispatch_x(raw, cat)
+            }
+            Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => self.indirect(*signature, *max, *args, *offset, *count, *count_offset, cat),
+            // The timestamp flags are valid with the 64-bit write only: the 32-bit one writes its
+            // value whatever they say (as vkback).
+            Call::Write32 { address, value, .. } => {
+                self.end_pass();
+                self.label(*address, &value.to_le_bytes(), cat)
             }
             Call::Write64 { address, value, b, .. } => {
                 self.end_pass();
@@ -722,7 +803,9 @@ impl ListBuilder {
             Call::QueryMark { .. } => {}
             // Value waits are kept before the list is built: the renderer cuts a list at a wait not
             // met and holds the rest of its queue until it is (renderer.rs `runnable`).
-            Call::WaitValue { .. } | Call::WaitValue64 { .. } => {}
+            // A wait met within the submission (a label written earlier in it, or in flight) is still
+            // a dependency: what follows it runs after everything before it (C9.6).
+            Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.boundary(),
             Call::ListClose => self.end_pass(),
             // The console's extended copies are recorded beside the plain call, which carries
             // everything they run (frame decode): nothing more to do.
@@ -764,11 +847,15 @@ impl ListBuilder {
             // visible to everything after it.
             Call::Sync { .. } => {
                 self.end_pass();
-                self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+                self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
-            // The list's initial pipeline is taken at `begin`.
-            Call::ListReset { .. } => {}
+            // The list's initial pipeline is taken at `begin` (a ListResetX is followed by the
+            // plain ListReset it makes, which starts the recording again).
+            Call::ListReset { .. } | Call::ListResetX(_) => {}
+            // An upload block handed to the list while it was recorded: the address the title then
+            // uses is title memory like any other; nothing runs (vkback: nothing either).
+            Call::AllocateUpload { .. } => {}
             other => {
                 self.stats.other_pending += 1;
                 if let Some(e) = list_entry(other) {
@@ -788,6 +875,7 @@ impl ListBuilder {
         if self.bound != p.pipeline {
             self.tape.op(Op::BindPipeline { point, pipeline: p.pipeline });
             self.bound = p.pipeline;
+            self.bound_point = point;
             self.stats.binds += 1;
         }
         let bound_for = &mut self.offsets_for[usize::from(point == vk::PipelineBindPoint::COMPUTE)];
@@ -833,10 +921,46 @@ impl ListBuilder {
         self.stats.dispatches += 1;
     }
 
+    /// `DispatchX(x, y, z, flags)`: flag 0x20 (thread dimensions) counts threads, not groups:
+    /// whole groups run and the program is told the threads in x (host word 0x106), as vkback
+    /// does. The other flags tune the console's wave launch and caches: nothing for the host.
+    fn dispatch_x(&mut self, raw: &[u8], cat: &dyn Catalog) {
+        const THREAD_DIMENSIONS: u32 = 0x20;
+        if raw.len() < 16 {
+            self.stats.other_pending += 1;
+            umem::loud::fail("xuma-render: a DispatchX shorter than its four words (not run)", || format!("{} bytes", raw.len()));
+            return;
+        }
+        let w = |i: usize| frame::rd::u32_at(raw, 4 * i);
+        let (x, y, z, flags) = (w(0), w(1), w(2), w(3));
+        if flags & THREAD_DIMENSIONS == 0 {
+            return self.dispatch(x, y, z, cat);
+        }
+        let Some(p) = self.bind(cat, vk::PipelineBindPoint::COMPUTE) else { return };
+        let size = p.threads.map(|t| t.max(1));
+        let (gx, gy, gz) = (x.div_ceil(size[0]), y.div_ceil(size[1]), z.div_ceil(size[2]));
+        self.push(p, true, x, cat);
+        self.tape.op(Op::Dispatch { x: gx, y: gy, z: gz });
+        self.stats.dispatches += 1;
+    }
+
+    /// An ordering point the title's queue semantics give without a barrier call (a list's start,
+    /// a part after a cut, a value wait): everything before it done and visible to everything
+    /// after it, as vkback's barrier at each list start (`need_barrier`).
+    pub fn boundary(&mut self) {
+        self.end_pass();
+        self.emit(barrier::transition(0, 0));
+        self.stats.boundaries += 1;
+    }
+
     fn barrier(&mut self, list: &[ResBarrier]) {
+        /// `D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY`.
+        const BEGIN_ONLY: u32 = 0x1;
         let mut m: Option<MemBarrier> = None;
         for b in list {
             match *b {
+                // A split transition's first half orders nothing; its second half (same states) does.
+                ResBarrier::Transition { flags, .. } if flags & BEGIN_ONLY != 0 => {}
                 ResBarrier::Transition { before, after, .. } => barrier::merge(&mut m, barrier::transition(before, after)),
                 ResBarrier::Uav { .. } => barrier::merge(&mut m, barrier::uav()),
                 // Aliasing: the memory's previous user done before the next starts.
@@ -844,7 +968,7 @@ impl ListBuilder {
             }
         }
         if let Some(m) = m {
-            self.tape.barrier(&[m], &[]);
+            self.emit(m);
             self.stats.barriers += 1;
         }
     }
@@ -852,9 +976,10 @@ impl ListBuilder {
     /// `ExecuteIndirect`: `max` commands of signature `sig` at `args` + `offset`, their number
     /// read at `count` + `count_offset` when there is a count buffer (min(count, max)).
     ///
-    /// A signature of only a draw or indexed draw is read by the GPU as it is (the native
-    /// indirect draws, the count from the buffer). Every other signature is rewritten on the GPU
-    /// first ([`crate::indirect`]): its sizes held to what can run, then run as ordinary indirect
+    /// A signature of only a draw or indexed draw, or one plain dispatch, is read by the GPU as
+    /// it is (the native indirect draws and dispatch). Every other signature is rewritten on the
+    /// GPU first ([`crate::indirect`]), at the epoch's start (`hoist_indirect`): its sizes held to
+    /// what can run (an unfilled mesh record runs empty, as vkback's clamp), then run as ordinary indirect
     /// draws or dispatches when its commands change no state, or through device-generated
     /// commands, each with its own state, when they do (a shader that reads its threads in x too). Nothing is run in part: a signature the core cannot run is
     /// refused whole and counted.
@@ -897,7 +1022,12 @@ impl ListBuilder {
             self.stats.unknown_pipeline += 1;
             return;
         };
-        // The native draws: only the draw, read by the GPU as the title wrote it.
+        // The native draws: a signature of only a draw, read by the GPU as the title wrote it
+        // (the console's command processor reads the record as it is; the count is min(count,
+        // max)). Nothing about such a record needs rewriting: vkback's clamp was for the mesh
+        // records (x only, y and z left as found; unfilled all-ones slots), which the rewrite
+        // keeps. A draw record that is garbage would be a memory fault at its source (stale or
+        // unwritten arguments), not something to mask here.
         if s.plain() && (kind == crate::indirect::ty::DRAW || kind == crate::indirect::ty::DRAW_INDEXED) {
             if !self.ready_to_draw(cat, true, kind == crate::indirect::ty::DRAW_INDEXED) {
                 return;
@@ -950,14 +1080,13 @@ impl ListBuilder {
             }
         };
         let (pass_pipeline, pass_layout) = (d.pass_pipeline, d.pass_layout);
-        // The rewrite runs outside any pass; it binds its own compute pipeline and push block.
-        self.end_pass();
+        // The rewrite runs at the epoch's start, outside any pass (`hoist_indirect`).
         let at = self.tape.generated.len() as u32;
         self.tape.generated.push(generated);
-        self.tape.op(Op::IndirectPass { at, pipeline: pass_pipeline, layout: pass_layout });
-        self.bound = pass_pipeline;
-        self.offsets_for = [vk::PipelineLayout::null(); 2];
-        self.last_push_layout = vk::PipelineLayout::null();
+        self.hoist_indirect(at, pass_pipeline, pass_layout);
+        if compute {
+            self.end_pass();
+        }
         // The title's pipeline and state; the commands' own push words, vertex and index
         // buffers come from the generated stream.
         if compute {
@@ -1174,11 +1303,10 @@ impl ListBuilder {
         for i in 0..count as usize {
             data[i * bytes as usize..i * bytes as usize + 8].copy_from_slice(&first.to_le_bytes());
         }
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_WRITE }], &[]);
+        let (before, after) = barrier::label_release();
+        self.emit(before);
         self.tape.update_bytes(buf, off, &data);
-        self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.emit(after);
         if kind == 2 {
             self.stamps.push((b.address + offset, 1, count, bytes));
         } else {
@@ -1195,13 +1323,12 @@ impl ListBuilder {
             self.stats.unknown_buffer += 1;
             return;
         };
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_WRITE }], &[]);
+        let (before, after) = barrier::label_release();
+        self.emit(before);
         let mut data = [0u8; 8];
         data[..bytes.len()].copy_from_slice(bytes);
         self.tape.op(Op::Update { buffer, offset, data, len: bytes.len() as u8 });
-        self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.emit(after);
         self.stats.labels += 1;
     }
 
@@ -1326,9 +1453,105 @@ impl ListBuilder {
         let depth = self.gfx.depth.map(|t| attachment_of(Some(t)));
         let stencil = self.gfx.depth.is_some_and(|t| t.stencil);
         let layers = self.pass_layers();
+        self.order_attachments();
         self.tape.begin_pass_layered(vk::Rect2D { offset: vk::Offset2D::default(), extent: area }, layers, &colors[..self.gfx.color_count], depth, stencil);
         self.gfx.pass_open = true;
         self.stats.passes += 1;
+    }
+
+    /// A barrier into the tape (not again when the tape's last op is the same barrier: two copies
+    /// in a row share theirs). One whose source covers attachment output orders every attachment
+    /// write before it: the pass written images are forgotten.
+    fn emit(&mut self, m: MemBarrier) {
+        if let Some(&Op::Barrier { mem, images }) = self.tape.ops.last() {
+            if images.len == 0 && mem.len == 1 && self.tape.mem_barriers[mem.start as usize] == m {
+                return;
+            }
+        }
+        type S = vk::PipelineStageFlags2;
+        let s = m.src_stage;
+        type A = vk::AccessFlags2;
+        let attachment_writes = A::MEMORY_WRITE | A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        if s.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS) || s.contains(S::COLOR_ATTACHMENT_OUTPUT | S::LATE_FRAGMENT_TESTS) && m.src_access.intersects(attachment_writes) {
+            self.attached_len = 0;
+            self.attached_full = false;
+        }
+        self.tape.barrier(&[m], &[]);
+        if !self.gfx.pass_open {
+            self.epoch = self.tape.ops.len();
+            self.epoch_passes = 0;
+            self.epoch_state = EpochState {
+                compute: if self.bound_point == vk::PipelineBindPoint::COMPUTE { self.bound } else { vk::Pipeline::null() },
+                compute_layout: self.offsets_for[1],
+                push: self.last_push,
+                push_len: self.last_push_len,
+                push_layout: self.last_push_layout,
+            };
+        }
+    }
+
+    /// An indirect rewrite pass (`IndirectPass` of `generated[at]`) put at the current epoch's
+    /// start, not where the call is: the title's arguments cannot change within the epoch (a
+    /// GPU write to them needs a barrier, which starts a new epoch), and the call's pass goes on
+    /// unbroken (vkback clamped its records in the epoch's prologue the same way). After the
+    /// epoch's rewrite passes, the compute state they disturbed is put back as it was there.
+    fn hoist_indirect(&mut self, at: u32, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
+        let st = self.epoch_state;
+        let first = self.epoch_passes == 0;
+        let before = self.tape.ops.len();
+        self.tape.op(Op::IndirectPass { at, pipeline, layout });
+        if first {
+            // One barrier after all the epoch's rewrite passes (the later ones go before it).
+            self.tape.barrier(&[crate::indirect::PASSES_DONE], &[]);
+            if st.compute != vk::Pipeline::null() {
+                self.tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: st.compute });
+            }
+            if st.compute_layout != vk::PipelineLayout::null() {
+                self.tape.descriptor_offsets(vk::PipelineBindPoint::COMPUTE, st.compute_layout, 0, &[0, 0]);
+                self.tape.op(Op::EmbeddedSamplers { point: vk::PipelineBindPoint::COMPUTE, layout: st.compute_layout, set: 2 });
+            }
+            if st.push_layout != vk::PipelineLayout::null() && st.push_len > 0 {
+                self.tape.push_constants(st.push_layout, 0, bytemuck_words(&st.push[..st.push_len as usize]));
+            }
+        }
+        // The ops just recorded go to the epoch's start, after its earlier rewrite passes.
+        let added = self.tape.ops.len() - before;
+        let to = self.epoch + self.epoch_passes;
+        self.tape.ops[to..].rotate_right(added);
+        self.epoch_passes += 1;
+    }
+
+    /// Before a pass: D3D12 orders draws to one target by itself, Vulkan only inside a render
+    /// pass instance. A pass over an image an earlier pass of the list wrote since the last barrier
+    /// over attachments waits for that pass's attachment writes (vkback `att_written`): blending,
+    /// depth tests and loads read what the earlier pass wrote.
+    fn order_attachments(&mut self) {
+        let mut images = [vk::Image::null(); 9];
+        for (k, t) in self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).enumerate() {
+            images[k] = t.image;
+        }
+        let images = images.iter().copied().filter(|i| *i != vk::Image::null());
+        let hit = self.attached_full || images.clone().any(|i| self.attached[..self.attached_len].contains(&i));
+        if hit {
+            type S = vk::PipelineStageFlags2;
+            type A = vk::AccessFlags2;
+            let stages = S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+            self.tape.barrier(&[MemBarrier { src_stage: stages, src_access: A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE, dst_stage: stages, dst_access: A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE }], &[]);
+            self.stats.attachment_orders += 1;
+            self.attached_len = 0;
+            self.attached_full = false;
+        }
+        for i in images {
+            if self.attached[..self.attached_len].contains(&i) {
+                continue;
+            }
+            if self.attached_len == ATTACHED {
+                self.attached_full = true;
+                break;
+            }
+            self.attached[self.attached_len] = i;
+            self.attached_len += 1;
+        }
     }
 
     /// Everything a draw needs in the tape: the pass, the pipeline, the push block, the dynamic
@@ -1455,10 +1678,13 @@ impl ListBuilder {
             return;
         }
         self.stats.clears += 1;
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE };
-        let after = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE };
+        // A clear is a render-target (or depth) operation: D3D12 orders it with the target's
+        // draws and clears, and the title's barriers into and out of the target state name the
+        // attachment stages. The clear runs in the attachment stages (in a pass) or the clear
+        // stage (an image clear), so it is ordered after, and before, both: the title's barriers
+        // chain through the attachment stages to it and from it.
+        let before = barrier::clear_order();
+        let after = barrier::clear_order();
         if !rects.is_empty() || t.slices {
             let whole = [frame::d3d::Rect { left: 0, top: 0, right: t.extent.width as i32, bottom: t.extent.height as i32 }];
             let rects = if rects.is_empty() { &whole[..] } else { rects };
@@ -1470,7 +1696,7 @@ impl ListBuilder {
                 self.begin_pass();
             } else {
                 self.end_pass();
-                self.tape.barrier(&[before], &[]);
+                self.emit(before);
                 let att = attachment_of(Some(t));
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: t.extent };
                 if depth {
@@ -1503,7 +1729,7 @@ impl ListBuilder {
             }
             if !in_pass {
                 self.tape.op(Op::EndPass);
-                self.tape.barrier(&[after], &[]);
+                self.emit(after);
             }
             return;
         }
@@ -1511,14 +1737,14 @@ impl ListBuilder {
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.range };
         // The clear writes after what came before and before what follows: a pass loading the
         // image after it read it unsynchronised (read after write, sync validation in xr17).
-        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::CLEAR, dst_access: A::TRANSFER_WRITE }], &[]);
+        self.emit(before);
         // SAFETY: plain union reads of the value this clear made for its own aspect.
         if depth {
             self.tape.op(Op::ClearDepth { image: t.image, value: unsafe { v.depth_stencil }, range });
         } else {
             self.tape.op(Op::ClearColor { image: t.image, value: unsafe { v.color }, range });
         }
-        self.tape.barrier(&[MemBarrier { src_stage: S::CLEAR, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.emit(after);
     }
 }
 
@@ -1702,6 +1928,108 @@ mod tests {
         assert_eq!(sizes, [16]);
     }
 
+    fn barriers(t: &Tape) -> Vec<MemBarrier> {
+        t.ops.iter().filter_map(|o| match *o { Op::Barrier { mem, .. } => Some(crate::tape::Span::of(&t.mem_barriers, mem).to_vec()), _ => None }).flatten().collect()
+    }
+
+    /// DispatchX runs (vkback `dispatch_x`): plain counts as groups; with flag 0x20 the counts
+    /// are threads, run as whole groups, the program told the threads in x.
+    #[test]
+    fn dispatch_x_runs_groups_or_threads() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        let words = |w: [u32; 4]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        b.call(&Call::DispatchX(&words([3, 2, 1, 0])), &c, None);
+        b.call(&Call::DispatchX(&words([130, 1, 1, 0x20])), &c, None);
+        let t = b.finish();
+        let d: Vec<(u32, u32, u32)> = t.ops.iter().filter_map(|o| match *o { Op::Dispatch { x, y, z } => Some((x, y, z)), _ => None }).collect();
+        assert_eq!(d, [(3, 2, 1), (3, 1, 1)], "130 threads in groups of 64: 3 groups");
+        assert_eq!(b.stats.other_pending, 0);
+    }
+
+    /// A direct DispatchMeshX draws `groups` mesh groups (vkback `dispatch_mesh_x`); one whose
+    /// count is in GPU memory is not run and is counted.
+    #[test]
+    fn dispatch_mesh_x_draws_its_groups() {
+        let compute = cat();
+        let graphics = PipelineEntry { pipeline: vk::Pipeline::from_raw(8), point: vk::PipelineBindPoint::GRAPHICS, stages: vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT, ..cat().p };
+        let c = Both(compute, graphics);
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 8, 0);
+        b.call(&Call::DispatchMeshX { groups: 5, a: 0, b: 0, c: 0 }, &c, None);
+        let t = b.finish();
+        assert!(t.ops.iter().any(|o| matches!(o, Op::DrawMesh { x: 5, y: 1, z: 1 })));
+        assert_eq!((b.stats.draws, b.stats.graphics_pending), (1, 0));
+    }
+
+    /// Ordering points without a title barrier get a full one: a list's start (the worker calls
+    /// `boundary`) and a value wait (C9.6; vkback's barrier at each list start).
+    #[test]
+    fn a_value_wait_and_a_list_start_are_full_barriers() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.boundary();
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        b.call(&Call::WaitValue { address: 0x10_0000, op: 3, value: 1 }, &c, None);
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        let t = b.finish();
+        let all = barriers(&t);
+        assert_eq!(all.len(), 2);
+        for m in all {
+            assert_eq!((m.src_stage, m.dst_stage), (vk::PipelineStageFlags2::ALL_COMMANDS, vk::PipelineStageFlags2::ALL_COMMANDS));
+            assert!(m.src_access.contains(vk::AccessFlags2::MEMORY_WRITE) && m.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+        }
+        assert!(matches!(t.ops[0], Op::Barrier { .. }), "the list starts with it");
+        assert_eq!(b.stats.boundaries, 2);
+    }
+
+    /// A label is a release to the host too (vkback `label_release`): every write before it is
+    /// made available to the host before the label lands, and the label reaches the host.
+    #[test]
+    fn a_label_releases_earlier_writes_to_the_host() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Write32 { address: 0x10_0000, value: 5, a: 0, b: 0 }, &c, None);
+        let all = barriers(&b.finish());
+        assert_eq!(all.len(), 2);
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        assert!(all[0].src_stage == S::ALL_COMMANDS && all[0].src_access.contains(A::MEMORY_WRITE));
+        assert!(all[0].dst_stage == S::COPY | S::HOST && all[0].dst_access.contains(A::HOST_READ | A::TRANSFER_WRITE));
+        // Later GPU work does not wait for the label (the console's end-of-pipe write holds nothing).
+        assert!(all[1].src_access.contains(A::TRANSFER_WRITE) && all[1].dst_stage == S::HOST && all[1].dst_access == A::HOST_READ);
+    }
+
+    /// A clear is ordered with the attachment and clear stages only, before and after.
+    #[test]
+    fn a_clear_is_ordered_in_the_attachment_and_clear_stages() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::ClearRtv { handle: 0x500, color: [0.0; 4], rects: vec![] }, &c, Some(&list));
+        let all = barriers(&b.finish());
+        assert_eq!(all, [barrier::clear_order(), barrier::clear_order()]);
+        assert!(!all[0].src_stage.intersects(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::COMPUTE_SHADER));
+    }
+
+    /// A split transition's BEGIN_ONLY half records no barrier; its END_ONLY half does.
+    #[test]
+    fn a_split_transition_waits_at_its_end() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Barrier(vec![ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 1 }]), &c, None);
+        assert!(barriers(&b.tape).is_empty());
+        b.call(&Call::Barrier(vec![ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 2 }]), &c, None);
+        assert_eq!(barriers(&b.finish()).len(), 1);
+    }
+
     #[test]
     fn a_compacting_copy_alone_is_recorded() {
         let rec = crate::rt::RtRecord { compactions: vec![(vk::AccelerationStructureKHR::from_raw(1), vk::AccelerationStructureKHR::from_raw(2))], ..Default::default() };
@@ -1776,6 +2104,134 @@ mod tests {
         fn signature(&self, _: u64) -> Option<&Signature> {
             None
         }
+    }
+
+    /// An indirect rewrite pass goes to the epoch's start (after the last barrier), before the
+    /// epoch's ops; the compute state it disturbs is put back after the epoch's rewrite passes,
+    /// and a second rewrite of the epoch goes after the first.
+    #[test]
+    fn indirect_rewrites_go_to_the_epoch_start_and_the_compute_state_is_put_back() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::ComputeConstant { slot: 0, value: 3, offset: 0 }, &c, None);
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        b.boundary();
+        b.call(&Call::Dispatch { x: 2, y: 1, z: 1 }, &c, None);
+        let (pp, pl) = (vk::Pipeline::from_raw(77), vk::PipelineLayout::from_raw(78));
+        b.hoist_indirect(0, pp, pl);
+        b.hoist_indirect(1, pp, pl);
+        let t = b.finish();
+        let shape: Vec<String> = t.ops.iter().map(|o| match *o {
+            Op::Barrier { .. } => "B".into(),
+            Op::IndirectPass { at, .. } => format!("I{at}"),
+            Op::BindPipeline { pipeline, .. } => format!("P{}", pipeline.as_raw()),
+            Op::DescriptorOffsets { .. } => "O".into(),
+            Op::EmbeddedSamplers { .. } => "S".into(),
+            Op::Push { .. } => "U".into(),
+            Op::Dispatch { x, .. } => format!("D{x}"),
+            _ => "?".into(),
+        }).collect();
+        assert_eq!(shape.join(" "), "P5 O S U D1 B I0 I1 B P5 O S U D2");
+        assert_eq!(barriers(&t)[1], crate::indirect::PASSES_DONE);
+    }
+
+    /// A graphics catalog with a draw-only signature (7) and an argument buffer (9).
+    struct SigCat(GfxCat, Signature);
+    impl Catalog for SigCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            self.0.pipeline(id)
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            (id == 9).then_some(BufferRes { address: 0x10_0000, size: 4096 })
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, r: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            self.0.target(r, d, depth)
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            self.0.image(id)
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            (id == 7).then_some(&self.1)
+        }
+    }
+
+    /// A draw-only signature is the native indirect draw: no rewrite pass, the pass unbroken.
+    #[test]
+    fn a_draw_only_signature_is_a_native_indirect_draw() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let g = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut desc = [0u8; 16];
+        desc[..4].copy_from_slice(&crate::indirect::ty::DRAW.to_le_bytes());
+        let c = SigCat(g, Signature::parse(16, &desc, 1));
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        for _ in 0..2 {
+            b.call(&Call::ExecuteIndirect { signature: 7, max: 4, args: 9, offset: 0, count: 0, count_offset: 0 }, &c, Some(&list));
+        }
+        let t = b.finish();
+        assert_eq!(t.ops.iter().filter(|o| matches!(o, Op::DrawIndirect { count: 4, stride: 16, .. })).count(), 2);
+        assert!(!t.ops.iter().any(|o| matches!(o, Op::IndirectPass { .. })));
+        assert_eq!((b.stats.indirect, b.stats.passes, b.stats.indirect_refused), (2, 1, 0));
+    }
+
+    /// Targets given as one range: every target of the range is bound, a descriptor apart.
+    #[test]
+    fn a_target_range_binds_every_target() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut list = crate::stream::ListRec::default();
+        for k in 0..3u64 {
+            list.targets.push((0x500 + 128 * k, frame::views::TargetRecord { tag: 0, described: false, resource: 42 + k, desc: [0; 6] }));
+        }
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 3, handles: vec![0x500], single: true, depth: None }, &c, Some(&list));
+        assert_eq!(b.gfx.color_count, 3);
+        let images: Vec<u64> = b.gfx.colors[..3].iter().map(|t| t.unwrap().image.as_raw()).collect();
+        assert_eq!(images, [42, 43, 44]);
+        assert_eq!(b.stats.target_no_record, 0);
+    }
+
+    /// Two passes of a list over one image are ordered (vkback `att_written`); a pass over
+    /// another image is not, and a full barrier between them orders them already.
+    #[test]
+    fn a_second_pass_over_a_written_image_waits_for_the_first() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        list.targets.push((0x600, frame::views::TargetRecord { tag: 0, described: false, resource: 43, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        let draw = Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 };
+        let on = |b: &mut ListBuilder, h: u64| b.call(&Call::Targets { count: 1, handles: vec![h], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        on(&mut b, 0x500);
+        b.call(&draw, &c, Some(&list));
+        on(&mut b, 0x600);
+        b.call(&draw, &c, Some(&list));
+        assert_eq!(b.stats.attachment_orders, 0, "another image");
+        on(&mut b, 0x500);
+        b.call(&draw, &c, Some(&list));
+        assert_eq!(b.stats.attachment_orders, 1, "the first image again");
+        b.call(&Call::Sync { a: 0, b: 0, c: 0, d: 0 }, &c, Some(&list));
+        on(&mut b, 0x600);
+        b.call(&draw, &c, Some(&list));
+        assert_eq!(b.stats.attachment_orders, 1, "a full barrier ordered it already");
     }
 
     #[test]

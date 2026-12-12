@@ -109,9 +109,21 @@ pub fn sync_stages(sync: u32) -> S {
 
 /// An enhanced barrier (`D3D12_GLOBAL/TEXTURE/BUFFER_BARRIER`): sync and access before and after,
 /// as a memory barrier over every title byte (layouts: every image stays in `GENERAL`).
+///
+/// A split barrier (`D3D12_BARRIER_SYNC_SPLIT`) is two calls: the first names its work before and
+/// `SPLIT` after, the second `SPLIT` before and its work after. The first orders nothing yet; the
+/// second must wait for the first's work, which only the first call named: it waits for every
+/// earlier command (wider, never weaker). Read as plain sync bits, `SPLIT` named no stage and the
+/// second half waited for nothing.
 pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     const NO_ACCESS: u32 = 0x8000_0000;
-    let (src, dst) = (sync_stages(sync[0]), sync_stages(sync[1]));
+    const SPLIT: u32 = 0x8000_0000;
+    if sync[1] == SPLIT {
+        return None;
+    }
+    let src = if sync[0] == SPLIT { S::ALL_COMMANDS } else { sync_stages(sync[0]) };
+    let dst = sync_stages(sync[1]);
+    let access = if sync[0] == SPLIT { [0, access[1]] } else { access };
     if src.is_empty() && dst.is_empty() {
         return None;
     }
@@ -120,6 +132,31 @@ pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     let src_stage = if src.is_empty() { S::NONE } else { src };
     let dst_stage = if dst.is_empty() { S::NONE } else { dst };
     Some(MemBarrier { src_stage, src_access, dst_stage, dst_access })
+}
+
+/// The barriers around a label (or a query result, a postbuild answer) the renderer writes into
+/// title memory: the console's end-of-pipe write with its cache write-back. The write waits for
+/// every earlier command (the end of the pipe) and makes their writes available to the host
+/// (vkback's `label_release`, its "crash G" fix: the title polls the label and reuses the memory
+/// it guards at once); then the label reaches the host. Later GPU work does not wait for it, as
+/// on the console: a value wait that the label meets orders what follows it (`front`,
+/// `WaitValue`), and the timeline orders other submissions' readers.
+pub fn label_release() -> (MemBarrier, MemBarrier) {
+    let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY | S::HOST, dst_access: A::TRANSFER_WRITE | A::HOST_READ };
+    let after = MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::HOST, dst_access: A::HOST_READ };
+    (before, after)
+}
+
+/// Around a clear: the attachment stages and the clear stage (an image clear), writes before,
+/// reads and writes after (`front::clear`).
+pub fn clear_order() -> MemBarrier {
+    const ATT: S = S::from_raw(S::COLOR_ATTACHMENT_OUTPUT.as_raw() | S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw() | S::CLEAR.as_raw());
+    MemBarrier {
+        src_stage: ATT,
+        src_access: A::from_raw(A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
+        dst_stage: ATT,
+        dst_access: A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
+    }
 }
 
 /// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title
@@ -155,6 +192,21 @@ mod tests {
             assert!(!s.contains(S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR) && !a.contains(A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR), "state bit {bit}");
             assert!(!sync_stages(1 << bit).contains(S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR), "sync bit {bit}");
         }
+    }
+
+    /// A split barrier: the first half records nothing, the second waits for every earlier
+    /// command and makes its writes visible.
+    #[test]
+    fn a_split_barrier_waits_at_its_second_half() {
+        const SPLIT: u32 = 0x8000_0000;
+        const COMPUTE: u32 = 0x80;
+        const UAV: u32 = 0x8;
+        assert!(group([COMPUTE, SPLIT], [UAV, UAV]).is_none());
+        let end = group([SPLIT, COMPUTE], [UAV, UAV]).unwrap();
+        assert_eq!(end.src_stage, S::ALL_COMMANDS);
+        assert!(end.src_access.contains(A::MEMORY_WRITE));
+        assert!(end.dst_stage.contains(S::COMPUTE_SHADER));
+        assert!(end.dst_access.contains(A::MEMORY_READ));
     }
 
     #[test]

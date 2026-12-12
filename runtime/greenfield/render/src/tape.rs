@@ -20,7 +20,7 @@ pub struct Span {
 
 impl Span {
     #[inline]
-    fn of<T>(v: &[T], s: Span) -> &[T] {
+    pub(crate) fn of<T>(v: &[T], s: Span) -> &[T] {
         &v[s.start as usize..(s.start + s.len) as usize]
     }
 }

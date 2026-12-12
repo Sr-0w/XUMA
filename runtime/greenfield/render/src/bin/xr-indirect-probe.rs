@@ -96,6 +96,10 @@ fn main() {
         let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
         g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
         generated.record_pass(&g.dev, cb, dgc.pass_pipeline, dgc.pass_layout);
+        // The barrier after an epoch's rewrite passes (the front records it once after them).
+        let m = xuma_render::indirect::PASSES_DONE;
+        let done = [vk::MemoryBarrier2::default().src_stage_mask(m.src_stage).src_access_mask(m.src_access).dst_stage_mask(m.dst_stage).dst_access_mask(m.dst_access)];
+        g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&done));
         g.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
         g.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, &[0u8; 16]);
         generated.record_execute(&dgc.f, cb);
