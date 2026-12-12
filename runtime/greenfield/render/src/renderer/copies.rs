@@ -355,6 +355,16 @@ impl Renderer {
     /// barriers say were written, its copy destinations): those registered by their title memory
     /// hold GPU writes it does not from now on.
     pub(super) fn gpu_wrote(&mut self, written: &[u64]) {
+        // Images sharing a written one's card allocation (M20): the console's one memory, the
+        // written image's bytes are theirs now; what they held is not written back over them.
+        // (Written in the same submission: their order is not known here, both stay ahead.)
+        for &id in written {
+            for other in self.images.sharing(id) {
+                if !written.contains(&other) && self.back.gpu_ahead.remove(&other) {
+                    self.back.stats.superseded_by_sharer += 1;
+                }
+            }
+        }
         for &id in written {
             let Some(&(_, range)) = self.derived_of.get(&id) else { continue };
             if self.images.get(id).is_some_and(|i| i.info.desc.flags & 7 != 0) {
