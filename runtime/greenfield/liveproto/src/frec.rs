@@ -128,6 +128,11 @@ impl Rec {
 
     /// The record of present `n` (renderer thread, at the start of its present step).
     pub fn at_present(&mut self, n: u64, busy_us: u64, prof: crate::lat::Snap) -> Arm {
+        self.at_present_with(n, busy_us, prof, "")
+    }
+
+    /// [`Rec::at_present`], with the renderer's own words (`key=value ...`) after the PE side's.
+    pub fn at_present_with(&mut self, n: u64, busy_us: u64, prof: crate::lat::Snap, own: &str) -> Arm {
         let now = crate::lat::now_ns();
         if self.first_at == 0 {
             self.first_at = now;
@@ -167,6 +172,10 @@ impl Rec {
             for (k, v) in PE_NAMES.iter().zip(w) {
                 let _ = write!(line, " {k}={v}");
             }
+        }
+        if !own.is_empty() {
+            line.push(' ');
+            line.push_str(own);
         }
         line.push_str(" |");
         for &crate::lat::Label { k, t, n: cnt, own } in &prof {

@@ -30,6 +30,7 @@ mod back;
 mod census;
 mod coherence;
 mod diag;
+mod framerec;
 mod copies;
 mod held;
 mod hold;
@@ -235,6 +236,8 @@ pub struct Renderer {
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
     control: Option<xuma_debug::control::Control>,
     pixprobe: probe_frame::ProbeFrame,
+    /// The frame record in the latency trace (`VKB_LAT`, renderer/framerec.rs).
+    frame_rec: framerec::FrameRec,
     /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
     fill_prints: FxMap<u64, u64>,
     /// With dumps: GPU copies into each texture and its fills from title memory.
@@ -425,6 +428,7 @@ impl Renderer {
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
             pixprobe: Default::default(),
+            frame_rec: Default::default(),
             fill_prints: FxMap::default(),
             copies_in: FxMap::default(),
             fill_counts: FxMap::default(),
@@ -1209,6 +1213,8 @@ impl Renderer {
                 Err(_) => return,
             };
             let _ = self.g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            // The submission's start timestamp (the frame record, off without `VKB_LAT`).
+            self.frame_rec_begin(cb, value);
             self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
             let rt = self.rt.as_ref().map(crate::rt::Rt::ctx);
             let crumbs = self.crumbs.as_ref().map(|c| (c, crate::crumbs::base(value, 0xFF)));
@@ -1229,9 +1235,12 @@ impl Renderer {
             let sig = [self.timeline];
             let sv = [value];
             let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
-            let mut cbs = Vec::with_capacity(lists.len() + 1);
+            let mut cbs = Vec::with_capacity(lists.len() + 2);
             cbs.push(cb);
             cbs.extend_from_slice(&lists);
+            // The submission's end timestamp (the frame record, off without `VKB_LAT`).
+            let stamp_end = self.frame_rec_end();
+            cbs.extend(stamp_end);
             let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&st).signal_semaphores(&sig).push_next(&mut tsi);
             let r = self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null());
             // C0's in-flight book: the title pages the lists named go with this submission
@@ -1260,6 +1269,9 @@ impl Renderer {
                     }
                 }
                 self.in_flight.push_back((value, cb));
+                if let Some(e) = stamp_end {
+                    self.in_flight.push_back((value, e));
+                }
                 if let Some(f) = self.on_submit.as_mut() {
                     f(value);
                 }
@@ -1273,6 +1285,7 @@ impl Renderer {
     fn present(&mut self, resources: &[u64]) {
         let noted_rect = self.review.present_take();
         self.debug_at_present();
+        self.frame_rec_at_present();
         self.placed_census();
         self.placed_pressure();
         self.keep_room();
