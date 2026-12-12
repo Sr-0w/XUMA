@@ -219,7 +219,7 @@ impl Renderer {
     /// A line (with its leading newline) of the review's counters and first examples.
     pub(super) fn review_line(&self) -> String {
         format!(
-            "\nxuma-render review: {:?} | write-backs {:?} | room {:?} | first image error: {} | views over written textures {:?} first mismatch: {:?} first not made: {:?} written over written: {:?}{}",
+            "\nxuma-render review: {:?} | write-backs {:?} | room {:?} | first image error: {} | views over written textures {:?} first mismatch: {:?} first not made: {:?} written over written: {:?} | ranges past a window buffer refused {}{}",
             self.review,
             self.back.stats,
             self.room_stats,
@@ -228,6 +228,7 @@ impl Renderer {
             self.aliases.first_mismatch,
             self.aliases.first_not_made,
             self.aliases.written_over_kinds,
+            super::LOCATE_PAST_BUFFER.load(std::sync::atomic::Ordering::Relaxed),
             self.coherence_line(),
         )
     }

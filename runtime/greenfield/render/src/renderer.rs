@@ -1542,6 +1542,14 @@ impl Catalog for Tables {
     }
     fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
         let l = self.mem.locate_span(address as usize, len)?;
+        // One buffer must hold all of it: a range that reaches past a window border further
+        // than the border's seam does is answered in the window, cut at its end (umem
+        // `locate_span`), and bound whole would read and write past the buffer.
+        if !holds(l.remaining, len) {
+            LOCATE_PAST_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            umem::loud::fail("xuma-render: a title range past what one window buffer reaches (refused, not bound)", || format!("{address:#x}+{len:#x}: {:#x} bytes in its buffer", l.remaining));
+            return None;
+        }
         // C0's in-flight book: the title pages the list being recorded on this thread names
         // (its buffers, labels, copies, timestamps), with the position its Execute was sent at.
         umem::inflight::note_here(address, len.max(1));
@@ -1565,6 +1573,15 @@ impl Catalog for Tables {
     fn twin(&self, id: u64) -> Option<&crate::twin::Twin> {
         self.twins.get(&id)
     }
+}
+
+/// Title ranges `locate` refused: past what one window buffer reaches (the review line).
+pub(crate) static LOCATE_PAST_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a located range's buffer holds all of its `len` bytes (`remaining`: what the buffer
+/// holds from the range's start).
+fn holds(remaining: u64, len: u64) -> bool {
+    len <= remaining
 }
 
 /// A placed shape's row in the tables (the translator's `VIEW_SHAPES`): first element offset
@@ -1595,3 +1612,18 @@ fn is_view(v: &View) -> bool {
     !matches!(v, View::Sampler(_) | View::ConsoleSampler(_))
 }
 
+#[cfg(test)]
+mod locate_tests {
+    /// A range is bound only where its one buffer holds all of it. Over a window border its
+    /// seam holds it (`remaining` reaches the seam's end); a range past the seam is answered in
+    /// the window, `remaining` cut at the window's end, and is refused (the study's case: more
+    /// than 1 GiB past the border on each side).
+    #[test]
+    fn a_range_past_its_buffer_is_refused() {
+        const GIB: u64 = 1 << 30;
+        assert!(super::holds(0x1000, 0x1000), "exactly what the buffer holds");
+        assert!(super::holds(GIB, 0x100), "inside its seam");
+        assert!(!super::holds(GIB / 2, GIB + 0x10), "past the window's end: cut, refused");
+        assert!(super::holds(0, 0), "nothing to hold");
+    }
+}
