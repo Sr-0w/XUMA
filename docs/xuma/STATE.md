@@ -1,5 +1,52 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 evening: gameplay runs suspended; completeness and wiring audit in five domains
+
+### What the runs showed
+xr76 and xr77 (all merges, warm cache):
+- **Device lost** after 3-4 min.
+- **Lighting tiles produce no fragments.** 180 indirect draws:
+  - the probe proved they receive their root constants: rc2 = [class 0..89, mode 1/2];
+  - the vertex shader (console ISA via the SDK disassembler) outputs z = class/65535;
+  - the depth test is EQUAL;
+  - the 2560x1440 D16S8 class buffer they test against is written by no host work (fills 0, copies 0, no attachment write).
+- **Characters** are in bind pose and unlit.
+- **Ghosts** of earlier scenes.
+- **VRAM is full.** Heap 1 is at 13.9/13.9 GB, of which texture copies take 11.6 GB:
+  - 6.0 GB of live sampled images;
+  - 2.6 GB of own render targets;
+  - 0.76 GB of own depth;
+  - about 2.3 GB of slack.
+
+  This caused 188 RT build allocation failures and 554 budget refusals.
+
+### Root of the class
+GPU-written textures:
+- live in their own images;
+- were not registered in the derived registry;
+- are never refilled.
+
+Title GPU stores to memory (buffer UAVs, by address) are not reported. Another identity over the same bytes therefore keeps its own content. CONTRACTS C8.7 lists this as a known C1 deviation. It is a memory-coherence violation (C1, C8, C9.3), not a tile defect.
+
+### Done (main)
+- **Alias census**, f02c247: `XUMA_ALIAS_CENSUS=1` registers GPU-written textures as `Kind::GpuImage` and classifies overlaps through the ledger.
+- **Probe frame**: root constants and indirect draws in its input trace; the state of every probed pipeline.
+- **Merged**: render-standalone, 7b7d460.
+- **Rule** "Platform references first": AGENTS.md and CLAUDE.md are now local and out of git.
+
+### Now
+Five Opus agents audit and complete the target architecture, one domain each (brief `xuma-work/briefs/audit-common.md`, documents `docs/xuma/audit/`):
+
+| Domain | Branch |
+|---|---|
+| memory | xuma/audit-memory |
+| commands and execution (with the matrix) | xuma/audit-commands |
+| descriptors and views | xuma/audit-descriptors |
+| translator and pipelines, on top of translator-opt b341938 | xuma/audit-translator |
+| streaming and RT | xuma/audit-stream-rt |
+
+The main agent alone runs GPU tests, probes, runs and rebakes. Gameplay runs resume only after the audits are integrated and verified; then one rebake for the translator.
+
 ## 2026-12-12 afternoon: the loading screens display; the 3D is lit but white, the device still lost
 
 * **First runs with current shaders (xr65-xr73).** The bake under the contract takes 2 h 20; the

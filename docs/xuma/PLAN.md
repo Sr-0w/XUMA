@@ -10,6 +10,16 @@
   * A structural gain is taken when it is found, whichever pass it belongs to.
   * Work that a planned redesign will replace soon is not polished first.
 
+## Now (2026-12-12 evening): completeness audit before any further gameplay run
+1. **The five domain audits** (STATE.md, latest entry). Each one completes and wires its domain,
+   with a test for every fix. The integrator runs the GPU tests they ask for and the census run,
+   then integrates the branches one by one.
+2. **Verify the integrated whole without the game**: CPU and GPU unit suites, the isolated Vulkan
+   tests (A write -> B alias read; C4, C8, C9), VK validation on the probes.
+3. **One rebake** for the translator (v16, the converter, the audit fixes) and a warm.
+4. **Resume gameplay runs.** They validate the audits (lighting, skinning, no ghosts, VRAM inside
+   the budget, no device loss), then STRICT, then fidelity against the console, then 30 fps.
+
 ## Now (2026-12-12): first divergence against the reference, then parity, 30 fps, vkback removed
 
 Lead directive (2026-12-12): the reference renderers on this machine (vkback, other translation
