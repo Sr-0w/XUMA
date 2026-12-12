@@ -389,21 +389,51 @@ impl ListBuilder {
 
     /// One call of the list.
     pub fn call(&mut self, call: &Call<'_>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
-        let draws = self.stats.draws;
+        if self.probe.is_some() {
+            self.probed_call(call, cat, list);
+        } else {
+            self.call_inner(call, cat, list);
+        }
+    }
+
+    /// Probe frame: a call, with its statistics and its targets' squares when it draws.
+    fn probed_call(&mut self, call: &Call<'_>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
+        let Some(cfg) = self.probe.clone() else { return };
+        let graphics = match call {
+            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::DispatchMesh { .. } | Call::ExecuteIndirect { .. } => cat.pipeline(self.pipeline).filter(|p| p.point == vk::PipelineBindPoint::GRAPHICS),
+            _ => None,
+        };
+        let Some(p) = graphics else { return self.call_inner(call, cat, list) };
+        // (Statistics of these kinds do not go with mesh shaders.)
+        let query = p.stages.contains(vk::ShaderStageFlags::VERTEX).then(|| cfg.take_query()).flatten();
+        if let Some(query) = query {
+            self.end_pass();
+            self.tape.op(Op::QueryBegin { pool: cfg.queries, query });
+        }
+        let drawn = self.stats.draws + self.stats.indirect;
         self.call_inner(call, cat, list);
-        if self.probe.is_some() && self.stats.draws != draws {
-            self.probe_after_draw();
+        if let Some(query) = query {
+            self.end_pass();
+            self.tape.op(Op::QueryEnd { pool: cfg.queries, query });
+        }
+        if self.stats.draws + self.stats.indirect == drawn {
+            return;
+        }
+        let what = if matches!(call, Call::ExecuteIndirect { .. }) { "indirect" } else { "draw" };
+        self.probe_after_draw(what);
+        if query.is_some() {
+            self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, step: self.probe_step, what: "stats", query, draw: (self.stats.draws + self.stats.indirect) as u32, pipeline: self.pipeline, image: vk::Image::null(), format: vk::Format::UNDEFINED, extent: vk::Extent2D::default(), point: 0, x0: 0, y0: 0, w: 0, h: 0, offset: 0, bpp: 0 });
         }
     }
 
     /// Probe frame (probe.rs): after a draw, the squares at the request's points of the draw's
     /// targets (the pass ends first and reopens at the next draw).
-    fn probe_after_draw(&mut self) {
+    fn probe_after_draw(&mut self, what: &'static str) {
         let targets: Vec<_> = self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).map(|t| {
             let aspect = if t.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
             (t.image, t.format, t.extent, vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: t.range.base_mip_level, base_array_layer: t.range.base_array_layer, layer_count: 1 })
         }).collect();
-        self.probe_images("draw", &targets);
+        self.probe_images(what, &targets);
     }
 
     /// Probe frame: after a barrier that ends shader writes, the squares of the textures it
@@ -445,7 +475,7 @@ impl ListBuilder {
                         .image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
                         .image_extent(vk::Extent3D { width: w, height: h, depth: 1 }),
                 );
-                self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, step: self.probe_step, what, draw: self.stats.draws as u32, pipeline: self.pipeline, image, format, extent, point: k as u8, x0, y0, w, h, offset, bpp });
+                self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, step: self.probe_step, what, query: None, draw: (self.stats.draws + self.stats.indirect) as u32, pipeline: self.pipeline, image, format, extent, point: k as u8, x0, y0, w, h, offset, bpp });
             }
             if !regions.is_empty() {
                 self.end_pass();

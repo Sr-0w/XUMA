@@ -73,6 +73,22 @@ impl Renderer {
         }
     }
 
+    /// The statistics lines of the probed frame's vertex draws.
+    fn probe_statistics(&self, cfg: &ProbeCfg, mut stats: Vec<ProbeSite>, waited: bool) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        stats.sort_by_key(|s| (s.execute, s.list, s.step));
+        for s in stats.iter().filter(|_| waited) {
+            let mut v = [[0u64; 4]; 1];
+            // SAFETY: a query whose submission completed (waited for by the caller).
+            let r = unsafe { self.g.dev.get_query_pool_results(cfg.queries, s.query.unwrap_or(0), &mut v, vk::QueryResultFlags::TYPE_64) };
+            let shaders = self.sources.get(&s.pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            let [vertices, into, out, fragments] = v[0];
+            let _ = writeln!(text, "stats e{} l{} d{} {shaders}: vertices {vertices}, primitives {into} clipped to {out}, fragments {fragments}{}", s.execute, s.list, s.draw, if r.is_ok() { "" } else { " (not available)" });
+        }
+        text
+    }
+
     /// At a Present: ends the probed frame (writes its history), then arms a request.
     pub(super) fn probe_at_present(&mut self) {
         if let Some((cfg, buf, mut sites, value, present)) = self.pixprobe.on.take() {
@@ -90,6 +106,10 @@ impl Renderer {
                 for s in &sites {
                     names.entry(s.image).or_insert_with(|| self.images.id_of(s.image).unwrap_or(0));
                 }
+                // The draws' statistics, in order.
+                let (stats, squares): (Vec<ProbeSite>, Vec<ProbeSite>) = sites.drain(..).partition(|s| s.query.is_some());
+                sites = squares;
+                text.push_str(&self.probe_statistics(&cfg, stats, waited));
                 let lines = crate::probe::lines(&mut sites, data, &|i| names.get(&i).copied().unwrap_or(0), &|p| self.sources.get(&p).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default());
                 for l in lines {
                     text.push_str(&l);
@@ -135,6 +155,8 @@ impl Renderer {
             }
             text.push_str(&format!("end: {} squares\n", sites.len()));
             self.g.destroy(buf);
+            // SAFETY: the pool's queries were in submissions waited for above.
+            unsafe { self.g.dev.destroy_query_pool(cfg.queries, None) };
             if let Some(c) = self.control.as_ref() {
                 let path = c.dir().join(format!("probe-{present}.txt"));
                 let ok = std::fs::write(&path, text).is_ok();
@@ -144,7 +166,14 @@ impl Renderer {
         let Some(points) = self.pixprobe.asked.take() else { return };
         match self.g.buffer(umem::budget::Account::Other("xuma probe"), BYTES, vk::BufferUsageFlags::TRANSFER_DST, Place::Host) {
             Ok(buf) => {
-                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0) });
+                // SAFETY: object creation on a live device.
+                let queries = unsafe { self.g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(crate::probe::QUERIES).pipeline_statistics(crate::probe::STATISTICS), None) };
+                let (queries, next_query) = match queries {
+                    Ok(q) => (q, 0.into()),
+                    // (None taken: a probe without statistics.)
+                    Err(_) => (vk::QueryPool::null(), crate::probe::QUERIES.into()),
+                };
+                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0), queries, next_query });
                 self.pixprobe.on = Some((cfg, buf, Vec::new(), 0, self.presents));
             }
             Err(e) => {

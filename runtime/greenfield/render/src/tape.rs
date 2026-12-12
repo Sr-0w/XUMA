@@ -128,6 +128,9 @@ pub enum Op {
     /// execution.
     IndirectPass { at: u32, pipeline: vk::Pipeline, layout: vk::PipelineLayout },
     IndirectExecute(u32),
+    /// A query reset and begun, and ended (a probe frame's statistics), outside any pass.
+    QueryBegin { pool: vk::QueryPool, query: u32 },
+    QueryEnd { pool: vk::QueryPool, query: u32 },
     /// Ray-tracing builds and copies (`rt[at]`), planned by the front.
     Rt(u32),
 }
@@ -414,6 +417,11 @@ impl Tape {
                             dev.cmd_resolve_image(cb, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[region]);
                         }
                     }
+                    Op::QueryBegin { pool, query } => {
+                        dev.cmd_reset_query_pool(cb, pool, query, 1);
+                        dev.cmd_begin_query(cb, pool, query, vk::QueryControlFlags::empty());
+                    }
+                    Op::QueryEnd { pool, query } => dev.cmd_end_query(cb, pool, query),
                     Op::IndirectPass { at, pipeline, layout } => self.generated[at as usize].record_pass(dev, cb, pipeline, layout),
                     // A tape with generated commands is only made by a builder that has them
                     // (`ListBuilder::dgc`), and recorded by the same worker.

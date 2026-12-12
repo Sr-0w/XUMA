@@ -29,9 +29,28 @@ pub struct ProbeCfg {
     pub buffer: vk::Buffer,
     pub size: u64,
     pub next: AtomicU64,
+    /// Pipeline statistics, one query a draw ([`STATISTICS`]), and how many are taken.
+    pub queries: vk::QueryPool,
+    pub next_query: std::sync::atomic::AtomicU32,
 }
 
+/// Queries of a probe frame, and what each counts: vertices shaded, primitives into and out of the
+/// clipper, fragments shaded.
+pub const QUERIES: u32 = 8192;
+pub const STATISTICS: vk::QueryPipelineStatisticFlags = vk::QueryPipelineStatisticFlags::from_raw(
+    vk::QueryPipelineStatisticFlags::VERTEX_SHADER_INVOCATIONS.as_raw()
+        | vk::QueryPipelineStatisticFlags::CLIPPING_INVOCATIONS.as_raw()
+        | vk::QueryPipelineStatisticFlags::CLIPPING_PRIMITIVES.as_raw()
+        | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS.as_raw(),
+);
+
 impl ProbeCfg {
+    /// A statistics query; None once they are all taken.
+    pub fn take_query(&self) -> Option<u32> {
+        let q = self.next_query.fetch_add(1, Ordering::Relaxed);
+        (q < QUERIES).then_some(q)
+    }
+
     /// `len` bytes of the buffer, 16-aligned; None once it is full.
     pub fn take(&self, len: u64) -> Option<u64> {
         let len = (len + 15) & !15;
@@ -50,6 +69,8 @@ pub struct ProbeSite {
     /// The order of the squares in the list, and what they follow ("draw", "compute").
     pub step: u32,
     pub what: &'static str,
+    /// The draw's statistics query, for an entry that is one and not a square (`what` "stats").
+    pub query: Option<u32>,
     pub draw: u32,
     pub pipeline: u64,
     pub image: vk::Image,
@@ -248,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_square_is_written_when_it_changes() {
-        let site = |draw, offset| ProbeSite { execute: 1, list: 0, step: draw, what: "draw", draw, pipeline: 7, image: vk::Image::null(), format: vk::Format::R8G8B8A8_UNORM, extent: vk::Extent2D { width: 640, height: 360 }, point: 0, x0: 0, y0: 0, w: 1, h: 1, offset, bpp: 4 };
+        let site = |draw, offset| ProbeSite { execute: 1, list: 0, step: draw, what: "draw", query: None, draw, pipeline: 7, image: vk::Image::null(), format: vk::Format::R8G8B8A8_UNORM, extent: vk::Extent2D { width: 640, height: 360 }, point: 0, x0: 0, y0: 0, w: 1, h: 1, offset, bpp: 4 };
         let mut sites = vec![site(0, 0), site(1, 16), site(2, 32)];
         let mut data = vec![0u8; 48];
         data[..4].copy_from_slice(&[255, 0, 0, 255]);

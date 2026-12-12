@@ -93,6 +93,20 @@ pub struct Heap {
     rtas_offset: u64,
     null: [Blob; 7],
     limits: Limits,
+    /// Which slots show which image view ([`Heap::let_go`]).
+    shown: std::sync::Mutex<Shown>,
+}
+
+/// The image views slots show. A slot may outlive its image: the title lets a texture go and its
+/// view-table entry keeps the descriptor until the title writes it again. Its shaders may read a
+/// record of it all the same (the console returns whatever the memory holds); on the host the
+/// descriptor must not name freed memory (a read of it stops the GPU).
+#[derive(Default)]
+struct Shown {
+    /// Slot -> the view it shows.
+    by_slot: std::collections::HashMap<u32, u64>,
+    /// View -> the slots it was written to (those rewritten since among them).
+    by_view: std::collections::HashMap<u64, Vec<u32>>,
 }
 
 /// The device's range limits for buffer descriptors.
@@ -160,6 +174,7 @@ impl Heap {
                 rtas_offset,
                 null: [Blob { len: 0, bytes: [0; DESC_MAX] }; 7],
                 limits,
+                shown: Default::default(),
             };
             h.null = std::array::from_fn(|b| h.make(g, b as u32, None));
             // Everything starts null: the mapped memory is not zero-filled, and a zero descriptor
@@ -227,6 +242,11 @@ impl Heap {
 
     /// Slot `i` shows nothing: null in every binding, its twin and its table words.
     pub fn null_view(&self, i: u32) {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).by_slot.remove(&i);
+        self.write_null(i);
+    }
+
+    fn write_null(&self, i: u32) {
         for b in 0..7u32 {
             self.put(b, i, self.null[b as usize].as_slice());
         }
@@ -284,6 +304,27 @@ impl Heap {
         let b = if srv { 0 } else { 1 };
         let blob = self.make(g, b, Some(Data::Image { view, layout }));
         self.put(b, i, blob.as_slice());
+        use ash::vk::Handle;
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        shown.by_slot.insert(i, view.as_raw());
+        shown.by_view.entry(view.as_raw()).or_default().push(i);
+    }
+
+    /// Image view `view` is about to be destroyed: the slots that still show it read null from
+    /// now on. How many did.
+    pub fn let_go(&self, view: vk::ImageView) -> u32 {
+        use ash::vk::Handle;
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slots) = shown.by_view.remove(&view.as_raw()) else { return 0 };
+        let mut n = 0;
+        for i in slots {
+            if shown.by_slot.get(&i) == Some(&view.as_raw()) {
+                shown.by_slot.remove(&i);
+                self.write_null(i);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Sampler `i` of set 1.

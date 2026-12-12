@@ -103,6 +103,9 @@ pub struct ImageStats {
     pub declared_waiting: u64,
     pub made_when_named: u64,
     pub named_failed: u64,
+    /// Ended images some descriptor still showed, and how many descriptors (made null).
+    pub stale_images: u64,
+    pub stale_descriptors: u64,
 }
 
 struct Gone {
@@ -203,6 +206,13 @@ pub struct Images {
     by_id: HashMap<u64, Image, BuildHasherDefault<Fx>>,
     blocks: Blocks,
     retiring: RetireQueue<Gone>,
+    /// Ended images some descriptor still showed when their own work was done: those descriptors
+    /// read null now, and work submitted before that is waited for (`completed`).
+    condemned: RetireQueue<Gone>,
+    /// The descriptors the images are shown through; none in tools that have no heap.
+    heap: Option<std::sync::Arc<crate::heap::Heap>>,
+    /// The last value submitted to the renderer's timeline.
+    submitted: u64,
     /// The images made and not yet handed to their first submission (`take_new`), and the bytes
     /// of title memory their fills will stage.
     fresh: Vec<u64>,
@@ -283,6 +293,16 @@ impl Images {
         self.timeline = timeline;
     }
 
+    /// The heap the images' views are written to.
+    pub fn set_heap(&mut self, heap: std::sync::Arc<crate::heap::Heap>) {
+        self.heap = Some(heap);
+    }
+
+    /// The renderer submitted work up to timeline value `value`.
+    pub fn set_submitted(&mut self, value: u64) {
+        self.submitted = value;
+    }
+
     /// The title created texture `id` (`info`, from level `base`): its image is made when
     /// something first names it (a view, a copy), not now. The title creates resource objects
     /// over its whole streaming pool; made and filled at creation, the textures nothing ever
@@ -295,7 +315,7 @@ impl Images {
             if old.fresh {
                 self.fresh_bytes = self.fresh_bytes.saturating_sub(old.info.contents_bytes);
             }
-            self.retiring.push(0, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
+            self.retiring.push(self.submitted + 1, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
         }
         self.waiting.insert(id, (info, base));
         self.stats.declared_waiting = self.waiting.len() as u64;
@@ -352,6 +372,8 @@ impl Images {
     /// False when nothing is retiring (or no timeline, or the wait failed).
     fn wait_retiring(&mut self, g: &Gpu) -> bool {
         let (Some(value), false) = (self.retiring.newest(), self.timeline == vk::Semaphore::null()) else { return false };
+        // (An image ended now waits for the submission being built: only what is submitted ends.)
+        let value = value.min(self.submitted);
         let t0 = std::time::Instant::now();
         let (sems, vals) = ([self.timeline], [value]);
         let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
@@ -545,7 +567,7 @@ impl Images {
                 if old.fresh {
                     self.fresh_bytes = self.fresh_bytes.saturating_sub(old.info.contents_bytes);
                 }
-                self.retiring.push(0, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
+                self.retiring.push(self.submitted + 1, Gone { image: old.image, mem: old.mem, views: old.views.into_iter().map(|v| v.1).collect() });
             }
         }
         self.stats.made += 1;
@@ -640,9 +662,29 @@ impl Images {
         let blocks_before = self.stats.blocks;
         let mut own_freed = false;
         self.device_full = self.device_full.saturating_sub(1);
+        // Their own work is done. A descriptor that still shows one reads null from here; work
+        // submitted before may still read it, so the image waits for that too.
+        let (heap, condemned, submitted) = (&self.heap, &mut self.condemned, self.submitted);
+        let mut stale = (0u64, 0u64);
+        let mut free = Vec::new();
+        condemned.drain(done, |x| free.push(x));
+        self.retiring.drain(done, |x| {
+            let n: u32 = heap.as_ref().map_or(0, |h| x.views.iter().map(|&v| h.let_go(v)).sum());
+            if n > 0 {
+                stale.0 += 1;
+                stale.1 += u64::from(n);
+            }
+            if n == 0 || done >= submitted {
+                free.push(x);
+            } else {
+                condemned.push(submitted, x);
+            }
+        });
+        self.stats.stale_images += stale.0;
+        self.stats.stale_descriptors += stale.1;
         let stats = &mut self.stats;
         let blocks = &mut self.blocks;
-        self.retiring.drain(done, |x| {
+        free.into_iter().for_each(|x| {
             // SAFETY: no submitted work reads it any more (retire order).
             unsafe {
                 x.views.iter().for_each(|&v| g.dev.destroy_image_view(v, None));

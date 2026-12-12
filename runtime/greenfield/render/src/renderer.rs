@@ -146,7 +146,7 @@ pub struct Tables {
 pub struct Renderer {
     pub g: Arc<Gpu>,
     t: Tables,
-    heap: Heap,
+    heap: Arc<Heap>,
     table: ViewTable,
     views: ViewCache,
     images: Images,
@@ -263,7 +263,7 @@ impl Renderer {
         let g = Arc::new(Gpu::new(mem.clone()));
         // Decided before any pipeline or image is made (images.rs).
         crate::images::alpha8_native(&g);
-        let heap = Heap::new(&g)?;
+        let heap = Arc::new(Heap::new(&g)?);
         let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
         for l in crate::pipelines::claim_cache(&g, contract)? {
             eprintln!("xuma-render: {l}");
@@ -340,13 +340,14 @@ impl Renderer {
         Ok(Renderer {
             g,
             t,
-            heap,
+            heap: heap.clone(),
             table: ViewTable::default(),
             views,
             images: {
                 // (At the card's limit it waits on the timeline for the memory of ended images.)
                 let mut images = Images::default();
                 images.set_timeline(timeline);
+                images.set_heap(heap.clone());
                 images
             },
             fills,
@@ -651,7 +652,8 @@ impl Renderer {
                 self.texture_spans.remove(&a);
             }
         }
-        self.images.gone(id, self.serial);
+        // (The submission being built may name it already.)
+        self.images.gone(id, self.serial + 1);
         self.t.images.remove(&id);
         self.t.entries.remove(&id);
         self.sources.remove(&id);
@@ -1347,6 +1349,7 @@ impl Renderer {
                 umem::set_gpu_done_frame(f);
             }
         }
+        self.images.set_submitted(self.serial);
         self.images.completed(&self.g, done);
         self.fills.completed(&self.g, done);
         self.views.sweep(done.saturating_sub(64), done);

@@ -27,6 +27,8 @@ fn main() {
     let timeline = unsafe { g.dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl), None) }.expect("timeline");
     let mut images = Images::default();
     images.set_timeline(timeline);
+    // (Submission 2 is the last: the ended images below wait for 1 and 2.)
+    images.set_submitted(2);
     let mut failures = 0;
     let mut check = |ok: bool, what: &str| {
         println!("{} {what}", if ok { "ok  " } else { "FAIL" });
