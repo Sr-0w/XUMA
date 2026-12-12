@@ -660,6 +660,17 @@ impl ListBuilder {
                     self.stats.draws += 1;
                 }
             }
+            // One range (`RTsSingleHandleToDescriptorRange`): the title gives the first handle and
+            // the targets follow it a descriptor (128 bytes) apart, as the capture expands them
+            // (xuma-gpu-vk list.rs `targets`, vkback, frame replay); only the first was bound.
+            Call::Targets { count, handles, single: true, depth } => {
+                let mut range = [0u64; 8];
+                let n = if handles.is_empty() { 0 } else { (*count as usize).min(8) };
+                for (k, h) in range[..n].iter_mut().enumerate() {
+                    *h = handles[0] + 128 * k as u64;
+                }
+                self.targets(&range[..n], *depth, cat, list)
+            }
             Call::Targets { handles, depth, .. } => self.targets(handles, *depth, cat, list),
             Call::ClearRtv { handle, color, rects } => self.clear(*handle, false, |_| (vk::ClearValue { color: vk::ClearColorValue { float32: *color } }, vk::ImageAspectFlags::COLOR), rects, cat, list),
             Call::ClearDsv { handle, flags, depth, stencil, rects } => {
@@ -2022,6 +2033,24 @@ mod tests {
         fn signature(&self, _: u64) -> Option<&Signature> {
             None
         }
+    }
+
+    /// Targets given as one range: every target of the range is bound, a descriptor apart.
+    #[test]
+    fn a_target_range_binds_every_target() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut list = crate::stream::ListRec::default();
+        for k in 0..3u64 {
+            list.targets.push((0x500 + 128 * k, frame::views::TargetRecord { tag: 0, described: false, resource: 42 + k, desc: [0; 6] }));
+        }
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 3, handles: vec![0x500], single: true, depth: None }, &c, Some(&list));
+        assert_eq!(b.gfx.color_count, 3);
+        let images: Vec<u64> = b.gfx.colors[..3].iter().map(|t| t.unwrap().image.as_raw()).collect();
+        assert_eq!(images, [42, 43, 44]);
+        assert_eq!(b.stats.target_no_record, 0);
     }
 
     /// Two passes of a list over one image are ordered (vkback `att_written`); a pass over
