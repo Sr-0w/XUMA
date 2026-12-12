@@ -113,8 +113,11 @@ pub(super) struct PlacedStats {
 
 impl Placed {
     /// Whether the placed record `(w0, w1)` has its entry in the placed table (diagnostics).
-    pub(super) fn has_record(&self, w0: u32, w1: u32) -> bool {
-        self.entries.contains_key(&(w0, w1))
+    /// The texture a record in the table shows: (id, its title address).
+    pub(super) fn texture_of(&self, w0: u32, w1: u32) -> Option<(u64, u64)> {
+        self.entries.get(&(w0, w1))?;
+        let id = *self.record_texture.get(&(w0, w1))?;
+        Some((id, self.by_id.get(&id).map_or(0, |t| t.0)))
     }
 }
 

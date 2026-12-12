@@ -3,6 +3,7 @@
 
 use ash::vk;
 use frame::decode::{self, Call};
+use frame::views::View;
 use vicrec::Entry;
 
 use super::Renderer;
@@ -182,9 +183,9 @@ impl Renderer {
                             } else {
                                 match w1 >> 30 {
                                     0 => match self.views.entry_generation(w0) {
-                                        Some(g) if g == w1 => format!("entry {w0}"),
+                                        Some(g) if g == w1 => format!("entry {w0} {}", self.entry_trace_name(w0)),
                                         Some(g) => format!("entry {w0} STALE (host gen {g:#x}, record {w1:#x})"),
-                                        None => format!("entry {w0} NOT MADE"),
+                                        None => format!("entry {w0} NOT MADE {}", self.entry_trace_name(w0)),
                                     },
                                     1 => "constant".to_owned(),
                                     2 => self.placed_trace_name(w0, w1),
@@ -195,16 +196,47 @@ impl Renderer {
                         parts.push(format!("t{slot}@{handle:#x}[{}]", names.join(", ")));
                     }
                     if lines.len() < MAX_LINES {
-                        lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x}: {}", parts.join(" ")));
+                        let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
+                        lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {}", shaders.join(" "), parts.join(" ")));
                     }
                 }
                 _ => {}
             }
         }
-        if let Some(d) = self.dumper.as_mut() {
+        self.probe_inputs(&lines);
+        if let Some(d) = self.dumper.as_mut().filter(|d| d.due()) {
             let room = MAX_LINES.saturating_sub(d.trace.len());
             d.trace.extend(lines.into_iter().take(room));
         }
+    }
+
+    /// What table entry `i` names, for the trace.
+    fn entry_trace_name(&self, i: u32) -> String {
+        match self.table.entries.get(i as usize).map(|e| &e.0) {
+            Some(View::Shader { resource, desc }) => format!("srv{} {}", desc.map_or(String::new(), |d| format!(" fmt {} dim {}", d[0], d[1])), self.texture_trace_name(*resource)),
+            Some(View::Unordered { resource, .. }) => format!("uav {}", self.texture_trace_name(*resource)),
+            Some(_) => "another view".to_owned(),
+            None => "beyond the table".to_owned(),
+        }
+    }
+
+    /// The state of resource `id` as a texture, for the trace: its image (format, size, levels,
+    /// the title's level it starts at), its fills and the GPU copies into it, and whether its
+    /// title memory holds anything now.
+    fn texture_trace_name(&self, id: u64) -> String {
+        let Some(i) = self.images.get(id) else {
+            return if self.t.res.buffer(id).is_some() { format!("buffer {id:#x}") } else { format!("{id:#x} NO IMAGE") };
+        };
+        let title = match self.derived_of.get(&id) {
+            Some(&(_, (a, len))) => {
+                let mut b = vec![0u8; len.min(1 << 20) as usize];
+                let read = self.g.mem.read_backing(a as usize, &mut b).is_ok() || crate::selfread::read(a, &mut b);
+                let used = b.iter().filter(|&&x| x != 0).count();
+                if read { format!("title {a:#x}+{len:#x} {}% nonzero", used * 100 / b.len().max(1)) } else { format!("title {a:#x}+{len:#x} UNREADABLE") }
+            }
+            None => "no title copy".to_owned(),
+        };
+        format!("{id:#x} {:?} {}x{} mips {} base {} fills {} copies {} {title}", i.format, i.extent.width, i.extent.height, i.mips, i.base, self.fill_counts.get(&id).copied().unwrap_or(0), self.copies_in.get(&id).copied().unwrap_or(0))
     }
 
     /// What a placed record names on the host, for the trace: a texture view in the placed table
@@ -213,8 +245,8 @@ impl Renderer {
     /// the table does not know.
     fn placed_trace_name(&self, w0: u32, w1: u32) -> String {
         use frame::views::{ResolvedRef, VIEW_TAG};
-        if self.placed.has_record(w0, w1) {
-            return "placed".to_owned();
+        if let Some((id, address)) = self.placed.texture_of(w0, w1) {
+            return format!("placed at {address:#x} {}", self.texture_trace_name(id));
         }
         match self.table.resolve_ref([VIEW_TAG, w0, w1]) {
             ResolvedRef::Placed { resource, .. } if resource[0] == crate::desc::DIM_BUFFER => "placed buffer".to_owned(),

@@ -21,7 +21,18 @@ pub(super) struct ProbeFrame {
     asked: Option<Vec<(f32, f32, u32)>>,
     /// The frame being probed: its request and buffer, the squares, the last submission's value.
     on: Option<(Arc<ProbeCfg>, Buffer, Vec<ProbeSite>, u64, u64)>,
+    /// What the frame's draws read (diag.rs `trace_draws`), by Execute.
+    inputs: Vec<String>,
 }
+
+impl ProbeFrame {
+    pub(super) fn active(&self) -> bool {
+        self.on.is_some()
+    }
+}
+
+/// The input lines kept for one frame (a world frame has thousands of draws).
+const INPUT_LINES: usize = 4000;
 
 impl Renderer {
     /// A `probe ...` line of the control channel: the frame after the next Present is probed.
@@ -33,6 +44,14 @@ impl Renderer {
         let n = points.len();
         self.pixprobe.asked = Some(points);
         format!("{line}: {n} points, the next frame is probed (invasive: every draw ends its pass)")
+    }
+
+    /// The inputs of a list's draws, kept for the probed frame's file.
+    pub(super) fn probe_inputs(&mut self, lines: &[String]) {
+        if self.pixprobe.active() && self.pixprobe.inputs.len() < INPUT_LINES {
+            let e = self.counts.executes;
+            self.pixprobe.inputs.extend(lines.iter().map(|l| format!("in e{e} {l}")));
+        }
     }
 
     /// The round's request for the workers (None outside a probe frame).
@@ -74,6 +93,10 @@ impl Renderer {
                     text.push_str(&l);
                     text.push('\n');
                 }
+            }
+            for l in self.pixprobe.inputs.drain(..) {
+                text.push_str(&l);
+                text.push('\n');
             }
             text.push_str(&format!("end: {} squares\n", sites.len()));
             self.g.destroy(buf);
