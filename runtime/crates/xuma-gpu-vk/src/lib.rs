@@ -109,8 +109,6 @@ mod cores;
 pub mod shader_cache;
 pub mod signature;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod ab;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -141,13 +139,6 @@ pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     } else {
         "(no message)".to_owned()
     }
-}
-
-/// Whether `switch` is on now, if it is one of those `XUMA_AB_SWITCHES` turns on and
-/// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
-pub fn switched(switch: &str) -> Option<bool> {
-    ab::pick(switch)
 }
 
 /// xuma-hle (xmem's page remaps): `n` more of counter `which` on the vkback stats line

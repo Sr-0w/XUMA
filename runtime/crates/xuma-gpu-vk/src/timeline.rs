@@ -14,8 +14,10 @@
 //!   our own code does (the entries of our own import table: every contended
 //!   lock, condition and park of the standard library is a `WaitOnAddress`),
 //!   each with the thread that woke it and where it waited;
-//! - kernel calls on the address space that took long;
-//! - the card: when each submission began and ended on it (timestamps).
+//! - kernel calls on the address space that took long.
+//!
+//! A wait on the card is one part of a chain ("the card (no times of it)"): the renderer's GPU
+//! times are in its own profile line, not here.
 //!
 //! Without the variable nothing is wrapped and a span is one load of a
 //! flag; a build without `diagnostics` has nothing of it.

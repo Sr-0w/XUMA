@@ -222,10 +222,6 @@ thread_local! {
 /// before the caller copies it, so a write after the walk is in the copy or
 /// seen by the next asking; a page not found is not reset.
 fn no_reset() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("XUMA_ASK_NORESET") {
-        return on;
-    }
     // Read here: askings that reset only what they found.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| xuma_core::env::var_os("XUMA_ASK_NORESET").is_some_and(|v| v == "1"))

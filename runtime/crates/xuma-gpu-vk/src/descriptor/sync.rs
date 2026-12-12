@@ -420,11 +420,7 @@ static SYNC_JOBS_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 /// for the round (2 to 3.4 ms at a time, run city4).
 fn sync_jobs() -> (usize, usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    #[cfg(feature = "diagnostics")]
-    let picked = crate::ab::pick("XUMA_SYNC_FINE");
-    #[cfg(not(feature = "diagnostics"))]
-    let picked = None;
-    let fine = picked.unwrap_or_else(|| *ON.get_or_init(|| xuma_core::env::var_os("XUMA_SYNC_FINE").is_some_and(|v| v != "0")));
+    let fine = *ON.get_or_init(|| xuma_core::env::var_os("XUMA_SYNC_FINE").is_some_and(|v| v != "0"));
     if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) }
 }
 

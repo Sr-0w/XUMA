@@ -20,9 +20,6 @@ pub(super) enum Kind {
     Wake,
     /// A call of the kernel's that took long; `a` its bytes.
     Kernel,
-    /// Lists went to the card: `a` the value signalled behind them, `b` the
-    /// place of their timestamps plus one.
-    Sent,
     /// A present came back: a frame ends.
     Frame,
     /// The title is told something: `b` is stored at `a` (a fence, or what
@@ -509,8 +506,7 @@ pub(crate) fn presented() {
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
         let data = end();
-        // (No GPU timestamps: vkback's GPU time is in its own trace, `VKB_LAT`.)
-        super::report::write(&file, data, &before, &after, Vec::new());
+        super::report::write(&file, data, &before, &after);
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
         stage.made += 1;

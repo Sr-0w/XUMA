@@ -40,25 +40,11 @@ fn add(what: usize) {
     DONE[what].fetch_add(1, Relaxed);
 }
 
-/// A switch that is off unless its variable is `1` (or `XUMA_AB_SWITCHES` names it:
-/// on and off while the title runs).
+/// A switch that is off unless its variable is `1`, read once.
 macro_rules! asked_for {
     ($name:literal) => {{
-        static ASKED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
-        let asked = ASKED.get_or_init(|| {
-            #[cfg(feature = "diagnostics")]
-            if let Some(bit) = crate::ab::bit($name) {
-                return Err(bit);
-            }
-            Ok(xuma_core::env::var_os($name).is_some_and(|v| v == "1"))
-        });
-        match *asked {
-            Ok(on) => on,
-            #[cfg(feature = "diagnostics")]
-            Err(bit) => crate::ab::on(bit),
-            #[cfg(not(feature = "diagnostics"))]
-            Err(_) => false,
-        }
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| xuma_core::env::var_os($name).is_some_and(|v| v == "1"))
     }};
 }
 
@@ -100,7 +86,7 @@ pub fn import(name: &str, address: usize) -> usize {
         _ => return address,
     };
     #[cfg(feature = "diagnostics")]
-    let on = crate::ab::bit("XUMA_COPY_BESIDE").is_some() || copies_on();
+    let on = copies_on();
     #[cfg(not(feature = "diagnostics"))]
     let on = copies_on();
     if !on {

@@ -127,7 +127,6 @@ VICTORY_RENDER_SCALE             gpu
 VICTORY_UPSCALER                 gpu
 
 # --- crates/xuma-gpu-vk
-XUMA_AB_SWITCHES                               gpu
 XUMA_ASK_NORESET                      gpu
 XUMA_COPY_BESIDE                      gpu
 XUMA_DISPLAY_MODE                     gpu
@@ -222,7 +221,6 @@ XUMA_RENDER_PROBE      debug  1 = the new render core reads back texels of the p
 XUMA_RT_COPY_FULL_BARRIER debug  1 = full barriers around every RT compacting copy (device-loss experiment; greenfield/render rt.rs)
 XUMA_SERIAL_SUBMIT     debug  1 = each submission of the new core completes before the next (device-loss investigation; greenfield/render renderer.rs)
 XUMA_RT_AUDIT          debug  1 = the RT books recomputed and checked every round (STRICT always; greenfield/render rt.rs)
-XUMA_RT_COMPACT_REPEAT debug  1 = allow a second compaction of one RT source (device-loss investigation; greenfield/render rt.rs)
 XUMA_RT_COMPACT        ab     0 = no RT compaction, title = the title's compacting copies only, own = ours only: device-loss A/B (greenfield/render rt.rs)
 XUMA_WARM_PROGRESS     external  1 = xuma xuma-warm prints progress lines for the loading screen (set by the precompile on its child; greenfield/render warm.rs)
 XUMA_DUMP_DIR          path   where the new core writes frame dumps: each frame target and the presented image as PNG with channel statistics (debug; greenfield/render dump.rs)
@@ -230,3 +228,6 @@ XUMA_DUMP_EVERY        debug  seconds between frame dumps (default 10; greenfiel
 XUMA_TARGETLESS        ab     0 = the new core skips draws with no target bound (counted); the slowdown once they ran (greenfield/render front.rs)
 XUMA_DEBUG             debug  xuma-debug categories recorded from the start (comma list, or all; greenfield/debug, docs/xuma/xuma-debug.md)
 XUMA_DEBUG_DIR         path   xuma-debug's directory: control channel (ctl, log), ring dumps, captures on request (greenfield/debug)
+XUMA_ALIAS_CENSUS      debug  1 = every texture the GPU writes registered in the derived registry by its title bytes, overlaps counted by kind (greenfield/render renderer/coherence.rs, docs/xuma/alias-coherence.md)
+XUMA_VK_VALIDATION     debug  the renderer device under the Khronos validation layer: core, sync or gpuav (comma list; greenfield/umem validation.rs)
+XUMA_PROBE_SHADERS     debug  shader hash prefixes whose draws a probe frame follows: buffer views, root views, their last writer and bytes a frame later (greenfield/render renderer/probe_frame.rs, docs/xuma/xuma-debug.md)

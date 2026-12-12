@@ -235,17 +235,6 @@ struct Wait {
     event: usize,
 }
 
-/// A submission: when it went to the card, from which thread, and from when
-/// to when it ran there.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Run {
-    pub(super) fence: u64,
-    pub(super) t0: u64,
-    pub(super) t1: u64,
-    pub(super) thread: u32,
-    pub(super) on: (u64, u64),
-}
-
 /// What was recorded, by thread and in order.
 pub(super) struct Trace {
     pub(super) events: Vec<Event>,
@@ -255,21 +244,17 @@ pub(super) struct Trace {
     waits: HashMap<u32, Vec<Wait>>,
     /// Who signalled an object when.
     wakes: HashMap<u64, Vec<(u64, u32)>>,
-    /// The submissions, by the fence's value.
-    pub(super) runs: Vec<Run>,
     pub(super) frames: Vec<(u64, u32)>,
 }
 
 impl Trace {
-    /// `stamps`: the card's times of a submission by its place, as ticks.
-    pub(super) fn new(mut events: Vec<Event>, stamps: &[(u64, u64)]) -> Trace {
+    pub(super) fn new(mut events: Vec<Event>) -> Trace {
         events.sort_by_key(|e| (e.t0, std::cmp::Reverse(e.t1)));
         let mut trace = Trace {
             events: Vec::new(),
             spans: HashMap::new(),
             waits: HashMap::new(),
             wakes: HashMap::new(),
-            runs: Vec::new(),
             frames: Vec::new(),
         };
         for (i, e) in events.iter().enumerate() {
@@ -283,17 +268,6 @@ impl Trace {
                     event: i,
                 }),
                 Kind::Wake => trace.wakes.entry(e.a).or_default().push((e.t0, e.thread)),
-                Kind::Sent => {
-                    let on = (e.b as usize).checked_sub(1).and_then(|at| stamps.get(at)).copied().unwrap_or((0, 0));
-                    trace.runs.push(Run {
-                        fence: e.a,
-                        t0: e.t0,
-                        t1: e.t1,
-                        thread: e.thread,
-                        on,
-                    });
-                    trace.spans.entry(e.thread).or_default().push(i);
-                }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
                 Kind::Told | Kind::Poll | Kind::Sample => {}
             }
@@ -301,7 +275,6 @@ impl Trace {
         for waits in trace.waits.values_mut() {
             waits.sort_by_key(|w| w.t1);
         }
-        trace.runs.sort_by_key(|r| r.fence);
         trace.events = events;
         trace
     }
@@ -382,16 +355,6 @@ impl Trace {
             };
             self.doing(thread, w.t1, t, &mut out);
             let name = self.events[w.event].name;
-            if w.fence != 0 && w.fence != COPY_QUEUE {
-                match self.card(w.fence, w.t1, until, &mut out) {
-                    Some((sender, at)) if at < t => {
-                        (thread, t) = (sender, at);
-                        continue;
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
-            }
             match self.waker(thread, &w) {
                 Some((other, at)) if at < t && w.fence == 0 => {
                     out.push(Part {
@@ -420,50 +383,6 @@ impl Trace {
         }
         out.retain(|p| p.from < p.to);
         out
-    }
-
-    /// The card's part of a chain: it reached `fence` by `t`. Back through
-    /// the submissions that stood in its queue, to the sending of one that
-    /// found it idle: by whom, and when; `None` if that goes back before
-    /// `until`, or (nothing put in) if the card's times are not known.
-    fn card(&self, fence: u64, t: u64, until: u64, out: &mut Vec<Part>) -> Option<(u32, u64)> {
-        let mut i = self.runs.partition_point(|r| r.fence < fence);
-        let first = self.runs.get(i)?;
-        if first.on == (0, 0) || first.t0 >= t {
-            return Some((0, u64::MAX));
-        }
-        let part = |from: u64, to: u64, cause: &str| Part {
-            from: from.max(until),
-            to: to.max(until),
-            thread: 0,
-            cause: cause.into(),
-        };
-        let mut end = first.on.1.min(t);
-        out.push(part(end, t, "the card was done, the wait not over yet"));
-        loop {
-            let run = self.runs[i];
-            let begun = run.on.0.clamp(run.t0.min(end), end);
-            out.push(part(begun, end, "the card running submissions"));
-            if begun <= until {
-                return None;
-            }
-            match i.checked_sub(1).map(|before| self.runs[before]) {
-                Some(before) if before.on != (0, 0) && before.on.1 >= run.t0 => {
-                    let to = before.on.1.min(begun);
-                    out.push(part(to, begun, "the card between submissions"));
-                    end = to;
-                    i -= 1;
-                    if end <= until {
-                        return None;
-                    }
-                }
-                _ => {
-                    let sent = run.t1.min(begun);
-                    out.push(part(sent, begun, "sent, the card not started yet"));
-                    return Some((run.thread, sent));
-                }
-            }
-        }
     }
 }
 
@@ -536,39 +455,6 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         let _ = writeln!(text, "  {:8.2} +{:6.2}  {:32} {}", ms(p.from - start), ms(p.to - p.from), label(p.thread), p.cause);
     }
 
-    // The card.
-    let runs: Vec<&Run> = trace.runs.iter().filter(|r| r.on != (0, 0) && r.on.1 > start && r.on.0 < stop).collect();
-    let (mut busy, mut reach) = (0, start);
-    let mut idle: BTreeMap<String, u64> = BTreeMap::new();
-    let mut idle_all = 0;
-    for r in &runs {
-        let (a, b) = (r.on.0.clamp(start, stop), r.on.1.clamp(start, stop));
-        if a > reach {
-            idle_all += a - reach;
-            if r.t1 > reach {
-                for p in trace.chain(r.thread, r.t1.min(a), reach) {
-                    let cause = if p.cause == OUTSIDE { format!("{} on {}", p.cause, label(p.thread)) } else { p.cause };
-                    *idle.entry(cause).or_default() += p.to - p.from;
-                }
-            }
-        }
-        busy += b.saturating_sub(a.max(reach));
-        reach = reach.max(b);
-    }
-    let _ = writeln!(
-        text,
-        "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
-         next submission was",
-        ms(busy) / frames,
-        runs.len() as f64 / frames,
-        ms(idle_all) / frames
-    );
-    let mut idle: Vec<(String, u64)> = idle.into_iter().collect();
-    idle.sort_by_key(|i| std::cmp::Reverse(i.1));
-    for (cause, sum) in idle.into_iter().take(30) {
-        let _ = writeln!(text, "  {:7.2} ms  {cause}", ms(sum) / frames);
-    }
-
     // Threads.
     let rate = (after.cycles.saturating_sub(before.cycles)) as f64 / ms(after.ticks.saturating_sub(before.ticks)).max(1e-9);
     let mut threads: Vec<(u32, f64, u64)> = after
@@ -601,7 +487,7 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
 
     // Spans, all threads, each by name with what lies in it.
     let mut sums: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
-    for e in trace.events.iter().filter(|e| matches!(e.kind, Kind::Span | Kind::Kernel | Kind::Sent) && e.t1 > start && e.t0 < stop) {
+    for e in trace.events.iter().filter(|e| matches!(e.kind, Kind::Span | Kind::Kernel) && e.t1 > start && e.t0 < stop) {
         let s = sums.entry(e.name).or_default();
         let took = e.t1.min(stop) - e.t0.max(start);
         *s = (s.0 + took, s.1 + 1, s.2.max(took));
@@ -741,16 +627,6 @@ pub(super) fn chrome(
             )?,
         }
     }
-    for r in trace.runs.iter().filter(|r| r.on != (0, 0)) {
-        write!(
-            out,
-            ",\n{{\"ph\":\"X\",\"pid\":1,\"tid\":0,\"ts\":{:.1},\"dur\":{:.1},\"name\":\"submission {}\",\"args\":{{\"sent by\":{}}}}}",
-            us(r.on.0),
-            us(r.on.1) - us(r.on.0),
-            r.fence,
-            r.thread
-        )?;
-    }
     // Who woke whom.
     let mut id = 0u64;
     for (&thread, waits) in &trace.waits {
@@ -771,10 +647,10 @@ pub(super) fn chrome(
 }
 
 /// Writes both files.
-pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads) {
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
-    let trace = Trace::new(data.events, &stamps);
+    let trace = Trace::new(data.events);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
@@ -817,7 +693,7 @@ mod tests {
     /// relay, which waited for the card, whose submission a third thread
     /// sent: the chain goes back through all of them, end to end.
     #[test]
-    fn a_chain_goes_back_through_who_woke_whom_and_the_card() {
+    fn a_chain_goes_back_through_who_woke_whom_and_stops_at_the_card() {
         let events = vec![
             event(Kind::Frame, "present", 1, (1000, 1000), 0, 0),
             event(Kind::Frame, "present", 1, (2000, 2000), 0, 0),
@@ -827,16 +703,12 @@ mod tests {
             event(Kind::Wake, "SetEvent", 2, (1840, 1840), 7, 0),
             // (An earlier wake of the same object, before the wait.)
             event(Kind::Wake, "SetEvent", 9, (1050, 1050), 7, 0),
-            // Thread 2 landed flights after the card reached 12.
+            // Thread 2 landed flights after the card reached 12 (its times are not here).
             event(Kind::Span, "landing", 2, (1700, 1845), 0, 0),
             event(Kind::Span, "merging", 2, (1750, 1800), 0, 0),
             event(Kind::Wait, "WaitForSingleObject", 2, (1200, 1690), 99, 12),
-            // The card ran 11 and 12, both sent by thread 3; 11 found it idle.
-            event(Kind::Sent, "ExecuteCommandLists", 3, (1290, 1300), 11, 1),
-            event(Kind::Sent, "ExecuteCommandLists", 3, (1390, 1400), 12, 2),
-            event(Kind::Span, "steps", 3, (1100, 1290), 0, 0),
         ];
-        let trace = Trace::new(events, &[(1310, 1500), (1500, 1680)]);
+        let trace = Trace::new(events);
         let chain = trace.chain(1, 2000, 1000);
         assert_eq!(
             causes(&chain),
@@ -848,13 +720,8 @@ mod tests {
                 (2, 1750, 1800, "merging"),
                 (2, 1700, 1750, "landing"),
                 (2, 1690, 1700, OUTSIDE),
-                (0, 1680, 1690, "the card was done, the wait not over yet"),
-                (0, 1500, 1680, "the card running submissions"),
-                (0, 1310, 1500, "the card running submissions"),
-                (0, 1300, 1310, "sent, the card not started yet"),
-                (3, 1290, 1300, "ExecuteCommandLists"),
-                (3, 1100, 1290, "steps"),
-                (3, 1000, 1100, OUTSIDE),
+                (2, 1200, 1690, "the card (no times of it)"),
+                (2, 1000, 1200, OUTSIDE),
             ]
         );
         // End to end: no part of the frame is missing or counted twice.
@@ -870,7 +737,7 @@ mod tests {
             event(Kind::Wait, "WaitOnAddress", 1, (20, 60), 5, 0),
             event(Kind::Wake, "WakeByAddressSingle", 1, (50, 50), 5, 0),
         ];
-        let trace = Trace::new(events, &[]);
+        let trace = Trace::new(events);
         assert_eq!(
             causes(&trace.chain(1, 200, 0)),
             [
@@ -936,7 +803,7 @@ mod tests {
         let second = second.join().unwrap();
         let data = record::end();
         assert_eq!(data.lost, 0);
-        let trace = Trace::new(data.events, &[]);
+        let trace = Trace::new(data.events);
         let chain = trace.chain(me, last, first);
         let work: u64 = chain.iter().filter(|p| p.thread == other && p.cause == "the work of a test").map(|p| p.to - p.from).sum();
         assert!(ms(work) >= 20.0, "{chain:?}");

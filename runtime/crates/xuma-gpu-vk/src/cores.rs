@@ -54,10 +54,6 @@ fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
 /// core's two threads. It was the one a frame waited for, and shared
 /// its core's units with whatever ran beside it.
 fn lane_core() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("XUMA_LANE_CORE") {
-        return on;
-    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| xuma_core::env::var_os("XUMA_LANE_CORE").is_some_and(|v| v == "1"))
 }
