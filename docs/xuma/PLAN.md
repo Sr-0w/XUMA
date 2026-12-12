@@ -10,7 +10,24 @@
   * A structural gain is taken when it is found, whichever pass it belongs to.
   * Work that a planned redesign will replace soon is not polished first.
 
-## Now (2026-12-11 night): xuma-render to the picture, with xuma-debug built in
+## Now (2026-12-12): first divergence against the reference, then parity, 30 fps, vkback removed
+
+Lead directive (2026-12-12): the reference renderers on this machine (vkback, other translation
+layers) show the title correctly; find the first divergence of xuma-render's render chain on the
+same frame and fix its root cause. Prefer Ghidra, the console contract and differential
+diagnosis over many runs and hypothetical fixes. The three Fable agents deliver and stop; the
+rest is carried in one hand. Order:
+
+1. Differential probe (xuma-debug.md, "Differential"): pixel history of a loading-screen frame
+   on both renderers, `probediff.py` for the first divergent op; then that op's inputs (views,
+   textures, contents) on both sides. Later: a common capture replayed offline into both.
+2. Fix the root cause of the black loading illustration and the untextured world (VRAM refusals
+   and 10.6 GB of texture copies are suspects, xr58).
+3. VRAM: texture copies by class (Fable 2's counters), lazy object textures if `unviewed` is large.
+4. Parity sweep against the reference (probe per scene), STRICT revalidation, then the 30 fps
+   gameplay measurement (P95/P99) and the removal of vkback with its specific dependencies.
+
+## Before (2026-12-11 night): xuma-render to the picture, with xuma-debug built in
 
 Lead directive: diagnostics are a permanent XUMA component (`xuma-debug.md`), built with the
 renderer, never changing its semantics when off. Order:

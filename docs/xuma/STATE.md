@@ -1,5 +1,26 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 night: integration of the three agents, differential probe built
+
+* **Integrated in main.**
+  * Fable 1 (shader conformance): 10 commits; translator version 14 (spilled user data,
+    masked constant-buffer loads, 16-bit rounding to nearest even, loop regions, mesh groups).
+  * Fable 2 (memory): staging ring bounded and trimmed, run tables in host memory, images take
+    their size only, wait at the card's limit, fills of a load burst ahead in their own
+    submissions, device refusals counted and retried, images by class.
+  * Fable 3 (render review, 2 rounds): placed textures hold only their streamed levels (F1:
+    229 MB instead of 4.0 GB in xr58), placed views over GPU-written textures alias them, depth
+    views, clears, SYNC answered, write-back of GPU-written textures read through title memory,
+    present planes, blend factors.
+  * Mine: sampler heap read over its own slots (xr57 crash at start), RT bottom-level table made
+    again after a failed make (xr58: renderer panic at 100 s), placed pressure scan gated.
+* **xr58 (before the last fixes).** The loading screens' grey bands show, the illustration
+  between them stays dark; the world is grey without textures. VRAM is full: heap 1 14.5/15.4 GB,
+  texture copies 10.6 GB (placed only 0.23 GB of it), staging 3.3 GB, 7,592 images refused.
+* **Differential probe** (xuma-debug.md): xuma-render writes the same per-op pixel history as
+  vkback's pixprobe; `probediff.py` gives the first divergent op. xr60 (xuma) then a vkback run
+  on the same save give the first comparison.
+
 ## 2026-12-11 late night: the black scene's causes, xuma-debug built in
 
 * **Found with frame captures (now xuma-debug):** meshes, depth and shadow maps were right; the
