@@ -1,0 +1,100 @@
+# Fidelity: picture defects of the render core (xuma-render against vkback)
+
+Owner: the fidelity agent (branch `xuma/fidelity-exposure`, from 7c6bcef, 2026-12-12). Scope:
+the picture defects the cutscene runs xr80-xr89 show with correct geometry and animation, found
+at their source. vkback showed these scenes correctly; it says what the title needs, never how.
+
+Symptoms (xr89 contact sheet, seconds of the run):
+- S1, washed or white frames: s144 (white veil), s150 (washed white), s204 (white glare), s222
+  and s228 (pure white); xr80 s150.
+- S2, skin nearly black while hair, glasses and clothes are lit: s162, s186.
+- S3, purple fringes on clouds and a dark ground or water: xr80 s156.
+
+## Summary
+
+| Row | Mechanism | Status | Fix | Test |
+|---|---|---|---|---|
+| F1 | Placed views over GPU-written R32 textures read in R9G9B9E5 | fixed (CPU tests; the run below decides S1/S2) | this branch | `images::tests::a_written_r32_texture_lists_the_shared_exponent_format_its_views_read` |
+| F2 | Exposure chain (metering, exposure pair, adaptation) | traced from the title's ISA; no defect of ours found in its wiring; waits for the F1 run | none yet | run R1, then probe R2 if S1 stays |
+
+## F1: R9G9B9E5 views over R32 textures the GPU writes
+
+**Evidence (console semantics).**
+- The placed view description of the console API carries its own format, the view's dimension
+  and fields, the memory address and the memory's image layout; the resource argument is
+  optional. A placed view therefore reads the bytes at its address in the format it names. The
+  only physical constraint is the texel: the same bytes per texel read through the same tiling.
+- R9G9B9E5_SHAREDEXP (format 67) is a 4-byte texel, like R32_UINT (format table in
+  `frame::tiling::format`). The API lets no GPU work write it (no render target, no typed
+  unordered view): a title that wants shared-exponent colour computed on the GPU stores the packed
+  32-bit words through an R32_UINT view and reads them back in R9G9B9E5.
+- The title does exactly that, in every run since the alias views exist: xr87 248, xr88 and xr89
+  310 placed views of GPU-written textures not made (`placed_alias_views_not_made`), the first
+  one `view [0x43 = 67, dim 4 (2D), ...] of written texture ... at 0xd5c090000`; all 16 rule-32
+  lines of each run read `a view format outside the image's cast family (not made): ...
+  format: E5B9G9R9_UFLOAT_PACK32 ..., listed [R32_UINT, R32_SFLOAT, R32_SINT]`. No other format is
+  refused.
+- vkback made its images `MUTABLE_FORMAT` with no format list (`imgmake.rs`): every format of the
+  size class could be viewed, and these views were made. It showed the scenes.
+
+**Gap.** xuma-render makes colour images mutable with a format list of their API cast family
+(`images.rs` `view_formats`, so the driver keeps its colour compression). A GPU-written texture
+of the R32 family is listed R32_UINT, R32_SFLOAT, R32_SINT; the R9G9B9E5 view the title asks for
+is refused (rule 32) and the slot reads null: every texel of that lighting input reads zero.
+Which pass reads it is not yet named (the probe trace does not describe placed texture views,
+and the readers are compute work); dark skin with lit hair (S2) and a metering of a scene missing
+a light term (S1) are what a zero HDR input gives, to be confirmed by run R1.
+
+**Fix.** `images.rs` `reinterpreted_formats`: a texture the GPU writes (render target or unordered
+access) whose cast family is the 4-byte raw-word family (R32) also lists E5B9G9R9, the only
+4-byte format no GPU work can write. Other families keep their lists unchanged, so their
+compression is unaffected; textures the GPU does not write are unchanged (their placed views
+make their own textures). The view is then made by the ordinary path (one view per key, made
+once), no copy, no new mechanism.
+
+**Test.** `images::tests::a_written_r32_texture_lists_the_shared_exponent_format_its_views_read`:
+every R32 family member lists E5B9G9R9, which has the word's texel size and layout; the other
+families (RGBA16F, R10G10B10A2, R11G11B10, RGBA8, R16G16, R16, R8G8_B8G8) list nothing more.
+
+## F2: the exposure chain (from the title's ISA)
+
+What the title does, read from the console disassembly of its pixel and compute shaders (in our
+words; hashes are the store's):
+- **Metering.** A compute pass clears a histogram buffer (typed 4-component stores by thread
+  index), a histogram pass reads the scene colour, bins luminance in shared memory and adds the
+  bins to the buffer with buffer atomics (`buffer_atomic_add ... idxen`), and an average pass
+  reads the bins (typed `buffer_load_format_x`), reduces them in shared memory and writes a 1x1
+  metering texture (`image_store`) and a typed buffer. Other variants downsample the scene colour
+  by pixel passes into 640x360 and 320x180 targets first (seen in xr80's probe: R16G16B16A16 2560x1440
+  -> B10G11R11 1280x720 -> 640x360 -> ...).
+- **Exposure pair.** A 3-vertex draw into a 1x1 R32G32B32A32_FLOAT target (two targets, read and
+  written in turn from frame to frame). Its pixel shader (`00fae014`, `42ac930c` for a reset,
+  `80946292` for the previous-value form) loads texel (0,0) of the metering (.y average, .w) and of
+  the previous exposure (.y = EV), computes the target EV as log2(key / max(average, 1e-6)) or by a
+  curve, adds a compensation sampled from a 4096-texel R32_FLOAT 1D curve, clamps it, moves the
+  previous EV toward it by a clamped speed, clamps again, and writes (2^EV, EV, target EV,
+  metering.w), plus two float4 to a typed buffer (format stores at index 0 and 1).
+- **Divergence to white** therefore means a high EV: an average luminance read too low (a dark or
+  zero metering input), not a NaN (every step clamps with `v_med3`, which the translator lowers
+  with the console's NaN rule, `valu_tests::v_med3_f32_matches_rdna2_with_nan`). A scene cut that
+  resets the pair (the reset shader) brings it back, as the runs show after each white stretch.
+
+Our side, checked by reading: the pair is two render targets read through shader views of the
+same textures (made once per key, no copy), the metering texture is an unordered-view texture of
+its own image, the histogram buffer is ordinary title memory written by atomics; the full-screen
+draw after a mesh draw sets its vertex state again (front.rs, the defect vkback once had here).
+No defect of ours in this chain is shown by reading; F1 is a zero input upstream of the metering
+and of the lighting.
+
+## GPU runs asked of the integrator
+
+- **R1 (decides F1, S1, S2).** The xr89 configuration (same save and timing, screenshots every 6 s)
+  on a build with this branch. Pass: `placed_alias_views_not_made 0` and no `cast family` line in
+  the log; s144-s228 compared with xr89's (skin lit in s162/s186; no white in s150, s222, s228).
+  Also the frame time against xr89 (the listed format must not cost the R32 textures' compression
+  noticeably).
+- **R2 (only if S1 stays).** A probe frame inside a white stretch (xr89: about 145 s and 222 s)
+  with `XUMA_PROBE_SHADERS=00fae014,42ac930c,80946292,647d1f74,bf7d40e7`: the exposure draws' and
+  the metering passes' buffers at the draw, at the frame's end and one frame later. It tells
+  whether the metering average is near zero (an upstream zero input: the luminance source) or
+  sane (then the pair or its read).
