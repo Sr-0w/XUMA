@@ -1,5 +1,36 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 afternoon: the loading screens display; the 3D is lit but white, the device still lost
+
+* **First runs with current shaders (xr65-xr73).** The bake under the contract takes 2 h 20; the
+  store is `tr-7db8cc5948110798`.
+* **Root cause of the black illustrations (5d6ace8):** the list builder kept one "layout the
+  descriptors are bound for" for compute and graphics. A list that dispatched before it drew never
+  bound the descriptor buffers for graphics: its pixel shaders read slots at random. Confirmed on
+  screen in xr73. The stale translator was a real defect but not this one's cause.
+* **Other defects fixed:**
+  * The geometry stages of rectangle pipelines were made only by vkback's bake: half of every
+    rectangle was missing with a new store (xr66). `vk-store warm` makes them; a missing one is an
+    error.
+  * Indirect mesh dispatch records have x only; y and z were run as found.
+  * RT structures were registered over an upper bound of their size and ended by their neighbours'
+    remaps: about 48,000 unresolved instances in xr66, none reported since.
+  * Descriptors outlived their images (8e32454); **under audit**, see below.
+  * Indirect commands that change no state are ordinary indirect draws, not generated commands.
+* **Open 1: device loss**, same scene every run, submissions 22,150 to 28,240, always in world
+  mesh draws of 0 to 7 groups (mesh `5bd95fde`, pixel `398971d1`). Excluded: generated commands,
+  group counts, unbounded loops, mesh output counts. Descriptor binding and 8e32454 did not stop it.
+* **Open 2: the 3D turns white** over about 30 s (xr73): lighting values of 8 to 9 where the
+  reference has about 2. Automatic exposure is suspected, not shown.
+* **Open 3: GPU cost.** About 77 ms a frame against 52 with the old shaders. Pixel shaders grew
+  three times (placed lookups at every access), and 73 atomics per pixel mark used descriptors for
+  vkback only (`mark_sampled`).
+* **Tools added:** breadcrumbs per command with shaders and indirect sizes; the probe frame sees
+  compute writes, indirect draws, draw statistics, vertices, constants, samplers, image levels and
+  makes the placed lookup on the GPU; `xr-draw-probe` draws the title's shader pair off line.
+* **One Fable** (lead, 2026-12-12) audits resource lifetimes on `xuma/resource-lifetime`. It owns
+  heap, images, views, entries, retire and placed; I keep front, indirect, tape, probes, shaders.
+
 ## 2026-12-12 morning: the black loading images: the host ran an old translator
 
 * **Root cause, found by the differential probe.** On the loading screen both renderers run the

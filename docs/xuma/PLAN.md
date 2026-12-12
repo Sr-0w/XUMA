@@ -18,13 +18,13 @@ same frame and fix its root cause. Prefer Ghidra, the console contract and diffe
 diagnosis over many runs and hypothetical fixes. The three Fable agents deliver and stop; the
 rest is carried in one hand. Order:
 
-1. Differential probe (xuma-debug.md, "Differential"): pixel history of a loading-screen frame
-   on both renderers, `probediff.py` for the first divergent op; then that op's inputs (views,
-   textures, contents) on both sides. Later: a common capture replayed offline into both.
-2. Fix the root cause of the black loading illustration and the untextured world (VRAM refusals
-   and 10.6 GB of texture copies are suspects, xr58).
-3. VRAM: texture copies by class (Fable 2's counters), lazy object textures if `unviewed` is large.
-4. Parity sweep against the reference (probe per scene), STRICT revalidation, then the 30 fps
+1. Done: differential probe, loading illustrations (descriptor buffers per bind point, 5d6ace8).
+2. The white 3D (xr73): first op whose value parts from the reference, then its inputs.
+3. The device loss in world mesh draws, same scene every run. Resource lifetime audit by one Fable
+   (`xuma/resource-lifetime`): integrate its validated delivery.
+4. GPU cost of the translations: drop the use marks the render core does not read, one placed
+   lookup per descriptor instead of one per access.
+5. Parity sweep against the reference (probe per scene), STRICT revalidation, then the 30 fps
    gameplay measurement (P95/P99) and the removal of vkback with its specific dependencies.
 
 ## Before (2026-12-11 night): xuma-render to the picture, with xuma-debug built in
