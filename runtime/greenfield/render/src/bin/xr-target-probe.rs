@@ -50,6 +50,9 @@ enum Init {
     LoadClear,
     ClearCmd,
     DontCare,
+    /// Nothing: UNDEFINED, then the load operation LOAD (what follows a discard in the renderer
+    /// when the title draws without a clear).
+    Load,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,6 +69,9 @@ enum Form {
     /// with an image of another format written before each round, taken from UNDEFINED and
     /// initialised by `init` (the M20 card pool).
     Shared { at: u64, other: bool, init: Init },
+    /// Listed mutable, alone in a non-dedicated allocation of `block` bytes (0: exactly its
+    /// size) at offset 0, from UNDEFINED at every round when `fresh`.
+    Block { block: u64, fresh: bool },
 }
 
 impl Form {
@@ -79,6 +85,8 @@ impl Form {
             Form::SparseMutable => "sparse mutable".into(),
             Form::SparseListed => "sparse listed".into(),
             Form::Shared { at, other: false, .. } => format!("shared @{}", at >> 20),
+            Form::Block { block: 0, fresh } => format!("exact @0{}", if fresh { " fresh" } else { "" }),
+            Form::Block { block, fresh } => format!("block {}M @0{}", block >> 20, if fresh { " fresh" } else { "" }),
             Form::Shared { at, other: true, init } => format!(
                 "aliased @{} {}",
                 at >> 20,
@@ -86,6 +94,7 @@ impl Form {
                     Init::LoadClear => "load-clear",
                     Init::ClearCmd => "clear-cmd",
                     Init::DontCare => "dont-care",
+                    Init::Load => "load",
                 }
             ),
         }
@@ -97,11 +106,11 @@ impl Form {
         !matches!(self, Form::Plain | Form::Sparse)
     }
     fn listed(self) -> bool {
-        matches!(self, Form::PlainListed | Form::SparseListed | Form::Fresh | Form::Shared { .. })
+        matches!(self, Form::PlainListed | Form::SparseListed | Form::Fresh | Form::Shared { .. } | Form::Block { .. })
     }
     /// Taken from UNDEFINED at every round.
     fn fresh(self) -> bool {
-        matches!(self, Form::Fresh | Form::Shared { other: true, .. })
+        matches!(self, Form::Fresh | Form::Shared { other: true, .. } | Form::Block { fresh: true, .. })
     }
     fn init(self) -> Init {
         match self {
@@ -197,6 +206,9 @@ fn main() {
                 d.queue_bind_sparse(queue, &[info], fence).expect("bind sparse");
                 d.wait_for_fences(&[fence], true, u64::MAX).expect("bind");
                 d.destroy_fence(fence, None);
+            } else if let Form::Block { block, .. } = form {
+                memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block.max(req.size)).memory_type_index(ty), None).expect("memory");
+                d.bind_image_memory(image, memory, 0).expect("bind");
             } else if let Form::Shared { at, other: with, .. } = form {
                 // One non-dedicated allocation; the target `at` in; with `with`, the other image
                 // (R32_UINT, the same extent) from its start: they overlap over most of their
@@ -332,6 +344,7 @@ fn main() {
                 Init::LoadClear => vk::AttachmentLoadOp::CLEAR,
                 Init::ClearCmd => vk::AttachmentLoadOp::LOAD,
                 Init::DontCare => vk::AttachmentLoadOp::DONT_CARE,
+                Init::Load => vk::AttachmentLoadOp::LOAD,
             });
             d.cmd_end_rendering(c);
             d.cmd_write_timestamp2(c, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 1);
@@ -379,8 +392,27 @@ fn main() {
             aliased(2 * M, Init::LoadClear),
             aliased(2 * M, Init::ClearCmd),
             aliased(2 * M, Init::DontCare),
+            aliased(2 * M, Init::Load),
+            Form::Shared { at: 2 * M, other: false, init: Init::LoadClear },
+            Form::Block { block: 0, fresh: false },
+            Form::Block { block: 0, fresh: true },
+            Form::Block { block: 256 * M, fresh: false },
+            Form::Block { block: 256 * M, fresh: true },
         ];
-        let depth_forms = [Form::Plain, Form::Sparse, alone(0), alone(M), aliased(M, Init::LoadClear), aliased(2 * M, Init::LoadClear)];
+        let depth_forms = [
+            Form::Plain,
+            Form::Fresh,
+            Form::Sparse,
+            alone(0),
+            alone(M),
+            alone(2 * M),
+            aliased(M, Init::LoadClear),
+            aliased(2 * M, Init::LoadClear),
+            Form::Block { block: 0, fresh: false },
+            Form::Block { block: 0, fresh: true },
+            Form::Block { block: 256 * M, fresh: false },
+            Form::Block { block: 256 * M, fresh: true },
+        ];
         println!("{W}x{H}, {DRAWS} full-screen draws a phase, median of {ROUNDS} rounds; GPU ms");
         for (format, depth) in colour.iter().map(|&f| (f, false)).chain([(vk::Format::D32_SFLOAT, true), (vk::Format::D32_SFLOAT_S8_UINT, true), (vk::Format::D16_UNORM, true)]) {
             let pipes = if depth { [pipeline(None, Some(format)), pipeline(None, Some(format))] } else { [pipeline(Some((format, false)), None), pipeline(Some((format, true)), None)] };
