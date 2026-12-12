@@ -222,7 +222,7 @@ fn main() {
     }
     // Rounds 4 and 5: an updatable bottom level (ALLOW_UPDATE) built at a fourth address, then
     // the title's update of it (PERFORM_UPDATE, source = destination) with its vertices moved: a
-    // refit (mode UPDATE from the first structure into a new one), traced through a fourth top
+    // refit in place (mode UPDATE, source and destination the same structure), traced through a fourth top
     // level; position fetch gives the moved vertices.
     let upd_dest = 0x7_0070_0000u64;
     let moved = [[0.0f32, 0.0, 0.0], [2.0f32, 0.0, 0.0], [0.0f32, 2.0, 0.0]];
@@ -286,11 +286,13 @@ fn main() {
     let w4 = trace(&[&rec4], entry4);
     let ok4 = w4[0] == 1 && w4[4] == 0x123 && verts(&w4) == [a, b, c] && rt.stats.refits == 0;
     println!("round 4 (updatable bottom level): {}", if ok4 { "hit" } else { "FAILED" });
+    // (The update below goes in place: the same host structure keeps the address.)
+    let host4 = rt.host_address(upd_dest);
     rt.round(&g, 5, 4);
     let refits = rt.stats.refits;
     let update = Build { dest: upd_dest, source: upd_dest, kind: 1, flags: 0x21, num_descs: 1, told: 4096, geometries: vec![tri2], ..Default::default() };
     let rec5 = rt.plan_build(&g, &[update, top4], 0, 5, u64::MAX);
-    let refitted = rt.stats.refits == refits + 1 && rec5.builds.iter().any(|b| b.src != vk::AccelerationStructureKHR::null());
+    let refitted = rt.stats.refits == refits + 1 && rec5.builds.iter().any(|b| b.src != vk::AccelerationStructureKHR::null() && b.src == b.dst) && rt.stats.refits_in_place == 1 && rt.host_address(upd_dest) == host4;
     let w5 = trace(&[&rec5], entry4);
     let ok5 = refitted && w5[0] == 1 && w5[4] == 0x123 && verts(&w5) == [moved[0], moved[1], moved[2]] && rt.stats.instances_unresolved == 0;
     println!("round 5 (update refitted {refitted}): vertices {:?}: {}", verts(&w5), if ok5 { "the refit holds the moved vertices" } else { "FAILED" });

@@ -174,6 +174,14 @@ impl Book {
         }
     }
 
+    /// Structure `s` is built again in place by submission `value` (an update into itself): what
+    /// reads its build (size queries, narrowing) waits for that submission.
+    pub fn rebuilt(&mut self, s: Sid, value: u64) {
+        let sl = self.slot_mut(s);
+        sl.built = value;
+        sl.last_use = sl.last_use.max(value);
+    }
+
     /// Submission `value` reads structure `s` (an update's source): it lives until that completed.
     pub fn used(&mut self, s: Sid, value: u64) {
         let sl = self.slot_mut(s);

@@ -461,6 +461,8 @@ pub struct RtStats {
     /// Updates refitted from their source (`PERFORM_UPDATE` of an updatable bottom level of the
     /// same shape).
     pub refits: u64,
+    /// Of those, in place (the update's destination is its source, named by nothing else).
+    pub refits_in_place: u64,
     pub postbuild: u64,
     pub structures: u64,
     pub destroyed: u64,
@@ -979,6 +981,22 @@ impl Rt {
             None
         };
         let (size, build_scratch, update_scratch) = self.sizes3(&geoms, &counts, false, flags);
+        // In place, as the console updates: the title's update into its own source, which no other
+        // address names (a clone shares the structure and keeps its content: a snapshot). Work
+        // submitted before traces the old content first (one queue, the build's barrier); top
+        // levels keep naming the same structure (the title builds them again after an update).
+        // No structure made, no memory doubled, the books' version unchanged (no new instance
+        // table).
+        if let Some(x) = src.filter(|&x| b.source == b.dest && self.book.named(b.dest) == Some(x) && self.book.slot(x).names == 1) {
+            let sc = self.scratch(g, update_scratch).map_err(|e| (None, e))?;
+            self.book.rebuilt(x, self.value);
+            self.stats.refits += 1;
+            self.stats.refits_in_place += 1;
+            self.stats.blas += 1;
+            let accel = self.hosts[&x].accel;
+            call.rec.builds.push(AsBuild { top: false, flags, dst: accel, scratch: sc, geoms, counts, query: None, src: accel });
+            return Ok(x);
+        }
         let s = self.create(g, size, false, false).map_err(|e| (None, e))?;
         let sc = self.scratch(g, if src.is_some() { update_scratch } else { build_scratch }).map_err(|e| (Some(s), e))?;
         let query = if flags.contains(F::ALLOW_COMPACTION) { self.free_queries.pop() } else { None };
@@ -1366,6 +1384,10 @@ impl RtRecord {
                 dev.cmd_dispatch(cb, total.div_ceil(64).clamp(1, 65535), total.div_ceil(row).max(1), 1);
                 barrier(S::COMPUTE_SHADER, A::SHADER_WRITE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR);
                 mark(phase::RT_INPUTS, true);
+            }
+            // An update in place writes a structure earlier work may still trace: those reads first.
+            if self.builds.iter().any(|b| b.src != vk::AccelerationStructureKHR::null() && b.src == b.dst) {
+                barrier(S::ALL_COMMANDS, A::NONE, S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR);
             }
             for top in [false, true] {
                 let builds: Vec<&AsBuild> = self.builds.iter().filter(|b| b.top == top).collect();
