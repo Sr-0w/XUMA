@@ -963,6 +963,9 @@ impl Memory {
         let w = Window { buffer, da };
         st.windows.insert(idx, w);
         eprintln!("umem: window {idx:#x} at {da:#x}");
+        if idx == 0 {
+            self.log_window_conformance(flags_of_window(self.sparse_aliased()));
+        }
         // The title windows all at once, first (they are one flat device range: `title_window`).
         if idx == 0 {
             for k in 1..(1u64 << (TITLE_ADDRESS_BITS - WIN_SHIFT)) {
@@ -1601,5 +1604,37 @@ mod title_usage_tests {
         for u in [U::STORAGE_BUFFER, U::UNIFORM_BUFFER, U::UNIFORM_TEXEL_BUFFER, U::STORAGE_TEXEL_BUFFER, U::VERTEX_BUFFER, U::INDEX_BUFFER, U::INDIRECT_BUFFER] {
             assert!(super::TITLE_BUFFER_USAGE.contains(u), "{u:?}");
         }
+    }
+}
+
+/// A title window's creation flags (`Memory::window`).
+fn flags_of_window(aliased: bool) -> vk::BufferCreateFlags {
+    vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY | if aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() }
+}
+
+impl Memory {
+    /// What the device advertises for the title windows, said once at their creation (CONTRACTS
+    /// C1, the lead's decision pending; docs/xuma/audit/memory.md M10, M11): whether host
+    /// allocations (every umem chunk on Windows is one, `os_win::make_chunk`) may be imported
+    /// into a buffer of the windows' flags (VUID-VkSparseMemoryBind-memory-02731), and the
+    /// largest buffer it makes against a window's size (VUID-VkBufferCreateInfo-size-06409).
+    fn log_window_conformance(&self, flags: vk::BufferCreateFlags) {
+        let info = vk::PhysicalDeviceExternalBufferInfo::default().flags(flags).usage(TITLE_BUFFER_USAGE).handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut out = vk::ExternalBufferProperties::default();
+        // SAFETY: queries on the live physical device.
+        unsafe { self.instance.get_physical_device_external_buffer_properties(self.pdev, &info, &mut out) };
+        let p = out.external_memory_properties;
+        let import = p.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE) && p.compatible_handle_types.contains(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut m4 = vk::PhysicalDeviceMaintenance4Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut m4);
+        unsafe { self.instance.get_physical_device_properties2(self.pdev, &mut p2) };
+        eprintln!(
+            "umem: title windows: host allocations importable into a sparse window: {} (driver: {:?}); window {} GiB, maxBufferSize {} GiB{}",
+            if import { "yes" } else { "NO, bound all the same (VUID 02731, outside what the driver advertises)" },
+            p.external_memory_features,
+            WIN_SIZE >> 30,
+            m4.max_buffer_size >> 30,
+            if m4.max_buffer_size < WIN_SIZE { " (VUID 06409: the window is past it)" } else { "" }
+        );
     }
 }
