@@ -54,17 +54,17 @@ fn main() {
 
     // An SRV at a view-table entry: binding 4 and its raw twin, nothing in binding 6.
     let e = VIEWS_AT + 5;
-    heap.buffer_view(&g, e, BufferClass::Srv, target.addr + 256, 4096, None, 4, 0x1234_5000);
+    let _ = heap.buffer_view(&g, e, BufferClass::Srv, target.addr + 256, 4096, None, 4, 0x1234_5000);
     let want = driver(vk::DescriptorType::STORAGE_BUFFER, target.addr + 256, 4096, ssbo_size);
     check("SRV in binding 4", at(4, e, ssbo_size) == want);
     check("SRV's raw twin in binding 4", at(4, e + RAW_TWIN, ssbo_size) == want);
     // A CBV at the next entry: binding 6 and the raw twin.
-    heap.buffer_view(&g, e + 1, BufferClass::Cbv, target.addr, 256, None, 0, 0);
+    let _ = heap.buffer_view(&g, e + 1, BufferClass::Cbv, target.addr, 256, None, 0, 0);
     check("CBV in binding 6", at(6, e + 1, ubo_size) == driver(vk::DescriptorType::UNIFORM_BUFFER, target.addr, 256, ubo_size));
     check("CBV's raw twin in binding 4", at(4, e + 1 + RAW_TWIN, ssbo_size) == driver(vk::DescriptorType::STORAGE_BUFFER, target.addr, 256, ssbo_size));
     // The SRV's slot made null: binding 4 holds what a fresh null slot holds.
     let null4 = at(4, e + 100, ssbo_size);
-    heap.null_view(e);
+    let _ = heap.null_view(e);
     check("a slot made null holds the null descriptor", at(4, e, ssbo_size) == null4);
     // A null constant buffer view (the API's null CBV: reads zero; the entry writer's
     // `constant` with address 0 makes the slot null): binding 6 holds the driver's null uniform
@@ -76,8 +76,8 @@ fn main() {
         unsafe { g.db.get_descriptor(&vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::UNIFORM_BUFFER).data(vk::DescriptorDataEXT { p_uniform_buffer: std::ptr::null() }), &mut out) };
         out
     };
-    heap.buffer_view(&g, e + 2, BufferClass::Cbv, target.addr, 256, None, 0, 0);
-    heap.null_view(e + 2);
+    let _ = heap.buffer_view(&g, e + 2, BufferClass::Cbv, target.addr, 256, None, 0, 0);
+    let _ = heap.null_view(e + 2);
     check("a null CBV holds the driver's null uniform buffer descriptor", at(6, e + 2, ubo_size) == null_ubo);
     // Tables: stride word and address of the entry.
     // SAFETY: as above.

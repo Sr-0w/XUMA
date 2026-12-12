@@ -56,9 +56,10 @@ impl StoreSet {
     }
 
     /// The meta's `stores`: `{"roots": [[slot, lo, hi], ...], "tables": [[slot, from, to], ...],
-    /// "address": bool}`, `lo`/`hi`/`to` null where unbounded. Absent: not known.
+    /// "address": bool}`, `lo`/`hi`/`to` null where unbounded. Absent, or the number translations
+    /// before the field carried there (a kinds mask, now `store_kinds`): not known.
     pub fn parse(meta: &serde_json::Value) -> Result<StoreSet, String> {
-        let Some(s) = meta.get("stores") else { return Ok(StoreSet::default()) };
+        let Some(s) = meta.get("stores").filter(|s| s.is_object()) else { return Ok(StoreSet::default()) };
         let rows = |key: &str| -> Result<Vec<[Option<u64>; 3]>, String> {
             let mut out = Vec::new();
             for r in s.get(key).and_then(|v| v.as_array()).ok_or_else(|| format!("meta: stores.{key} is not a list"))? {
@@ -129,6 +130,12 @@ pub struct StoreCounts {
     pub address: u64,
     /// Table records not read (title memory unreadable) or not resolved to a buffer view.
     pub records_unresolved: u64,
+    /// Ops skipped because they store through the same program and addresses as the op before
+    /// them in the list (their bytes are noted already).
+    pub same_as_last: u64,
+    /// The inputs of the last op noted in this list (the builder resets the counts at each list
+    /// and resume): its program's set and the root and table addresses it stores through.
+    last: u64,
 }
 
 impl StoreCounts {
@@ -138,6 +145,7 @@ impl StoreCounts {
         self.unbounded += o.unbounded;
         self.address += o.address;
         self.records_unresolved += o.records_unresolved;
+        self.same_as_last += o.same_as_last;
     }
 }
 
@@ -153,6 +161,21 @@ pub fn note(set: &StoreSet, root_view: impl Fn(u8) -> u64, table: impl Fn(u8) ->
         counts.unknown += 1;
         return;
     }
+    // The ranges and records an op adds depend on its program and the addresses it stores
+    // through, nothing else: the same as the op before, nothing new (the records' words are read
+    // once per binding, not once per op).
+    let mut key = (set as *const StoreSet as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    for r in &set.roots {
+        key = (key ^ root_view(r.slot)).wrapping_mul(0x100_0000_01b3);
+    }
+    for t in &set.tables {
+        key = (key ^ table(t.slot)).wrapping_mul(0x100_0000_01b3);
+    }
+    if key == counts.last {
+        counts.same_as_last += 1;
+        return;
+    }
+    counts.last = key;
     counts.ops += 1;
     if set.address {
         counts.address += 1;
@@ -227,6 +250,43 @@ pub fn push_merged(ranges: &mut Vec<(u64, u64)>, at: u64, len: u64) {
 mod tests {
     use super::*;
 
+    /// The translator's own output (vkshader `StoreSet::meta_json`, 9135e19), and the number
+    /// earlier translations carried under the same key.
+    #[test]
+    fn the_translators_stores_are_read_as_it_writes_them() {
+        let m: serde_json::Value = serde_json::from_str(r#"{"stage":"CS","stores":{"roots":[[3,null,null]],"tables":[[1,32,64],[2,0,null]],"address":false},"store_kinds":4}"#).unwrap();
+        let s = StoreSet::parse(&m).unwrap();
+        assert_eq!(s.roots, [RootStore { slot: 3, span: None }]);
+        assert_eq!(s.tables, [TableStore { slot: 1, from: 32, to: Some(64) }, TableStore { slot: 2, from: 0, to: None }]);
+        assert!(s.known && !s.address);
+        let old = StoreSet::parse(&serde_json::from_str(r#"{"stage":"CS","stores":5}"#).unwrap()).unwrap();
+        assert!(!old.known && old.any(), "a kinds mask is not a writer set: stores unknown, counted");
+    }
+
+    /// Ops of one program through the same addresses read the table once; a new table address
+    /// is read again.
+    #[test]
+    fn an_op_with_the_bindings_of_the_last_reads_nothing() {
+        let set = StoreSet { known: true, roots: vec![], tables: vec![TableStore { slot: 1, from: 0, to: Some(32) }], address: false };
+        let reads = std::cell::Cell::new(0);
+        let read = |_: u64, w: &mut [u8]| {
+            reads.set(reads.get() + 1);
+            w.fill(1);
+            true
+        };
+        let (mut ranges, mut records, mut counts) = (Vec::new(), Vec::new(), StoreCounts::default());
+        for _ in 0..3 {
+            note(&set, |_| 0, |_| 0x1000, read, &mut ranges, &mut records, &mut counts);
+        }
+        assert_eq!((reads.get(), records.len(), counts.ops, counts.same_as_last), (1, 1, 1, 2));
+        note(&set, |_| 0, |_| 0x2000, read, &mut ranges, &mut records, &mut counts);
+        assert_eq!((reads.get(), records.len(), counts.ops), (2, 2, 2));
+        // A new list starts from fresh counts: read again.
+        let mut counts = StoreCounts::default();
+        note(&set, |_| 0, |_| 0x2000, read, &mut ranges, &mut records, &mut counts);
+        assert_eq!(reads.get(), 3);
+    }
+
     #[test]
     fn the_meta_says_where_a_program_stores() {
         let m: serde_json::Value = serde_json::from_str(r#"{"stores":{"roots":[[3,0,256],[4,null,null]],"tables":[[1,64,128],[2,0,null]],"address":true}}"#).unwrap();
@@ -267,7 +327,7 @@ mod tests {
         note(&set, root, table, read, &mut ranges, &mut records, &mut counts);
         assert_eq!(ranges, [(0x1010, 0x20)], "the bounded root's span; the unset root names nothing");
         assert_eq!(records, [[frame::views::VIEW_TAG, 7, 1]]);
-        assert_eq!(counts, StoreCounts { ops: 1, unbounded: 2, ..Default::default() });
+        assert_eq!((counts.ops, counts.unbounded, counts.unknown, counts.address, counts.records_unresolved, counts.same_as_last), (1, 2, 0, 0, 0, 0));
         let mut c2 = StoreCounts::default();
         note(&StoreSet::default(), root, table, read, &mut ranges, &mut records, &mut c2);
         assert_eq!(c2.unknown, 1);

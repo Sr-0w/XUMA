@@ -49,6 +49,16 @@ impl<T> RetireQueue<T> {
         self.items.back().map(|x| x.0)
     }
 
+    /// `f` on every item whose value is at most `upto` (oldest first), in place.
+    pub fn each_upto(&mut self, upto: u64, mut f: impl FnMut(&mut T)) {
+        for (v, item) in &mut self.items {
+            if *v > upto {
+                break;
+            }
+            f(item);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -106,6 +116,14 @@ impl<T> TwoStep<T> {
         self.own.newest().max(self.cut.newest())
     }
 
+    /// `f` on every item that only work up to `upto` may use (its own last use, or the cut it
+    /// waits behind, at most `upto`): with `upto` the last value submitted, the items only
+    /// submitted work may still read.
+    pub fn each_upto(&mut self, upto: u64, mut f: impl FnMut(&mut T)) {
+        self.cut.each_upto(upto, &mut f);
+        self.own.each_upto(upto, &mut f);
+    }
+
     pub fn len(&self) -> usize {
         self.own.len() + self.cut.len()
     }
@@ -118,6 +136,24 @@ impl<T> TwoStep<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The items behind submitted work are reached in place, and nothing past it.
+    #[test]
+    fn the_items_behind_a_value_are_reached_in_place() {
+        let mut q = TwoStep::default();
+        q.push(1, 10);
+        q.push(2, 20);
+        q.push(4, 40);
+        let mut seen = vec![];
+        q.each_upto(2, |x: &mut i32| {
+            seen.push(*x);
+            *x += 1;
+        });
+        assert_eq!(seen, [10, 20]);
+        let mut out = vec![];
+        q.drain(4, 4, |_| false, |x| out.push(x));
+        assert_eq!(out, [11, 21, 40]);
+    }
 
     #[test]
     fn drains_in_order_up_to_the_completed_value() {

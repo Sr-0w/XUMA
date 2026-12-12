@@ -199,3 +199,84 @@ Consequences:
   shape gets a derived conversion at its consumer, never a write-back into the same page.
 * Budget: native VRAM chunks in umem's VRAM kind; derived card pages in a `Card` account of
   budget.rs, charged when umem makes them; images over them charge nothing; one heap.
+
+## Open at the end of session 2 (2026-12-12): what the next session continues
+
+* **xr80 zero vertex page (priority, lead):** page 0x22b2b0 shown at 3 addresses, CPU view of
+  0xc88765230 reads zero, no writer seen. Proven on the CPU: one page mapped into a pool,
+  scattered into a CPU view and page-mapping-copied to a third range is one page for writes
+  through any view and by number (`one_page_at_three_addresses_is_one_page`). No "pending
+  page-mapping copy" DirectStorage warning in xr80. Hypotheses left: (a) the bytes were written
+  into the page the destination showed *before* a queue-ordered mapping was applied (C3 gap G;
+  through a path that does not log: a kernel read or a CPU store); (b) a mapping refused
+  (`CopySource`: source page showed no physical page) left the destination on another page;
+  (c) nothing wrote it. The run that decides: `XUMA_PAGE_HISTORY=1
+  XUMA_PAGE_WATCH=0xc88765230,0xc887676b0` (every shown/hidden/remapped/DirectStorage event of
+  those pages and of every view of the physical pages they show, logged as it happens).
+* **M7:** image side done (`make_streamed`, `grow`); still to wire in renderer/placed.rs: one
+  texture per (address, description) for 2D streamed placed textures, `grow` instead of a new
+  texture when a lower level is named, re-registration over the longer prefix, and
+  `fills.owe(id, Part{exact: grow's ranges})` + refill.
+* **M20:** waits for `xr-target-probe` (compression of page-bound targets). Every M20 card page
+  is derived (no native VRAM title page on this title, b995dabe); M18's read guards and the SYNC
+  write-backs cover their CPU side.
+* **M9:** consumer side wired; waits for the translator's `stores` field (spec above).
+
+## M9: what the translator gives (C9.5 writer sets), for agent 9895ae30
+
+One new key in each translation's meta, `"stores"`, present for every translation from the
+contract version that adds it (absent: the program's stores are unknown, counted by the renderer):
+
+```
+"stores": {
+  "roots":  [[slot, lo, hi], ...],
+  "tables": [[slot, from, to], ...],
+  "address": false
+}
+```
+
+* `roots`: each root unordered view (root slot as in `root_uavs` and the `user_data` rows) the
+  program stores or atomically writes through; `lo`/`hi` the byte offsets from the root address
+  that bound every such access when the translator proves them (both `null` otherwise).
+* `tables`: each descriptor table (its root slot) whose descriptors the program stores through
+  with **buffer** unordered access (typed, raw, structured; atomics included), as the bytes of
+  the table `[from, to)` its descriptor loads cover (32 bytes per descriptor; the `s_load`
+  offsets); `to` `null` when the index is computed at run time and not bounded. Texture
+  unordered views are left out (they store into images, not title memory through this path).
+* `address`: true when the program stores through an address it computes or loads (a
+  `global_store`/`flat_store`/`buffer_store` whose V# it builds itself), i.e. anywhere.
+* A program with no store: `{"roots": [], "tables": [], "address": false}`.
+* Loads are not listed. The renderer side (stores.rs) is in place and tested.
+
+## M20 without sparse binds (lead, after xr-target-probe 574bf3a)
+
+Measured (target-574.log): sparse-bound depth loses its depth metadata (D32: pass x3.2, reject
+x4, clear x15); sparse colour costs up to x2 on RGBA16F. Targets are never sparse-bound.
+
+**Design: a card pool that mirrors the title's page pool.** E3: the title's transient targets
+live in a GPU range whose pages its page-mapping processor takes from one pool by **pool page
+index**, and the queue's batched page-mapping copy maps them as ranges of *incrementing* pool
+indices (or constant, null, skip). So:
+
+* card memory for the pool is kept by pool page index: one `VkDeviceMemory` slab per 256 MiB of
+  the pool, made on first use, card byte = pool index x 64 KiB (derived card memory of the
+  pool's host pages, `Card` account, held and retired by timeline);
+* a GPU-written target whose title range maps **one incrementing run** of pool pages is a plain
+  image bound at that run's offset in its slab (`vkBindImageMemory`, no sparse); every target over
+  the same pool pages binds the same bytes: that is the console's aliasing. **Different shapes
+  over the same pages map by pool index, not by address**: a target at A over pool pages
+  [i, i+n) and one at B over [j, j+m) share exactly the bytes of [max(i,j), min(i+n, j+m)) at the
+  same card offsets, whatever their descriptions (the 59,655 partial overlaps of xr79 are such
+  intersections). Content across aliases is undefined, as the title's discard says; each target
+  starts from UNDEFINED at its first use after another alias wrote (its discard or clear);
+* a remap (the batched page-mapping copy) that keeps a target on one run moves its binding with
+  it (a new image at the new offset, no copy: the content is undefined until the title's discard);
+* a target whose pages are not one incrementing run (a fragmented free list), or whose run
+  crosses a slab: its own memory as today, counted (`targets_unpooled`), so the census says how
+  often the plain form cannot be used;
+* the CPU side of the pool pages: write-backs and read guards as for every derived card page
+  (M3, M18, item 5).
+
+Proof before the default: `xr-target-probe` form `aliased listed` (a target sharing one allocation
+with an image of another format written before each round, taken from UNDEFINED) must time as
+`plain listed` (metadata kept with aliasing), then the census of runs on a gameplay run.

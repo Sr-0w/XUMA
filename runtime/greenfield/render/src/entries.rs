@@ -161,6 +161,22 @@ pub struct EntryWriter<'a> {
 }
 
 impl EntryWriter<'_> {
+    /// Slot `slot` reads null; the image view it stopped showing is told to the images.
+    #[inline]
+    fn null(&mut self, slot: u32) {
+        let left = self.heap.null_view(slot);
+        self.left(left);
+    }
+
+    /// A heap write left image view `left` (its handle): the images keep the reclaimer's set of
+    /// unshown copies from it (images.rs `view_left`).
+    #[inline]
+    fn left(&mut self, left: Option<u64>) {
+        if let Some(v) = left {
+            self.images.view_left(v);
+        }
+    }
+
     /// A buffer view over `[base, base + size)` of the title's memory.
     fn buffer(&mut self, slot: u32, class: BufferClass, base: u64, size: u64, format: u32, r: &BufferRange) -> bool {
         if r.strided_typed {
@@ -171,7 +187,7 @@ impl EntryWriter<'_> {
         }
         let Some(access) = Access::of(format, r) else {
             self.stats.format_null += 1;
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         };
         let element = access.element();
@@ -183,7 +199,7 @@ impl EntryWriter<'_> {
             Placement::ByAddress => {
                 // No descriptor can start there; the shaders read and write the view from its
                 // very byte through the tables (its address, stride word and size).
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.heap.set_table(slot, access.stride_word(format), at);
                 self.entry_size(slot, len);
                 self.stats.by_address += 1;
@@ -192,7 +208,7 @@ impl EntryWriter<'_> {
             Placement::Null => {
                 self.stats.unaligned_null += 1;
                 umem::loud::fail("xuma-render: a typed or constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {at:#x} format {format}"));
-                self.heap.null_view(slot);
+                self.null(slot);
                 return true;
             }
         }
@@ -200,7 +216,8 @@ impl EntryWriter<'_> {
             Access::Typed(f) => Some(Texel { format: f.vk, bytes: f.bytes }),
             _ => None,
         };
-        self.heap.buffer_view(self.gpu, slot, class, at + self.bias, len, texel, access.stride_word(format), at);
+        let left = self.heap.buffer_view(self.gpu, slot, class, at + self.bias, len, texel, access.stride_word(format), at);
+        self.left(left);
         self.entry_size(slot, len);
         self.stats.buffers += 1;
         true
@@ -208,16 +225,17 @@ impl EntryWriter<'_> {
 
     fn constant(&mut self, slot: u32, address: u64, size: u32) -> bool {
         if address == 0 {
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         }
         if address % self.align != 0 {
             self.stats.unaligned_null += 1;
             umem::loud::fail("xuma-render: a constant buffer view not on the device's alignment (null)", || format!("slot {slot} at {address:#x}"));
-            self.heap.null_view(slot);
+            self.null(slot);
             return true;
         }
-        self.heap.buffer_view(self.gpu, slot, BufferClass::Cbv, address + self.bias, u64::from(size), None, 0, 0);
+        let left = self.heap.buffer_view(self.gpu, slot, BufferClass::Cbv, address + self.bias, u64::from(size), None, 0, 0);
+        self.left(left);
         self.entry_size(slot, u64::from(size));
         self.stats.constants += 1;
         true
@@ -237,7 +255,7 @@ impl EntryWriter<'_> {
             Some(crate::images::TexView::View(v)) => v,
             // A clamp past the view's levels: the null view (written, not pending).
             Some(crate::images::TexView::Null) => {
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.stats.textures += 1;
                 return true;
             }
@@ -246,7 +264,8 @@ impl EntryWriter<'_> {
                 return false;
             }
         };
-        self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
+        let left = self.heap.image_view(self.gpu, slot, srv, view, ash::vk::ImageLayout::GENERAL);
+        self.left(left);
         // The image looks at this slot when it ends (no descriptor outlives its image).
         self.images.shown(resource, slot);
         self.stats.textures += 1;
@@ -267,7 +286,7 @@ impl DescriptorWriter for EntryWriter<'_> {
     fn write(&mut self, slot: u32, view: ViewRef<'_>) -> bool {
         match plan(&view) {
             Plan::NullResource => {
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.stats.null_resource += 1;
                 true
             }
@@ -278,14 +297,14 @@ impl DescriptorWriter for EntryWriter<'_> {
                 self.buffer(slot, class, address, size, d[0], &r)
             }
             Plan::Structure(address) => {
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.heap.set_table(slot, 0, address);
                 self.stats.structures += 1;
                 true
             }
             Plan::Texture { srv, resource, desc } => self.texture(slot, srv, resource, desc),
             Plan::Sampler => {
-                self.heap.null_view(slot);
+                self.null(slot);
                 self.stats.sampler_entries += 1;
                 true
             }
@@ -298,7 +317,7 @@ impl DescriptorWriter for EntryWriter<'_> {
     }
 
     fn null(&mut self, slot: u32) {
-        self.heap.null_view(slot);
+        self.null(slot);
     }
 }
 

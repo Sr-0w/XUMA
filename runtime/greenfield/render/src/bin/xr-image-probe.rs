@@ -1,7 +1,8 @@
 //! The image blocks at the card's limit, on the real device: with the budget capped, images fill
 //! the blocks the cap holds; some end behind a submission the GPU has not completed; the next
-//! image waits for that submission, takes the memory that came back and passes no limit. Without
-//! anything retiring, the allocation is made past the limit and said (the image is needed).
+//! images take their block ranges at once (no wait; their first use is ordered after the
+//! submitted work) and pass no limit. With nothing to take, the image is put off (never made past
+//! the limit) and made at a later submission once memory came back.
 //! Exit code 0 when every check holds.
 
 use std::sync::Arc;
@@ -44,41 +45,42 @@ fn main() {
     books.set_cap(umem::Kind::Vram, Some(held + (64 << 20)));
     let overruns = books.report().overruns;
 
-    // Four of them end behind submission 1, which the GPU has not completed; it completes
-    // 150 ms from now (the timeline signalled as the queue would).
+    // Four of them end behind submission 1, which the GPU has not completed.
     for id in [1, 3, 5, 7] {
         images.gone(id, 1);
     }
-    let dev = g.dev.clone();
-    let signal = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        // SAFETY: a timeline semaphore of this device, signalled forward.
-        unsafe { dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(timeline).value(1)) }.expect("signal");
-    });
-    // The blocks are full and a third does not fit the cap: the ninth image waits for the GPU
-    // and takes what came back.
+    // The blocks are full and a third does not fit the cap: the ninth image takes a range of an
+    // ended image at once, without waiting for the GPU.
     let t0 = std::time::Instant::now();
     images.make(&g, 9, info(9)).expect("image");
-    let waited = t0.elapsed();
-    signal.join().expect("signal thread");
-    check(images.stats.limit_waits == 1 && waited >= std::time::Duration::from_millis(100), "the image at the limit waits for the submission its room is behind");
-    check(images.stats.blocks == 2 && images.stats.limit_overruns == 0, "it takes the memory that came back: no third block");
-    check(books.report().overruns == overruns, "the budget saw no allocation past the limit");
+    let took = t0.elapsed();
+    check(images.get(9).is_some() && images.stats.reused_early.0 == 1 && took < std::time::Duration::from_millis(50), "the image at the limit takes the range of an ended image without a wait");
+    check(images.take_reused(), "its owner is told to order its first use after the submitted work");
+    check(images.stats.blocks == 2 && books.report().overruns == overruns, "no third block, no allocation past the limit");
     for id in 10..=12 {
         images.make(&g, id, info(id)).expect("image");
     }
-    check(images.stats.blocks == 2 && images.stats.limit_waits == 1, "the three other ranges are taken without a wait");
+    check((10..=12).all(|id| images.get(id).is_some()) && images.stats.blocks == 2, "the three other ranges are taken too");
 
-    // Nothing retiring and the blocks full: the allocation is made past the limit, and said.
-    images.make(&g, 13, info(13)).expect("image");
-    check(images.stats.blocks == 3 && images.stats.limit_overruns == 1 && books.report().overruns == overruns + 1, "with nothing to wait for, the block is made past the limit and counted");
+    // Nothing left to take and the blocks full: put off, never made past the limit.
+    images.make(&g, 13, info(13)).expect("put off is no error");
+    check(images.get(13).is_none() && images.waits(13) && images.stats.put_off == 1 && images.stats.blocks == 2 && books.report().overruns == overruns, "with nothing to take, the image is put off within the limit");
+    images.retry_put_off(&g);
+    check(images.get(13).is_none() && images.stats.put_off == 1, "nothing came back: it is not tried again");
+
+    // Image 2 ends behind submission 2; the GPU passes 1 and 2: its range comes back, and the
+    // image put off is made in it at the next submission.
+    images.gone(2, 2);
+    // SAFETY: a timeline semaphore of this device, signalled forward as the queue would.
+    unsafe { g.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(timeline).value(2)) }.expect("signal");
+    images.retry_put_off(&g);
+    let (named, _) = images.take_named();
+    check(images.get(13).is_some() && named.contains(&13) && images.stats.put_off_made == 1 && images.stats.blocks == 2 && books.report().overruns == overruns, "memory back: the image put off is made, within the limit, and handed to its owner");
 
     // Everything ends; the blocks go back but one.
-    for id in [2, 4, 6, 8, 9, 10, 11, 12, 13] {
+    for id in [4, 6, 8, 9, 10, 11, 12, 13] {
         images.gone(id, 2);
     }
-    // SAFETY: as above.
-    unsafe { g.dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(timeline).value(2)) }.expect("signal");
     images.completed(&g, 2);
     check(images.stats.blocks == 1 && images.stats.block_bytes_used == 0, "all ended and completed: one empty block kept");
     books.set_cap(umem::Kind::Vram, None);
@@ -109,13 +111,13 @@ fn main() {
     images.make(&g, 30, info(30)).expect("image");
     let Some(xuma_render::images::TexView::View(v)) = images.view(&g, 30, true, None) else { panic!("view") };
     for _ in 0..10_000 {
-        heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
+        let _ = heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
         images.shown(30, entry);
     }
-    heap.image_view(&g, inline, true, v, vk::ImageLayout::GENERAL);
+    let _ = heap.image_view(&g, inline, true, v, vk::ImageLayout::GENERAL);
     images.shown(30, inline);
     check(heap.shows(entry) == Some(v) && heap.shows(inline) == Some(v), "the heap knows the view each slot shows");
-    heap.null_view(inline);
+    let _ = heap.null_view(inline);
     // It ends behind submission 3; 4 is submitted too.
     images.gone(30, 3);
     let (destroyed, stale) = (images.stats.destroyed, images.stats.stale_descriptors);
@@ -131,9 +133,9 @@ fn main() {
     // views go with it.
     images.make(&g, 31, info(31)).expect("image");
     let Some(xuma_render::images::TexView::View(v)) = images.view(&g, 31, true, None) else { panic!("view") };
-    heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
+    let _ = heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
     images.shown(31, entry);
-    heap.null_view(entry);
+    let _ = heap.null_view(entry);
     let image = images.get(31).expect("image").image;
     let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
     let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);

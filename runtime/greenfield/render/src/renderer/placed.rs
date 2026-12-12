@@ -90,8 +90,11 @@ pub(super) struct PlacedStats {
     pub textures_ended: u64,
     /// Ends under pressure (idle textures), and the pressure checks that found none to end.
     pub evicted: u64,
-    /// Placed textures ended because the same texture was made held from a lower level.
+    /// Placed textures ended because the same texture was made held from a lower level (one that
+    /// is not a streamed image, or that could not grow).
     pub superseded_by_levels: u64,
+    /// Streamed textures that grew to a lower level in place (M7).
+    pub grown: u64,
     /// Ends on a write: contested (another placed texture over its bytes) or unnamed.
     pub ended_contested: u64,
     pub ended_unnamed: u64,
@@ -183,7 +186,8 @@ impl Renderer {
         };
         let filler = without_filler(&resource);
         let key = (address, filler, base);
-        let id = match (0..=base).find_map(|b| self.placed.textures.get(&(address, filler, b)).copied()) {
+        let found = (0..=base).find_map(|b| self.placed.textures.get(&(address, filler, b)).copied());
+        let id = match found.or_else(|| self.placed_grow(key, &resource, first)) {
             Some(id) => id,
             None => match self.make_placed_texture(key, &resource, address, first) {
                 Some(id) => id,
@@ -389,6 +393,40 @@ impl Renderer {
         Some(id)
     }
 
+    /// The texture of `key` (address, description, base level) as a streamed texture held from a
+    /// higher level that grows to `key`'s base (M7): its image binds the levels it lacked, it is
+    /// registered over the longer prefix and owes the bytes of the new levels; its records and
+    /// views stand (they name levels it still has). `None` when there is no such texture or it
+    /// cannot grow: the caller makes the texture again (it supersedes the older one).
+    fn placed_grow(&mut self, key: TextureKey, resource: &[u32; 14], first: u32) -> Option<u64> {
+        let (address, filler, base) = key;
+        let (old_key, id) = (base + 1..=MAX_BASE).find_map(|b| self.placed.textures.get(&(address, filler, b)).map(|&id| ((address, filler, b), id)))?;
+        if !self.images.is_streamed(id) {
+            return None;
+        }
+        let held = super::held::held(address, resource, parse_resource(resource)?, first)?;
+        if held.base != base {
+            return None;
+        }
+        let range = (address, held.bytes);
+        let new_levels = self.images.grow(&self.g, id, held.info, base)?;
+        self.placed.textures.remove(&old_key);
+        self.placed.textures.insert(key, id);
+        if let Some(t) = self.placed.by_id.get_mut(&id) {
+            t.1 = address + held.bytes;
+            t.2 = key;
+        }
+        self.placed.stats.grown += 1;
+        self.placed.stats.held_bytes += new_levels.1;
+        self.copy_widened(id, range);
+        // The new levels' bytes, exactly (written by the title before it named them).
+        self.fills.owe(id, crate::fill::Owed::exact(vec![new_levels]));
+        if !self.refill.contains(&id) {
+            self.refill.push(id);
+        }
+        Some(id)
+    }
+
     /// Ends placed texture `id`: its records leave the table now; their slots and the image go
     /// once the GPU completed the work submitted so far.
     fn end_placed(&mut self, id: u64) {
@@ -484,7 +522,7 @@ impl Renderer {
         // room they free reaches the target (memory comes back once the GPU passed them).
         // At most once every [`PRESSURE_EVERY`] Presents (the scan is over every placed texture),
         // or at once when an image just met the card's limit (Images::make_room).
-        let limit_hits = self.images.stats.limit_waits + self.images.stats.limit_overruns + self.images.stats.device_refused;
+        let limit_hits = self.images.stats.put_off + self.images.stats.reused_early.0 + self.images.stats.device_refused;
         let at_limit = limit_hits > self.placed.limit_hits_seen;
         self.placed.limit_hits_seen = limit_hits;
         if !at_limit && self.presents % PRESSURE_EVERY != 0 {

@@ -1069,6 +1069,7 @@ impl Renderer {
             self.rt = Some(rt);
         }
         // The copies made since the last Execute: registered and guarded before their fills.
+        self.retry_put_off();
         self.settle_copies();
         self.fill_fresh(&mut setup, value, u64::MAX);
         // Copies whose title memory changed since they were filled.
