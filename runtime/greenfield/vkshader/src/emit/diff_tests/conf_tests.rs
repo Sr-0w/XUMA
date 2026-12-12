@@ -819,18 +819,16 @@ pub(super) const KNOWN: &[(&str, &str, &str)] = &[
     // lane writes) is not followed by the whole-wave simulation: refused, not mistranslated.
     ("wave/prefix products", "both", "the product prefix's network is not simulated"),
     // Ray queries compiled from the console's current traversal source by its current compiler:
-    // the lifter finds each loop and lifts none (it is shaped on the forms the title's programs
+    // the lifter lifts the instance mask tested straight into EXEC and a literal TMin (translator
+    // 17); these still find their loop and lift none (it is shaped on the forms the title's programs
     // have: "cannot determine instance mask", "multiple global_load_dwordx4 inside BVH loop",
     // "cannot determine TMin", "tlas_base_lo has no def"). The programs still translate, with the
     // software walk over the console's structure. Not a mistranslation: a limit of the lifter's
     // genericity (docs/xuma/shader-conformance.md, "Ray queries").
-    ("rt/closest hit, opaque", "vulkan", "the loop is found, not lifted"),
     ("rt/shadow ray", "vulkan", "the loop is found, not lifted"),
     ("rt/committed attributes", "vulkan", "the loop is found, not lifted"),
     ("rt/culling and a mask from a constant", "vulkan", "the loop is found, not lifted"),
     ("rt/candidates accepted by the shader", "vulkan", "the loop is found, not lifted"),
-    ("rt/two queries", "vulkan", "the loops are found, not lifted"),
-    ("rt/a query in a branch", "vulkan", "the loop is found, not lifted"),
 ];
 
 fn report_line(o: &Outcome) -> String {

@@ -58,6 +58,8 @@ pub(super) fn why_enabled() -> bool {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum TMin {
     Zero,
+    /// A constant the program compares with (its bits): the query's TMin written as a literal.
+    Const(u32),
     Value(Value),
 }
 
@@ -2902,7 +2904,8 @@ fn find_instance_block_info(
                         }
                     }
                 }
-                "v_cmp_lt_u32" if v.src.len() >= 2 => {
+                // The console's compiler also writes the test straight into EXEC (`v_cmpx`).
+                "v_cmp_lt_u32" | "v_cmpx_lt_u32" if v.src.len() >= 2 => {
                     // `K < dw0` where `K + 1 == 1 << N` (24 <= N <= 31), e.g. `0x00ffffff` -> 0xFF, `0x3fffffff` -> 0xC0!
                     if let Some(k) = const_u32(&v.src[0])
                         && read_op(inst, &v.src[1]) == Some(dw0)
@@ -3396,6 +3399,10 @@ fn find_triangle_hit_info(
             "v_cmp_gt_f32" if s1 == Some(v_t) => {
                 if const_u32(&v.src[0]) == Some(0) {
                     tmin = Some(TMin::Zero);
+                } else if let Some(k) = const_u32(&v.src[0]) {
+                    // `K > t` against a literal: the running TMax is a loop join, never a
+                    // constant, so the literal is the query's TMin.
+                    tmin = Some(TMin::Const(k));
                 } else if let Some(tv) = s0
                     && is_tmax_val(tv)
                 {
@@ -3414,8 +3421,8 @@ fn find_triangle_hit_info(
                     } else if !ir.def_block.get(&tv).is_some_and(|b| loop_blocks.contains(b)) {
                         tmin = Some(TMin::Value(tv));
                     }
-                } else if const_u32(&v.src[1]) == Some(0) {
-                    tmin = Some(TMin::Zero);
+                } else if let Some(k) = const_u32(&v.src[1]) {
+                    tmin = Some(if k == 0 { TMin::Zero } else { TMin::Const(k) });
                 }
             }
             // `t >= tmin` (hit if >= tmin) or `t >= tmax` (miss if >= tmax)
@@ -7578,6 +7585,7 @@ impl<'a> Lower<'a> {
         let tmax = self.as_float(tmax_i32);
         let tmin = match q.tmin {
             TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
+            TMin::Const(k) => self.s.m.f32(k),
             TMin::Value(v) => {
                 let tv = self.i32_of(v)?;
                 self.as_float(tv)
