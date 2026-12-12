@@ -132,6 +132,8 @@ pub struct ListStats {
     /// Full barriers at ordering points without a title barrier: list starts, parts after a
     /// cut, value waits ([`ListBuilder::boundary`]).
     pub boundaries: u64,
+    /// Barriers between two passes of a list over one image ([`ListBuilder::order_attachments`]).
+    pub attachment_orders: u64,
     pub copies: u64,
     pub pushes: u64,
     pub binds: u64,
@@ -151,7 +153,6 @@ pub struct ListStats {
     pub unknown_buffer: u64,
     pub other_pending: u64,
     pub labels: u64,
-    pub label_stamps_pending: u64,
     pub indirect: u64,
     /// ExecuteIndirect calls refused whole (an argument type or signature the core cannot run).
     pub indirect_refused: u64,
@@ -186,6 +187,7 @@ impl ListStats {
         self.dispatches += o.dispatches;
         self.barriers += o.barriers;
         self.boundaries += o.boundaries;
+        self.attachment_orders += o.attachment_orders;
         self.copies += o.copies;
         self.pushes += o.pushes;
         self.binds += o.binds;
@@ -203,7 +205,6 @@ impl ListStats {
         self.unknown_buffer += o.unknown_buffer;
         self.other_pending += o.other_pending;
         self.labels += o.labels;
-        self.label_stamps_pending += o.label_stamps_pending;
         self.indirect += o.indirect;
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
@@ -262,7 +263,15 @@ pub struct ListBuilder {
     /// Of a probe frame: the squares' step in the list, and the dispatches run at the last one.
     probe_step: u32,
     probe_ran: u64,
+    /// The images attachments of the list's passes wrote since a barrier last ordered attachment
+    /// writes (`attached`; at most `ATTACHED`, `attached_full` past that).
+    attached: [vk::Image; ATTACHED],
+    attached_len: usize,
+    attached_full: bool,
 }
+
+/// Images a list remembers as written by attachments since the last barrier over them.
+const ATTACHED: usize = 32;
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
 #[derive(Clone, Copy)]
@@ -356,6 +365,9 @@ impl Default for ListBuilder {
             probe_sites: Vec::new(),
             probe_step: 0,
             probe_ran: 0,
+            attached: [vk::Image::null(); ATTACHED],
+            attached_len: 0,
+            attached_full: false,
         }
     }
 }
@@ -399,6 +411,8 @@ impl ListBuilder {
         self.stamps.clear();
         self.stats = ListStats::default();
         self.indirect_error = None;
+        self.attached_len = 0;
+        self.attached_full = false;
     }
 
     /// Goes on into `tape` with the state the calls so far made: for a list's part after a cut
@@ -585,7 +599,7 @@ impl ListBuilder {
                     }
                 }
                 if let Some(m) = m {
-                    self.tape.barrier(&[m], &[]);
+                    self.emit(m);
                     self.stats.barriers += 1;
                 }
                 self.writes.groups(groups);
@@ -602,7 +616,7 @@ impl ListBuilder {
             // Groups without their contents: the whole of every stage waits (correct, wide).
             Call::BarrierGroups { .. } => {
                 self.end_pass();
-                self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+                self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
             Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
@@ -715,9 +729,11 @@ impl ListBuilder {
                 self.dispatch_x(raw, cat)
             }
             Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => self.indirect(*signature, *max, *args, *offset, *count, *count_offset, cat),
-            Call::Write32 { address, value, b, .. } => {
+            // The timestamp flags are valid with the 64-bit write only: the 32-bit one writes its
+            // value whatever they say (as vkback).
+            Call::Write32 { address, value, .. } => {
                 self.end_pass();
-                if *b == 0 { self.label(*address, &value.to_le_bytes(), cat) } else { self.stats.label_stamps_pending += 1 }
+                self.label(*address, &value.to_le_bytes(), cat)
             }
             Call::Write64 { address, value, b, .. } => {
                 self.end_pass();
@@ -785,7 +801,7 @@ impl ListBuilder {
             // visible to everything after it.
             Call::Sync { .. } => {
                 self.end_pass();
-                self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+                self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
             // The list's initial pipeline is taken at `begin`.
@@ -882,7 +898,7 @@ impl ListBuilder {
     /// after it, as vkback's barrier at each list start (`need_barrier`).
     pub fn boundary(&mut self) {
         self.end_pass();
-        self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+        self.emit(barrier::transition(0, 0));
         self.stats.boundaries += 1;
     }
 
@@ -901,7 +917,7 @@ impl ListBuilder {
             }
         }
         if let Some(m) = m {
-            self.tape.barrier(&[m], &[]);
+            self.emit(m);
             self.stats.barriers += 1;
         }
     }
@@ -1232,9 +1248,9 @@ impl ListBuilder {
             data[i * bytes as usize..i * bytes as usize + 8].copy_from_slice(&first.to_le_bytes());
         }
         let (before, after) = barrier::label_release();
-        self.tape.barrier(&[before], &[]);
+        self.emit(before);
         self.tape.update_bytes(buf, off, &data);
-        self.tape.barrier(&[after], &[]);
+        self.emit(after);
         if kind == 2 {
             self.stamps.push((b.address + offset, 1, count, bytes));
         } else {
@@ -1252,11 +1268,11 @@ impl ListBuilder {
             return;
         };
         let (before, after) = barrier::label_release();
-        self.tape.barrier(&[before], &[]);
+        self.emit(before);
         let mut data = [0u8; 8];
         data[..bytes.len()].copy_from_slice(bytes);
         self.tape.op(Op::Update { buffer, offset, data, len: bytes.len() as u8 });
-        self.tape.barrier(&[after], &[]);
+        self.emit(after);
         self.stats.labels += 1;
     }
 
@@ -1381,9 +1397,55 @@ impl ListBuilder {
         let depth = self.gfx.depth.map(|t| attachment_of(Some(t)));
         let stencil = self.gfx.depth.is_some_and(|t| t.stencil);
         let layers = self.pass_layers();
+        self.order_attachments();
         self.tape.begin_pass_layered(vk::Rect2D { offset: vk::Offset2D::default(), extent: area }, layers, &colors[..self.gfx.color_count], depth, stencil);
         self.gfx.pass_open = true;
         self.stats.passes += 1;
+    }
+
+    /// A barrier into the tape. One whose source covers attachment output orders every attachment
+    /// write before it: the pass written images are forgotten.
+    fn emit(&mut self, m: MemBarrier) {
+        type S = vk::PipelineStageFlags2;
+        let s = m.src_stage;
+        if s.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS) || s.contains(S::COLOR_ATTACHMENT_OUTPUT | S::LATE_FRAGMENT_TESTS) && m.src_access.contains(vk::AccessFlags2::MEMORY_WRITE) {
+            self.attached_len = 0;
+            self.attached_full = false;
+        }
+        self.tape.barrier(&[m], &[]);
+    }
+
+    /// Before a pass: D3D12 orders draws to one target by itself, Vulkan only inside a render
+    /// pass instance. A pass over an image an earlier pass of the list wrote since the last barrier
+    /// over attachments waits for that pass's attachment writes (vkback `att_written`): blending,
+    /// depth tests and loads read what the earlier pass wrote.
+    fn order_attachments(&mut self) {
+        let mut images = [vk::Image::null(); 9];
+        for (k, t) in self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).enumerate() {
+            images[k] = t.image;
+        }
+        let images = images.iter().copied().filter(|i| *i != vk::Image::null());
+        let hit = self.attached_full || images.clone().any(|i| self.attached[..self.attached_len].contains(&i));
+        if hit {
+            type S = vk::PipelineStageFlags2;
+            type A = vk::AccessFlags2;
+            let stages = S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+            self.tape.barrier(&[MemBarrier { src_stage: stages, src_access: A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE, dst_stage: stages, dst_access: A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE }], &[]);
+            self.stats.attachment_orders += 1;
+            self.attached_len = 0;
+            self.attached_full = false;
+        }
+        for i in images {
+            if self.attached[..self.attached_len].contains(&i) {
+                continue;
+            }
+            if self.attached_len == ATTACHED {
+                self.attached_full = true;
+                break;
+            }
+            self.attached[self.attached_len] = i;
+            self.attached_len += 1;
+        }
     }
 
     /// Everything a draw needs in the tape: the pass, the pipeline, the push block, the dynamic
@@ -1525,7 +1587,7 @@ impl ListBuilder {
                 self.begin_pass();
             } else {
                 self.end_pass();
-                self.tape.barrier(&[before], &[]);
+                self.emit(before);
                 let att = attachment_of(Some(t));
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: t.extent };
                 if depth {
@@ -1558,7 +1620,7 @@ impl ListBuilder {
             }
             if !in_pass {
                 self.tape.op(Op::EndPass);
-                self.tape.barrier(&[after], &[]);
+                self.emit(after);
             }
             return;
         }
@@ -1566,7 +1628,7 @@ impl ListBuilder {
         let range = vk::ImageSubresourceRange { aspect_mask: aspect, ..t.range };
         // The clear writes after what came before and before what follows: a pass loading the
         // image after it read it unsynchronised (read after write, sync validation in xr17).
-        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::CLEAR, dst_access: A::TRANSFER_WRITE }], &[]);
+        self.emit(MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::CLEAR, dst_access: A::TRANSFER_WRITE });
         // SAFETY: plain union reads of the value this clear made for its own aspect.
         if depth {
             self.tape.op(Op::ClearDepth { image: t.image, value: unsafe { v.depth_stencil }, range });
@@ -1917,6 +1979,34 @@ mod tests {
         fn signature(&self, _: u64) -> Option<&Signature> {
             None
         }
+    }
+
+    /// Two passes of a list over one image are ordered (vkback `att_written`); a pass over
+    /// another image is not, and a full barrier between them orders them already.
+    #[test]
+    fn a_second_pass_over_a_written_image_waits_for_the_first() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        list.targets.push((0x600, frame::views::TargetRecord { tag: 0, described: false, resource: 43, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        let draw = Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 };
+        let on = |b: &mut ListBuilder, h: u64| b.call(&Call::Targets { count: 1, handles: vec![h], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        on(&mut b, 0x500);
+        b.call(&draw, &c, Some(&list));
+        on(&mut b, 0x600);
+        b.call(&draw, &c, Some(&list));
+        assert_eq!(b.stats.attachment_orders, 0, "another image");
+        on(&mut b, 0x500);
+        b.call(&draw, &c, Some(&list));
+        assert_eq!(b.stats.attachment_orders, 1, "the first image again");
+        b.call(&Call::Sync { a: 0, b: 0, c: 0, d: 0 }, &c, Some(&list));
+        on(&mut b, 0x600);
+        b.call(&draw, &c, Some(&list));
+        assert_eq!(b.stats.attachment_orders, 1, "a full barrier ordered it already");
     }
 
     #[test]

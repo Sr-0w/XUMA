@@ -1452,7 +1452,6 @@ impl Renderer {
             ("ops_unknown_pipeline", l.unknown_pipeline),
             ("ops_unknown_buffer", l.unknown_buffer),
             ("list_calls_pending", l.other_pending),
-            ("label_stamps_pending", l.label_stamps_pending),
             ("value_waits_unreadable", self.sched.census.unreadable),
             ("value_waits_given_up", self.sched.census.given_up),
             // C0: pages of sent work the title changed before the work was recorded (rule 32).
