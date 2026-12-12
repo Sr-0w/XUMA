@@ -29,6 +29,20 @@ fn runs_key(i: &TextureInfo) -> RunsKey {
     (i.dimensions, i.width, i.height, i.depth, i.layers, i.mips, i.format, i.swizzle.unwrap_or(u32::MAX), i.samples, i.subresources.first().map_or(0, |s| s.mip))
 }
 
+/// What [`Fills::fill`] did. A fill refused for want of memory now is told apart from one that can
+/// never be made, so that the caller tries it again (the old renderer's `Prepared::Busy`/`NotNow`:
+/// a texture whose fill was dropped stayed without contents until the title wrote it again;
+/// xr76: 145 fills dropped with the card full).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filled {
+    /// Recorded into the tape.
+    Done,
+    /// Not from title memory, whatever happens (no contents there, a shape with no runs, depth).
+    Never,
+    /// No staging memory now: nothing recorded; to be tried again at a later submission.
+    Later,
+}
+
 /// Fills done, and refused (rule 5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FillStats {
@@ -47,6 +61,10 @@ pub struct FillStats {
     pub staging_waits: u64,
     pub staging_wait_us: u64,
     pub staging_wait_failed: u64,
+    /// Fills put off for want of staging memory (tried again later), and the device's refusals of
+    /// a staging block that a wait for the GPU answered instead.
+    pub later: u64,
+    pub staging_refused_waits: u64,
     /// Bytes of the run tables (host memory).
     pub runs_bytes: u64,
 }
@@ -173,7 +191,7 @@ impl Fills {
     /// Records the fill of `img` from title memory into `tape`; `use_value`: the timeline value of
     /// the submission that carries the tape (its staging goes back after it). False when the
     /// texture has no contents in title memory or its shape gives no runs (counted).
-    pub fn fill(&mut self, g: &Gpu, tape: &mut Tape, img: &Image, use_value: u64) -> bool {
+    pub fn fill(&mut self, g: &Gpu, tape: &mut Tape, img: &Image, use_value: u64) -> Filled {
         let info = &img.info;
         let Source::TitleMemory { address, .. } = info.source else {
             self.stats.no_contents += 1;
@@ -182,22 +200,25 @@ impl Fills {
                 _ => "host copy only",
             };
             self.note(why, info);
-            return false;
+            return Filled::Never;
         };
         if img.depth {
             // Depth contents come from the GPU's own writes (the title clears or draws them).
             self.stats.depth_skipped += 1;
-            return false;
+            return Filled::Never;
         }
         if info.contents_bytes == 0 || matches!(info.tiling, Tiling::Unknown(_)) {
             self.stats.no_contents += 1;
             self.note(if info.contents_bytes == 0 { "no contents bytes" } else { "unknown tiling" }, info);
-            return false;
+            return Filled::Never;
         }
         let t0 = std::time::Instant::now();
         let runs = self.runs(g, info);
         self.stats.runs_us += t0.elapsed().as_micros() as u64;
-        let Some((runs, count)) = runs else { return false };
+        let Some((runs, count)) = runs else {
+            self.note("no detile runs for its shape", info);
+            return Filled::Never;
+        };
         if let Tiling::Xor(mode) = info.tiling {
             let e = self.xor_filled.entry((mode, info.desc.flags)).or_insert((0, String::new()));
             e.0 += 1;
@@ -209,8 +230,9 @@ impl Fills {
         let got = self.pool.alloc(g, info.contents_bytes, use_value, &mut self.stats);
         self.stats.staging_us += t1.elapsed().as_micros() as u64;
         let Some((staging, sbuf, saddr, soff)) = got else {
-            self.stats.no_contents += 1;
-            return false;
+            // Put off, not dropped: the caller tries it again at a later submission.
+            self.stats.later += 1;
+            return Filled::Later;
         };
         let src = g.mem.device_bias() + address;
         let mut push = [0u8; 28];
@@ -250,7 +272,7 @@ impl Fills {
         self.stats.fills += 1;
         self.stats.bytes += info.contents_bytes;
         self.staging.push(use_value, staging);
-        true
+        Filled::Done
     }
 
     /// Frees the staging buffers whose fills the GPU completed.
@@ -312,7 +334,21 @@ impl StagingPool {
                     return Some((Staged::Ring, b.buf, b.addr + offset, offset));
                 }
                 Take::New => {
-                    let buf = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
+                    let buf = match g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device) {
+                        Ok(b) => b,
+                        // The card has no room for a block: the oldest submitted reader of a block
+                        // is waited for, as at the bound; with none, the fill is put off.
+                        Err(_) => {
+                            let value = self.ring.refused(use_value)?;
+                            stats.staging_refused_waits += 1;
+                            if !self.wait(g, value, stats) {
+                                stats.staging_wait_failed += 1;
+                                return None;
+                            }
+                            self.completed(g, value);
+                            continue;
+                        }
+                    };
                     let (b, addr) = (buf.buf, buf.addr);
                     let k = self.ring.added(take, use_value);
                     if self.blocks.len() <= k {
@@ -325,16 +361,7 @@ impl StagingPool {
                 // The ring is at its bound: the GPU finishes the oldest submission that reads a
                 // block (it is submitted: the wait ends), rather than more card memory taken.
                 Take::Wait(value) => {
-                    let t0 = std::time::Instant::now();
-                    let waited = self.timeline != vk::Semaphore::null() && {
-                        let (sems, vals) = ([self.timeline], [value]);
-                        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
-                        // SAFETY: a wait on a live timeline for a value already submitted.
-                        unsafe { g.dev.wait_semaphores(&info, 5_000_000_000) }.is_ok()
-                    };
-                    stats.staging_waits += 1;
-                    stats.staging_wait_us += t0.elapsed().as_micros() as u64;
-                    if !waited {
+                    if !self.wait(g, value, stats) {
                         // (No timeline, a lost device or a GPU 5 s behind: said by the count; a
                         // block is made so that the fill is not dropped.)
                         stats.staging_wait_failed += 1;
@@ -352,6 +379,20 @@ impl StagingPool {
                 }
             }
         }
+    }
+
+    /// Waits (at most 5 s) for the GPU to complete the submission of timeline value `value`.
+    fn wait(&self, g: &Gpu, value: u64, stats: &mut FillStats) -> bool {
+        let t0 = std::time::Instant::now();
+        let waited = self.timeline != vk::Semaphore::null() && {
+            let (sems, vals) = ([self.timeline], [value]);
+            let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+            // SAFETY: a wait on a live timeline for a value already submitted.
+            unsafe { g.dev.wait_semaphores(&info, 5_000_000_000) }.is_ok()
+        };
+        stats.staging_waits += 1;
+        stats.staging_wait_us += t0.elapsed().as_micros() as u64;
+        waited
     }
 
     /// The GPU completed the submissions up to `done`: idle blocks go back to the device.

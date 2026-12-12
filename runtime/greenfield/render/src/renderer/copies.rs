@@ -169,12 +169,17 @@ impl Renderer {
             );
         }
         for (id, ..) in fresh {
+            let mut later = false;
             if let Some(i) = self.images.get(id) {
                 let t_fill = std::time::Instant::now();
-                self.fills.fill(&self.g, setup, i, value);
+                later = self.fills.fill(&self.g, setup, i, value) == crate::fill::Filled::Later;
                 self.counts.fill_us += t_fill.elapsed().as_micros() as u64;
             }
             self.refill.retain(|&r| r != id);
+            // Put off for want of staging memory: tried again at the next submission.
+            if later {
+                self.refill.push(id);
+            }
             self.print_fill(id);
             if xuma_debug::on(xuma_debug::Cat::Fill) {
                 xuma_debug::record(xuma_debug::Cat::Fill, "fill", id, value, 0);
