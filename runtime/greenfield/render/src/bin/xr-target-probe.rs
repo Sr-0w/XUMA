@@ -9,8 +9,14 @@
 //!   onto scattered blocks of a pool (the M20 design: card pages keyed by the title's physical
 //!   pages, shared by every image over them);
 //! * `sparse mutable`, `sparse listed`: the same with the colour target's mutable forms.
-//! * `aliased listed`: plain, sharing one allocation with an image of another format written
-//!   before each round, the target taken from UNDEFINED (the M20 card pool without sparse binds).
+//! * `fresh listed`: listed mutable, taken from UNDEFINED at every round (as after a discard);
+//! * `shared @N`: listed mutable in a non-dedicated allocation, at offset N (MiB), alone;
+//! * `aliased @N <init>`: the same, sharing the allocation with an R32_UINT image (from offset 0)
+//!   written before each round; the target taken from UNDEFINED and initialised by `<init>`: a
+//!   clear by the load operation (`load-clear`), a clear command (`clear-cmd`), or nothing (the
+//!   first pass's load operation DONT_CARE, every texel written by the opaque phase: `dont-care`).
+//!   The M20 card pool without sparse binds; the shared memory is sized and typed from both
+//!   images' requirements (their ends, the intersection of their memory types).
 //!
 //! Phases, each `ROUNDS` times, the median printed:
 //! * colour: a clear by the attachment's load operation; `DRAWS` opaque full-screen draws; `DRAWS`
@@ -38,41 +44,70 @@ fn words(b: &[u8]) -> Vec<u32> {
     b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
+/// How an aliased target taken from UNDEFINED is initialised in the first (timed "clear") phase.
+#[derive(Clone, Copy, PartialEq)]
+enum Init {
+    LoadClear,
+    ClearCmd,
+    DontCare,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Form {
     Plain,
     PlainMutable,
     PlainListed,
+    /// Listed mutable, from UNDEFINED at every round.
+    Fresh,
     Sparse,
     SparseMutable,
     SparseListed,
-    /// Plain, at an offset of a memory another image of another format also binds (the M20 card
-    /// pool: targets over the same title pages share memory, content undefined across them); the
-    /// other image is written before each round and the target starts from UNDEFINED, as after
-    /// the title's discard.
-    Aliased,
+    /// Listed mutable in a non-dedicated allocation at byte offset `at`; with `other`, sharing it
+    /// with an image of another format written before each round, taken from UNDEFINED and
+    /// initialised by `init` (the M20 card pool).
+    Shared { at: u64, other: bool, init: Init },
 }
 
 impl Form {
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            Form::Plain => "plain",
-            Form::PlainMutable => "plain mutable",
-            Form::PlainListed => "listed mutable",
-            Form::Sparse => "sparse",
-            Form::SparseMutable => "sparse mutable",
-            Form::SparseListed => "sparse listed",
-            Form::Aliased => "aliased listed",
+            Form::Plain => "plain".into(),
+            Form::PlainMutable => "plain mutable".into(),
+            Form::PlainListed => "listed mutable".into(),
+            Form::Fresh => "fresh listed".into(),
+            Form::Sparse => "sparse".into(),
+            Form::SparseMutable => "sparse mutable".into(),
+            Form::SparseListed => "sparse listed".into(),
+            Form::Shared { at, other: false, .. } => format!("shared @{}", at >> 20),
+            Form::Shared { at, other: true, init } => format!(
+                "aliased @{} {}",
+                at >> 20,
+                match init {
+                    Init::LoadClear => "load-clear",
+                    Init::ClearCmd => "clear-cmd",
+                    Init::DontCare => "dont-care",
+                }
+            ),
         }
     }
     fn sparse(self) -> bool {
         matches!(self, Form::Sparse | Form::SparseMutable | Form::SparseListed)
     }
     fn mutable(self) -> bool {
-        matches!(self, Form::PlainMutable | Form::SparseMutable | Form::PlainListed | Form::SparseListed | Form::Aliased)
+        !matches!(self, Form::Plain | Form::Sparse)
     }
     fn listed(self) -> bool {
-        matches!(self, Form::PlainListed | Form::SparseListed | Form::Aliased)
+        matches!(self, Form::PlainListed | Form::SparseListed | Form::Fresh | Form::Shared { .. })
+    }
+    /// Taken from UNDEFINED at every round.
+    fn fresh(self) -> bool {
+        matches!(self, Form::Fresh | Form::Shared { other: true, .. })
+    }
+    fn init(self) -> Init {
+        match self {
+            Form::Shared { other: true, init, .. } => init,
+            _ => Init::LoadClear,
+        }
     }
 }
 
@@ -85,6 +120,9 @@ struct Target {
     stencil: bool,
     /// Aliased: the other image over the same memory (cleared before each round).
     other: Option<vk::Image>,
+    /// Taken from UNDEFINED at every round, and how it is initialised then.
+    fresh: bool,
+    init: Init,
 }
 
 /// The same-size views a typeless colour target of `format` takes (a UNORM/SRGB pair, the typed
@@ -159,16 +197,29 @@ fn main() {
                 d.queue_bind_sparse(queue, &[info], fence).expect("bind sparse");
                 d.wait_for_fences(&[fence], true, u64::MAX).expect("bind");
                 d.destroy_fence(fence, None);
-            } else if form == Form::Aliased {
-                // One allocation; the target 1 MiB in, the other image (R32_UINT, the same extent)
-                // from its start: they overlap over most of their bytes.
-                let at = (1u64 << 20).next_multiple_of(req.alignment);
-                memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(at + req.size).memory_type_index(ty), None).expect("memory");
+            } else if let Form::Shared { at, other: with, .. } = form {
+                // One non-dedicated allocation; the target `at` in; with `with`, the other image
+                // (R32_UINT, the same extent) from its start: they overlap over most of their
+                // bytes. Sized and typed from both images' requirements (M20 checks the same).
+                let o = with.then(|| {
+                    let oci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R32_UINT).extent(vk::Extent3D { width: W, height: H, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::STORAGE);
+                    let o = d.create_image(&oci, None).expect("other image");
+                    (o, d.get_image_memory_requirements(o))
+                });
+                assert_eq!(at % req.alignment, 0, "the target's offset is aligned");
+                let (bits, end) = o.map_or((req.memory_type_bits, at + req.size), |(_, r)| (req.memory_type_bits & r.memory_type_bits, (at + req.size).max(r.size)));
+                if bits == 0 {
+                    println!("{format:?} {}: no memory type both images take", form.name());
+                    o.map(|x| d.destroy_image(x.0, None));
+                    d.destroy_image(image, None);
+                    return None;
+                }
+                memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(end).memory_type_index(local(bits)), None).expect("memory");
                 d.bind_image_memory(image, memory, at).expect("bind");
-                let oci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R32_UINT).extent(vk::Extent3D { width: W, height: H, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::STORAGE);
-                let o = d.create_image(&oci, None).expect("other image");
-                d.bind_image_memory(o, memory, 0).expect("bind other");
-                other = Some(o);
+                if let Some((o, _)) = o {
+                    d.bind_image_memory(o, memory, 0).expect("bind other");
+                    other = Some(o);
+                }
             } else {
                 let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
                 memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut dedicated), None).expect("memory");
@@ -178,7 +229,7 @@ fn main() {
             // (The view: the depth aspect; the barriers take every aspect of the format.)
             let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
             let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None).expect("view");
-            Some(Target { image, view, memory, size: req.size, align: req.alignment, stencil: format == vk::Format::D32_SFLOAT_S8_UINT, other })
+            Some(Target { image, view, memory, size: req.size, align: req.alignment, stencil: format == vk::Format::D32_SFLOAT_S8_UINT, other, fresh: form.fresh(), init: form.init() })
         };
 
         let push_range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, offset: 0, size: 32 }];
@@ -234,7 +285,7 @@ fn main() {
             d.cmd_reset_query_pool(c, qp, 0, 8);
             // Aliased: the other image writes the shared bytes, then the target is taken from
             // UNDEFINED (the title's discard).
-            let first = first || t.other.is_some();
+            let first = first || t.fresh;
             if let Some(o) = t.other {
                 let all = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
                 let b = [vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::CLEAR).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).image(o).subresource_range(all)];
@@ -251,7 +302,18 @@ fn main() {
             };
             let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
             let barrier = |old| [vk::ImageMemoryBarrier2::default().src_stage_mask(stage).src_access_mask(access).dst_stage_mask(stage).dst_access_mask(access).old_layout(old).new_layout(layout_att).image(t.image).subresource_range(range)];
-            d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&barrier(if first { vk::ImageLayout::UNDEFINED } else { layout_att })));
+            let init = if depth { Init::LoadClear } else { t.init };
+            d.cmd_write_timestamp2(c, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 0);
+            if init == Init::ClearCmd && first {
+                // UNDEFINED -> a clear command -> the attachment layout.
+                let to = [vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::CLEAR).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE).old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).image(t.image).subresource_range(range)];
+                d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&to));
+                d.cmd_clear_color_image(c, t.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }, &[range]);
+                let back = [vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::CLEAR).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(stage).dst_access_mask(access).old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(layout_att).image(t.image).subresource_range(range)];
+                d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&back));
+            } else {
+                d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&barrier(if first { vk::ImageLayout::UNDEFINED } else { layout_att })));
+            }
             let attach = |load| {
                 let clear = if depth { vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } } } else { vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } } };
                 vk::RenderingAttachmentInfo::default().image_view(t.view).image_layout(layout_att).load_op(load).store_op(vk::AttachmentStoreOp::STORE).clear_value(clear)
@@ -266,8 +328,11 @@ fn main() {
                 }
             };
             let between = || d.cmd_pipeline_barrier2(c, &vk::DependencyInfo::default().image_memory_barriers(&barrier(layout_att)));
-            d.cmd_write_timestamp2(c, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 0);
-            begin(vk::AttachmentLoadOp::CLEAR);
+            begin(match init {
+                Init::LoadClear => vk::AttachmentLoadOp::CLEAR,
+                Init::ClearCmd => vk::AttachmentLoadOp::LOAD,
+                Init::DontCare => vk::AttachmentLoadOp::DONT_CARE,
+            });
             d.cmd_end_rendering(c);
             d.cmd_write_timestamp2(c, vk::PipelineStageFlags2::ALL_COMMANDS, qp, 1);
             between();
@@ -295,15 +360,32 @@ fn main() {
         };
 
         let colour = [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32];
-        let forms = [Form::Plain, Form::PlainMutable, Form::PlainListed, Form::Sparse, Form::SparseMutable, Form::SparseListed, Form::Aliased];
+        const M: u64 = 1 << 20;
+        let aliased = |at, init| Form::Shared { at, other: true, init };
+        let alone = |at| Form::Shared { at, other: false, init: Init::LoadClear };
+        let colour_forms = [
+            Form::Plain,
+            Form::PlainMutable,
+            Form::PlainListed,
+            Form::Fresh,
+            Form::Sparse,
+            Form::SparseMutable,
+            Form::SparseListed,
+            alone(0),
+            alone(M),
+            alone(2 * M),
+            aliased(0, Init::LoadClear),
+            aliased(M, Init::LoadClear),
+            aliased(2 * M, Init::LoadClear),
+            aliased(2 * M, Init::ClearCmd),
+            aliased(2 * M, Init::DontCare),
+        ];
+        let depth_forms = [Form::Plain, Form::Sparse, alone(0), alone(M), aliased(M, Init::LoadClear), aliased(2 * M, Init::LoadClear)];
         println!("{W}x{H}, {DRAWS} full-screen draws a phase, median of {ROUNDS} rounds; GPU ms");
         for (format, depth) in colour.iter().map(|&f| (f, false)).chain([(vk::Format::D32_SFLOAT, true), (vk::Format::D32_SFLOAT_S8_UINT, true), (vk::Format::D16_UNORM, true)]) {
             let pipes = if depth { [pipeline(None, Some(format)), pipeline(None, Some(format))] } else { [pipeline(Some((format, false)), None), pipeline(Some((format, true)), None)] };
             let (p1, p2) = if depth { ("pass", "reject") } else { ("opaque", "blend") };
-            for form in forms {
-                if depth && form.mutable() && form != Form::Aliased {
-                    continue;
-                }
+            for &form in if depth { &depth_forms[..] } else { &colour_forms[..] } {
                 let Some(t) = make(format, depth, form) else { continue };
                 let mut runs: Vec<[f64; 3]> = (0..ROUNDS).map(|r| round(&t, depth, &pipes, r == 0)).collect();
                 let med = |k: usize, runs: &mut Vec<[f64; 3]>| {
@@ -312,7 +394,7 @@ fn main() {
                 };
                 let (clear, a, b) = (med(0, &mut runs), med(1, &mut runs), med(2, &mut runs));
                 let texels = u64::from(W) * u64::from(H) * bytes_per_texel(format);
-                println!("{format:?} {:>15}: size {:>9} (texels {texels}, +{:.1}%) align {:>6} | clear {clear:7.3} | {p1} {a:7.3} | {p2} {b:7.3}", form.name(), t.size, (t.size as f64 / texels as f64 - 1.0) * 100.0, t.align);
+                println!("{format:?} {:>24}: size {:>9} (texels {texels}, +{:.1}%) align {:>6} | clear {clear:7.3} | {p1} {a:7.3} | {p2} {b:7.3}", form.name(), t.size, (t.size as f64 / texels as f64 - 1.0) * 100.0, t.align);
                 d.destroy_image_view(t.view, None);
                 d.destroy_image(t.image, None);
                 if let Some(o) = t.other {
