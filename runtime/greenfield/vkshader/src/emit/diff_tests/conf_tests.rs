@@ -810,9 +810,6 @@ impl Runner {
 /// fail the run; one that passes does (the entry is stale). Each is listed in
 /// docs/xuma/shader-conformance.md.
 pub(super) const KNOWN: &[(&str, &str, &str)] = &[
-    // The console compiler's product prefix (a parallel-prefix network with lane permutes and
-    // lane writes) is not followed by the whole-wave simulation: refused, not mistranslated.
-    ("wave/prefix products", "both", "the product prefix's network is not simulated"),
     // Ray queries compiled from the console's current traversal source by its current compiler:
     // the lifter lifts the instance mask tested straight into EXEC and a literal TMin (translator
     // 17); these still find their loop and lift none (it is shaped on the forms the title's programs

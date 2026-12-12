@@ -565,15 +565,23 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         let mut writes = exec;
         let fetched: Option<Vec<Sym>> = match (v.dpp, &src0) {
             (Some(d), Some(s)) => {
-                if exec != all {
-                    vec.insert(dst, vec![Sym::Unknown; wave as usize]);
-                    continue;
-                }
+                // A source lane outside EXEC: read as it is with fetch-inactive (`fi`); else as a
+                // source outside the row (DPP16: 0 with `bound_ctrl`, no write without; DPP8: 0).
+                let (fi, bound) = match d {
+                    Dpp::Row { fi, bound_ctrl, .. } => (fi, Some(bound_ctrl)),
+                    Dpp::Lanes { fi, .. } => (fi, None),
+                };
                 let mut f = Vec::with_capacity(wave as usize);
                 let mut ok = true;
                 for l in 0..wave {
                     match dpp_lane(d, l) {
                         Some((src, zero, on)) if src < wave => {
+                            let inactive = !zero && exec >> src & 1 == 0 && !fi;
+                            let (zero, on) = match (inactive, bound) {
+                                (false, _) => (zero, on),
+                                (true, Some(false)) => (zero, false),
+                                (true, _) => (true, on),
+                            };
                             f.push(if zero { Sym::K(0) } else { s[src as usize] });
                             if !on {
                                 writes &= !(1u64 << l);
@@ -588,6 +596,26 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             _ => None,
         };
         let src = |k: usize| v.src.get(k).map(|o| lanes(o, &vec, &uni));
+        // A selector or lane number the section knows: a constant, or an SGPR it set to one.
+        let known = |k: usize| match v.src.get(k) {
+            Some(&Operand::Const(c)) => crate::resource::inline(c),
+            Some(&Operand::Literal(x)) => Some(x),
+            Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)).and_then(|x| match uni.get(&x) {
+                Some(&Sym::K(k)) => Some(k),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if name == "v_writelane_b32" {
+            // One lane written, whatever EXEC is.
+            match known(1) {
+                Some(l) if l < wave => writes = 1u64 << l,
+                _ => {
+                    vec.insert(dst, vec![Sym::Unknown; wave as usize]);
+                    continue;
+                }
+            }
+        }
         let result: Vec<Sym> = match (name, fetched) {
             _ if modifiers => vec![Sym::Unknown; wave as usize],
             ("v_mov_b32", Some(a)) => a,
@@ -621,22 +649,20 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                     })
                     .collect()
             }
-            ("v_permlanex16_b32", Some(a)) => {
-                // Lanes of each row read the other row of their half; lane
-                // i's pick is nibble i of {src2, src1}.
-                let sel = |k: usize| match v.src.get(k) {
-                    Some(&Operand::Const(c)) => crate::resource::inline(c),
-                    Some(&Operand::Literal(x)) => Some(x),
-                    _ => None,
-                };
-                match (sel(1), sel(2)) {
+            // The written lane takes the value (src0); the others keep theirs (`writes`).
+            ("v_writelane_b32", Some(a)) => a,
+            ("v_permlanex16_b32" | "v_permlane16_b32", Some(a)) => {
+                // Lanes pick by nibble i of {src2, src1} (i the lane in its row of 16): from
+                // the other row of their half (`x16`) or from their own row.
+                let cross = name == "v_permlanex16_b32";
+                match (known(1), known(2)) {
                     (Some(s1), Some(s2)) => {
                         let s = u64::from(s1) | u64::from(s2) << 32;
                         (0..wave)
                             .map(|l| {
-                                let other = (l & !31) | ((l & 16) ^ 16);
+                                let row = if cross { (l & !31) | ((l & 16) ^ 16) } else { l & !15 };
                                 let pick = (s >> (4 * (l & 15)) & 15) as u32;
-                                a[(other | pick) as usize]
+                                a[(row | pick) as usize]
                             })
                             .collect()
                     }
