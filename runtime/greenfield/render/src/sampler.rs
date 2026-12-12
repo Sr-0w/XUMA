@@ -91,6 +91,16 @@ impl SamplerDesc {
     }
 }
 
+/// The slots of a shader-visible sampler heap of `count` descriptors the renderer serves. The
+/// API caps such a heap at 2,048 samplers, the size of the renderer's sampler heap
+/// (`heap::SAMPLERS`); a larger one breaks that contract: rule 32, its first 2,048 served.
+pub fn heap_slots(count: u32) -> usize {
+    if count > crate::heap::SAMPLERS {
+        umem::loud::fail("xuma-render: a shader-visible sampler heap past 2048 samplers (the rest not served)", || format!("{count} samplers"));
+    }
+    count.min(crate::heap::SAMPLERS) as usize
+}
+
 /// What the device takes (limits the description is clamped to).
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerLimits {
@@ -365,5 +375,12 @@ mod tests {
         assert!(custom_border_room() && custom_border_room() && !custom_border_room());
         let s = SamplerState { custom_border: Some([0.5; 4]), border: vk::BorderColor::FLOAT_CUSTOM_EXT, ..state(&desc(0), &LIM) };
         assert_eq!(without_custom(&s).border, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn a_sampler_heap_is_served_up_to_the_apis_limit() {
+        assert_eq!(heap_slots(16), 16);
+        assert_eq!(heap_slots(2048), 2048);
+        assert_eq!(heap_slots(4096), 2048);
     }
 }

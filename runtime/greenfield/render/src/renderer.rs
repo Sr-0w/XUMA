@@ -501,7 +501,7 @@ impl Renderer {
                     // A shader-visible sampler heap (flag 1): the shaders index its slots.
                     if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
                         self.review.sampler_heap_made(made);
-                        self.sampler_heap = Some((start, (frame::rd::u32_at(d, 4) as usize).min(crate::heap::SAMPLERS as usize)));
+                        self.sampler_heap = Some((start, crate::sampler::heap_slots(frame::rd::u32_at(d, 4))));
                         self.sampler_words.iter_mut().for_each(|w| *w = [0; 3]);
                     }
                 }
