@@ -144,6 +144,10 @@ pub struct ImageStats {
     /// run of pool pages (or not 64 KiB aligned), the image needs more than the run, or the run's
     /// offset or memory type does not take it.
     pub pool_not_run: u64,
+    /// Why, for the census (xr85: 766 not run, none pooled): [title range not 64 KiB aligned,
+    /// a page of a umem chunk (a title allocation's own memory, VRAM or host), a page of a section
+    /// of its own, a page the ledger does not know, pool pages in 2 to 8 runs, in more than 8].
+    pub pool_not_run_why: [u64; 6],
     pub pool_too_big: u64,
     pub pool_misfit: u64,
     /// Depth targets of 32-bit depth kept in memory of their own (pooled, they lose about 15%:
@@ -475,6 +479,29 @@ impl IdleCopies {
     }
 }
 
+/// Why the pages of an aligned target are not one increasing run of pool pages: the index in
+/// [`ImageStats::pool_not_run_why`] (1 chunk, 2 section, 3 unknown, 4 pool in 2-8 runs, 5 pool in
+/// more runs). The first page that is not a pool page decides; all pool pages: their runs.
+fn not_run_why(backings: &[Option<umem::ledger::Backing>]) -> usize {
+    use umem::ledger::Backing;
+    let mut runs = 0usize;
+    let mut next = None;
+    for b in backings {
+        match b {
+            Some(Backing::Pool(o)) => {
+                if next != Some(*o) {
+                    runs += 1;
+                }
+                next = Some(o + crate::cardpool::PAGE);
+            }
+            Some(Backing::Chunk(..)) => return 1,
+            Some(Backing::Section(..)) => return 2,
+            None => return 3,
+        }
+    }
+    if runs <= 8 { 4 } else { 5 }
+}
+
 fn census(stats: &mut ImageStats, img: &Image, add: bool) {
     let class = match (&img.mem, img.depth, img.target) {
         (Mem::Block(..) | Mem::None, _, _) => &mut stats.shared,
@@ -649,6 +676,14 @@ impl Images {
         }
         let Some((start, bytes)) = run() else {
             self.stats.pool_not_run += 1;
+            let why = if address % PAGE != 0 {
+                0
+            } else {
+                let backings: Vec<Option<umem::ledger::Backing>> =
+                    umem::derived::backings_at_position(&[(address, title.max(1))]).into_iter().map(|(_, b)| b).collect();
+                not_run_why(&backings)
+            };
+            self.stats.pool_not_run_why[why] += 1;
             return None;
         };
         if req.size > bytes {
@@ -1903,6 +1938,21 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// The census of targets not pooled (M20, xr85): the first page that is not a pool page says
+    /// why; all pool pages: in how many runs.
+    #[test]
+    fn a_target_not_pooled_is_counted_by_why() {
+        use umem::ledger::Backing;
+        const P: u64 = crate::cardpool::PAGE;
+        let pool = |o: u64| Some(Backing::Pool(o * P));
+        assert_eq!(super::not_run_why(&[pool(4), pool(5), Some(Backing::Chunk(1, 0))]), 1);
+        assert_eq!(super::not_run_why(&[Some(Backing::Section(3, 0))]), 2);
+        assert_eq!(super::not_run_why(&[pool(1), None]), 3);
+        assert_eq!(super::not_run_why(&[pool(1), pool(2), pool(9), pool(10), pool(4)]), 4, "three runs");
+        let scattered: Vec<_> = (0..9).map(|k| pool(3 * k)).collect();
+        assert_eq!(super::not_run_why(&scattered), 5, "nine runs");
+    }
+
     /// A mutable image lists the formats the API lets the title view it in, no other: the cast
     /// family (typed members of its typeless family, sRGB with its linear storage form).
     #[test]
