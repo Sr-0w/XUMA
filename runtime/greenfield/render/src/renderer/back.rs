@@ -17,9 +17,10 @@
 //!   derived registry at the renderer's position: the copies made from those bytes are filled
 //!   again before later work (C8.7), by the registry's own rule.
 //!
-//! Not done here: a CPU read of such memory (no fact tells it: reads are not guarded) and the
-//! synchronisation before a CPU store (`SYNC`, answered "nothing written back" and counted,
-//! review.rs): both need the written copies in the registry by page, listed in the review doc.
+//! CPU accesses: a store or a write of ours is synchronised before it lands (`SYNC`, C8.8-C8.9,
+//! `sync_cpu_access`); a read is too, through the PE side's read guards (M18): while a copy is
+//! ahead, every view of its pages has no CPU access, and the first read asks for the write-back
+//! (`back_read_guard` arms them at each GPU write).
 
 use std::collections::HashSet;
 
@@ -55,6 +56,9 @@ pub(super) struct Back {
     /// the texture's start, `sync_cpu_access`). A texture written back for any other reason is
     /// written back whole (its entry goes).
     partial: std::collections::HashMap<u64, Vec<(u64, u64)>>,
+    /// Copies whose pages are armed for reads since the last release (`back_read_guard`).
+    read_armed: HashSet<u64>,
+    releases_seen: u64,
     writes: std::collections::HashMap<u64, Vec<u64>>,
     pub(super) stats: BackStats,
     scratch: Vec<u64>,
@@ -80,6 +84,8 @@ pub(super) struct BackStats {
     pub syncs_written_back: u64,
     pub syncs_copies: u64,
     pub syncs_unknown_token: u64,
+    /// `SYNC` requests of a CPU read on a page armed for reads (M18).
+    pub syncs_reads: u64,
 }
 
 /// The textures a list call may write, by what the call itself says (appended to `out`).
@@ -262,6 +268,9 @@ impl Renderer {
         }
         if r.what == what::WRITE {
             self.back.writes.entry(r.token).or_default().extend(&ids);
+        } else if r.what == what::READ {
+            // A read opens nothing: the copies are written back, the CPU reads them (M18).
+            self.back.stats.syncs_reads += 1;
         } else {
             self.back.open.extend(&ids);
         }
@@ -322,6 +331,24 @@ impl Renderer {
         if self.cpu_open(id) {
             self.back.ahead.insert(id);
             self.back.partial.remove(&id);
+        }
+    }
+
+    /// GPU-written copy `id` is ahead of its title memory from this submission on: every view of
+    /// its pages gets no CPU access until a read or a write is synchronised (M18; the PE side's
+    /// read guards). Armed once per copy until a read or a remap gave pages back
+    /// (`umem::pagesync::releases`); nothing per draw.
+    pub(super) fn back_read_guard(&mut self, id: u64) {
+        let r = umem::pagesync::releases();
+        if r != self.back.releases_seen {
+            self.back.read_armed.clear();
+            self.back.releases_seen = r;
+        }
+        if !self.back.read_armed.insert(id) {
+            return;
+        }
+        if let Some(&owner) = self.back.marks.get(&id) {
+            umem::pagesync::read_guard(owner);
         }
     }
 

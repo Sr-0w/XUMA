@@ -308,6 +308,7 @@ impl Renderer {
             if self.images.get(id).is_some_and(|i| i.info.desc.flags & 7 != 0) {
                 self.back.gpu_ahead.insert(id);
                 self.back_ahead(id, range);
+                self.back_read_guard(id);
             }
         }
     }

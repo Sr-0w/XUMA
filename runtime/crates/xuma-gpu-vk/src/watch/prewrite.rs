@@ -48,6 +48,12 @@ pub(super) enum Dest<'a> {
 /// publication); otherwise a store through the guards (until the guards' note). What was done
 /// (`c8trace::SYNC_*`), and the token of a write the renderer was asked to keep open.
 pub(super) fn synchronise(dest: &Dest<'_>, write: bool) -> (u64, Option<u64>) {
+    synchronise_as(dest, if write { crate::vklive::SyncKind::Write } else { crate::vklive::SyncKind::Store })
+}
+
+/// [`synchronise`] for a kind of access: a store, a write of ours, or a read (readguard.rs).
+pub(super) fn synchronise_as(dest: &Dest<'_>, kind: crate::vklive::SyncKind) -> (u64, Option<u64>) {
+    let write = kind == crate::vklive::SyncKind::Write;
     let owed = match *dest {
         Dest::At(at, len) => umem::pagesync::owed(at as u64, len.min(usize::MAX - at) as u64),
         Dest::Pages(numbers, offset, len) => umem::pagesync::owed_pages(numbers, offset as u64, len as u64),
@@ -56,10 +62,10 @@ pub(super) fn synchronise(dest: &Dest<'_>, write: bool) -> (u64, Option<u64>) {
         return (c8trace::SYNC_NONE, None);
     }
     #[cfg(feature = "vklive")]
-    if let Some(token) = crate::vklive::sync_access(&owed, write) {
+    if let Some(token) = crate::vklive::sync_access(&owed, kind) {
         return (c8trace::SYNC_MADE, write.then_some(token));
     }
-    let _ = write;
+    let _ = (write, kind);
     (c8trace::SYNC_REFUSED, None)
 }
 
@@ -68,6 +74,12 @@ pub(super) fn synchronise(dest: &Dest<'_>, write: bool) -> (u64, Option<u64>) {
 /// page the address shows, whole (the store's bytes are not known).
 pub(crate) fn store(at: usize) -> u64 {
     synchronise(&Dest::At(at / BLOCK * BLOCK, BLOCK), false).0
+}
+
+/// Step 1 for a read of the title's that faulted at `at` in a block armed for reads
+/// (readguard.rs): the copies over the page that are ahead are written back; nothing is opened.
+pub(crate) fn read(at: usize) -> u64 {
+    synchronise_as(&Dest::At(at / BLOCK * BLOCK, BLOCK), crate::vklive::SyncKind::Read).0
 }
 
 /// How our own writer puts its bytes in.
