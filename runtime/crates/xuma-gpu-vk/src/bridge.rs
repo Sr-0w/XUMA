@@ -75,6 +75,11 @@ pub fn close() {
     if CLOSED.swap(true, SeqCst) {
         return;
     }
+    // Every wait a call can be in inside the bridge ends now (events refused, CPU-sync and remap
+    // waiters released, fence waiters woken): the calls under way come back within their own
+    // step, not after the renderer caught up (xr81: one still inside after 2 s, exit 139).
+    #[cfg(windows)]
+    vkback_bridge::ending();
     let started = std::time::Instant::now();
     while INSIDE.load(SeqCst) != 0 && started.elapsed() < DRAIN {
         std::thread::sleep(std::time::Duration::from_millis(1));

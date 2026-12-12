@@ -117,8 +117,15 @@ pub fn wait(token: u64) -> bool {
         return true;
     }
     let Some((dev, timeline)) = TIMELINE.get() else { return false };
-    // SAFETY: the renderer's device and timeline semaphore, alive for the process.
-    unsafe { dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(std::slice::from_ref(timeline)).values(&[serial]), u64::MAX) }.is_ok()
+    // In bounded steps: a stop (the renderer's, or the process ending) ends the wait too.
+    loop {
+        // SAFETY: the renderer's device and timeline semaphore, alive for the process.
+        match unsafe { dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(std::slice::from_ref(timeline)).values(&[serial]), 100_000_000) } {
+            Ok(()) => return true,
+            Err(vk::Result::TIMEOUT) if !STATE.lock().unwrap_or_else(|e| e.into_inner()).stopped => continue,
+            Err(_) => return false,
+        }
+    }
 }
 
 #[cfg(test)]

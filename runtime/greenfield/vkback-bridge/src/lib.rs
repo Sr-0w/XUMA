@@ -271,7 +271,13 @@ fn gpu_run(m: &Memory, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> std::
         let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
         // The renderer and its submission thread use the same queue; after umem's queued binds.
         let r = xuma_liveproto::queue::submit_on(d, g.queue, Some(m), &[cb], None, fence);
-        let r = r.and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
+        // (Bounded steps: at the process's end, `ending`, nobody waits for the GPU any more.)
+        let r = r.and_then(|_| loop {
+            match d.wait_for_fences(&[fence], true, 100_000_000) {
+                Err(vk::Result::TIMEOUT) if !STOPPED.load(Relaxed) => continue,
+                other => break other,
+            }
+        });
         d.destroy_fence(fence, None);
         d.free_command_buffers(g.pool, &[cb]);
         r?;
@@ -942,6 +948,17 @@ struct Fences {
     /// Timestamps to write once the timeline reaches their serial (vkback `stamps`).
     stamps: std::collections::VecDeque<(u64, (u64, u8, u32, u64))>,
     done: u64,
+}
+
+/// The process is ending (xuma-gpu-vk `bridge::close`, before it waits for the calls under way):
+/// every wait a call can be in inside the bridge ends now. Events are refused from here on
+/// (`STOPPED`), the title's CPU-sync and remap waits are released (their stops), and the fence
+/// waiters are woken. The renderer's own thread is not a call: it goes on, and nobody waits for it.
+pub fn ending() {
+    STOPPED.store(true, Relaxed);
+    xuma_liveproto::cpusync::stop();
+    xuma_liveproto::maporder::stop();
+    fence_state().1.notify_all();
 }
 
 fn fence_state() -> &'static (Mutex<Fences>, std::sync::Condvar) {
