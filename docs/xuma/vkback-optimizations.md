@@ -34,6 +34,15 @@ Expected after this step (to confirm in the next run's budget line): staging at 
 large fills' own buffers while they are in flight, run tables 0 on the card: about 3.5 GB of card
 memory back, the total under the budget before any eviction.
 
+### xr58 (main 3a1ba68, with the staging bound and the wait at the limit), and what followed
+
+| Seen | Cause | Change |
+|---|---|---|
+| 13 staging blocks (3.3 GiB) with the bound at 4; 2 waits | the bound holds between submissions only (a fill cannot wait for the submission it is recorded in), and one Execute after a scene load carried every first fill made since the last one | `Renderer::fill_ahead` (`renderer/copies.rs`): while the fresh images would stage more than 768 MiB, their first fills go out in submissions of their own, 512 MiB at a time, ahead of the Execute (the old renderer: "send the setup work recorded so far and wait"). `fills_ahead` in the counts. Refills (after `reach`) are not chunked yet |
+| 7,592 images refused "no block" with `limit_waits` 0 | the **device** refused the block while the budget held it (948 MB of room): `make_room` asks the budget only. Why the device refuses under its own budget is not known yet | the refusal's `VkResult` and the blocks' state are in the message; after a refusal the memory of ended images is waited for and the allocation tried again; `device_refused` counts; while the device is known full (240 completions, or until memory goes back to it) no new block is asked: a refused `vkAllocateMemory` is slow and thousands in a row were most of `image_make_us` 17.9 s |
+| texture copies 10.6 GB with placed textures at 229 MB | not known from xr58's counters. By arithmetic: 29 blocks (7.4 GB) of textures that are not placed ones, so title resource objects, made and filled at their creation and never ended; about 789 allocations of their own (3.2 GB): render targets, depth, large textures | the image stats count by class now: `shared`, `own_targets`, `own_depth`, `own_large` (count, bytes) and `unviewed`: textures no view was ever made of. If `unviewed` is large, object textures are to be made when first named, as the old renderer made them (`ensure_image_or`), not at creation: the creation path is `renderer.rs` `create`, to agree with its owner |
+| every image looked at at every Execute, and each fresh one found again by its handle among all | `Images::take_new` scanned the map; the fill loop called `id_of` per fresh image (quadratic at a load) | a list of fresh ids (rule 2) |
+
 ### Against the render core's design rules (render-core.md)
 
 A vkback mechanism that only made the slot mirror, per-frame descriptor writes, holds released

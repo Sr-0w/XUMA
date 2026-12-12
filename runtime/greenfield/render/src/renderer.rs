@@ -102,6 +102,8 @@ pub struct Counts {
     pub calls_pending: u64,
     pub remaps: u64,
     pub refills: u64,
+    /// Submissions of first fills sent ahead of an Execute (a load burst: renderer/copies.rs).
+    pub fills_ahead: u64,
     pub samplers: u64,
     pub rect_stages_missing: u64,
     pub written: u64,
@@ -962,6 +964,8 @@ impl Renderer {
     fn submit_parts_inner(&mut self, parts: &[(u64, &crate::stream::ListRec, std::ops::Range<usize>)], sent: &[u64]) {
         let t_setup = std::time::Instant::now();
         self.take_made();
+        // A load burst's first fills in submissions of their own (renderer/copies.rs).
+        self.fill_ahead();
         let value = self.serial + 1;
         // umem's reader contract (binds.rs `reader_reserve`): everything recorded from here signals
         // at most `value`; title memory dying meanwhile keeps its pages until the timeline passed
@@ -1007,35 +1011,7 @@ impl Renderer {
         }
         // The copies made since the last Execute: registered and guarded before their fills.
         self.settle_copies();
-        let mut fresh = Vec::new();
-        self.images.take_new(&mut fresh);
-        let mut fills = Vec::new();
-        for &(image, aspect) in &fresh {
-            let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
-            setup.barrier(
-                &[],
-                &[crate::tape::ImageBarrier {
-                    mem: crate::tape::MemBarrier { src_stage: vk::PipelineStageFlags2::NONE, src_access: vk::AccessFlags2::NONE, dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE },
-                    old_layout: vk::ImageLayout::UNDEFINED,
-                    new_layout: vk::ImageLayout::GENERAL,
-                    image,
-                    range,
-                }],
-            );
-            fills.push(image);
-        }
-        for img in fills {
-            if let Some(id) = self.images.id_of(img) {
-                if let Some(i) = self.images.get(id) {
-                    { let t_fill = std::time::Instant::now(); self.fills.fill(&self.g, &mut setup, i, value); self.counts.fill_us += t_fill.elapsed().as_micros() as u64; }
-                }
-                self.refill.retain(|&r| r != id);
-                self.print_fill(id);
-                if xuma_debug::on(xuma_debug::Cat::Fill) {
-                    xuma_debug::record(xuma_debug::Cat::Fill, "fill", id, value, 0);
-                }
-            }
-        }
+        self.fill_fresh(&mut setup, value, u64::MAX);
         // Copies whose title memory changed since they were filled.
         self.reach();
         for id in std::mem::take(&mut self.refill) {
