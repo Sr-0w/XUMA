@@ -45,6 +45,10 @@ Five Opus agents audit and complete the target architecture, one domain each (br
 | translator and pipelines, on top of translator-opt b341938 | xuma/audit-translator |
 | streaming and RT | xuma/audit-stream-rt |
 
+Scope (lead's correction): vkback rendered the world, animations, textures and lighting
+correctly, so the audits cover xuma-render's completeness against vkback's functional coverage,
+its wiring to the existing components, and what changed since the rewrite. Mechanisms that worked
+before are not reopened without proof. The target is parity, keeping the render core's structure.
 The main agent alone runs GPU tests, probes, runs and rebakes. Gameplay runs resume only after the audits are integrated and verified; then one rebake for the translator.
 
 ## 2026-12-12 afternoon: the loading screens display; the 3D is lit but white, the device still lost
