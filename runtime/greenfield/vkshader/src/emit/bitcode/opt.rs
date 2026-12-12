@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, Tag, TypeDef, V, for_each_operand, pred,
     successors,
 };
 
@@ -817,7 +817,10 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => match self.tags.get(&i) {
+                Some(Tag::DescriptorLoad | Tag::PlacedProbe) => Effect::Pure,
+                _ => effects[*f as usize],
+            },
         }
     }
 

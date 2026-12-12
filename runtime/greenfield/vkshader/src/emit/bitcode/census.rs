@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 27] = [
     "total",
     "arith",
     "math_call",
@@ -36,6 +36,7 @@ pub const KINDS: [&str; 26] = [
     "clamp",
     "loop_counter",
     "blocks",
+    "placed_probes",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
@@ -59,8 +60,32 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 /// Whether modules are counted (`XUMA_SHADER_CENSUS` set).
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if CAPTURE.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::env_var_os("XUMA_SHADER_CENSUS").is_some())
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn capture(emit: impl FnOnce() -> Vec<u8>) -> Census {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CAPTURE.set(false);
+            WRITTEN.with(|written| written.borrow_mut().clear());
+        }
+    }
+
+    CAPTURE.set(true);
+    let _reset = Reset;
+    take(&emit()).expect("no census for the emitted module")
 }
 
 /// The counts of the module whose bitcode the container `dxil` holds, if
@@ -164,7 +189,8 @@ impl Module {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
-                    None => {}
+                    Some(Tag::PlacedProbe) => c.counts[k("placed_probes")] += 1,
+                    Some(Tag::DescriptorLoad) | None => {}
                 }
                 let _ = V::Inst(i);
             }

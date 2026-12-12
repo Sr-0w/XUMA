@@ -649,9 +649,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
     out.push(u8::from(early_depth()));
-    // The material tracker's level 3 (`XUMA_MATTRACK_SPV`): not a `XUMA_*` switch, so not in the
-    // build's list.
-    out.push(shader::mattrack_spv());
+    // The effective descriptor instrumentation is part of both the PE cache key and
+    // the offline store's translator.settings row.
+    out.push(shader::use_marks());
     // (XUMA_RT_PARITY: only when set, so an unset switch keeps today's key)
     if shader::rt_parity() {
         out.extend_from_slice(b"XUMA_RT_PARITY=1");

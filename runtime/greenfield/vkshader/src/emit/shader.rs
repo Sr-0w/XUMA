@@ -313,7 +313,26 @@ pub fn mattrack_spv() -> u8 {
 /// textures a frame uses any more; the budget's "in use" is measured on the GPU: lead,
 /// 2026-12-07). The level: 0 none, 1 marks, 2 marks and the watch ([`mattrack_spv`]).
 pub fn use_marks() -> u8 {
-    mattrack_spv().max(u8::from(direct_desc()))
+    if render_core() {
+        0
+    } else {
+        mattrack_spv().max(u8::from(direct_desc()))
+    }
+}
+
+/// Match the runtime's renderer selection. The render core has no reader of the use bitmap.
+fn render_core() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RENDER_CORE_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RENDER_CORE_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

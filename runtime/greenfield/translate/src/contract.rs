@@ -209,6 +209,7 @@ pub fn shaders(probe: &Path, interface: &str, title_base: u64) -> Result<Contrac
     c.set("translator.version", xuma_vkshader::TRANSLATOR_VERSION);
     c.set("translator.source", source);
     c.set("translator.settings", &blake3::hash(&said.as_bytes()[hex.len()..]).to_hex()[..16]);
+    c.set("translator.descriptor_use_marks", tr::use_marks());
     c.set("interface.source", interface);
     c.set("descriptors", descriptors().key());
     c.set("title.base", format!("{title_base:#x}"));

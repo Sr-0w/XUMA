@@ -14,8 +14,8 @@ pub mod opt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
-/// What the lowering made an instruction for, where it says so (counted by
-/// [`census`], nothing else reads it).
+/// What the lowering made an instruction for. Descriptor reads also carry
+/// the immutability guarantee used by the optimiser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
@@ -24,6 +24,10 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A descriptor slot or host table row, stable for the command (C4 and C9.4).
+    DescriptorLoad,
+    /// The key load of one placed-table probe. Also a stable descriptor load.
+    PlacedProbe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -385,11 +389,11 @@ impl Module {
         g
     }
 
-    /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
+    /// Notes what instruction `v` is for. Descriptor reads retain their tag
+    /// even when the census is off.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (matches!(tag, Tag::DescriptorLoad | Tag::PlacedProbe) || census::enabled())
         {
             self.tags.insert(i, tag);
         }

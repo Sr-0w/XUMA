@@ -9954,7 +9954,7 @@ impl<'a> Lower<'a> {
         // Pass B: the slot's record, read where the console reads its descriptor; a view-table entry
         // (tag, kind 0) is found at its own host index, written once per entry; anything else (a
         // constant buffer view named whole, a null slot) at the slot, as before.
-        let record = self.slot_record3(load, first)?;
+        let record = self.slot_record_at(addr);
         Ok(self.direct_index(slot, record))
     }
 
@@ -10001,7 +10001,7 @@ impl<'a> Lower<'a> {
             }
             let off = self.s.m.bin(c, Bin::Shl, e, k4);
             let off = self.s.m.bin(c, Bin::Add, off, keys);
-            let kw = self.raw_dwords(t, off, 2);
+            let kw = self.descriptor_dwords::<2>(t, off, Tag::PlacedProbe);
             let el = self.s.m.cmp(c, pred::EQ, kw[0], w0);
             let eh = self.s.m.cmp(c, pred::EQ, kw[1], w1);
             let hit = self.s.m.bin(c, Bin::And, el, eh);
@@ -10011,7 +10011,7 @@ impl<'a> Lower<'a> {
         let at = self.s.m.select(c, found, pick, keys);
         let k8 = k(self, 8);
         let at = self.s.m.bin(c, Bin::Add, at, k8);
-        let placed = self.raw_dwords(t, at, 1)[0];
+        let [placed] = self.descriptor_dwords(t, at, Tag::DescriptorLoad);
         let use_placed = self.s.m.bin(c, Bin::And, is_placed, found);
         let other = self.s.m.select(c, take, virt, slot);
         self.s.m.select(c, use_placed, placed, other)
@@ -10124,15 +10124,15 @@ impl<'a> Lower<'a> {
         let index = self.s.m.bin(c, Bin::Add, base, e);
         let (k2, k3, k4) = (k(self, 2), k(self, 3), k(self, 4));
         let at = self.s.m.bin(c, Bin::Shl, index, k2);
-        let e_stride = self.raw_dwords(t, at, 1)[0];
+        let [e_stride] = self.descriptor_dwords(t, at, Tag::DescriptorLoad);
         let at = self.s.m.bin(c, Bin::Shl, index, k3);
         let addresses = k(self, VIEW_ADDRESSES);
         let at = self.s.m.bin(c, Bin::Add, at, addresses);
-        let e_addr = self.raw_dwords(t, at, 2);
+        let e_addr = self.descriptor_dwords::<2>(t, at, Tag::DescriptorLoad);
         let at = self.s.m.bin(c, Bin::Shl, e, k2);
         let sizes = k(self, VIEW_SIZES);
         let at = self.s.m.bin(c, Bin::Add, at, sizes);
-        let e_size = self.raw_dwords(t, at, 1)[0];
+        let [e_size] = self.descriptor_dwords(t, at, Tag::DescriptorLoad);
         // A view of placed memory: the record's address and its shape's row.
         let is_placed = of_kind(self, 2);
         let m22 = k(self, (1 << 22) - 1);
@@ -10146,7 +10146,7 @@ impl<'a> Lower<'a> {
         let at = self.s.m.bin(c, Bin::Shl, row, k4);
         let shapes = k(self, VIEW_SHAPES);
         let at = self.s.m.bin(c, Bin::Add, at, shapes);
-        let row = self.raw_dwords(t, at, 4);
+        let row = self.descriptor_dwords::<4>(t, at, Tag::DescriptorLoad);
         let m8 = k(self, 0xFF);
         let p_hi = self.s.m.bin(c, Bin::And, w1, m8);
         let p_lo = self.s.m.bin(c, Bin::Add, w0, row[0]);
@@ -10349,21 +10349,9 @@ impl<'a> Lower<'a> {
         Ok(self.end_guarded(handled, &pairs))
     }
 
-    /// Pass B ([`super::shader::direct_desc`]): the two record words after the tag of the heap slot
-    /// the descriptor load `load` reads (xuma-gpu-vk `descriptor::record`: `[tag, w0, w1]`, the
-    /// kind in `w1`'s top two bits), read from title memory at the slot's address, as the console
-    /// reads its descriptor with `s_load` there. One scalar load when the address is uniform.
-    fn slot_record3(&mut self, load: Site, first: u8) -> Result<(V, V, V), Why> {
-        let byte = self.heap_byte(load, first)?;
-        Ok(self.slot_record_at(byte))
-    }
-
-    /// [`Self::slot_record3`] of the slot that holds heap byte offset `byte` (uniform or each
-    /// lane's own). The record is at the slot's start, wherever in the slot the console's load
-    /// reads (a load of a descriptor's second half, `first` 4): the slot index is that byte over
-    /// 32, rounded down, and the record must be the same slot's. (Until 2026-12-07 it was read at
-    /// the byte itself: bytes inside a slot are no record, so such a load kept the title slot's
-    /// own host descriptor, which the host no longer writes for a view-table entry.)
+    /// Read the descriptor record `[tag, w0, w1]` at heap byte offset `byte`,
+    /// uniform or each lane's own. The offset may name the second half of a
+    /// descriptor. Round it down to the record's 32-byte slot.
     fn slot_record_at(&mut self, byte: V) -> (V, V, V) {
         use super::shader::USER_HEAP_BASE;
         let c = self.cur;
@@ -10392,8 +10380,24 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.select(c, inside, high, zero);
         let h = self.s.title_handle(if self.memory_read_only { 0 } else { 1 });
         self.s.hi_of.insert(at, hi);
-        let w = self.raw_dwords(h, at, 3);
-        (w[0], w[1], w[2])
+        let [tag, w0, w1] = self.descriptor_dwords(h, at, Tag::DescriptorLoad);
+        (tag, w0, w1)
+    }
+
+    /// The command's descriptor records and host translation tables are stable for
+    /// its lifetime (C4 and C9.4). Read integer words directly, and let value numbering
+    /// reuse a dominating read when all its address operands agree. A general title
+    /// memory read has no such guarantee, even through the same root.
+    fn descriptor_dwords<const N: usize>(&mut self, h: V, byte: V, tag: Tag) -> [V; N] {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let undef = self.s.m.undef(i32t);
+        let mask = self.s.m.i8((1 << N) - 1);
+        let align = self.s.m.i32(4);
+        let load = self.s.op(c, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, byte, undef, mask, align]);
+        self.s.m.tag(load, tag);
+        std::array::from_fn(|i| self.s.m.extract(c, load, i as u32))
     }
 
     /// The heap byte offset (from the host's table word) the descriptor load `load` reads at.

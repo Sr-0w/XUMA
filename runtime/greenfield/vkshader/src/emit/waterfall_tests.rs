@@ -23,61 +23,7 @@ fn build(words: &[u32], buffers: bool) -> Both {
 
 /// [`build`] for one host: the process's (or the thread's) host settings.
 fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
-    let table = |user_data: u8| RootParam {
-        root: RootType::Table,
-        table_offset_dwords: 0,
-        sgprs: 1,
-        base_register: 0,
-        user_data,
-        slot: user_data,
-    };
-    let range = |kind, table_offset_dwords, dwords, stride, user_data| UsedResource {
-        kind,
-        root: RootType::Table,
-        table_offset_dwords,
-        lower_bound: 0,
-        stride,
-        dwords,
-        user_data,
-        slot: user_data,
-    };
-    let views = if buffers {
-        range(ResourceType::Srv, 0, 4, 4, 0)
-    } else {
-        range(ResourceType::Srv, 0, 8, 0, 0)
-    };
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 32,
-        layout: vec![table(0), table(1)],
-        used: vec![
-            views,
-            range(ResourceType::Uav, 16, 4, 0, 0),
-            range(ResourceType::Sampler, 0, 4, 0, 1),
-        ],
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
-            threads: [32, 1, 1],
-        }),
-        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
-    let io = io::raise(&p, &native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        prims: Vec::new(),
-        mesh_stride: 0,
-    })
-    .expect("lower");
+    let lowered = lower_for_host(words, buffers);
     // One access with each lane's own heap index, no wave operation (the material tracker's
     // marks, `mattrack_marks_*`, add theirs).
     // (With direct descriptors a buffer is read by address from its record: no handle at all.)
@@ -104,6 +50,71 @@ fn build_for_host(words: &[u32], buffers: bool) -> HostShader {
         eprintln!("no dxil.dll; validation skipped");
     }
     shader
+}
+
+fn lower_for_host(words: &[u32], buffers: bool) -> lower::Lowered {
+    lower_program(&program(words, buffers), Vec::new())
+}
+
+fn program(words: &[u32], buffers: bool) -> NativeProgram {
+    let table = |user_data: u8| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot: user_data,
+    };
+    let range = |kind, table_offset_dwords, dwords, stride, user_data| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data,
+        slot: user_data,
+    };
+    let views = if buffers {
+        range(ResourceType::Srv, 0, 4, 4, 0)
+    } else {
+        range(ResourceType::Srv, 0, 8, 0, 0)
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![table(0), table(1)],
+        used: vec![
+            views,
+            range(ResourceType::Uav, 16, 4, 0, 0),
+            range(ResourceType::Sampler, 0, 4, 0, 1),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn lower_program(native: &NativeProgram, outputs: Vec<super::container::SigElement>) -> lower::Lowered {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, native).expect("io::raise");
+    lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs,
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower")
 }
 
 /// The sampler heap of these tests: one point sampler, clamped.
@@ -555,9 +566,11 @@ fn marks(words: &[u32], buffers: bool, level: u8, watch: u32, views: &[View]) ->
     impl Drop for Off {
         fn drop(&mut self) {
             super::shader::MATTRACK_HERE.set(None);
+            super::shader::RENDER_CORE_HERE.set(None);
         }
     }
     super::shader::MATTRACK_HERE.set(Some(level));
+    super::shader::RENDER_CORE_HERE.set(Some(false));
     let off = Off;
     let shader = build(words, buffers);
     drop(off);
@@ -634,6 +647,95 @@ fn direct_lanes_load_and_store_by_address_through_the_view_their_arm_chose() {
     // With no record at the slots there is no view: nothing is loaded, nothing stored.
     let got = vk.dispatch_at(&d, &[], 0).unwrap_or_else(|e| panic!("vulkan: dispatch failed: {e}"));
     assert_eq!(got[0], vec![0u32; 32], "vulkan, direct, no records");
+}
+
+/// The two samples share a descriptor. The export keeps both results live.
+const REPEATED_TEXEL_READS: &[u32] = &[
+    0xBE84_0300, // s_mov_b32 s4, s0
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xBE86_0301, // s_mov_b32 s6, s1
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xF408_0203, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0
+    0xF40C_0302, 0xFA00_0000, // s_load_dwordx8 s[12:19], s[4:5], 0
+    0x7E04_0380, // v_mov_b32 v2, 0
+    0x7E06_0380, // v_mov_b32 v3, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF09C_0F08, 0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11]
+    0xBF82_0000, // s_branch to the next instruction
+    0x7E04_02F2, // v_mov_b32 v2, 1.0
+    0xF09C_0F08, 0x0043_1002, // image_sample_lz v[16:19], v[2:3], s[12:19], s[8:11]
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xF800_180F, 0x100C_100C, // exp mrt0 v12, v16, v12, v16 done vm
+    0xBF81_0000, // s_endpgm
+];
+
+fn repeated_texel_reads(render_core: bool) -> (Vec<u8>, super::bitcode::census::Census) {
+    use super::shader::{DIRECT_DESC_HERE, MATTRACK_HERE, RENDER_CORE_HERE};
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIRECT_DESC_HERE.set(None);
+            MATTRACK_HERE.set(None);
+            RENDER_CORE_HERE.set(None);
+        }
+    }
+
+    DIRECT_DESC_HERE.set(Some(true));
+    MATTRACK_HERE.set(Some(0));
+    RENDER_CORE_HERE.set(Some(render_core));
+    let _reset = Reset;
+    let fingerprint = lower::with_vkback_host(super::translation_fingerprint);
+    let census = super::bitcode::census::capture(|| {
+        lower::with_vkback_host(|| {
+            let mut native = program(REPEATED_TEXEL_READS, false);
+            native.stage = HwStage::Ps;
+            native.io = StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            };
+            native.used.retain(|r| r.kind != ResourceType::Uav);
+            let target = super::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            lower_program(&native, vec![target]).dxil
+        })
+    });
+    (fingerprint, census)
+}
+
+fn instruction_count(census: &super::bitcode::census::Census, kind: &str) -> u32 {
+    let index = super::bitcode::census::KINDS.iter().position(|&name| name == kind).unwrap();
+    census.counts[index]
+}
+
+#[test]
+fn the_render_core_profile_has_no_descriptor_atomics() {
+    let (render, unmarked) = repeated_texel_reads(true);
+    let (vkback, marked) = repeated_texel_reads(false);
+    assert_ne!(render, vkback);
+    assert_eq!(instruction_count(&unmarked, "texture_read"), 2);
+    assert_eq!(instruction_count(&marked, "texture_read"), 2);
+    assert_eq!(instruction_count(&unmarked, "atomic"), 0);
+    assert_eq!(instruction_count(&marked, "atomic"), 2);
+}
+
+#[test]
+fn two_texel_reads_of_one_descriptor_share_the_placed_lookup() {
+    let (_, census) = repeated_texel_reads(true);
+    assert_eq!(instruction_count(&census, "texture_read"), 2);
+    assert_eq!(instruction_count(&census, "placed_probes"), super::shader::PLACED_PROBES);
 }
 
 /// Pass B item 4, the use bit: with direct descriptors a texel read marks the host index its
