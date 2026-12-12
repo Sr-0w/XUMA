@@ -176,9 +176,25 @@ pub fn topology(t: u32) -> Option<vk::PrimitiveTopology> {
     })
 }
 
-fn attachment(b: &RtBlend) -> vk::PipelineColorBlendAttachmentState {
+/// Whether `f` is an integer colour format: no blending into it (the API blends only into
+/// normalised and float targets and ignores the blend state of an integer one; Vulkan forbids
+/// enabling it where the format cannot blend, VUID-VkGraphicsPipelineCreateInfo-renderPass-06062).
+pub fn integer_format(f: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        f,
+        F::R8_UINT | F::R8_SINT | F::R8G8_UINT | F::R8G8_SINT | F::R8G8B8_UINT | F::R8G8B8_SINT | F::B8G8R8_UINT | F::B8G8R8_SINT
+            | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::B8G8R8A8_UINT | F::B8G8R8A8_SINT | F::A8B8G8R8_UINT_PACK32 | F::A8B8G8R8_SINT_PACK32
+            | F::A2R10G10B10_UINT_PACK32 | F::A2R10G10B10_SINT_PACK32 | F::A2B10G10R10_UINT_PACK32 | F::A2B10G10R10_SINT_PACK32
+            | F::R16_UINT | F::R16_SINT | F::R16G16_UINT | F::R16G16_SINT | F::R16G16B16_UINT | F::R16G16B16_SINT | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT
+            | F::R32_UINT | F::R32_SINT | F::R32G32_UINT | F::R32G32_SINT | F::R32G32B32_UINT | F::R32G32B32_SINT | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT
+            | F::R64_UINT | F::R64_SINT | F::R64G64_UINT | F::R64G64_SINT | F::R64G64B64_UINT | F::R64G64B64_SINT | F::R64G64B64A64_UINT | F::R64G64B64A64_SINT
+    )
+}
+
+fn attachment(b: &RtBlend, format: vk::Format) -> vk::PipelineColorBlendAttachmentState {
     vk::PipelineColorBlendAttachmentState {
-        blend_enable: vk::Bool32::from(b.blend_enable),
+        blend_enable: vk::Bool32::from(b.blend_enable && !integer_format(format)),
         src_color_blend_factor: blend_factor(b.src),
         dst_color_blend_factor: blend_factor(b.dst),
         color_blend_op: blend_op(b.op),
@@ -221,7 +237,8 @@ pub fn dynamic_states(mesh: bool) -> &'static [vk::DynamicState] {
 /// what changed; the rest it finds in the cache.
 /// 2: the console's 16-bit depth with stencil is 16-bit (images.rs `depth_format`).
 /// 3: mesh pipelines without vertex dynamic state.
-pub const STATE_RULES: u32 = 3;
+/// 4: no blending into integer targets.
+pub const STATE_RULES: u32 = 4;
 
 /// The vertex input of `g` against the vertex shader's input signature: bindings (strides set
 /// per draw), attributes, and the slots read. Elements the shader does not read are left out.
@@ -279,7 +296,7 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
 
         let count = (g.rt_count as usize).min(8);
         let colors: Vec<vk::Format> = (0..count).map(|i| target_format(g.rt_formats[i])).collect();
-        let blends: Vec<vk::PipelineColorBlendAttachmentState> = (0..count).map(|i| attachment(&g.blend[if g.independent_blend { i } else { 0 }])).collect();
+        let blends: Vec<vk::PipelineColorBlendAttachmentState> = (0..count).map(|i| attachment(&g.blend[if g.independent_blend { i } else { 0 }], colors[i])).collect();
         // The same depth format the depth image was made with (images.rs).
         let depth_format = if g.depth_format == 0 { vk::Format::UNDEFINED } else { crate::images::depth_format(g.depth_format).unwrap_or_else(|| target_format(g.depth_format)) };
         let stencil_format = match depth_format {
@@ -406,6 +423,23 @@ mod tests {
         assert_eq!(sc[0], vk::Rect2D { offset: vk::Offset2D { x: 800, y: 600 }, extent: vk::Extent2D { width: 100, height: 50 } });
         let (_, sc, _) = rects(&[vp], &[Rect { left: 0, top: 0, right: 50, bottom: 20 }], ext);
         assert_eq!(sc[0].extent, vk::Extent2D { width: 0, height: 0 });
+    }
+
+    /// The API ignores the blend state of an integer target; Vulkan forbids blending into a
+    /// format that cannot blend (VUID-VkGraphicsPipelineCreateInfo-renderPass-06062).
+    #[test]
+    fn no_blending_into_an_integer_target() {
+        let b = RtBlend { blend_enable: true, logic_enable: false, src: 5, dst: 6, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 1, logic_op: 4, write_mask: 15 };
+        assert_eq!(attachment(&b, vk::Format::R16G16B16A16_SFLOAT).blend_enable, vk::TRUE);
+        assert_eq!(attachment(&b, vk::Format::R8G8B8A8_UNORM).blend_enable, vk::TRUE);
+        for f in [vk::Format::R32_UINT, vk::Format::R8G8B8A8_UINT, vk::Format::R16G16_SINT, vk::Format::A2B10G10R10_UINT_PACK32] {
+            assert_eq!(attachment(&b, f).blend_enable, vk::FALSE, "{f:?}");
+        }
+        // Every integer format of the title's table is one.
+        for dxgi in [3u32, 4, 7, 8, 12, 14, 17, 18, 25, 30, 32, 36, 38, 42, 43, 50, 52, 57, 59, 62, 64] {
+            let f = target_format(dxgi);
+            assert!(integer_format(f), "dxgi {dxgi}: {f:?}");
+        }
     }
 
     #[test]

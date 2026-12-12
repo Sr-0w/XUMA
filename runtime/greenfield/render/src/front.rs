@@ -1182,6 +1182,10 @@ impl ListBuilder {
     }
 
     fn copy(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64, cat: &dyn Catalog) {
+        // A copy of nothing copies nothing (a zero-sized region is not allowed: VUID-VkBufferCopy-size-01988).
+        if len == 0 {
+            return;
+        }
         let (Some(d), Some(s)) = (cat.buffer(dst), cat.buffer(src)) else {
             self.stats.unknown_buffer += 1;
             return;
@@ -1640,6 +1644,20 @@ mod tests {
             let samplers = t.ops.iter().filter(|o| matches!(o, Op::EmbeddedSamplers { point, .. } if *point == want)).count();
             assert_eq!((offsets, samplers), (1, 1), "{want:?}");
         }
+    }
+
+    /// A title copy of zero bytes records no copy: Vulkan forbids a zero-sized region
+    /// (VUID-VkBufferCopy-size-01988).
+    #[test]
+    fn a_copy_of_zero_bytes_records_nothing() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 0 }, &c, None);
+        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 16 }, &c, None);
+        let t = b.finish();
+        let sizes: Vec<u64> = t.ops.iter().filter_map(|o| match *o { Op::CopyBuffer { regions, .. } => Some(t.regions[regions.start as usize].size), _ => None }).collect();
+        assert_eq!(sizes, [16]);
     }
 
     #[test]
