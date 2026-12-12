@@ -228,8 +228,7 @@ pub struct Renderer {
     target_fail_first: Option<String>,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
-    /// The shader-visible sampler heap: its start and its descriptor count (the slots read are
-    /// those it has, at most the host's [`crate::heap::SAMPLERS`]).
+    /// The shader-visible sampler heap: start and slot count (its own, never past it: xr57).
     sampler_heap: Option<(u64, usize)>,
     sampler_words: Vec<[u32; 3]>,
     samplers: FxMap<[u32; 13], vk::Sampler>,
@@ -597,8 +596,6 @@ impl Renderer {
     /// where the title keeps them.
     fn sync_samplers(&mut self) {
         let Some((start, count)) = self.sampler_heap else { return };
-        // Only the heap's own slots: a heap of 1,024 samplers has nothing committed past them
-        // (xr57 read slot 1,024 and faulted at start).
         for i in 0..count {
             // SAFETY: the sampler heap's `count` slots are the title's committed memory, mapped at
             // its address for the heap's life; a word read torn is read again at the next Execute.
