@@ -334,6 +334,35 @@ What the platform's references say, in our words:
     to a host import with its content at its queue position is not built.
   * Not used by the reference title (above).
 
+## Bind cost (K1-K7, e509607; `runs/2026-12-12-umem-proto-cost.txt`, without the validation layer)
+
+* **The seconds seen first were the validation layer's.** With it, K1 runs take 515-3840 ms and
+  grow with the ranges bound: the layer tracks every bound range. Without it, measured on the
+  device:
+
+  | Measure | Without the layer |
+  |---|---|
+  | 4096 single-page binds into a 2 GiB window (bind+wait) | 1.56 ms empty, 1.81 ms with 8192 ranges bound |
+  | Same into a 16 GiB window | 1.63 / 1.16 ms |
+  | Per bind | ~0.3-0.45 us |
+  | One flush of 1024 pages (K2) | 0.27 ms; 0.58 ms with a seam mirroring them (twice the binds) |
+
+* **K4 and K6.** The cost per bind does not depend measurably on the ranges bound in the target
+  buffer or in another, nor on the window size (1, 4 or 16 windows over the same ranges). Every
+  row is below the probe's resolution (0.0005 ms per bind).
+* **K5.** Making 8192 separate page binds took 10.3 ms, 8192 adjacent ones 2.3 ms, one range of
+  the same 512 MiB ~0 ms. Merging contiguous binds pays: umem's merge (`UMEM_BIND_MERGE`, on by
+  default) stays.
+* **K7.** Four threads on four queues (2.3 ms) are slower than one queue (1.0 ms): one sparse
+  queue stays.
+* **Conclusion.** The bind path stays as it is:
+  * 2 GiB windows, one queue, adjacent binds merged;
+  * a remap of a 64 KiB page costs under a microsecond of CPU on this driver;
+  * a seam doubles the binds of its range only.
+
+  umem logs `umem binds: ...` (calls, ranges, ms per call and per range, ranges bound per window)
+  every 1024 flushes, so a game run gives the production numbers.
+
 ## Measurements to run (integrator)
 
 * `umem-proto windows` and `current`: run (2026-12-12 outputs in runs/).

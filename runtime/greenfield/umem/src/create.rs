@@ -309,6 +309,7 @@ impl Memory {
                 crate::loud::fail("C1: host memory bound sparse does not show the same bytes to the CPU and the GPU", || format!("umem: start-up probe: {e}"));
                 return Err(Error::Setup(format!("the host-memory sparse probe failed: {e}")));
             }
+            mem.log("umem: start-up probe passed: host memory bound sparse shows the same bytes CPU (alias view) -> GPU and GPU -> CPU, and after a remap (declared deviation VUID-VkSparseMemoryBind-memory-02731, CONTRACTS C1)");
             Ok(mem)
         }
     }
