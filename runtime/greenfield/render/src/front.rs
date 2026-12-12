@@ -743,7 +743,10 @@ impl ListBuilder {
                 // (the device losses after the identity fix, xr21-xr27).
                 if !r.is_empty() {
                     let at = self.tape.rt.len() as u32;
-                    self.tape.rt.push(r.clone());
+                    // (Postbuild answers from size queries: their title addresses located, rt.rs.)
+                    let mut r = r.clone();
+                    self.stats.unknown_buffer += u64::from(r.locate(|a, n| cat.locate(a, n)));
+                    self.tape.rt.push(r);
                     self.tape.op(Op::Rt(at));
                     // The inputs' pass binds a compute pipeline and push block of its own.
                     self.bound = vk::Pipeline::null();
