@@ -198,11 +198,30 @@ fn target_format(dxgi: u32) -> vk::Format {
     frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0).map_or(vk::Format::UNDEFINED, |m| vk::Format::from_raw(m.vk as i32))
 }
 
+/// The state set per draw. A mesh pipeline has no vertex input or input assembly: Vulkan forbids
+/// it the topology, primitive restart and binding strides as dynamic state (VUID 07065, 07066).
+/// They are then undefined for the vertex pipeline bound after it, which sets them again
+/// (front.rs `ready_to_draw`).
+pub fn dynamic_states(mesh: bool) -> &'static [vk::DynamicState] {
+    const VERTEX: [vk::DynamicState; 8] = [
+        vk::DynamicState::VIEWPORT_WITH_COUNT,
+        vk::DynamicState::SCISSOR_WITH_COUNT,
+        vk::DynamicState::STENCIL_REFERENCE,
+        vk::DynamicState::BLEND_CONSTANTS,
+        vk::DynamicState::DEPTH_BOUNDS,
+        vk::DynamicState::PRIMITIVE_TOPOLOGY,
+        vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+        vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
+    ];
+    if mesh { &VERTEX[..5] } else { &VERTEX }
+}
+
 /// The rules that turn a recorded state into a Vulkan pipeline, by number: raised when one changes
 /// what is made (a format, a fixed state), so that the pipeline cache's warm runs again and makes
 /// what changed; the rest it finds in the cache.
 /// 2: the console's 16-bit depth with stencil is 16-bit (images.rs `depth_format`).
-pub const STATE_RULES: u32 = 2;
+/// 3: mesh pipelines without vertex dynamic state.
+pub const STATE_RULES: u32 = 3;
 
 /// The vertex input of `g` against the vertex shader's input signature: bindings (strides set
 /// per draw), attributes, and the slots read. Elements the shader does not read are left out.
@@ -279,16 +298,8 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
             write_mask: u32::from(g.stencil_write_mask),
             reference: 0,
         };
-        let dynamic = [
-            vk::DynamicState::VIEWPORT_WITH_COUNT,
-            vk::DynamicState::SCISSOR_WITH_COUNT,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::DEPTH_BOUNDS,
-            vk::DynamicState::PRIMITIVE_TOPOLOGY,
-            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
-            vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
-        ];
+        let mesh = stages.iter().any(|t| t.stage == vk::ShaderStageFlags::MESH_EXT);
+        let dynamic = dynamic_states(mesh);
         // SAFETY: object creation on a live device; every create info lives across the call and
         // the modules go once the pipeline is made.
         unsafe {
@@ -342,9 +353,8 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
                 .min_depth_bounds(0.0)
                 .max_depth_bounds(1.0);
             let cb = vk::PipelineColorBlendStateCreateInfo::default().logic_op_enable(logic).logic_op(logic_op(g.blend[0].logic_op)).attachments(&blends);
-            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
             let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&colors).depth_attachment_format(depth_format).stencil_attachment_format(stencil_format);
-            let mesh = stages.iter().any(|t| t.stage == vk::ShaderStageFlags::MESH_EXT);
             let mut ci = vk::GraphicsPipelineCreateInfo::default()
                 .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
                 .stages(&sci)

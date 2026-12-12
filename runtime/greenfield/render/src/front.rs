@@ -270,6 +270,9 @@ struct Gfx {
     dirty: u32,
     /// The restart value the tape has (None: not set yet).
     restart: Option<bool>,
+    /// A mesh pipeline was bound since the vertex state was last set: the topology, restart and
+    /// strides are undefined until a vertex pipeline sets them again (gfx.rs `dynamic_states`).
+    mesh_bound: bool,
 }
 
 const D_RECTS: u32 = 1;
@@ -303,6 +306,7 @@ impl Default for Gfx {
             pass_open: false,
             dirty: D_ALL,
             restart: None,
+            mesh_bound: false,
         }
     }
 }
@@ -1312,7 +1316,17 @@ impl ListBuilder {
         self.begin_pass();
         let Some(p) = self.bind(cat, vk::PipelineBindPoint::GRAPHICS) else { return false };
         self.push(p, false, 0, cat);
-        let dirty = std::mem::take(&mut self.gfx.dirty);
+        let mut dirty = std::mem::take(&mut self.gfx.dirty);
+        // A mesh pipeline takes no vertex state; the vertex pipeline after one sets it all again.
+        let mesh = !p.stages.contains(vk::ShaderStageFlags::VERTEX);
+        if mesh {
+            self.gfx.mesh_bound = true;
+            self.gfx.dirty |= dirty & (D_TOPOLOGY | D_VERTEX | D_INDEX);
+            dirty &= !(D_TOPOLOGY | D_VERTEX | D_INDEX);
+        } else if std::mem::take(&mut self.gfx.mesh_bound) {
+            dirty |= D_TOPOLOGY | D_VERTEX;
+            self.gfx.restart = None;
+        }
         if dirty & D_RECTS != 0 {
             let (vps, scs, n) = crate::gfx::rects(&self.gfx.viewports[..self.gfx.viewport_count], &self.gfx.scissors[..self.gfx.scissor_count], self.area());
             self.tape.viewports(&vps[..n]);
@@ -1325,7 +1339,7 @@ impl ListBuilder {
         }
         let strip = matches!(self.gfx.topology, 3 | 5 | 11 | 13);
         let restart = p.restart && strip;
-        if self.gfx.restart != Some(restart) {
+        if !mesh && self.gfx.restart != Some(restart) {
             self.tape.op(Op::PrimitiveRestart(restart));
             self.gfx.restart = Some(restart);
         }
@@ -1724,6 +1738,69 @@ mod tests {
         assert_eq!(count(|o| matches!(o, Op::Viewports(_))), 1);
         assert_eq!(count(|o| matches!(o, Op::VertexBuffers { .. })), 1);
         assert_eq!(count(|o| matches!(o, Op::EndPass)), 1, "the list's end closes its pass");
+    }
+
+    /// A vertex pipeline (7) and a mesh pipeline (8).
+    struct MeshCat(GfxCat, PipelineEntry);
+    impl Catalog for MeshCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            if id == 8 { Some(&self.1) } else { self.0.pipeline(id) }
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            self.0.buffer(id)
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, r: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            self.0.target(r, d, depth)
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            self.0.image(id)
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            self.0.signature(id)
+        }
+    }
+
+    /// A mesh pipeline has no vertex dynamic state: nothing of it is set for a mesh draw, and the
+    /// vertex draw after one sets topology, restart and vertex buffers (with their strides) again.
+    /// Without it the strides were those of the mesh pipeline, undefined (vkback found the same:
+    /// a full-screen pass drew vertex 0 three times and the exposure kept its first value).
+    #[test]
+    fn a_vertex_draw_after_a_mesh_draw_sets_its_vertex_state_again() {
+        let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let entry = |id, stages| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: 1, restart: false, stages, cached: true };
+        let c = MeshCat(GfxCat { p: entry(5, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT) }, entry(9, vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT));
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        b.call(&Call::Topology(4), &c, Some(&list));
+        b.call(&Call::VertexBuffers { start: 0, count: 1, views: vec![frame::d3d::VertexView { address: 0x1000, size: 4096, stride: 16 }] }, &c, Some(&list));
+        let draw = Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 };
+        b.call(&draw, &c, Some(&list));
+        b.call(&Call::SetPipeline(8), &c, Some(&list));
+        b.call(&Call::DispatchMesh { x: 4, y: 1, z: 1 }, &c, Some(&list));
+        b.call(&Call::SetPipeline(7), &c, Some(&list));
+        b.call(&draw, &c, Some(&list));
+        let t = b.finish();
+        let vertex_state = |o: &Op| matches!(o, Op::Topology(_) | Op::PrimitiveRestart(_) | Op::VertexBuffers { .. });
+        let mesh_at = t.ops.iter().position(|o| matches!(o, Op::DrawMesh { .. })).unwrap();
+        let bind_mesh = t.ops[..mesh_at].iter().rposition(|o| matches!(o, Op::BindPipeline { .. })).unwrap();
+        assert!(!t.ops[bind_mesh..mesh_at].iter().any(vertex_state), "no vertex state for the mesh draw");
+        let after = &t.ops[mesh_at..];
+        for (what, f) in [("topology", (|o: &Op| matches!(o, Op::Topology(_))) as fn(&Op) -> bool), ("restart", |o| matches!(o, Op::PrimitiveRestart(_))), ("vertex buffers", |o| matches!(o, Op::VertexBuffers { .. }))] {
+            assert_eq!(after.iter().filter(|o| f(o)).count(), 1, "{what} set again after the mesh draw");
+        }
     }
 
     /// A catalog whose targets are layered or depth slices by their resource number: 42 a plain
