@@ -509,7 +509,7 @@ pub(super) fn live_note(at: usize, len: usize) {
 /// A store like any other (C8 step 5; audit A5: this path opened the block with no
 /// synchronisation): `ours` false, it passes the pre-write entry first, with no lock held.
 pub(super) fn live_reopen(at: usize, ours: bool) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if !LIVE_ON.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
@@ -520,9 +520,10 @@ pub(super) fn live_reopen(at: usize, ours: bool) -> bool {
     let state = super::c8trace::block_state(block);
     let synced = if ours { super::c8trace::SYNC_NONE } else { super::prewrite::store(at) };
     super::c8trace::note(super::c8trace::Path::Reopen, at, 0, state, synced);
-    let mut old = 0;
-    // SAFETY: a block of title memory we may have made read-only.
-    let ok = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    // A writer let in after its synchronisation: armed for reads, the block is disarmed first (as
+    // `open` does), and the protection goes through the read guards' lock (readguard.rs).
+    super::readguard::opening(block, block + 1);
+    let ok = super::readguard::set_protection(block, block + 1, PAGE_READWRITE, |_| true);
     if ok {
         live_written().push((block * BLOCK, (block + 1) * BLOCK, origin::REOPEN));
     }
@@ -547,7 +548,7 @@ pub(crate) static LIVE_ALIASES: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// whose other views could not all be made read-only: a write through those does not fault, so
 /// the caller watches them by their bytes until they can be ([`Unwatched`]).
 fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: impl Iterator<Item = usize>) -> Vec<usize> {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     let busy = |b: usize| g.kernel.iter().chain(&g.changing).any(|&(from, to)| from <= b && b < to);
     let asked: Vec<usize> = blocks.collect();
     let todo: Vec<usize> = asked.iter().copied().filter(|&b| !g.protected.contains(b) && !busy(b)).collect();
@@ -555,17 +556,8 @@ fn live_protect(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: imp
         if super::gpu_only_blocks(from, to) {
             return true;
         }
-        // Armed for reads (readguard.rs): no access now, read-only when disarmed.
-        if (from..to).any(super::readguard::is_armed) {
-            return (from..to).all(|b| super::readguard::keep(b, PAGE_READONLY) || {
-                let mut old = 0;
-                // SAFETY: title memory; only its protection changes.
-                unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 }
-            });
-        }
-        let mut old = 0;
-        // SAFETY: title memory; only its protection changes.
-        unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 }
+        // Armed for reads: no access now, read-only when disarmed (readguard.rs).
+        super::readguard::set_protection(from, to, PAGE_READONLY, |_| true)
     };
     let mut i = 0;
     while i < todo.len() {
