@@ -774,6 +774,11 @@ struct StagingPool {
 }
 
 const STAGING_BLOCK: u64 = 256 << 20;
+
+/// What a fill does with its staging: the detile pass writes it (storage), the copy into the image
+/// reads it (transfer source), a part refill's read-back of the image writes it (transfer
+/// destination: without it, VUID-vkCmdCopyImageToBuffer-dstBuffer-00191 at the first part refill).
+const STAGING_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() | vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw());
 static STAGING_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Staging ring blocks alive.
@@ -792,7 +797,7 @@ impl StagingPool {
     /// `use_value`: (what to give back after it, buffer, device address, offset).
     fn alloc(&mut self, g: &Gpu, bytes: u64, use_value: u64, stats: &mut FillStats) -> Option<(Staged, vk::Buffer, u64, u64)> {
         use crate::staging::Take;
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        let usage = STAGING_USAGE;
         if bytes > STAGING_SHARED_MAX {
             let Ok(b) = g.buffer(umem::budget::Account::Staging, bytes, usage, Place::Device) else {
                 stats.staging_full += 1;
@@ -1099,5 +1104,13 @@ mod tests {
         assert_eq!(PUSH, 40);
         let p = detile_push(1, 2, 3, 4, 5, 6);
         assert_eq!((u64::from_le_bytes(p[24..32].try_into().unwrap()), u32::from_le_bytes(p[36..40].try_into().unwrap())), (4, 6));
+    }
+
+    /// The staging takes every use a batch makes of it: written by the detile pass and by a part
+    /// refill's read-back of its image, read by the copy into the image.
+    #[test]
+    fn the_staging_takes_every_use_the_fills_make_of_it() {
+        use ash::vk::BufferUsageFlags as U;
+        assert!(STAGING_USAGE.contains(U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST));
     }
 }

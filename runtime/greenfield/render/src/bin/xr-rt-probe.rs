@@ -24,7 +24,9 @@ fn main() {
     let heap = Heap::new(&g).expect("heap");
     let mut rt = Rt::new(&g, &heap).expect("rt").expect("hardware RT on this device");
     let acct = || umem::budget::Account::Other("xr-rt-probe");
-    let up = |n: u64| g.buffer(acct(), n, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload).expect("buffer");
+    // Buffers standing for title memory, with its transfer usages (umem TITLE_BUFFER_USAGE): the
+    // postbuild answers are copied into them from queries.
+    let up = |n: u64| g.buffer(acct(), n, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC, Place::Upload).expect("buffer");
     // Three instance records (rounds 1-3), 64 bytes each: the instance pass reads the record a
     // top level names (gpuav, main f02c247: a 64-byte buffer read at +0x7c by round 2).
     let (vb, ib, inst, out) = (up(256), up(64), up(192), up(256));
