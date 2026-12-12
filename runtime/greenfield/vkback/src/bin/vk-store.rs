@@ -251,6 +251,9 @@ fn merged_states(source: &Path, legacy_source: Option<&Path>) -> Result<HashMap<
     Ok(out)
 }
 
+/// The console's topology type of a pipeline that draws rectangle lists.
+const RECT_PIPELINE: u32 = 19;
+
 fn warm(store: &Path) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     // No default: the live renderer's is a path compiled into vkback-bridge; the run scripts pass it.
@@ -283,6 +286,7 @@ fn warm(store: &Path) -> Result<(), String> {
     let cached = have.iter().filter(|(st, h)| tools.usable(st, h)).count();
     let ok = tools.prepare(&have);
     let t_translate = t0.elapsed();
+    let rect = warm_rect_stages(&tools, &source, legacy_source.as_deref())?;
     let failed = have.iter().filter(|(st, h)| !tools.usable(st, h)).count();
     println!(
         "vk-store warm: {} shaders wanted ({recorded} pipelines recorded), {no_container} without a container; {cached} already translated in {}, {ok} translated now ({:.1} s), {failed} not translatable; cache entries unusable and made again {}; database reads or writes failed {}; {swept} scratch folders of killed runs removed; {:.1} s in all",
@@ -293,7 +297,44 @@ fn warm(store: &Path) -> Result<(), String> {
         vkback::shader::DB_ERRORS.load(std::sync::atomic::Ordering::Relaxed),
         t0.elapsed().as_secs_f64()
     );
+    println!("vk-store warm: {rect}");
     Ok(())
+}
+
+/// The geometry stages of the recorded rectangle pipelines, made where the database has none:
+/// what was done, in words. Part of the translation step, since both renderers read them from the
+/// database (xuma-render only reads: run xr66 drew every rectangle as its first triangle from a
+/// new database, whose stages only the other renderer's pipeline bake made).
+fn warm_rect_stages(tools: &Tools, source: &Path, legacy_source: Option<&Path>) -> Result<String, String> {
+    let states = merged_states(source, legacy_source)?;
+    let mut pairs: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for e in shaderstore::entries(source)? {
+        let rect = e.state.as_ref().and_then(|h| states.get(h)).and_then(|b| frame::gfx::GraphicsState::parse(b)).is_some_and(|g| g.topology == RECT_PIPELINE);
+        let of = |stage: &str| e.shaders.iter().find(|(st, _)| st == stage).map(|(_, h)| h.clone());
+        if let (true, Some(vs)) = (rect, of("vertex")) {
+            pairs.insert((vs, of("pixel")));
+        }
+    }
+    let pairs: Vec<_> = pairs.into_iter().collect();
+    tools.preload()?;
+    let had = pairs.iter().filter(|(vs, ps)| tools.rect_ready(vs, ps.as_deref()).is_some()).count();
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                while let Some((vs, ps)) = pairs.get(next.fetch_add(1, Relaxed)) {
+                    if let Err(e) = tools.rect_gs(("vertex", vs), ps.as_deref().map(|p| ("pixel", p))) {
+                        failed.lock().unwrap().push(format!("{vs}-{}: {e}", ps.as_deref().unwrap_or("none")));
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    let first = failed.first().map(|f| format!(" (first: {f})")).unwrap_or_default();
+    Ok(format!("{} rectangle stages wanted, {had} already made, {} made now, {} failed{first}", pairs.len(), pairs.len() - had - failed.len(), failed.len()))
 }
 
 fn import(store: &Path, folders: &[String]) -> Result<(), String> {
@@ -730,7 +771,6 @@ fn vk_stage_of(stage: &str) -> Result<vk::ShaderStageFlags, String> {
 }
 
 fn bake_pipelines(store: &Path, raw_args: &[String]) -> Result<(), String> {
-    const RECT_PIPELINE: u32 = 19;
     let t0 = std::time::Instant::now();
     let args = parse_bake_args(raw_args, true)?;
     if let Some(ref other) = args.merge {

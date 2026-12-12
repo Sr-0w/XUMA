@@ -99,20 +99,23 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
                 (Some(tool), Some(vs)) => rect_q.query_row(rusqlite::params![tool, vs, of("pixel").unwrap_or_else(|| "none".into())], |r| r.get(0)).ok(),
                 _ => None,
             };
-            if let Some(b) = gs.filter(|b| b.len() % 4 == 0 && b.len() >= 20) {
-                stages.push(Translation {
-                    spirv: b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-                    stage: ash::vk::ShaderStageFlags::GEOMETRY,
-                    push_base: 0,
-                    roots: Vec::new(),
-                    user_words: Vec::new(),
-                    user_dwords: 0,
-                    static_samplers: [None; STATIC_SAMPLERS],
-                    threads: [1, 1, 1],
-                    wave: None,
-                    inputs: Vec::new(),
-                });
-            }
+            let Some(b) = gs.filter(|b| b.len() % 4 == 0 && b.len() >= 20) else {
+                failed += 1;
+                first_error.get_or_insert_with(|| format!("no rectangle stage of {shaders:?}"));
+                continue;
+            };
+            stages.push(Translation {
+                spirv: b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                stage: ash::vk::ShaderStageFlags::GEOMETRY,
+                push_base: 0,
+                roots: Vec::new(),
+                user_words: Vec::new(),
+                user_dwords: 0,
+                static_samplers: [None; STATIC_SAMPLERS],
+                threads: [1, 1, 1],
+                wave: None,
+                inputs: Vec::new(),
+            });
         }
         let refs: Vec<&Translation> = stages.iter().collect();
         let layout = match pipes.layout_for(&g.dev, &refs) {
@@ -156,13 +159,19 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
         return Err(format!("{failed} pipelines failed, {untranslated} untranslated"));
     }
     // What this warm covered: the loading screen skips the step while it still holds.
-    let _ = std::fs::write(store.join("xuma-render-warm.txt"), stamp(lines.len(), db));
+    let _ = std::fs::write(store.join("xuma-render-warm.txt"), stamp(lines.len(), db, rect_stages(&tr).map_err(|e| format!("rectangle stages: {e}"))?));
     Ok(())
 }
 
-/// The warm's marker: the recorded pipelines and the translations database it covered.
-pub fn stamp(pipelines: usize, db: &Path) -> String {
-    format!("{pipelines} {}", db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+/// The warm's marker: the recorded pipelines, the translations database and the rectangle stages
+/// in it that it covered (the database gets those after its translations).
+pub fn stamp(pipelines: usize, db: &Path, rect_stages: usize) -> String {
+    format!("{pipelines} {} {rect_stages}", db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// How many rectangle stages of this translator the translations database `tr` has.
+fn rect_stages(tr: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    tr.query_row("SELECT COUNT(*) FROM rectgs WHERE tool = ?1", [&xuma_translate::contract::translator_source()[..16]], |r| r.get::<_, i64>(0)).map(|n| n as usize)
 }
 
 /// Whether the cache already covers the store's recorded pipelines with `db`: its parts are on
@@ -174,6 +183,7 @@ pub fn current(store: &Path, db: &Path, contract: &str) -> bool {
     }
     let Ok(src) = rusqlite::Connection::open_with_flags(store.join("source.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return false };
     let Ok(n) = src.query_row("SELECT COUNT(*) FROM pipelines", [], |r| r.get::<_, i64>(0)) else { return false };
+    let Ok(rects) = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|tr| rect_stages(&tr)) else { return false };
     let parts = (0..CACHE_PARTS).all(|k| crate::pipelines::cache_file(k).is_some_and(|p| p.is_file()));
-    parts && std::fs::read_to_string(store.join("xuma-render-warm.txt")).ok().as_deref() == Some(stamp(n as usize, db).as_str())
+    parts && std::fs::read_to_string(store.join("xuma-render-warm.txt")).ok().as_deref() == Some(stamp(n as usize, db, rects).as_str())
 }

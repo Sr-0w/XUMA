@@ -782,7 +782,12 @@ impl Renderer {
                     wave: None,
                     inputs: Vec::new(),
                 }),
-                _ => self.counts.rect_stages_missing += 1,
+                // Without it the rectangle would be half a rectangle: not drawn, and named.
+                _ => {
+                    self.counts.rect_stages_missing += 1;
+                    umem::loud::fail("a rectangle pipeline without its geometry stage (its draws are left out)", || format!("xuma-render: {:?}, maker {}", src.shaders, self.rect_tool));
+                    return;
+                }
             }
         }
         let refs: Vec<&crate::pipelines::Translation> = stages.iter().collect();
