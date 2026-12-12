@@ -174,6 +174,12 @@ impl Book {
         }
     }
 
+    /// Submission `value` reads structure `s` (an update's source): it lives until that completed.
+    pub fn used(&mut self, s: Sid, value: u64) {
+        let sl = self.slot_mut(s);
+        sl.last_use = sl.last_use.max(value);
+    }
+
     /// `dest` names nothing from submission `value` on. Returns the top-level entry to point at
     /// the empty top level now, when `dest` named a top level.
     pub fn forget(&mut self, dest: u64, value: u64) -> Option<u32> {

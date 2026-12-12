@@ -119,6 +119,23 @@ pub enum Geom {
     Instances { data: u64 },
 }
 
+/// What a Vulkan update repeats of its source build (`vkCmdBuildAccelerationStructuresKHR` with
+/// mode `UPDATE`): the flags, the geometry count, and per geometry its type, flags, primitive
+/// count, highest vertex, index and transform presence, box stride. Not the data addresses: an
+/// update reads new ones. (vkback `shape_of`; vk261: an update of another shape took the driver
+/// down at the submit.)
+pub fn shape(flags: vk::BuildAccelerationStructureFlagsKHR, geoms: &[Geom], counts: &[u32]) -> Vec<u64> {
+    let mut v = vec![u64::from(flags.as_raw()), geoms.len() as u64];
+    for (g, &n) in geoms.iter().zip(counts) {
+        match *g {
+            Geom::Triangles { flags, max_vertex, indices, transform, .. } => v.extend([1 | u64::from(flags) << 8 | u64::from(indices != 0) << 40 | u64::from(transform != 0) << 41, u64::from(max_vertex) | u64::from(n) << 32]),
+            Geom::Aabbs { flags, stride, .. } => v.extend([2 | u64::from(flags) << 8 | stride << 42, u64::from(n) << 32]),
+            Geom::Instances { .. } => v.extend([3, u64::from(n) << 32]),
+        }
+    }
+    v
+}
+
 impl Geom {
     fn vk(&self) -> vk::AccelerationStructureGeometryKHR<'static> {
         match *self {
@@ -158,6 +175,8 @@ pub struct AsBuild {
     pub counts: Vec<u32>,
     /// The compacted-size query slot it reports to.
     pub query: Option<u32>,
+    /// An update (refit) of this structure into `dst`; null: a build.
+    pub src: vk::AccelerationStructureKHR,
 }
 
 /// What recording an [`RtRecord`] needs (cloned to the workers once per round).
@@ -204,6 +223,9 @@ struct Host {
     compact: bool,
     /// A top level's bitmap of the snapshot rows its instances named (host pointer, words).
     bits: Option<(*const u32, u32)>,
+    /// A bottom level built with `ALLOW_UPDATE`: its build's shape (`shape`), what a refit of it
+    /// must repeat.
+    updatable: Option<Vec<u64>>,
 }
 
 /// One chunk's free space: coalesced ranges indexed by offset and by size, best fit, O(log n)
@@ -408,6 +430,9 @@ pub struct RtStats {
     pub tlas: u64,
     pub copies: u64,
     pub updates_built_whole: u64,
+    /// Updates refitted from their source (`PERFORM_UPDATE` of an updatable bottom level of the
+    /// same shape).
+    pub refits: u64,
     pub postbuild: u64,
     pub structures: u64,
     pub destroyed: u64,
@@ -618,7 +643,7 @@ impl Rt {
     fn create(&mut self, g: &Gpu, size: u64, top: bool, compact: bool) -> Result<Sid, String> {
         let (accel, addr, storage) = self.make(g, size, top)?;
         let s = self.book.create(top, self.value);
-        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None });
+        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None, updatable: None });
         self.stats.structures += 1;
         Ok(s)
     }
@@ -645,13 +670,19 @@ impl Rt {
     }
 
     fn sizes(&self, geoms: &[Geom], counts: &[u32], top: bool, flags: vk::BuildAccelerationStructureFlagsKHR) -> (u64, u64) {
+        let (size, build, _) = self.sizes3(geoms, counts, top, flags);
+        (size, build)
+    }
+
+    /// Structure size, build scratch and update scratch.
+    fn sizes3(&self, geoms: &[Geom], counts: &[u32], top: bool, flags: vk::BuildAccelerationStructureFlagsKHR) -> (u64, u64, u64) {
         let vg: Vec<vk::AccelerationStructureGeometryKHR<'_>> = geoms.iter().map(Geom::vk).collect();
         let ty = if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL };
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(ty).flags(flags).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&vg);
         let mut s = vk::AccelerationStructureBuildSizesInfoKHR::default();
         // SAFETY: a query; the geometry descriptions live across the call.
         unsafe { self.accel.get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &info, counts, &mut s) };
-        (s.acceleration_structure_size, s.build_scratch_size)
+        (s.acceleration_structure_size, s.build_scratch_size, s.update_scratch_size)
     }
 
     fn lease(&mut self, g: &Gpu, bytes: u64, align: u64) -> Result<u64, String> {
@@ -675,7 +706,7 @@ impl Rt {
             let (accel, addr, _) = rt.make(g, size, true)?;
             let s = rt.scratch(g, scratch)?;
             rt.empty = Some((accel, addr));
-            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None }], table: vec![(0, addr)], ..Default::default() })
+            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None, src: vk::AccelerationStructureKHR::null() }], table: vec![(0, addr)], ..Default::default() })
         };
         Some(make(self))
     }
@@ -897,20 +928,44 @@ impl Rt {
                 }
             }
         }
-        // Position fetch reads the hit triangle's vertices from the structure; every bottom level
-        // may be compacted (the title's copy, or ours once it stays unchanged). An update is built
-        // whole (correct; a refit is a later optimisation).
-        let flags = (vk::BuildAccelerationStructureFlagsKHR::from_raw(b.flags & 0x1F) | vk::BuildAccelerationStructureFlagsKHR::ALLOW_DATA_ACCESS | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION) & !vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
-        if b.flags & 0x20 != 0 {
-            self.stats.updates_built_whole += 1;
+        // Position fetch reads the hit triangle's vertices from the structure. A bottom level the
+        // title builds updatable keeps `ALLOW_UPDATE` (its updates refit it); any other may be
+        // compacted (the title's copy, or ours once it stays unchanged), as the old renderer did.
+        type F = vk::BuildAccelerationStructureFlagsKHR;
+        let mut flags = F::from_raw(b.flags & 0x1F) | F::ALLOW_DATA_ACCESS;
+        let updatable = flags.contains(F::ALLOW_UPDATE);
+        if !updatable {
+            flags |= F::ALLOW_COMPACTION;
         }
-        let (size, scratch) = self.sizes(&geoms, &counts, false, flags);
+        let want = shape(flags, &geoms, &counts);
+        // `PERFORM_UPDATE`: a refit of the source's structure when it was built updatable with the
+        // same shape in an earlier submission (the update reads it); else built whole. Into a new
+        // structure: work already submitted keeps tracing the source, which lives until this one.
+        let src = if b.is_update() {
+            let from = self.book.named(b.source).filter(|&x| self.book.is_live(x) && !self.book.slot(x).top && self.book.slot(x).built < self.value && self.hosts.get(&x).is_some_and(|h| h.updatable.as_ref() == Some(&want)));
+            if from.is_none() {
+                self.stats.updates_built_whole += 1;
+            }
+            from
+        } else {
+            None
+        };
+        let (size, build_scratch, update_scratch) = self.sizes3(&geoms, &counts, false, flags);
         let s = self.create(g, size, false, false).map_err(|e| (None, e))?;
-        let sc = self.scratch(g, scratch).map_err(|e| (Some(s), e))?;
-        let query = self.free_queries.pop();
+        let sc = self.scratch(g, if src.is_some() { update_scratch } else { build_scratch }).map_err(|e| (Some(s), e))?;
+        let query = if flags.contains(F::ALLOW_COMPACTION) { self.free_queries.pop() } else { None };
+        let src_accel = match src {
+            Some(x) => {
+                self.book.used(x, self.value);
+                self.stats.refits += 1;
+                self.hosts[&x].accel
+            }
+            None => vk::AccelerationStructureKHR::null(),
+        };
         let h = self.hosts.get_mut(&s).unwrap();
         h.query = query;
-        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query });
+        h.updatable = updatable.then_some(want);
+        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query, src: src_accel });
         self.stats.blas += 1;
         Ok(s)
     }
@@ -988,7 +1043,7 @@ impl Rt {
         self.book.built_from(s, k);
         let h = self.hosts.get_mut(&s).unwrap();
         h.bits = Some((bits_ptr, words));
-        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None });
+        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None, src: vk::AccelerationStructureKHR::null() });
         self.stats.tlas += 1;
         Ok(s)
     }
@@ -1297,7 +1352,8 @@ impl RtRecord {
                         vk::AccelerationStructureBuildGeometryInfoKHR::default()
                             .ty(if top { vk::AccelerationStructureTypeKHR::TOP_LEVEL } else { vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL })
                             .flags(b.flags)
-                            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                            .mode(if b.src == vk::AccelerationStructureKHR::null() { vk::BuildAccelerationStructureModeKHR::BUILD } else { vk::BuildAccelerationStructureModeKHR::UPDATE })
+                            .src_acceleration_structure(b.src)
                             .dst_acceleration_structure(b.dst)
                             .geometries(g)
                             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch })
@@ -1351,7 +1407,8 @@ impl RtRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::FreeList;
+    use super::{FreeList, Geom, shape};
+    use ash::vk;
 
     /// Random allocations and frees: no two live ranges overlap, every free of a live range is
     /// taken, a double free is refused, and the list is empty once all is given back.
@@ -1445,5 +1502,43 @@ mod tests {
             assert!(f.free(at, n));
         }
         assert!(f.is_empty());
+    }
+
+    /// An update repeats its source's shape: new data addresses keep it, any change Vulkan's
+    /// update rules forbid (flags, a highest vertex, a primitive count, an index or a transform
+    /// appearing, a box stride, a geometry more) gives another.
+    #[test]
+    fn an_update_shape_ignores_addresses_and_sees_every_rule() {
+        type F = vk::BuildAccelerationStructureFlagsKHR;
+        let f = F::ALLOW_UPDATE | F::ALLOW_DATA_ACCESS;
+        let tri = |vertices: u64, max_vertex: u32, indices: u64, transform: u64| Geom::Triangles { flags: 1, vertices, max_vertex, indices, transform };
+        let base = shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]);
+        assert_eq!(base, shape(f, &[tri(0x9000, 99, 0xa000, 0), Geom::Aabbs { flags: 0, data: 0xb000, stride: 24 }], &[30, 4]), "new data, same shape");
+        for other in [
+            shape(f | F::PREFER_FAST_TRACE, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 98, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[31, 4]),
+            shape(f, &[tri(0x1000, 99, 0, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0x4000), Geom::Aabbs { flags: 0, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 0, data: 0x3000, stride: 32 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0), Geom::Aabbs { flags: 2, data: 0x3000, stride: 24 }], &[30, 4]),
+            shape(f, &[tri(0x1000, 99, 0x2000, 0)], &[30]),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
+    /// An update's source lives until the submission that reads it completed, though no address
+    /// names it any more (the update's destination took its address).
+    #[test]
+    fn an_update_source_lives_until_its_reader_completed() {
+        let mut b = crate::rt_book::Book::new(4096);
+        let src = b.create(false, 1);
+        b.name(0x1000, src, 1);
+        let dst = b.create(false, 5);
+        b.used(src, 5);
+        b.name(0x1000, dst, 5);
+        assert!(b.collect(4).structures.is_empty(), "submission 5 reads the source");
+        assert_eq!(b.collect(5).structures, vec![src]);
     }
 }

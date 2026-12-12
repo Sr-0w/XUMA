@@ -220,6 +220,81 @@ fn main() {
             ok &= ok3;
         }
     }
+    // Rounds 4 and 5: an updatable bottom level (ALLOW_UPDATE) built at a fourth address, then
+    // the title's update of it (PERFORM_UPDATE, source = destination) with its vertices moved: a
+    // refit (mode UPDATE from the first structure into a new one), traced through a fourth top
+    // level; position fetch gives the moved vertices.
+    let upd_dest = 0x7_0070_0000u64;
+    let moved = [[0.0f32, 0.0, 0.0], [2.0f32, 0.0, 0.0], [0.0f32, 2.0, 0.0]];
+    let vb2 = up(256);
+    let mut v2 = Vec::new();
+    for p in [moved[1], moved[2], moved[0]] {
+        for x in p {
+            v2.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    let tri2 = Geometry { kind: 0, flags: 1, data: [0, 57 | 6 << 32, 3 | 3 << 32, ib.addr, vb2.addr, 12] };
+    let mut d4 = d.clone();
+    d4[56..64].copy_from_slice(&upd_dest.to_le_bytes());
+    let inst4 = up(64);
+    // SAFETY: fresh mapped buffers no GPU work reads yet.
+    unsafe {
+        vb2.write(0, &v2);
+        inst4.write(0, &d4);
+    }
+    let rt_table = rt.table_buffer.addr;
+    let trace = |recs: &[&xuma_render::rt::RtRecord], entry: u32| -> [u32; 16] {
+        // SAFETY: as round 1: one command buffer, waited for.
+        unsafe {
+            out.write(0, &[0u8; 64]);
+            let pool = g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family), None).expect("pool");
+            let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
+            g.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()).expect("begin");
+            for r in recs {
+                r.record(&g.dev, &ctx, cb, None);
+            }
+            let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 20 }];
+            let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).expect("layout");
+            let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).expect("module");
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let pipe = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| e).expect("pipeline")[0];
+            let mut pc = [0u8; 20];
+            pc[..8].copy_from_slice(&rt_table.to_le_bytes());
+            pc[8..16].copy_from_slice(&out.addr.to_le_bytes());
+            pc[16..20].copy_from_slice(&entry.to_le_bytes());
+            g.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            g.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            g.dev.cmd_dispatch(cb, 1, 1, 1);
+            let b = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::HOST).dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+            g.dev.end_command_buffer(cb).expect("end");
+            let fence = g.dev.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
+            g.dev.queue_submit(g.dev.get_device_queue(g.family, 0), &[vk::SubmitInfo::default().command_buffers(&[cb])], fence).expect("submit");
+            g.dev.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+            let mut w = [0u32; 16];
+            w.copy_from_slice(std::slice::from_raw_parts(out.ptr.cast::<u32>(), 16));
+            w
+        }
+    };
+    let verts = |w: &[u32; 16]| [[f32::from_bits(w[5]), f32::from_bits(w[6]), f32::from_bits(w[7])], [f32::from_bits(w[8]), f32::from_bits(w[9]), f32::from_bits(w[10])], [f32::from_bits(w[11]), f32::from_bits(w[12]), f32::from_bits(w[13])]];
+    rt.round(&g, 4, 3);
+    let blas4 = Build { dest: upd_dest, kind: 1, flags: 1, num_descs: 1, told: 4096, geometries: vec![tri], ..Default::default() };
+    let top4 = Build { dest: 0x7_0080_0000, kind: 0, flags: 0, num_descs: 1, instances: inst4.addr, told: 4096, ..Default::default() };
+    let rec4 = rt.plan_build(&g, &[blas4, top4.clone()], 0, 4, u64::MAX);
+    let entry4 = rec4.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the fourth top level");
+    let w4 = trace(&[&rec4], entry4);
+    let ok4 = w4[0] == 1 && w4[4] == 0x123 && verts(&w4) == [a, b, c] && rt.stats.refits == 0;
+    println!("round 4 (updatable bottom level): {}", if ok4 { "hit" } else { "FAILED" });
+    rt.round(&g, 5, 4);
+    let refits = rt.stats.refits;
+    let update = Build { dest: upd_dest, source: upd_dest, kind: 1, flags: 0x21, num_descs: 1, told: 4096, geometries: vec![tri2], ..Default::default() };
+    let rec5 = rt.plan_build(&g, &[update, top4], 0, 5, u64::MAX);
+    let refitted = rt.stats.refits == refits + 1 && rec5.builds.iter().any(|b| b.src != vk::AccelerationStructureKHR::null());
+    let w5 = trace(&[&rec5], entry4);
+    let ok5 = refitted && w5[0] == 1 && w5[4] == 0x123 && verts(&w5) == [moved[0], moved[1], moved[2]] && rt.stats.instances_unresolved == 0;
+    println!("round 5 (update refitted {refitted}): vertices {:?}: {}", verts(&w5), if ok5 { "the refit holds the moved vertices" } else { "FAILED" });
+    ok &= ok4 && ok5;
     println!("{}", if ok { "xr-rt-probe: every check passed" } else { "xr-rt-probe: FAILED" });
     std::process::exit(if ok { 0 } else { 1 });
 }
