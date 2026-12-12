@@ -21,7 +21,7 @@
 //!   structure answers for content the title replaced).
 //! * A build always makes a new structure: work already submitted keeps tracing the old one.
 //! * Compaction on the card: bottom levels report their compacted size (query); the title's
-//!   compacting copy gets a compacted structure, and a bottom level unchanged for a while is
+//!   compacting copy (the only copy mode the console's builder acts on) gets a compacted structure, and a bottom level unchanged for a while is
 //!   compacted in place of itself. The postbuild answers stay the console's sizes, the ones the
 //!   title places its copies with.
 //! * Memory: structures in chunks with free lists; chunks left empty are given back under VRAM
@@ -495,6 +495,8 @@ pub struct RtStats {
     /// modes, geometries the console builder does not take, top levels past the table.
     pub builds_failed: u64,
     pub copies_refused: u64,
+    /// Copies in a mode other than compaction: the console's builder does nothing for them.
+    pub copies_other_mode: u64,
     pub geometries_refused: u64,
     pub table_full: u64,
     /// The title's own inputs out of range, as `rt_inputs.comp` counts them.
@@ -1141,23 +1143,29 @@ impl Rt {
         Ok((k, addr, n))
     }
 
-    /// Plans one `HwRtCopy` call. A clone names the source's structure at the destination (the
-    /// content is immutable: a later build of either makes a new structure). A compacting copy
-    /// gets a compacted structure when the source's compacted size is known, else the source's.
+    /// Plans one `HwRtCopy` call (the title's builder's copy). A compacting copy gets a compacted
+    /// structure when the source's compacted size is known, else the source's; any other mode does
+    /// nothing, as the console's builder.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_copy(&mut self, sp: &mut Space<'_>, dest: u64, src: u64, mode: u32, position: u64) -> RtRecord {
         let mut rec = RtRecord::default();
-        // D3D12 modes: 0 clone, 1 compact (2-4 are tools' modes).
-        let Some(s) = self.book.named(src).filter(|_| mode <= 1) else {
+        // The console's builder copies for the compacting mode only: its copy entry point does
+        // nothing for any other mode (clone, the tools' modes), and the destination keeps what it
+        // held (the builder library, read-only analysis: docs/xuma/audit/stream-rt.md, RT-E2).
+        if mode != 1 {
+            self.stats.copies_other_mode += 1;
+            return rec;
+        }
+        let Some(s) = self.book.named(src) else {
             self.stats.copies_refused += 1;
-            self.refuse(|| format!("copy mode {mode} of {src:#x}: no structure there or a tools' mode"));
+            self.refuse(|| format!("compacting copy of {src:#x}: no structure there"));
             // The destination's former content is not what the title asked for any more.
             self.forget(dest, &mut rec.table);
             return rec;
         };
         self.stats.copies += 1;
         let mut named = s;
-        if mode == 1 && !self.book.slot(s).top {
+        if !self.book.slot(s).top {
             self.stats.compactions_asked += 1;
             match self.compacted(sp, s) {
                 Ok(Some((c, from, to))) => {

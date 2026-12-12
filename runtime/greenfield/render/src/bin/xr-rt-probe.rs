@@ -179,6 +179,13 @@ fn main() {
         let same = rt.host_address(again) == rt.host_address(compact_dest);
         println!("round 3: source names the compacted copy {source_moved}, a second compaction names it too {same}, copies recorded {}", copy3.compactions.len());
         ok &= source_moved && same && copy3.compactions.is_empty();
+        // A clone (mode 0): the console's builder copies nothing for it; the destination names
+        // nothing new.
+        let clone_dest = 0x7_00a0_0000u64;
+        let clone = rt.plan_copy(&mut Space { g: &g, room: &mut |_, _| false }, clone_dest, blas_dest, 0, 3);
+        let clone_none = clone.compactions.is_empty() && clone.table.is_empty() && rt.host_address(clone_dest).is_none() && rt.stats.copies_other_mode == 1;
+        println!("round 3: a clone does nothing {clone_none}");
+        ok &= clone_none;
         let mut d3 = d.clone();
         d3[56..64].copy_from_slice(&again.to_le_bytes());
         // SAFETY: the third record of the instance buffer, read by nothing in flight.
