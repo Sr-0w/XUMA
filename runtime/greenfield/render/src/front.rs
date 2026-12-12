@@ -273,6 +273,8 @@ struct Gfx {
     /// A mesh pipeline was bound since the vertex state was last set: the topology, restart and
     /// strides are undefined until a vertex pipeline sets them again (gfx.rs `dynamic_states`).
     mesh_bound: bool,
+    /// The vertex binding slots the tape has a buffer and stride for (bit per slot).
+    vertex_bound: u16,
 }
 
 const D_RECTS: u32 = 1;
@@ -307,6 +309,7 @@ impl Default for Gfx {
             dirty: D_ALL,
             restart: None,
             mesh_bound: false,
+            vertex_bound: 0,
         }
     }
 }
@@ -1325,6 +1328,7 @@ impl ListBuilder {
         let mesh = !p.stages.contains(vk::ShaderStageFlags::VERTEX);
         if mesh {
             self.gfx.mesh_bound = true;
+            self.gfx.vertex_bound = 0;
             self.gfx.dirty |= dirty & (D_TOPOLOGY | D_VERTEX | D_INDEX);
             dirty &= !(D_TOPOLOGY | D_VERTEX | D_INDEX);
         } else if std::mem::take(&mut self.gfx.mesh_bound) {
@@ -1356,20 +1360,28 @@ impl ListBuilder {
         if dirty & D_BOUNDS != 0 {
             self.tape.op(Op::DepthBounds(self.gfx.bounds.0, self.gfx.bounds.1));
         }
+        // Every binding the pipeline reads gets a buffer and a stride (VUID-vkCmdDraw-None-04007,
+        // -pStrides-04913): a pipeline that reads a slot the tape has not bound yet binds again.
+        if vertices && !mesh && p.vertex_slots & !self.gfx.vertex_bound != 0 {
+            dirty |= D_VERTEX;
+        }
         if vertices && dirty & D_VERTEX != 0 {
             let mut bufs = [(vk::Buffer::null(), 0u64, 0u64, 0u64); 16];
-            let mut n = 0;
+            // Up to the last slot the pipeline reads, even where the title gave no buffer.
+            let mut n = 16 - p.vertex_slots.leading_zeros() as usize;
             for (slot, v) in self.gfx.vertex.iter().enumerate() {
                 let entry = v.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, u64::from(v.size), u64::from(v.stride))));
                 if let Some(e) = entry {
                     bufs[slot] = e;
-                    n = slot + 1;
+                    n = n.max(slot + 1);
                 } else if p.vertex_slots & (1 << slot) != 0 {
                     self.stats.unknown_buffer += 1;
                 }
             }
-            // Slots without a buffer read nothing: VK_WHOLE_SIZE of a null buffer is not allowed,
-            // so they get the first located buffer with size 0 (robust reads return 0).
+            // Slots without a buffer read nothing (the API reads zeros from an unbound slot):
+            // VK_WHOLE_SIZE of a null buffer is not allowed, so they get the first located buffer
+            // with size 0 (robust reads return 0), or the null buffer when none is located
+            // (robustness2's nullDescriptor: reads return 0).
             if n > 0 {
                 let fill = bufs[..n].iter().find(|b| b.0 != vk::Buffer::null()).map_or(vk::Buffer::null(), |b| b.0);
                 for b in bufs[..n].iter_mut().filter(|b| b.0 == vk::Buffer::null()) {
@@ -1377,6 +1389,7 @@ impl ListBuilder {
                 }
                 self.tape.vertex_buffers(0, &bufs[..n]);
             }
+            self.gfx.vertex_bound = ((1u32 << n) - 1) as u16;
         }
         if indexed && dirty & D_INDEX != 0 {
             match self.gfx.index.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, v.format))) {
@@ -1819,6 +1832,34 @@ mod tests {
         for (what, f) in [("topology", (|o: &Op| matches!(o, Op::Topology(_))) as fn(&Op) -> bool), ("restart", |o| matches!(o, Op::PrimitiveRestart(_))), ("vertex buffers", |o| matches!(o, Op::VertexBuffers { .. }))] {
             assert_eq!(after.iter().filter(|o| f(o)).count(), 1, "{what} set again after the mesh draw");
         }
+    }
+
+    /// A pipeline reads vertex slot 2 and the title gave only slot 0: slots 0 to 2 are bound (an
+    /// unbound binding read by the shader is invalid, VUID-vkCmdDraw-None-04007); and a pipeline
+    /// that reads a slot the one before it did not binds again though the title changed nothing.
+    #[test]
+    fn every_vertex_slot_the_pipeline_reads_is_bound() {
+        let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let entry = |id, slots| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: slots, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true };
+        let c = MeshCat(GfxCat { p: entry(5, 0b1) }, entry(9, 0b101));
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        b.call(&Call::VertexBuffers { start: 0, count: 1, views: vec![frame::d3d::VertexView { address: 0x1000, size: 4096, stride: 16 }] }, &c, Some(&list));
+        let draw = Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 };
+        b.call(&draw, &c, Some(&list));
+        b.call(&Call::SetPipeline(8), &c, Some(&list));
+        b.call(&draw, &c, Some(&list));
+        let t = b.finish();
+        let binds: Vec<Vec<(vk::Buffer, u64, u64, u64)>> = t.ops.iter().filter_map(|o| match *o { Op::VertexBuffers { first: 0, buffers } => Some(t.vertex_buffers[buffers.start as usize..(buffers.start + buffers.len) as usize].to_vec()), _ => None }).collect();
+        assert_eq!(binds.len(), 2, "the second pipeline reads slot 2: bound again");
+        assert_eq!(binds[0].len(), 1);
+        assert_eq!(binds[1].len(), 3);
+        assert!(binds[1].iter().all(|b| b.0 != vk::Buffer::null()), "slots 1 and 2 take the located buffer with size 0");
+        assert_eq!((binds[1][2].2, binds[1][2].3), (0, 0));
     }
 
     /// A catalog whose targets are layered or depth slices by their resource number: 42 a plain
