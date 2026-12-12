@@ -16,15 +16,36 @@ pub(super) fn window(w0: u32, w1: u32) -> impl Iterator<Item = u32> {
     (0..PLACED_PROBES).map(move |p| (first + p) & (PLACED_TABLE_ENTRIES - 1))
 }
 
-/// For a record `(w0, w1)` whose window is all taken: an occupant that can move, as (the entry
-/// it leaves, the entry it moves to). `taken` gives the record at an entry. `None`: no occupant
-/// of the window has a free entry in its own.
-pub(super) fn displace(w0: u32, w1: u32, taken: impl Fn(u32) -> Option<(u32, u32)>) -> Option<(u32, u32)> {
-    for from in window(w0, w1) {
-        let Some((o0, o1)) = taken(from) else { continue };
-        if let Some(to) = window(o0, o1).find(|&e| e != from && taken(e).is_none()) {
-            return Some((from, to));
+/// The occupants a search for room looks at before it gives up.
+const SEARCH: usize = 256;
+
+/// For a record `(w0, w1)` whose window is all taken: the moves that free one of its entries, as
+/// (the entry an occupant leaves, the entry it moves to), in the order to make them: each goes to
+/// an entry free by then. The shortest chain (breadth first): with neighbours' windows full too,
+/// an occupant takes the place of one that moves further on (xr61: 24 records found no room by
+/// one move in a table two thirds empty). `taken` gives the record at an entry. `None`: no chain
+/// within [`SEARCH`] occupants.
+pub(super) fn displace(w0: u32, w1: u32, taken: impl Fn(u32) -> Option<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
+    // (entry, the index of the occupant that would move onto it: none for the record's window)
+    let mut seen: Vec<(u32, Option<usize>)> = window(w0, w1).map(|e| (e, None)).collect();
+    let mut at = 0;
+    while at < seen.len() && at < SEARCH {
+        let (o0, o1) = taken(seen[at].0)?;
+        for e in window(o0, o1) {
+            if taken(e).is_none() {
+                let mut moves = vec![(seen[at].0, e)];
+                let mut k = at;
+                while let Some(up) = seen[k].1 {
+                    moves.push((seen[up].0, seen[k].0));
+                    k = up;
+                }
+                return Some(moves);
+            }
+            if !seen.iter().any(|s| s.0 == e) {
+                seen.push((e, Some(at)));
+            }
         }
+        at += 1;
     }
     None
 }
@@ -50,12 +71,32 @@ mod tests {
         }
         let new = records_at(100, 2)[1];
         assert!(window(new.0, new.1).all(|e| table.contains_key(&e)));
-        let (from, to) = displace(new.0, new.1, |e| table.get(&e).copied()).expect("an occupant can move");
+        let moves = displace(new.0, new.1, |e| table.get(&e).copied()).expect("an occupant can move");
+        assert_eq!(moves.len(), 1);
+        let (from, to) = moves[0];
         // The first occupant with room in its own window: the one at 101 (100's window is the
         // same full one), to 104.
         assert_eq!((from, to), (101, 104));
         let mover = table[&from];
         assert!(window(mover.0, mover.1).any(|e| e == to), "the mover stays inside its own window");
+    }
+
+    #[test]
+    fn a_chain_of_moves_opens_a_window_among_full_ones() {
+        // Entries 100..107 all taken; only the occupants of 104.. reach the free ones past 106.
+        let mut table: HashMap<u32, (u32, u32)> = HashMap::new();
+        for e in 100..107 {
+            table.insert(e, records_at(e, 1)[0]);
+        }
+        let new = records_at(100, 2)[1];
+        let moves = displace(new.0, new.1, |e| table.get(&e).copied()).expect("a chain frees an entry");
+        assert!(moves.len() > 1, "{moves:?}");
+        for (from, to) in &moves {
+            let r = table.remove(from).expect("the mover is there");
+            assert!(window(r.0, r.1).any(|e| e == *to), "every mover stays inside its own window");
+            assert!(table.insert(*to, r).is_none(), "it goes to an entry free by then");
+        }
+        assert!(window(new.0, new.1).any(|e| !table.contains_key(&e)));
     }
 
     #[test]

@@ -271,15 +271,19 @@ impl Renderer {
             // The window is full: an occupant moves within its own window (placed_table.rs),
             // written at its new entry before its old one is given away.
             None => match displace(w0, w1, |e| self.placed.taken.get(&e).copied()) {
-                Some((from, to)) => {
-                    let mover = self.placed.taken[&from];
-                    let mover_slot = self.placed.entry_slots.get(&from).copied().unwrap_or(0);
-                    self.heap.set_placed(to, mover.0, mover.1, mover_slot);
-                    self.placed.entries.insert(mover, to);
-                    self.placed.taken.insert(to, mover);
-                    self.placed.entry_slots.insert(to, mover_slot);
-                    self.placed.stats.table_moves += 1;
-                    from
+                Some(moves) => {
+                    for &(from, to) in &moves {
+                        let mover = self.placed.taken[&from];
+                        let mover_slot = self.placed.entry_slots.get(&from).copied().unwrap_or(0);
+                        self.heap.set_placed(to, mover.0, mover.1, mover_slot);
+                        self.placed.entries.insert(mover, to);
+                        self.placed.taken.remove(&from);
+                        self.placed.taken.insert(to, mover);
+                        self.placed.entry_slots.insert(to, mover_slot);
+                        self.placed.stats.table_moves += 1;
+                    }
+                    // The last mover left an entry of this record's window (overwritten below).
+                    moves[moves.len() - 1].0
                 }
                 None => {
                     self.placed.stats.table_full += 1;
