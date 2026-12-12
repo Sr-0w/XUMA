@@ -104,7 +104,7 @@ Section 1, plus:
 | Detile runs cached by shape | vk309: 21 us a texture | **present** (`fill.rs` `runs`) |
 | Fills as a GPU detile batched in the setup job ahead of the lists | texture-latency.md, streaming.md 1 | **present** (`fill.rs`, the setup tape) |
 | Refills put off when the ring is busy (`Prepared::Busy`, `defer`) instead of waiting | `fill.rs`: ring waits 0-171 against 276-291 ms per 45 s | **missing**: the staging bound waits for first fills and refills alike. To port if `waits at the bound` shows up in a run: a refill may wait one Execute, a first fill may not |
-| Upload ring for CPU uploads (a buffer per upload was GTT that grew) | `fill.rs` `upload_info` | not checked (`render/src/ring.rs`) |
+| Rings for transient GPU data (uploads, generated command streams, RT inputs and scratch): a buffer per use was memory that grew | `fill.rs` `upload_info`, `hwrt.rs` lease heaps | **present** (`render/src/ring.rs`: chunks reused once the timeline passed their last use; one ring per owner, no lock: rule 3). Like the staging ring before section 1 it has **no bound and no trim**: a burst's chunks stay. xr56 books 96 MB (indirect) and about 100 MB (RT) there: no action; the accounts `xuma indirect ...` and RT scratch in the budget line are the watch. If they grow, `staging::Ring`'s policy is the one to reuse |
 | Zero pieces shared (`ZERO_BYTES`), row tables | `fill.rs` | not checked |
 
 ### 2.4 Hot paths: allocations and locks
@@ -156,8 +156,7 @@ Section 1, plus:
 1. Read the next run's numbers (section 1's expectations) and decide: evacuation, the owners'
    eviction called from `make_room`, refills put off at the staging bound.
 2. `memory_us` and `queue_us`: blocks made ahead, a submission thread, only if they show.
-3. Not checked yet: the upload ring (`ring.rs`), zero pieces, barriers site by site, the
-   census's cost in `placed.rs` (main agent's).
+3. Not checked yet: zero pieces, barriers site by site.
 
 ## Coordination
 
@@ -167,5 +166,8 @@ Section 1, plus:
   (`FreeList::alloc_aligned` and its test: the free list is the image blocks' too),
   `render/src/renderer.rs` (`fills.set_timeline`), `render/src/renderer/diag.rs` (the staging
   figure of the report is `Fills::staging_report`), `render/src/lib.rs`.
+* Decided with the main agent (2026-12-12): `Images::make_room` calls nothing in `placed.rs`;
+  `placed_pressure` runs at the next Present when the image stats' `limit_waits` or
+  `limit_overruns` grew, and chooses what ends.
 * Not touched: `renderer/placed.rs`, `renderer/census.rs` (main agent); the translator (Fable 1);
   coverage files (Fable 3).
