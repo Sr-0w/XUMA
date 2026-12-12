@@ -58,6 +58,8 @@ pub struct EntryStats {
     pub unaligned_null: u64,
     /// Raw and structured views off the alignment, read by address through the tables.
     pub by_address: u64,
+    /// Buffer views with the console's strided-typed flag (rule 32, not translated).
+    pub strided_typed: u64,
     pub format_null: u64,
     pub textures: u64,
     pub textures_pending: u64,
@@ -161,6 +163,12 @@ pub struct EntryWriter<'a> {
 impl EntryWriter<'_> {
     /// A buffer view over `[base, base + size)` of the title's memory.
     fn buffer(&mut self, slot: u32, class: BufferClass, base: u64, size: u64, format: u32, r: &BufferRange) -> bool {
+        if r.strided_typed {
+            // The console's strided-typed buffer view (its count is a byte offset): no
+            // translation yet; made as if the flag were clear, said aloud.
+            self.stats.strided_typed += 1;
+            umem::loud::fail("xuma-render: a buffer view with the console's strided-typed flag (not translated)", || format!("slot {slot} format {format} range {r:?}"));
+        }
         let Some(access) = Access::of(format, r) else {
             self.stats.format_null += 1;
             self.heap.null_view(slot);
@@ -346,7 +354,7 @@ mod tests {
     /// zero (its tables nulled) before. A typed one reads null, loudly.
     #[test]
     fn an_unaligned_raw_or_structured_view_is_read_by_address() {
-        let typed = Access::of(42, &BufferRange { first: 0, count: 1, stride: 0, raw: false }).unwrap();
+        let typed = Access::of(42, &BufferRange { first: 0, count: 1, stride: 0, raw: false, strided_typed: false }).unwrap();
         for (at, access, direct, want) in [
             (0x1000, Access::Raw, true, Placement::Descriptor),
             (0x1002, Access::Raw, true, Placement::ByAddress),
