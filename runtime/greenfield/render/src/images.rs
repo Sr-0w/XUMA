@@ -970,6 +970,31 @@ impl Images {
         std::mem::take(&mut self.unshown)
     }
 
+    /// The reclaimer (renderer/room.rs): the memory of the images that ended comes back once the
+    /// GPU passed the submissions that may read them (a wait for submitted work only). True when
+    /// some came back.
+    pub fn reclaim_retiring(&mut self, g: &Gpu) -> bool {
+        self.wait_retiring(g)
+    }
+
+    /// Texture copies of title memory that only a later naming would bring back: textures the
+    /// title made as objects, that the GPU does not write, held whole (level 0 on), handed to a
+    /// submission already, and that no descriptor shows now (none of the slots their views were
+    /// written to still shows one). (id, bytes), largest first. Made again when named
+    /// (`declare`, `ensure`): evicting one changes no picture, only its next use's fill.
+    pub fn unshown_copies(&self) -> Vec<(u64, u64)> {
+        let Some(heap) = self.heap.as_ref() else { return Vec::new() };
+        let mut out: Vec<(u64, u64)> = self
+            .by_id
+            .iter()
+            .filter(|(_, i)| !i.fresh && !i.target && !i.depth && i.base == 0 && i.info.desc.flags & 7 == 0 && matches!(i.info.key, frame::texture::TexKey::Object(_)) && matches!(i.info.source, frame::texture::Source::TitleMemory { .. }))
+            .filter(|(_, i)| !i.shown_at.slots().iter().any(|&s| heap.shows(s).is_some_and(|v| i.views.iter().any(|x| x.1 == v))))
+            .map(|(&id, i)| (id, i.bytes))
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+
     /// The inline slots made null since the last call because the image they showed ended.
     pub fn take_unshown_inline(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.unshown_inline)

@@ -427,6 +427,27 @@ const HIGH_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 4;
 const LOW_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 5;
 
 impl Renderer {
+    /// The reclaimer (renderer/room.rs): placed textures no record named for [`IDLE_WRITTEN`]
+    /// Presents end, the idle longest first, until about `bytes` are let go. Returns the bytes let go
+    /// (their memory comes back once the GPU passed the work submitted so far).
+    pub(super) fn placed_evict_idle(&mut self, bytes: u64) -> u64 {
+        let now = self.presents;
+        let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
+        idle.sort_unstable();
+        let mut freed = 0;
+        for (_, id, n) in idle {
+            if freed >= bytes {
+                break;
+            }
+            self.end_placed(id);
+            self.placed.stats.evicted_for_room += 1;
+            freed += n;
+        }
+        freed
+    }
+}
+
+impl Renderer {
     /// At each Present: under pressure (the inline arena three quarters full), the placed textures
     /// idle the longest end, down to [`LOW_WATER`].
     pub(super) fn placed_pressure(&mut self) {

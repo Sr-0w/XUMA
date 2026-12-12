@@ -37,6 +37,7 @@ mod placed;
 mod placed_table;
 mod probe_frame;
 mod review;
+mod room;
 mod targets;
 use crate::gpu::Gpu;
 use crate::heap::{Heap, RAW_TWIN, VIEWS_AT};
@@ -224,6 +225,7 @@ pub struct Renderer {
     coherence: coherence::Coherence,
     /// Write-backs of GPU-written textures read through their title memory (renderer/back.rs).
     back: back::Back,
+    room_stats: room::RoomStats,
     /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
     census: census::Census,
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
@@ -417,6 +419,7 @@ impl Renderer {
             aliases: alias::Aliases::default(),
             coherence: coherence::Coherence::new(),
             back: back::Back::default(),
+            room_stats: room::RoomStats::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
             pixprobe: Default::default(),
@@ -1250,6 +1253,7 @@ impl Renderer {
         self.debug_at_present();
         self.placed_census();
         self.placed_pressure();
+        self.keep_room();
         if self.dumper.as_ref().is_some_and(|d| d.due()) {
             self.audit_textures();
             self.dump_pick_textures();
