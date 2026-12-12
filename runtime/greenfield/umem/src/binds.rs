@@ -225,6 +225,8 @@ pub(crate) struct Batch {
     n: u64,
     groups: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
     images: Vec<(vk::Image, Vec<vk::SparseMemoryBind>)>,
+    /// Binds of levels of sparse resident images (`Memory::bind_image_levels`).
+    levels: Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)>,
     waits: Vec<vk::Semaphore>,
     wvals: Vec<u64>,
     /// The reader timeline value it waits for, binds queued and sent (the bind log).
@@ -647,7 +649,7 @@ impl Memory {
             let _t = crate::span!("bind flush: reap");
             self.reap(st);
         }
-        if st.pending.is_empty() && st.image_pending.is_empty() && !force {
+        if st.pending.is_empty() && st.image_pending.is_empty() && st.level_pending.is_empty() && !force {
             // Nothing queued: the flag may go once every prepared flush was sent (each publish
             // runs under this lock, after the check).
             let taken = o.taken.load(Ordering::Acquire);
@@ -672,7 +674,13 @@ impl Memory {
         for (i, bind) in image_binds {
             match images.iter_mut().find(|g| g.0 == i) { Some(g) => g.1.push(bind), None => images.push((i, vec![bind])) }
         }
-        let sent: usize = groups.iter().map(|g| g.1.len()).sum::<usize>() + images.iter().map(|g| g.1.len()).sum::<usize>();
+        let mut levels: Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)> = Vec::new();
+        let level_binds = std::mem::take(&mut st.level_pending);
+        let queued = queued + level_binds.len();
+        for (i, bind) in level_binds {
+            match levels.iter_mut().find(|g| g.0 == i) { Some(g) => g.1.push(bind), None => levels.push((i, vec![bind])) }
+        }
+        let sent: usize = groups.iter().map(|g| g.1.len()).sum::<usize>() + images.iter().map(|g| g.1.len()).sum::<usize>() + levels.iter().map(|g| g.1.len()).sum::<usize>();
         let n = o.taken.load(Ordering::Acquire) + 1;
         let reader = o.reader.load(Ordering::Acquire);
         let after = if needs_reader { o.reader_submitted.load(Ordering::Acquire) } else { 0 };
@@ -683,7 +691,7 @@ impl Memory {
         // Number and outbox change together under the state lock, so the outbox is in number order.
         o.taken.store(n, Ordering::Release);
         o.mark_dirty();
-        crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, images, waits, wvals, after, queued, sent });
+        crate::lockwait::lock(&o.outbox).unwrap().push_back(Batch { n, groups, images, levels, waits, wvals, after, queued, sent });
         st.stats.bind_flushes += 1;
         st.stats.binds_queued += queued as u64;
         st.stats.binds_sent += sent as u64;
@@ -706,6 +714,7 @@ impl Memory {
                 let Some(b) = crate::lockwait::lock(&o.outbox).unwrap().pop_front() else { break };
                 let infos: Vec<_> = b.groups.iter().map(|(buf, v)| vk::SparseBufferMemoryBindInfo::default().buffer(*buf).binds(v)).collect();
                 let iinfos: Vec<_> = b.images.iter().map(|(img, v)| vk::SparseImageOpaqueMemoryBindInfo::default().image(*img).binds(v)).collect();
+                let linfos: Vec<_> = b.levels.iter().map(|(img, v)| vk::SparseImageMemoryBindInfo::default().image(*img).binds(v)).collect();
                 let (sig, svals) = ([o.tl], [b.n]);
                 // The AMD Windows driver applies a sparse bind's effect without waiting for the bind's
                 // wait semaphores (only its signal waits): gate test T2 found binds landing under work
@@ -736,7 +745,7 @@ impl Memory {
                     }
                 }
                 let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&b.wvals).signal_semaphore_values(&svals);
-                let bi = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).buffer_binds(&infos).image_opaque_binds(&iinfos).signal_semaphores(&sig).push_next(&mut tsi)];
+                let bi = [vk::BindSparseInfo::default().wait_semaphores(&b.waits).buffer_binds(&infos).image_opaque_binds(&iinfos).image_binds(&linfos).signal_semaphores(&sig).push_next(&mut tsi)];
                 let r = {
                     let _t = crate::span!("bind flush: vkQueueBindSparse");
                     unsafe { self.device.queue_bind_sparse(self.sparse_queue, &bi, vk::Fence::null()) }

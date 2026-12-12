@@ -411,6 +411,8 @@ struct State {
     pending: Vec<(vk::Buffer, vk::SparseMemoryBind)>,
     /// Opaque binds of images over title pages (`bind_image_pages`), flushed with `pending`.
     pub(crate) image_pending: Vec<(vk::Image, vk::SparseMemoryBind)>,
+    /// Level binds of sparse resident images, flushed with the others.
+    pub(crate) level_pending: Vec<(vk::Image, vk::SparseImageMemoryBind)>,
     /// True if `pending` contains any unbind (NULL) or overwrite requiring a reader timeline wait.
     pub(crate) pending_needs_reader_wait: bool,
     /// Title ranges of `pending` (start -> end): a range changed twice goes in a flush of its own.
@@ -474,7 +476,7 @@ impl State {
 
     pub(crate) fn new() -> State {
         State { next_block: 0, next_chunk: 0, blocks: HashMap::new(), maps: BTreeMap::new(), chunks: HashMap::new(),
-            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), image_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
+            pools: HashMap::new(), windows: HashMap::new(), pending: Vec::new(), image_pending: Vec::new(), level_pending: Vec::new(), pending_needs_reader_wait: false, pending_ranges: BTreeMap::new(), graveyard: Vec::new(), retiring: Vec::new(),
             by_kind: Default::default(), stats: Stats::default(),
             busy: BTreeMap::new(), busy_chunks: HashMap::new(), waiters: 0, stale: BTreeMap::new(), stale_age: std::collections::VecDeque::new(), stale_count: 0, lazy_now: false, host: BTreeMap::new(), cards: Default::default(), replicas: Default::default() }
     }
@@ -1405,7 +1407,7 @@ impl Drop for Memory {
             let mut st = crate::lockwait::lock(&self.state).unwrap();
             for (&s, m) in st.maps.iter() { let _ = os::map_none(s, m.len); } // teardown: a failure is loud in map_none (C0)
             // Queued binds name the windows and chunks: they run (or are dropped) before those go.
-            st.pending.clear(); st.image_pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
+            st.pending.clear(); st.image_pending.clear(); st.level_pending.clear(); st.pending_ranges.clear(); self.drop_unsent(); self.set_reader_timeline(vk::Semaphore::null());
             self.device.device_wait_idle().ok();
             let ids: Vec<u32> = st.chunks.keys().copied().collect();
             for id in ids { self.destroy_chunk(&mut st, id); }
