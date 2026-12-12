@@ -84,8 +84,8 @@ pub struct Fills {
     /// The runs of part refills, one list a fill, read once by its detile pass.
     part_runs: crate::ring::Ring,
     done: u64,
-    /// What each copy on the refill list owes (absent: the whole texture).
-    owed: HashMap<u64, Owed, BuildHasherDefault<Fx>>,
+    /// What each copy on the refill list owes.
+    owed: OwedBook,
     /// The run tables' memory: host blocks filled linearly, kept (a shape's runs are made once).
     /// One buffer per shape in card memory, as it was, held 1.5 GB of the card in 929 objects
     /// (xr56); the tables are read once per fill, front to back.
@@ -138,6 +138,37 @@ impl Owed {
                 *a = out;
             }
         }
+    }
+}
+
+/// What each copy on the refill list owes since its last fill (pure: the refill path's book).
+#[derive(Default)]
+pub struct OwedBook(HashMap<u64, Owed, BuildHasherDefault<Fx>>);
+
+impl OwedBook {
+    /// Copy `id` owes `more` too.
+    pub fn owe(&mut self, id: u64, more: Owed) {
+        match self.0.get_mut(&id) {
+            Some(o) => o.add(more),
+            None => {
+                self.0.insert(id, more);
+            }
+        }
+    }
+
+    /// What copy `id` owes, taken for its refill (a copy the book does not know owes the whole:
+    /// it was never filled, or its fill was put off before anything was owed).
+    pub fn take(&mut self, id: u64) -> Owed {
+        self.0.remove(&id).unwrap_or(Owed::Whole)
+    }
+
+    /// Copy `id` was filled whole, or went: it owes nothing.
+    pub fn forget(&mut self, id: u64) {
+        self.0.remove(&id);
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -206,7 +237,7 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), by_tiled: HashMap::default(), part_runs: crate::ring::Ring::new("xuma fill part runs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Host, 4 << 20), done: 0, owed: HashMap::default(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), by_tiled: HashMap::default(), part_runs: crate::ring::Ring::new("xuma fill part runs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Host, 4 << 20), done: 0, owed: OwedBook::default(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
         }
     }
 
@@ -449,23 +480,18 @@ impl Fills {
 
     /// Copy `id` owes `more` since its last fill (merged with what it owed).
     pub fn owe(&mut self, id: u64, more: Owed) {
-        match self.owed.get_mut(&id) {
-            Some(o) => o.add(more),
-            None => {
-                self.owed.insert(id, more);
-            }
-        }
+        self.owed.owe(id, more);
     }
 
     /// Copy `id` went (or its owed fill is no more): what it owed is dropped.
     pub fn forget(&mut self, id: u64) {
-        self.owed.remove(&id);
+        self.owed.forget(id);
     }
 
     /// The refill of copy `id` (`img`) for what it owes ([`Fills::refill`]); put off, it still owes
     /// it.
     pub fn refill_owed(&mut self, g: &Gpu, tape: &mut Tape, id: u64, img: &Image, use_value: u64) -> Filled {
-        let owed = self.owed.remove(&id).unwrap_or(Owed::Whole);
+        let owed = self.owed.take(id);
         let r = self.refill(g, tape, img, use_value, &owed);
         if r == Filled::Later {
             self.owe(id, owed);
@@ -737,5 +763,32 @@ mod tests {
         assert_eq!(o, Owed::Whole);
         o.add(Owed::Ranges(vec![(0, 1)]));
         assert_eq!(o, Owed::Whole);
+    }
+
+    /// The refill path's book: a refill put off (`Later`) owes again what it owed, merged with
+    /// the writes reported meanwhile; a first fill (whole) forgets what was owed before it; a copy
+    /// nothing was owed for is refilled whole.
+    #[test]
+    fn a_refill_put_off_owes_again_what_it_owed() {
+        let mut b = OwedBook::default();
+        assert_eq!(b.take(7), Owed::Whole, "unknown: whole");
+        b.owe(7, Owed::Ranges(vec![(100, 10)]));
+        let taken = b.take(7);
+        assert_eq!(taken, Owed::Ranges(vec![(100, 10)]));
+        assert_eq!(b.len(), 0);
+        // Put off: owed again, and a write reported before the retry joins it.
+        b.owe(7, taken);
+        b.owe(7, Owed::Ranges(vec![(105, 20)]));
+        assert_eq!(b.take(7), Owed::Ranges(vec![(100, 25)]));
+        // A first fill put off owes the whole, whatever was reported.
+        b.owe(8, Owed::Ranges(vec![(0, 4)]));
+        b.forget(8);
+        b.owe(8, Owed::Whole);
+        b.owe(8, Owed::Ranges(vec![(0, 4)]));
+        assert_eq!(b.take(8), Owed::Whole);
+        // Gone: nothing kept.
+        b.owe(9, Owed::Whole);
+        b.forget(9);
+        assert_eq!(b.len(), 0);
     }
 }

@@ -344,6 +344,31 @@ impl FreeList {
 }
 
 /// Device memory for structures: chunks with first-fit free lists.
+/// Where an RT allocation the round needs was placed (the budget contract).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// On the card, within its limit.
+    Card,
+    /// On the card, after the reclaimer made room.
+    CardReclaimed,
+    /// In the PC's memory: the card had no room and nothing to give back (slower to trace, never
+    /// wrong; the old renderer placed an RT heap block in the PC's heap the same way).
+    Pc,
+}
+
+/// The order of an RT allocation the round needs: the card within its limit; the card again after
+/// the reclaimer made room; the PC's memory; else refused (`None`: the build is refused, counted).
+/// Never past the card's limit.
+fn place_chunk<B>(mut card: impl FnMut() -> Option<B>, mut room: impl FnMut() -> bool, pc: impl FnOnce() -> Option<B>) -> Option<(B, Placed)> {
+    if let Some(b) = card() {
+        return Some((b, Placed::Card));
+    }
+    if room() && let Some(b) = card() {
+        return Some((b, Placed::CardReclaimed));
+    }
+    pc().map(|b| (b, Placed::Pc))
+}
+
 struct AsHeap {
     chunks: Vec<Option<(Buffer, FreeList)>>,
     chunk: u64,
@@ -364,17 +389,20 @@ impl AsHeap {
         }
         let n = size.max(self.chunk);
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
-        // The card first; at its limit a chunk of the PC's memory, as the old renderer placed an
-        // RT heap block in the PC's heap when the card had no room (slower to trace, never wrong):
-        // a structure refused leaves the title's instances naming nothing.
-        let b = match g.buffer(umem::budget::Account::RtStructure, n, usage, Place::Device) {
-            Ok(b) => b,
-            Err(card) => {
-                let b = g.buffer(umem::budget::Account::RtStructure, n, usage, Place::Host).map_err(|pc| format!("{card}; in the PC's memory: {pc}"))?;
-                self.host_chunks += 1;
-                b
-            }
-        };
+        let acct = umem::budget::Account::RtStructure;
+        let why = std::cell::RefCell::new(String::new());
+        // (The card "within its limit" is the plain allocation until the budget gives one that
+        // refuses past the limit, and the reclaimer is not reachable from here yet: routed to the
+        // memory domain, docs/xuma/audit/stream-rt.md.)
+        let (b, at) = place_chunk(
+            || g.buffer(acct, n, usage, Place::Device).map_err(|e| *why.borrow_mut() = e).ok(),
+            || false,
+            || g.buffer(acct, n, usage, Place::Host).map_err(|e| why.borrow_mut().push_str(&format!("; in the PC's memory: {e}"))).ok(),
+        )
+        .ok_or_else(|| why.borrow().clone())?;
+        if at == Placed::Pc {
+            self.host_chunks += 1;
+        }
         let mut free = FreeList::new(b.size);
         let at = free.alloc(size).expect("a fresh chunk holds its first structure");
         let i = match self.chunks.iter().position(Option::is_none) {
@@ -1540,5 +1568,45 @@ mod tests {
         b.name(0x1000, dst, 5);
         assert!(b.collect(4).structures.is_empty(), "submission 5 reads the source");
         assert_eq!(b.collect(5).structures, vec![src]);
+    }
+
+    /// The placement order: the card, the card after a reclaim that made room, the PC's memory,
+    /// refused; the reclaimer is asked only when the card refused, the PC only when it did not help.
+    #[test]
+    fn an_rt_chunk_goes_to_the_card_then_reclaims_then_the_pc() {
+        use super::{Placed, place_chunk};
+        use std::cell::Cell;
+        let (cards, rooms, pcs) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        // (card answers in order, reclaim helps, pc has room) -> placed
+        for (answers, helps, pc_ok, want) in [
+            (vec![true], false, true, Some(Placed::Card)),
+            (vec![false, true], true, true, Some(Placed::CardReclaimed)),
+            (vec![false], false, true, Some(Placed::Pc)),
+            (vec![false, false], true, true, Some(Placed::Pc)),
+            (vec![false], false, false, None),
+        ] {
+            cards.set(0);
+            rooms.set(0);
+            pcs.set(0);
+            let got = place_chunk(
+                || {
+                    let k = cards.get();
+                    cards.set(k + 1);
+                    answers[k].then_some(1u8)
+                },
+                || {
+                    rooms.set(rooms.get() + 1);
+                    helps
+                },
+                || {
+                    pcs.set(pcs.get() + 1);
+                    pc_ok.then_some(2u8)
+                },
+            );
+            assert_eq!(got.map(|g| g.1), want, "{answers:?} {helps} {pc_ok}");
+            assert_eq!(cards.get(), answers.len(), "the card asked again only after a reclaim that helped");
+            assert_eq!(rooms.get(), usize::from(!answers[0]));
+            assert_eq!(pcs.get(), usize::from(want.is_none() || want == Some(Placed::Pc)));
+        }
     }
 }
