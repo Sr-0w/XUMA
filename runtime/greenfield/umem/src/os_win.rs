@@ -72,6 +72,13 @@ pub(crate) enum OsHandle {
         ptr: *mut u8,
         len: u64,
     },
+    /// Memory Vulkan allocates in VRAM for GPU-only title memory (`make_native_chunk`): no OS
+    /// object, no CPU view at a title address. `ptr`: its mapping at the driver's address when the
+    /// type is host-visible (BAR), for our own writers only; null otherwise.
+    Native {
+        ptr: *mut u8,
+        len: u64,
+    },
     #[cfg(test)]
     Fake(i32),
 }
@@ -99,6 +106,7 @@ impl std::fmt::Debug for OsHandle {
             Self::Private { len, .. } => write!(f, "Private({len:#x})"),
             Self::PlaceholderPrivate { addr, len } => write!(f, "PlaceholderPrivate({addr:#x}, {len:#x})"),
             Self::External { len, .. } => write!(f, "External({len:#x})"),
+            Self::Native { len, .. } => write!(f, "Native({len:#x})"),
             Self::Fake(id) => write!(f, "Fake({id})"),
         }
     }
@@ -107,6 +115,11 @@ impl std::fmt::Debug for OsHandle {
 impl OsHandle {
     pub(crate) fn dummy() -> Self {
         Self::External { ptr: null_mut(), len: 0 }
+    }
+
+    /// Memory Vulkan allocates for GPU-only title memory (no CPU view at a title address).
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self, Self::Native { .. })
     }
 
     pub(crate) fn can_alias(&self) -> bool {
@@ -697,6 +710,7 @@ pub(crate) unsafe fn read_backing(handle: &OsHandle, off: u64, out: &mut [u8]) -
         OsHandle::Private { ptr, len } => (*ptr, *len),
         OsHandle::PlaceholderPrivate { addr, len } => (*addr as *mut u8, *len),
         OsHandle::External { ptr, len } => (*ptr, *len),
+        OsHandle::Native { ptr, len } => (*ptr, *len),
         #[cfg(test)]
         OsHandle::Fake(_) => return Err(Error::Invalid("fake handle")),
     };
@@ -713,6 +727,7 @@ pub(crate) unsafe fn hash_sample(handle: &OsHandle, off: u64, len: usize) -> Opt
         OsHandle::Private { ptr, len } => (*ptr, *len),
         OsHandle::PlaceholderPrivate { addr, len } => (*addr as *mut u8, *len),
         OsHandle::External { ptr, len } => (*ptr, *len),
+        OsHandle::Native { ptr, len } => (*ptr, *len),
         #[cfg(test)]
         OsHandle::Fake(_) => return None,
     };
@@ -750,6 +765,8 @@ pub(crate) unsafe fn release_handle(handle: OsHandle) {
             }
         }
         OsHandle::External { .. } => {}
+        // Its mapping goes with the memory (vkFreeMemory).
+        OsHandle::Native { .. } => {}
         #[cfg(test)]
         OsHandle::Fake(_) => {}
     }
@@ -823,6 +840,16 @@ pub(crate) fn abort_process() {
 
 /// Returns `true` when `[addr, addr + len)` is an already-committed private Win32 allocation
 /// (e.g. from `XMemVirtualAlloc`) rather than a `umem` placeholder or section view.
+/// Gives back the pages of the caller's own committed private range `[addr, addr + len)`, keeping it
+/// reserved with no access (GPU-only title memory has no page on the CPU side).
+pub(crate) unsafe fn decommit_private(addr: usize, len: u64) -> Result<()> {
+    let len_usize = usize::try_from(len).map_err(|_| Error::Invalid("length overflow"))?;
+    if VirtualFree(addr as *mut c_void, len_usize, MEM_DECOMMIT) == 0 {
+        return Err(os_err());
+    }
+    Ok(())
+}
+
 pub(crate) fn is_committed_private(addr: usize, len: u64) -> bool {
     let Ok(len_usize) = usize::try_from(len) else { return false };
     let Some(end) = addr.checked_add(len_usize) else { return false };
@@ -894,6 +921,50 @@ pub(crate) fn needs_64k_suballoc() -> bool {
     true
 }
 
+/// Host-pointer imports made so far (every chunk of host memory; none for GPU-only memory).
+pub(crate) static HOST_IMPORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A chunk of VRAM Vulkan allocates, for GPU-only title memory (`Memory::commit_gpu_only`): a
+/// device-local type, host-visible (BAR) when the device has one so our own writers (DirectStorage
+/// destinations) reach it at the driver's address; bound sparse into the windows like every chunk.
+/// No host import: nothing here is the subject of VUID-VkSparseMemoryBind-memory-02731.
+pub(crate) unsafe fn make_native_chunk(mem: &Memory, size: u64, account: crate::budget::Account) -> Result<RawChunk> {
+    let _t = crate::span!("vk new_native_chunk");
+    let _tag = memreport::tag("umem chunk native vram");
+    let buffer = mem.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(crate::TITLE_BUFFER_USAGE), None).map_err(Error::from)?;
+    let req = mem.device.get_buffer_memory_requirements(buffer);
+    let mp = mem.instance.get_physical_device_memory_properties(mem.pdev);
+    type F = vk::MemoryPropertyFlags;
+    let find = |want: F, not: F| (0..mp.memory_type_count).find(|&i| {
+        let f = mp.memory_types[i as usize].property_flags;
+        req.memory_type_bits & (1 << i) != 0 && f.contains(want) && !f.intersects(not)
+    });
+    let amd = F::from_raw(0x40 | 0x80); // DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD: not for title memory
+    let ty = find(F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT, amd).or_else(|| find(F::DEVICE_LOCAL, amd | F::HOST_VISIBLE));
+    let Some(ty) = ty else {
+        mem.device.destroy_buffer(buffer, None);
+        return Err(Error::NoMemoryType(Kind::Vram));
+    };
+    let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let memory = match crate::budget::allocate_memory(&mem.device, &vk::MemoryAllocateInfo::default().allocation_size(req.size.max(size)).memory_type_index(ty).push_next(&mut flags), account) {
+        Ok(m) => m,
+        Err(e) => {
+            mem.device.destroy_buffer(buffer, None);
+            return Err(if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY { Error::OutOfMemory(Kind::Vram) } else { e.into() });
+        }
+    };
+    let fail = |e: vk::Result| {
+        mem.device.destroy_buffer(buffer, None);
+        crate::budget::free_memory(&mem.device, memory);
+        Error::from(e)
+    };
+    mem.device.bind_buffer_memory(buffer, memory, 0).map_err(fail)?;
+    let visible = mp.memory_types[ty as usize].property_flags.contains(F::HOST_VISIBLE);
+    let ptr = if visible { mem.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(fail)? as *mut u8 } else { null_mut() };
+    let da = mem.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+    Ok(RawChunk { memory, buffer, handle: OsHandle::Native { ptr, len: size }, device_address: da, mem_type: ty, account })
+}
+
 unsafe fn import_host_pointer_chunk(
     mem: &Memory,
     kind: Kind,
@@ -927,6 +998,7 @@ unsafe fn import_host_pointer_chunk(
         )
         .map_err(Error::from)?;
 
+    HOST_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let req = mem.device.get_buffer_memory_requirements(buffer);
     let mut hp_props = vk::MemoryHostPointerPropertiesEXT::default();
     if let Err(e) = (mem.ext.dev.fp().get_memory_host_pointer_properties_ext)(

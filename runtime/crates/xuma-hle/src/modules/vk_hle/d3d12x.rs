@@ -23,7 +23,7 @@ extern "system" fn create_device(
         xuma_gpu_vk::resource::use_page_mapper(super::xmem::map_alias);
         xuma_gpu_vk::resource::use_many_page_mapper(super::xmem::map_aliases);
         xuma_gpu_vk::resource::use_identity_hash(super::xmem::identity_hash);
-        // The GPU's writes the CPU emulates (timestamps) may land in GPU-only views (xmem `gpu_only_space`).
+        // The GPU's writes the CPU emulates (timestamps) may land in GPU-only views (xmem `no_cpu_space`).
         xuma_gpu_vk::resource::use_title_writer(super::xmem::write_title);
         // The lists' upload memory is the card's memory where the title's is (umem).
         if super::umem::enabled() {

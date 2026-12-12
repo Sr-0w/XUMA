@@ -127,8 +127,14 @@ extern "C" fn commit(args: *mut c_void) -> i32 {
 
 extern "C" fn commit_attr(args: *mut c_void) -> i32 {
     entry(args, |c, m| {
-        let Some(k) = Kind::from_xbox_attributes(c.a[0] as u32) else { return 1 };
-        match m.commit_prot(k, c.a[1] as usize, c.a[2], prot_of(c.a[3])) {
+        // Placed by the protection's CPU and GPU bits (umem protection.rs): GPU-only memory is native
+        // VRAM (no host import, no CPU view); memory both see is a host page; no GPU access: not ours.
+        let placed = match umem::protection::placement(c.a[0] as u32) {
+            None => return 1,
+            Some(umem::Placement::GpuOnly) => m.commit_gpu_only(c.a[1] as usize, c.a[2]),
+            Some(umem::Placement::Host(k)) => m.commit_prot(k, c.a[1] as usize, c.a[2], prot_of(c.a[3])),
+        };
+        match placed {
             Ok(b) => { out_block(c, &b); blocks().as_mut().unwrap().insert(b.id, b); 0 }
             Err(e) => fail(e),
         }
@@ -314,8 +320,16 @@ extern "C" fn last_error(args: *mut c_void) -> i32 {
 const FUNCS: [Entry; OP_COUNT] = [
     init, commit, commit_attr, view, unview, decommit, protect,
     pool_create, pool_view, pool_release, pool_destroy, pool_kind, locate, stats,
-    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync, live_arm, c0_check,
+    budget, gpu_copy, gpu_fill, last_error, live_events, live_stats, live_done, live_guards, cpu_read_slow, live_window, live_remap, live_remaps, live_hotkey, live_frame, live_overlay, live_sync, live_arm, c0_check, write_native,
 ];
+
+extern "C" fn write_native(args: *mut c_void) -> i32 {
+    entry(args, |c, m| {
+        // SAFETY: the caller passes `a2` readable bytes at `a1` (xuma-hle xmem `write_title`).
+        let data = unsafe { std::slice::from_raw_parts(c.a[1] as *const u8, c.a[2] as usize) };
+        m.write_native(c.a[0] as usize, data).map_or_else(fail, |_| 0)
+    })
+}
 
 extern "C" fn c0_check(args: *mut c_void) -> i32 {
     entry(args, |c, m| { c.ret = m.c0_check_sample(c.a[0] as usize) as i64; 0 })

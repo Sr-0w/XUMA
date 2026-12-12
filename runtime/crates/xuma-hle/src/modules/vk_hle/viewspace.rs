@@ -1,10 +1,12 @@
 //! Through which of the title's view spaces each page of umem's pool has been shown (row 5a, placement).
 //!
 //! The title reserves big address ranges for views of its physical pages, each with the console's protection: on
-//! the title a 24 GiB GPU-only space (0x801), a 24 GiB CPU-only cached one (0x4) 0x6_0000_0000 below it,
-//! a write-combined one (0x2404) and a cached GPU one (0x2004). A page shown only through spaces the CPU cannot read
-//! (GPU-only) or reads uncached (write-combined) is a page no CPU code reads on the console: it may be VRAM here.
-//! A page shown through a cached CPU space may be read by the title's CPU code, so it must stay GTT cached.
+//! the title a 24 GiB space with no access at all (0x801: CPU no access, 0x800 = GPU no access), a 24 GiB CPU-only
+//! cached one (0x4) 0x6_0000_0000 below it, a write-combined one (0x2404) and a cached CPU+GPU one (0x2004). The
+//! protection is decoded by its CPU and GPU bits (umem `protection.rs`). A space whose protection gives the CPU no
+//! access gets no CPU mapping here (xmem `no_cpu_space`), as the console's CPU cannot reach it. Every pool page of
+//! the reference title is shown through a CPU read-write space too (the census below), so its pages stay host
+//! memory the CPU sees (docs/xuma/umem-conformance-study.md, "The console contract").
 //! This module keeps, per 64 KiB pool page, the set of space classes it has been shown in, and sums them up for the
 //! umem summary line. Cost: one map lookup and one hash insert per view, on the mapping threads.
 use std::collections::{BTreeMap, HashMap};
@@ -14,29 +16,29 @@ const PAGE: u64 = 64 << 10;
 
 /// Class bits of a view space (by its console protection).
 pub(crate) const CPU_CACHED: u8 = 1;
-pub(crate) const GPU_ONLY: u8 = 2;
+/// The CPU has no access (the console's CPU protection is no-access; the GPU's is whatever its bits say: 0x801
+/// gives the GPU none either). Read as "GPU-only" until 2026-12-12 (0x800 is GPU no access).
+pub(crate) const NO_CPU: u8 = 2;
 pub(crate) const WRITE_COMBINED: u8 = 4;
 pub(crate) const BOTH_CACHED: u8 = 8;
 pub(crate) const UNKNOWN: u8 = 16;
 
-/// Console protection bits: GPU access without CPU access, write-combined, GPU access (cached).
-const P_GPU_NO_CPU: u32 = 0x800;
-const P_WRITE_COMBINE: u32 = 0x400;
-const P_GPU: u32 = 0x2000;
-
-/// The class of a view space asked for with console protection `protect`.
+/// The class of a view space asked for with console protection `protect`, by its CPU and GPU bits (umem
+/// `Protection`): no CPU access (whatever the GPU's: 0x801 gives neither) -> NO_CPU; CPU write-combined ->
+/// WRITE_COMBINED; CPU and GPU access -> BOTH_CACHED; CPU alone -> CPU_CACHED.
 pub(crate) fn class(protect: u32) -> u8 {
-    if protect & P_GPU_NO_CPU != 0 {
-        GPU_ONLY
-    } else if protect & P_WRITE_COMBINE != 0 {
-        WRITE_COMBINED
-    } else if protect & P_GPU != 0 {
-        BOTH_CACHED
-    } else if protect & 0xff == 0x01 {
-        // Asked as PAGE_NOACCESS: the title sets the protection itself later (VirtualProtect), so the space says
-        // nothing yet; and the CPU probe must not sample it (its restore would undo the title's own change: placement
-        // b4 retry 2 crashed on a write to 0x6541220 there).
+    let p = umem::Protection::decode(protect);
+    if protect == 0x01 {
+        // Asked as plain PAGE_NOACCESS, with no GPU bit: the space says nothing yet (a protection could be set
+        // later), and the CPU probe must not sample it (its restore would undo such a change: placement b4 retry 2
+        // crashed on a write to 0x6541220 there).
         UNKNOWN
+    } else if !p.cpu_access() {
+        NO_CPU
+    } else if p.cpu_write_combine {
+        WRITE_COMBINED
+    } else if p.gpu_access() {
+        BOTH_CACHED
     } else {
         CPU_CACHED
     }
@@ -54,7 +56,7 @@ struct State {
     hle: std::collections::HashSet<u64>,
     /// Shown now: view page (address / 64 KiB) -> (pool page, class).
     views: HashMap<usize, (u64, u8)>,
-    /// Shown now: pool page -> views per class bit (CPU_CACHED, GPU_ONLY, WRITE_COMBINED, BOTH_CACHED, UNKNOWN).
+    /// Shown now: pool page -> views per class bit (CPU_CACHED, NO_CPU, WRITE_COMBINED, BOTH_CACHED, UNKNOWN).
     now: HashMap<u64, [u16; 5]>,
 }
 
@@ -76,7 +78,7 @@ fn class_in(spaces: &BTreeMap<usize, (usize, u8)>, at: usize) -> u8 {
 }
 
 /// Destination pages of page-mapping copies (xmem `map_aliases`) per class bit of the space they land in
-/// (CPU_CACHED, GPU_ONLY, WRITE_COMBINED, BOTH_CACHED, UNKNOWN), and unmapped ones (index 5). Diagnostic
+/// (CPU_CACHED, NO_CPU, WRITE_COMBINED, BOTH_CACHED, UNKNOWN), and unmapped ones (index 5). Diagnostic
 /// (lazy CPU views): a copy destination in a space the console's CPU cannot reach needs no CPU view.
 static COPY_DEST: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -198,7 +200,7 @@ fn probe_line(s: &State) -> String {
 }
 
 fn class_name(bits: u8) -> String {
-    let n: Vec<&str> = [(CPU_CACHED, "cpu"), (GPU_ONLY, "gpu"), (WRITE_COMBINED, "wc"), (BOTH_CACHED, "both"), (UNKNOWN, "?")]
+    let n: Vec<&str> = [(CPU_CACHED, "cpu"), (NO_CPU, "nocpu"), (WRITE_COMBINED, "wc"), (BOTH_CACHED, "both"), (UNKNOWN, "?")]
         .iter()
         .filter(|(b, _)| bits & b != 0)
         .map(|&(_, n)| n)
@@ -216,7 +218,7 @@ pub(crate) fn line() -> String {
         *per.entry(a).or_default().entry(bits).or_default() += PAGE;
     }
     let name = |bits: u8| -> String {
-        let n: Vec<&str> = [(CPU_CACHED, "cpu"), (GPU_ONLY, "gpu"), (WRITE_COMBINED, "wc"), (BOTH_CACHED, "both"), (UNKNOWN, "?")]
+        let n: Vec<&str> = [(CPU_CACHED, "cpu"), (NO_CPU, "nocpu"), (WRITE_COMBINED, "wc"), (BOTH_CACHED, "both"), (UNKNOWN, "?")]
             .iter()
             .filter(|(b, _)| bits & b != 0)
             .map(|&(_, n)| n)
@@ -255,7 +257,7 @@ pub(crate) fn line() -> String {
     let hle = hle.iter().map(|((a, b), by)| format!("alloc {} MB {}: {}", s.allocations.get(a).map_or(0, |l| l >> 20), class_name(*b), by >> 20)).collect::<Vec<_>>().join(", ");
     #[cfg(windows)]
     let probe = if super::cpuprobe::on() { format!(" || CPU probe: {}", probe_line(&s)) } else { String::new() };
-    let dest: Vec<String> = ["cpu", "gpu", "wc", "both", "?", "unmapped"]
+    let dest: Vec<String> = ["cpu", "nocpu", "wc", "both", "?", "unmapped"]
         .iter()
         .zip(&COPY_DEST)
         .map(|(n, c)| format!("{n} {}", c.load(std::sync::atomic::Ordering::Relaxed)))
@@ -269,7 +271,10 @@ mod tests {
 
     #[test]
     fn classes_follow_the_console_protection() {
-        assert_eq!(class(0x801), GPU_ONLY);
+        // Every protection word the reference title asks for (docs/xuma/umem-conformance-study.md).
+        assert_eq!(class(0x801), NO_CPU, "CPU no access, GPU no access (0x800)");
+        assert_eq!(class(0x2001), NO_CPU, "GPU read-write, CPU none: was read as both-cached");
+        assert_eq!(class(0x42404), WRITE_COMBINED);
         assert_eq!(class(0x4), CPU_CACHED);
         assert_eq!(class(0x2404), WRITE_COMBINED);
         assert_eq!(class(0x2004), BOTH_CACHED);

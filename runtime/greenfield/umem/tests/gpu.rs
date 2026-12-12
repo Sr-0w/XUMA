@@ -318,7 +318,9 @@ fn xbox_attributes() {
     assert_eq!(Kind::from_xbox_attributes(0x2004), Some(Kind::GttCached));
     assert_eq!(Kind::from_xbox_attributes(0x22004), Some(Kind::GttCached));
     assert_eq!(Kind::from_xbox_attributes(0x4), None);
-    assert_eq!(Kind::from_xbox_attributes(0x801), Some(Kind::Vram));
+    // 0x801: CPU no access and GPU no access (0x800 is GRAPHICS_NOACCESS): not GPU memory.
+    assert_eq!(Kind::from_xbox_attributes(0x801), None);
+    assert_eq!(Kind::from_xbox_attributes(0x2001), Some(Kind::Vram), "GPU-only: native VRAM, booked VRAM");
 }
 
 #[test]

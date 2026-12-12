@@ -10,6 +10,11 @@
 //! `umem-proto cost`     sparse bind cost of one 16 GiB window (today's size, beyond maxBufferSize:
 //!                       measurement only) against one 2 GiB window, empty and with title-like
 //!                       background ranges already bound.
+//!                       Then K2: one flush of N binds (N = 1, 16, 128, 1024; single 64 KiB
+//!                       pages and 4 MiB extents) into a 16 GiB and a 2 GiB window holding 16384
+//!                       ranges, and into a 2 GiB window whose range a seam mirrors (each bind
+//!                       twice); K3: the device heaps' budget and use before and after the 64
+//!                       windows, 8 seams and 256 MiB of binds (windows and seams hold no memory).
 //! `umem-proto all`      all three.
 //!
 //! Each property prints PASS/FAIL; validation messages are listed under the step that raised them.
@@ -49,6 +54,8 @@ fn main() {
     }
     if what == "cost" || what == "all" {
         cost(&ctx, &mut results);
+        batches(&ctx, &mut results);
+        budget(&ctx, &mut results);
     }
     tools.destroy(&ctx);
     let ok = report(&results);
@@ -778,4 +785,144 @@ fn cost(ctx: &Ctx, results: &mut Vec<Outcome>) {
         }
         outcome(results, &name, r);
     }
+}
+
+/// K2: one flush of N binds, by window size and with a seam mirroring the range.
+fn batches(ctx: &Ctx, results: &mut Vec<Outcome>) {
+    println!();
+    println!("== K2: bind cost per flush, real batch sizes");
+    let page = 64 * KIB;
+    let fl = vk::BufferCreateFlags::SPARSE_BINDING
+        | vk::BufferCreateFlags::SPARSE_RESIDENCY
+        | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+        | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+    let name = "K2 bind+wait per flush: 16 GiB window, 2 GiB window, 2 GiB window + seam";
+    step(name);
+    let r = (|| -> Result<String, String> {
+        let make = |size: u64, at: u64| -> Result<vk::Buffer, String> {
+            let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(at);
+            unsafe { ctx.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(title_usage()).flags(fl).push_next(&mut cap), None) }.map_err(|e| format!("{e}"))
+        };
+        let w16 = make(16 * GIB, BIAS + 0x400_0000_0000)?;
+        let w2 = make(2 * GIB, BIAS + 0x440_0000_0000)?;
+        let seam = make(2 * GIB, BIAS + 0x480_0000_0000)?;
+        let req = unsafe { ctx.device.get_buffer_memory_requirements(w2) };
+        let ty = ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE).ok_or("no VRAM type")?;
+        let background = 16384u64;
+        // 1 GiB of background pages + 512 MiB for the timed binds (within maxMemoryAllocationSize).
+        let mem = ctx.alloc(background * page + 512 * MIB, ty, true)?;
+        // Title-like background: every other page of 2 GiB of the 16 GiB window, of the 2 GiB windows' upper half.
+        let bg = |b: vk::Buffer, base: u64| -> Vec<(vk::Buffer, vk::SparseMemoryBind)> { (0..background).map(|i| (b, sparse_bind(base + 2 * i * page, page, mem, i * page))).collect() };
+        ctx.bind(&bg(w16, 4 * GIB))?;
+        ctx.bind(&bg(w2, GIB))?;
+        ctx.bind(&bg(seam, GIB))?;
+        let moff0 = background * page;
+        let mut lines = Vec::new();
+        for (what, len) in [("64 KiB pages", page), ("4 MiB extents", 4 * MIB)] {
+            for n in [1u64, 16, 128, 1024] {
+                // Every bind of a flush on its own range (stride 2*len within the lower 1 GiB).
+                if 2 * n * len > GIB || n * len > 512 * MIB { continue; }
+                // Binds at stride 2*len in the lower half (below the background), then their unbinds.
+                let set = |b: vk::Buffer, m: vk::DeviceMemory| -> Vec<(vk::Buffer, vk::SparseMemoryBind)> {
+                    (0..n).map(|i| (b, sparse_bind(2 * i * len, len, m, if m == vk::DeviceMemory::null() { 0 } else { moff0 + i * len }))).collect()
+                };
+                let time = |b: &[(vk::Buffer, vk::SparseMemoryBind)]| -> Result<f64, String> {
+                    let s = Instant::now();
+                    ctx.bind(b)?;
+                    Ok(s.elapsed().as_secs_f64() * 1e3)
+                };
+                let mut best = [f64::MAX; 6];
+                for _ in 0..3 {
+                    best[0] = best[0].min(time(&set(w16, mem))?);
+                    best[1] = best[1].min(time(&set(w16, vk::DeviceMemory::null()))?);
+                    best[2] = best[2].min(time(&set(w2, mem))?);
+                    best[3] = best[3].min(time(&set(w2, vk::DeviceMemory::null()))?);
+                    // The same binds into the window and its seam, in one flush (umem mirrors them).
+                    best[4] = best[4].min(time(&[set(w2, mem), set(seam, mem)].concat())?);
+                    best[5] = best[5].min(time(&[set(w2, vk::DeviceMemory::null()), set(seam, vk::DeviceMemory::null())].concat())?);
+                }
+                let l = format!(
+                    "{n:5} x {what}: 16 GiB {:.2}/{:.2} ms, 2 GiB {:.2}/{:.2} ms, 2 GiB + seam {:.2}/{:.2} ms (bind/unbind)",
+                    best[0], best[1], best[2], best[3], best[4], best[5]
+                );
+                println!("    {l}");
+                lines.push(l);
+            }
+        }
+        let un = |b: vk::Buffer, base: u64| -> Vec<(vk::Buffer, vk::SparseMemoryBind)> { (0..background).map(|i| (b, sparse_bind(base + 2 * i * page, page, vk::DeviceMemory::null(), 0))).collect() };
+        ctx.bind(&[un(w16, 4 * GIB), un(w2, GIB), un(seam, GIB)].concat())?;
+        unsafe {
+            ctx.device.free_memory(mem, None);
+            for b in [w16, w2, seam] {
+                ctx.device.destroy_buffer(b, None);
+            }
+        }
+        Ok(format!("{} batch rows (listed above), best of 3, each window holding {background} ranges", lines.len()))
+    })();
+    outcome(results, name, r);
+}
+
+/// K3: what the windows and seams cost in device memory (VK_EXT_memory_budget).
+fn budget(ctx: &Ctx, results: &mut Vec<Outcome>) {
+    println!();
+    println!("== K3: heap budget and use around the windows, seams and binds");
+    let name = "K3 VRAM budget: 64 windows + 8 seams + 256 MiB bound";
+    step(name);
+    let r = (|| -> Result<String, String> {
+        if !has(&ctx.dev_exts, ash::ext::memory_budget::NAME) {
+            return Err("SKIP VK_EXT_memory_budget absent".into());
+        }
+        let read = || {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            unsafe { ctx.instance.get_physical_device_memory_properties2(ctx.pdev, &mut p) };
+            let n = ctx.mem_props.memory_heap_count as usize;
+            (0..n).map(|h| (b.heap_budget[h], b.heap_usage[h])).collect::<Vec<_>>()
+        };
+        let show = |label: &str, v: &[(u64, u64)]| {
+            let s: Vec<String> = v.iter().enumerate().map(|(h, (b, u))| format!("heap {h}: used {} MiB of {} MiB", u / MIB, b / MIB)).collect();
+            println!("    {label}: {}", s.join("; "));
+        };
+        let before = read();
+        show("before", &before);
+        let fl = vk::BufferCreateFlags::SPARSE_BINDING
+            | vk::BufferCreateFlags::SPARSE_RESIDENCY
+            | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
+            | if ctx.aliased { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() };
+        let mut bufs = Vec::new();
+        for k in 0..72u64 {
+            // 64 windows, then 8 seams in their own region.
+            let at = if k < 64 { BIAS + 0x500_0000_0000 + k * 2 * GIB } else { 0x1000_0000_0000 + (k - 64) * 2 * GIB };
+            let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(at);
+            let b = unsafe { ctx.device.create_buffer(&vk::BufferCreateInfo::default().size(2 * GIB).usage(title_usage()).flags(fl).push_next(&mut cap), None) }.map_err(|e| format!("buffer {k}: {e}"))?;
+            bufs.push(b);
+        }
+        let made = read();
+        show("64 windows + 8 seams made", &made);
+        let req = unsafe { ctx.device.get_buffer_memory_requirements(bufs[0]) };
+        let ty = ctx.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE).ok_or("no VRAM type")?;
+        let mem = ctx.alloc(256 * MIB, ty, true)?;
+        let allocated = read();
+        show("256 MiB VRAM allocated", &allocated);
+        // The same 256 MiB bound in a window and in the seam over it: one memory, two views.
+        ctx.bind(&[(bufs[3], sparse_bind(0, 256 * MIB, mem, 0)), (bufs[64], sparse_bind(0, 256 * MIB, mem, 0))])?;
+        let bound = read();
+        show("bound in a window and a seam", &bound);
+        ctx.bind(&[(bufs[3], sparse_bind(0, 256 * MIB, vk::DeviceMemory::null(), 0)), (bufs[64], sparse_bind(0, 256 * MIB, vk::DeviceMemory::null(), 0))])?;
+        unsafe {
+            ctx.device.free_memory(mem, None);
+            for b in bufs {
+                ctx.device.destroy_buffer(b, None);
+            }
+        }
+        let vram = (0..ctx.mem_props.memory_heap_count as usize).find(|&h| ctx.mem_props.memory_heaps[h].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).unwrap_or(0);
+        let d = |a: &[(u64, u64)], b: &[(u64, u64)]| b[vram].1 as i64 - a[vram].1 as i64;
+        Ok(format!(
+            "VRAM heap use: +{} MiB for 72 sparse buffers of 2 GiB (page tables), +{} MiB for the 256 MiB allocation, +{} MiB for binding it twice",
+            d(&before, &made) / MIB as i64,
+            d(&made, &allocated) / MIB as i64,
+            d(&allocated, &bound) / MIB as i64
+        ))
+    })();
+    outcome(results, name, r);
 }

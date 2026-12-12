@@ -219,7 +219,7 @@ impl Ctx {
                 .dynamic_rendering(true)
                 .synchronization2(true);
             let mut want_exts: Vec<*const i8> = Vec::new();
-            for e in [ash::ext::external_memory_host::NAME, ash::khr::external_memory_win32::NAME] {
+            for e in [ash::ext::external_memory_host::NAME, ash::khr::external_memory_win32::NAME, ash::ext::memory_budget::NAME] {
                 if has(&dev_exts, e) {
                     want_exts.push(e.as_ptr());
                 }

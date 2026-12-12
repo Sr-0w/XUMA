@@ -58,6 +58,8 @@ pub mod replica;
 mod mapping;
 mod publish;
 mod seams;
+pub mod protection;
+pub use protection::{Placement, Protection};
 pub use publish::observe_publications;
 pub mod loud;
 pub mod osfault;
@@ -115,19 +117,17 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 3] = [Kind::Vram, Kind::GttCached, Kind::GttWriteCombined];
 
-    /// Map Xbox memory attributes to a placement. `None` = CPU-only, not ours.
-    /// Inferred from measured values: GPU bits are 0x2000 (cached GPU memory)
-    /// and 0x800 (GPU memory without CPU access, e.g. 0x801: biggest GPU reads);
-    /// 0x400 = write-combined.
-    /// 0x2404 / 0x801 -> VRAM; 0x2004 / 0x22004 -> GTT cached; 0x4 -> None.
-    /// Decide by the allocation attributes, never by the current protection.
+    /// The kind (books and host memory type) of title memory committed with the console's page
+    /// protection `attr`, decoded by its CPU and GPU bits ([`protection::placement`]). None: the GPU
+    /// has no access (CPU-only memory, or 0x801: no access at all), so it is not ours. GPU-only
+    /// memory ([`protection::Placement::GpuOnly`]) is booked in VRAM: it is native VRAM
+    /// ([`Memory::commit_gpu_only`]). 0x2404 -> VRAM kind (CPU write-combined, a host page);
+    /// 0x2004 / 0x22004 -> GTT cached; 0x4 / 0x801 -> None. Decide by the allocation's protection.
     pub fn from_xbox_attributes(attr: u32) -> Option<Kind> {
-        const GPU_CACHED: u32 = 0x2000;
-        const GPU_NO_CPU: u32 = 0x800;
-        const WRITE_COMBINE: u32 = 0x400;
-        if attr & (GPU_CACHED | GPU_NO_CPU) == 0 { None }
-        else if attr & (WRITE_COMBINE | GPU_NO_CPU) != 0 { Some(Kind::Vram) }
-        else { Some(Kind::GttCached) }
+        match protection::placement(attr)? {
+            protection::Placement::Host(k) => Some(k),
+            protection::Placement::GpuOnly => Some(Kind::Vram),
+        }
     }
     fn index(self) -> usize { self as usize }
 }
@@ -295,6 +295,9 @@ pub struct Stats {
     pub lookup_busy: u64,
     /// Seams made (`seams.rs`): window borders a GPU range crossed.
     pub seams_made: u64,
+    /// GPU-only title memory committed in native VRAM (`commit_gpu_only`): blocks and bytes so far.
+    pub gpu_only_commits: u64,
+    pub gpu_only_bytes: u64,
 }
 
 /// A chunk's Vulkan objects before they are booked (`Memory::make_chunk`, `Memory::enter_chunk`).
