@@ -810,11 +810,6 @@ impl Runner {
 /// fail the run; one that passes does (the entry is stale). Each is listed in
 /// docs/xuma/shader-conformance.md.
 pub(super) const KNOWN: &[(&str, &str, &str)] = &[
-    // The D3D12 host's lowering takes a structured view's record count from a raw view (bytes
-    // over the stride) and the D3D12 test host binds a structured one: 64 records read as 4.
-    // The chain a run uses (Vulkan) is right.
-    ("mem/structured and typed loads", "d3d12", "the D3D12 test host's structured views"),
-    ("mem/size of typed and structured buffers", "d3d12", "the D3D12 test host's structured views"),
     // The console compiler's product prefix (a parallel-prefix network with lane permutes and
     // lane writes) is not followed by the whole-wave simulation: refused, not mistranslated.
     ("wave/prefix products", "both", "the product prefix's network is not simulated"),

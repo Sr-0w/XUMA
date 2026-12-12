@@ -1344,11 +1344,15 @@ impl Host {
                                 0,
                                 D3D12_BUFFER_SRV_FLAG_NONE,
                             ),
-                            Stride::Structured(s) => (
-                                DXGI_FORMAT_UNKNOWN,
-                                data.len() * 4 / s as usize,
-                                s,
-                                D3D12_BUFFER_SRV_FLAG_NONE,
+                            // The translation's contract: a structured buffer is viewed raw (its
+                            // size in bytes, divided by the stride where the program asks for a
+                            // count), as the renderer and the Vulkan test host make it. A true
+                            // structured view counts elements: the size divided twice.
+                            Stride::Structured(_) => (
+                                DXGI_FORMAT_R32_TYPELESS,
+                                data.len(),
+                                0,
+                                D3D12_BUFFER_SRV_FLAG_RAW,
                             ),
                             Stride::Format(f, bytes) => (
                                 f,
