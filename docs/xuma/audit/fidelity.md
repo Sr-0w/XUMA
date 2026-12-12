@@ -137,3 +137,29 @@ and of the lighting.
     null descriptors (resource 0, entries 0-4 of each dimension); no draw reads a put-off texture
     here. The montage's black and grey draws are not classified by this probe; the run's
     `put_off 13707, put_off_made 467` makes the memory cause the leading one (routed to memory).
+
+## F3: character bodies in the bind pose (open, top priority)
+
+Correction of the xr94 row above: a palette row far from identity does not prove animation (a
+bind pose placed by one root rotation gives the same); what decides is whether the bones differ.
+The lead reports the bind pose on every character body (arrest, prison, plane, beach) while faces
+animate.
+
+Path, from the console disassembly of the body skinning compute (`CS_PedStandardSkinning_N`, all
+variants share it) and of its mesh readers (`MS_VS_PedTransformPreSkinD_*`):
+- the constant buffer of table 1 record 8 gives the bone base (dword 12), flags selecting the
+  bone index form (four 8-bit indices, or 32-bit indices masked to 12 bits; dword 13), and two
+  heap indices: the vertex stream (dword 16) and the bone remap (dword 17);
+- the remap is a typed buffer read from the resource heap at that index (a dynamic descriptor
+  load, not a table view): remap[(bone & 0xfff) + base];
+- the palette is table 0 record 1 (structured, 48-byte rows: three float4), read at the remap's
+  result;
+- the pre-skinned positions are stored through table 0 records 24 and 25 (the two pools) and read
+  back by the transform mesh shaders through their tables.
+
+Face expressions come from the blend-shape compute (`CSComputeSkinningPedBlendShapes*`), which
+does not go through the bones: faces moving with rigid bodies means the bone stage gives every
+vertex the same bone. Candidates, in order: the heap-picked remap reading zero or one value (its
+heap entry, its typed decode from the raw view by the slot's stride word, or its bound), the
+palette rows all equal, or the mesh reading a pool range the compute did not write this frame.
+Probe R5 decides between them.
