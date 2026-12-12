@@ -225,7 +225,9 @@ pub struct Renderer {
     target_fail_first: Option<String>,
     /// The title's shader-visible sampler heap (start), its slots' words as last written into the
     /// host's sampler heap, and the samplers made, by description.
-    sampler_heap: Option<u64>,
+    /// The shader-visible sampler heap: its start and its descriptor count (the slots read are
+    /// those it has, at most the host's [`crate::heap::SAMPLERS`]).
+    sampler_heap: Option<(u64, usize)>,
     sampler_words: Vec<[u32; 3]>,
     samplers: FxMap<[u32; 13], vk::Sampler>,
     /// Calls not handled, by entry (the report's top ones).
@@ -474,7 +476,7 @@ impl Renderer {
                     // A shader-visible sampler heap (flag 1): the shaders index its slots.
                     if kind == 1 && frame::rd::u32_at(d, 8) & 1 != 0 {
                         self.review.sampler_heap_made(made);
-                        self.sampler_heap = Some(start);
+                        self.sampler_heap = Some((start, (frame::rd::u32_at(d, 4) as usize).min(crate::heap::SAMPLERS as usize)));
                         self.sampler_words.iter_mut().for_each(|w| *w = [0; 3]);
                     }
                 }
@@ -590,10 +592,12 @@ impl Renderer {
     /// last written gets its sampler (made once per description). 2,048 slots of 16 bytes, read
     /// where the title keeps them.
     fn sync_samplers(&mut self) {
-        let Some(start) = self.sampler_heap else { return };
-        for i in 0..crate::heap::SAMPLERS as usize {
-            // SAFETY: the sampler heap is the title's committed memory, mapped at its address for
-            // the heap's life; a word read torn is read again at the next Execute.
+        let Some((start, count)) = self.sampler_heap else { return };
+        // Only the heap's own slots: a heap of 1,024 samplers has nothing committed past them
+        // (xr57 read slot 1,024 and faulted at start).
+        for i in 0..count {
+            // SAFETY: the sampler heap's `count` slots are the title's committed memory, mapped at
+            // its address for the heap's life; a word read torn is read again at the next Execute.
             let w: [u32; 3] = unsafe { std::ptr::read_volatile((start as usize + 16 * i) as *const [u32; 3]) };
             if w == self.sampler_words[i] {
                 continue;
