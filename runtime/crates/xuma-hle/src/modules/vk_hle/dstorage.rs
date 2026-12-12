@@ -2042,6 +2042,7 @@ fn into_destination(
         // block during the copy: dstor n1, 0.29 ms a request).
         let by = if kernel { xuma_gpu_vk::TitleWriteBy::Kernel } else { xuma_gpu_vk::TitleWriteBy::Copy };
         let writing = timed(Stage::Notice, || xuma_gpu_vk::title_write(request.destination as usize, len, by));
+        xuma_debug::watch::note(request.destination as u64, len as u64, "DirectStorage read", || format!("{by:?}, options {:#x}", request.options));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         // Pass A (umem homes): the file read below is the kernel's write into title memory, which a

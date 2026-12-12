@@ -1034,6 +1034,7 @@ pub fn apply_pending() {
 /// See [`Registry::wrote`]: a writer of title memory reports the bytes it wrote, when they are
 /// there. Stamped with the title's stream position now. Nothing is kept while no object exists.
 pub fn wrote(addr: u64, len: u64) {
+    xuma_debug::watch::note(addr, len, "write", || "by the title's side (published)".into());
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         let stream = ledger::stream_position();
         with(|r, l| r.wrote(l, addr, len, stream));
@@ -1045,6 +1046,7 @@ pub fn wrote(addr: u64, len: u64) {
 /// position is the event being handled, not the title's position now), by `except` if the writer
 /// is a derived object.
 pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by: Writer) {
+    xuma_debug::watch::note(addr, len, "write", || format!("{by:?} at stream {stream}"));
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         with(|r, l| r.wrote_at(l, addr, len, stream, except, by));
     }
@@ -1053,6 +1055,7 @@ pub fn wrote_at(addr: u64, len: u64, stream: u64, except: Option<DerivedId>, by:
 /// [`wrote_at`] for every range of `ranges`, in order, in one round of the locks (the guards'
 /// notes of one event: vk314, 370 us an event with a round per range).
 pub fn wrote_all_at(ranges: &[(u64, u64)], stream: u64, by: Writer) {
+    ranges.iter().filter(|_| xuma_debug::watch::on()).for_each(|&(a, n)| xuma_debug::watch::note(a, n, "write", || format!("{by:?} at stream {stream}")));
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) && !ranges.is_empty() {
         with(|r, l| {
             r.drain(l);
@@ -1131,6 +1134,7 @@ pub fn content_version(id: DerivedId) -> Option<u64> {
 
 /// See [`Registry::wrote_pages`].
 pub fn wrote_pages(numbers: &[u64], offset: u64, len: u64) {
+    if xuma_debug::watch::on() { ledger::lock().views_of_run(numbers, offset, len).into_iter().for_each(|(a, n)| xuma_debug::watch::note(a, n, "write", || format!("by the title's side into pages {numbers:?} at {offset:#x} (published)"))); }
     if ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         let stream = ledger::stream_position();
         let unknown = with(|r, l| r.wrote_pages(l, numbers, offset, len, stream));

@@ -255,7 +255,7 @@ impl Renderer {
 
     /// Runs what `record` records, after everything submitted so far, and waits for the queue (a
     /// debug frame).
-    fn run_now(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), vk::Result> {
+    pub(super) fn run_now(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), vk::Result> {
         // SAFETY: a command buffer of the renderer's pool recorded on its thread, submitted to its
         // queue and waited for.
         unsafe {

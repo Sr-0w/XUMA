@@ -503,21 +503,21 @@ impl ListBuilder {
     fn probed_call(&mut self, call: &Call<'_>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let Some(cfg) = self.probe.clone() else { return };
         let graphics = match call {
-            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::DispatchMesh { .. } | Call::ExecuteIndirect { .. } => cat.pipeline(self.pipeline).filter(|p| p.point == vk::PipelineBindPoint::GRAPHICS),
+            Call::Draw { .. } | Call::DrawIndexed { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } | Call::ExecuteIndirect { .. } => cat.pipeline(self.pipeline).filter(|p| p.point == vk::PipelineBindPoint::GRAPHICS),
             _ => None,
         };
         let Some(p) = graphics else { return self.call_inner(call, cat, list) };
-        // (Statistics of these kinds do not go with mesh shaders.)
-        let query = p.stages.contains(vk::ShaderStageFlags::VERTEX).then(|| cfg.take_query()).flatten();
-        if let Some(query) = query {
+        // (A vertex or a mesh draw's statistics, each from its pool: probe.rs `take_query`.)
+        let query = cfg.take_query(p.stages);
+        if let Some((pool, query)) = query.map(|q| cfg.pool_of(q)) {
             self.end_pass();
-            self.tape.op(Op::QueryBegin { pool: cfg.queries, query });
+            self.tape.op(Op::QueryBegin { pool, query });
         }
         let drawn = self.stats.draws + self.stats.indirect;
         self.call_inner(call, cat, list);
-        if let Some(query) = query {
+        if let Some((pool, query)) = query.map(|q| cfg.pool_of(q)) {
             self.end_pass();
-            self.tape.op(Op::QueryEnd { pool: cfg.queries, query });
+            self.tape.op(Op::QueryEnd { pool, query });
         }
         if self.stats.draws + self.stats.indirect == drawn {
             return;

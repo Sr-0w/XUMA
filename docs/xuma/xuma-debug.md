@@ -97,6 +97,25 @@ from the reference's, on the same frame of the title, is where the cause is.
     (`watch next`: changed means animated). With no write seen in the frame, the bytes come
     from an unguarded CPU store or an earlier frame; `watch next` tells which. Off, the
     renderer pays one test per traced list and per `WRITTEN` batch.
+  * **CPU against GPU** (watched draws): at the probed frame's end and one frame later, each
+    watched view is read through the title's CPU address (`selfread`) and through the GPU (a
+    copy from the title window into a readback). `watch view` and `watch next` lines print both,
+    each `same`/`changed` against before, and `cpu and gpu SAME` or `DIFFER`.
+  * **Statistics.** `stats` lines cover vertex draws (vertices, primitives in and out of the
+    clipper, fragments) and mesh draws (task and mesh invocations, primitives, fragments) where
+    the device has mesh shader queries; console mesh dispatches (`DispatchMeshX`) are probed too.
+  * **Range history** (`XUMA_WATCH_RANGES=0xADDR+0xLEN,...`, greenfield/debug watch.rs): from
+    startup, every write and mapping change that touches a range. The reporters:
+    * DirectStorage reads and kernel reads (xuma-hle), with the writer's kind;
+    * the derived registry's writes: the title side, the guards' notes, the renderer's GPU
+      copies and write-backs;
+    * the renderer's labels and unordered-view writes, from its lists;
+    * the ledger's mapping changes: page, generation, backing, every address that shows it.
+
+    A range keeps its first 512 notes and its last 3584. The probe file prints them (`range i`
+    lines), then each page under the range: its physical page, its marks, and its bytes read
+    through every address that shows it (`READS DIFFER` when they do not agree), and the number
+    of distinct physical pages. Off, every hook is one relaxed atomic load.
 * **The comparison.** `runtime/scripts/xuma/probediff.py REFERENCE TEST` matches the two
   histories by shader hashes and target format family; pipeline ids and image ids differ between
   renderers, shader hashes do not. For each point it prints the first reference write the test

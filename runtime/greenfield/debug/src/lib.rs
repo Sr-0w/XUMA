@@ -18,6 +18,7 @@
 //! Nothing here changes what the renderer does: it observes, records and writes files.
 
 pub mod control;
+pub mod watch;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};

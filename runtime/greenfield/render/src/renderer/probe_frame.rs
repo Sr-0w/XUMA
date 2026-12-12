@@ -36,9 +36,13 @@ struct Watch {
     lines: Vec<String>,
     /// Title address, bytes read, those bytes at the draw.
     ranges: Vec<(u64, usize, Vec<u8>)>,
-    /// After a probe frame: its Present, its file, the ranges and their bytes at its end.
-    next: Option<(u64, std::path::PathBuf, Vec<(u64, Vec<u8>)>)>,
+    /// After a probe frame: its Present, its file, the views and their bytes at its end through
+    /// the CPU and through the GPU.
+    next: Option<(u64, std::path::PathBuf, NextReads)>,
 }
+
+/// The views read again one frame later: title address, bytes, bytes through the CPU and the GPU.
+type NextReads = Vec<(u64, usize, Option<Vec<u8>>, Option<Vec<u8>>)>;
 
 /// Writes kept in one probe frame, watched lines and ranges.
 const WRITES: usize = 200_000;
@@ -124,20 +128,45 @@ impl Renderer {
         }
     }
 
-    /// The statistics lines of the probed frame's vertex draws.
+    /// The statistics lines of the probed frame's vertex and mesh draws.
     fn probe_statistics(&self, cfg: &ProbeCfg, mut stats: Vec<ProbeSite>, waited: bool) -> String {
         use std::fmt::Write as _;
         let mut text = String::new();
+        if cfg.mesh_queries == vk::QueryPool::null() {
+            text.push_str("stats: the device has no mesh shader queries (mesh draws without statistics)
+");
+        }
         stats.sort_by_key(|s| (s.execute, s.list, s.step));
         for s in stats.iter().filter(|_| waited) {
-            let mut v = [[0u64; 4]; 1];
-            // SAFETY: a query whose submission completed (waited for by the caller).
-            let r = unsafe { self.g.dev.get_query_pool_results(cfg.queries, s.query.unwrap_or(0), &mut v, vk::QueryResultFlags::TYPE_64) };
+            let q = s.query.unwrap_or(0);
+            let (pool, index) = cfg.pool_of(q);
+            let mut v = [[0u64; 5]; 1];
             let shaders = self.sources.get(&s.pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-            let [vertices, into, out, fragments] = v[0];
-            let _ = writeln!(text, "stats e{} l{} d{} {shaders}: vertices {vertices}, primitives {into} clipped to {out}, fragments {fragments}{}", s.execute, s.list, s.draw, if r.is_ok() { "" } else { " (not available)" });
+            let head = format!("stats e{} l{} d{} {shaders}", s.execute, s.list, s.draw);
+            if crate::probe::query_place(q).0 {
+                // SAFETY: a query whose submission completed (waited for by the caller).
+                let r = unsafe { self.g.dev.get_query_pool_results(pool, index, &mut v, vk::QueryResultFlags::TYPE_64) };
+                let [into, out, fragments, task, mesh] = v[0];
+                let _ = writeln!(text, "{head}: mesh draw: task invocations {task}, mesh invocations {mesh}, primitives {into} clipped to {out}, fragments {fragments}{}", if r.is_ok() { "" } else { " (not available)" });
+            } else {
+                let mut w = [[0u64; 4]; 1];
+                // SAFETY: as above.
+                let r = unsafe { self.g.dev.get_query_pool_results(pool, index, &mut w, vk::QueryResultFlags::TYPE_64) };
+                let [vertices, into, out, fragments] = w[0];
+                let _ = writeln!(text, "{head}: vertices {vertices}, primitives {into} clipped to {out}, fragments {fragments}{}", if r.is_ok() { "" } else { " (not available)" });
+            }
         }
         text
+    }
+
+    /// Whether the device answers mesh pipeline statistics (the renderer device enables every
+    /// feature it supports, umem create.rs: supported is enabled).
+    fn mesh_queries_supported(&self) -> bool {
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh);
+        // SAFETY: a query on the live physical device; the chain lives across the call.
+        unsafe { self.g.instance.get_physical_device_features2(self.g.pdev, &mut f2) };
+        mesh.mesh_shader_queries == vk::TRUE
     }
 
     /// At a Present: ends the probed frame (writes its history), then arms a request.
@@ -212,8 +241,11 @@ impl Renderer {
             }
             text.push_str(&format!("end: {} squares\n", sites.len()));
             self.g.destroy(buf);
-            // SAFETY: the pool's queries were in submissions waited for above.
-            unsafe { self.g.dev.destroy_query_pool(cfg.queries, None) };
+            // SAFETY: the pools' queries were in submissions waited for above.
+            unsafe {
+                self.g.dev.destroy_query_pool(cfg.queries, None);
+                self.g.dev.destroy_query_pool(cfg.mesh_queries, None);
+            }
             if let Some(c) = self.control.as_ref() {
                 let path = c.dir().join(format!("probe-{present}.txt"));
                 let ok = std::fs::write(&path, text).is_ok();
@@ -223,14 +255,23 @@ impl Renderer {
         let Some(points) = self.pixprobe.asked.take() else { return };
         match self.g.buffer(umem::budget::Account::Other("xuma probe"), BYTES, vk::BufferUsageFlags::TRANSFER_DST, Place::Host) {
             Ok(buf) => {
-                // SAFETY: object creation on a live device.
-                let queries = unsafe { self.g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(crate::probe::QUERIES).pipeline_statistics(crate::probe::STATISTICS), None) };
-                let (queries, next_query) = match queries {
-                    Ok(q) => (q, 0.into()),
-                    // (None taken: a probe without statistics.)
-                    Err(_) => (vk::QueryPool::null(), crate::probe::QUERIES.into()),
+                let pool = |flags| {
+                    // SAFETY: object creation on a live device.
+                    unsafe { self.g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::PIPELINE_STATISTICS).query_count(crate::probe::QUERIES).pipeline_statistics(flags), None) }.unwrap_or(vk::QueryPool::null())
                 };
-                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0), queries, next_query });
+                // (A null pool: none taken, a probe without those statistics.)
+                let queries = pool(crate::probe::STATISTICS);
+                let mesh_queries = if self.mesh_queries_supported() { pool(crate::probe::MESH_STATISTICS) } else { vk::QueryPool::null() };
+                // A query is reset before its first use (VUID-vkCmdBeginQuery-None-00807).
+                let pools: Vec<vk::QueryPool> = [queries, mesh_queries].into_iter().filter(|p| *p != vk::QueryPool::null()).collect();
+                let reset = self.run_now(|d, cb| {
+                    for &p in &pools {
+                        // SAFETY: a pool of QUERIES queries made above, recorded outside any pass.
+                        unsafe { d.cmd_reset_query_pool(cb, p, 0, crate::probe::QUERIES) };
+                    }
+                });
+                let next = |p: vk::QueryPool| if p == vk::QueryPool::null() || reset.is_err() { crate::probe::QUERIES } else { 0 };
+                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0), queries, next_query: next(queries).into(), mesh_queries, next_mesh_query: next(mesh_queries).into() });
                 self.pixprobe.on = Some((cfg, buf, Vec::new(), 0, self.presents));
             }
             Err(e) => {
@@ -315,6 +356,13 @@ impl Renderer {
     /// A call of a list in a watched probe frame (diag.rs `trace_draws`, call `ix` of list
     /// `list_id`): the compute state it sets, the title memory it writes.
     pub(super) fn watch_call(&mut self, w: &mut ListWatch, list_id: u64, ix: u32, call: &Call<'_>) {
+        let out = self.call_writes(w, list_id, ix, call);
+        self.watch_log(out);
+    }
+
+    /// What call `ix` of list `list_id` writes in title memory, outside the draws (their
+    /// unordered views: [`Renderer::draw_uav_writes`]), with the compute state it sets.
+    fn call_writes(&self, w: &mut ListWatch, list_id: u64, ix: u32, call: &Call<'_>) -> Vec<WriteRec> {
         let execute = self.counts.executes;
         let rec = |at: u64, len: u64, what: Wrote| WriteRec { at, len, what, execute, list: list_id, call: ix };
         let buffer = |id: u64| self.t.res.buffer(id);
@@ -357,8 +405,8 @@ impl Renderer {
                     out.push(rec(b.address + offset, len.max(1), Wrote::TextureToBuffer { texture: src.as_ref().map_or(0, |s| s.resource) }));
                 }
             }
-            Call::Write32 { address, .. } => out.push(rec(*address, 4, Wrote::Immediate)),
-            Call::Write64 { address, .. } => out.push(rec(*address, 8, Wrote::Immediate)),
+            Call::Write32 { address, .. } => out.push(rec(*address, 4, Wrote::Label)),
+            Call::Write64 { address, .. } => out.push(rec(*address, 8, Wrote::Label)),
             Call::ResolveQueries { kind, count, buffer: b, offset, .. } => {
                 // The bytes each query resolves to (front.rs `resolve_queries`).
                 let each = match kind {
@@ -372,7 +420,51 @@ impl Renderer {
             }
             _ => {}
         }
-        self.watch_log(out);
+        out
+    }
+
+    /// The unordered buffer views of a draw's tables, as writes of call `ix` (none for a
+    /// compute pipeline's indirect dispatch: [`Renderer::call_writes`] has it).
+    fn draw_uav_writes(&self, list_id: u64, ix: u32, pipeline: u64, tables: &std::collections::BTreeMap<u32, u64>) -> Vec<WriteRec> {
+        if self.is_compute(pipeline) {
+            return Vec::new();
+        }
+        let shaders = self.shader_names(pipeline);
+        let execute = self.counts.executes;
+        tables
+            .iter()
+            .flat_map(|(&table, &h)| self.table_buffers(h, DRAW_RECORDS).into_iter().filter(|v| v.unordered).map(move |v| (table, v)))
+            .map(|(table, v)| WriteRec { at: v.range.0, len: v.range.1, what: Wrote::Uav { shaders: shaders.clone(), table, index: v.index }, execute, list: list_id, call: ix })
+            .collect()
+    }
+
+    /// The range history (`XUMA_WATCH_RANGES`, xuma-debug watch.rs), at each list of a submission:
+    /// the writes no other reporter sees (labels, unordered views of dispatches and draws, root
+    /// views of dispatches). Copies and query resolves reach the derived registry, whose entry
+    /// reports them. Off: one test a list.
+    pub(super) fn watch_ranges_list(&self, list_id: u64, list: &crate::stream::ListRec) {
+        if !xuma_debug::watch::on() {
+            return;
+        }
+        let mut w = ListWatch::default();
+        let mut tables: std::collections::BTreeMap<u32, u64> = Default::default();
+        for (ix, c) in list.calls.iter().enumerate() {
+            let Ok(rec) = frame::decode::decode_call(c.entry, list_id, list.args(c)) else { continue };
+            let ix = ix as u32;
+            let mut out = self.call_writes(&mut w, list_id, ix, &rec.call);
+            match rec.call {
+                Call::GraphicsTable { slot, handle } => {
+                    tables.insert(slot, handle);
+                }
+                Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => {
+                    out.extend(self.draw_uav_writes(list_id, ix, w.pipeline, &tables));
+                }
+                _ => {}
+            }
+            for r in out.iter().filter(|r| matches!(r.what, Wrote::Label | Wrote::Uav { .. } | Wrote::RootView { .. })) {
+                xuma_debug::watch::note(r.at, r.len, "gpu", || r.to_string());
+            }
+        }
     }
 
     /// A draw of a watched probe frame (diag.rs `trace_draws`): when its shaders are watched,
@@ -422,38 +514,132 @@ impl Renderer {
                 }
             }
         }
-        let out: Vec<WriteRec> = views
-            .into_iter()
-            .filter(|(_, v)| v.unordered)
-            .map(|(table, v)| WriteRec { at: v.range.0, len: v.range.1, what: Wrote::Uav { shaders: shaders.clone(), table, index: v.index }, execute, list: list_id, call: ix })
-            .collect();
+        let out = self.draw_uav_writes(list_id, ix, pipeline, tables);
         self.watch_log(out);
     }
 
-    /// The end of a watched probe frame (the GPU waited for): the watch lines, and each watched
-    /// range at the draw and now. The ranges are read again one frame later
-    /// ([`Renderer::watch_next_frame`]).
+    /// Title bytes through the title's CPU address only (`selfread`): what the title's CPU sees.
+    fn read_cpu(at: u64, n: usize) -> Option<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        crate::selfread::read(at, &mut b).then_some(b)
+    }
+
+    /// Title bytes as the GPU reads them: copied from the title window by a GPU copy into a
+    /// readback (a debug submission, waited for). `None` for a range the window does not hold.
+    fn read_gpu(&self, ranges: &[(u64, usize)]) -> Vec<Option<Vec<u8>>> {
+        use crate::front::Catalog as _;
+        let total: usize = ranges.iter().map(|r| r.1).sum();
+        if total == 0 {
+            return vec![None; ranges.len()];
+        }
+        let Ok(buf) = self.g.buffer(umem::budget::Account::Other("xuma probe"), total as u64, vk::BufferUsageFlags::TRANSFER_DST, Place::Host) else {
+            return vec![None; ranges.len()];
+        };
+        let mut at = 0u64;
+        let copies: Vec<Option<(vk::Buffer, vk::BufferCopy)>> = ranges
+            .iter()
+            .map(|&(a, n)| {
+                let dst = at;
+                at += n as u64;
+                self.t.locate(a, n as u64).map(|(src, off)| (src, vk::BufferCopy { src_offset: off, dst_offset: dst, size: n as u64 }))
+            })
+            .collect();
+        let done = self.run_now(|d, cb| {
+            for (src, region) in copies.iter().flatten() {
+                // SAFETY: a window buffer and the readback, the region inside both.
+                unsafe { d.cmd_copy_buffer(cb, *src, buf.buf, &[*region]) };
+            }
+        });
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        for (&(_, n), c) in ranges.iter().zip(&copies) {
+            // SAFETY: the mapped readback buffer, written by the copies waited for above.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.ptr.add(at), n) }.to_vec();
+            out.push((c.is_some() && done.is_ok()).then_some(bytes));
+            at += n;
+        }
+        self.g.destroy(buf);
+        out
+    }
+
+    /// One line of a watched view's bytes through the CPU and through the GPU, each against what
+    /// it was before (`before`: the bytes at the draw or at the probed frame's end).
+    fn cpu_gpu_line(head: &str, cpu: Option<&Vec<u8>>, gpu: Option<&Vec<u8>>, before: Option<(&Option<Vec<u8>>, &Option<Vec<u8>>)>) -> String {
+        let side = |now: Option<&Vec<u8>>, was: Option<&Option<Vec<u8>>>| match (now, was) {
+            (None, _) => "not read".to_owned(),
+            (Some(b), Some(Some(w))) => format!("{} {}", if b == w { "same" } else { "changed" }, crate::probe::float4_rows(b)),
+            (Some(b), _) => crate::probe::float4_rows(b),
+        };
+        let agree = match (cpu, gpu) {
+            (Some(c), Some(g)) if c == g => "cpu and gpu SAME",
+            (Some(_), Some(_)) => "cpu and gpu DIFFER",
+            _ => "cpu or gpu not read",
+        };
+        format!("{head}: cpu {} | gpu {} | {agree}", side(cpu, before.map(|b| b.0)), side(gpu, before.map(|b| b.1)))
+    }
+
+    /// The range history (`XUMA_WATCH_RANGES`): each range's writes and mapping changes since
+    /// startup, then its bytes now through every address that shows its pages (the ledger's
+    /// views), page by page, with the number of distinct physical pages.
+    fn range_lines() -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, &(at, len)) in xuma_debug::watch::ranges().iter().enumerate() {
+            let history = xuma_debug::watch::history(i);
+            out.push(format!("range {i} {at:#x}+{len:#x}: {} notes since startup", history.len()));
+            out.extend(history.into_iter().map(|l| format!("range {i} {l}")));
+            let mut pages = std::collections::BTreeSet::new();
+            for (base, off, n) in crate::probe::page_parts(at, len, umem::ledger::PAGE) {
+                let state = umem::pagesync::state(base);
+                pages.insert(state.number);
+                let views = umem::pagesync::views_at(base);
+                let reads: Vec<(u64, Option<Vec<u8>>)> = views.iter().map(|&v| (v, Self::read_cpu(v + off, n as usize))).collect();
+                let prints: std::collections::BTreeSet<Option<u64>> = reads.iter().map(|(_, b)| b.as_ref().map(|b| crate::probe::print(b))).collect();
+                out.push(format!(
+                    "range {i} page at {base:#x} (bytes {off:#x}+{n:#x}): physical page {} written {} early {:?}, shown at {} addresses, {}",
+                    state.number,
+                    state.written,
+                    state.early,
+                    views.len(),
+                    if prints.len() <= 1 { "every read the same" } else { "READS DIFFER" }
+                ));
+                for (v, b) in reads {
+                    let first = b.as_ref().map_or("unreadable".to_owned(), |b| crate::probe::float4_rows(&b[..b.len().min(32)]));
+                    out.push(format!("range {i}   through {v:#x}: print {:x?} first {first}", b.as_ref().map(|b| crate::probe::print(b))));
+                }
+            }
+            out.push(format!("range {i}: {} distinct physical pages under it", pages.len()));
+        }
+        out
+    }
+
+    /// The end of a watched probe frame (the GPU waited for): the watch lines; each watched view
+    /// read through the CPU and through the GPU, against its bytes at the draw; the range
+    /// history. The views are read again one frame later ([`Renderer::watch_next_frame`]).
     fn watch_frame_end(&mut self, waited: bool, path: Option<std::path::PathBuf>, present: u64) -> Vec<String> {
         let watch = std::mem::take(&mut self.pixprobe.watch);
         let mut out = watch.lines;
         let mut kept = Vec::new();
-        for (at, n, at_draw) in watch.ranges {
-            let mut now = vec![0u8; n];
-            if !waited || !self.read_title(at, &mut now) {
-                out.push(format!("watch bytes {at:#x}: at frame end not read{}", if waited { " (unreadable)" } else { " (GPU wait timed out)" }));
-                continue;
+        if waited {
+            let asked: Vec<(u64, usize)> = watch.ranges.iter().map(|r| (r.0, r.1)).collect();
+            let gpu = self.read_gpu(&asked);
+            for ((at, n, at_draw), gpu) in watch.ranges.into_iter().zip(gpu) {
+                let cpu = Self::read_cpu(at, n);
+                let draw = Some(at_draw);
+                out.push(Self::cpu_gpu_line(&format!("watch view {at:#x} at frame end (against the draw)"), cpu.as_ref(), gpu.as_ref(), Some((&draw, &draw))));
+                kept.push((at, n, cpu, gpu));
             }
-            let same = if now == at_draw { "same as at the draw" } else { "CHANGED since the draw" };
-            out.push(format!("watch bytes {at:#x}: at frame end {same}: {}", crate::probe::float4_rows(&now)));
-            kept.push((at, now));
+        } else {
+            out.push("watch views: not read at frame end (GPU wait timed out)".into());
         }
+        out.extend(Self::range_lines());
         self.pixprobe.watch.next = path.filter(|_| !kept.is_empty()).map(|p| (present, p, kept));
         out
     }
 
     /// One frame after a watched probe frame, at the Present: the GPU waited for (a debug frame),
-    /// each watched range read again and compared with the probed frame's end, appended to its
-    /// file. An animated buffer changes; one that does not is the same bytes every frame.
+    /// each watched view read again through the CPU and the GPU and compared with the probed
+    /// frame's end, appended to its file. An animated buffer changes; one that does not is the
+    /// same bytes every frame.
     fn watch_next_frame(&mut self) {
         let Some((present, path, ranges)) = self.pixprobe.watch.next.take() else { return };
         let sem = [self.timeline];
@@ -461,23 +647,20 @@ impl Renderer {
         // SAFETY: a wait on the renderer's live timeline (a debug frame: the stall is the probe's).
         let waited = self.serial == 0 || unsafe { self.g.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sem).values(&vals), 10_000_000_000) }.is_ok();
         let mut text = format!("watch next frame: present {}, after the probed frame's present {present}{}\n", self.presents, if waited { "" } else { " (GPU wait timed out)" });
+        let asked: Vec<(u64, usize)> = ranges.iter().map(|r| (r.0, r.1)).collect();
+        let gpu = self.read_gpu(&asked);
         let (mut changed, mut same) = (0, 0);
-        for (at, before) in ranges {
-            let mut now = vec![0u8; before.len()];
-            if !self.read_title(at, &mut now) {
-                text.push_str(&format!("watch next {at:#x}: unreadable\n"));
-                continue;
+        for ((at, n, cpu_end, gpu_end), gpu) in ranges.into_iter().zip(gpu) {
+            let cpu = Self::read_cpu(at, n);
+            match (&cpu, &cpu_end) {
+                (Some(a), Some(b)) if a == b => same += 1,
+                (Some(_), Some(_)) => changed += 1,
+                _ => {}
             }
-            let what = if now == before {
-                same += 1;
-                "SAME as the probed frame"
-            } else {
-                changed += 1;
-                "changed (animated)"
-            };
-            text.push_str(&format!("watch next {at:#x}: {what}: {}\n", crate::probe::float4_rows(&now)));
+            text.push_str(&Self::cpu_gpu_line(&format!("watch next {at:#x} (against the probed frame's end)"), cpu.as_ref(), gpu.as_ref(), Some((&cpu_end, &gpu_end))));
+            text.push('\n');
         }
-        text.push_str(&format!("watch end: {changed} changed, {same} the same\n"));
+        text.push_str(&format!("watch end: through the CPU {changed} changed (animated), {same} the same\n"));
         let ok = std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())).is_ok();
         if let Some(c) = self.control.as_ref() {
             c.log(&format!("probe watch of present {present}: next frame appended to {} ({ok})", path.display()));

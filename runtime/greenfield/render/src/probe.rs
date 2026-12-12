@@ -32,6 +32,10 @@ pub struct ProbeCfg {
     /// Pipeline statistics, one query a draw ([`STATISTICS`]), and how many are taken.
     pub queries: vk::QueryPool,
     pub next_query: std::sync::atomic::AtomicU32,
+    /// The mesh draws' statistics ([`MESH_STATISTICS`]; null where the device has no mesh shader
+    /// queries), and how many are taken.
+    pub mesh_queries: vk::QueryPool,
+    pub next_mesh_query: std::sync::atomic::AtomicU32,
 }
 
 /// Queries of a probe frame, and what each counts: vertices shaded, primitives into and out of the
@@ -44,11 +48,47 @@ pub const STATISTICS: vk::QueryPipelineStatisticFlags = vk::QueryPipelineStatist
         | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS.as_raw(),
 );
 
+/// The mesh draws' statistics, in the order the query returns them (the flags' bit order):
+/// primitives into and out of the clipper, fragments shaded, task and mesh shader invocations.
+pub const MESH_STATISTICS: vk::QueryPipelineStatisticFlags = vk::QueryPipelineStatisticFlags::from_raw(
+    vk::QueryPipelineStatisticFlags::CLIPPING_INVOCATIONS.as_raw()
+        | vk::QueryPipelineStatisticFlags::CLIPPING_PRIMITIVES.as_raw()
+        | vk::QueryPipelineStatisticFlags::FRAGMENT_SHADER_INVOCATIONS.as_raw()
+        | vk::QueryPipelineStatisticFlags::TASK_SHADER_INVOCATIONS_EXT.as_raw()
+        | vk::QueryPipelineStatisticFlags::MESH_SHADER_INVOCATIONS_EXT.as_raw(),
+);
+
+/// Which pool a probe query number is in: the vertex draws' (`false`) or, past [`QUERIES`], the
+/// mesh draws' (`true`), and its index there.
+pub fn query_place(q: u32) -> (bool, u32) {
+    if q >= QUERIES { (true, q - QUERIES) } else { (false, q) }
+}
+
 impl ProbeCfg {
-    /// A statistics query; None once they are all taken.
-    pub fn take_query(&self) -> Option<u32> {
+    /// A statistics query for a draw of a pipeline of `stages`: from the vertex draws' pool or
+    /// the mesh draws' (numbered past [`QUERIES`]); None once its pool's are all taken, or for a
+    /// mesh draw on a device without mesh shader queries.
+    pub fn take_query(&self, stages: vk::ShaderStageFlags) -> Option<u32> {
+        if stages.contains(vk::ShaderStageFlags::MESH_EXT) {
+            if self.mesh_queries == vk::QueryPool::null() {
+                return None;
+            }
+            let q = self.next_mesh_query.fetch_add(1, Ordering::Relaxed);
+            return (q < QUERIES).then_some(QUERIES + q);
+        }
+        if !stages.contains(vk::ShaderStageFlags::VERTEX) {
+            return None;
+        }
         let q = self.next_query.fetch_add(1, Ordering::Relaxed);
         (q < QUERIES).then_some(q)
+    }
+
+    /// The pool and index of probe query `q` ([`query_place`]).
+    pub fn pool_of(&self, q: u32) -> (vk::QueryPool, u32) {
+        match query_place(q) {
+            (true, i) => (self.mesh_queries, i),
+            (false, i) => (self.queries, i),
+        }
     }
 
     /// `len` bytes of the buffer, 16-aligned; None once it is full.
@@ -292,7 +332,9 @@ pub enum Wrote {
     Copy { src: u64 },
     /// A texture copied into the buffer's footprint.
     TextureToBuffer { texture: u64 },
-    /// The title's immediate writes (`Write32` / `Write64`) and query resolves.
+    /// A label: the title's immediate write (`Write32` / `Write64`).
+    Label,
+    /// A query resolve into the buffer.
     Immediate,
     /// A compute dispatch or a draw through an unordered-access view over the range (table slot,
     /// record index).
@@ -336,11 +378,31 @@ impl std::fmt::Display for WriteRec {
             Wrote::CpuStore { seq } => write!(f, "cpu store (guarded block {:#x}+{len}, stream {seq})", self.at),
             Wrote::Copy { src } => write!(f, "copy {place} into {:#x}+{len} from {src:#x}", self.at),
             Wrote::TextureToBuffer { texture } => write!(f, "texture copy {place} into {:#x}+{len} from texture {texture:#x}", self.at),
-            Wrote::Immediate => write!(f, "immediate write {place} at {:#x}+{len}", self.at),
+            Wrote::Label => write!(f, "label {place} at {:#x}+{len}", self.at),
+            Wrote::Immediate => write!(f, "query resolve {place} at {:#x}+{len}", self.at),
             Wrote::Uav { shaders, table, index } => write!(f, "uav t{table}[{index}] {place} at {:#x}+{len} by {shaders}", self.at),
             Wrote::RootView { shaders, slot } => write!(f, "root view rv{slot} {place} at {:#x} (class and length the shader's) by {shaders}", self.at),
         }
     }
+}
+
+/// The parts of `[at, at + len)` page by page (pages of `page` bytes): each part's page address,
+/// its offset in the page and its length.
+pub fn page_parts(at: u64, len: u64, page: u64) -> Vec<(u64, u64, u64)> {
+    let mut out = Vec::new();
+    let (mut a, end) = (at, at.saturating_add(len));
+    while a < end {
+        let base = a - a % page;
+        let n = (base + page).min(end) - a;
+        out.push((base, a - base, n));
+        a += n;
+    }
+    out
+}
+
+/// A short fingerprint of bytes (FNV-1a), to tell reads through several addresses apart.
+pub fn print(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Bytes as float4 rows, for the watch lines.
@@ -354,6 +416,20 @@ pub fn float4_rows(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_queries_are_numbered_past_the_vertex_ones() {
+        use ash::vk::Handle as _;
+        assert_eq!(query_place(5), (false, 5));
+        assert_eq!(query_place(QUERIES), (true, 0));
+        assert_eq!(query_place(QUERIES + 7), (true, 7));
+        let cfg = |mesh: bool| ProbeCfg { points: vec![], buffer: vk::Buffer::null(), size: 0, next: AtomicU64::new(0), queries: vk::QueryPool::from_raw(1), next_query: 0.into(), mesh_queries: if mesh { vk::QueryPool::from_raw(2) } else { vk::QueryPool::null() }, next_mesh_query: 0.into() };
+        let (c, m, v) = (cfg(true), vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT);
+        assert_eq!((c.take_query(v), c.take_query(m), c.take_query(m), c.take_query(v)), (Some(0), Some(QUERIES), Some(QUERIES + 1), Some(1)));
+        assert_eq!(c.pool_of(QUERIES + 1), (vk::QueryPool::from_raw(2), 1));
+        assert_eq!(cfg(false).take_query(m), None, "no mesh shader queries on the device");
+        assert_eq!(c.take_query(vk::ShaderStageFlags::COMPUTE), None);
+    }
 
     #[test]
     fn the_watch_filter_takes_hash_prefixes() {
@@ -397,6 +473,16 @@ mod tests {
         // Nothing wrote there.
         assert_eq!(last_writer(&log, (0x3000, 0x10), (0x3000, 0x10)), None);
         assert!(log[1].to_string().starts_with("copy e1 list 0x2 call 3 into 0x1080+0x10 from 0x9000"));
+    }
+
+    #[test]
+    fn a_range_is_cut_at_its_pages() {
+        const P: u64 = 0x10000;
+        assert_eq!(page_parts(0xc8_8765_230, 0x10000, P), [(0xc8_8760_000, 0x5230, P - 0x5230), (0xc8_8770_000, 0, 0x5230)]);
+        assert_eq!(page_parts(0x20000, 0x100, P), [(0x20000, 0, 0x100)]);
+        assert!(page_parts(0x20000, 0, P).is_empty());
+        assert_ne!(print(&[1, 2]), print(&[2, 1]));
+        assert_eq!(print(&[]), print(&[]));
     }
 
     #[test]

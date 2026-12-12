@@ -480,6 +480,7 @@ impl Ledger {
     }
 
     fn record(&mut self, addr: u64, number: u64, backing: Backing, gen: u32, kind: TransitionKind) {
+        xuma_debug::watch::note(addr, PAGE, "mapping", || format!("{kind:?} page {number} gen {gen} {backing:?}, shown at {:x?}", self.pages.get(&number).map(|p| &p.views)));
         self.seq += 1;
         LAST_SEQ.store(self.seq, std::sync::atomic::Ordering::Release);
         let stream = stream_position();

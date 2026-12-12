@@ -587,6 +587,7 @@ pub extern "system" fn ReadFile(
         });
     }
     let writing = xuma_gpu_vk::title_write(buffer as usize, len as usize, xuma_gpu_vk::TitleWriteBy::Kernel);
+    xuma_debug::watch::note(buffer as u64, u64::from(len), "kernel read", || "ReadFile".into());
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
@@ -609,6 +610,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         });
     }
     let writing = xuma_gpu_vk::title_write(buffer as usize, total, xuma_gpu_vk::TitleWriteBy::Kernel);
+    xuma_debug::watch::note(buffer as u64, total as u64, "kernel read", || "fread".into());
     let n = host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(buffer, size, count, stream);
     // (Whole elements read, and the element a short read may have begun.)
     kernel_read_done(writing, buffer as usize, if n >= count { total } else { n.saturating_add(1).saturating_mul(size).min(total) }, false, "fread");

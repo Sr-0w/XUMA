@@ -1288,6 +1288,7 @@ dependencies = [
  "windows-core",
  "windows-sys",
  "xuma-core",
+ "xuma-debug",
  "xuma-formats",
  "xuma-gpu-vk",
  "xuma-loader",
