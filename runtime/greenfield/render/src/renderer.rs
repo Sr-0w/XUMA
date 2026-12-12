@@ -600,6 +600,7 @@ impl Renderer {
         // (`Images::declare`; renderer/copies.rs `adopt_named`), not here.
         let lazy = base == 0 && matches!(info.key, frame::texture::TexKey::Object(_)) && matches!(info.source, frame::texture::Source::TitleMemory { .. }) && d.flags & 7 == 0;
         if lazy {
+            self.copy_noted(id, &d, address, base);
             self.images.declare(id, info, base);
             return;
         }

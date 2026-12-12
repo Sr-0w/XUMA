@@ -94,6 +94,7 @@ impl Renderer {
             _ => vk::ImageAspectFlags::COLOR,
         };
         let (d, address) = (i.info.desc, i.info.address);
+        let base = i.base;
         // A texture made from title memory is registered as a copy of it, the GPU-written ones too
         // (C8.7, as the old renderer's watched copies): a title write over their bytes, or a
         // remap, reaches them; whether it is applied depends on which side holds the newest bytes
@@ -105,6 +106,9 @@ impl Renderer {
         self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format: i.info.format, samples: i.samples.as_raw(), host_format: i.format });
         self.written_made(id, &d, address);
         self.coherence_made(id);
+        if from_title.is_some() {
+            self.copy_noted(id, &d, address, base);
+        }
         if let Some(range) = from_title {
             let t_reg = std::time::Instant::now();
             self.register(id, range);
