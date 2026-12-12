@@ -196,12 +196,30 @@ Section 1, plus:
 | Device-generated commands for ExecuteIndirect, descriptor buffers, memory priority | `indirect.rs`, `heap.rs`, `budget.rs` | **present** |
 | Card memory oversubscribed pages to system memory and the GPU falls to 1 fps before any error | xr51 (16.4 of 15 GB, 1.3 fps, then lost) | **the reason for section 1**: the budget's limit must hold before the driver's |
 
-### What is left to do, in order
+### State at the end of this work (2026-12-12), and what stays open
 
-1. Read the next run's numbers (section 1's expectations) and decide: evacuation, the owners'
-   eviction called from `make_room`, refills put off at the staging bound.
-2. `memory_us` and `queue_us`: blocks made ahead, a submission thread, only if they show.
-3. Not checked yet: zero pieces, barriers site by site.
+In main: the staging bound and trim, the run tables in host memory, aligned image ranges, the
+wait at the card's limit, the first fills of a burst sent ahead, the fresh list, the device
+refusal handling, the image stats by class. On the branch only: object textures made when first
+named (`3304abc`), to integrate if a run's `unviewed` count shows that textures nothing names
+hold the card.
+
+Open, each with the number that decides it (none was decided here: no game run is this
+branch's):
+1. **Why the device refuses a block under its own budget** (xr58: 7,592 images). The failure's
+   text carries the `VkResult` now; `device_refused` counts. Not known.
+2. **What the 10.6 GB of texture copies are**: the class counters (`shared`, `own_targets`,
+   `own_depth`, `own_large`, `unviewed`) say it in the next run. If render targets and depth
+   dominate (about 789 allocations of their own in xr58), the cause is elsewhere than lazy
+   making: the title's transient targets share memory on the console and each has its own image
+   here; not looked at.
+3. **Refills at the staging bound**: they wait as first fills do and are not sent ahead in
+   chunks. Decided by `waits at the bound` and the staging blocks after `fills_ahead`.
+4. **Block evacuation**: `blocks` x 256 MiB against `block_bytes_used`.
+5. **Blocks made ahead off the front** (`memory_us`), **a submission thread** (`queue_us`).
+6. **The transient rings** (`ring.rs`) have no bound and no trim; small in xr56.
+7. Not checked: zero pieces, barriers site by site.
+8. Not measured at all in a game run: `3304abc`.
 
 ## Coordination
 
