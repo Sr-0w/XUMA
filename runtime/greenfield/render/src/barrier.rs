@@ -109,9 +109,21 @@ pub fn sync_stages(sync: u32) -> S {
 
 /// An enhanced barrier (`D3D12_GLOBAL/TEXTURE/BUFFER_BARRIER`): sync and access before and after,
 /// as a memory barrier over every title byte (layouts: every image stays in `GENERAL`).
+///
+/// A split barrier (`D3D12_BARRIER_SYNC_SPLIT`) is two calls: the first names its work before and
+/// `SPLIT` after, the second `SPLIT` before and its work after. The first orders nothing yet; the
+/// second must wait for the first's work, which only the first call named: it waits for every
+/// earlier command (wider, never weaker). Read as plain sync bits, `SPLIT` named no stage and the
+/// second half waited for nothing.
 pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     const NO_ACCESS: u32 = 0x8000_0000;
-    let (src, dst) = (sync_stages(sync[0]), sync_stages(sync[1]));
+    const SPLIT: u32 = 0x8000_0000;
+    if sync[1] == SPLIT {
+        return None;
+    }
+    let src = if sync[0] == SPLIT { S::ALL_COMMANDS } else { sync_stages(sync[0]) };
+    let dst = sync_stages(sync[1]);
+    let access = if sync[0] == SPLIT { [0, access[1]] } else { access };
     if src.is_empty() && dst.is_empty() {
         return None;
     }
@@ -155,6 +167,21 @@ mod tests {
             assert!(!s.contains(S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR) && !a.contains(A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR), "state bit {bit}");
             assert!(!sync_stages(1 << bit).contains(S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR), "sync bit {bit}");
         }
+    }
+
+    /// A split barrier: the first half records nothing, the second waits for every earlier
+    /// command and makes its writes visible.
+    #[test]
+    fn a_split_barrier_waits_at_its_second_half() {
+        const SPLIT: u32 = 0x8000_0000;
+        const COMPUTE: u32 = 0x80;
+        const UAV: u32 = 0x8;
+        assert!(group([COMPUTE, SPLIT], [UAV, UAV]).is_none());
+        let end = group([SPLIT, COMPUTE], [UAV, UAV]).unwrap();
+        assert_eq!(end.src_stage, S::ALL_COMMANDS);
+        assert!(end.src_access.contains(A::MEMORY_WRITE));
+        assert!(end.dst_stage.contains(S::COMPUTE_SHADER));
+        assert!(end.dst_access.contains(A::MEMORY_READ));
     }
 
     #[test]

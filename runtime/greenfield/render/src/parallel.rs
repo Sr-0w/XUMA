@@ -175,6 +175,10 @@ impl Job for ListJob {
         } else {
             w.builder.begin(tape, initial, i as u32);
         }
+        // The list (or the part after a cut) starts behind everything submitted before it: an
+        // ExecuteCommandLists boundary, another title queue's work it was ordered behind (one
+        // Vulkan queue), or the label its wait was met by (vkback: a barrier at every list start).
+        w.builder.boundary();
         let first = range.start.min(list.calls.len());
         for (k, c) in list.calls[first..range.end.min(list.calls.len())].iter().enumerate() {
             match decode::decode_call(c.entry, id, list.args(c)) {

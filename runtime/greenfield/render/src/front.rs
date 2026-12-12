@@ -129,6 +129,9 @@ pub trait Catalog: Sync {
 pub struct ListStats {
     pub dispatches: u64,
     pub barriers: u64,
+    /// Full barriers at ordering points without a title barrier: list starts, parts after a
+    /// cut, value waits ([`ListBuilder::boundary`]).
+    pub boundaries: u64,
     pub copies: u64,
     pub pushes: u64,
     pub binds: u64,
@@ -182,6 +185,7 @@ impl ListStats {
     pub fn add(&mut self, o: &ListStats) {
         self.dispatches += o.dispatches;
         self.barriers += o.barriers;
+        self.boundaries += o.boundaries;
         self.copies += o.copies;
         self.pushes += o.pushes;
         self.binds += o.binds;
@@ -694,7 +698,22 @@ impl ListBuilder {
                 }
                 self.gfx.dirty |= D_VERTEX;
             }
-            Call::DispatchMeshX { .. } => self.stats.graphics_pending += 1,
+            // The console's mesh dispatch: `groups` groups in x (the title's mesh programs are
+            // one-dimensional). Group counts read from GPU memory are not run (vkback drops them
+            // too, as the D3D12 path does): counted and said aloud (rule 32).
+            Call::DispatchMeshX { groups, b: indirect, .. } => {
+                if *indirect != 0 {
+                    self.stats.graphics_pending += 1;
+                    umem::loud::fail("xuma-render: a DispatchMeshX with its group count in GPU memory (not run)", || format!("arguments at {indirect:#x}"));
+                } else if self.ready_to_draw(cat, false, false) {
+                    self.tape.op(Op::DrawMesh { x: *groups, y: 1, z: 1 });
+                    self.stats.draws += 1;
+                }
+            }
+            Call::DispatchX(raw) => {
+                self.end_pass();
+                self.dispatch_x(raw, cat)
+            }
             Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => self.indirect(*signature, *max, *args, *offset, *count, *count_offset, cat),
             Call::Write32 { address, value, b, .. } => {
                 self.end_pass();
@@ -722,7 +741,9 @@ impl ListBuilder {
             Call::QueryMark { .. } => {}
             // Value waits are kept before the list is built: the renderer cuts a list at a wait not
             // met and holds the rest of its queue until it is (renderer.rs `runnable`).
-            Call::WaitValue { .. } | Call::WaitValue64 { .. } => {}
+            // A wait met within the submission (a label written earlier in it, or in flight) is still
+            // a dependency: what follows it runs after everything before it (C9.6).
+            Call::WaitValue { .. } | Call::WaitValue64 { .. } => self.boundary(),
             Call::ListClose => self.end_pass(),
             // The console's extended copies are recorded beside the plain call, which carries
             // everything they run (frame decode): nothing more to do.
@@ -833,10 +854,46 @@ impl ListBuilder {
         self.stats.dispatches += 1;
     }
 
+    /// `DispatchX(x, y, z, flags)`: flag 0x20 (thread dimensions) counts threads, not groups:
+    /// whole groups run and the program is told the threads in x (host word 0x106), as vkback
+    /// does. The other flags tune the console's wave launch and caches: nothing for the host.
+    fn dispatch_x(&mut self, raw: &[u8], cat: &dyn Catalog) {
+        const THREAD_DIMENSIONS: u32 = 0x20;
+        if raw.len() < 16 {
+            self.stats.other_pending += 1;
+            umem::loud::fail("xuma-render: a DispatchX shorter than its four words (not run)", || format!("{} bytes", raw.len()));
+            return;
+        }
+        let w = |i: usize| frame::rd::u32_at(raw, 4 * i);
+        let (x, y, z, flags) = (w(0), w(1), w(2), w(3));
+        if flags & THREAD_DIMENSIONS == 0 {
+            return self.dispatch(x, y, z, cat);
+        }
+        let Some(p) = self.bind(cat, vk::PipelineBindPoint::COMPUTE) else { return };
+        let size = p.threads.map(|t| t.max(1));
+        let (gx, gy, gz) = (x.div_ceil(size[0]), y.div_ceil(size[1]), z.div_ceil(size[2]));
+        self.push(p, true, x, cat);
+        self.tape.op(Op::Dispatch { x: gx, y: gy, z: gz });
+        self.stats.dispatches += 1;
+    }
+
+    /// An ordering point the title's queue semantics give without a barrier call (a list's start,
+    /// a part after a cut, a value wait): everything before it done and visible to everything
+    /// after it, as vkback's barrier at each list start (`need_barrier`).
+    pub fn boundary(&mut self) {
+        self.end_pass();
+        self.tape.barrier(&[barrier::transition(0, 0)], &[]);
+        self.stats.boundaries += 1;
+    }
+
     fn barrier(&mut self, list: &[ResBarrier]) {
+        /// `D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY`.
+        const BEGIN_ONLY: u32 = 0x1;
         let mut m: Option<MemBarrier> = None;
         for b in list {
             match *b {
+                // A split transition's first half orders nothing; its second half (same states) does.
+                ResBarrier::Transition { flags, .. } if flags & BEGIN_ONLY != 0 => {}
                 ResBarrier::Transition { before, after, .. } => barrier::merge(&mut m, barrier::transition(before, after)),
                 ResBarrier::Uav { .. } => barrier::merge(&mut m, barrier::uav()),
                 // Aliasing: the memory's previous user done before the next starts.
@@ -1700,6 +1757,75 @@ mod tests {
         let t = b.finish();
         let sizes: Vec<u64> = t.ops.iter().filter_map(|o| match *o { Op::CopyBuffer { regions, .. } => Some(t.regions[regions.start as usize].size), _ => None }).collect();
         assert_eq!(sizes, [16]);
+    }
+
+    fn barriers(t: &Tape) -> Vec<MemBarrier> {
+        t.ops.iter().filter_map(|o| match *o { Op::Barrier { mem, .. } => Some(crate::tape::Span::of(&t.mem_barriers, mem).to_vec()), _ => None }).flatten().collect()
+    }
+
+    /// DispatchX runs (vkback `dispatch_x`): plain counts as groups; with flag 0x20 the counts
+    /// are threads, run as whole groups, the program told the threads in x.
+    #[test]
+    fn dispatch_x_runs_groups_or_threads() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        let words = |w: [u32; 4]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        b.call(&Call::DispatchX(&words([3, 2, 1, 0])), &c, None);
+        b.call(&Call::DispatchX(&words([130, 1, 1, 0x20])), &c, None);
+        let t = b.finish();
+        let d: Vec<(u32, u32, u32)> = t.ops.iter().filter_map(|o| match *o { Op::Dispatch { x, y, z } => Some((x, y, z)), _ => None }).collect();
+        assert_eq!(d, [(3, 2, 1), (3, 1, 1)], "130 threads in groups of 64: 3 groups");
+        assert_eq!(b.stats.other_pending, 0);
+    }
+
+    /// A direct DispatchMeshX draws `groups` mesh groups (vkback `dispatch_mesh_x`); one whose
+    /// count is in GPU memory is not run and is counted.
+    #[test]
+    fn dispatch_mesh_x_draws_its_groups() {
+        let compute = cat();
+        let graphics = PipelineEntry { pipeline: vk::Pipeline::from_raw(8), point: vk::PipelineBindPoint::GRAPHICS, stages: vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT, ..cat().p };
+        let c = Both(compute, graphics);
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 8, 0);
+        b.call(&Call::DispatchMeshX { groups: 5, a: 0, b: 0, c: 0 }, &c, None);
+        let t = b.finish();
+        assert!(t.ops.iter().any(|o| matches!(o, Op::DrawMesh { x: 5, y: 1, z: 1 })));
+        assert_eq!((b.stats.draws, b.stats.graphics_pending), (1, 0));
+    }
+
+    /// Ordering points without a title barrier get a full one: a list's start (the worker calls
+    /// `boundary`) and a value wait (C9.6; vkback's barrier at each list start).
+    #[test]
+    fn a_value_wait_and_a_list_start_are_full_barriers() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.boundary();
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        b.call(&Call::WaitValue { address: 0x10_0000, op: 3, value: 1 }, &c, None);
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        let t = b.finish();
+        let all = barriers(&t);
+        assert_eq!(all.len(), 2);
+        for m in all {
+            assert_eq!((m.src_stage, m.dst_stage), (vk::PipelineStageFlags2::ALL_COMMANDS, vk::PipelineStageFlags2::ALL_COMMANDS));
+            assert!(m.src_access.contains(vk::AccessFlags2::MEMORY_WRITE) && m.dst_access.contains(vk::AccessFlags2::MEMORY_READ));
+        }
+        assert!(matches!(t.ops[0], Op::Barrier { .. }), "the list starts with it");
+        assert_eq!(b.stats.boundaries, 2);
+    }
+
+    /// A split transition's BEGIN_ONLY half records no barrier; its END_ONLY half does.
+    #[test]
+    fn a_split_transition_waits_at_its_end() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Barrier(vec![ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 1 }]), &c, None);
+        assert!(barriers(&b.tape).is_empty());
+        b.call(&Call::Barrier(vec![ResBarrier::Transition { resource: 2, subresource: 0, before: 0x8, after: 0x80, flags: 2 }]), &c, None);
+        assert_eq!(barriers(&b.finish()).len(), 1);
     }
 
     #[test]
