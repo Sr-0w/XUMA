@@ -40,6 +40,10 @@ pub(super) struct Back {
     readers: HashSet<u64>,
     /// Of those: the ones work submitted since their last write-back may have written.
     ahead: HashSet<u64>,
+    /// Every texture the GPU writes that is registered as a copy of its title memory, whose image
+    /// holds GPU writes title memory does not (C8.7: the image is the authority for its bytes).
+    /// Set when a list built for a submission writes it, cleared by its write-back.
+    pub(super) gpu_ahead: HashSet<u64>,
     pub(super) stats: BackStats,
     scratch: Vec<u64>,
 }
@@ -52,6 +56,12 @@ pub(super) struct BackStats {
     pub textures: u64,
     /// Rule 32: a read texture that could not be written back (depth, no image, refused shape).
     pub not_written_back: u64,
+    /// GPU-written textures registered by their title memory: writes of our own GPU work over one
+    /// that is ahead (left, C8.7), title writes that refilled one, and title writes over one that is
+    /// ahead that cannot be merged (rule 32: a CPU store by page, an exact write of part of it).
+    pub gpu_kept: u64,
+    pub gpu_refilled: u64,
+    pub gpu_conflicts: u64,
 }
 
 /// The textures a list call may write, by what the call itself says (appended to `out`).
@@ -94,6 +104,7 @@ impl Renderer {
     }
 
     pub(super) fn back_gone(&mut self, id: u64) {
+        self.back.gpu_ahead.remove(&id);
         if self.back.readers.remove(&id) {
             self.back.ahead.remove(&id);
             self.back.stats.readers = self.back.readers.len() as u64;
@@ -147,6 +158,7 @@ impl Renderer {
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         let mut tape = self.tapes.take();
         let mut wrote: Vec<(u64, u64)> = Vec::new();
+        let mut back_ids: Vec<(u64, (u64, u64))> = Vec::new();
         let mech = self.back.mech.as_mut().expect("made above");
         mech.completed(&self.g, done);
         for id in ids {
@@ -156,6 +168,7 @@ impl Renderer {
                         let ok = mech.record(&self.g, &mut tape, img.image, &img.info, address, value);
                         if ok {
                             wrote.push((address, img.info.tiled_bytes.unwrap_or(0).max(1)));
+                            back_ids.push((id, (address, img.info.tiled_bytes.unwrap_or(0).max(1))));
                         }
                         ok
                     }
@@ -179,7 +192,12 @@ impl Renderer {
             self.back.stats.submissions += 1;
             // The renderer's own write into title memory, at its position: the copies made from
             // those bytes are filled again before later work (C8.7).
-            umem::derived::wrote_all_at(&wrote, self.position, umem::derived::Writer::Gpu);
+            // (The written texture itself is not told: it holds those bytes.)
+            for &(id, (a, n)) in &back_ids {
+                umem::derived::wrote_at(a, n, self.position, self.derived_of.get(&id).map(|x| x.0), umem::derived::Writer::Gpu);
+                // Written back: title memory holds what the image does (C8.7).
+                self.back.gpu_ahead.remove(&id);
+            }
             self.counts.gpu_writes += n as u64;
         }
     }
