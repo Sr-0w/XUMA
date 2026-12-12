@@ -715,12 +715,10 @@ impl Renderer {
                 self.placed_view(w0, w1);
                 self.counts.placed_us += t0.elapsed().as_micros() as u64;
             }
-            Call::Present { resources, planes, .. } => {
-                // The core shows the first plane's first resource. A present of more planes has
-                // more to show (an overlay plane): counted until it is composed (rule 32).
-                if planes > 1 {
-                    self.review.presents_more_planes += 1;
-                }
+            Call::Present { resources, planes, params, details } => {
+                // What the present says of its planes goes with it to where it is shown (the
+                // scheduler may hold it): review.rs.
+                self.review.present_noted(&frame::d3d::present_planes(planes, params, &resources, details), planes);
                 self.scheduled(|s, r| s.present(r, this, resources))
             }
             // A GPU wait for a fence: met by a Signal already placed (or the fence's start or a
@@ -1214,6 +1212,7 @@ impl Renderer {
 
     /// The title's present: its first resource's image blitted to the window, after the frame.
     fn present(&mut self, resources: &[u64]) {
+        let noted_rect = self.review.present_take();
         self.debug_at_present();
         self.placed_census();
         self.placed_pressure();
@@ -1226,6 +1225,8 @@ impl Renderer {
             return;
         };
         let (src, extent) = (img.image, vk::Extent2D { width: img.extent.width, height: img.extent.height });
+        // The part of the image the title shows (its source rectangle, kept inside the image).
+        let shown_rect = self.review.present_rect(noted_rect, extent);
         let aspect = if img.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         // A capture (xuma-debug): its copies go into this Present's command buffer; a worker
         // finishes it once the GPU reached the Present's timeline value.
@@ -1275,7 +1276,7 @@ impl Renderer {
                 self.g.dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&b)));
                 self.g.dev.cmd_copy_image_to_buffer(cb, src, vk::ImageLayout::GENERAL, pb.buf, &regions);
             }
-            let shown = self.presenter.record(&self.g, cb, src, extent, aspect);
+            let shown = self.presenter.record(&self.g, cb, src, shown_rect, aspect);
             let _ = self.g.dev.end_command_buffer(cb);
             let mut waits = vec![];
             let mut wvals = vec![];
@@ -1413,6 +1414,7 @@ impl Renderer {
             ("cpu_syncs_without_write_back", self.review.syncs_answered),
             ("cpu_syncs_malformed", self.review.syncs_malformed),
             ("presents_with_planes_not_shown", self.review.presents_more_planes),
+            ("presents_in_a_colour_space_not_converted", self.review.presents_other_colour_space),
             ("sampler_slots_unresolved_now", self.review.samplers_unresolved_now()),
             ("samplers_failed", self.review.samplers_failed),
             ("sampler_heaps_beyond_the_one_mirrored", self.review.sampler_heaps_concurrent),

@@ -23,6 +23,14 @@ pub(super) struct ReviewCounts {
     pub syncs_malformed: u64,
     /// Presents of more than one plane: only the first plane is shown.
     pub presents_more_planes: u64,
+    /// Presents whose first plane is in a colour space other than sRGB (DXGI 0): shown without
+    /// conversion; the colour spaces seen (DXGI numbers), and presents with a source rectangle
+    /// that is not the whole image.
+    pub presents_other_colour_space: u64,
+    pub colour_spaces_seen: Vec<u32>,
+    pub presents_with_source_rect: u64,
+    /// The source rectangle of each present noted and not shown yet, in order.
+    present_rects: std::collections::VecDeque<Option<frame::d3d::Rect>>,
     /// Sampler heap slots whose record does not resolve to a sampler now (a bit per slot), the
     /// samplers that could not be made, and the first such error.
     sampler_unresolved: Vec<u64>,
@@ -52,6 +60,58 @@ impl ReviewCounts {
     /// Sampler slots whose record does not resolve now.
     pub(super) fn samplers_unresolved_now(&self) -> u64 {
         self.sampler_unresolved.iter().map(|w| u64::from(w.count_ones())).sum()
+    }
+
+    /// A present as the title made it: its first plane's source rectangle is kept for when it
+    /// is shown; more planes and other colour spaces are counted.
+    pub(super) fn present_noted(&mut self, planes: &[frame::d3d::PresentPlane], count: u32) {
+        if count > 1 || planes.iter().filter(|p| !p.resources.is_empty()).count() > 1 {
+            self.presents_more_planes += 1;
+        }
+        let first = planes.first();
+        if let Some(cs) = first.and_then(|p| p.colour_space) {
+            if !self.colour_spaces_seen.contains(&cs) && self.colour_spaces_seen.len() < 8 {
+                self.colour_spaces_seen.push(cs);
+            }
+            if cs != 0 {
+                self.presents_other_colour_space += 1;
+            }
+        }
+        // Presents are shown in the order they were made; a backlog means some were never shown.
+        if self.present_rects.len() >= 64 {
+            self.present_rects.pop_front();
+        }
+        self.present_rects.push_back(first.and_then(|p| p.rects.first().copied()));
+    }
+
+    /// The part of an image of extent `image` the present being shown shows: its source
+    /// rectangle inside the image, the whole image without one (or with an empty one).
+    #[cfg(test)]
+    pub(super) fn present_shown(&mut self, image: ash::vk::Extent2D) -> ash::vk::Rect2D {
+        let noted = self.present_take();
+        self.present_rect(noted, image)
+    }
+
+    /// The source rectangle noted for the present being handled (taken once per present, shown
+    /// or not, so that the next present reads its own).
+    pub(super) fn present_take(&mut self) -> Option<frame::d3d::Rect> {
+        self.present_rects.pop_front().flatten()
+    }
+
+    /// [`Self::present_shown`] for a rectangle already taken.
+    pub(super) fn present_rect(&mut self, noted: Option<frame::d3d::Rect>, image: ash::vk::Extent2D) -> ash::vk::Rect2D {
+        let whole = ash::vk::Rect2D { offset: ash::vk::Offset2D::default(), extent: image };
+        let Some(r) = noted else { return whole };
+        let (x0, y0) = (r.left.clamp(0, image.width as i32), r.top.clamp(0, image.height as i32));
+        let (x1, y1) = (r.right.clamp(x0, image.width as i32), r.bottom.clamp(y0, image.height as i32));
+        if x1 == x0 || y1 == y0 {
+            return whole;
+        }
+        let rect = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 }, extent: ash::vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } };
+        if rect != whole {
+            self.presents_with_source_rect += 1;
+        }
+        rect
     }
 
     /// A shader-visible sampler heap was made.
@@ -97,6 +157,27 @@ mod tests {
         assert_eq!((r.sampler_heaps_made, r.sampler_heaps_concurrent), (2, 0));
         r.sampler_heap_made(3);
         assert_eq!(r.sampler_heaps_concurrent, 1);
+    }
+
+    #[test]
+    fn a_present_shows_its_source_rectangle_and_counts_what_is_not_shown() {
+        use frame::d3d::{PresentPlane, Rect};
+        let mut r = ReviewCounts::default();
+        let e = ash::vk::Extent2D { width: 3840, height: 2160 };
+        // A plane that shows the top-left 2560x1440 of its image, in HDR10; then a plain one.
+        r.present_noted(&[PresentPlane { resources: vec![1], rects: vec![Rect { left: 0, top: 0, right: 2560, bottom: 1440 }], colour_space: Some(12), ..Default::default() }], 1);
+        r.present_noted(&[PresentPlane { resources: vec![1], colour_space: Some(0), ..Default::default() }, PresentPlane { resources: vec![2], ..Default::default() }], 2);
+        assert_eq!(r.present_shown(e).extent, ash::vk::Extent2D { width: 2560, height: 1440 });
+        assert_eq!(r.present_shown(e).extent, e);
+        // Nothing noted: the whole image.
+        assert_eq!(r.present_shown(e).extent, e);
+        assert_eq!((r.presents_with_source_rect, r.presents_other_colour_space, r.presents_more_planes), (1, 1, 1));
+        assert_eq!(r.colour_spaces_seen, [12, 0]);
+        // A rectangle past the image is kept inside it; an empty one is the whole image.
+        r.present_noted(&[PresentPlane { resources: vec![1], rects: vec![Rect { left: -10, top: 0, right: 9000, bottom: 100 }], ..Default::default() }], 1);
+        assert_eq!(r.present_shown(e).extent, ash::vk::Extent2D { width: 3840, height: 100 });
+        r.present_noted(&[PresentPlane { resources: vec![1], rects: vec![Rect { left: 5, top: 5, right: 5, bottom: 5 }], ..Default::default() }], 1);
+        assert_eq!(r.present_shown(e).extent, e);
     }
 
     #[test]

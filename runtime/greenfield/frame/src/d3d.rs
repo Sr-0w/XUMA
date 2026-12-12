@@ -319,3 +319,96 @@ mod layout {
         assert_eq!(size_of::<Viewport>(), super::Viewport::SIZE);
     }
 }
+
+/// One plane of a present, as a renderer needs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PresentPlane {
+    pub resources: Vec<u64>,
+    /// A source rectangle per resource (empty: each resource whole).
+    pub rects: Vec<Rect>,
+    /// The plane's colour space (DXGI numbers: 0 sRGB, 12 HDR10), scale filter and flags; `None`
+    /// when the recording does not carry them (24-byte plane records).
+    pub colour_space: Option<u32>,
+    pub scale_filter: Option<u32>,
+    pub flags: Option<u32>,
+}
+
+/// Bytes of a plane's parameters in the console API's layout, and where its colour space, scale
+/// filter and flags lie in them.
+pub const PRESENT_PLANE_BYTES: usize = 72;
+const PLANE_COLOUR_SPACE: usize = 40;
+const PLANE_SCALE_FILTER: usize = 44;
+const PLANE_FLAGS: usize = 64;
+
+/// The planes of a present from its recorded parts (`Call::Present`): the planes' own bytes and
+/// the details the title side read through their pointers (per plane: resource count u32,
+/// resources u64 each, a u8 saying whether rectangles follow, then four i32 per resource).
+/// Without details (older recordings): one plane of `first` (the first plane's resources).
+pub fn present_planes(planes: u32, params: Option<&[u8]>, first: &[u64], details: Option<&[u8]>) -> Vec<PresentPlane> {
+    let own = |k: usize, at: usize| params.filter(|p| p.len() == planes as usize * PRESENT_PLANE_BYTES).map(|p| u32_at(p, k * PRESENT_PLANE_BYTES + at));
+    let Some(mut d) = details.filter(|d| !d.is_empty()) else {
+        return vec![PresentPlane { resources: first.to_vec(), colour_space: own(0, PLANE_COLOUR_SPACE), scale_filter: own(0, PLANE_SCALE_FILTER), flags: own(0, PLANE_FLAGS), ..Default::default() }];
+    };
+    let mut out = Vec::new();
+    for k in 0..planes as usize {
+        if d.len() < 4 {
+            break;
+        }
+        let n = u32_at(d, 0) as usize;
+        d = &d[4..];
+        if d.len() < n * 8 + 1 {
+            break;
+        }
+        let resources = (0..n).map(|i| u64_at(d, i * 8)).collect();
+        let has_rects = d[n * 8] != 0;
+        d = &d[n * 8 + 1..];
+        let mut rects = Vec::new();
+        if has_rects {
+            if d.len() < n * Rect::SIZE {
+                break;
+            }
+            rects = Rect::parse(&d[..n * Rect::SIZE]);
+            d = &d[n * Rect::SIZE..];
+        }
+        out.push(PresentPlane { resources, rects, colour_space: own(k, PLANE_COLOUR_SPACE), scale_filter: own(k, PLANE_SCALE_FILTER), flags: own(k, PLANE_FLAGS) });
+    }
+    out
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::*;
+
+    #[test]
+    fn planes_with_details() {
+        // Two planes of 72 bytes: colour spaces 12 and 0, scale filter 1 on the first.
+        let mut params = vec![0u8; 144];
+        params[40..44].copy_from_slice(&12u32.to_le_bytes());
+        params[44..48].copy_from_slice(&1u32.to_le_bytes());
+        params[72 + 64..72 + 68].copy_from_slice(&2u32.to_le_bytes());
+        // Plane 0: one resource with a source rectangle; plane 1: one resource, whole.
+        let mut d = Vec::new();
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&0x1111u64.to_le_bytes());
+        d.push(1);
+        for v in [0i32, 0, 1920, 1080] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&0x2222u64.to_le_bytes());
+        d.push(0);
+        let p = present_planes(2, Some(&params), &[0x1111], Some(&d));
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].resources.clone(), p[0].colour_space, p[0].scale_filter), (vec![0x1111], Some(12), Some(1)));
+        assert_eq!(p[0].rects, [Rect { left: 0, top: 0, right: 1920, bottom: 1080 }]);
+        assert_eq!((p[1].resources.clone(), p[1].rects.len(), p[1].colour_space, p[1].flags), (vec![0x2222], 0, Some(0), Some(2)));
+        // Details cut short: the planes read whole so far.
+        assert_eq!(present_planes(2, Some(&params), &[0x1111], Some(&d[..d.len() - 3])).len(), 1);
+    }
+
+    #[test]
+    fn an_older_recording_is_one_plane_of_its_first_resources() {
+        let p = present_planes(2, Some(&[0u8; 48]), &[7], None);
+        assert_eq!(p, [PresentPlane { resources: vec![7], ..Default::default() }]);
+    }
+}

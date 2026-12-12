@@ -88,7 +88,10 @@ pub enum Call<'a> {
     Execute { lists: Vec<Obj> },
     Signal { fence: Obj, value: u64 },
     Wait { fence: Obj, value: u64 },
-    Present { planes: u32, params: Option<&'a [u8]>, resources: Vec<Obj> },
+    /// `params`: the planes' parameters as the title passed them (72 bytes a plane; 24 in
+    /// recordings from before 2026-12-12); `resources`: the first plane's; `details`: every
+    /// plane's resources and source rectangles ([`crate::d3d::present_planes`]; none before).
+    Present { planes: u32, params: Option<&'a [u8]>, resources: Vec<Obj>, details: Option<&'a [u8]> },
     CopyPageMappings,
     CopyPageMappingsRanges { count: u32, batches: Option<&'a [u8]>, ranges: Vec<Option<&'a [u8]>>, pool: u64, pool_pages: u32, flags: u32 },
     CreateCbv { desc: Option<&'a [u8]>, handle: u64 },
@@ -353,7 +356,9 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         Present => {
             let planes = a.u32();
             let params = a.bytes();
-            Call::Present { planes, params, resources: u64s(a.bytes()) }
+            let resources = u64s(a.bytes());
+            let details = if a.rest() >= 4 { a.bytes() } else { None };
+            Call::Present { planes, params, resources, details }
         }
         CopyPageMappings => Call::CopyPageMappings,
         CopyPageMappingsRanges => {

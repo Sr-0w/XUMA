@@ -167,8 +167,9 @@ impl Presenter {
     }
 
     /// Acquires a swapchain image and records the blit of `src` (`GENERAL`, `src_extent`) into
-    /// `cb`; returns what the submission waits for and signals and what `finish` presents.
-    pub fn record(&mut self, g: &Gpu, cb: vk::CommandBuffer, src: vk::Image, src_extent: vk::Extent2D, src_aspect: vk::ImageAspectFlags) -> Option<Shown> {
+    /// `cb` (`src_rect`: the part of it shown); returns what the submission waits for and signals and what `finish` presents.
+    pub fn record(&mut self, g: &Gpu, cb: vk::CommandBuffer, src: vk::Image, src_rect: vk::Rect2D, src_aspect: vk::ImageAspectFlags) -> Option<Shown> {
+        let src_extent = src_rect.extent;
         let swap = self.swap.clone();
         let chain = self.chain(g)?;
         let acquire = chain.acquire[chain.next];
@@ -211,7 +212,7 @@ impl Presenter {
         let bars = fit.extent != extent;
         let blit = vk::ImageBlit {
             src_subresource: vk::ImageSubresourceLayers { aspect_mask: src_aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-            src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: src_extent.width as i32, y: src_extent.height as i32, z: 1 }],
+            src_offsets: [vk::Offset3D { x: src_rect.offset.x, y: src_rect.offset.y, z: 0 }, vk::Offset3D { x: src_rect.offset.x + src_extent.width as i32, y: src_rect.offset.y + src_extent.height as i32, z: 1 }],
             dst_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
             dst_offsets: [vk::Offset3D { x: fit.offset.x, y: fit.offset.y, z: 0 }, vk::Offset3D { x: fit.offset.x + fit.extent.width as i32, y: fit.offset.y + fit.extent.height as i32, z: 1 }],
         };

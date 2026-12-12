@@ -148,12 +148,54 @@ pub(crate) extern "system" fn execute(this: This, count: u32, lists: *const This
     let _ = this;
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// A present plane's parameters as the console API lays them out (72 bytes): frame token, the
+/// plane's resources, a source rectangle per resource (null: each whole), where the plane goes
+/// on the display, its colour space (the DXGI numbers), its scale filter, extensions, flags.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    source_rects: *const [i32; 4],
+    placement: *const u8,
+    colour_space: u32,
+    scale_filter: u32,
+    extended_count: u32,
+    extended: *const u8,
+    flags: u32,
+}
+const _: () = assert!(size_of::<Plane>() == 72);
+
+/// What a renderer needs of every plane of a present that the planes' own bytes only point at:
+/// per plane, its resource count (u32), the resources (u64 each), whether it has source
+/// rectangles (u8), then one rectangle (four i32) per resource. Read by frame
+/// `d3d::present_planes`. At most [`MAX_PLANES`] planes of [`MAX_PLANE_RESOURCES`] resources.
+#[cfg(all(windows, feature = "vklive"))]
+fn plane_details(planes: u32, plane_parameters: *const Plane) -> Vec<u8> {
+    const MAX_PLANES: usize = 4;
+    const MAX_PLANE_RESOURCES: usize = 4;
+    let mut out = Vec::new();
+    if plane_parameters.is_null() {
+        return out;
+    }
+    for k in 0..(planes as usize).min(MAX_PLANES) {
+        // SAFETY: the title passes `planes` plane parameters (read as the record reads them).
+        let p = unsafe { &*plane_parameters.add(k) };
+        // What the plane points at is read guarded (a pointer that names no memory gives an
+        // empty plane, not a fault): the resources, then a rectangle for each.
+        let n = if p.resources.is_null() { 0 } else { (p.count as usize).min(MAX_PLANE_RESOURCES) };
+        let mut ids = [0u8; 8 * MAX_PLANE_RESOURCES];
+        let n = if n > 0 && crate::safecopy::read_into(p.resources.cast(), &mut ids[..8 * n]) { n } else { 0 };
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        out.extend_from_slice(&ids[..8 * n]);
+        let mut rects = [0u8; 16 * MAX_PLANE_RESOURCES];
+        let has = n > 0 && !p.source_rects.is_null() && crate::safecopy::read_into(p.source_rects.cast(), &mut rects[..16 * n]);
+        out.push(u8::from(has));
+        if has {
+            out.extend_from_slice(&rects[..16 * n]);
+        }
+    }
+    out
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -292,7 +334,9 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     #[cfg(all(windows, feature = "vklive"))]
-    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }));
+    let details = plane_details(planes, plane_parameters);
+    #[cfg(all(windows, feature = "vklive"))]
+    crate::record::call!(crate::record::Entry::Present, this, planes, crate::record::Bytes::of(plane_parameters, planes as usize), crate::record::Bytes::of(if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).resources } } else { std::ptr::null() }, if planes > 0 && !plane_parameters.is_null() { unsafe { (*plane_parameters).count as usize } } else { 0 }), crate::record::Bytes(details.as_ptr(), details.len()));
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
