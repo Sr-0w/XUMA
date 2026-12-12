@@ -154,6 +154,13 @@ pub struct ImageStats {
     /// 64 KiB aligned, a page the ledger does not know at its creation (xr90: 278 of 852 targets;
     /// pages the title maps after it made the target)].
     pub pool_not_keyed: [(u64, u64); 2],
+    /// Pooled targets by the kind of their first page (count, image bytes): [pool, section,
+    /// umem chunk]; and of them, those whose title memory is one device-local range the image
+    /// could be bound at in place (aligned, long enough, a memory type it takes): the card bytes
+    /// binding targets at the title's own pages would save (xr90: 573 of 852 targets over chunk
+    /// pages). Census only.
+    pub pool_kind: [(u64, u64); 3],
+    pub in_place_possible: (u64, u64),
     /// Depth targets of 32-bit depth kept in memory of their own (pooled, they lose about 15%:
     /// xr-target-probe 0b79de5), and of those, the ones whose pages meet pooled card memory
     /// (they would have shared it): count, bytes.
@@ -710,6 +717,18 @@ impl Images {
             let Some(a) = by_id.get(&h).and_then(|i| i.info.address) else { return true };
             page_list(a, list.len() as u64 * PAGE).is_some_and(|l| l == list)
         };
+        let kind = match list.first() {
+            Some(umem::ledger::Backing::Pool(_)) => 0,
+            Some(umem::ledger::Backing::Section(..)) => 1,
+            _ => 2,
+        };
+        let k = &mut self.stats.pool_kind[kind];
+        *k = (k.0 + 1, k.1 + req.size);
+        if let umem::inplace::InPlace::Memory(_, offset, remaining, t) = g.mem.in_place(address as usize, req.size) {
+            if offset % req.alignment.max(1) == 0 && remaining >= req.size && req.memory_type_bits & (1 << t) != 0 && g.memory_type_flags(t).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                self.stats.in_place_possible = (self.stats.in_place_possible.0 + 1, self.stats.in_place_possible.1 + req.size);
+            }
+        }
         let placed = self.pool.place(id, &list, req.size, req.memory_type_bits, still);
         let got = match placed {
             Placed::Shared { memory, holder } => {
