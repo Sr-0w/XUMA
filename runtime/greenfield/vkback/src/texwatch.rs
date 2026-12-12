@@ -723,7 +723,7 @@ mod tests {
     /// the copy's fill. Nothing waits in the queue for the PE side's next batch.
     #[test]
     fn guard_requests_are_taken_at_once_when_the_pe_side_shares_the_process() {
-        static TAKEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        static TAKEN: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
         extern "C" fn arm(pairs: *const u64, n: usize) {
             let flat = unsafe { std::slice::from_raw_parts(pairs, 2 * n) };
             TAKEN.lock().unwrap().extend(flat.chunks_exact(2).map(|p| (p[0], p[1])));

@@ -129,6 +129,21 @@ Seen while doing this, not changed (not this work's files):
   the bridge's `gpu_run` (`OP_GPU_COPY`/`OP_GPU_FILL`) takes it. If both use the same `VkQueue`,
   submissions are not externally synchronised. Not verified which queue each uses.
 
-## 4. Verification
+## 4. Verification (2026-12-12)
 
-(Updated after running the full build, `cargo tree`, `xuma contract`, and crate test suites.)
+- `cargo build --release -p xuma` (default, with vkback) and
+  `cargo build --release -p xuma --no-default-features` (render core only) both build.
+- `cargo tree -p xuma --no-default-features -i vkback`: "package ID specification `vkback` did
+  not match any packages"; `cargo tree -p xuma --no-default-features -e all --target all` lists
+  no vkback.
+- `xuma contract`: the default build with `XUMA_RENDER=1` and the render-only build both print
+  shader contract `7db8cc5948110798` (the key before this change) and find
+  `db/tr-7db8cc5948110798.sqlite` of this contract. The render-only build refuses `XUMA_RENDER=0`.
+- Tests, `--release`, all pass: xuma-liveproto 5, xuma-shaderstore 20, vkback-bridge (with and
+  without `vkback`), vkback lib 204 and its integration tests (budget_sites, direct_contracts,
+  live_contracts, memory_contracts 46, vk_replay_cli 5, policy), xuma-gpu-vk 146, xuma-hle 171
+  and its integration tests (ledger_publication, no_dll_planting, xmem_pool, xmem_pool_pressure),
+  xuma 3. One failure, not from this change: vkback `policy::file_size` reports
+  `render/src/front.rs` at 1517 lines, over the 1500 limit (the file is the same on the base).
+- Not done: no game run (render-only behaviour in a run, the overlay calls, the precompile through
+  `xuma vk-store warm` with the shared `cli`, are checked by build and unit tests only).

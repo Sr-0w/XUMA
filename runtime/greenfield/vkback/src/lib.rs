@@ -51,12 +51,7 @@ mod texback;
 pub mod arena;
 pub use xuma_shaderstore::fx;
 pub mod warm;
-pub mod lat {
-    pub use xuma_liveproto::lat::*;
-    pub fn thread_lines() -> Vec<String> {
-        xuma_liveproto::lat::thread_lines_with(crate::selfread::line())
-    }
-}
+pub mod lat;
 pub use xuma_liveproto::frec;
 pub mod slotcache;
 pub mod tick;
