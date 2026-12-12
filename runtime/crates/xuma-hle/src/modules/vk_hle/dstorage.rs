@@ -978,8 +978,10 @@ impl Lane {
     }
 
     /// DS-4: reads not started whose `tag & mask == value` are dropped: unsubmitted ones vanish (no
-    /// status covers them yet), submitted ones fail with E_ABORT (the status entries after them say
-    /// so); their file references and write leases go. Returns how many submitted reads failed.
+    /// status covers them yet), submitted ones are dropped too; their file references and write
+    /// leases go. The console's contract: a cancelled request may or may not do its read, and is
+    /// counted as a failure neither in a status entry nor in the error record, so the status after
+    /// it reports the other requests only. Returns how many submitted reads were dropped.
     fn cancel(&mut self, mask: u64, value: u64) -> u32 {
         let matches = |r: &Request| r.tag & mask == value;
         self.unsubmitted.retain(|c| match c {
@@ -997,7 +999,6 @@ impl Lane {
                 if let Some(print) = self.prints.remove(&seq) {
                     umem::ledger::lock().unlease(&leased_pages(&print));
                 }
-                self.failures.insert(seq, crate::modules::xasync::E_ABORT);
                 dropped += 1;
             } else {
                 kept.push_back((seq, r));
@@ -2230,9 +2231,9 @@ static QUEUE_VTABLE: Methods<14> = Methods([
     query1 as *const (),            // 0x68 Query1 (DS-4)
 ]);
 
-/// DS-4 `CancelRequestsWithTag`: reads not started whose `tag & mask == value` are dropped (their
-/// status entries report E_ABORT; their file references and write leases go); running ones complete
-/// (the console's rule for started requests).
+/// DS-4 `CancelRequestsWithTag`: reads not started whose `tag & mask == value` are dropped (not
+/// failures: their status entries report the other requests only; their file references and write
+/// leases go); running ones complete (a cancelled request may or may not do its read).
 extern "system" fn cancel_with_tag(this: QueueRef, mask: u64, value: u64) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
@@ -3076,10 +3077,11 @@ mod tests {
         assert!(l.start().is_some());
     }
 
-    /// DS-4: a submitted read not started yet whose tag matches is cancelled: the status after it
-    /// reports E_ABORT, a read of another tag still runs.
+    /// DS-4: a submitted read not started yet whose tag matches is cancelled, and is no failure
+    /// (the console's contract: neither the status nor the error record counts it): the status
+    /// after it reports success; a read of another tag still runs.
     #[test]
-    fn ds4_cancel_by_tag_fails_unstarted_reads_with_abort() {
+    fn ds4_cancel_by_tag_drops_unstarted_reads_without_a_failure() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
         let array = status_array(1).cast::<Instance<StatusArray>>();
@@ -3097,7 +3099,8 @@ mod tests {
         let lane = l.lanes.get_mut(&0).unwrap();
         assert_eq!(lane.cancel(0xff, 0x51), 1, "DS-4: the tagged read was not cancelled");
         assert_eq!(lane.reads.len(), 1, "DS-4: a read of another tag was cancelled");
-        assert_eq!(state.entries[0].load(Ordering::Acquire), crate::modules::xasync::E_ABORT, "DS-4: the status after a cancelled read does not report E_ABORT");
+        assert_eq!(state.entries[0].load(Ordering::Acquire), S_OK, "DS-4: a cancelled read counted as a failure in the status after it");
+        assert_eq!(lane.error_count, 0, "DS-4: a cancelled read counted in the error record");
     }
 
     #[test]
