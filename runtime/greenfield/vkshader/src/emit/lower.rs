@@ -171,6 +171,18 @@ fn counted_in_threads(parts: &Parts) -> bool {
     cs.threads[0] > 1 && crate::spill::is_spilled(parts.native)
 }
 
+/// Tests only (`conf_store_tests::the_store_translated`): whether the fix `name` is left out, to
+/// measure what each one changes of a store's translations (`XUMA_CONF_WITHOUT`, a comma list of
+/// `f16`, `constants`, `loops`, `mesh`). Never in a build that translates for a run.
+#[cfg(test)]
+fn left_out(name: &str) -> bool {
+    std::env::var("XUMA_CONF_WITHOUT").is_ok_and(|v| v.split(',').any(|n| n == name))
+}
+#[cfg(not(test))]
+fn left_out(_: &str) -> bool {
+    false
+}
+
 /// Tests only, with `XUMA_CONF_SEEN=<file>`: the name of every console instruction a test's
 /// program has when it is lowered, once each, appended to the file (the conformance suite's
 /// coverage counts what the hand-written tests lower too: docs/xuma/shader-conformance.md).
@@ -749,7 +761,7 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
             // (It post-dominates itself, so the test below would leave it out: a loop of one
             // block had an empty region, and a lane read in it was taken for one every lane
             // runs. Conformance case `wave/prefixes and lanes`.)
-            if b == d {
+            if b == d && !left_out("loops") {
                 seen[d] = true;
                 continue;
             }
@@ -2238,7 +2250,16 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
-            s.threads = Some([ms.threads, 1, 1]);
+            // The console runs a mesh group as one lane per output: its lanes are the largest
+            // of the thread count and the two output maxima (the code tests the lane number
+            // against the vertex and primitive counts, and takes the group id from the flat
+            // lane number over that size, `mesh_stride`). A container whose thread count is
+            // the HLSL one (32 threads, 36 vertices, 64 primitives: the current console
+            // compiler's; `diff_tests` "grid through shared memory") ran 32 lanes of 64 here:
+            // the lanes past the threads export vertices and primitives too. Where the
+            // container's count is already the lanes' (the title's), nothing changes.
+            let lanes = if left_out("mesh") { ms.threads } else { ms.threads.max(ms.max_vertices).max(ms.max_primitives) };
+            s.threads = Some([lanes, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
@@ -4937,39 +4958,50 @@ impl<'a> Lower<'a> {
     /// zero, and the NVIDIA and AMD drivers' do (measured on an RTX 4070, `wave64_tests`, and on
     /// an RX 7800 XT, the conformance suite's `conv/half arithmetic`: 65503 became 65472, the
     /// console's and the PC's 16-bit subtraction give 65504). Every 16-bit float result the
-    /// console's code computes goes through here. The conversion toward zero, or the next half away from zero where
-    /// that one is nearer, or as near and the first one odd. Past the largest half the next
-    /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
-    /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
+    /// console's code computes goes through here.
+    ///
+    /// The magnitude is rounded in 32 bits first, by the float addition's own rounding: with
+    /// `M` the power of two 13 binades above it (`|f|` in [2^e, 2^(e+1)), `M` = 2^(e+13)), the
+    /// sum `|f| + M` lies in M's binade, whose last place is 2^(e-10), a half's last place at
+    /// that size: the addition rounds `|f|` to a multiple of it, to nearest, ties to the even
+    /// multiple (the sum's significand is 2^23 plus the half's, of the same parity), and
+    /// taking `M` off again is exact. Below 2^-14, where halves are denormal and their step is
+    /// 2^-24 whatever the size, `M` is 2^-1. What is left is a half's value exactly (or 2^16,
+    /// where 65520 and up round: infinity), which any conversion converts alike.
+    /// (`f` may itself be an f32 result of two halves; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
+    /// Thirteen operations; the first form of this (the host's conversion stepped back toward
+    /// zero, then the nearer of it and the next half by two conversions back) took twenty-five.
     fn f16_nearest(&mut self, f: V) -> V {
         let c = self.cur;
-        let f32t = self.s.t.f32;
-        let lo = self.f16_toward_zero(f);
-        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
-        let hi = self.s.m.bin(c, Bin::Add, lo, one);
-        let size = |l: &mut Self, h: V| {
-            let w = l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-            l.unary(6, w)
-        };
-        let (below, above) = (size(self, lo), size(self, hi));
-        let (magnitude, infinity) = (self.s.m.i32(0x7FFF), self.s.m.i32(0x7C00));
-        let m = self.s.m.bin(c, Bin::And, hi, magnitude);
-        let top = self.s.m.cmp(c, pred::EQ, m, infinity);
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        if left_out("f16") {
+            return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+        }
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let ax = self.s.m.bin(c, Bin::And, x, magnitude);
+        // M's exponent field: the value's, no lower than 2^-14's (the denormal halves' step),
+        // 13 more, and no higher than a float has (an infinity or a NaN stays one).
+        let (field, least, most, up) = (k(self, 0x7F80_0000), k(self, 113 << 23), k(self, (254 - 13) << 23), k(self, 13 << 23));
+        let e = self.s.m.bin(c, Bin::And, ax, field);
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[e, least]); // UMax
+        let e = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[e, most]); // UMin
+        let m = self.s.m.bin(c, Bin::Add, e, up);
+        let (a, m) = (self.s.m.cast(c, Cast::Bitcast, ax, f32t), self.s.m.cast(c, Cast::Bitcast, m, f32t));
+        let sum = self.s.m.bin(c, Bin::Add, a, m);
+        let r = self.s.m.bin(c, Bin::Sub, sum, m);
+        let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[r]);
+        // 2^16 and above (not a NaN: ordered): infinity, whatever the host makes of it.
         let bound = self.s.m.f32(65536.0f32.to_bits());
-        let above = self.s.m.select(c, top, bound, above);
-        let fa = self.unary(6, f);
-        // (both differences are exact: the three values lie within one half's step)
-        let under = self.s.m.bin(c, Bin::Sub, fa, below);
-        let over = self.s.m.bin(c, Bin::Sub, above, fa);
-        // Ordered: never for NaN, which stays what the conversion made of it.
-        let nearer = self.s.m.cmp(c, pred::OLT, over, under);
-        let tie = self.s.m.cmp(c, pred::OEQ, over, under);
-        let odd = self.s.m.bin(c, Bin::And, lo, one);
-        let odd = self.s.m.cmp(c, pred::NE, odd, zero);
-        let tie = self.s.m.bin(c, Bin::And, tie, odd);
-        let up = self.s.m.bin(c, Bin::Or, nearer, tie);
-        self.s.m.select(c, up, hi, lo)
+        let over = self.s.m.cmp(c, pred::OGE, r, bound);
+        let infinity = k(self, 0x7C00);
+        let h = self.s.m.select(c, over, infinity, h);
+        let (sixteen, sign_bit) = (k(self, 16), k(self, 0x8000));
+        let sign = self.s.m.bin(c, Bin::LShr, x, sixteen);
+        let sign = self.s.m.bin(c, Bin::And, sign, sign_bit);
+        self.s.m.bin(c, Bin::Or, h, sign)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
@@ -14796,11 +14828,11 @@ impl<'a> Lower<'a> {
             // the device (conformance suite, `mem/constant buffers`). Such a lane reads the
             // buffer's first row.
             let byte = match guard {
-                Some(g) => {
+                Some(g) if !left_out("constants") => {
                     let zero = self.s.m.i32(0);
                     self.s.m.select(c, g, byte, zero)
                 }
-                None => byte,
+                _ => byte,
             };
             if let Some(h) = made {
                 for k in 0..count {
