@@ -217,10 +217,13 @@ fn kind(index: usize) -> u32 {
     }
 }
 
+/// How our device ids start; the last byte of an id is the device.
+const DEVICE_ID: &[u8] = b"xuma";
+
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..5].copy_from_slice(b"xuma");
+        id[..DEVICE_ID.len()].copy_from_slice(DEVICE_ID);
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
