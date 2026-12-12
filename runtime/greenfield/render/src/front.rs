@@ -268,6 +268,31 @@ pub struct ListBuilder {
     attached: [vk::Image; ATTACHED],
     attached_len: usize,
     attached_full: bool,
+    /// Where the current epoch (the ops since the last barrier, outside any pass) starts in the
+    /// tape, the indirect rewrite passes put there so far, and the compute state at that point
+    /// (`hoist_indirect`).
+    epoch: usize,
+    epoch_passes: usize,
+    epoch_state: EpochState,
+    /// The bind point of `bound`.
+    bound_point: vk::PipelineBindPoint,
+}
+
+/// What a rewrite pass put at an epoch's start disturbs, as it was there: the compute pipeline,
+/// the compute descriptor offsets, the push block.
+#[derive(Clone, Copy)]
+struct EpochState {
+    compute: vk::Pipeline,
+    compute_layout: vk::PipelineLayout,
+    push: [u32; PUSH_WORDS],
+    push_len: u8,
+    push_layout: vk::PipelineLayout,
+}
+
+impl Default for EpochState {
+    fn default() -> Self {
+        EpochState { compute: vk::Pipeline::null(), compute_layout: vk::PipelineLayout::null(), push: [0; PUSH_WORDS], push_len: 0, push_layout: vk::PipelineLayout::null() }
+    }
 }
 
 /// Images a list remembers as written by attachments since the last barrier over them.
@@ -368,6 +393,10 @@ impl Default for ListBuilder {
             attached: [vk::Image::null(); ATTACHED],
             attached_len: 0,
             attached_full: false,
+            epoch: 0,
+            epoch_passes: 0,
+            epoch_state: EpochState::default(),
+            bound_point: vk::PipelineBindPoint::GRAPHICS,
         }
     }
 }
@@ -413,6 +442,9 @@ impl ListBuilder {
         self.indirect_error = None;
         self.attached_len = 0;
         self.attached_full = false;
+        self.epoch = 0;
+        self.epoch_passes = 0;
+        self.epoch_state = EpochState::default();
     }
 
     /// Goes on into `tape` with the state the calls so far made: for a list's part after a cut
@@ -844,6 +876,7 @@ impl ListBuilder {
         if self.bound != p.pipeline {
             self.tape.op(Op::BindPipeline { point, pipeline: p.pipeline });
             self.bound = p.pipeline;
+            self.bound_point = point;
             self.stats.binds += 1;
         }
         let bound_for = &mut self.offsets_for[usize::from(point == vk::PipelineBindPoint::COMPUTE)];
@@ -944,9 +977,10 @@ impl ListBuilder {
     /// `ExecuteIndirect`: `max` commands of signature `sig` at `args` + `offset`, their number
     /// read at `count` + `count_offset` when there is a count buffer (min(count, max)).
     ///
-    /// A signature of only a draw or indexed draw is read by the GPU as it is (the native
-    /// indirect draws, the count from the buffer). Every other signature is rewritten on the GPU
-    /// first ([`crate::indirect`]): its sizes held to what can run, then run as ordinary indirect
+    /// Every signature is rewritten on the GPU first ([`crate::indirect`]), at the epoch's start
+    /// (`hoist_indirect`): its sizes held to what can run (a record the title has not filled
+    /// runs empty, as vkback's clamp; read as the title wrote it, such a record could hang the
+    /// GPU), then run as ordinary indirect
     /// draws or dispatches when its commands change no state, or through device-generated
     /// commands, each with its own state, when they do (a shader that reads its threads in x too). Nothing is run in part: a signature the core cannot run is
     /// refused whole and counted.
@@ -961,7 +995,7 @@ impl ListBuilder {
             self.note_indirect(|| format!("signature {sig:#x}: argument types {:?} not run", s.refused));
             return;
         }
-        let Some((kind, run_at)) = s.run() else {
+        let Some((kind, _)) = s.run() else {
             self.stats.indirect_refused += 1;
             return;
         };
@@ -974,10 +1008,10 @@ impl ListBuilder {
         };
         // The commands' bytes: `max - 1` strides, then the last command up to its run's end.
         let len = u64::from(s.stride) * u64::from(max - 1) + u64::from(s.record_bytes());
-        let Some((ab, ao)) = cat.locate(a.address + offset, len) else {
+        if cat.locate(a.address + offset, len).is_none() {
             self.stats.unknown_buffer += 1;
             return;
-        };
+        }
         let counted = (count != 0).then(|| cat.buffer(count).and_then(|c| cat.locate(c.address + count_offset, 4).map(|l| (l, c.address + count_offset)))).flatten();
         if count != 0 && counted.is_none() {
             self.stats.unknown_buffer += 1;
@@ -989,31 +1023,6 @@ impl ListBuilder {
             self.stats.unknown_pipeline += 1;
             return;
         };
-        // The native draws: only the draw, read by the GPU as the title wrote it.
-        if s.plain() && (kind == crate::indirect::ty::DRAW || kind == crate::indirect::ty::DRAW_INDEXED) {
-            if !self.ready_to_draw(cat, true, kind == crate::indirect::ty::DRAW_INDEXED) {
-                return;
-            }
-            let (ao, stride) = (ao + u64::from(run_at), s.stride);
-            let op = match (kind, counted) {
-                (crate::indirect::ty::DRAW, None) => Op::DrawIndirect { buffer: ab, offset: ao, count: max, stride },
-                (_, None) => Op::DrawIndexedIndirect { buffer: ab, offset: ao, count: max, stride },
-                (crate::indirect::ty::DRAW, Some(((cb, co), _))) => Op::DrawIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
-                (_, Some(((cb, co), _))) => Op::DrawIndexedIndirectCount { buffer: ab, offset: ao, count: cb, count_offset: co, max, stride },
-            };
-            self.tape.op(op);
-            self.stats.indirect += 1;
-            return;
-        }
-        // One dispatch whose shader does not read its threads in x: the native indirect dispatch.
-        if s.plain() && compute && max == 1 && counted.is_none() && !p.push.reads_threads_x() {
-            self.end_pass();
-            let Some(p) = self.bind(cat, point) else { return };
-            self.push(p, true, 0, cat);
-            self.tape.op(Op::DispatchIndirect { buffer: ab, offset: ao + u64::from(run_at) });
-            self.stats.indirect += 1;
-            return;
-        }
         // Device-generated commands.
         let Some(d) = self.dgc.as_mut() else {
             self.stats.indirect_refused += 1;
@@ -1042,14 +1051,13 @@ impl ListBuilder {
             }
         };
         let (pass_pipeline, pass_layout) = (d.pass_pipeline, d.pass_layout);
-        // The rewrite runs outside any pass; it binds its own compute pipeline and push block.
-        self.end_pass();
+        // The rewrite runs at the epoch's start, outside any pass (`hoist_indirect`).
         let at = self.tape.generated.len() as u32;
         self.tape.generated.push(generated);
-        self.tape.op(Op::IndirectPass { at, pipeline: pass_pipeline, layout: pass_layout });
-        self.bound = pass_pipeline;
-        self.offsets_for = [vk::PipelineLayout::null(); 2];
-        self.last_push_layout = vk::PipelineLayout::null();
+        self.hoist_indirect(at, pass_pipeline, pass_layout);
+        if compute {
+            self.end_pass();
+        }
         // The title's pipeline and state; the commands' own push words, vertex and index
         // buffers come from the generated stream.
         if compute {
@@ -1453,6 +1461,46 @@ impl ListBuilder {
             self.attached_full = false;
         }
         self.tape.barrier(&[m], &[]);
+        if !self.gfx.pass_open {
+            self.epoch = self.tape.ops.len();
+            self.epoch_passes = 0;
+            self.epoch_state = EpochState {
+                compute: if self.bound_point == vk::PipelineBindPoint::COMPUTE { self.bound } else { vk::Pipeline::null() },
+                compute_layout: self.offsets_for[1],
+                push: self.last_push,
+                push_len: self.last_push_len,
+                push_layout: self.last_push_layout,
+            };
+        }
+    }
+
+    /// An indirect rewrite pass (`IndirectPass` of `generated[at]`) put at the current epoch's
+    /// start, not where the call is: the title's arguments cannot change within the epoch (a
+    /// GPU write to them needs a barrier, which starts a new epoch), and the call's pass goes on
+    /// unbroken (vkback clamped its records in the epoch's prologue the same way). After the
+    /// epoch's rewrite passes, the compute state they disturbed is put back as it was there.
+    fn hoist_indirect(&mut self, at: u32, pipeline: vk::Pipeline, layout: vk::PipelineLayout) {
+        let st = self.epoch_state;
+        let first = self.epoch_passes == 0;
+        let before = self.tape.ops.len();
+        self.tape.op(Op::IndirectPass { at, pipeline, layout });
+        if first {
+            if st.compute != vk::Pipeline::null() {
+                self.tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: st.compute });
+            }
+            if st.compute_layout != vk::PipelineLayout::null() {
+                self.tape.descriptor_offsets(vk::PipelineBindPoint::COMPUTE, st.compute_layout, 0, &[0, 0]);
+                self.tape.op(Op::EmbeddedSamplers { point: vk::PipelineBindPoint::COMPUTE, layout: st.compute_layout, set: 2 });
+            }
+            if st.push_layout != vk::PipelineLayout::null() && st.push_len > 0 {
+                self.tape.push_constants(st.push_layout, 0, bytemuck_words(&st.push[..st.push_len as usize]));
+            }
+        }
+        // The ops just recorded go to the epoch's start, after its earlier rewrite passes.
+        let added = self.tape.ops.len() - before;
+        let to = self.epoch + self.epoch_passes;
+        self.tape.ops[to..].rotate_right(added);
+        self.epoch_passes += 1;
     }
 
     /// Before a pass: D3D12 orders draws to one target by itself, Vulkan only inside a render
@@ -2033,6 +2081,35 @@ mod tests {
         fn signature(&self, _: u64) -> Option<&Signature> {
             None
         }
+    }
+
+    /// An indirect rewrite pass goes to the epoch's start (after the last barrier), before the
+    /// epoch's ops; the compute state it disturbs is put back after the epoch's rewrite passes,
+    /// and a second rewrite of the epoch goes after the first.
+    #[test]
+    fn indirect_rewrites_go_to_the_epoch_start_and_the_compute_state_is_put_back() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::ComputeConstant { slot: 0, value: 3, offset: 0 }, &c, None);
+        b.call(&Call::Dispatch { x: 1, y: 1, z: 1 }, &c, None);
+        b.boundary();
+        b.call(&Call::Dispatch { x: 2, y: 1, z: 1 }, &c, None);
+        let (pp, pl) = (vk::Pipeline::from_raw(77), vk::PipelineLayout::from_raw(78));
+        b.hoist_indirect(0, pp, pl);
+        b.hoist_indirect(1, pp, pl);
+        let t = b.finish();
+        let shape: Vec<String> = t.ops.iter().map(|o| match *o {
+            Op::Barrier { .. } => "B".into(),
+            Op::IndirectPass { at, .. } => format!("I{at}"),
+            Op::BindPipeline { pipeline, .. } => format!("P{}", pipeline.as_raw()),
+            Op::DescriptorOffsets { .. } => "O".into(),
+            Op::EmbeddedSamplers { .. } => "S".into(),
+            Op::Push { .. } => "U".into(),
+            Op::Dispatch { x, .. } => format!("D{x}"),
+            _ => "?".into(),
+        }).collect();
+        assert_eq!(shape.join(" "), "P5 O S U D1 B I0 I1 P5 O S U D2");
     }
 
     /// Targets given as one range: every target of the range is bound, a descriptor apart.
