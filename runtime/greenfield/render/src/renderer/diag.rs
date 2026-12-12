@@ -159,6 +159,8 @@ impl Renderer {
         let mut pipeline = 0u64;
         let mut draw = 0u32;
         let mut lines = Vec::new();
+        // The watched draws' lines, kept whatever the caps (`probe_inputs`).
+        let mut always = Vec::new();
         // The fixed state a draw runs with, as the title set it last.
         let mut buffers: std::collections::BTreeMap<u32, String> = Default::default();
         let mut state: std::collections::BTreeMap<&'static str, String> = Default::default();
@@ -233,11 +235,13 @@ impl Renderer {
                 ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. }) => {
                     let what = format!("{d:?}");
                     draw += 1;
-                    let parts = self.table_parts(&tables);
-                    if lines.len() < MAX_LINES {
+                    let watched = watching && self.is_watched(pipeline);
+                    if lines.len() < MAX_LINES || watched {
+                        let parts = self.table_parts(&tables);
                         let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
                         let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(constants.iter().map(|(k, v)| format!("rc{k} {v}"))).chain(roots.iter().map(|(k, &a)| format!("rv{k} {}", floats(a, 32)))).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
-                        lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" ")));
+                        let line = format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" "));
+                        if watched { always.push(line) } else { lines.push(line) }
                     }
                     if watching {
                         self.watch_draw((pos, range.contains(&ix)), list_id, ix as u32, draw, pipeline, &tables, &roots);
@@ -246,7 +250,7 @@ impl Renderer {
                 _ => {}
             }
         }
-        self.probe_inputs(&lines);
+        self.probe_inputs(&lines, &always);
         if let Some(d) = self.dumper.as_mut().filter(|d| d.due()) {
             let room = MAX_LINES.saturating_sub(d.trace.len());
             d.trace.extend(lines.into_iter().take(room));

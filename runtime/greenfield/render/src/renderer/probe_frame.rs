@@ -54,6 +54,9 @@ fn watch_reads() -> &'static (Vec<crate::probe::Dwords>, Vec<crate::probe::Index
     })
 }
 
+/// Bytes of a root view read through its aliases (the head a mesh program reads first).
+const ALIAS_BYTES: u64 = 0x60;
+
 /// Bytes of an indexed read at most (a palette's 16 bones of 48 bytes: 768).
 const INDEXED_BYTES: u64 = 4096;
 
@@ -100,6 +103,8 @@ struct BufView {
     unordered: bool,
     range: (u64, u64),
     extent: (u64, u64),
+    /// The record's words and the view the renderer makes of them (`ViewSpan`), for the watch.
+    words: String,
 }
 
 /// The input lines kept for one frame (a world frame has thousands of draws).
@@ -120,11 +125,22 @@ impl Renderer {
     }
 
     /// The inputs of a list's draws, kept for the probed frame's file.
-    pub(super) fn probe_inputs(&mut self, lines: &[String]) {
-        if self.pixprobe.active() && self.pixprobe.inputs.len() < INPUT_LINES {
-            let e = self.counts.executes;
+    pub(super) fn probe_inputs(&mut self, lines: &[String], watched: &[String]) {
+        if !self.pixprobe.active() {
+            return;
+        }
+        let e = self.counts.executes;
+        if self.pixprobe.inputs.len() < INPUT_LINES {
             self.pixprobe.inputs.extend(lines.iter().map(|l| format!("in e{e} {l}")));
         }
+        // The watched draws' lines are kept whatever the cap (the draws under investigation come
+        // late in a world frame).
+        self.pixprobe.inputs.extend(watched.iter().map(|l| format!("in e{e} {l}")));
+    }
+
+    /// Whether `pipeline` is one of the watched programs (`XUMA_PROBE_SHADERS`).
+    pub(super) fn is_watched(&self, pipeline: u64) -> bool {
+        self.pixprobe.watching() && self.sources.get(&pipeline).is_some_and(|s| crate::probe::watched(watch_filter(), &s.shaders))
     }
 
     /// The round's request for the workers (None outside a probe frame).
@@ -347,22 +363,23 @@ impl Renderer {
             if w(0) != VIEW_TAG {
                 continue;
             }
-            let (unordered, base, size, words) = match self.table.resolve_ref([w(0), w(1), w(2)]) {
+            let (unordered, base, size, words, record) = match self.table.resolve_ref([w(0), w(1), w(2)]) {
                 ResolvedRef::Borrowed(View::Shader { resource, desc: Some(d) }) => match self.t.res.buffer(*resource) {
-                    Some(r) => (false, r.address, r.size, *d),
+                    Some(r) => (false, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1))),
                     None => continue,
                 },
                 ResolvedRef::Borrowed(View::Unordered { resource, desc: Some(d), .. }) => match self.t.res.buffer(*resource) {
-                    Some(r) => (true, r.address, r.size, *d),
+                    Some(r) => (true, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1))),
                     None => continue,
                 },
                 ResolvedRef::Placed { unordered, resource, rest, address } if resource[0] == crate::desc::DIM_BUFFER => {
-                    (unordered, address, u64::from(resource[4]) | u64::from(resource[5]) << 32, rest[..10].try_into().expect("a placed description has 14 words"))
+                    (unordered, address, u64::from(resource[4]) | u64::from(resource[5]) << 32, rest[..10].try_into().expect("a placed description has 14 words"), format!("placed ({:#x} {:#x}) resource {:x?}", w(1), w(2), &resource[..6]))
                 }
                 _ => continue,
             };
-            if let Some(range) = crate::probe::buffer_view_range(base, size, unordered, &words) {
-                out.push(BufView { index, unordered, range, extent: (base, size) });
+            if let Some(span) = crate::probe::buffer_view_span(base, size, unordered, &words) {
+                let words = format!("[{record} buffer {base:#x}+{size:#x} desc {words:x?}: {span}]");
+                out.push(BufView { index, unordered, range: (span.at, span.len), extent: (base, size), words });
             }
         }
         out
@@ -505,8 +522,8 @@ impl Renderer {
             const ROOT_BYTES: u64 = 0x80;
             let named = views
                 .iter()
-                .map(|(t, v)| (format!("t{t}[{}] {}", v.index, if v.unordered { "uav" } else { "srv" }), v.range, v.extent))
-                .chain(roots.iter().map(|(s, &a)| (format!("rv{s} root"), (a, ROOT_BYTES), (a, ROOT_BYTES))));
+                .map(|(t, v)| (format!("t{t}[{}] {} {}", v.index, if v.unordered { "uav" } else { "srv" }, v.words), v.range, v.extent))
+                .chain(roots.iter().map(|(s, &a)| (format!("rv{s} root {}", Self::alias_reads(a, ALIAS_BYTES)), (a, ROOT_BYTES), (a, ROOT_BYTES))));
             let mut lines = Vec::new();
             let mut ranges = Vec::new();
             for (name, range, extent) in named {
@@ -644,6 +661,28 @@ impl Renderer {
             out.push(format!("range {i}: {} distinct physical pages under it", pages.len()));
         }
         out
+    }
+
+    /// Every other address that shows the physical pages of `[a, a + len)` (the ledger's views),
+    /// with the CPU's read of the same bytes through each: an alias that reads otherwise than the
+    /// address the draw names is a defect of identity.
+    fn alias_reads(a: u64, len: u64) -> String {
+        let mut out = Vec::new();
+        for (base, off, n) in crate::probe::page_parts(a, len, umem::ledger::PAGE) {
+            let page = umem::pagesync::state(base).number;
+            let own = Self::read_cpu(base + off, n as usize);
+            let views: Vec<u64> = umem::pagesync::views_at(base).into_iter().filter(|&v| v != base).collect();
+            let reads: Vec<String> = views
+                .iter()
+                .map(|&v| {
+                    let b = Self::read_cpu(v + off, n as usize);
+                    let same = if b == own { "same" } else { "OTHER BYTES" };
+                    format!("via {:#x} {same}: {}", v + off, b.as_ref().map_or("unreadable".to_owned(), |b| crate::probe::float4_rows(b)))
+                })
+                .collect();
+            out.push(format!("[page {page} at {base:#x}, {} other addresses{}{}]", views.len(), if reads.is_empty() { "" } else { ": " }, reads.join("; ")));
+        }
+        out.join(" ")
     }
 
     /// A GPU copy of `[a, a + len)` asked right after call `ix` of the list at position `at.0` (when

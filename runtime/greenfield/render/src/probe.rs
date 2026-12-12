@@ -419,14 +419,44 @@ pub fn watched(filter: &[String], shaders: &[(String, String)]) -> bool {
 /// at `base` of `size` bytes, as the shaders see it (renderer.rs `shape_row`): `None` for a
 /// view that is no buffer or a structure, or of a format no buffer takes.
 pub fn buffer_view_range(base: u64, size: u64, unordered: bool, words: &[u32; 10]) -> Option<(u64, u64)> {
+    buffer_view_span(base, size, unordered, words).map(|s| (s.at, s.len))
+}
+
+/// A buffer view as the renderer makes it: its first element, element count and size, the title
+/// range it shows, and whether the resource's size cut it (the description asks for more bytes
+/// than the resource holds past its first element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewSpan {
+    pub first: u64,
+    pub count: u64,
+    pub element: u64,
+    pub at: u64,
+    pub len: u64,
+    pub clamped: bool,
+}
+
+/// The [`ViewSpan`] of a buffer view (an SRV's or a UAV's ten description words) over a buffer at
+/// `base` of `size` bytes, as `EntryWriter::buffer` computes it.
+pub fn buffer_view_span(base: u64, size: u64, unordered: bool, words: &[u32; 10]) -> Option<ViewSpan> {
     if words[1] != crate::desc::DIM_BUFFER {
         return None;
     }
     let r = crate::desc::buffer(!unordered, words);
     let e = crate::desc::Access::of(words[0], &r)?.element();
     let off = r.first.saturating_mul(e);
-    let len = r.count.saturating_mul(e).min(size.saturating_sub(off));
-    Some((base + off, len))
+    let want = r.count.saturating_mul(e);
+    let len = want.min(size.saturating_sub(off));
+    Some(ViewSpan { first: r.first, count: r.count, element: e, at: base + off, len, clamped: len < want })
+}
+
+impl std::fmt::Display for ViewSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "first {} count {} x{} -> {:#x}+{:#x}", self.first, self.count, self.element, self.at, self.len)?;
+        if self.clamped {
+            write!(f, " CLAMPED by the resource (asked {:#x})", self.count * self.element)?;
+        }
+        Ok(())
+    }
 }
 
 /// What wrote title memory, as the renderer saw it.
@@ -530,6 +560,21 @@ pub fn float4_rows(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_says_when_its_resource_cut_it() {
+        // A typed R32 view (format 42, 4 bytes) of 1799 elements from element 10 over a resource
+        // of 0xf60 bytes: it asks 0x1c1c bytes, the resource holds 0xf60 - 40 past its first one.
+        let srv = [42, crate::desc::DIM_BUFFER, 0x1688, 0, 10, 0, 1799, 0, 0, 0];
+        let s = buffer_view_span(0x1000, 0xf60, false, &srv).unwrap();
+        assert_eq!((s.first, s.count, s.element, s.at, s.len, s.clamped), (10, 1799, 4, 0x1000 + 40, 0xf60 - 40, true));
+        assert!(s.to_string().contains("CLAMPED by the resource (asked 0x1c1c)"));
+        // The same view of 974 elements over a large resource: whole, not clamped.
+        let srv = [42, crate::desc::DIM_BUFFER, 0x1688, 0, 0, 0, 974, 0, 0, 0];
+        let s = buffer_view_span(0x1000, 0x10000, false, &srv).unwrap();
+        assert_eq!((s.len, s.clamped), (0xf38, false));
+        assert_eq!(buffer_view_range(0x1000, 0x10000, false, &srv), Some((0x1000, 0xf38)));
+    }
 
     #[test]
     fn dwords_and_indexed_reads_are_parsed() {
