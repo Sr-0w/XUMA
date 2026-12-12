@@ -619,21 +619,28 @@ impl ListBuilder {
                 self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
+            // The title's copies run between full barriers, as vkback's (its copy class): a copy
+            // reads and writes through the copy engine's path, which the title's state barriers do
+            // not always name (a buffer copied as a resource, CopyMemoryToMemoryX).
             Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
-                self.end_pass();
-                self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat)
+                let copies = self.copy_begin();
+                self.copy(*dst, *dst_offset, *src, *src_offset, *len, cat);
+                self.copy_end(copies);
             }
             Call::CopyTextureRegion { dst, x, y, z, src, src_box } => {
-                self.end_pass();
-                self.copy_texture(*dst, [*x, *y, *z], *src, *src_box, cat)
+                let copies = self.copy_begin();
+                self.copy_texture(*dst, [*x, *y, *z], *src, *src_box, cat);
+                self.copy_end(copies);
             }
             Call::CopyResource { dst, src } => {
-                self.end_pass();
-                self.copy_resource(*dst, *src, cat)
+                let copies = self.copy_begin();
+                self.copy_resource(*dst, *src, cat);
+                self.copy_end(copies);
             }
             Call::Resolve { dst, dst_sub, src, src_sub, .. } => {
-                self.end_pass();
-                self.resolve(*dst, *dst_sub, *src, *src_sub, cat)
+                let copies = self.copy_begin();
+                self.resolve(*dst, *dst_sub, *src, *src_sub, cat);
+                self.copy_end(copies);
             }
             Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => {
                 if self.ready_to_draw(cat, true, false) {
@@ -794,8 +801,9 @@ impl ListBuilder {
             }
             // A copy between title addresses.
             Call::CopyMemory { dst, src, len, .. } => {
-                self.end_pass();
+                let copies = self.copy_begin();
                 self.copy_memory(*dst, *src, *len, cat);
+                self.copy_end(copies);
             }
             // The title's synchronisation point in the list: everything before it done and
             // visible to everything after it.
@@ -1403,9 +1411,30 @@ impl ListBuilder {
         self.stats.passes += 1;
     }
 
-    /// A barrier into the tape. One whose source covers attachment output orders every attachment
+    /// Before a title copy: everything before it done and visible to it.
+    fn copy_begin(&mut self) -> u64 {
+        self.end_pass();
+        self.emit(barrier::transition(0, 0));
+        self.stats.copies
+    }
+
+    /// After a title copy: its writes done and visible to everything after it (nothing when the
+    /// copy was not made: `copies` before it).
+    fn copy_end(&mut self, copies: u64) {
+        if self.stats.copies != copies {
+            self.emit(barrier::transition(0, 0));
+        }
+    }
+
+    /// A barrier into the tape (not again when the tape's last op is the same barrier: two copies
+    /// in a row share theirs). One whose source covers attachment output orders every attachment
     /// write before it: the pass written images are forgotten.
     fn emit(&mut self, m: MemBarrier) {
+        if let Some(&Op::Barrier { mem, images }) = self.tape.ops.last() {
+            if images.len == 0 && mem.len == 1 && self.tape.mem_barriers[mem.start as usize] == m {
+                return;
+            }
+        }
         type S = vk::PipelineStageFlags2;
         let s = m.src_stage;
         if s.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS) || s.contains(S::COLOR_ATTACHMENT_OUTPUT | S::LATE_FRAGMENT_TESTS) && m.src_access.contains(vk::AccessFlags2::MEMORY_WRITE) {
@@ -1893,6 +1922,20 @@ mod tests {
         assert!(all[1].src_access.contains(A::TRANSFER_WRITE) && all[1].dst_stage.contains(S::HOST) && all[1].dst_access.contains(A::HOST_READ));
     }
 
+    /// Title copies run between full barriers (vkback's copy class); two in a row share one.
+    #[test]
+    fn copies_run_between_full_barriers() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 16 }, &c, None);
+        b.call(&Call::CopyMemory { dst: 0x10_0000, src: 0x10_0100, len: 16, flags: 0 }, &c, None);
+        let t = b.finish();
+        let shape: Vec<u8> = t.ops.iter().map(|o| match o { Op::Barrier { .. } => b'B', Op::CopyBuffer { .. } => b'C', _ => b'?' }).collect();
+        assert_eq!(shape, b"BCBCB");
+        assert!(barriers(&t).iter().all(|m| m.src_stage == vk::PipelineStageFlags2::ALL_COMMANDS && m.dst_stage == vk::PipelineStageFlags2::ALL_COMMANDS));
+    }
+
     /// A split transition's BEGIN_ONLY half records no barrier; its END_ONLY half does.
     #[test]
     fn a_split_transition_waits_at_its_end() {
@@ -2337,7 +2380,9 @@ mod tests {
         b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 4, src_offset: 0, len: 16 }, &c, None);
         b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, None);
         assert_eq!(b.stats.barriers, 1);
-        assert_eq!(b.finish().mem_barriers.len(), 1);
+        // The title's two barriers merged into one; then the copy's leading full barrier (the
+        // copy of an unknown buffer is not made, so no trailing one).
+        assert_eq!(b.finish().mem_barriers.len(), 2);
         // The draw without targets is drawn (a pass without attachments), counted, and its unknown
         // pipeline counted like the dispatch's.
         assert_eq!((b.stats.unknown_pipeline, b.stats.unknown_buffer, b.stats.draws_no_targets), (2, 1, 1), "a draw without targets is counted");
