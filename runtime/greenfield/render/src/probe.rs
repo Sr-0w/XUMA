@@ -36,6 +36,112 @@ pub struct ProbeCfg {
     /// queries), and how many are taken.
     pub mesh_queries: vk::QueryPool,
     pub next_mesh_query: std::sync::atomic::AtomicU32,
+    /// Title bytes copied on the GPU right after given draws ([`ByteAsks`]), and whether any are.
+    pub asks: std::sync::Mutex<ByteAsks>,
+    pub any_asks: std::sync::atomic::AtomicBool,
+}
+
+/// Title ranges the watch asks to be copied on the GPU right after a draw, at its queue position
+/// (the draw's list position in its submission and its call index), for the Execute being built:
+/// (tag, title address, bytes). Written by the front before the lists are built, read by them.
+#[derive(Default)]
+pub struct ByteAsks {
+    pub execute: u64,
+    pub by_call: std::collections::HashMap<(u32, u32), Vec<(u32, u64, u64)>>,
+}
+
+impl ProbeCfg {
+    /// The copies asked after call `call` of the list at position `pos` (none when nothing is
+    /// asked: one load).
+    pub fn asks_at(&self, pos: u32, call: u32) -> Vec<(u32, u64, u64)> {
+        if !self.any_asks.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.asks.lock().unwrap_or_else(|e| e.into_inner()).by_call.get(&(pos, call)).cloned().unwrap_or_default()
+    }
+
+    /// Asks for Execute `execute` (those of an earlier one are dropped).
+    pub fn ask(&self, execute: u64, pos: u32, call: u32, what: (u32, u64, u64)) {
+        let mut a = self.asks.lock().unwrap_or_else(|e| e.into_inner());
+        if a.execute != execute {
+            a.by_call.clear();
+            a.execute = execute;
+        }
+        a.by_call.entry((pos, call)).or_default().push(what);
+        self.any_asks.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A view of a draw's tables: root table slot and record index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableView {
+    pub table: u32,
+    pub index: u32,
+}
+
+/// Dwords of a view to print (`XUMA_PROBE_DWORDS=T:I:D[+N],...`): `N` dwords from dword `D` of
+/// record `I` of root table `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dwords {
+    pub view: TableView,
+    pub dword: u32,
+    pub count: u32,
+}
+
+/// An indexed read (`XUMA_PROBE_INDEXED=T:I:D>T2:I2:S:N,...`): dword `D` of view (T, I) is an
+/// element index into view (T2, I2) of stride `S`; `N` elements from it are read (a palette's
+/// rows from its base, a remap table's entries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indexed {
+    pub from: Dwords,
+    pub into: TableView,
+    pub stride: u64,
+    pub count: u32,
+}
+
+fn nums(s: &str) -> Option<Vec<u64>> {
+    s.split(':').map(|n| n.trim().parse().ok()).collect()
+}
+
+fn dwords_of(s: &str) -> Option<Dwords> {
+    let (head, count) = match s.split_once('+') {
+        Some((h, n)) => (h, n.trim().parse().ok()?),
+        None => (s, 1),
+    };
+    match nums(head)?.as_slice() {
+        &[t, i, d] => Some(Dwords { view: TableView { table: t as u32, index: i as u32 }, dword: d as u32, count }),
+        _ => None,
+    }
+}
+
+/// The dwords of `XUMA_PROBE_DWORDS` (malformed items left out).
+pub fn parse_dwords(text: &str) -> Vec<Dwords> {
+    text.split([',', ';', ' ']).filter(|s| !s.trim().is_empty()).filter_map(dwords_of).collect()
+}
+
+/// The indexed reads of `XUMA_PROBE_INDEXED` (malformed items left out).
+pub fn parse_indexed(text: &str) -> Vec<Indexed> {
+    text.split([',', ';', ' '])
+        .filter(|s| !s.trim().is_empty())
+        .filter_map(|s| {
+            let (a, b) = s.split_once('>')?;
+            let from = dwords_of(a)?;
+            match nums(b)?.as_slice() {
+                &[t, i, stride, n] if stride > 0 && n > 0 => Some(Indexed { from, into: TableView { table: t as u32, index: i as u32 }, stride, count: n as u32 }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The bytes of elements `[index, index + count)` of stride `stride` in a view `(start, len)`,
+/// cut at the view's end; None when the first one is outside it (an index of -1: no remap).
+pub fn element_range(view: (u64, u64), index: u32, stride: u64, count: u32) -> Option<(u64, u64)> {
+    let off = u64::from(index).checked_mul(stride)?;
+    if off >= view.1 {
+        return None;
+    }
+    Some((view.0 + off, (u64::from(count) * stride).min(view.1 - off)))
 }
 
 /// Queries of a probe frame, and what each counts: vertices shaded, primitives into and out of the
@@ -313,14 +419,44 @@ pub fn watched(filter: &[String], shaders: &[(String, String)]) -> bool {
 /// at `base` of `size` bytes, as the shaders see it (renderer.rs `shape_row`): `None` for a
 /// view that is no buffer or a structure, or of a format no buffer takes.
 pub fn buffer_view_range(base: u64, size: u64, unordered: bool, words: &[u32; 10]) -> Option<(u64, u64)> {
+    buffer_view_span(base, size, unordered, words).map(|s| (s.at, s.len))
+}
+
+/// A buffer view as the renderer makes it: its first element, element count and size, the title
+/// range it shows, and whether the resource's size cut it (the description asks for more bytes
+/// than the resource holds past its first element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewSpan {
+    pub first: u64,
+    pub count: u64,
+    pub element: u64,
+    pub at: u64,
+    pub len: u64,
+    pub clamped: bool,
+}
+
+/// The [`ViewSpan`] of a buffer view (an SRV's or a UAV's ten description words) over a buffer at
+/// `base` of `size` bytes, as `EntryWriter::buffer` computes it.
+pub fn buffer_view_span(base: u64, size: u64, unordered: bool, words: &[u32; 10]) -> Option<ViewSpan> {
     if words[1] != crate::desc::DIM_BUFFER {
         return None;
     }
     let r = crate::desc::buffer(!unordered, words);
     let e = crate::desc::Access::of(words[0], &r)?.element();
     let off = r.first.saturating_mul(e);
-    let len = r.count.saturating_mul(e).min(size.saturating_sub(off));
-    Some((base + off, len))
+    let want = r.count.saturating_mul(e);
+    let len = want.min(size.saturating_sub(off));
+    Some(ViewSpan { first: r.first, count: r.count, element: e, at: base + off, len, clamped: len < want })
+}
+
+impl std::fmt::Display for ViewSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "first {} count {} x{} -> {:#x}+{:#x}", self.first, self.count, self.element, self.at, self.len)?;
+        if self.clamped {
+            write!(f, " CLAMPED by the resource (asked {:#x})", self.count * self.element)?;
+        }
+        Ok(())
+    }
 }
 
 /// What wrote title memory, as the renderer saw it.
@@ -368,6 +504,14 @@ pub fn last_writer(log: &[WriteRec], range: (u64, u64), extent: (u64, u64)) -> O
             w.at < end && a < w.at + w.len
         }
     })
+}
+
+/// Every write of `log` over `range` (as [`last_writer`] counts them), oldest first.
+pub fn writers_over<'a>(log: &'a [WriteRec], range: (u64, u64), extent: (u64, u64)) -> Vec<&'a WriteRec> {
+    let (a, end) = (range.0, range.0 + range.1.max(1));
+    log.iter()
+        .filter(|w| if w.len == 0 { w.at >= extent.0 && w.at < extent.0 + extent.1.max(1) && w.at < end } else { w.at < end && a < w.at + w.len })
+        .collect()
 }
 
 impl std::fmt::Display for WriteRec {
@@ -418,12 +562,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_view_says_when_its_resource_cut_it() {
+        // A typed R32 view (format 42, 4 bytes) of 1799 elements from element 10 over a resource
+        // of 0xf60 bytes: it asks 0x1c1c bytes, the resource holds 0xf60 - 40 past its first one.
+        let srv = [42, crate::desc::DIM_BUFFER, 0x1688, 0, 10, 0, 1799, 0, 0, 0];
+        let s = buffer_view_span(0x1000, 0xf60, false, &srv).unwrap();
+        assert_eq!((s.first, s.count, s.element, s.at, s.len, s.clamped), (10, 1799, 4, 0x1000 + 40, 0xf60 - 40, true));
+        assert!(s.to_string().contains("CLAMPED by the resource (asked 0x1c1c)"));
+        // The same view of 974 elements over a large resource: whole, not clamped.
+        let srv = [42, crate::desc::DIM_BUFFER, 0x1688, 0, 0, 0, 974, 0, 0, 0];
+        let s = buffer_view_span(0x1000, 0x10000, false, &srv).unwrap();
+        assert_eq!((s.len, s.clamped), (0xf38, false));
+        assert_eq!(buffer_view_range(0x1000, 0x10000, false, &srv), Some((0x1000, 0xf38)));
+    }
+
+    #[test]
+    fn dwords_and_indexed_reads_are_parsed() {
+        assert_eq!(parse_dwords("1:0:12, 1:0:29;1:2:0+16 bad 1:2"), [
+            Dwords { view: TableView { table: 1, index: 0 }, dword: 12, count: 1 },
+            Dwords { view: TableView { table: 1, index: 0 }, dword: 29, count: 1 },
+            Dwords { view: TableView { table: 1, index: 2 }, dword: 0, count: 16 },
+        ]);
+        let x = parse_indexed("1:0:12>0:4:48:16,1:0:29>1:2:4:16,1:0:12>0:4:0:16,x");
+        assert_eq!(x.len(), 2, "a zero stride is refused");
+        assert_eq!(x[0], Indexed { from: Dwords { view: TableView { table: 1, index: 0 }, dword: 12, count: 1 }, into: TableView { table: 0, index: 4 }, stride: 48, count: 16 });
+        assert_eq!((x[1].into, x[1].stride), (TableView { table: 1, index: 2 }, 4));
+    }
+
+    #[test]
+    fn element_ranges_stay_in_their_view() {
+        // A palette of 100 bones of 48 bytes: rows from bone 10, 16 of them.
+        assert_eq!(element_range((0x1000, 4800), 10, 48, 16), Some((0x1000 + 480, 768)));
+        // Near the end: cut at the view's end.
+        assert_eq!(element_range((0x1000, 4800), 95, 48, 16), Some((0x1000 + 4560, 240)));
+        // An index of -1 (no remap) or past the view: nothing.
+        assert_eq!(element_range((0x1000, 4800), u32::MAX, 48, 16), None);
+        assert_eq!(element_range((0x1000, 4800), 100, 48, 1), None);
+    }
+
+    #[test]
+    fn byte_asks_belong_to_their_execute() {
+        use ash::vk::Handle as _;
+        let c = ProbeCfg { points: vec![], buffer: vk::Buffer::null(), size: 0, next: AtomicU64::new(0), queries: vk::QueryPool::from_raw(1), next_query: 0.into(), mesh_queries: vk::QueryPool::null(), next_mesh_query: 0.into(), asks: Default::default(), any_asks: Default::default() };
+        assert!(c.asks_at(0, 5).is_empty());
+        c.ask(7, 0, 5, (1, 0x1000, 0x80));
+        c.ask(7, 0, 5, (2, 0x2000, 0x300));
+        assert_eq!(c.asks_at(0, 5), [(1, 0x1000, 0x80), (2, 0x2000, 0x300)]);
+        assert!(c.asks_at(1, 5).is_empty());
+        c.ask(8, 1, 9, (3, 0x3000, 4));
+        assert!(c.asks_at(0, 5).is_empty(), "an earlier Execute's asks are dropped");
+        assert_eq!(c.asks_at(1, 9), [(3, 0x3000, 4)]);
+    }
+
+    #[test]
     fn mesh_queries_are_numbered_past_the_vertex_ones() {
         use ash::vk::Handle as _;
         assert_eq!(query_place(5), (false, 5));
         assert_eq!(query_place(QUERIES), (true, 0));
         assert_eq!(query_place(QUERIES + 7), (true, 7));
-        let cfg = |mesh: bool| ProbeCfg { points: vec![], buffer: vk::Buffer::null(), size: 0, next: AtomicU64::new(0), queries: vk::QueryPool::from_raw(1), next_query: 0.into(), mesh_queries: if mesh { vk::QueryPool::from_raw(2) } else { vk::QueryPool::null() }, next_mesh_query: 0.into() };
+        let cfg = |mesh: bool| ProbeCfg { points: vec![], buffer: vk::Buffer::null(), size: 0, next: AtomicU64::new(0), queries: vk::QueryPool::from_raw(1), next_query: 0.into(), mesh_queries: if mesh { vk::QueryPool::from_raw(2) } else { vk::QueryPool::null() }, next_mesh_query: 0.into(), asks: Default::default(), any_asks: Default::default() };
         let (c, m, v) = (cfg(true), vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT);
         assert_eq!((c.take_query(v), c.take_query(m), c.take_query(m), c.take_query(v)), (Some(0), Some(QUERIES), Some(QUERIES + 1), Some(1)));
         assert_eq!(c.pool_of(QUERIES + 1), (vk::QueryPool::from_raw(2), 1));
@@ -473,6 +670,11 @@ mod tests {
         // Nothing wrote there.
         assert_eq!(last_writer(&log, (0x3000, 0x10), (0x3000, 0x10)), None);
         assert!(log[1].to_string().starts_with("copy e1 list 0x2 call 3 into 0x1080+0x10 from 0x9000"));
+        // Every write over the range, oldest first; the last of them is the last writer.
+        let all = writers_over(&log, (0x1080, 0x40), (0x1000, 0x1000));
+        assert_eq!(all.len(), 3);
+        assert_eq!(all.last().map(|w| &w.what), last_writer(&log, (0x1080, 0x40), (0x1000, 0x1000)).map(|w| &w.what));
+        assert!(writers_over(&log, (0x3000, 0x10), (0x3000, 0x10)).is_empty());
     }
 
     #[test]

@@ -527,10 +527,31 @@ impl ListBuilder {
             return;
         }
         let what = if matches!(call, Call::ExecuteIndirect { .. }) { "indirect" } else { "draw" };
+        self.probe_bytes(&cfg, cat);
         self.probe_after_draw(what);
         if query.is_some() {
             self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, step: self.probe_step, what: "stats", query, draw: (self.stats.draws + self.stats.indirect) as u32, pipeline: self.pipeline, image: vk::Image::null(), format: vk::Format::UNDEFINED, extent: vk::Extent2D::default(), point: 0, x0: 0, y0: 0, w: 0, h: 0, offset: 0, bpp: 0 });
         }
+    }
+
+    /// Probe frame: the title bytes the watch asked for after this draw (probe.rs `ByteAsks`), copied
+    /// from the title window at the draw's queue position: what the GPU reads there.
+    fn probe_bytes(&mut self, cfg: &crate::probe::ProbeCfg, cat: &dyn Catalog) {
+        let asks = cfg.asks_at(self.list_pos, self.at);
+        if asks.is_empty() {
+            return;
+        }
+        self.end_pass();
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let t2 = vk::PipelineStageFlags2::ALL_TRANSFER;
+        self.tape.barrier(&[crate::tape::MemBarrier { src_stage: all, src_access: vk::AccessFlags2::MEMORY_WRITE, dst_stage: t2, dst_access: vk::AccessFlags2::TRANSFER_READ }], &[]);
+        for (tag, at, len) in asks {
+            // (Not in the window, or past what one buffer of it holds: no copy, reported as such.)
+            let (Some((src, off)), Some(offset)) = (cat.locate(at, len), cfg.take(len)) else { continue };
+            self.tape.copy_buffer(src, cfg.buffer, &[vk::BufferCopy { src_offset: off, dst_offset: offset, size: len }]);
+            self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, step: self.probe_step, what: "bytes", query: None, draw: tag, pipeline: self.pipeline, image: vk::Image::null(), format: vk::Format::UNDEFINED, extent: vk::Extent2D::default(), point: 0, x0: 0, y0: 0, w: len as u32, h: 1, offset, bpp: 1 });
+        }
+        self.tape.barrier(&[crate::tape::MemBarrier { src_stage: t2, src_access: vk::AccessFlags2::TRANSFER_READ, dst_stage: all, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE }], &[]);
     }
 
     /// Probe frame (probe.rs): after a draw, the squares at the request's points of the draw's

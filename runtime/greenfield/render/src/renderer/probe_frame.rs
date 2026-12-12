@@ -39,7 +39,26 @@ struct Watch {
     /// After a probe frame: its Present, its file, the views and their bytes at its end through
     /// the CPU and through the GPU.
     next: Option<(u64, std::path::PathBuf, NextReads)>,
+    /// GPU copies asked at the draws' queue positions (`ByteAsks`): tag -> what, address, the
+    /// bytes the CPU read there at the draw.
+    asked: Vec<(String, u64, Vec<u8>)>,
 }
+
+/// The dwords and indexed reads of a watched draw (`XUMA_PROBE_DWORDS`, `XUMA_PROBE_INDEXED`),
+/// read once.
+fn watch_reads() -> &'static (Vec<crate::probe::Dwords>, Vec<crate::probe::Indexed>) {
+    static R: std::sync::OnceLock<(Vec<crate::probe::Dwords>, Vec<crate::probe::Indexed>)> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let v = |k: &str| std::env::var(k).unwrap_or_default();
+        (crate::probe::parse_dwords(&v("XUMA_PROBE_DWORDS")), crate::probe::parse_indexed(&v("XUMA_PROBE_INDEXED")))
+    })
+}
+
+/// Bytes of a root view read through its aliases (the head a mesh program reads first).
+const ALIAS_BYTES: u64 = 0x60;
+
+/// Bytes of an indexed read at most (a palette's 16 bones of 48 bytes: 768).
+const INDEXED_BYTES: u64 = 4096;
 
 /// The views read again one frame later: title address, bytes, bytes through the CPU and the GPU.
 type NextReads = Vec<(u64, usize, Option<Vec<u8>>, Option<Vec<u8>>)>;
@@ -84,6 +103,8 @@ struct BufView {
     unordered: bool,
     range: (u64, u64),
     extent: (u64, u64),
+    /// The record's words and the view the renderer makes of them (`ViewSpan`), for the watch.
+    words: String,
 }
 
 /// The input lines kept for one frame (a world frame has thousands of draws).
@@ -104,11 +125,22 @@ impl Renderer {
     }
 
     /// The inputs of a list's draws, kept for the probed frame's file.
-    pub(super) fn probe_inputs(&mut self, lines: &[String]) {
-        if self.pixprobe.active() && self.pixprobe.inputs.len() < INPUT_LINES {
-            let e = self.counts.executes;
+    pub(super) fn probe_inputs(&mut self, lines: &[String], watched: &[String]) {
+        if !self.pixprobe.active() {
+            return;
+        }
+        let e = self.counts.executes;
+        if self.pixprobe.inputs.len() < INPUT_LINES {
             self.pixprobe.inputs.extend(lines.iter().map(|l| format!("in e{e} {l}")));
         }
+        // The watched draws' lines are kept whatever the cap (the draws under investigation come
+        // late in a world frame).
+        self.pixprobe.inputs.extend(watched.iter().map(|l| format!("in e{e} {l}")));
+    }
+
+    /// Whether `pipeline` is one of the watched programs (`XUMA_PROBE_SHADERS`).
+    pub(super) fn is_watched(&self, pipeline: u64) -> bool {
+        self.pixprobe.watching() && self.sources.get(&pipeline).is_some_and(|s| crate::probe::watched(watch_filter(), &s.shaders))
     }
 
     /// The round's request for the workers (None outside a probe frame).
@@ -187,8 +219,13 @@ impl Renderer {
                 for s in &sites {
                     names.entry(s.image).or_insert_with(|| self.images.id_of(s.image).unwrap_or(0));
                 }
-                // The draws' statistics, in order.
-                let (stats, squares): (Vec<ProbeSite>, Vec<ProbeSite>) = sites.drain(..).partition(|s| s.query.is_some());
+                // The bytes copied at watched draws, then the draws' statistics, in order.
+                let (bytes, rest): (Vec<ProbeSite>, Vec<ProbeSite>) = sites.drain(..).partition(|s| s.what == "bytes");
+                for l in self.asked_lines(&bytes, data) {
+                    text.push_str(&l);
+                    text.push('\n');
+                }
+                let (stats, squares): (Vec<ProbeSite>, Vec<ProbeSite>) = rest.into_iter().partition(|s| s.query.is_some());
                 sites = squares;
                 text.push_str(&self.probe_statistics(&cfg, stats, waited));
                 let lines = crate::probe::lines(&mut sites, data, &|i| names.get(&i).copied().unwrap_or(0), &|p| self.sources.get(&p).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default());
@@ -271,7 +308,7 @@ impl Renderer {
                     }
                 });
                 let next = |p: vk::QueryPool| if p == vk::QueryPool::null() || reset.is_err() { crate::probe::QUERIES } else { 0 };
-                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0), queries, next_query: next(queries).into(), mesh_queries, next_mesh_query: next(mesh_queries).into() });
+                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0), queries, next_query: next(queries).into(), mesh_queries, next_mesh_query: next(mesh_queries).into(), asks: Default::default(), any_asks: Default::default() });
                 self.pixprobe.on = Some((cfg, buf, Vec::new(), 0, self.presents));
             }
             Err(e) => {
@@ -326,22 +363,23 @@ impl Renderer {
             if w(0) != VIEW_TAG {
                 continue;
             }
-            let (unordered, base, size, words) = match self.table.resolve_ref([w(0), w(1), w(2)]) {
+            let (unordered, base, size, words, record) = match self.table.resolve_ref([w(0), w(1), w(2)]) {
                 ResolvedRef::Borrowed(View::Shader { resource, desc: Some(d) }) => match self.t.res.buffer(*resource) {
-                    Some(r) => (false, r.address, r.size, *d),
+                    Some(r) => (false, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1))),
                     None => continue,
                 },
                 ResolvedRef::Borrowed(View::Unordered { resource, desc: Some(d), .. }) => match self.t.res.buffer(*resource) {
-                    Some(r) => (true, r.address, r.size, *d),
+                    Some(r) => (true, r.address, r.size, *d, format!("entry {} resource {resource:#x}", w(1))),
                     None => continue,
                 },
                 ResolvedRef::Placed { unordered, resource, rest, address } if resource[0] == crate::desc::DIM_BUFFER => {
-                    (unordered, address, u64::from(resource[4]) | u64::from(resource[5]) << 32, rest[..10].try_into().expect("a placed description has 14 words"))
+                    (unordered, address, u64::from(resource[4]) | u64::from(resource[5]) << 32, rest[..10].try_into().expect("a placed description has 14 words"), format!("placed ({:#x} {:#x}) resource {:x?}", w(1), w(2), &resource[..6]))
                 }
                 _ => continue,
             };
-            if let Some(range) = crate::probe::buffer_view_range(base, size, unordered, &words) {
-                out.push(BufView { index, unordered, range, extent: (base, size) });
+            if let Some(span) = crate::probe::buffer_view_span(base, size, unordered, &words) {
+                let words = format!("[{record} buffer {base:#x}+{size:#x} desc {words:x?}: {span}]");
+                out.push(BufView { index, unordered, range: (span.at, span.len), extent: (base, size), words });
             }
         }
         out
@@ -472,7 +510,7 @@ impl Renderer {
     /// the frame, its pages' marks, the derived objects over it and its first bytes; then the
     /// draw's own unordered writes join the log.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn watch_draw(&mut self, list_id: u64, ix: u32, draw: u32, pipeline: u64, tables: &std::collections::BTreeMap<u32, u64>, roots: &std::collections::BTreeMap<u32, u64>) {
+    pub(super) fn watch_draw(&mut self, at: (u32, bool), list_id: u64, ix: u32, draw: u32, pipeline: u64, tables: &std::collections::BTreeMap<u32, u64>, roots: &std::collections::BTreeMap<u32, u64>) {
         // A compute pipeline's indirect dispatch: `watch_call` has it.
         if self.is_compute(pipeline) {
             return;
@@ -484,14 +522,20 @@ impl Renderer {
             const ROOT_BYTES: u64 = 0x80;
             let named = views
                 .iter()
-                .map(|(t, v)| (format!("t{t}[{}] {}", v.index, if v.unordered { "uav" } else { "srv" }), v.range, v.extent))
-                .chain(roots.iter().map(|(s, &a)| (format!("rv{s} root"), (a, ROOT_BYTES), (a, ROOT_BYTES))));
+                .map(|(t, v)| (format!("t{t}[{}] {} {}", v.index, if v.unordered { "uav" } else { "srv" }, v.words), v.range, v.extent))
+                .chain(roots.iter().map(|(s, &a)| (format!("rv{s} root {}", Self::alias_reads(a, ALIAS_BYTES)), (a, ROOT_BYTES), (a, ROOT_BYTES))));
             let mut lines = Vec::new();
             let mut ranges = Vec::new();
             for (name, range, extent) in named {
                 // The memory agent's draw-keyed page watch (umem pagewatch): this view's page, sampled from now on.
                 let _ = umem::pagewatch::request(range.0);
                 let writer = crate::probe::last_writer(&self.pixprobe.watch.log, range, extent).map_or_else(|| "none seen in the frame before the draw".to_owned(), ToString::to_string);
+                // Every write over it in the frame before the draw (a pre-skinning pass's UAV over
+                // the range a mesh reads, with its program), and the buffer the view lies in (a
+                // pool tells itself by its size).
+                let writers = crate::probe::writers_over(&self.pixprobe.watch.log, range, extent);
+                let all = if writers.is_empty() { String::new() } else { format!(" | {} writes over it in the frame, from the first: {}", writers.len(), writers.iter().map(|w| w.to_string()).collect::<Vec<_>>().join("; ")) };
+                let buffer = format!("in buffer {:#x}+{:#x} ({} MiB) at offset {:#x}", extent.0, extent.1, extent.1 >> 20, range.0.saturating_sub(extent.0));
                 let page = umem::pagesync::state(range.0);
                 let derived = umem::derived::over(range.0, range.1.max(1)).len();
                 let mut b = vec![0u8; range.1.min(WATCH_BYTES) as usize];
@@ -504,10 +548,15 @@ impl Renderer {
                     "unreadable".to_owned()
                 };
                 lines.push(format!(
-                    "watch e{execute} list {list_id:#x} draw {draw} call {ix} {shaders}: {name} {:#x}+{:#x} | last writer: {writer} | page {:#x} written {} early {:?} views {} | derived over it {derived} | at draw {bytes}",
+                    "watch e{execute} list {list_id:#x} draw {draw} call {ix} {shaders}: {name} {:#x}+{:#x} {buffer} | last writer: {writer}{all} | page {:#x} written {} early {:?} views {} | derived over it {derived} | at draw {bytes}",
                     range.0, range.1, page.number, page.written, page.early, page.views
                 ));
             }
+            // Root views: their head as the GPU reads it at the draw (`ByteAsks`), against the CPU.
+            for (&s, &a) in roots {
+                self.ask_at_draw(at, ix, format!("e{execute} list {list_id:#x} call {ix} rv{s} {a:#x}+{ROOT_BYTES:#x}"), a, ROOT_BYTES);
+            }
+            lines.extend(self.watch_reads_at(at, execute, list_id, ix, &views, &mut ranges));
             let watch = &mut self.pixprobe.watch;
             watch.lines.extend(lines.into_iter().take(WATCH_LINES.saturating_sub(watch.lines.len())));
             for r in ranges {
@@ -611,6 +660,101 @@ impl Renderer {
             }
             out.push(format!("range {i}: {} distinct physical pages under it", pages.len()));
         }
+        out
+    }
+
+    /// Every other address that shows the physical pages of `[a, a + len)` (the ledger's views),
+    /// with the CPU's read of the same bytes through each: an alias that reads otherwise than the
+    /// address the draw names is a defect of identity.
+    fn alias_reads(a: u64, len: u64) -> String {
+        let mut out = Vec::new();
+        for (base, off, n) in crate::probe::page_parts(a, len, umem::ledger::PAGE) {
+            let page = umem::pagesync::state(base).number;
+            let own = Self::read_cpu(base + off, n as usize);
+            let views: Vec<u64> = umem::pagesync::views_at(base).into_iter().filter(|&v| v != base).collect();
+            let reads: Vec<String> = views
+                .iter()
+                .map(|&v| {
+                    let b = Self::read_cpu(v + off, n as usize);
+                    let same = if b == own { "same" } else { "OTHER BYTES" };
+                    format!("via {:#x} {same}: {}", v + off, b.as_ref().map_or("unreadable".to_owned(), |b| crate::probe::float4_rows(b)))
+                })
+                .collect();
+            out.push(format!("[page {page} at {base:#x}, {} other addresses{}{}]", views.len(), if reads.is_empty() { "" } else { ": " }, reads.join("; ")));
+        }
+        out.join(" ")
+    }
+
+    /// A GPU copy of `[a, a + len)` asked right after call `ix` of the list at position `at.0` (when
+    /// that call is in the part being built, `at.1`), with the CPU's bytes there now to compare.
+    fn ask_at_draw(&mut self, at: (u32, bool), ix: u32, what: String, a: u64, len: u64) {
+        let Some(cfg) = self.probe_cfg().filter(|_| at.1 && len > 0) else { return };
+        let tag = self.pixprobe.watch.asked.len() as u32;
+        let cpu = Self::read_cpu(a, len as usize).unwrap_or_default();
+        self.pixprobe.watch.asked.push((what, a, cpu));
+        cfg.ask(self.counts.executes, at.0, ix, (tag, a, len));
+    }
+
+    /// The draw's dwords and indexed reads (`XUMA_PROBE_DWORDS`, `XUMA_PROBE_INDEXED`) over its
+    /// table views `views` (root table slot, view): lines; each indexed range is also followed to
+    /// the frame's end and the next frame (`ranges`) and copied on the GPU at the draw.
+    fn watch_reads_at(&mut self, at: (u32, bool), execute: u64, list_id: u64, ix: u32, views: &[(u32, BufView)], ranges: &mut Vec<(u64, usize, Vec<u8>)>) -> Vec<String> {
+        let (dwords, indexed) = watch_reads();
+        let view = |t: crate::probe::TableView| views.iter().find(|(s, v)| *s == t.table && v.index == t.index).map(|(_, v)| v.range);
+        let read = |d: &crate::probe::Dwords| -> Option<Vec<u32>> {
+            let (a, n) = view(d.view)?;
+            let off = 4 * u64::from(d.dword);
+            if off + 4 * u64::from(d.count) > n {
+                return None;
+            }
+            let b = Self::read_cpu(a + off, 4 * d.count as usize)?;
+            Some(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let mut out = Vec::new();
+        let head = format!("watch e{execute} list {list_id:#x} call {ix}");
+        for d in dwords {
+            let name = format!("t{}[{}] dword {}+{}", d.view.table, d.view.index, d.dword, d.count);
+            out.push(match read(d) {
+                Some(w) => format!("{head} {name}: {}", w.iter().map(|&x| format!("{x:#x} ({})", x as i32)).collect::<Vec<_>>().join(" ")),
+                None => format!("{head} {name}: not read (no such view, or past its end, or unreadable)"),
+            });
+        }
+        for x in indexed {
+            let name = format!("t{}[{}] dword {} -> t{}[{}] stride {} x{}", x.from.view.table, x.from.view.index, x.from.dword, x.into.table, x.into.index, x.stride, x.count);
+            let Some(index) = read(&crate::probe::Dwords { count: 1, ..x.from }).and_then(|w| w.first().copied()) else {
+                out.push(format!("{head} {name}: the index not read"));
+                continue;
+            };
+            let Some(range) = view(x.into).and_then(|v| crate::probe::element_range(v, index, x.stride, x.count)) else {
+                out.push(format!("{head} {name}: index {index:#x} ({}) not in the view", index as i32));
+                continue;
+            };
+            let len = range.1.min(INDEXED_BYTES);
+            let cpu = Self::read_cpu(range.0, len as usize);
+            out.push(format!("{head} {name}: index {index} at {:#x}+{len:#x} | cpu at draw {}", range.0, cpu.as_ref().map_or("unreadable".to_owned(), |b| crate::probe::float4_rows(b))));
+            if let Some(b) = cpu {
+                ranges.push((range.0, len as usize, b));
+            }
+            self.ask_at_draw(at, ix, format!("e{execute} list {list_id:#x} call {ix} {name} index {index}"), range.0, len);
+        }
+        out
+    }
+
+    /// The bytes copied on the GPU at the draws' queue positions (`ByteAsks`), against what the
+    /// CPU read there at the draw.
+    fn asked_lines(&self, sites: &[ProbeSite], data: &[u8]) -> Vec<String> {
+        let asked = &self.pixprobe.watch.asked;
+        let mut out: Vec<String> = sites
+            .iter()
+            .filter_map(|s| {
+                let (what, a, cpu) = asked.get(s.draw as usize)?;
+                let gpu = data.get(s.offset as usize..s.offset as usize + s.w as usize)?;
+                let agree = if gpu == &cpu[..] { "cpu and gpu SAME" } else { "cpu and gpu DIFFER" };
+                Some(format!("watch gpu at draw {what} ({a:#x}): {agree} | gpu {} | cpu {}", crate::probe::float4_rows(gpu), crate::probe::float4_rows(cpu)))
+            })
+            .collect();
+        let copied: std::collections::BTreeSet<u32> = sites.iter().map(|s| s.draw).collect();
+        out.extend(asked.iter().enumerate().filter(|(t, _)| !copied.contains(&(*t as u32))).map(|(_, (what, a, _))| format!("watch gpu at draw {what} ({a:#x}): NOT COPIED (not in the window, or past one buffer of it)")));
         out
     }
 
