@@ -134,6 +134,18 @@ pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     Some(MemBarrier { src_stage, src_access, dst_stage, dst_access })
 }
 
+/// The barriers around a label (or a query result) the renderer writes into title memory: a
+/// release, the console's end-of-pipe write with its cache write-back. Every write recorded
+/// before it reaches memory, for the host too, before the label does; the label then reaches the
+/// host and the work after it. A title that polls the label reuses the memory it guards at once
+/// (vkback `label_release`, its "crash G" fix of 2026-12-09: without the host domain a GPU write
+/// could land after the label, in memory the title had already reused).
+pub fn label_release() -> (MemBarrier, MemBarrier) {
+    let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS | S::HOST, dst_access: A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ };
+    let after = MemBarrier { src_stage: S::ALL_TRANSFER, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS | S::HOST, dst_access: A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ };
+    (before, after)
+}
+
 /// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title
 /// barrier call, not one per transition it lists).
 pub fn merge(into: &mut Option<MemBarrier>, b: MemBarrier) {

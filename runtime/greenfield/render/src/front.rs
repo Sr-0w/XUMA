@@ -1231,11 +1231,10 @@ impl ListBuilder {
         for i in 0..count as usize {
             data[i * bytes as usize..i * bytes as usize + 8].copy_from_slice(&first.to_le_bytes());
         }
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_WRITE }], &[]);
+        let (before, after) = barrier::label_release();
+        self.tape.barrier(&[before], &[]);
         self.tape.update_bytes(buf, off, &data);
-        self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.tape.barrier(&[after], &[]);
         if kind == 2 {
             self.stamps.push((b.address + offset, 1, count, bytes));
         } else {
@@ -1252,13 +1251,12 @@ impl ListBuilder {
             self.stats.unknown_buffer += 1;
             return;
         };
-        type S = vk::PipelineStageFlags2;
-        type A = vk::AccessFlags2;
-        self.tape.barrier(&[MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY, dst_access: A::TRANSFER_WRITE }], &[]);
+        let (before, after) = barrier::label_release();
+        self.tape.barrier(&[before], &[]);
         let mut data = [0u8; 8];
         data[..bytes.len()].copy_from_slice(bytes);
         self.tape.op(Op::Update { buffer, offset, data, len: bytes.len() as u8 });
-        self.tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        self.tape.barrier(&[after], &[]);
         self.stats.labels += 1;
     }
 
@@ -1814,6 +1812,23 @@ mod tests {
         }
         assert!(matches!(t.ops[0], Op::Barrier { .. }), "the list starts with it");
         assert_eq!(b.stats.boundaries, 2);
+    }
+
+    /// A label is a release to the host too (vkback `label_release`): every write before it is
+    /// made available to the host before the label lands, and the label reaches the host.
+    #[test]
+    fn a_label_releases_earlier_writes_to_the_host() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Write32 { address: 0x10_0000, value: 5, a: 0, b: 0 }, &c, None);
+        let all = barriers(&b.finish());
+        assert_eq!(all.len(), 2);
+        type S = vk::PipelineStageFlags2;
+        type A = vk::AccessFlags2;
+        assert!(all[0].src_stage == S::ALL_COMMANDS && all[0].src_access.contains(A::MEMORY_WRITE));
+        assert!(all[0].dst_stage.contains(S::HOST | S::ALL_COMMANDS) && all[0].dst_access.contains(A::HOST_READ));
+        assert!(all[1].src_access.contains(A::TRANSFER_WRITE) && all[1].dst_stage.contains(S::HOST) && all[1].dst_access.contains(A::HOST_READ));
     }
 
     /// A split transition's BEGIN_ONLY half records no barrier; its END_ONLY half does.
