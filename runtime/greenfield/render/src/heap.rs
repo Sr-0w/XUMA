@@ -17,11 +17,18 @@
 //!   shapes' rows;
 //! * index `RAW_VIEWS - 1` and the `NULL_RUN` below it stay null.
 //!
-//! Every write goes straight into mapped memory the GPU reads. That is safe because a slot is
-//! rewritten only when no GPU work that may still run reads it: a view-table entry is reused by
-//! the title only after its old generation's readers completed (contract C4), and an inline slot
-//! goes through the arena's retire queue. Host writes become visible to the GPU at the next
-//! queue submission. There is no host copy of the heap and no copy before each submission.
+//! Every write goes straight into mapped memory the GPU reads, and work already submitted sees
+//! it as soon as it is made (nothing is copied at a submission). So a slot is rewritten only
+//! when no work that may still run names it: a view-table entry is reused by the title only
+//! after its old generation's readers completed (contract C4), and an inline slot goes through
+//! the arena's retire queue and reads null from the moment it is free.
+//!
+//! **No descriptor names a destroyed view.** The heap knows which image view each slot shows
+//! ([`Heap::shows`], one word per slot, written with the slot). The image keeps the slots its
+//! views were written to (images.rs) and, before it is destroyed, makes those that still show it
+//! null ([`Heap::null_if_shows`]). docs/xuma/resource-lifetime.md.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
@@ -93,20 +100,85 @@ pub struct Heap {
     rtas_offset: u64,
     null: [Blob; 7],
     limits: Limits,
-    /// Which slots show which image view ([`Heap::let_go`]).
-    shown: std::sync::Mutex<Shown>,
+    /// The image view each slot shows.
+    shown: Shown,
 }
 
-/// The image views slots show. A slot may outlive its image: the title lets a texture go and its
-/// view-table entry keeps the descriptor until the title writes it again. Its shaders may read a
-/// record of it all the same (the console returns whatever the memory holds); on the host the
-/// descriptor must not name freed memory (a read of it stops the GPU).
-#[derive(Default)]
-struct Shown {
-    /// Slot -> the view it shows.
-    by_slot: std::collections::HashMap<u32, u64>,
-    /// View -> the slots it was written to (those rewritten since among them).
-    by_view: std::collections::HashMap<u64, Vec<u32>>,
+/// The image view each slot shows (its handle; 0: none), one word per slot, written with the
+/// slot's descriptor. No lock and no allocation: the heap has one writer (the front thread), and
+/// the words are atomics only so that the heap can be shared with the workers, which read its
+/// addresses.
+pub struct Shown {
+    by_slot: Box<[AtomicU64]>,
+}
+
+impl Shown {
+    pub fn new(slots: u32) -> Shown {
+        Shown { by_slot: (0..slots).map(|_| AtomicU64::new(0)).collect() }
+    }
+
+    /// Slot `i` shows view `view` (0: nothing) from now on.
+    #[inline]
+    pub fn set(&self, i: u32, view: u64) {
+        if let Some(s) = self.by_slot.get(i as usize) {
+            s.store(view, Ordering::Relaxed);
+        }
+    }
+
+    /// The view slot `i` shows (0: none).
+    #[inline]
+    pub fn get(&self, i: u32) -> u64 {
+        self.by_slot.get(i as usize).map_or(0, |s| s.load(Ordering::Relaxed))
+    }
+}
+
+/// The slots an image's views were written to, kept with the image: what is looked at when it
+/// ends. A slot is added at each write; those that show something else since stay in the list
+/// until it is tidied, which happens when it doubled since the last time: its length stays
+/// within twice the slots that really show the image (plus [`SLOTS_SLACK`]), whatever the number
+/// of writes, at an amortised constant cost per write.
+#[derive(Default, Debug)]
+pub struct ShownAt {
+    slots: Vec<u32>,
+    /// The length at which the list is tidied next.
+    tidy_at: usize,
+}
+
+/// Slots a list may hold before it is first tidied.
+const SLOTS_SLACK: usize = 16;
+
+impl ShownAt {
+    /// One of the image's views was written to `slot`. `shows(slot)`: whether a slot still shows
+    /// one of them.
+    #[inline]
+    pub fn add(&mut self, slot: u32, shows: impl Fn(u32) -> bool) {
+        if self.slots.last() == Some(&slot) {
+            return;
+        }
+        if self.slots.len() >= self.tidy_at.max(SLOTS_SLACK) {
+            self.slots.sort_unstable();
+            self.slots.dedup();
+            self.slots.retain(|&s| s == slot || shows(s));
+            self.tidy_at = 2 * (self.slots.len() + 1);
+            if self.slots.contains(&slot) {
+                return;
+            }
+        }
+        self.slots.push(slot);
+    }
+
+    /// The slots written (some more than once, some showing something else by now).
+    pub fn slots(&self) -> &[u32] {
+        &self.slots
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
 }
 
 /// The device's range limits for buffer descriptors.
@@ -174,7 +246,7 @@ impl Heap {
                 rtas_offset,
                 null: [Blob { len: 0, bytes: [0; DESC_MAX] }; 7],
                 limits,
-                shown: Default::default(),
+                shown: Shown::new(RAW_TWIN),
             };
             h.null = std::array::from_fn(|b| h.make(g, b as u32, None));
             // Everything starts null: the mapped memory is not zero-filled, and a zero descriptor
@@ -242,11 +314,7 @@ impl Heap {
 
     /// Slot `i` shows nothing: null in every binding, its twin and its table words.
     pub fn null_view(&self, i: u32) {
-        self.shown.lock().unwrap_or_else(|e| e.into_inner()).by_slot.remove(&i);
-        self.write_null(i);
-    }
-
-    fn write_null(&self, i: u32) {
+        self.shown.set(i, 0);
         for b in 0..7u32 {
             self.put(b, i, self.null[b as usize].as_slice());
         }
@@ -305,26 +373,33 @@ impl Heap {
         let blob = self.make(g, b, Some(Data::Image { view, layout }));
         self.put(b, i, blob.as_slice());
         use ash::vk::Handle;
-        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.by_slot.insert(i, view.as_raw());
-        shown.by_view.entry(view.as_raw()).or_default().push(i);
+        if i < COUNTS[b as usize] {
+            self.shown.set(i, view.as_raw());
+        }
     }
 
-    /// Image view `view` is about to be destroyed: the slots that still show it read null from
-    /// now on. How many did.
-    pub fn let_go(&self, view: vk::ImageView) -> u32 {
+    /// The image view slot `i` shows (`None`: a buffer view, a structure or nothing).
+    #[inline]
+    pub fn shows(&self, i: u32) -> Option<vk::ImageView> {
         use ash::vk::Handle;
-        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slots) = shown.by_view.remove(&view.as_raw()) else { return 0 };
-        let mut n = 0;
-        for i in slots {
-            if shown.by_slot.get(&i) == Some(&view.as_raw()) {
-                shown.by_slot.remove(&i);
-                self.write_null(i);
-                n += 1;
-            }
+        Some(self.shown.get(i)).filter(|&v| v != 0).map(vk::ImageView::from_raw)
+    }
+
+    /// Slot `i` reads null from now on if it shows one of `views` (about to be destroyed). True
+    /// when it did.
+    pub fn null_if_shows(&self, i: u32, views: &[vk::ImageView]) -> bool {
+        let shown = self.shows(i).is_some_and(|v| views.contains(&v));
+        if shown {
+            self.null_view(i);
         }
-        n
+        shown
+    }
+
+    /// Whether slot `i` is a view-table entry's (the title's shaders index those by the entry
+    /// number their records carry; the other slots are named by the host's tables only).
+    #[inline]
+    pub fn is_entry(i: u32) -> bool {
+        (VIEWS_AT..VIEWS_AT + vkshader::emit::VIEW_ENTRIES).contains(&i)
     }
 
     /// Sampler `i` of set 1.
@@ -443,4 +518,71 @@ impl Heap {
 enum Data {
     Buffer { addr: vk::DeviceAddress, range: u64, format: vk::Format },
     Image { view: vk::ImageView, layout: vk::ImageLayout },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot shows the last view written to it; a slot past the heap shows nothing.
+    #[test]
+    fn a_slot_shows_what_was_last_written() {
+        let s = Shown::new(8);
+        assert_eq!(s.get(3), 0);
+        s.set(3, 0x10);
+        s.set(3, 0x20);
+        assert_eq!(s.get(3), 0x20);
+        s.set(3, 0);
+        assert_eq!(s.get(3), 0);
+        s.set(8, 0x30);
+        assert_eq!(s.get(8), 0);
+    }
+
+    /// The title writes the same entries again and again (per-frame tables): the list of an
+    /// image's slots stays within twice the slots that show it, whatever the number of writes.
+    /// (The book this replaces pushed one element per write, for the image's whole life.)
+    #[test]
+    fn the_slots_of_an_image_stay_bounded_whatever_the_writes() {
+        let shown = Shown::new(4096);
+        let mut at = ShownAt::default();
+        // 100,000 writes of one view over 8 slots, in turn.
+        for n in 0..100_000u32 {
+            let slot = 100 + n % 8;
+            shown.set(slot, 7);
+            at.add(slot, |s| shown.get(s) == 7);
+        }
+        assert!(at.len() <= 2 * 8 + SLOTS_SLACK, "{} slots kept for 8 shown", at.len());
+        // Every slot that shows the view is in the list.
+        for slot in 100..108 {
+            assert!(at.slots().contains(&slot));
+        }
+    }
+
+    /// Slots that show something else since leave the list when it is tidied; none that still
+    /// shows the image is lost.
+    #[test]
+    fn slots_rewritten_since_leave_the_list() {
+        let shown = Shown::new(1 << 16);
+        let mut at = ShownAt::default();
+        // The view moves over 10,000 slots: each is written, then given to another view.
+        for slot in 0..10_000u32 {
+            shown.set(slot, 7);
+            at.add(slot, |s| shown.get(s) == 7);
+            if slot % 100 != 0 {
+                shown.set(slot, 9);
+            }
+        }
+        let live: Vec<u32> = (0..10_000).filter(|&s| shown.get(s) == 7).collect();
+        assert_eq!(live.len(), 100);
+        assert!(live.iter().all(|s| at.slots().contains(s)), "a slot that shows the image left its list");
+        assert!(at.len() <= 2 * live.len() + SLOTS_SLACK + 2, "{} slots kept for {} shown", at.len(), live.len());
+    }
+
+    #[test]
+    fn entry_slots_are_the_view_table_range() {
+        assert!(!Heap::is_entry(VIEWS_AT - 1));
+        assert!(Heap::is_entry(VIEWS_AT));
+        assert!(Heap::is_entry(VIEWS_AT + vkshader::emit::VIEW_ENTRIES - 1));
+        assert!(!Heap::is_entry(VIEWS_AT + vkshader::emit::VIEW_ENTRIES));
+    }
 }

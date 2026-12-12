@@ -10,7 +10,8 @@
 //!   ([`ViewCache::entry_changed`]), once, whatever the number of slots that name it;
 //! * an **inline** view is made once per distinct content (the three words are its content) at a
 //!   slot of an arena ([`ViewCache::inline_slot`]), and let go when no work named it for a while
-//!   ([`ViewCache::sweep`]), after the GPU is done with it.
+//!   ([`ViewCache::sweep`]), after the GPU is done with it. A slot that comes back is made null
+//!   before it is free: what it showed (an image) may be destroyed right after.
 //!
 //! The title only reuses an entry once the GPU completed every reader of its old generation
 //! (contract C4, the view table's deferred free on the title side), so an entry's slot is written
@@ -111,6 +112,8 @@ pub struct Stats {
     pub inline_made: u64,
     pub inline_hits: u64,
     pub inline_let_go: u64,
+    /// Inline slots made null as they came back (free slots show nothing).
+    pub inline_nulled: u64,
     pub not_now: u64,
 }
 
@@ -223,6 +226,19 @@ impl ViewCache {
         }
     }
 
+    /// Entry `i`'s slot was made null under it: the image it showed ended while the title kept
+    /// the entry. It holds no generation any more and waits for its resource like an entry made
+    /// before it (`retry`).
+    pub fn entry_lost(&mut self, i: u32) {
+        if self.entry_slot(i).is_none() {
+            return;
+        }
+        *self.made_mut(i) = NONE;
+        if !self.pending.contains(&i) {
+            self.pending.push(i);
+        }
+    }
+
     #[inline]
     fn made_mut(&mut self, i: u32) -> &mut u32 {
         let i = i as usize;
@@ -277,7 +293,7 @@ impl ViewCache {
             return Lookup::NotNow;
         };
         if !w.write(slot, view) {
-            // Never named by work: back at once.
+            // Never named by work: back at the next sweep (after what was released before it).
             self.arena.release(slot, 0);
             self.stats.not_now += 1;
             return Lookup::NotNow;
@@ -310,8 +326,9 @@ impl ViewCache {
         Some(slot)
     }
 
-    /// A placed view's record is no longer looked up by work submitted after now; work up to
-    /// timeline value `last_use` may still read its slot.
+    /// A placed view's record is no longer looked up by work that runs after now (its row left
+    /// the placed table, which work in flight reads as it is); work up to timeline value
+    /// `last_use` (the last submitted) may have read the row before and still read the slot.
     pub fn release_placed(&mut self, words: [u32; 3], last_use: u64) {
         if let Some(e) = self.inline.remove(&words) {
             self.arena.release(e.slot, last_use);
@@ -321,8 +338,8 @@ impl ViewCache {
 
     /// Lets go of the inline views no work named after `idle_before` (a timeline value), each
     /// slot reusable once the GPU completed the work that last named it; then takes back the
-    /// slots whose work the GPU completed (`completed`).
-    pub fn sweep(&mut self, idle_before: u64, completed: u64) {
+    /// slots whose work the GPU completed (`completed`), each made null through `w` first.
+    pub fn sweep(&mut self, idle_before: u64, completed: u64, w: &mut impl DescriptorWriter) {
         let arena = &mut self.arena;
         let mut gone = 0;
         self.inline.retain(|_, e| {
@@ -335,7 +352,11 @@ impl ViewCache {
             }
         });
         self.stats.inline_let_go += gone;
-        self.arena.completed(completed);
+        let nulled = &mut self.stats.inline_nulled;
+        self.arena.completed(completed, |slot| {
+            w.null(slot);
+            *nulled += 1;
+        });
     }
 
     /// Inline views alive (made and not let go).
@@ -409,6 +430,36 @@ mod tests {
         assert_eq!(c.pending_entries().count(), 0);
     }
 
+    /// An entry whose image ended under it (its slot made null by the image's end) is made
+    /// again when its resource is there again, though its generation did not change: the title
+    /// side sends no event for a view it already has. (Before, the cache kept the generation
+    /// as made and the slot stayed null for good.)
+    #[test]
+    fn an_entry_lost_with_its_image_is_made_again_with_its_resource() {
+        let t = table_with(3, 5);
+        let mut c = ViewCache::new(1000, 16, 2000, 16);
+        let mut w = Rec::default();
+        c.entry_changed(3, 5, &t.entries[3].0, &mut w);
+        assert_eq!(w.writes, [1003]);
+        // The image ends; its end makes slot 1003 null and tells the cache.
+        c.entry_lost(3);
+        assert_eq!(c.entry_generation(3), None);
+        assert!(c.is_pending(3));
+        // The resource is not there: the entry waits.
+        w.refuse = true;
+        c.retry(3, &t, &mut w);
+        assert!(c.is_pending(3) && w.writes.len() == 1);
+        // It is made again under its id: the same generation is written again.
+        w.refuse = false;
+        c.retry(3, &t, &mut w);
+        assert_eq!(w.writes, [1003, 1003]);
+        assert_eq!(c.entry_generation(3), Some(5));
+        assert!(!c.is_pending(3));
+        // An entry beyond the heap's entries is nobody's.
+        c.entry_lost(999);
+        assert!(!c.is_pending(999));
+    }
+
     #[test]
     fn a_stale_record_reads_null() {
         let t = table_with(3, 6);
@@ -446,10 +497,36 @@ mod tests {
         // Another content: no slot left until the first goes and the GPU passes its last use (9).
         let other = [VIEW_TAG, 0x5678, 0x4000_0001];
         assert_eq!(c.inline_slot(other, v, 10, &mut w), Lookup::NotNow);
-        c.sweep(10, 8);
+        c.sweep(10, 8, &mut w);
         assert_eq!(c.inline_views(), 0);
         assert_eq!(c.inline_slot(other, v, 11, &mut w), Lookup::NotNow, "the GPU may still read slot 100");
-        c.sweep(10, 9);
+        assert!(w.nulls.is_empty(), "work in flight still reads its descriptor");
+        c.sweep(10, 9, &mut w);
+        assert_eq!(w.nulls, [100], "free: it shows nothing");
         assert_eq!(c.inline_slot(other, v, 11, &mut w), Lookup::Slot(100));
+    }
+
+    /// A placed view's slot is pinned; released, it keeps its descriptor while the work
+    /// submitted so far may read it, then reads null before anything else takes it. (What it
+    /// showed is destroyed after that work too: an image found no descriptor of its own left
+    /// in a free slot, where 52,537 of 58,912 ended images did in xr73.)
+    #[test]
+    fn a_released_placed_slot_reads_null_once_the_gpu_passed_its_readers() {
+        let mut c = ViewCache::new(0, 8, 100, 2);
+        let mut w = Rec::default();
+        let key = [0x1234, 1, 0];
+        let view = View::Shader { resource: 7, desc: None };
+        assert_eq!(c.placed_slot(key, ViewRef::Entry(&view), &mut w), Some(100));
+        // Never swept, however long it idles.
+        c.sweep(1_000, 1_000, &mut w);
+        assert_eq!(c.placed_slot(key, ViewRef::Entry(&view), &mut w), Some(100));
+        assert_eq!((w.writes.len(), w.nulls.len()), (1, 0));
+        // Released with 1,005 the last submitted.
+        c.release_placed(key, 1_005);
+        c.sweep(0, 1_004, &mut w);
+        assert!(w.nulls.is_empty());
+        c.sweep(0, 1_005, &mut w);
+        assert_eq!(w.nulls, [100]);
+        assert_eq!(c.stats.inline_nulled, 1);
     }
 }
