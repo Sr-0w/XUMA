@@ -447,6 +447,24 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    mod key {
+        include!("../build_key.rs");
+
+        /// The translator build's fingerprint is made of what builds the translator only: the cache's
+        /// own code is out of it (a comment or dead code there translated every shader again, xr84),
+        /// and what an entry is is in every entry's key by `FORMAT`.
+        #[test]
+        fn the_translator_fingerprint_is_the_translator_only() {
+            let inputs: Vec<&str> = TRANSLATOR_FILES.iter().copied().chain([TRANSLATOR_SOURCES]).collect();
+            assert!(!inputs.iter().any(|f| f.contains("xuma-gpu-vk") || f.contains("shader_cache")), "{inputs:?}");
+            assert!(inputs.iter().all(|f| f.starts_with("greenfield/vkshader") || *f == "rust-toolchain.toml"), "{inputs:?}");
+            assert_eq!(TRANSLATOR_PACKAGE, "xuma-vkshader");
+            // Every input exists in the workspace.
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            assert!(inputs.iter().all(|f| root.join(f).exists()), "{inputs:?}");
+        }
+    }
+
     fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,

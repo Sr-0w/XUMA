@@ -1,8 +1,10 @@
 //! Fingerprints the shader translator, so that cached translations
 //! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! only until the next build of anything. What it is made of: build_key.rs.
 
 use std::path::{Path, PathBuf};
+
+include!("build_key.rs");
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -19,9 +21,10 @@ fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![root.join("greenfield/vkshader/Cargo.toml"), here.join("src/shader_cache.rs"), root.join("rust-toolchain.toml")];
-    let source = root.join("greenfield/vkshader/src");
+    // The translator and what it is built from (build_key.rs).
+    let mut all: Vec<PathBuf> = TRANSLATOR_FILES.iter().map(|f| root.join(f)).collect();
+    let source = root.join(TRANSLATOR_SOURCES);
+    println!("cargo:rerun-if-changed=build_key.rs");
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
     all.sort();
@@ -67,7 +70,7 @@ fn translator_closure(lock: &str) -> Vec<String> {
         pkgs.push(Pkg { name: field("name "), version: field("version "), deps, text });
     }
     let mut keep = vec![false; pkgs.len()];
-    let mut todo: Vec<String> = vec!["xuma-vkshader".into()];
+    let mut todo: Vec<String> = vec![TRANSLATOR_PACKAGE.into()];
     while let Some(want) = todo.pop() {
         // A dependency is "name" or "name version".
         let (name, version) = want.split_once(' ').map_or((want.as_str(), None), |(n, v)| (n, Some(v)));
