@@ -10,6 +10,24 @@ pub mod budget;
 pub mod vkext_dgc;
 pub mod objnames;
 pub mod validation;
+
+/// The usage of the buffers over title memory (the windows, the card copies): everything the
+/// title's memory may be read or written as. Every descriptor type the render core makes over
+/// it is here: a texel buffer descriptor's address must be in a buffer of the texel usage
+/// (VUID-VkDescriptorGetInfoEXT-type-12222, -12223), as a storage or uniform one's in a buffer of
+/// those (-12221, -12220).
+pub const TITLE_BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw()
+        | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw(),
+);
 pub mod c9exec;
 pub mod freelist;
 pub mod derived;
@@ -921,19 +939,18 @@ impl Memory {
     }
 
     /// Window (sparse buffer) covering a title address, created on first use.
+    /// (Its usage: [`TITLE_BUFFER_USAGE`].)
     fn window(&self, st: &mut State, idx: u64) -> Result<Window> {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
         let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
-        use vk::BufferUsageFlags as U;
         let buffer = unsafe {
             self.device.create_buffer(&vk::BufferCreateInfo::default().size(WIN_SIZE)
                 .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
                     | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY
                     // Images over title pages alias them (`bind_image_pages`).
                     | if self.sparse_aliased() { vk::BufferCreateFlags::SPARSE_ALIASED } else { vk::BufferCreateFlags::empty() })
-                .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-                    | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER)
+                .usage(TITLE_BUFFER_USAGE)
                 .push_next(&mut cap), None)
                 .map_err(|e| { eprintln!("umem: window {idx:#x} at {want:#x} ({} made): {e:?}", st.windows.len()); e })?
         };
@@ -1553,4 +1570,19 @@ pub fn buffer_marker_enabled() -> bool {
 pub fn hw_rt_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("XUMA_HW_RT").is_ok_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+mod title_usage_tests {
+    use ash::vk::BufferUsageFlags as U;
+
+    /// The render core makes storage, uniform and both texel buffer descriptors over title memory
+    /// (render heap.rs `buffer_view`): its buffers take all four usages (the windows had no texel
+    /// usage: VUID-VkDescriptorGetInfoEXT-type-12222/12223 on every typed view).
+    #[test]
+    fn title_buffers_take_every_buffer_descriptor_usage() {
+        for u in [U::STORAGE_BUFFER, U::UNIFORM_BUFFER, U::UNIFORM_TEXEL_BUFFER, U::STORAGE_TEXEL_BUFFER, U::VERTEX_BUFFER, U::INDEX_BUFFER, U::INDIRECT_BUFFER] {
+            assert!(super::TITLE_BUFFER_USAGE.contains(u), "{u:?}");
+        }
+    }
 }
