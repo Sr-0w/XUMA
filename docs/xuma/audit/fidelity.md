@@ -107,3 +107,12 @@ and of the lighting.
   and water clean). F1 was therefore the cause of S2, S3 and most of S1.
 - Still open: s228 (R2 decides), and characters in a bind pose in s222, s234, s240 and s246 (in
   xr89 the same character walked with its arms down at s240): see R2.
+- **xr91** (R2, one probe frame written, present 2079, then a driver crash): the frame is the
+  sky shot before the dark shot and the white frame, a correct picture. The exposure draw's inputs
+  as the GPU holds them: metering (4522.7, 7719.3, 10320.8, 0), so an average of 7719 in the
+  title's physical units; exposure pair (1.3158e-4, -12.892, -12.892, 0), i.e. EV = -log2(7719)
+  plus a compensation of +0.02 read from the 4096-texel curve (values near -0.495, written by
+  the GPU), the current EV at its target; the typed buffer the draw writes is finite and the
+  same at the draw and at the frame's end. The chain is coherent on a correct frame: no NaN, no
+  stale pair, the curve is present. The white frame is therefore decided by its own inputs (and
+  those of the dark shot before it), which R3 probes.
