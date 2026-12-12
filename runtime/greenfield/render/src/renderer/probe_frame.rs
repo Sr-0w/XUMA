@@ -489,6 +489,8 @@ impl Renderer {
             let mut lines = Vec::new();
             let mut ranges = Vec::new();
             for (name, range, extent) in named {
+                // The memory agent's draw-keyed page watch (umem pagewatch): this view's page, sampled from now on.
+                let _ = umem::pagewatch::request(range.0);
                 let writer = crate::probe::last_writer(&self.pixprobe.watch.log, range, extent).map_or_else(|| "none seen in the frame before the draw".to_owned(), ToString::to_string);
                 let page = umem::pagesync::state(range.0);
                 let derived = umem::derived::over(range.0, range.1.max(1)).len();
