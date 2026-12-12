@@ -57,7 +57,7 @@ fn main() {
     let plane1 = images.view(&g, 1, false, Some(&[62, 4, 0, 1, 0, 0, 0, 0, 0, 0]));
     check(plane0.is_some() && plane1.is_some(), "unordered views of both planes of a D16S8 texture are made");
     check(images.stats.twins.0 == 1 && images.stats.twins_refused == 0, "through one twin, nothing refused");
-    let (fresh, mut twins) = images.take_twins();
+    let (fresh, mut twins, _) = images.take_twins();
     check(fresh.len() == 2 && twins.len() == 1, "two plane images given out once");
     let Some((_, twin)) = twins.pop() else { std::process::exit(1) };
     let depth = images.get(1).expect("made").image;

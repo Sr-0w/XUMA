@@ -235,7 +235,12 @@ impl Renderer {
         }
         // Colour twins of depth textures made since (twin.rs): to `GENERAL` with the fresh images,
         // and given to the lists built after this setup.
-        let (twin_images, twins) = self.images.take_twins();
+        let (twin_images, twins, ended) = self.images.take_twins();
+        // Twins of textures that ended (also when an id was made again without a GONE): the lists
+        // built from here on no longer copy through them.
+        for id in ended {
+            self.t.twins.remove(&id);
+        }
         let color = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
         for image in twin_images {
             setup.barrier(

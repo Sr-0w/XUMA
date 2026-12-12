@@ -179,6 +179,9 @@ pub struct ImageStats {
     /// unordered views of a depth texture refused (rule 32: no twin for its format, or not made).
     pub twins: (u64, u64),
     pub twins_refused: u64,
+    /// Handles of twins or newly bound levels whose image ended before the setup that was to
+    /// move them to `GENERAL`: left out (`still_live`), counted.
+    pub stale_handles: u64,
 }
 
 struct Gone {
@@ -345,8 +348,8 @@ pub struct Images {
     fresh: Vec<u64>,
     fresh_bytes: u64,
     /// Levels of streamed images bound since the owner last asked (`take_grown`): their memory is
-    /// new, so they go from `UNDEFINED` before their fill (image, first level, level count).
-    grown: Vec<(vk::Image, u32, u32)>,
+    /// new, so they go from `UNDEFINED` before their fill (texture, image, first level, level count).
+    grown: Vec<(u64, vk::Image, u32, u32)>,
     /// Textures the title created that nothing named yet: their description, kept to make the
     /// image when a view or a copy first names it (`declare`, `ensure`).
     waiting: HashMap<u64, (TextureInfo, u32), BuildHasherDefault<Fx>>,
@@ -378,7 +381,11 @@ pub struct Images {
     support: HashMap<(i32, i32, u32, u32), Option<vk::ImageFormatProperties>>,
     /// Twin images made since the owner last took them (for their move to `GENERAL`), and the
     /// depth textures whose twins the lists are to be given (`take_twins`).
-    fresh_twins: Vec<vk::Image>,
+    fresh_twins: Vec<(u64, vk::Image)>,
+    /// Textures that ended with a twin since the owner last asked: the lists' twin catalog lets
+    /// them go (an id made again without a GONE ends its old image here, not through the
+    /// renderer's `gone`).
+    ended_twins: Vec<u64>,
     /// Whether the device has VK_EXT_image_view_min_lod (asked once).
     min_lod_ext: Option<bool>,
     made_twins: Vec<u64>,
@@ -403,6 +410,22 @@ pub fn alpha8_decided() -> bool {
 /// An image joins (`add`) or leaves the counts by class.
 /// Whether image `i` is a texture copy the reclaimer may let go when no slot shows it: a texture
 /// the title made as an object, that the GPU does not write, held whole, of title memory.
+/// The image handles of `items` (texture, image, what goes with it) whose texture still holds
+/// that image (`live`): a handle queued for the next setup (a twin made, levels newly bound) whose
+/// texture ended since is left out and counted in `dropped`, never recorded (a barrier on a
+/// destroyed image reads freed driver memory).
+fn still_live<T>(items: impl IntoIterator<Item = (u64, vk::Image, T)>, live: impl Fn(u64, vk::Image) -> bool, dropped: &mut u64) -> Vec<(vk::Image, T)> {
+    let mut out = Vec::new();
+    for (id, image, t) in items {
+        if live(id, image) {
+            out.push((image, t));
+        } else {
+            *dropped += 1;
+        }
+    }
+    out
+}
+
 fn idle_kind(i: &Image) -> bool {
     !i.target && !i.depth && i.base == 0 && i.info.desc.flags & 7 == 0 && matches!(i.info.key, frame::texture::TexKey::Object(_)) && matches!(i.info.source, frame::texture::Source::TitleMemory { .. })
 }
@@ -597,7 +620,7 @@ impl Images {
             // The id was made again without a GONE between: the old image ends as if let go
             // (the submission being built may name it).
             self.stats.remade += 1;
-            self.end(old, self.submitted + 1);
+            self.end(id, old, self.submitted + 1);
         }
         self.waiting.insert(id, (info, base));
         self.stats.declared_waiting = self.waiting.len() as u64;
@@ -1062,7 +1085,7 @@ impl Images {
             if let Some(old) = self.by_id.insert(id, made) {
                 // The id was made again without a GONE between: the old image ends as if let go.
                 self.stats.remade += 1;
-                self.end(old, self.submitted + 1);
+                self.end(id, old, self.submitted + 1);
             }
         }
         self.stats.made += 1;
@@ -1164,7 +1187,7 @@ impl Images {
             self.fresh_bytes += made.info.contents_bytes;
             if let Some(old) = self.by_id.insert(id, made) {
                 self.stats.remade += 1;
-                self.end(old, self.submitted + 1);
+                self.end(id, old, self.submitted + 1);
             }
         }
         self.stats.made += 1;
@@ -1214,7 +1237,7 @@ impl Images {
         }
         img.info = info;
         if from < had {
-            self.grown.push((image, from, had - from));
+            self.grown.push((id, image, from, had - from));
         }
         self.stats.streamed_levels += 1;
         Some((address + was, now - was))
@@ -1223,7 +1246,9 @@ impl Images {
     /// Levels of streamed images bound since the last call: (image, first level, count), to move
     /// from `UNDEFINED` before anything fills or reads them.
     pub fn take_grown(&mut self) -> Vec<(vk::Image, u32, u32)> {
-        std::mem::take(&mut self.grown)
+        let by_id = &self.by_id;
+        let grown = std::mem::take(&mut self.grown).into_iter().map(|(id, image, from, n)| (id, image, (from, n)));
+        still_live(grown, |id, image| by_id.get(&id).is_some_and(|i| i.image == image), &mut self.stats.stale_handles).into_iter().map(|(image, (from, n))| (image, from, n)).collect()
     }
 
     /// Whether texture `id` is a streamed image (M7): it grows instead of being made again.
@@ -1507,7 +1532,7 @@ impl Images {
             public.push(crate::twin::TwinPlane { image, format, aspect, regions });
         }
         let public = crate::twin::Twin { depth: depth_image, mips, layers, planes: public };
-        self.fresh_twins.extend(planes.iter().map(|p| p.0));
+        self.fresh_twins.extend(planes.iter().map(|p| (id, p.0)));
         self.made_twins.push(id);
         self.stats.twins = (self.stats.twins.0 + 1, self.stats.twins.1 + bytes);
         self.by_id.get_mut(&id).expect("looked up above").twin = Some(Box::new(TwinOwned { planes, bytes, public }));
@@ -1515,10 +1540,14 @@ impl Images {
     }
 
     /// The twin images made since the last call (for their move to `GENERAL`, before any list
-    /// uses them), and the depth textures whose twins the lists are to be given.
-    pub fn take_twins(&mut self) -> (Vec<vk::Image>, Vec<(u64, crate::twin::Twin)>) {
+    /// uses them; those whose texture ended since are left out), the depth textures whose twins
+    /// the lists are to be given, and those whose twins ended (to be taken from the lists).
+    pub fn take_twins(&mut self) -> (Vec<vk::Image>, Vec<(u64, crate::twin::Twin)>, Vec<u64>) {
         let made = std::mem::take(&mut self.made_twins).into_iter().filter_map(|id| self.by_id.get(&id).and_then(|i| i.twin.as_ref()).map(|t| (id, t.public.clone()))).collect();
-        (std::mem::take(&mut self.fresh_twins), made)
+        let by_id = &self.by_id;
+        let holds = |id: u64, image: vk::Image| by_id.get(&id).and_then(|i| i.twin.as_ref()).is_some_and(|t| t.planes.iter().any(|p| p.0 == image));
+        let fresh = still_live(std::mem::take(&mut self.fresh_twins).into_iter().map(|(id, image)| (id, image, ())), holds, &mut self.stats.stale_handles).into_iter().map(|(image, ())| image).collect();
+        (fresh, made, std::mem::take(&mut self.ended_twins))
     }
 
     /// A view of image `id` was written to descriptor slot `slot` (the heap's writer tells
@@ -1547,13 +1576,13 @@ impl Images {
             self.stats.declared_waiting = self.waiting.len() as u64;
         }
         if let Some(img) = self.by_id.remove(&id) {
-            self.end(img, last_use);
+            self.end(id, img, last_use);
         }
         self.idle.remove(id);
     }
 
     /// Image `img` (out of the table already) ended; work up to `last_use` may use it.
-    fn end(&mut self, img: Image, last_use: u64) {
+    fn end(&mut self, id: u64, img: Image, last_use: u64) {
         census(&mut self.stats, &img, false);
         if img.fresh {
             self.fresh_bytes = self.fresh_bytes.saturating_sub(img.info.contents_bytes);
@@ -1563,6 +1592,9 @@ impl Images {
         }
         let views = img.views.into_iter().map(|v| v.1).chain(img.attachments).collect();
         let more = img.resident.map(|r| r.levels.into_iter().map(|l| l.1).collect()).unwrap_or_default();
+        if img.twin.is_some() {
+            self.ended_twins.push(id);
+        }
         self.retiring.push(last_use, Gone { image: img.image, mem: img.mem, more, views, shown_at: img.shown_at, twin: img.twin });
     }
 
@@ -1970,6 +2002,19 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+
+    /// A handle queued for the next setup whose texture ended, or holds another image now, is left
+    /// out and counted; the live ones keep their order and what goes with them.
+    #[test]
+    fn a_queued_handle_of_an_ended_image_is_left_out() {
+        use ash::vk::Handle as _;
+        let img = |n: u64| vk::Image::from_raw(n);
+        let live: std::collections::HashMap<u64, vk::Image> = [(1, img(10)), (3, img(30))].into();
+        let mut dropped = 0;
+        let kept = super::still_live([(1, img(10), 'a'), (2, img(20), 'b'), (3, img(31), 'c'), (3, img(30), 'd')], |id, i| live.get(&id) == Some(&i), &mut dropped);
+        assert_eq!(kept, [(img(10), 'a'), (img(30), 'd')]);
+        assert_eq!(dropped, 2, "texture 2 ended; texture 3 was made again (another image)");
+    }
     /// The census of targets not pooled (M20, xr85): the first page that is not a pool page says
     /// why; all pool pages: in how many runs.
     #[test]
