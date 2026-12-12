@@ -111,19 +111,19 @@ pub fn sync_stages(sync: u32) -> S {
 /// as a memory barrier over every title byte (layouts: every image stays in `GENERAL`).
 ///
 /// A split barrier (`D3D12_BARRIER_SYNC_SPLIT`) is two calls: the first names its work before and
-/// `SPLIT` after, the second `SPLIT` before and its work after. The first orders nothing yet; the
-/// second must wait for the first's work, which only the first call named: it waits for every
-/// earlier command (wider, never weaker). Read as plain sync bits, `SPLIT` named no stage and the
-/// second half waited for nothing.
+/// `SPLIT` after, the second `SPLIT` before and its work after. The console makes it an immediate
+/// barrier at its near side, the first call, and ignores the far side; not knowing the work after,
+/// it blocks everything. So the first call waits for its work before, for every later command,
+/// and the second records nothing.
 pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
     const NO_ACCESS: u32 = 0x8000_0000;
     const SPLIT: u32 = 0x8000_0000;
-    if sync[1] == SPLIT {
+    if sync[0] == SPLIT {
         return None;
     }
-    let src = if sync[0] == SPLIT { S::ALL_COMMANDS } else { sync_stages(sync[0]) };
-    let dst = sync_stages(sync[1]);
-    let access = if sync[0] == SPLIT { [0, access[1]] } else { access };
+    let src = sync_stages(sync[0]);
+    let dst = if sync[1] == SPLIT { S::ALL_COMMANDS } else { sync_stages(sync[1]) };
+    let access = if sync[1] == SPLIT { [access[0], 0] } else { access };
     if src.is_empty() && dst.is_empty() {
         return None;
     }
@@ -135,28 +135,25 @@ pub fn group(sync: [u32; 2], access: [u32; 2]) -> Option<MemBarrier> {
 }
 
 /// The barriers around a label (or a query result, a postbuild answer) the renderer writes into
-/// title memory: the console's end-of-pipe write with its cache write-back. The write waits for
-/// every earlier command (the end of the pipe) and makes their writes available to the host
-/// (vkback's `label_release`, its "crash G" fix: the title polls the label and reuses the memory
-/// it guards at once); then the label reaches the host. Later GPU work does not wait for it, as
-/// on the console: a value wait that the label meets orders what follows it (`front`,
-/// `WaitValue`), and the timeline orders other submissions' readers.
-pub fn label_release() -> (MemBarrier, MemBarrier) {
-    let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_WRITE, dst_stage: S::COPY | S::HOST, dst_access: A::TRANSFER_WRITE | A::HOST_READ };
+/// title memory. The console's bottom-of-pipe write lands once every earlier shader and render
+/// back-end operation has completed, but not necessarily their memory writes: those reach memory
+/// for others only through the write-back the title asks for in the call's flush argument (the
+/// texture L2 write-back). So the write always waits for every earlier command; it makes their
+/// writes available to the host only with `writeback`; then the label itself reaches the host.
+/// Later GPU work does not wait for it: a value wait the label meets orders what follows it
+/// (`front`, `WaitValue`).
+pub fn label_release(writeback: bool) -> (MemBarrier, MemBarrier) {
+    let (src_access, dst_access) = if writeback { (A::MEMORY_WRITE, A::TRANSFER_WRITE | A::HOST_READ) } else { (A::empty(), A::TRANSFER_WRITE) };
+    let before = MemBarrier { src_stage: S::ALL_COMMANDS, src_access, dst_stage: S::COPY | S::HOST, dst_access };
     let after = MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::HOST, dst_access: A::HOST_READ };
     (before, after)
 }
 
-/// Around a clear: the attachment stages and the clear stage (an image clear), writes before,
-/// reads and writes after (`front::clear`).
-pub fn clear_order() -> MemBarrier {
-    const ATT: S = S::from_raw(S::COLOR_ATTACHMENT_OUTPUT.as_raw() | S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw() | S::CLEAR.as_raw());
-    MemBarrier {
-        src_stage: ATT,
-        src_access: A::from_raw(A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
-        dst_stage: ATT,
-        dst_access: A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw() | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | A::TRANSFER_WRITE.as_raw()),
-    }
+/// The console's clear and copy synchronisation (outside the no-sync mode): before the operation
+/// every earlier command done and its writes visible, after it its writes visible to every later
+/// command ("all clear/copy work is serialized").
+pub fn serialized() -> MemBarrier {
+    transition(0, 0)
 }
 
 /// Merges barriers into one: the union of their scopes (one `vkCmdPipelineBarrier2` per title
@@ -194,19 +191,17 @@ mod tests {
         }
     }
 
-    /// A split barrier: the first half records nothing, the second waits for every earlier
-    /// command and makes its writes visible.
+    /// A split barrier is immediate at its first half (the console's near side): its work before,
+    /// every later command after; the second half records nothing.
     #[test]
-    fn a_split_barrier_waits_at_its_second_half() {
+    fn a_split_barrier_is_immediate_at_its_first_half() {
         const SPLIT: u32 = 0x8000_0000;
         const COMPUTE: u32 = 0x80;
         const UAV: u32 = 0x8;
-        assert!(group([COMPUTE, SPLIT], [UAV, UAV]).is_none());
-        let end = group([SPLIT, COMPUTE], [UAV, UAV]).unwrap();
-        assert_eq!(end.src_stage, S::ALL_COMMANDS);
-        assert!(end.src_access.contains(A::MEMORY_WRITE));
-        assert!(end.dst_stage.contains(S::COMPUTE_SHADER));
-        assert!(end.dst_access.contains(A::MEMORY_READ));
+        let begin = group([COMPUTE, SPLIT], [UAV, UAV]).unwrap();
+        assert!(begin.src_stage.contains(S::COMPUTE_SHADER) && begin.dst_stage == S::ALL_COMMANDS);
+        assert!(begin.src_access.contains(A::MEMORY_WRITE) && begin.dst_access.contains(A::MEMORY_READ));
+        assert!(group([SPLIT, COMPUTE], [UAV, UAV]).is_none());
     }
 
     #[test]

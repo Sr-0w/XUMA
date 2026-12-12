@@ -981,7 +981,7 @@ impl Live {
                     Call::Write64 { address, value, b: 0, .. } => {
                         local.insert(address, value);
                     }
-                    Call::WaitValue { address, op, value } | Call::WaitValue64 { address, op, value } => {
+                    Call::WaitValue { address, op, value, .. } | Call::WaitValue64 { address, op, value } => {
                         let w = ValueWait { address, op, value, wide: matches!(rec.call, Call::WaitValue64 { .. }) };
                         if local.get(&address).is_some_and(|&val| w.holds_for(val)) {
                             continue;
@@ -1308,7 +1308,7 @@ impl Live {
                         be.stamps.push((address, flags as u8, 1, 8));
                     }
                 }
-                Call::WaitValue { address, op, value } => be.wait_value(address, op, value, 32),
+                Call::WaitValue { address, op, value, .. } => be.wait_value(address, op, value, 32),
                 Call::WaitValue64 { address, op, value } => be.wait_value(address, op, value, 64),
                 Call::QueryMark { heap, a, b } => be.query_mark(heap, a, b),
                 Call::ResolveQueries { heap, kind, first, count, buffer, offset } => {

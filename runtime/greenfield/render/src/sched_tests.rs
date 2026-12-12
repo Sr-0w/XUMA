@@ -49,7 +49,7 @@ impl Work for List {
             let op = match *c {
                 Call::Draw => continue,
                 Call::Write(address, value) => Op::Write { address, value },
-                Call::Wait(address, op, value) => Op::Wait { address, op, value, wide: true },
+                Call::Wait(address, op, value) => Op::Wait { address, op, value, wide: true, mask: u64::MAX },
             };
             if !f(k, op) {
                 return;
@@ -106,6 +106,10 @@ struct Model {
     error: Option<String>,
     ran: u64,
     gave_up: u64,
+    /// Queues that passed a fence Wait since their last run: their next run must be ordered
+    /// behind what came before, and no other run is.
+    waited: std::collections::HashSet<u64>,
+    ordered_runs: u64,
 }
 
 impl Model {
@@ -128,6 +132,7 @@ impl Model {
             }
             *at += 1;
             *moved = self.executes;
+            self.waited.insert(q);
         }
         if *at == items.len() {
             *forced = false;
@@ -192,6 +197,12 @@ impl Host<[Call], u64> for Model {
             if r.range.is_empty() {
                 self.fail(format!("list {}: an empty run", r.id));
             }
+            let _ = self.next(q);
+            let waited = self.waited.remove(&q);
+            if waited != r.ordered {
+                self.fail(format!("queue {q}: list {} run ordered {} after a fence wait {waited}", r.id, r.ordered));
+            }
+            self.ordered_runs += u64::from(r.ordered);
             if self.list_sent.get(&r.id) != Some(&r.sent) {
                 self.fail(format!("list {} submitted as sent at {}, the title sent it at {:?}", r.id, r.sent, self.list_sent.get(&r.id)));
             }
@@ -547,6 +558,45 @@ fn a_label_write_answers_waits_only_while_in_flight() {
     assert_eq!(l.in_flight(0x2000), Some(11));
     l.retire(6);
     assert_eq!(l.in_flight(0x2000), None);
+}
+
+/// Queue 2 waits for queue 1's Signal: the run after the wait is ordered behind what came before
+/// (on the console the queue runs nothing until the fence is reached); a queue's next Execute
+/// without a wait is not.
+#[test]
+fn the_run_after_a_fence_wait_is_ordered() {
+    use Call::*;
+    let m = check(&[Event::Wait(2, 1, 1), Event::Execute(2, vec![vec![Draw]]), Event::Execute(1, vec![vec![Draw]]), Event::Signal(1, 1), Event::Execute(2, vec![vec![Draw]]), Event::Poll], HOLD_LIMIT);
+    assert_eq!(m.ordered_runs, 1);
+    let m = check(&[Event::Execute(1, vec![vec![Draw]]), Event::Execute(1, vec![vec![Draw]])], HOLD_LIMIT);
+    assert_eq!(m.ordered_runs, 0, "Executes of one queue: no boundary of their own on the console");
+}
+
+/// A 32-bit wait compares the memory value under its mask (`(value & mask) <cmp> reference`).
+#[test]
+fn a_value_wait_compares_under_its_mask() {
+    struct One;
+    impl Work for One {
+        type Rec = [Call];
+        fn id(&self) -> u64 {
+            1
+        }
+        fn rec(&self) -> &[Call] {
+            &[]
+        }
+        fn calls(&self) -> usize {
+            1
+        }
+        fn ops(&self, _: usize, f: &mut dyn FnMut(usize, Op) -> bool) {
+            f(0, Op::Wait { address: A, op: 3, value: 0x5, wide: false, mask: 0xFF });
+        }
+    }
+    let mut m = Model::default();
+    m.memory.insert(A, 0xAB05);
+    let mut s: Sched<One, u64> = Sched::new(HOLD_LIMIT);
+    let (run, _, cut) = s.runnable(&mut m, &[(&One, 0, 0)], false);
+    assert!(cut.is_none() && run.len() == 1, "0xAB05 & 0xFF == 5: met");
+    assert_eq!(s.census.memory, 1);
 }
 
 #[test]

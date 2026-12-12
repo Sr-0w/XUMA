@@ -75,7 +75,8 @@ pub enum Call<'a> {
     DepthBounds { min: f32, max: f32 },
     Write32 { address: u64, value: u32, a: u32, b: u32 },
     Write64 { address: u64, value: u64, a: u32, b: u32 },
-    WaitValue { address: u64, op: u32, value: u64 },
+    /// `mask`: the bits of the memory value compared (recordings before 2026-12-12: all).
+    WaitValue { address: u64, op: u32, value: u64, mask: u32 },
     WaitValue64 { address: u64, op: u32, value: u64 },
     QueryMark { heap: Obj, a: u32, b: u32 },
     ResolveQueries { heap: Obj, kind: u32, first: u32, count: u32, buffer: Obj, offset: u64 },
@@ -136,6 +137,8 @@ pub enum Call<'a> {
     HwRtBuild(&'a [u8]),
     /// Pass E: a structure copy (compaction, clone): console dest and source, the D3D12 mode.
     HwRtCopy { dest: u64, src: u64, mode: u32 },
+    /// `DriverHintX(feature, value)` of a list.
+    DriverHint { feature: u64, value: u64 },
 }
 
 /// A decoded object creation's arguments.
@@ -321,7 +324,12 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         Write64 => Call::Write64 { address: a.u64(), value: a.u64(), a: a.u32(), b: a.u32() },
         HwRtBuild => Call::HwRtBuild(a.bytes().unwrap_or(&[])),
         HwRtCopy => Call::HwRtCopy { dest: a.u64(), src: a.u64(), mode: a.u32() },
-        WaitValue => Call::WaitValue { address: a.u64(), op: a.u32(), value: a.u64() },
+        WaitValue => {
+            let (address, op, value) = (a.u64(), a.u32(), a.u64());
+            let mask = if a.rest() >= 4 { a.u32() } else { u32::MAX };
+            Call::WaitValue { address, op, value, mask }
+        }
+        DriverHint => Call::DriverHint { feature: a.u64(), value: a.u64() },
         WaitValue64 => Call::WaitValue64 { address: a.u64(), op: a.u32(), value: a.u64() },
         QueryMark => Call::QueryMark { heap: a.u64(), a: a.u32(), b: a.u32() },
         ResolveQueries => Call::ResolveQueries {

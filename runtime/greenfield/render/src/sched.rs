@@ -32,9 +32,9 @@ use std::ops::Range;
 pub enum Op {
     /// A label write: `value` at title `address`.
     Write { address: u64, value: u64 },
-    /// A value wait: until title memory at `address` compares (`op`: D3D12 console compares,
-    /// [`wait_holds`]) with `value`; `wide`: 64 bits, else the low 32.
-    Wait { address: u64, op: u32, value: u64, wide: bool },
+    /// A value wait: until title memory at `address`, masked by `mask`, compares (`op`: D3D12
+    /// console compares, [`wait_holds`]) with `value`; `wide`: 64 bits, else the low 32.
+    Wait { address: u64, op: u32, value: u64, wide: bool, mask: u64 },
 }
 
 /// A list's recording, as the scheduler sees it.
@@ -61,6 +61,10 @@ pub struct Run<'a, R: ?Sized> {
     pub rec: &'a R,
     pub range: Range<usize>,
     pub sent: u64,
+    /// The first run of its queue after a fence Wait the queue passed: on the console the queue
+    /// executes nothing until the fence is reached, so this run starts behind the signalling
+    /// work (one Vulkan queue: submission order alone orders nothing).
+    pub ordered: bool,
 }
 
 /// The renderer, as the scheduler drives it.
@@ -144,6 +148,8 @@ pub struct Sched<W, P> {
     /// The value each fence reached, for the queues' waits: Signals placed, starts, CPU signals.
     fences: HashMap<u64, u64>,
     labels: Labels,
+    /// Queues that passed a fence Wait since their last run.
+    waited: Vec<u64>,
     executes: u64,
     limit: u64,
     pub census: Census,
@@ -158,7 +164,7 @@ impl<W, P> Default for Sched<W, P> {
 impl<W, P> Sched<W, P> {
     /// A scheduler that gives a queue up after `limit` Executes behind an unmet wait.
     pub fn new(limit: u64) -> Self {
-        Sched { queues: Vec::new(), fences: HashMap::new(), labels: Labels::default(), executes: 0, limit, census: Census::default() }
+        Sched { queues: Vec::new(), fences: HashMap::new(), labels: Labels::default(), waited: Vec::new(), executes: 0, limit, census: Census::default() }
     }
 
     /// Whether queue `q` holds something behind a wait.
@@ -196,6 +202,23 @@ impl<W, P> Sched<W, P> {
         *r = (*r).max(value);
     }
 
+    /// Queue `q` passed a fence Wait: its next run is ordered behind what came before.
+    fn passed_wait(&mut self, q: u64) {
+        if !self.waited.contains(&q) {
+            self.waited.push(q);
+        }
+    }
+
+    /// Marks the first of `run` ordered when queue `q` passed a fence Wait since its last run.
+    fn order_after_wait<R: ?Sized>(&mut self, q: u64, run: &mut [Run<'_, R>]) {
+        if let Some(first) = run.first_mut() {
+            if let Some(at) = self.waited.iter().position(|&x| x == q) {
+                self.waited.swap_remove(at);
+                first.ordered = true;
+            }
+        }
+    }
+
     fn hold(&mut self, q: u64, item: Held<W, P>) {
         let at = self.executes;
         match self.queues.iter_mut().find(|x| x.id == q) {
@@ -221,7 +244,8 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
             }
         } else {
             let parts: Vec<(&B, usize, u64)> = lists.iter().map(|l| (l, 0, sent)).collect();
-            let (run, writes, cut) = self.runnable(host, &parts, false);
+            let (mut run, writes, cut) = self.runnable(host, &parts, false);
+            self.order_after_wait(queue, &mut run);
             self.submit(host, &run, &writes);
             if let Some((i, k)) = cut {
                 self.census.held += 1;
@@ -249,6 +273,8 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
     pub fn wait(&mut self, host: &mut impl Host<R, P>, queue: u64, fence: u64, value: u64) {
         if self.queue_held(queue) || !self.fences.get(&fence).is_some_and(|&r| r >= value) {
             self.hold(queue, Held::Wait { fence, value });
+        } else {
+            self.passed_wait(queue);
         }
         self.release(host);
     }
@@ -297,8 +323,8 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
                         local.insert(address, value);
                         writes.push((address, value));
                     }
-                    Op::Wait { address, op, value, wide } => {
-                        let holds = |v: u64| wait_holds(op, value, v, wide);
+                    Op::Wait { address, op, value, wide, mask } => {
+                        let holds = |v: u64| wait_holds(op, value, v & mask, wide);
                         if force {
                             self.census.given_up += 1;
                         } else if local.get(&address).is_some_and(|&v| holds(v)) {
@@ -329,12 +355,12 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
             });
             if let Some(k) = cut {
                 if k > from {
-                    run.push(Run { id: work.id(), rec: work.rec(), range: from..k, sent });
+                    run.push(Run { id: work.id(), rec: work.rec(), range: from..k, sent, ordered: false });
                 }
                 return (run, writes, Some((i, k)));
             }
             if from < work.calls() {
-                run.push(Run { id: work.id(), rec: work.rec(), range: from..work.calls(), sent });
+                run.push(Run { id: work.id(), rec: work.rec(), range: from..work.calls(), sent, ordered: false });
             }
         }
         (run, writes, None)
@@ -361,13 +387,14 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
             let mut progress = false;
             for qi in 0..self.queues.len() {
                 let mut items = std::mem::take(&mut self.queues[qi].items);
-                let mut moved = self.advance(host, &mut items, false);
+                let q = self.queues[qi].id;
+                let mut moved = self.advance(host, q, &mut items, false);
                 // (Only a queue that cannot move: one whose wait was just answered goes on by
                 // its waits, whatever the time it waited.)
                 if !moved && !items.is_empty() && self.executes.saturating_sub(self.queues[qi].since) > self.limit {
                     self.census.queues_given_up += 1;
                     host.given_up(self.queues[qi].id, items.len());
-                    moved = self.advance(host, &mut items, true);
+                    moved = self.advance(host, q, &mut items, true);
                 }
                 progress |= moved;
                 // The limit counts from the queue's last move: a queue that goes on from wait
@@ -385,7 +412,7 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
     }
 
     /// One queue's held items run as far as they go, in order. Whether anything moved.
-    fn advance(&mut self, host: &mut impl Host<R, P>, items: &mut VecDeque<Held<W, P>>, force: bool) -> bool {
+    fn advance(&mut self, host: &mut impl Host<R, P>, q: u64, items: &mut VecDeque<Held<W, P>>, force: bool) -> bool {
         let mut moved = false;
         loop {
             match items.front() {
@@ -401,6 +428,7 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
                         break;
                     }
                     items.pop_front();
+                    self.passed_wait(q);
                 }
                 Some(Held::Present(_)) => {
                     if let Some(Held::Present(p)) = items.pop_front() {
@@ -417,7 +445,8 @@ impl<R: ?Sized, W: Work<Rec = R>, P> Sched<W, P> {
                             _ => None,
                         })
                         .collect();
-                    let (run, writes, cut) = self.runnable(host, &parts, force);
+                    let (mut run, writes, cut) = self.runnable(host, &parts, force);
+                    self.order_after_wait(q, &mut run);
                     self.submit(host, &run, &writes);
                     let ran = !run.is_empty();
                     drop(run);
