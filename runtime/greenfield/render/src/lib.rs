@@ -41,6 +41,7 @@ pub mod parallel;
 pub mod pipelines;
 pub mod present;
 pub mod present_fit;
+pub mod probe;
 pub mod push;
 pub mod renderer;
 pub mod retire;

@@ -231,7 +231,7 @@ impl VulkanBackend {
             }
             let i = &self.images[&id];
             let (w, h) = (i.desc.width as u32, i.desc.height.max(1));
-            let mut line = format!("op {} {label} | p{k} img {id:#x} {w}x{h} {:?} at {x0},{y0} {rw}x{rh}", p.ops, i.fmt);
+            let mut line = format!("op {} {label} pipe {pipe:#x} | p{k} img {id:#x} {w}x{h} {:?} at {x0},{y0} {rw}x{rh}", p.ops, i.fmt);
             let texels: Vec<Option<Vec<f32>>> = bytes.chunks_exact(bpp as usize).map(|t| decode(fmt, t)).collect();
             let centre = ((rh / 2) * rw + rw / 2) as usize;
             match &texels[centre] {

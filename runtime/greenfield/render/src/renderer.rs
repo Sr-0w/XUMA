@@ -34,6 +34,7 @@ mod held;
 mod hold;
 mod placed;
 mod placed_table;
+mod probe_frame;
 mod review;
 mod targets;
 use crate::gpu::Gpu;
@@ -73,11 +74,9 @@ pub type OnRemap = Box<dyn FnMut(u64) + Send>;
 /// Counts of what the renderer did and left out (rule 5).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts {
-    /// The front's time building and submitting (microseconds), and the most submissions the GPU
-    /// was behind at a submission.
+    /// Front time building and submitting (µs); the most submissions the GPU was behind at one.
     pub submit_us: u64,
-    /// Of the front's time (microseconds): placed views, the setup (images, fills), the lists'
-    /// recording, the submission call.
+    /// Of the front's time (µs): placed views, setup (images, fills), lists' recording, submit call.
     pub placed_us: u64,
     pub setup_us: u64,
     pub record_us: u64,
@@ -114,8 +113,7 @@ pub struct Counts {
     pub pipelines_unserved_words: u64,
     /// Executes that waited for their pipelines, and the time they waited.
     pub pipeline_waits: u64,
-    /// Textures whose title memory another live texture also covers, and buffers made over a
-    /// texture's memory (the title writing a texture's bytes through another resource).
+    /// Textures whose title memory another live texture covers, buffers over a texture's memory.
     pub textures_aliased: u64,
     /// Title memory ranges the renderer's copies wrote, told to the derived registry.
     pub gpu_writes: u64,
@@ -220,6 +218,7 @@ pub struct Renderer {
     census: census::Census,
     /// The diagnostics control channel (`XUMA_DEBUG_DIR/ctl`, xuma-debug).
     control: Option<xuma_debug::control::Control>,
+    pixprobe: probe_frame::ProbeFrame,
     /// The fingerprint of each registered texture's title memory at its last fill (with dumps).
     fill_prints: FxMap<u64, u64>,
     /// With dumps: GPU copies into each texture and its fills from title memory.
@@ -228,9 +227,8 @@ pub struct Renderer {
     audit: crate::audit::AuditStats,
     audit_first: Vec<String>,
     target_fail_first: Option<String>,
-    /// The title's shader-visible sampler heap (start), its slots' words as last written into the
-    /// host's sampler heap, and the samplers made, by description.
-    /// The shader-visible sampler heap: start and slot count (its own, never past it: xr57).
+    /// The shader-visible sampler heap (start, its own slot count: xr57), its slots' words as last
+    /// written into the host's sampler heap, and the samplers made, by description.
     sampler_heap: Option<(u64, usize)>,
     sampler_words: Vec<[u32; 3]>,
     samplers: FxMap<[u32; 13], vk::Sampler>,
@@ -391,6 +389,7 @@ impl Renderer {
             back: back::Back::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
+            pixprobe: Default::default(),
             fill_prints: FxMap::default(),
             copies_in: FxMap::default(),
             fill_counts: FxMap::default(),
@@ -1030,7 +1029,7 @@ impl Renderer {
         // SAFETY: a timeline query on a live semaphore.
         let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
         // SAFETY: the tables and the recordings are not changed before `run` returns.
-        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) });
+        let job = Arc::new(unsafe { crate::parallel::ListJob::new(self.g.clone(), self.mesh.clone(), self.rt.as_ref().map(crate::rt::Rt::ctx), self.crumbs.clone(), self.heap.bindings(), &self.t, refs, sent.to_vec(), tapes, value, done) }.with_probe(self.probe_cfg()));
         self.counts.setup_us += t_setup.elapsed().as_micros() as u64;
         let t_rec = std::time::Instant::now();
         let built = match self.workers.run(job, n, &mut self.front_worker) {
@@ -1042,7 +1041,8 @@ impl Renderer {
         };
         let mut cbs = Vec::with_capacity(built.len());
         let mut ex = crate::front::ListStats::default();
-        for b in built {
+        for mut b in built {
+            self.probe_take(&mut b.probe_sites, value);
             ex.add(&b.stats);
             self.counts.lists += 1;
             self.counts.calls_undecoded += b.undecoded;

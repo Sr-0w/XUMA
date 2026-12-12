@@ -61,6 +61,30 @@ changed, applies each line, and appends the outcome to `log`. Commands:
 
 A run script can drive it with no human: `echo capture boat > $XUMA_DEBUG_DIR/ctl`.
 
+## Differential
+
+The old renderer (vkback) and other translation layers show the title's frames correctly on this
+machine. They are a functional reference: the first place where xuma-render's render chain parts
+from the reference's, on the same frame of the title, is where the cause is.
+
+* **Pixel history, same format on both sides.**
+  * xuma-render: the control line `probe x y [win]; x y [win] ...` probes the next frame
+    (render/src/probe.rs, renderer/probe_frame.rs). After every draw, the squares around the
+    points of the draw's targets are copied back, and the squares that changed are written to
+    `XUMA_DEBUG_DIR/probe-<present>.txt`, op by op. Each op names its pipeline and the pipeline's
+    shader hashes.
+  * vkback: `<VKB_LIVE_SHOT>.probe` (pixprobe.rs) writes the same lines.
+  * The probe is invasive and labelled as such: every draw ends its pass, and the frame is slower.
+* **The comparison.** `runtime/scripts/xuma/probediff.py REFERENCE TEST` matches the two
+  histories by shader hashes and target format family; pipeline ids and image ids differ between
+  renderers, shader hashes do not. For each point it prints the first reference write the test
+  lacks or writes with other values.
+* **Next steps.**
+  * The divergent op's inputs (views, textures with their title addresses and contents) on both
+    sides.
+  * A capture of the title's stream and memory, replayed into both renderers offline, so that
+    the frame is the same to the byte, not only the same scene.
+
 ## Roadmap (in PLAN.md)
 
 1. Now: asynchronous captures; ring with dumps on device loss, panic and first violation;

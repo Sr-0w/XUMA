@@ -46,6 +46,8 @@ pub struct TargetInfo {
     pub range: vk::ImageSubresourceRange,
     pub depth: bool,
     pub stencil: bool,
+    /// The view's format (the probe reads texels with it).
+    pub format: vk::Format,
     /// The view's layers are depth slices of a 3D image: they cannot be cleared as image
     /// subresources (a 3D image has one layer), only as attachments of a pass.
     pub slices: bool,
@@ -235,6 +237,9 @@ pub struct ListBuilder {
     /// The index, in the list's recording, of the call being built: a target slot is read as that
     /// call read it (`ListRec::target_at`). Set by the caller before each `call`.
     pub at: u32,
+    /// A probe frame's request (probe.rs), set by the worker for the round; the squares copied.
+    pub probe: Option<std::sync::Arc<crate::probe::ProbeCfg>>,
+    pub probe_sites: Vec<crate::probe::ProbeSite>,
 }
 
 /// A list's graphics state: what the title set, and what of it the tape already has.
@@ -317,6 +322,8 @@ impl Default for ListBuilder {
             list_pos: 0,
             rt_ordinal: 0,
             at: 0,
+            probe: None,
+            probe_sites: Vec::new(),
         }
     }
 }
@@ -375,6 +382,50 @@ impl ListBuilder {
 
     /// One call of the list.
     pub fn call(&mut self, call: &Call<'_>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
+        let draws = self.stats.draws;
+        self.call_inner(call, cat, list);
+        if self.probe.is_some() && self.stats.draws != draws {
+            self.probe_after_draw();
+        }
+    }
+
+    /// Probe frame (probe.rs): after a draw, the squares at the request's points of the draw's
+    /// targets, copied to the probe buffer (the pass ends first and reopens at the next draw).
+    fn probe_after_draw(&mut self) {
+        let Some(cfg) = self.probe.clone() else { return };
+        let targets: Vec<TargetInfo> = self.gfx.colors[..self.gfx.color_count].iter().flatten().chain(self.gfx.depth.iter()).copied().collect();
+        let mut regions = Vec::new();
+        for t in targets {
+            let bpp = crate::probe::bpp(t.format);
+            if bpp == 0 || t.extent.width < crate::probe::MIN_W || t.extent.height < crate::probe::MIN_H {
+                continue;
+            }
+            let aspect = if t.depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+            for (k, &p) in cfg.points.iter().enumerate() {
+                let (x0, y0, w, h) = crate::probe::square(t.extent.width, t.extent.height, p);
+                let Some(offset) = cfg.take(u64::from(w) * u64::from(h) * u64::from(bpp)) else { continue };
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: t.range.base_mip_level, base_array_layer: t.range.base_array_layer, layer_count: 1 })
+                        .image_offset(vk::Offset3D { x: x0 as i32, y: y0 as i32, z: 0 })
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 }),
+                );
+                self.probe_sites.push(crate::probe::ProbeSite { execute: 0, list: self.list_pos, draw: self.stats.draws as u32, pipeline: self.pipeline, image: t.image, format: t.format, extent: t.extent, point: k as u8, x0, y0, w, h, offset, bpp });
+            }
+            if !regions.is_empty() {
+                self.end_pass();
+                let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+                let t2 = vk::PipelineStageFlags2::ALL_TRANSFER;
+                self.tape.barrier(&[crate::tape::MemBarrier { src_stage: all, src_access: vk::AccessFlags2::MEMORY_WRITE, dst_stage: t2, dst_access: vk::AccessFlags2::TRANSFER_READ }], &[]);
+                self.tape.copy_from_image(t.image, cfg.buffer, &regions);
+                self.tape.barrier(&[crate::tape::MemBarrier { src_stage: t2, src_access: vk::AccessFlags2::TRANSFER_READ, dst_stage: all, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE }], &[]);
+                regions.clear();
+            }
+        }
+    }
+
+    fn call_inner(&mut self, call: &Call<'_>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let mut w = [0u32; crate::push::ROOT_DWORDS];
         match call {
             Call::SetPipeline(id) => self.pipeline = *id,
@@ -1492,6 +1543,7 @@ mod tests {
                 range: vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 },
                 depth: false,
                 stencil: false,
+                format: vk::Format::R8G8B8A8_UNORM,
                 slices: false,
             })
         }

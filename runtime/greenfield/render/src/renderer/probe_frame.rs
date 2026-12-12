@@ -1,0 +1,98 @@
+//! The probe frame's life on the renderer (probe.rs): armed by the control channel's
+//! `probe x y [win]; x y [win] ...` at a Present, it covers the Executes up to the next Present,
+//! then waits for the GPU (a debug frame: labelled invasive) and writes
+//! `XUMA_DEBUG_DIR/probe-<present>.txt` in the reference renderer's line format.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use ash::vk;
+
+use super::Renderer;
+use crate::gpu::{Buffer, Place};
+use crate::probe::{ProbeCfg, ProbeSite};
+
+/// The readback buffer of one probe frame (a frame's draws times its targets and points).
+const BYTES: u64 = 256 << 20;
+
+#[derive(Default)]
+pub(super) struct ProbeFrame {
+    /// A request read at a Present, armed at the next one.
+    asked: Option<Vec<(f32, f32, u32)>>,
+    /// The frame being probed: its request and buffer, the squares, the last submission's value.
+    on: Option<(Arc<ProbeCfg>, Buffer, Vec<ProbeSite>, u64, u64)>,
+}
+
+impl Renderer {
+    /// A `probe ...` line of the control channel: the frame after the next Present is probed.
+    pub(super) fn probe_ask(&mut self, line: &str) -> String {
+        let points = crate::probe::parse(line.trim_start_matches("probe"));
+        if points.is_empty() {
+            return format!("{line}: no points (probe x y [win]; x y [win] ...)");
+        }
+        let n = points.len();
+        self.pixprobe.asked = Some(points);
+        format!("{line}: {n} points, the next frame is probed (invasive: every draw ends its pass)")
+    }
+
+    /// The round's request for the workers (None outside a probe frame).
+    pub(super) fn probe_cfg(&self) -> Option<Arc<ProbeCfg>> {
+        self.pixprobe.on.as_ref().map(|p| p.0.clone())
+    }
+
+    /// The squares of a built list, at Execute `value` (its submission's timeline value).
+    pub(super) fn probe_take(&mut self, sites: &mut Vec<ProbeSite>, value: u64) {
+        let execute = self.counts.executes;
+        if let Some(p) = self.pixprobe.on.as_mut() {
+            p.2.extend(sites.drain(..).map(|mut s| {
+                s.execute = execute;
+                s
+            }));
+            p.3 = value;
+        }
+    }
+
+    /// At a Present: ends the probed frame (writes its history), then arms a request.
+    pub(super) fn probe_at_present(&mut self) {
+        if let Some((cfg, buf, mut sites, value, present)) = self.pixprobe.on.take() {
+            let sem = [self.timeline];
+            let vals = [value];
+            // SAFETY: a wait on the renderer's live timeline (a debug frame: the stall is the probe's).
+            let waited = value == 0 || unsafe { self.g.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sem).values(&vals), 10_000_000_000) }.is_ok();
+            let used = cfg.next.load(std::sync::atomic::Ordering::Relaxed).min(cfg.size) as usize;
+            let mut text = format!("probe frame: present {present}, points {:?}, {} squares, {} of {} bytes{}\n", cfg.points, sites.len(), used, cfg.size, if waited { "" } else { " (GPU wait timed out: values may be partial)" });
+            if !buf.ptr.is_null() {
+                // SAFETY: the mapped readback buffer; the GPU finished the frame (waited above).
+                let data = unsafe { std::slice::from_raw_parts(buf.ptr, used) };
+                let mut names: std::collections::HashMap<vk::Image, u64> = Default::default();
+                for s in &sites {
+                    names.entry(s.image).or_insert_with(|| self.images.id_of(s.image).unwrap_or(0));
+                }
+                let lines = crate::probe::lines(&mut sites, data, &|i| names.get(&i).copied().unwrap_or(0), &|p| self.sources.get(&p).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default());
+                for l in lines {
+                    text.push_str(&l);
+                    text.push('\n');
+                }
+            }
+            text.push_str(&format!("end: {} squares\n", sites.len()));
+            self.g.destroy(buf);
+            if let Some(c) = self.control.as_ref() {
+                let path = c.dir().join(format!("probe-{present}.txt"));
+                let ok = std::fs::write(&path, text).is_ok();
+                c.log(&format!("probe frame of present {present} written to {} ({ok})", path.display()));
+            }
+        }
+        let Some(points) = self.pixprobe.asked.take() else { return };
+        match self.g.buffer(umem::budget::Account::Other("xuma probe"), BYTES, vk::BufferUsageFlags::TRANSFER_DST, Place::Host) {
+            Ok(buf) => {
+                let cfg = Arc::new(ProbeCfg { points, buffer: buf.buf, size: buf.size, next: AtomicU64::new(0) });
+                self.pixprobe.on = Some((cfg, buf, Vec::new(), 0, self.presents));
+            }
+            Err(e) => {
+                if let Some(c) = self.control.as_ref() {
+                    c.log(&format!("probe: no readback buffer ({e})"));
+                }
+            }
+        }
+    }
+}

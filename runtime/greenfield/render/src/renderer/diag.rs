@@ -23,6 +23,7 @@ impl Renderer {
             xuma_debug::record(xuma_debug::Cat::Present, "present", self.presents, self.serial, self.counts.executes);
         }
         let mut ask = VIOLATION_CAPTURE.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let mut probes = Vec::new();
         if let Some(c) = self.control.as_mut() {
             for cmd in c.poll() {
                 match cmd {
@@ -32,10 +33,18 @@ impl Renderer {
                             c.log(&format!("ring written to {}", p.display()));
                         }
                     }
+                    xuma_debug::control::Command::Other(line) if line.starts_with("probe") => probes.push(line),
                     xuma_debug::control::Command::Other(line) => c.log(&format!("{line}: not a renderer command yet")),
                 }
             }
         }
+        for line in probes {
+            let outcome = self.probe_ask(&line);
+            if let Some(c) = self.control.as_ref() {
+                c.log(&outcome);
+            }
+        }
+        self.probe_at_present();
         if ask {
             if let Some(d) = self.dumper.as_mut() {
                 d.ask();

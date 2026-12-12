@@ -69,6 +69,8 @@ pub struct Built {
     pub indirect_error: Option<String>,
     /// Title memory the list's copies write.
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The probe frame's squares (probe.rs).
+    pub probe_sites: Vec<crate::probe::ProbeSite>,
 }
 
 /// One round: the lists of an Execute.
@@ -91,6 +93,8 @@ pub struct ListJob {
     pub value: u64,
     /// The timeline value the GPU has completed (for the workers' retirement).
     pub done: u64,
+    /// A probe frame's request (probe.rs), for every list of the round.
+    pub probe: Option<Arc<crate::probe::ProbeCfg>>,
 }
 
 // SAFETY: the pointers are the front's tables and the intake's recordings, alive and unchanged for
@@ -118,7 +122,14 @@ impl ListJob {
             tapes: tapes.into_iter().map(|t| Mutex::new(Some(t))).collect(),
             value,
             done,
+            probe: None,
         }
+    }
+
+    /// The round's probe frame request (probe.rs).
+    pub fn with_probe(mut self, probe: Option<Arc<crate::probe::ProbeCfg>>) -> ListJob {
+        self.probe = probe;
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -142,6 +153,8 @@ impl Job for ListJob {
         // SAFETY: alive for the round (`ListJob::new`).
         let (tables, (id, list)) = unsafe { (&*self.tables, (self.lists[i].0, &*self.lists[i].1)) };
         let range = self.lists[i].2.clone();
+        w.builder.probe = self.probe.clone();
+        w.builder.probe_sites.clear();
         // What this thread locates in title memory from here on is this list's.
         umem::inflight::recording(self.sent.get(i).copied().unwrap_or(u64::MAX));
         let tape = self.tapes[i].lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -174,6 +187,7 @@ impl Job for ListJob {
         let stamps = std::mem::take(&mut w.builder.stamps);
         let indirect_error = w.builder.indirect_error.take();
         let gpu_writes = std::mem::take(&mut w.builder.gpu_writes);
+        let probe_sites = std::mem::take(&mut w.builder.probe_sites);
         let tape = w.builder.finish();
         // SAFETY: a command buffer of this worker's pool, recorded on this thread from a tape whose
         // handles stay alive until it completes.
@@ -199,6 +213,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes }
+        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, probe_sites }
     }
 }
