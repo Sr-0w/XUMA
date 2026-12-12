@@ -110,6 +110,7 @@ pub enum Entry {
     HwRtBuild = 50,
     /// Pass E: `CopyRaytracingAccelerationStructure`: dest (u64), source (u64), mode (u32).
     HwRtCopy = 51,
+    DriverHint = 52,
     // Queues.
     Execute = 100,
     Signal = 101,
@@ -174,7 +175,7 @@ impl Entry {
     /// The entry with the number `n`, for readers of the file.
     pub fn from_u16(n: u16) -> Option<Entry> {
         use Entry::*;
-        const ALL: [Entry; 92] = [
+        const ALL: [Entry; 93] = [
             ListClose, ListReset, Draw, DrawIndexed, Dispatch, CopyBufferRegion, CopyTextureRegion,
             CopyResource, Resolve, Topology, Viewports, Scissors, BlendFactor, StencilRef,
             SetPipeline, Barrier, Heaps, ComputeTable, GraphicsTable, ComputeConstant,
@@ -182,7 +183,7 @@ impl Entry {
             IndexBuffer, VertexBuffers, Targets, ClearDsv, ClearRtv, ExecuteIndirect, CopyMemory,
             DepthBounds, Write32, Write64, WaitValue, WaitValue64, CopyTextureRegionX,
             CopyResourceX, DispatchMesh, QueryMark, ResolveQueries, DispatchX, DispatchMeshX, Sync,
-            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, HwRtBuild, HwRtCopy, Execute, Signal, Wait, Present,
+            ListResetX, BarrierGroups, AllocateUpload, BarrierGroupsFull, HwRtBuild, HwRtCopy, DriverHint, Execute, Signal, Wait, Present,
             CopyPageMappings, CopyPageMappingsRanges, CreateQueue, CreateQueueX, CreateAllocator,
             CreateList, CreateListX,
             CreateFence, CreateQueryHeap, CreateSignature, CreateRoot, CreateDescriptorHeap,
