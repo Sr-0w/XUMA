@@ -51,6 +51,13 @@ enum Shape {
 
 /// Decodes the description words `d` of a render target view (`depth` false) or a depth-stencil
 /// view (`depth` true) of `img`.
+/// The planes a depth-stencil view's flags (its third word, D3D12_DSV_FLAG_READ_ONLY_DEPTH 1
+/// and _STENCIL 2) make read-only: (depth, stencil). Draws through it write neither plane,
+/// whatever their pipeline says.
+pub fn dsv_read_only(d: &[u32; 6]) -> (bool, bool) {
+    (d[2] & 1 != 0, d[2] & 2 != 0)
+}
+
 pub fn decode(depth: bool, d: &[u32; 6], img: TargetImage) -> Result<TargetRange, &'static str> {
     let (shape, u) = if depth {
         (
@@ -148,6 +155,15 @@ mod tests {
         // Multisampled array.
         assert_eq!(decode(true, &[40, 6, 0, 1, 2, 0], ARRAY), Ok(TargetRange { mip: 0, first: 1, count: 2 }));
         assert_eq!(decode(true, &[0; 6], ARRAY), Ok(TargetRange { mip: 0, first: 0, count: 6 }));
+    }
+
+    /// A depth-stencil view's third word is its flags: read-only depth (1), stencil (2).
+    #[test]
+    fn read_only_planes_of_a_depth_stencil_view() {
+        assert_eq!(dsv_read_only(&[40, 3, 0, 0, 0, 0]), (false, false));
+        assert_eq!(dsv_read_only(&[40, 3, 1, 0, 0, 0]), (true, false));
+        assert_eq!(dsv_read_only(&[40, 4, 2, 1, 5, 1]), (false, true));
+        assert_eq!(dsv_read_only(&[40, 4, 3, 1, 5, 1]), (true, true));
     }
 
     #[test]

@@ -47,6 +47,7 @@ fn main() {
 
     let mem = Arc::new(umem::Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).expect("umem device"));
     let g = Arc::new(Gpu::new(mem));
+    xuma_render::gfx::raster_native(&g);
     let heap = Heap::new(&g).expect("heap");
     let acct = || umem::budget::Account::Other("xr-draw-probe");
     let table = g.buffer(acct(), 4096, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload).expect("table");

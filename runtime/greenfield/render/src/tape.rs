@@ -85,6 +85,10 @@ pub enum Op {
     Topology(vk::PrimitiveTopology),
     PrimitiveRestart(bool),
     StencilRef(u32),
+    /// Depth writes and the stencil write mask (both faces): the pipeline's, off for a plane the
+    /// bound depth-stencil view makes read-only.
+    DepthWrite(bool),
+    StencilWriteMask(u32),
     BlendConstants([f32; 4]),
     DepthBounds(f32, f32),
     /// Vertex buffers from slot `first` (a span of `vertex_buffers`: buffer, offset, size, stride).
@@ -342,6 +346,8 @@ impl Tape {
                     Op::Topology(t) => dev.cmd_set_primitive_topology(cb, t),
                     Op::PrimitiveRestart(on) => dev.cmd_set_primitive_restart_enable(cb, on),
                     Op::StencilRef(r) => dev.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, r),
+                    Op::DepthWrite(on) => dev.cmd_set_depth_write_enable(cb, on),
+                    Op::StencilWriteMask(m) => dev.cmd_set_stencil_write_mask(cb, vk::StencilFaceFlags::FRONT_AND_BACK, m),
                     Op::BlendConstants(c) => dev.cmd_set_blend_constants(cb, &c),
                     Op::DepthBounds(a, b) => dev.cmd_set_depth_bounds(cb, a, b),
                     Op::VertexBuffers { first, buffers } => {

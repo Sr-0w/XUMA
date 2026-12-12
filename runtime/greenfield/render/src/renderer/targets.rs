@@ -52,6 +52,7 @@ impl Renderer {
             }
         };
         let extent = vk::Extent2D { width: (extent0.width >> mip).max(1), height: (extent0.height >> mip).max(1) };
-        Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil, format: view_format, slices: of.depth.is_some() })
+        let read_only = if depth { crate::target_desc::dsv_read_only(d) } else { (false, false) };
+        Some(TargetInfo { view, image, extent, range, depth: img_depth, stencil: img_stencil, format: view_format, slices: of.depth.is_some(), read_only })
     }
 }

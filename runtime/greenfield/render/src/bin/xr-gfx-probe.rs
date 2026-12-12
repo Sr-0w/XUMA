@@ -28,6 +28,7 @@ fn main() {
 
     let mem = Arc::new(umem::Memory::new(umem::Config { full_features: true, vram_headroom: 512 << 20, ..Default::default() }).expect("umem device"));
     let g = Gpu::new(mem);
+    xuma_render::gfx::raster_native(&g);
     let heap = Heap::new(&g).expect("heap");
     let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
     let mut pipes = Pipelines::new(&g.dev, heap.sets, lim).expect("pipelines");

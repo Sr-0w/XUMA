@@ -256,6 +256,6 @@ pub fn build_compute(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::Pi
             let cached = fb.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
             dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("compute pipeline: {e}"))?[0];
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached })
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::COMPUTE, push, threads: t.threads, vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached, depth_write: false, stencil_write: 0 })
         }
 }

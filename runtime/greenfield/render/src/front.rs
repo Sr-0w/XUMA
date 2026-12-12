@@ -33,6 +33,17 @@ pub struct PipelineEntry {
     pub stages: vk::ShaderStageFlags,
     /// The driver found it in the pipeline cache (creation feedback): no cold compile.
     pub cached: bool,
+    /// Graphics: the pipeline's depth writes and stencil write mask (dynamic state, gfx.rs),
+    /// set per draw with the bound depth-stencil view's read-only planes.
+    pub depth_write: bool,
+    pub stencil_write: u8,
+}
+
+/// A draw's depth writes and stencil write mask: its pipeline's, off for a plane the bound
+/// depth-stencil view makes read-only (the API's read-only DSV flags; vkd3d-proton
+/// `dsv_plane_write_enable`).
+pub fn draw_writes(p: &PipelineEntry, read_only: (bool, bool)) -> (bool, u32) {
+    (p.depth_write && !read_only.0, if read_only.1 { 0 } else { u32::from(p.stencil_write) })
 }
 
 /// A render target or depth attachment the front made from a target record. Two are the same
@@ -51,6 +62,8 @@ pub struct TargetInfo {
     /// The view's layers are depth slices of a 3D image: they cannot be cleared as image
     /// subresources (a 3D image has one layer), only as attachments of a pass.
     pub slices: bool,
+    /// A depth-stencil view's read-only planes (depth, stencil): no writes through it.
+    pub read_only: (bool, bool),
 }
 
 impl PartialEq for TargetInfo {
@@ -286,6 +299,8 @@ struct Gfx {
     mesh_bound: bool,
     /// The vertex binding slots the tape has a buffer and stride for (bit per slot).
     vertex_bound: u16,
+    /// The depth writes and stencil write mask the tape has (None: not set yet).
+    writes: Option<(bool, u32)>,
 }
 
 const D_RECTS: u32 = 1;
@@ -321,6 +336,7 @@ impl Default for Gfx {
             restart: None,
             mesh_bound: false,
             vertex_bound: 0,
+            writes: None,
         }
     }
 }
@@ -1381,6 +1397,12 @@ impl ListBuilder {
         if dirty & D_STENCIL != 0 {
             self.tape.op(Op::StencilRef(self.gfx.stencil_ref));
         }
+        let writes = draw_writes(p, self.gfx.depth.map_or((false, false), |d| d.read_only));
+        if self.gfx.writes != Some(writes) {
+            self.tape.op(Op::DepthWrite(writes.0));
+            self.tape.op(Op::StencilWriteMask(writes.1));
+            self.gfx.writes = Some(writes);
+        }
         if dirty & D_BLEND != 0 {
             self.tape.op(Op::BlendConstants(self.gfx.blend));
         }
@@ -1600,7 +1622,7 @@ mod tests {
 
     fn cat() -> Cat {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0), (1, 1, 2, 0)], user_dwords: 2 }]).unwrap();
-        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached: true } }
+        Cat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::COMPUTE, push, threads: [64, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::COMPUTE, cached: true, depth_write: false, stencil_write: 0 } }
     }
 
     /// A catalog with one RT record: a title's compacting copy of a bottom level (nothing but the
@@ -1768,6 +1790,7 @@ mod tests {
                 stencil: false,
                 format: vk::Format::R8G8B8A8_UNORM,
                 slices: false,
+                read_only: (false, false),
             })
         }
         fn image(&self, _: u64) -> Option<ImageRef> {
@@ -1781,7 +1804,7 @@ mod tests {
     #[test]
     fn a_draw_loop_opens_one_pass_and_sets_state_once() {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } };
+        let c = GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 1, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, depth_write: false, stencil_write: 0 } };
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
         let mut b = ListBuilder::default();
@@ -1798,6 +1821,76 @@ mod tests {
         assert_eq!(count(|o| matches!(o, Op::Viewports(_))), 1);
         assert_eq!(count(|o| matches!(o, Op::VertexBuffers { .. })), 1);
         assert_eq!(count(|o| matches!(o, Op::EndPass)), 1, "the list's end closes its pass");
+    }
+
+    /// A pipeline that writes depth and stencil (7), and depth targets whose read-only planes
+    /// follow their view's flags (target_desc `dsv_read_only`).
+    struct DepthCat(GfxCat);
+    impl Catalog for DepthCat {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            self.0.pipeline(id)
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            self.0.buffer(id)
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, r: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            let t = self.0.target(r, d, depth)?;
+            if !depth {
+                return Some(t);
+            }
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, ..t.range };
+            Some(TargetInfo { depth: true, stencil: true, format: vk::Format::D32_SFLOAT_S8_UINT, range, read_only: crate::target_desc::dsv_read_only(d), ..t })
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            self.0.image(id)
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            self.0.signature(id)
+        }
+    }
+
+    /// The API's read-only depth-stencil views: through one whose depth plane is read-only a
+    /// draw writes no depth, through one whose stencil plane is, no stencil, whatever its
+    /// pipeline says; through a writable view the pipeline's own writes come back.
+    #[test]
+    fn read_only_depth_stencil_planes_turn_writes_off() {
+        let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let p = PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, depth_write: true, stencil_write: 0xff };
+        let c = DepthCat(GfxCat { p });
+        let mut list = crate::stream::ListRec::default();
+        let dsv = |flags: u32| [20, 3, flags, 0, 0, 0];
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        for (handle, flags, resource) in [(0x600, 1, 43), (0x620, 2, 44), (0x640, 0, 45)] {
+            list.targets.push((handle, frame::views::TargetRecord { tag: 0, described: true, resource, desc: dsv(flags) }));
+        }
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        let mut seen = Vec::new();
+        for depth in [0x600, 0x620, 0x640, 0x640] {
+            b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: Some(depth) }, &c, Some(&list));
+            b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
+        }
+        let t = b.finish();
+        for o in &t.ops {
+            match o {
+                Op::DepthWrite(on) => seen.push((u32::from(*on), 'd')),
+                Op::StencilWriteMask(m) => seen.push((*m, 's')),
+                _ => {}
+            }
+        }
+        // Read-only depth; read-only stencil; writable (pipeline's); the same again: not set.
+        assert_eq!(seen, [(0, 'd'), (0xff, 's'), (1, 'd'), (0, 's'), (1, 'd'), (0xff, 's')]);
+        assert_eq!(draw_writes(&c.0.p, (true, true)), (false, 0));
     }
 
     /// A vertex pipeline (7) and a mesh pipeline (8).
@@ -1836,7 +1929,7 @@ mod tests {
     #[test]
     fn a_vertex_draw_after_a_mesh_draw_sets_its_vertex_state_again() {
         let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let entry = |id, stages| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: 1, restart: false, stages, cached: true };
+        let entry = |id, stages| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: 1, restart: false, stages, cached: true, depth_write: false, stencil_write: 0 };
         let c = MeshCat(GfxCat { p: entry(5, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT) }, entry(9, vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT));
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
@@ -1869,7 +1962,7 @@ mod tests {
     #[test]
     fn every_vertex_slot_the_pipeline_reads_is_bound() {
         let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let entry = |id, slots| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: slots, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true };
+        let entry = |id, slots| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: slots, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, depth_write: false, stencil_write: 0 };
         let c = MeshCat(GfxCat { p: entry(5, 0b1) }, entry(9, 0b101));
         let mut list = crate::stream::ListRec::default();
         list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
@@ -1931,7 +2024,7 @@ mod tests {
 
     fn clear_setup() -> (ClearCat, crate::stream::ListRec) {
         let push = PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
-        let c = ClearCat(GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true } });
+        let c = ClearCat(GfxCat { p: PipelineEntry { pipeline: vk::Pipeline::from_raw(5), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots: 0, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true, depth_write: false, stencil_write: 0 } });
         let mut list = crate::stream::ListRec::default();
         for (handle, resource) in [(0x500, 42), (0x600, 43), (0x700, 44)] {
             list.targets.push((handle, frame::views::TargetRecord { tag: 0, described: false, resource, desc: [0; 6] }));
@@ -2004,7 +2097,7 @@ mod tests {
         let mut b = ListBuilder::default();
         b.begin(Tape::default(), 7, 0);
         b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
-        b.call(&Call::Topology(6), &c, Some(&list));
+        b.call(&Call::Topology(19), &c, Some(&list));
         b.call(&Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 }, &c, Some(&list));
         assert_eq!((b.stats.draws, b.stats.topology_unknown), (0, 1));
         b.call(&Call::Topology(5), &c, Some(&list));

@@ -224,17 +224,20 @@ fn target_format(dxgi: u32) -> vk::Format {
 /// They are then undefined for the vertex pipeline bound after it, which sets them again
 /// (front.rs `ready_to_draw`).
 pub fn dynamic_states(mesh: bool) -> &'static [vk::DynamicState] {
-    const VERTEX: [vk::DynamicState; 8] = [
+    const VERTEX: [vk::DynamicState; 10] = [
         vk::DynamicState::VIEWPORT_WITH_COUNT,
         vk::DynamicState::SCISSOR_WITH_COUNT,
         vk::DynamicState::STENCIL_REFERENCE,
         vk::DynamicState::BLEND_CONSTANTS,
         vk::DynamicState::DEPTH_BOUNDS,
+        // The bound depth-stencil view's read-only planes turn writes off (front.rs `draw_writes`).
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::STENCIL_WRITE_MASK,
         vk::DynamicState::PRIMITIVE_TOPOLOGY,
         vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
         vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
     ];
-    if mesh { &VERTEX[..5] } else { &VERTEX }
+    if mesh { &VERTEX[..7] } else { &VERTEX }
 }
 
 /// The rules that turn a recorded state into a Vulkan pipeline, by number: raised when one changes
@@ -243,9 +246,10 @@ pub fn dynamic_states(mesh: bool) -> &'static [vk::DynamicState] {
 /// 2: the console's 16-bit depth with stencil is 16-bit (images.rs `depth_format`).
 /// 3: mesh pipelines without vertex dynamic state.
 /// 4: no blending into integer targets.
+/// 6: depth writes and the stencil write mask dynamic (read-only depth-stencil views).
 /// 5: depth clamped to the viewport's range with clipping apart, conservative rasterization,
 ///    dual-source blending (target 0's second source, the other attachments unwritten).
-pub const STATE_RULES: u32 = 5;
+pub const STATE_RULES: u32 = 6;
 
 /// The device's rasterizer extensions the pipelines use, decided once per process
 /// ([`raster_native`]) before any pipeline is made.
@@ -478,7 +482,9 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
             modules.iter().for_each(|&m| dev.destroy_shader_module(m, None));
             let pipeline = r.map_err(|(_, e)| format!("graphics pipeline: {e}"))?[0];
             let stage_flags = stages.iter().fold(vk::ShaderStageFlags::empty(), |a, t| a | t.stage);
-            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0, stages: stage_flags, cached })
+            let depth_write = g.depth_enable && g.depth_write_mask != 0;
+            let stencil_write = if g.stencil_enable { g.stencil_write_mask } else { 0 };
+            Ok(PipelineEntry { pipeline, layout, point: vk::PipelineBindPoint::GRAPHICS, push, threads: [1, 1, 1], vertex_slots, restart: g.strip_cut != 0, stages: stage_flags, cached, depth_write, stencil_write })
         }
     }
 }
