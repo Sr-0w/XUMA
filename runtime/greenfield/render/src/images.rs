@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
 use ash::vk;
-use frame::texture::TextureInfo;
+use frame::texture::{Source, TextureInfo};
 
 use crate::gpu::Gpu;
 use crate::views::Fx;
@@ -105,6 +105,9 @@ pub struct ImageStats {
     pub streamed: (u64, u64),
     pub streamed_levels: u64,
     pub streamed_refused: u64,
+    /// Streamed textures made as held images instead (the device has no sparse residency for
+    /// their format or shape, or no memory for it then).
+    pub streamed_held: u64,
     pub views: u64,
     pub refused_format: u64,
     /// Images refused because the device cannot make them so (format, usage and flags, or
@@ -122,13 +125,14 @@ pub struct ImageStats {
     /// Shared blocks alive, and the bytes their images hold (the rest is free or fragmented).
     pub blocks: u64,
     pub block_bytes_used: u64,
-    /// At the card's limit (an allocation the budget does not hold): waits for the GPU to give
-    /// back the memory of images that ended, their time, and the allocations made past the
-    /// limit all the same (nothing was retiring, or what came back was not enough).
-    pub limit_waits: u64,
-    pub limit_wait_us: u64,
-    pub limit_overruns: u64,
-    /// Allocations the device refused (after the wait for retiring memory and a second try).
+    /// At the card's limit (an allocation the budget does not hold; never a wait, never past
+    /// it): block ranges of ended images taken before the GPU passed them (count, bytes; the
+    /// first use of what is made there is ordered after the submitted work), and images put off
+    /// to a later submission for want of room (made when room came back).
+    pub reused_early: (u64, u64),
+    pub put_off: u64,
+    pub put_off_made: u64,
+    /// Allocations the device refused though the budget held them (then put off too).
     pub device_refused: u64,
     /// What the images alive hold, by class (count, bytes): textures in the shared blocks;
     /// with memory of their own: render targets, depth, large textures. And the textures (not
@@ -176,6 +180,8 @@ struct Gone {
 enum Mem {
     Block(usize, u64, u64),
     Own(vk::DeviceMemory),
+    /// None (a sparse image's levels are elsewhere), or given back early (`reuse_retiring`).
+    None,
 }
 
 impl Mem {
@@ -183,7 +189,7 @@ impl Mem {
     fn size(&self) -> u64 {
         match *self {
             Mem::Block(_, _, take) => take,
-            Mem::Own(_) => 0,
+            Mem::Own(_) | Mem::None => 0,
         }
     }
 
@@ -191,6 +197,7 @@ impl Mem {
         match self {
             Mem::Block(b, at, take) => blocks.free(g, b, at, take),
             Mem::Own(m) => umem::budget::free_memory(&g.dev, m),
+            Mem::None => {}
         }
     }
 }
@@ -250,6 +257,31 @@ impl Blocks {
         Ok((b, mem, at, (at, take)))
     }
 
+    /// Gives a range back to its block's free list and nothing more: an image work in flight may
+    /// still read stays bound there, so its block stays even when left empty (`sweep`). False
+    /// when the range was not taken (said aloud).
+    fn give_back(&mut self, b: usize, at: u64, take: u64) -> bool {
+        let Some(Some((_, _, list))) = self.blocks.get_mut(b) else { return false };
+        if !list.free(at, take) {
+            umem::loud::invariant("xuma-render: an image's memory range given back twice or out of its block", || format!("block {b}, at {at:#x}, {take:#x} bytes"));
+            return false;
+        }
+        true
+    }
+
+    /// The blocks left empty go back to the device, but the last of each memory type (once no
+    /// image is bound there any more: the caller's to know).
+    fn sweep(&mut self, g: &Gpu) {
+        for b in 0..self.blocks.len() {
+            let Some((mem, ty, list)) = &self.blocks[b] else { continue };
+            let (mem, ty) = (*mem, *ty);
+            if list.is_empty() && self.blocks.iter().filter(|s| s.as_ref().is_some_and(|x| x.1 == ty)).count() > 1 {
+                self.blocks[b] = None;
+                umem::budget::free_memory(&g.dev, mem);
+            }
+        }
+    }
+
     /// Gives a range back; a block left empty goes back to the device unless it is the last of
     /// its memory type.
     fn free(&mut self, g: &Gpu, b: usize, at: u64, take: u64) {
@@ -289,6 +321,9 @@ pub struct Images {
     /// of title memory their fills will stage.
     fresh: Vec<u64>,
     fresh_bytes: u64,
+    /// Levels of streamed images bound since the owner last asked (`take_grown`): their memory is
+    /// new, so they go from `UNDEFINED` before their fill (image, first level, level count).
+    grown: Vec<(vk::Image, u32, u32)>,
     /// Textures the title created that nothing named yet: their description, kept to make the
     /// image when a view or a copy first names it (`declare`, `ensure`).
     waiting: HashMap<u64, (TextureInfo, u32), BuildHasherDefault<Fx>>,
@@ -300,8 +335,18 @@ pub struct Images {
     /// yet, or until memory went back to it (a refused `vkAllocateMemory` is slow, and a load
     /// burst asked thousands in a row: xr58, 7,592 images refused, 17.9 s in image making).
     device_full: u32,
-    /// The renderer's timeline: waited on at the card's limit (`make_room`).
+    /// The renderer's timeline: read (never waited on) at the card's limit (`make_room`).
     timeline: vk::Semaphore,
+    /// Textures put off for want of room (in `waiting` too), tried again at each submission
+    /// once memory came back since (`retry_put_off`); `room_epoch` counts the times it did.
+    put_off: std::collections::BTreeSet<u64>,
+    room_epoch: u64,
+    put_off_epoch: u64,
+    /// Block ranges were taken from images work in flight may still read: the first use of the
+    /// images made since is ordered after all submitted work (`take_reused`).
+    reused: bool,
+    /// The last value submitted when block ranges were taken early: past it, empty blocks may go.
+    reuse_upto: Option<u64>,
     /// The device's limits for an image of (format, type, usage, flags): asked once each.
     support: HashMap<(i32, i32, u32, u32), Option<vk::ImageFormatProperties>>,
     /// Twin images made since the owner last took them (for their move to `GENERAL`), and the
@@ -362,6 +407,19 @@ fn levels_to_bind(from: u32, bound: Option<u32>, tail_first: u32) -> std::ops::R
     from.min(upto)..upto
 }
 
+/// Whether a texture of `info` made from the title's level `base` is made as a streamed image
+/// (M7): a placed 2D texture of one layer and sample, filled from title memory, that the GPU does
+/// not write, held from a level above 0 (held.rs).
+fn streamed_kind(info: &TextureInfo, base: u32) -> bool {
+    base > 0
+        && info.dimensions == 2
+        && info.layers <= 1
+        && info.samples <= 1
+        && info.desc.flags & 7 == 0
+        && matches!(info.key, frame::texture::TexKey::Placed { .. })
+        && matches!(info.source, frame::texture::Source::TitleMemory { .. })
+}
+
 /// The sparse block of standard block shapes.
 const SPARSE_BLOCK: u64 = 64 << 10;
 
@@ -396,7 +454,7 @@ impl IdleCopies {
 
 fn census(stats: &mut ImageStats, img: &Image, add: bool) {
     let class = match (&img.mem, img.depth, img.target) {
-        (Mem::Block(..), _, _) => &mut stats.shared,
+        (Mem::Block(..) | Mem::None, _, _) => &mut stats.shared,
         (Mem::Own(_), true, _) => &mut stats.own_depth,
         (Mem::Own(_), false, true) => &mut stats.own_targets,
         (Mem::Own(_), false, false) => &mut stats.own_large,
@@ -503,6 +561,8 @@ impl Images {
         let Some((info, base)) = self.waiting.remove(&id) else { return false };
         self.stats.declared_waiting = self.waiting.len() as u64;
         match self.make_from(g, id, info, base) {
+            // (Put off again for want of room: declared still, no image.)
+            Ok(()) if !self.by_id.contains_key(&id) => false,
             Ok(()) => {
                 self.stats.made_when_named += 1;
                 self.named.push(id);
@@ -526,47 +586,91 @@ impl Images {
         (std::mem::take(&mut self.named), std::mem::take(&mut self.named_errors))
     }
 
+    /// Whether the budget holds `bytes` more of memory type `ty` (no budget: yes).
+    fn fits(g: &Gpu, bytes: u64, ty: u32) -> bool {
+        umem::budget::for_device(g.dev.handle()).is_none_or(|b| b.fits_type(bytes, ty))
+    }
+
     /// At the card's limit: `bytes` of memory type `ty` are about to be allocated and the budget
     /// does not hold them. The memory of the images that ended and that the GPU already passed
-    /// comes back now, without a wait on the submit path (the reclaimer lets idle memory go one
-    /// Present ahead, renderer/room.rs); what work in flight may still read comes back later.
-    /// True when memory came back. (A wait remains only where the device itself refuses an
-    /// allocation, `wait_retiring`: the device's out-of-memory answer, not the budget's.)
+    /// comes back now (the timeline's value is read, never waited for). True when the budget
+    /// holds them after it.
     fn make_room(&mut self, g: &Gpu, bytes: u64, ty: u32) -> bool {
-        let Some(books) = umem::budget::for_device(g.dev.handle()) else { return false };
-        if books.fits_type(bytes, ty) || self.timeline == vk::Semaphore::null() {
-            return false;
+        if Self::fits(g, bytes, ty) {
+            return true;
         }
-        // SAFETY: a query of the renderer's live timeline.
-        let done = unsafe { g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
-        self.reclaim_done(g, done.min(self.submitted))
+        if self.timeline != vk::Semaphore::null() {
+            // SAFETY: a query of the renderer's live timeline.
+            let done = unsafe { g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+            self.reclaim_done(g, done.min(self.submitted));
+        }
+        Self::fits(g, bytes, ty)
     }
 
-    /// Waits for the newest submission an ended image is behind and gives their memory back.
-    /// False when nothing is retiring (or no timeline, or the wait failed).
-    fn wait_retiring(&mut self, g: &Gpu) -> bool {
-        let (Some(value), false) = (self.retiring.newest(), self.timeline == vk::Semaphore::null()) else { return false };
-        // (An image ended now waits for the submission being built: only what is submitted ends.
-        // A wait for a value not submitted would not end.)
-        let value = value.min(self.submitted);
-        let t0 = std::time::Instant::now();
-        let (sems, vals) = ([self.timeline], [value]);
-        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
-        // SAFETY: a wait on a live timeline for a value already submitted.
-        let waited = unsafe { g.dev.wait_semaphores(&info, 5_000_000_000) }.is_ok();
-        self.stats.limit_waits += 1;
-        self.stats.limit_wait_us += t0.elapsed().as_micros() as u64;
-        if waited {
-            self.completed(g, value);
+    /// At the card's limit with the blocks full: the block ranges of memory type `ty` that ended
+    /// images hold and that only submitted work may still read go back to their blocks now; the
+    /// images themselves (and their views) stay until that work is done. What is made in those
+    /// ranges is first used after all submitted work (`take_reused`: the setup's barrier from
+    /// every earlier command; one queue, so submission order). A descriptor that still shows an
+    /// ended image reads what replaced it, as console memory the title let go. True when some
+    /// came back.
+    fn reuse_retiring(&mut self, ty: u32) -> bool {
+        let (blocks, stats) = (&mut self.blocks, &mut self.stats);
+        let mut back = 0;
+        self.retiring.each_upto(self.submitted, |x| {
+            for m in std::iter::once(&mut x.mem).chain(x.more.iter_mut()) {
+                if let Mem::Block(b, at, take) = *m {
+                    if blocks.blocks.get(b).and_then(Option::as_ref).is_some_and(|k| k.1 == ty) && blocks.give_back(b, at, take) {
+                        stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
+                        back += take;
+                        *m = Mem::None;
+                    }
+                }
+            }
+        });
+        if back > 0 {
+            self.reused = true;
+            self.reuse_upto = Some(self.submitted);
+            self.stats.reused_early = (self.stats.reused_early.0 + 1, self.stats.reused_early.1 + back);
         }
-        waited
+        back > 0
     }
 
-    /// An allocation of `bytes` is made now: counted when the budget does not hold it (it is
-    /// made all the same, because the image is needed; the budget says the overrun aloud).
-    fn past_limit(&mut self, g: &Gpu, bytes: u64, ty: u32) {
-        if umem::budget::for_device(g.dev.handle()).is_some_and(|b| !b.fits_type(bytes, ty)) {
-            self.stats.limit_overruns += 1;
+    /// Whether images were made since the last call in memory submitted work may still read: the
+    /// owner orders their first use after every earlier command.
+    pub fn take_reused(&mut self) -> bool {
+        std::mem::take(&mut self.reused)
+    }
+
+    /// Texture `id` cannot be made for want of room now: kept declared, made at a later
+    /// submission once memory came back (`retry_put_off`), or when named before.
+    fn put_off(&mut self, id: u64, info: TextureInfo, base: u32) {
+        self.stats.put_off += 1;
+        self.waiting.insert(id, (info, base));
+        self.stats.declared_waiting = self.waiting.len() as u64;
+        self.put_off.insert(id);
+        self.put_off_epoch = self.room_epoch;
+    }
+
+    /// The textures put off for want of room, made now where memory came back since they were
+    /// (each submission; nothing is tried while none did). The owner takes those made
+    /// (`take_named`) and adopts them before its submission.
+    pub fn retry_put_off(&mut self, g: &Gpu) {
+        if self.put_off.is_empty() {
+            return;
+        }
+        if self.timeline != vk::Semaphore::null() {
+            // SAFETY: a query of the renderer's live timeline.
+            let done = unsafe { g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+            self.completed(g, done.min(self.submitted));
+        }
+        if self.room_epoch == self.put_off_epoch {
+            return;
+        }
+        for id in std::mem::take(&mut self.put_off) {
+            if self.ensure(g, id) {
+                self.stats.put_off_made += 1;
+            }
         }
     }
 
@@ -587,6 +691,15 @@ impl Images {
     pub fn make_from(&mut self, g: &Gpu, id: u64, info: TextureInfo, base: u32) -> Result<(), String> {
         if base >= info.mips.max(1) || (base > 0 && (info.dimensions != 2 || info.layers != 1)) {
             return Err(format!("an image from level {base} of a texture of {} levels, {} layers, {} dimensions", info.mips, info.layers, info.dimensions));
+        }
+        // A placed texture the title holds from a level on is a streamed texture: one sparse
+        // resident image of its whole chain, its levels bound as the title names them (M7,
+        // `grow`). Where the device cannot (format, shape, memory), the held image (counted).
+        if streamed_kind(&info, base) {
+            match self.make_streamed(g, id, info.clone(), base) {
+                Ok(()) => return Ok(()),
+                Err(_) => self.stats.streamed_held += 1,
+            }
         }
         // A resource the title makes depth-stencil takes a depth format for its (often typeless)
         // DXGI format; the others the table's.
@@ -681,62 +794,63 @@ impl Images {
             // Textures share blocks; render targets, depth and large images get their own
             // allocation (the driver's preference for attachments).
             let attachment = usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
+            // Never past the budget's limit and never a wait: a block with room; at the limit, the
+            // memory of ended images the GPU passed, then block ranges of ended images only
+            // submitted work may read (their first use ordered after it); a new block within the
+            // limit; else the texture is put off to a later submission.
             let (mem, memory, offset) = if !attachment && req.size <= SHARED_MAX {
-                // A block with room; else, at the card's limit, the memory of ended images
-                // first (a block's worth is about to be asked); else a new block.
                 let mut got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
-                if got.is_none() && self.make_room(g, BLOCK, ty_index) {
+                if got.is_none() && !self.make_room(g, BLOCK, ty_index) {
                     got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                    if got.is_none() && self.reuse_retiring(ty_index) {
+                        got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                    }
                 }
-                if got.is_none() {
-                    self.past_limit(g, BLOCK, ty_index);
-                }
-                let mut got = match got {
-                    Some(x) => Ok(x),
-                    None if self.device_full > 0 => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
-                    None => self.blocks.alloc_new(g, ty_index, req.size, req.alignment),
-                };
-                // The device refused the block though the budget held it (its own count of what
-                // the card holds is the truth): the memory of ended images, then a second try.
-                // (Once per refusal: while the device is known full, the memory of ended images
-                // comes back by the renderer's own retirements.)
-                if got.is_err() && self.device_full == 0 && self.wait_retiring(g) {
-                    got = match self.blocks.alloc_in(ty_index, req.size, req.alignment) {
-                        Some(x) => Ok(x),
-                        None if self.device_full > 0 => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
-                        None => self.blocks.alloc_new(g, ty_index, req.size, req.alignment),
-                    };
-                }
-                if got.is_err() {
-                    self.device_full = DEVICE_FULL_ROUNDS;
+                if got.is_none() && self.device_full == 0 && Self::fits(g, BLOCK, ty_index) {
+                    match self.blocks.alloc_new(g, ty_index, req.size, req.alignment) {
+                        Ok(x) => got = Some(x),
+                        // The device refused what the budget held (its own count is the truth):
+                        // no new block is asked of it until memory went back.
+                        Err(_) => {
+                            self.stats.device_refused += 1;
+                            self.device_full = DEVICE_FULL_ROUNDS;
+                        }
+                    }
                 }
                 match got {
-                    Ok((b, memory, offset, (at, take))) => {
+                    Some((b, memory, offset, (at, take))) => {
                         self.stats.block_bytes_used += take;
                         self.stats.blocks = self.blocks.blocks.iter().filter(|x| x.is_some()).count() as u64;
                         (Mem::Block(b, at, take), memory, offset)
                     }
-                    Err(e) => {
-                        self.stats.device_refused += 1;
+                    None => {
                         g.dev.destroy_image(image, None);
-                        return Err(format!("image memory {} B: no block ({e}; {} blocks, {} B of their ranges taken)", req.size, self.stats.blocks, self.stats.block_bytes_used));
+                        self.put_off(id, info, base);
+                        return Ok(());
                     }
                 }
             } else {
-                self.make_room(g, req.size, ty_index);
-                self.past_limit(g, req.size, ty_index);
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
-                let mut got = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy);
-                if got.is_err() && self.wait_retiring(g) {
-                    got = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy);
-                }
+                // Memory of its own: what the GPU passed comes back; past the limit, put off.
+                let got = if self.make_room(g, req.size, ty_index) && self.device_full == 0 {
+                    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                    let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
+                    match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
+                        Ok(m) => Some(m),
+                        Err(_) => {
+                            self.stats.device_refused += 1;
+                            self.device_full = DEVICE_FULL_ROUNDS;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 match got {
-                    Ok(m) => (Mem::Own(m), m, 0),
-                    Err(e) => {
-                        self.stats.device_refused += 1;
+                    Some(m) => (Mem::Own(m), m, 0),
+                    None => {
                         g.dev.destroy_image(image, None);
-                        return Err(format!("image memory {} B: {e}", req.size));
+                        self.put_off(id, info, base);
+                        return Ok(());
                     }
                 }
             };
@@ -789,15 +903,15 @@ impl Images {
     /// A streamed texture (2D, one layer, filled from title memory) as one sparse resident image
     /// of its whole chain (M7): the mip tail bound now, the levels from the title's `first` (the
     /// image's level = the title's: base 0) bound now, the others when first named ([`grow`]).
-    /// `info` is the texture held from `first` (held.rs): what is filled, registered and guarded.
-    /// `Err` when the device does not offer sparse residency for the format: the caller makes the
-    /// held image instead (counted).
-    pub fn make_streamed(&mut self, g: &Gpu, id: u64, info: TextureInfo, first: u32) -> Result<(), String> {
+    /// `info` is the texture held from the title's level `base` (held.rs): what is filled,
+    /// registered and guarded. `Err` when the device does not offer sparse residency for the
+    /// format: the caller makes the held image instead (counted).
+    pub fn make_streamed(&mut self, g: &Gpu, id: u64, info: TextureInfo, base: u32) -> Result<(), String> {
         type U = vk::ImageUsageFlags;
         let Some(map) = info.vk.filter(|m| m.vk != 0) else { return Err(format!("DXGI format {} has no Vulkan format", info.format)) };
         let format = vk::Format::from_raw(map.vk as i32);
         let full = info.mips.max(1);
-        if info.dimensions != 2 || info.layers > 1 || info.samples > 1 || info.desc.flags & 7 != 0 || first >= full {
+        if info.dimensions != 2 || info.layers > 1 || info.samples > 1 || info.desc.flags & 7 != 0 || base >= full {
             return Err("not a streamed 2D texture".into());
         }
         let extent = vk::Extent3D { width: info.width, height: info.height, depth: 1 };
@@ -837,8 +951,7 @@ impl Images {
                 tail = Some(Mem::Block(b, take.0, take.1));
             }
             let mut resident = Resident { from: tail_first, tail_first, granularity: sr.format_properties.image_granularity, levels: Vec::new() };
-            let base_level = info.base_level(first).min(tail_first);
-            let binds = match self.bind_levels(g, ty, req.alignment, extent, &mut resident, base_level) {
+            let binds = match self.bind_levels(g, ty, req.alignment, extent, &mut resident, base.min(tail_first)) {
                 Ok(b) => b,
                 Err(e) => {
                     for (_, m) in resident.levels {
@@ -855,7 +968,7 @@ impl Images {
             let bytes = sr.image_mip_tail_size + resident.levels.iter().map(|l| l.1.size()).sum::<u64>();
             let made = Image {
                 image,
-                mem: tail.unwrap_or(Mem::Own(vk::DeviceMemory::null())),
+                mem: tail.unwrap_or(Mem::None),
                 format,
                 depth: false,
                 stencil: false,
@@ -889,16 +1002,23 @@ impl Images {
         Ok(())
     }
 
-    /// Streamed texture `id` is named from level `first` now: the levels from there that are not
-    /// bound yet are bound (memory for those levels only; the others and the tail stay as they
-    /// are), and `info` (held from `first`) becomes what it is filled and registered from. The
-    /// title bytes of the levels bound now (to fill, and nothing else), or `None` when `id` is
-    /// not a streamed image or holds the level already.
-    pub fn grow(&mut self, g: &Gpu, id: u64, info: TextureInfo, first: u32) -> Option<Vec<(u64, u64)>> {
+    /// Streamed texture `id` is named from the title's level `base` now: the levels from there
+    /// that are not bound yet are bound (memory for those levels only; the others and the tail
+    /// stay as they are), and `info` (held from `base`) becomes what it is filled and registered
+    /// from. Returns the title bytes that hold the levels bound now, to fill and nothing else:
+    /// the console lays a chain out smallest level first, so a texture held from a lower level
+    /// takes a longer prefix of the same memory and the new levels are the bytes between the two
+    /// prefixes' ends (frame `Layout::bytes_from`). `None` when `id` is not a streamed image,
+    /// holds the level already, or there is no memory for the new levels (counted: the caller
+    /// makes the texture again).
+    pub fn grow(&mut self, g: &Gpu, id: u64, info: TextureInfo, base: u32) -> Option<(u64, u64)> {
         let img = self.by_id.get(&id)?;
         let r = img.resident.as_ref()?;
-        let level = info.base_level(first);
-        if level >= r.from {
+        if base >= r.from {
+            return None;
+        }
+        let (Source::TitleMemory { address, tiled_bytes: was }, Source::TitleMemory { address: at, tiled_bytes: now }) = (img.info.source, info.source) else { return None };
+        if at != address || now <= was {
             return None;
         }
         // SAFETY: a query of the image made above.
@@ -906,7 +1026,8 @@ impl Images {
         let ty = (0..32).find(|&i| req.memory_type_bits & (1 << i) != 0 && g.memory_type_flags(i).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))?;
         let (image, extent) = (img.image, img.extent);
         let mut resident = self.by_id.get_mut(&id)?.resident.take()?;
-        let binds = self.bind_levels(g, ty, req.alignment, extent, &mut resident, level);
+        let had = resident.from;
+        let binds = self.bind_levels(g, ty, req.alignment, extent, &mut resident, base);
         let img = self.by_id.get_mut(&id)?;
         let ok = match binds {
             Ok(b) => {
@@ -916,21 +1037,29 @@ impl Images {
             }
             Err(_) => false,
         };
+        let from = resident.from;
         img.resident = Some(resident);
         if !ok {
             self.stats.streamed_refused += 1;
             return None;
         }
-        // The new levels' title bytes: those of the subresources the wider hold adds.
-        let had: Vec<u32> = img.info.subresources.iter().map(|s| s.mip).collect();
-        let base = match info.source {
-            frame::texture::Source::TitleMemory { address, .. } => address,
-            _ => 0,
-        };
-        let added: Vec<(u64, u64)> = info.subresources.iter().filter(|s| !had.contains(&s.mip)).map(|s| (base + s.offset, s.size)).collect();
         img.info = info;
+        if from < had {
+            self.grown.push((image, from, had - from));
+        }
         self.stats.streamed_levels += 1;
-        Some(added)
+        Some((address + was, now - was))
+    }
+
+    /// Levels of streamed images bound since the last call: (image, first level, count), to move
+    /// from `UNDEFINED` before anything fills or reads them.
+    pub fn take_grown(&mut self) -> Vec<(vk::Image, u32, u32)> {
+        std::mem::take(&mut self.grown)
+    }
+
+    /// Whether texture `id` is a streamed image (M7): it grows instead of being made again.
+    pub fn is_streamed(&self, id: u64) -> bool {
+        self.by_id.get(&id).is_some_and(|i| i.resident.is_some())
     }
 
     /// Binds the levels of `r` from `from` up to what is bound (each its own memory), the most
@@ -959,12 +1088,29 @@ impl Images {
     }
 
     /// Memory for sparse binds from the shared blocks (made room for first at the limit).
+    /// (As an image's: never past the limit, never a wait; `None` when there is no room now.)
     fn sparse_alloc(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
         if let Some(x) = self.blocks.alloc_in(ty, size, align) {
             return Some(x);
         }
-        self.make_room(g, BLOCK, ty);
-        self.blocks.alloc_in(ty, size, align).or_else(|| self.blocks.alloc_new(g, ty, size, align).ok())
+        if !self.make_room(g, BLOCK, ty) {
+            if let Some(x) = self.blocks.alloc_in(ty, size, align) {
+                return Some(x);
+            }
+            if self.reuse_retiring(ty) {
+                if let Some(x) = self.blocks.alloc_in(ty, size, align) {
+                    return Some(x);
+                }
+            }
+            return None;
+        }
+        if self.device_full > 0 {
+            return None;
+        }
+        self.blocks.alloc_new(g, ty, size, align).inspect_err(|_| {
+            self.stats.device_refused += 1;
+            self.device_full = DEVICE_FULL_ROUNDS;
+        }).ok()
     }
 
     /// The id of the image with Vulkan handle `image`.
@@ -1227,6 +1373,7 @@ impl Images {
 
     /// The title let image `id` go; work up to timeline value `last_use` may still read it.
     pub fn gone(&mut self, id: u64, last_use: u64) {
+        self.put_off.remove(&id);
         if self.waiting.remove(&id).is_some() {
             self.stats.declared_waiting = self.waiting.len() as u64;
         }
@@ -1330,6 +1477,7 @@ impl Images {
             },
             |x| free.push(x),
         );
+        let freed_any = !free.is_empty();
         let stats = &mut self.stats;
         let blocks = &mut self.blocks;
         free.into_iter().for_each(|x| {
@@ -1357,6 +1505,15 @@ impl Images {
             stats.blocks = blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
             stats.destroyed += 1;
         });
+        // Blocks left empty by ranges taken early, once the work that could read them is done.
+        if self.reuse_upto.is_some_and(|v| done >= v) {
+            self.reuse_upto = None;
+            self.blocks.sweep(g);
+            self.stats.blocks = self.blocks.blocks.iter().filter(|b| b.is_some()).count() as u64;
+        }
+        if freed_any {
+            self.room_epoch += 1;
+        }
         // Memory went back to the device: it may take an allocation again.
         if own_freed || self.stats.blocks < blocks_before {
             self.device_full = 0;

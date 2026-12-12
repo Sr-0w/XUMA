@@ -14,6 +14,22 @@ impl Renderer {
         self.copies.add(id, umem::derived::Kind::TextureCopy, range, true, true);
     }
 
+    /// Copy `id` is made from `range` from now on (a streamed texture that grew: M7): registered
+    /// and guarded over it instead of what it covered, at the next settle; its span follows.
+    pub(super) fn copy_widened(&mut self, id: u64, range: (u64, u64)) {
+        if !self.copies.cancel(&id) {
+            if let Some((d, old)) = self.derived_of.remove(&id) {
+                umem::derived::unregister(d);
+                self.derived.remove(&d);
+                self.copies.release_guard(old);
+            }
+        }
+        self.copies.add(id, umem::derived::Kind::TextureCopy, range, true, true);
+        if self.span_of.get(&id) == Some(&range.0) {
+            self.texture_spans.insert(range.0, (range.0 + range.1.max(1), id));
+        }
+    }
+
     /// The copies made since the last settle registered at the renderer's position and their
     /// ranges guarded (the title's stores there come back as `WRITTEN` events): one guard call,
     /// one round of the registry's locks. Before the fills of those copies are recorded: a store
@@ -120,6 +136,13 @@ impl Renderer {
         }
     }
 
+    /// The textures put off for want of room (images.rs `put_off`) made where memory came back,
+    /// and adopted (registered, filled) with this submission: before its copies settle.
+    pub(super) fn retry_put_off(&mut self) {
+        self.images.retry_put_off(&self.g);
+        self.adopt_named();
+    }
+
     /// The textures made when something named them (a view: `Images::view`; a copy:
     /// `ensure_copied`) join the renderer's books, before the submission that may use them is
     /// built: registered and guarded with its batch, filled in its setup.
@@ -172,10 +195,33 @@ impl Renderer {
     /// fills stage at most `limit` bytes together.
     pub(super) fn fill_fresh(&mut self, setup: &mut crate::tape::Tape, value: u64, limit: u64) {
         use ash::vk;
+        // Images made in block ranges that submitted work may still read (images.rs
+        // `reuse_retiring`): what follows in this submission comes after every earlier command
+        // (one queue: submission order), as the memory's last readers end. No CPU wait.
+        if self.images.take_reused() {
+            type S = vk::PipelineStageFlags2;
+            type A = vk::AccessFlags2;
+            setup.barrier(&[crate::tape::MemBarrier { src_stage: S::ALL_COMMANDS, src_access: A::MEMORY_READ | A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE }], &[]);
+        }
         let mut fresh = Vec::new();
         self.images.take_new(limit, &mut fresh);
         for &(_, image, aspect) in &fresh {
             let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+            setup.barrier(
+                &[],
+                &[crate::tape::ImageBarrier {
+                    mem: crate::tape::MemBarrier { src_stage: vk::PipelineStageFlags2::NONE, src_access: vk::AccessFlags2::NONE, dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS, dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE },
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::GENERAL,
+                    image,
+                    range,
+                }],
+            );
+        }
+        // Levels of streamed images bound since (M7): new memory, so from `UNDEFINED`, before the
+        // refills that fill them (recorded after this).
+        for (image, level, count) in self.images.take_grown() {
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: level, level_count: count, base_array_layer: 0, layer_count: 1 };
             setup.barrier(
                 &[],
                 &[crate::tape::ImageBarrier {
