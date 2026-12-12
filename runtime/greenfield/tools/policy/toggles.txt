@@ -101,6 +101,8 @@ VKB_WATCH_SAVE         debug  save a watched op's bindless views and images (dum
 VKB_WATCH_SHADER       debug
 VKB_WINDOW             tune   collect window
 UMEM_TIMELINE          debug  1 = title memory mapping timeline: each hole a reader meets (texture fills, buffer views) is classed never mapped / after an unmap / race, with delays, in the stats line (umem timeline.rs, memtimeline)
+UMEM_STUDY_DEVICE      debug  the umem conformance study's device by index (default: the first discrete GPU; greenfield/umem-study lib.rs)
+VK_INSTANCE_LAYERS     debug  the Vulkan loader's layers; the umem conformance study turns its validation messages on when it names the Khronos layer (greenfield/umem-study lib.rs)
 UMEM_BINDLOG           debug  umem sparse bind log (device-loss study, bindlog.rs)
 UMEM_MEMREPORT         debug  device memory by owner in the memory line (VRAM study, memreport.rs)
 # XUMA_SHADER_LOOP_LIMIT and the translator's other XUMA_* switches are read in greenfield/vkshader

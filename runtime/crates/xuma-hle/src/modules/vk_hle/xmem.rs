@@ -1029,7 +1029,7 @@ fn start_watch_sampler() {
 /// `N` bytes at `a` when the CPU view there is committed and readable now.
 fn watch_read<const N: usize>(a: usize) -> Option<[u8; N]> {
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE};
-    if gpu_only_space(a, N) {
+    if no_cpu_space(a, N) {
         return None;
     }
     // SAFETY: plain query of our own address space.
