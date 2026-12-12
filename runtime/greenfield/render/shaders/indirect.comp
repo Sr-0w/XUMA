@@ -5,7 +5,9 @@
 // words: the push block, vertex and index buffer views, then the draw or dispatch arguments. The
 // program gives, per output word, its source: the base block (the list's roots at the call), a
 // raw word of the title's record, a title address made a device address (0: the zero buffer), or
-// a raw word times the base value (a dispatch's threads in x: its groups times the group size).
+// a raw word times the base value (a dispatch's threads in x: its groups times the group size), or
+// a size of the draw or dispatch, held to what can run: a record the title has not filled (all
+// ones) runs empty and is reported, it does not hang the GPU.
 // One invocation writes one word of one command; invocation 0 writes the
 // number of commands to run, min(the title's count, max).
 #extension GL_EXT_buffer_reference : require
@@ -27,6 +29,7 @@ layout(push_constant) uniform P {
     uint in_stride;
     uint out_words;
     uint row;           // invocations per row of the dispatch grid
+    uint64_t report;    // records run empty: their number, then the first one (kind, four words)
 } p;
 
 const uint OP_BASE = 0u;
@@ -35,6 +38,29 @@ const uint OP_ADDR_LO = 2u;
 const uint OP_ADDR_HI = 3u;
 const uint OP_MUL = 4u;
 const uint OP_SUB = 5u;
+// A mesh dispatch's groups in x. (Its y and z are not in the console's record: 1 by the program.)
+const uint OP_MESH = 6u;
+// Word `base` (0..2) of a dispatch's groups.
+const uint OP_GROUPS = 7u;
+// Word `base` (0: vertices or indices, 1: instances) of a draw.
+const uint OP_DRAW = 8u;
+
+// Limits: mesh groups; compute groups a side and in all; vertices an instance; vertices in all.
+const uint MOST_MESH = 65535u;
+const uint MOST_SIDE = 65535u;
+const uint MOST_GROUPS = 1u << 20;
+const uint MOST_VERTICES = 1u << 23;
+const uint MOST_DRAWN = 1u << 26;
+
+void refuse(uint kind, uint64_t rec) {
+    Words r = Words(p.report);
+    if (atomicAdd(r.w[0], 1u) == 0u) {
+        r.w[1] = kind;
+        for (uint k = 0u; k < 3u; ++k) {
+            r.w[2u + k] = Words(rec).w[k];
+        }
+    }
+}
 
 uint commands() {
     if (p.count == 0ul) {
@@ -71,6 +97,32 @@ void main() {
         v = kind == OP_ADDR_LO ? uint(d) : uint(d >> 32);
     } else if (kind == OP_MUL) {
         v = Words(rec).w[0] * prog.w[2u * word + 1u];
+    } else if (kind == OP_MESH) {
+        v = Words(rec).w[0];
+        if (v > MOST_MESH) {
+            refuse(kind, rec);
+            v = 0u;
+        }
+    } else if (kind == OP_GROUPS) {
+        uint k = prog.w[2u * word + 1u];
+        uint64_t first = rec - uint64_t(4u * k);
+        Words g = Words(first);
+        uint x = g.w[0], y = g.w[1], z = g.w[2];
+        // (Each factor is bounded before the product: no overflow of 64 bits.)
+        bool over = x > MOST_GROUPS || y > MOST_SIDE || z > MOST_SIDE || uint64_t(x) * uint64_t(y) * uint64_t(z) > uint64_t(MOST_GROUPS);
+        v = over ? 0u : g.w[k];
+        if (over && k == 0u) {
+            refuse(kind, first);
+        }
+    } else if (kind == OP_DRAW) {
+        uint k = prog.w[2u * word + 1u];
+        uint64_t first = rec - uint64_t(4u * k);
+        Words d = Words(first);
+        bool over = d.w[0] >= MOST_VERTICES || uint64_t(d.w[0]) * uint64_t(d.w[1]) > uint64_t(MOST_DRAWN);
+        v = over ? 0u : d.w[k];
+        if (over && k == 0u) {
+            refuse(kind, first);
+        }
     } else {
         v = Words(rec).w[0] - prog.w[2u * word + 1u];
     }

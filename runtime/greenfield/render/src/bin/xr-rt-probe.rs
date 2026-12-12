@@ -67,8 +67,7 @@ fn main() {
 
     rt.round(&g, 1, 0);
     let start = rt.start(&g).expect("first start").expect("empty top level");
-    let mut noguard = |_: &[(u64, u64)]| {};
-    let rec = rt.plan_build(&g, &[bottom, unused, top], 0, 1, u64::MAX, &mut noguard);
+    let rec = rt.plan_build(&g, &[bottom, unused, top], 0, 1, u64::MAX);
     println!("planned: {} builds, table {:?}, postbuild {:?}, inputs {:?}; stats {:?}", rec.builds.len(), rec.table, rec.postbuild, rec.inputs.map(|i| (i.1, i.2)), rt.stats);
     let entry = rec.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("a top-level entry");
     let ctx = rt.ctx();
@@ -115,13 +114,13 @@ fn main() {
     rt.round(&g, 2, 1);
     let (narrowed, compactable) = (rt.stats.narrowed, rt.stats.compactions_asked);
     let compact_dest = 0x7_0030_0000u64;
-    let copy = rt.plan_copy(&g, compact_dest, blas_dest, 1, 2, &mut noguard);
+    let copy = rt.plan_copy(&g, compact_dest, blas_dest, 1, 2);
     let mut d2 = d.clone();
     d2[56..64].copy_from_slice(&compact_dest.to_le_bytes());
     // SAFETY: the instance buffer's first record is not read by work in flight (round 1 done).
     unsafe { inst.write(64, &d2) };
     let top2 = Build { dest: 0x7_0040_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 64, told: 4096, ..Default::default() };
-    let rec2 = rt.plan_build(&g, &[top2], 0, 2, u64::MAX, &mut noguard);
+    let rec2 = rt.plan_build(&g, &[top2], 0, 2, u64::MAX);
     let entry2 = rec2.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the second top level");
     // SAFETY: as round 1.
     unsafe {
@@ -164,10 +163,10 @@ fn main() {
     // address, traced through a third top level: the driver alone, outside the title.
     if std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
         let again = 0x7_0050_0000u64;
-        let copy3a = rt.plan_copy(&g, again, blas_dest, 1, 3, &mut noguard);
+        let copy3a = rt.plan_copy(&g, again, blas_dest, 1, 3);
         // A third compaction of the same source in the same command buffer, no barrier between
         // the two copies' reads (as ours in a setup and the title's in a list of one submission).
-        let copy3b = rt.plan_copy(&g, again + 0x10_0000, blas_dest, 1, 3, &mut noguard);
+        let copy3b = rt.plan_copy(&g, again + 0x10_0000, blas_dest, 1, 3);
         let mut copy3 = copy3a.clone();
         copy3.compactions.extend(copy3b.compactions.iter().copied());
         let mut d3 = d.clone();
@@ -175,7 +174,7 @@ fn main() {
         // SAFETY: the third record of the instance buffer, read by nothing in flight.
         unsafe { inst.write(128, &d3) };
         let top3 = Build { dest: 0x7_0060_0000, kind: 0, flags: 0, num_descs: 1, instances: inst.addr + 128, told: 4096, ..Default::default() };
-        let rec3 = rt.plan_build(&g, &[top3], 0, 3, u64::MAX, &mut noguard);
+        let rec3 = rt.plan_build(&g, &[top3], 0, 3, u64::MAX);
         let entry3 = rec3.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("an entry for the third top level");
         // SAFETY: as round 1.
         unsafe {

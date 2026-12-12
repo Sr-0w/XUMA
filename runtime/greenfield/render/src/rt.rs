@@ -23,7 +23,7 @@
 //! * Compaction on the card: bottom levels report their compacted size (query); the title's
 //!   compacting copy gets a compacted structure, and a bottom level unchanged for a while is
 //!   compacted in place of itself. The postbuild answers stay the console's sizes, the ones the
-//!   title places its copies with and our registrations cover.
+//!   title places its copies with.
 //! * Memory: structures in chunks with free lists; chunks left empty are given back under VRAM
 //!   pressure.
 //! * Counted, never approximated: every refusal is in the report's IGNORED line; an instance
@@ -55,6 +55,8 @@ const QUERIES: u32 = 4096;
 const MAX_ELEMENTS: u64 = 1 << 24;
 /// Rounds a bottom level stays unchanged before it is compacted in place of itself.
 const COMPACT_AFTER: u64 = 64;
+/// Bytes of a console structure's header, at its address.
+const HEADER: u64 = 64;
 
 /// `rt_inputs.comp` modes.
 mod mode {
@@ -448,7 +450,7 @@ pub struct Rt {
     due: Vec<Sid>,
     /// Derived registrations of console structures: id to console address, and back.
     derived: HashMap<umem::derived::DerivedId, u64>,
-    derived_of: HashMap<u64, (umem::derived::DerivedId, u64)>,
+    derived_of: HashMap<u64, umem::derived::DerivedId>,
     counters: Buffer,
     /// Console addresses whose structure was forgotten (memory changed or moved), and every
     /// address a structure was ever built at: what an unresolved instance's key was (bounded).
@@ -712,26 +714,22 @@ impl Rt {
         }
     }
 
-    /// The console structure at `dest` registered over `span` bytes at `position` (a change or a
-    /// move of its memory ends it); `guard` asks the page guards for its range.
-    fn register(&mut self, dest: u64, span: u64, position: u64, guard: &mut dyn FnMut(&[(u64, u64)])) {
-        if let Some((id, s)) = self.derived_of.get(&dest).copied() {
-            if s == span {
-                return;
-            }
-            umem::derived::unregister(id);
-            self.derived.remove(&id);
+    /// The console structure at `dest` registered at `position` by its header: a new page there (or
+    /// none) ends it. Not by all the bytes it may take: the size the title was told is an upper
+    /// bound, the title gives the memory it does not use to others, and a change of theirs ended
+    /// structures its top levels still named (xr66: 63 of 137 pages of one were never its own).
+    fn register(&mut self, dest: u64, position: u64) {
+        if self.derived_of.contains_key(&dest) {
+            return;
         }
-        let id = umem::derived::register_at(position, &[(umem::derived::Kind::RtStructure, (dest, span), false)])[0];
+        let id = umem::derived::register_at(position, &[(umem::derived::Kind::RtStructure, (dest, HEADER), false)])[0];
         self.derived.insert(id, dest);
-        self.derived_of.insert(dest, (id, span));
-        // No page guards: stores there do not change the structure (see `invalidated`).
-        let _ = guard;
+        self.derived_of.insert(dest, id);
     }
 
     /// A derived invalidation: the console structure it names is forgotten (true when it was one
     /// of ours); a top level's entry points at the empty top level before the next lists.
-    pub fn invalidated(&mut self, id: umem::derived::DerivedId, cause: umem::derived::Cause, guard: &mut dyn FnMut(&[(u64, u64)])) -> bool {
+    pub fn invalidated(&mut self, id: umem::derived::DerivedId, cause: umem::derived::Cause) -> bool {
         if !self.derived.contains_key(&id) {
             return false;
         }
@@ -747,7 +745,6 @@ impl Rt {
         let Some(dest) = self.derived.remove(&id) else { return false };
         umem::derived::unregister(id);
         self.derived_of.remove(&dest);
-        let _ = guard;
         if self.book.named(dest).is_some() {
             if self.forgotten_at.len() < 1 << 20 {
                 self.forgotten_at.insert(dest);
@@ -760,25 +757,11 @@ impl Rt {
         true
     }
 
-    /// The console structure's bytes: what the title was told, or for a structure it streamed in
-    /// packed (rehydrated, sized without our answer) its header's own size when smaller.
-    fn footprint(b: &Build) -> u64 {
-        if !b.rehydrate {
-            return b.told.max(1);
-        }
-        let mut hdr = [0u8; 8];
-        if crate::selfread::read(b.dest, &mut hdr) && u32::from_le_bytes(hdr[..4].try_into().unwrap()) == 0x8002_0006 {
-            let n = u64::from(u32::from_le_bytes(hdr[4..].try_into().unwrap()));
-            return ((n + 1) * 64).min(b.told).max(1);
-        }
-        b.told.max(1)
-    }
-
     /// Plans one `HwRtBuild` call: bottom levels, then top levels (which may name the bottom
     /// levels before them). The call's inputs table is reserved first for every build it may
     /// need; each build is then prepared whole and only then named and published; one that
     /// cannot be made is taken out and its address names nothing.
-    pub fn plan_build(&mut self, g: &Gpu, builds: &[Build], bias: u64, position: u64, sent: u64, guard: &mut dyn FnMut(&[(u64, u64)])) -> RtRecord {
+    pub fn plan_build(&mut self, g: &Gpu, builds: &[Build], bias: u64, position: u64, sent: u64) -> RtRecord {
         let mut call = Call { jobs: Vec::new(), rec: RtRecord::default() };
         for b in builds {
             answers(b, &mut call.rec.postbuild);
@@ -813,7 +796,7 @@ impl Rt {
                         self.built_at.insert(b.dest);
                     }
                     self.publish(b.dest, s, &mut call.rec);
-                    self.register(b.dest, Self::footprint(b), position, guard);
+                    self.register(b.dest, position);
                 }
                 Err((s, e)) => {
                     call.jobs.truncate(jobs_before);
@@ -999,7 +982,7 @@ impl Rt {
 
     /// The bottom levels' table now: the books' snapshot and its buffer (made when it changed).
     fn snapshot(&mut self, g: &Gpu) -> Result<(u32, u64, u32), String> {
-        let ids: HashMap<u64, umem::derived::DerivedId> = self.derived_of.iter().map(|(&d, &(id, _))| (d, id)).collect();
+        let ids: HashMap<u64, umem::derived::DerivedId> = self.derived_of.iter().map(|(&d, &id)| (d, id)).collect();
         let (k, fresh) = self.book.snapshot(self.value, |a, _| {
             let Some(&id) = ids.get(&a) else { return vec![] };
             umem::derived::other_addresses_at_position(&[id]).into_iter().flat_map(|(_, v)| v).collect()
@@ -1027,7 +1010,7 @@ impl Rt {
     /// content is immutable: a later build of either makes a new structure). A compacting copy
     /// gets a compacted structure when the source's compacted size is known, else the source's.
     #[allow(clippy::too_many_arguments)]
-    pub fn plan_copy(&mut self, g: &Gpu, dest: u64, src: u64, mode: u32, position: u64, guard: &mut dyn FnMut(&[(u64, u64)])) -> RtRecord {
+    pub fn plan_copy(&mut self, g: &Gpu, dest: u64, src: u64, mode: u32, position: u64) -> RtRecord {
         let mut rec = RtRecord::default();
         // D3D12 modes: 0 clone, 1 compact (2-4 are tools' modes).
         let Some(s) = self.book.named(src).filter(|_| mode <= 1) else {
@@ -1051,8 +1034,7 @@ impl Rt {
             }
         }
         self.publish(dest, named, &mut rec);
-        let span = self.derived_of.get(&src).map_or(1, |r| r.1);
-        self.register(dest, span, position, guard);
+        self.register(dest, position);
         rec
     }
 

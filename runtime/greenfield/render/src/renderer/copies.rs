@@ -41,14 +41,8 @@ impl Renderer {
     pub(super) fn reach(&mut self) {
         umem::derived::advance(self.position);
         for inv in umem::derived::take_invalidated() {
-            if let (Some(rt), Some(guard)) = (self.rt.as_mut(), self.on_guard.as_mut()) {
-                if rt.invalidated(inv.id, inv.cause, &mut **guard) {
-                    continue;
-                }
-            } else if let Some(rt) = self.rt.as_mut() {
-                if rt.invalidated(inv.id, inv.cause, &mut |_| {}) {
-                    continue;
-                }
+            if self.rt.as_mut().is_some_and(|rt| rt.invalidated(inv.id, inv.cause)) {
+                continue;
             }
             let Some(&id) = self.derived.get(&inv.id) else { continue };
             // A placed texture written while contested or unnamed ends (renderer/placed.rs).

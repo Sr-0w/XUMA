@@ -152,6 +152,9 @@ pub struct ListStats {
     pub indirect_refused: u64,
     /// ExecuteIndirect calls whose generated commands could not be prepared (memory, layout).
     pub indirect_failed: u64,
+    /// Commands of ExecuteIndirect calls run empty: their sizes are past what can run (a record
+    /// the title has not filled). Told by the GPU, a few rounds later.
+    pub indirect_run_empty: u64,
     /// ExecuteIndirect calls run through device-generated commands.
     pub generated: u64,
     /// Ray tracing: postbuild answers written, answers of an unknown kind, builds and copies not
@@ -195,6 +198,7 @@ impl ListStats {
         self.indirect += o.indirect;
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
+        self.indirect_run_empty += o.indirect_run_empty;
         self.generated += o.generated;
         self.rt_postbuild += o.rt_postbuild;
         self.rt_postbuild_unknown += o.rt_postbuild_unknown;

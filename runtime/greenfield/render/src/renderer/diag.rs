@@ -158,14 +158,36 @@ impl Renderer {
         let mut pipeline = 0u64;
         let mut draw = 0u32;
         let mut lines = Vec::new();
+        // The fixed state a draw runs with, as the title set it last.
+        let mut buffers: std::collections::BTreeMap<u32, String> = Default::default();
+        let mut state: std::collections::BTreeMap<&'static str, String> = Default::default();
         for c in &list.calls {
             let Ok(rec) = decode::decode_call(c.entry, list_id, list.args(c)) else { continue };
             match rec.call {
+                Call::VertexBuffers { start, views, .. } => {
+                    for (k, v) in views.iter().enumerate() {
+                        buffers.insert(start + k as u32, format!("{v:x?} {}", floats(v.address, 16)));
+                    }
+                }
+                Call::IndexBuffer(v) => {
+                    state.insert("index", format!("{v:x?}"));
+                }
+                Call::Viewports(v) => {
+                    state.insert("viewport", format!("{:?}", v.first()));
+                }
+                Call::Scissors(r) => {
+                    state.insert("scissor", format!("{:?}", r.first()));
+                }
+                Call::GraphicsConstants { values, offset, .. } => {
+                    let w: Vec<String> = values.chunks_exact(4).take(16).map(|b| format!("{:#x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
+                    state.insert("constants", format!("+{offset} [{}]", w.join(" ")));
+                }
                 Call::GraphicsTable { slot, handle } => {
                     tables.insert(slot, handle);
                 }
                 Call::SetPipeline(p) => pipeline = p,
-                Call::Draw { .. } | Call::DrawIndexed { .. } => {
+                ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. }) => {
+                    let what = format!("{d:?}");
                     draw += 1;
                     let mut parts = Vec::new();
                     for (&slot, &handle) in &tables {
@@ -187,7 +209,8 @@ impl Renderer {
                                         Some(g) => format!("entry {w0} STALE (host gen {g:#x}, record {w1:#x})"),
                                         None => format!("entry {w0} NOT MADE {}", self.entry_trace_name(w0)),
                                     },
-                                    1 => "constant".to_owned(),
+                                    // (Its address and bytes as the shaders decode them.)
+                                    1 => format!("constant {}", floats(u64::from(w0 & !3) | u64::from(w1 & 0xff) << 32, 16)),
                                     2 => self.placed_trace_name(w0, w1),
                                     _ => format!("record kind {}", w1 >> 30),
                                 }
@@ -197,7 +220,8 @@ impl Renderer {
                     }
                     if lines.len() < MAX_LINES {
                         let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
-                        lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {}", shaders.join(" "), parts.join(" ")));
+                        let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
+                        lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" ")));
                     }
                 }
                 _ => {}
@@ -208,6 +232,60 @@ impl Renderer {
             let room = MAX_LINES.saturating_sub(d.trace.len());
             d.trace.extend(lines.into_iter().take(room));
         }
+    }
+
+    /// What the images `ids` hold on the GPU now (a debug frame: the GPU is idle): of a square in
+    /// the middle of their first level, the bytes that are not zero and the first ones.
+    pub(super) fn image_contents(&self, ids: &[u64]) -> Vec<String> {
+        const SIDE: u32 = 64;
+        // 16 bytes a texel at most (no block format has more).
+        const EACH: u64 = (SIDE * SIDE * 16) as u64;
+        let images: Vec<(u64, &crate::images::Image)> = ids.iter().filter_map(|&id| self.images.get(id).map(|i| (id, i))).filter(|(_, i)| i.samples == vk::SampleCountFlags::TYPE_1 && !i.depth).collect();
+        if images.is_empty() {
+            return Vec::new();
+        }
+        let buf = match self.g.buffer(umem::budget::Account::Other("xuma probe"), EACH * images.len() as u64, vk::BufferUsageFlags::TRANSFER_DST, crate::gpu::Place::Host) {
+            Ok(b) => b,
+            Err(e) => return vec![format!("image contents: no readback buffer ({e})")],
+        };
+        // SAFETY: a command buffer of the renderer's pool recorded on its thread, submitted to its
+        // queue and waited for; the images are in GENERAL, their layout between submissions, and
+        // the regions lie inside them and the buffer.
+        let done = unsafe {
+            std::ptr::write_bytes(buf.ptr, 0, (EACH * images.len() as u64) as usize);
+            (|| -> Result<(), vk::Result> {
+                let d = &self.g.dev;
+                let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1))?[0];
+                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                let all = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ);
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[all]));
+                for (k, (_, i)) in images.iter().enumerate() {
+                    // Block formats copy whole blocks: the corner on a multiple of 4.
+                    let at = |e: u32| (e.saturating_sub(SIDE) / 2) & !3;
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(EACH * k as u64)
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                        .image_offset(vk::Offset3D { x: at(i.extent.width) as i32, y: at(i.extent.height) as i32, z: 0 })
+                        .image_extent(vk::Extent3D { width: SIDE.min(i.extent.width), height: SIDE.min(i.extent.height), depth: 1 });
+                    d.cmd_copy_image_to_buffer(cb, i.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
+                }
+                d.end_command_buffer(cb)?;
+                let r = d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).and_then(|()| d.queue_wait_idle(self.queue));
+                if r.is_ok() {
+                    d.free_command_buffers(self.pool, &[cb]);
+                }
+                r
+            })()
+        };
+        let mut out = Vec::new();
+        for (k, (id, i)) in images.iter().enumerate() {
+            // SAFETY: the mapped readback buffer, written by the copies waited for above.
+            let b = unsafe { std::slice::from_raw_parts(buf.ptr.add(EACH as usize * k), EACH as usize) };
+            let used = b.iter().filter(|&&x| x != 0).count();
+            out.push(format!("holds {id:#x} {:?} {}x{}: {used} bytes not zero in its middle {SIDE}x{SIDE}, first {:02x?}{}", i.format, i.extent.width, i.extent.height, &b[..16], if let Err(e) = done { format!(" (copy failed: {e})") } else { String::new() }));
+        }
+        self.g.destroy(buf);
+        out
     }
 
     /// What table entry `i` names, for the trace.
@@ -328,4 +406,14 @@ impl Renderer {
         ) + &self.review_line()
     }
 
+}
+
+/// `n` floats of title memory at `address`, for the trace.
+fn floats(address: u64, n: usize) -> String {
+    let mut b = vec![0u8; 4 * n];
+    if !crate::selfread::read(address, &mut b) {
+        return format!("{address:#x} unreadable");
+    }
+    let v: Vec<String> = b.chunks_exact(4).map(|c| format!("{:.5}", f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+    format!("{address:#x} ({})", v.join(" "))
 }

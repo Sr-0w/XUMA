@@ -898,7 +898,6 @@ impl Renderer {
         let Some(rt) = self.rt.as_mut() else { return };
         let bias = self.g.mem.device_bias();
         let mut ordinal = 0u32;
-        let mut noguard = |_: &[(u64, u64)]| {};
         for (k, c) in list.calls.iter().enumerate() {
             if c.entry != Entry::HwRtBuild as u16 && c.entry != Entry::HwRtCopy as u16 {
                 continue;
@@ -908,21 +907,17 @@ impl Renderer {
                 ordinal += 1;
                 continue;
             }
-            let guard: &mut dyn FnMut(&[(u64, u64)]) = match self.on_guard.as_mut() {
-                Some(g) => &mut **g,
-                None => &mut noguard,
-            };
             let rec = match decode::decode_call(c.entry, list_id, list.args(c)) {
                 Ok(r) => match r.call {
                     Call::HwRtBuild(bytes) => match frame::hwrt::parse_builds(bytes) {
-                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, sent, guard),
+                        Ok(builds) => rt.plan_build(&self.g, &builds, bias, self.position, sent),
                         Err(e) => {
                             rt.stats.builds_failed += 1;
                             rt.first_error.get_or_insert(format!("build record: {e}"));
                             crate::rt::RtRecord::default()
                         }
                     },
-                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&self.g, dest, src, mode, self.position, guard),
+                    Call::HwRtCopy { dest, src, mode } => rt.plan_copy(&self.g, dest, src, mode, self.position),
                     _ => crate::rt::RtRecord::default(),
                 },
                 Err(_) => crate::rt::RtRecord::default(),
@@ -1388,6 +1383,7 @@ impl Renderer {
             ("pages_changed_under_sent_work", umem::inflight::stats().changed),
             ("indirect_refused", l.indirect_refused),
             ("indirect_failed", l.indirect_failed),
+            ("indirect_run_empty", l.indirect_run_empty),
             ("rt_builds_pending", l.rt_builds_pending),
             ("rt_copies_pending", l.rt_copies_pending),
             ("rt_builds_failed", self.rt.as_ref().map_or(0, |r| r.stats.builds_failed)),

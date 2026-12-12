@@ -183,6 +183,10 @@ impl Job for ListJob {
                 Err(_) => undecoded += 1,
             }
         }
+        if let Some((n, first)) = w.builder.dgc.as_mut().map(crate::indirect::Dgc::refused_since).filter(|r| r.0 > 0) {
+            w.builder.stats.indirect_run_empty += u64::from(n);
+            w.builder.indirect_error.get_or_insert_with(|| format!("a command run empty, its sizes past what can run: rewrite op {}, words {:x?}", first[0], &first[1..]));
+        }
         let stats = w.builder.stats;
         let stamps = std::mem::take(&mut w.builder.stamps);
         let indirect_error = w.builder.indirect_error.take();

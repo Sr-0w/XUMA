@@ -163,6 +163,9 @@ const OP_ADDR_LO: u32 = 2;
 const OP_ADDR_HI: u32 = 3;
 const OP_MUL: u32 = 4;
 const OP_SUB: u32 = 5;
+const OP_MESH: u32 = 6;
+const OP_GROUPS: u32 = 7;
+const OP_DRAW: u32 = 8;
 
 #[inline]
 fn op(kind: u32, src: u32) -> u32 {
@@ -266,12 +269,17 @@ pub fn program(sig: &Signature, push: &PushProgram, base: &[u32; PUSH_WORDS], th
         p.index = true;
         p.words.extend([[op(OP_ADDR_LO, at), 0], [op(OP_ADDR_HI, at), 0], [op(OP_RAW, at + 8), 0], [op(OP_RAW, at + 12), 0]]);
     }
-    let run_words = match kind {
-        ty::DRAW => 4,
-        ty::DRAW_INDEXED => 5,
-        _ => 3,
-    };
-    p.words.extend((0..run_words).map(|k| [op(OP_RAW, run_at + 4 * k), 0]));
+    // The sizes are held to what can run (`indirect.comp`).
+    let size = |o: u32, k: u32| [op(o, run_at + 4 * k), k];
+    let raw = |k: u32| [op(OP_RAW, run_at + 4 * k), 0];
+    match kind {
+        ty::DRAW => p.words.extend([size(OP_DRAW, 0), size(OP_DRAW, 1), raw(2), raw(3)]),
+        ty::DRAW_INDEXED => p.words.extend([size(OP_DRAW, 0), size(OP_DRAW, 1), raw(2), raw(3), raw(4)]),
+        // The console's mesh dispatches have one dimension: the title fills x only and leaves 0 or
+        // anything in y and z ([1593, 0, 0] is a filled record).
+        ty::DISPATCH_MESH => p.words.extend([size(OP_MESH, 0), [op(OP_BASE, 0), 1], [op(OP_BASE, 0), 1]]),
+        _ => p.words.extend([size(OP_GROUPS, 0), size(OP_GROUPS, 1), size(OP_GROUPS, 2)]),
+    }
     if 4 * p.words.len() > 2048 {
         return Err(format!("rewritten command of {} bytes", 4 * p.words.len()));
     }
@@ -295,11 +303,14 @@ struct LayoutKey {
     stride: u32,
 }
 
+/// Bytes of the rewrite pass's push block.
+pub const PASS_BYTES: usize = 80;
+
 /// What a worker records for an ExecuteIndirect run through device-generated commands.
 #[derive(Clone, Copy)]
 pub struct Generated {
     /// The rewrite pass's push block (`shaders/indirect.comp`) and its grid.
-    pub pass: [u8; 72],
+    pub pass: [u8; PASS_BYTES],
     pub groups: [u32; 2],
     pub layout: dgc::IndirectCommandsLayoutEXT,
     pub pipeline: vk::Pipeline,
@@ -369,6 +380,10 @@ pub struct Dgc {
     sizes: HashMap<(dgc::IndirectCommandsLayoutEXT, vk::Pipeline, u32), (u64, u64, u32)>,
     upload: Ring,
     device: Ring,
+    /// Records the rewrite ran empty (`indirect.comp`): their number, then the first one.
+    report: crate::gpu::Buffer,
+    /// Of those, the ones already counted ([`Dgc::refused_since`]).
+    counted: u32,
     value: u64,
     done: u64,
 }
@@ -385,7 +400,7 @@ impl Dgc {
         let e = |x: vk::Result| format!("indirect rewrite pass: {x}");
         // SAFETY: object creation on a live device.
         let (pass_layout, pass_pipeline) = unsafe {
-            let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 72 }];
+            let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: PASS_BYTES as u32 }];
             let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).map_err(e)?;
             let code: Vec<u32> = INDIRECT_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(e)?;
@@ -403,9 +418,29 @@ impl Dgc {
             sizes: HashMap::new(),
             upload: Ring::new("xuma indirect programs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 1 << 20),
             device: Ring::new("xuma indirect commands", vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, dgc::BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT, Place::Device, 16 << 20),
+            report: {
+                let b = g.buffer(umem::budget::Account::Other("xuma indirect report"), 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, Place::Upload)?;
+                // SAFETY: a mapped buffer of 64 bytes nothing uses yet.
+                unsafe { std::ptr::write_bytes(b.ptr, 0, 64) };
+                b
+            },
+            counted: 0,
             value: 0,
             done: 0,
         })
+    }
+
+    /// The commands run empty since the start, their sizes past what can run, and the first one.
+    pub fn refused(&self) -> (u32, [u32; 4]) {
+        // SAFETY: host-coherent words the shader writes; read as they are now.
+        let w = unsafe { std::slice::from_raw_parts(self.report.ptr.cast::<u32>(), 5) };
+        (w[0], [w[1], w[2], w[3], w[4]])
+    }
+
+    /// The commands run empty since the last call, and the first one ever.
+    pub fn refused_since(&mut self) -> (u32, [u32; 4]) {
+        let (n, first) = self.refused();
+        (n.wrapping_sub(std::mem::replace(&mut self.counted, n)), first)
     }
 
     /// The round's timeline value and the GPU's progress.
@@ -523,13 +558,14 @@ impl Dgc {
         let total = u64::from(max) * u64::from(p.out_words());
         let row = 64 * 65535u64;
         let groups = [total.div_ceil(64).clamp(1, 65535) as u32, total.div_ceil(row).max(1) as u32];
-        let mut pass = [0u8; 72];
+        let mut pass = [0u8; PASS_BYTES];
         for (k, v) in [program, args, count, stream, out_count, bias, zero].iter().enumerate() {
             pass[8 * k..8 * k + 8].copy_from_slice(&v.to_le_bytes());
         }
         for (k, v) in [max, stride, p.out_words(), row as u32].iter().enumerate() {
             pass[56 + 4 * k..60 + 4 * k].copy_from_slice(&v.to_le_bytes());
         }
+        pass[72..80].copy_from_slice(&self.report.addr.to_le_bytes());
         Ok(Generated { pass, groups, layout, pipeline, stages, stream, stream_size, preprocess, preprocess_size: pre_size, max, count: out_count })
     }
 }
@@ -580,7 +616,8 @@ mod tests {
         assert_eq!(p.out_words(), 6 + 4 + 4 + 5);
         assert_eq!(p.words[6], [op(OP_ADDR_LO, 32), 0]);
         assert_eq!(p.words[10], [op(OP_ADDR_LO, 16), 0]);
-        assert_eq!(p.words[14], [op(OP_RAW, 48), 0]);
+        assert_eq!(p.words[14], [op(OP_DRAW, 48), 0]);
+        assert_eq!(p.words[16], [op(OP_RAW, 56), 0]);
         assert_eq!(p.token_offsets(), (24, 40, 56));
     }
 
@@ -594,7 +631,15 @@ mod tests {
         let p = program(&s, &push, &[0; PUSH_WORDS], 1, 0).unwrap();
         assert_eq!(p.push_len, 0);
         assert_eq!(p.out_words(), 3);
-        assert_eq!(p.words[0], [op(OP_RAW, 4), 0]);
+        assert_eq!(p.words, [[op(OP_GROUPS, 4), 0], [op(OP_GROUPS, 8), 1], [op(OP_GROUPS, 12), 2]]);
+    }
+
+    /// The console's record has x only: the title leaves y and z 0 or garbage.
+    #[test]
+    fn a_mesh_dispatch_takes_its_groups_in_x_only() {
+        let s = Signature::parse(12, &desc(ty::DISPATCH_MESH, 0, 0, 0), 1);
+        let p = program(&s, &PushProgram::default(), &[0; PUSH_WORDS], 1, 0).unwrap();
+        assert_eq!(p.words, [[op(OP_MESH, 0), 0], [op(OP_BASE, 0), 1], [op(OP_BASE, 0), 1]]);
     }
 
     #[test]

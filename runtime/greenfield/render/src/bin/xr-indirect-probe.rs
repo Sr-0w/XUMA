@@ -5,8 +5,9 @@
 //! command: its index), then a dispatch (per command: index + 1 groups). Six commands, a count
 //! buffer that says five. The dispatch writes, at its constant's index in its view's buffer, the
 //! constant, its threads in x (the push block's host word, groups times the group size) and the
-//! groups it ran with. Exit code 0 when every command ran with its own state and the sixth did not
-//! run.
+//! groups it ran with. The fourth is a record the title has not filled (its groups all ones): it
+//! must run empty and be reported. Exit code 0 when every other command ran with its own state and
+//! the sixth did not run.
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use xuma_render::push::{PUSH_WORDS, PushProgram, StageInterface};
 
 const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_indirect.spv"));
 const GROUP: u32 = 8;
+const UNFILLED: u32 = 3;
 
 fn desc(t: u32, a: u32, b: u32, c: u32) -> [u8; 16] {
     let mut d = [0u8; 16];
@@ -55,7 +57,7 @@ fn main() {
         let mut rec = [0u8; 32];
         rec[..8].copy_from_slice(&outs[i as usize % 2].addr.to_le_bytes());
         rec[8..12].copy_from_slice(&i.to_le_bytes());
-        for (k, v) in [i + 1, 1, 1].iter().enumerate() {
+        for (k, v) in (if i == UNFILLED { [u32::MAX; 3] } else { [i + 1, 1, 1] }).iter().enumerate() {
             rec[12 + 4 * k..16 + 4 * k].copy_from_slice(&v.to_le_bytes());
         }
         // SAFETY: as above.
@@ -112,7 +114,7 @@ fn main() {
     let mut ok = true;
     for i in 0..max {
         let got = read(&outs[i as usize % 2], i);
-        let want = if i < 5 { [i, (i + 1) * GROUP, i + 1] } else { [0, 0, 0] };
+        let want = if i < 5 && i != UNFILLED { [i, (i + 1) * GROUP, i + 1] } else { [0, 0, 0] };
         let pass = got == want;
         ok &= pass;
         println!("command {i}: view {} got {got:?} want {want:?} {}", i % 2, if pass { "ok" } else { "WRONG" });
@@ -124,6 +126,11 @@ fn main() {
             ok = false;
             println!("command {i} wrote the other view too: {other:?} WRONG");
         }
+    }
+    let refused = dgc.refused();
+    if refused.0 != 1 || refused.1[1..] != [u32::MAX; 3] {
+        ok = false;
+        println!("the unfilled record's report: {refused:x?} WRONG");
     }
     println!("{}", if ok { "xr-indirect-probe: every command ran with its own state" } else { "xr-indirect-probe: FAILED" });
     std::process::exit(if ok { 0 } else { 1 });

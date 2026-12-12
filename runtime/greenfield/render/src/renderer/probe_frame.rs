@@ -33,6 +33,8 @@ impl ProbeFrame {
 
 /// The input lines kept for one frame (a world frame has thousands of draws).
 const INPUT_LINES: usize = 4000;
+/// Images whose contents are read back at most.
+const IMAGES: usize = 256;
 
 impl Renderer {
     /// A `probe ...` line of the control channel: the frame after the next Present is probed.
@@ -94,8 +96,17 @@ impl Renderer {
                     text.push('\n');
                 }
             }
-            for l in self.pixprobe.inputs.drain(..) {
-                text.push_str(&l);
+            // What the images the draws name hold (each once, by its id in the input lines).
+            let inputs = std::mem::take(&mut self.pixprobe.inputs);
+            let mut named: Vec<u64> = Vec::new();
+            for id in inputs.iter().flat_map(|l| l.split([' ', '[', ','])).filter_map(|w| w.strip_prefix("0x")).filter_map(|h| u64::from_str_radix(h, 16).ok()) {
+                if named.len() < IMAGES && !named.contains(&id) && self.images.get(id).is_some() {
+                    named.push(id);
+                }
+            }
+            let contents = if waited { self.image_contents(&named) } else { Vec::new() };
+            for l in inputs.iter().chain(&contents) {
+                text.push_str(l);
                 text.push('\n');
             }
             text.push_str(&format!("end: {} squares\n", sites.len()));
