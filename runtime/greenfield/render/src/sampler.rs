@@ -47,7 +47,12 @@ impl SamplerDesc {
             2 => 3,
             _ => u32::from(compares),
         };
-        let filter = if aniso { 0x54 | u32::from(mip == 2) } else { linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2) };
+        // The XY filters are point (0), bilinear (1), anisotropic with point taps (2) and
+        // anisotropic with bilinear taps (3): min and mag are linear for 1 and 3 only, the
+        // anisotropic bit for 2 and 3, the mip filter its own (none 0, point 1, linear 2). The
+        // title makes clamp samplers with anisotropic point taps, point mips and a ratio of 1:
+        // point sampling (xr76 probes: words [0, 2, 2, 1, 1, ...], ratio 1).
+        let filter = u32::from(aniso) << 6 | linear(min) << 4 | linear(mag) << 2 | u32::from(mip == 2);
         let lod = |x: u32, or: f32| {
             let v = f32::from_bits(x);
             if v.is_nan() { or } else { v.clamp(-f32::MAX, f32::MAX) }
@@ -382,5 +387,27 @@ mod tests {
         assert_eq!(heap_slots(16), 16);
         assert_eq!(heap_slots(2048), 2048);
         assert_eq!(heap_slots(4096), 2048);
+    }
+
+    /// The title's own console samplers (xr76 probe words): anisotropic point taps with point
+    /// mips and a ratio of 1 sample as point; anisotropic bilinear taps with linear mips are the
+    /// API's anisotropic filter at their ratio.
+    #[test]
+    fn the_titles_console_samplers() {
+        let w = |mag: u32, min: u32, mip: u32, z: u32, addr: u32, ratio: u32| {
+            let mut w = [0u32; 27];
+            (w[1], w[2], w[3], w[4]) = (mag, min, mip, z);
+            (w[6], w[7], w[8]) = (addr, addr, addr);
+            (w[10], w[13], w[16]) = (12.0f32.to_bits(), ratio, 1);
+            w
+        };
+        let s = state(&SamplerDesc::from_console(&w(2, 2, 1, 1, 3, 1)), &LIM);
+        assert_eq!((s.mag, s.min, s.mip, s.aniso, s.compare), (vk::Filter::NEAREST, vk::Filter::NEAREST, vk::SamplerMipmapMode::NEAREST, None, None));
+        assert_eq!(s.address, [vk::SamplerAddressMode::CLAMP_TO_EDGE; 3]);
+        let s = state(&SamplerDesc::from_console(&w(3, 3, 2, 2, 1, 8)), &LIM);
+        assert_eq!((s.mag, s.min, s.mip, s.aniso), (vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR, Some(8.0)));
+        assert_eq!(SamplerDesc::from_console(&w(3, 3, 2, 2, 1, 8)).filter, 0x55, "the API's anisotropic filter");
+        let s = state(&SamplerDesc::from_console(&w(1, 1, 2, 2, 4, 1)), &LIM);
+        assert_eq!((s.mag, s.min, s.mip, s.aniso), (vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR, None));
     }
 }

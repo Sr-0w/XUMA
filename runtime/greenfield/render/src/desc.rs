@@ -16,6 +16,8 @@ pub const DIM_BUFFER: u32 = 1;
 pub const DIM_STRUCTURE: u32 = 11;
 /// `D3D12_BUFFER_SRV_FLAG_RAW` / `D3D12_BUFFER_UAV_FLAG_RAW`.
 const FLAG_RAW: u32 = 1;
+/// The console's `*_FLAG_STRIDED_TYPED`.
+const FLAG_STRIDED_TYPED: u32 = 2;
 const SRV_UNION: usize = 4;
 const UAV_UNION: usize = 2;
 
@@ -26,12 +28,15 @@ pub struct BufferRange {
     pub count: u64,
     pub stride: u32,
     pub raw: bool,
+    /// The console's strided-typed flag (0x2): the count field then holds a byte offset and a
+    /// stride goes with a typed format. Not translated: the writer reports it (rule 32).
+    pub strided_typed: bool,
 }
 
 /// The buffer part of a view description (`srv`: an SRV's layout, else a UAV's).
 pub fn buffer(srv: bool, d: &[u32; 10]) -> BufferRange {
     let (o, flags) = if srv { (SRV_UNION, SRV_UNION + 4) } else { (UAV_UNION, UAV_UNION + 6) };
-    BufferRange { first: u64::from(d[o]) | u64::from(d[o + 1]) << 32, count: u64::from(d[o + 2]), stride: d[o + 3], raw: d[flags] & FLAG_RAW != 0 }
+    BufferRange { first: u64::from(d[o]) | u64::from(d[o + 1]) << 32, count: u64::from(d[o + 2]), stride: d[o + 3], raw: d[flags] & FLAG_RAW != 0, strided_typed: d[flags] & FLAG_STRIDED_TYPED != 0 }
 }
 
 /// A ray-tracing structure view's location (its structure's address).
@@ -234,15 +239,15 @@ mod tests {
     fn srv_and_uav_buffer_unions_sit_where_the_api_puts_them() {
         // SRV: format, dimension, mapping, padding, then first (u64), count, stride, flags.
         let srv = [0, DIM_BUFFER, 0x1688, 0, 10, 0, 100, 16, 0, 0];
-        assert_eq!(buffer(true, &srv), BufferRange { first: 10, count: 100, stride: 16, raw: false });
+        assert_eq!(buffer(true, &srv), BufferRange { first: 10, count: 100, stride: 16, raw: false, strided_typed: false });
         // UAV: format, dimension, then first (u64), count, stride, counter offset (u64), flags.
         let uav = [39, DIM_BUFFER, 4, 0, 64, 0, 0, 0, FLAG_RAW, 0];
-        assert_eq!(buffer(false, &uav), BufferRange { first: 4, count: 64, stride: 0, raw: true });
+        assert_eq!(buffer(false, &uav), BufferRange { first: 4, count: 64, stride: 0, raw: true, strided_typed: false });
     }
 
     #[test]
     fn access_and_stride_words() {
-        let r = BufferRange { first: 0, count: 1, stride: 0, raw: false };
+        let r = BufferRange { first: 0, count: 1, stride: 0, raw: false, strided_typed: false };
         assert_eq!(Access::of(DXGI_R32_TYPELESS, &r), Some(Access::Raw));
         assert_eq!(Access::of(0, &BufferRange { stride: 48, ..r }).map(|a| a.stride_word(0)), Some(48));
         let t = Access::of(42, &r).unwrap();
@@ -295,5 +300,14 @@ mod tests {
         assert_eq!(stencil_mapping(g_in_r) & 7, 0);
         // Constants stay constants.
         assert_eq!(stencil_mapping(default & !(7 << 9) | 5 << 9) >> 9 & 7, 5);
+    }
+
+    #[test]
+    fn the_strided_typed_flag_is_seen() {
+        let srv = [42, DIM_BUFFER, 0x1688, 0, 0, 0, 64, 16, FLAG_STRIDED_TYPED, 0];
+        assert!(buffer(true, &srv).strided_typed);
+        let uav = [42, DIM_BUFFER, 0, 0, 64, 16, 0, 0, FLAG_STRIDED_TYPED | FLAG_RAW, 0];
+        let r = buffer(false, &uav);
+        assert!(r.strided_typed && r.raw);
     }
 }
