@@ -168,6 +168,8 @@ pub struct Images {
     blocks: Blocks,
     retiring: RetireQueue<Gone>,
     pub stats: ImageStats,
+    /// Whether the device has the alpha-only format (VK_KHR_maintenance5), asked once.
+    alpha8: Option<bool>,
 }
 
 /// The depth format of a depth-stencil resource's DXGI format (typeless families included). 24-bit
@@ -219,6 +221,10 @@ impl Images {
                 (vk::Format::from_raw(map.vk as i32), map.depth)
             }
         };
+        // The alpha-only format is its own format where the device has it (as a target it writes
+        // alpha); elsewhere it is a red image read through a mapping (`format_mapping`).
+        let alpha8 = *self.alpha8.get_or_insert_with(|| g.mem.has_maintenance5());
+        let format = if info.format == DXGI_A8_UNORM && alpha8 { vk::Format::A8_UNORM_KHR } else { format };
         let stencil = has_stencil(format);
         let flags = info.desc.flags;
         let (ty, extent, layers) = match info.dimensions {
@@ -395,6 +401,32 @@ fn aspect_all(img: &Image) -> vk::ImageAspectFlags {
     }
 }
 
+/// `DXGI_FORMAT_A8_UNORM`.
+const DXGI_A8_UNORM: u32 = 65;
+
+/// The title's component mapping `mapping` of a view of DXGI format `dxgi`, with what the format
+/// itself says of the channels it does not store, where the host's format does not say it:
+/// * alpha-only (65) read from a red image (`alpha_native` false): red, green and blue are zero
+///   and alpha is the stored channel;
+/// * the formats without alpha (88, 92, 93: B8G8R8X8): alpha is one.
+/// Each component of the title's mapping picks a source channel (0-3), zero (4) or one (5); the
+/// source channels are replaced by what the format gives for them.
+pub fn format_mapping(dxgi: u32, mapping: u32, alpha_native: bool) -> u32 {
+    // What each source channel (R, G, B, A) reads: a component code.
+    let source: [u32; 4] = match dxgi {
+        DXGI_A8_UNORM if !alpha_native => [4, 4, 4, 0],
+        88 | 92 | 93 => [0, 1, 2, 5],
+        _ => return mapping,
+    };
+    let mut out = mapping & !0xfff;
+    for i in 0..4 {
+        let c = mapping >> (3 * i) & 7;
+        let c = if c < 4 { source[c as usize] } else { c };
+        out |= c << (3 * i);
+    }
+    out
+}
+
 /// The component swizzle of a `Shader4ComponentMapping`: three bits per component, 0-3 the
 /// source R, G, B, A, 4 zero, 5 one.
 pub fn components(mapping: u32) -> vk::ComponentMapping {
@@ -430,7 +462,8 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
         _ => T::TYPE_2D_ARRAY,
     };
     let Some(d) = d else {
-        return Some(ViewKey { storage: !srv, format: img.format, ty: whole_type, aspect: plane_aspect(img, 0), base_mip: 0, mips: if srv { img.mips } else { 1 }, base_layer: 0, layers: img.layers, mapping: IDENTITY_MAPPING });
+        let mapping = if srv { format_mapping(img.info.format, IDENTITY_MAPPING, img.format == vk::Format::A8_UNORM_KHR) } else { IDENTITY_MAPPING };
+        return Some(ViewKey { storage: !srv, format: img.format, ty: whole_type, aspect: plane_aspect(img, 0), base_mip: 0, mips: if srv { img.mips } else { 1 }, base_layer: 0, layers: img.layers, mapping });
     };
     let dim = d[1];
     // The view names the title's levels; the image's level 0 is the title's level `img.base`. A
@@ -491,6 +524,10 @@ fn view_key(img: &Image, srv: bool, d: Option<&[u32; 10]>, stats: &mut ImageStat
     let layers = if ty == T::TYPE_1D || ty == T::TYPE_2D || ty == T::TYPE_3D { 1 } else { layers };
     let aspect = plane_aspect(img, plane);
     let format = view_format(img, d[0], aspect)?;
+    // What the view's format reads beyond its stored channels (alpha-only, no alpha).
+    let dxgi = if d[0] != 0 { d[0] } else { img.info.format };
+    // (A sampled view only: a storage view's texels are read and written as stored.)
+    let mapping = if srv { format_mapping(dxgi, mapping, format == vk::Format::A8_UNORM_KHR) } else { mapping };
     Some(ViewKey { storage: !srv, format, ty, aspect, base_mip, mips, base_layer, layers, mapping })
 }
 
@@ -515,6 +552,11 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
     }
     if dxgi == 0 {
         return Some(img.format);
+    }
+    // An alpha-only view: of an alpha-only image its own format; of an image of the 8-bit red
+    // family (the API's typeless parent of alpha-only) a red view, read through `format_mapping`.
+    if dxgi == DXGI_A8_UNORM {
+        return Some(if img.format == vk::Format::A8_UNORM_KHR { img.format } else { vk::Format::R8_UNORM });
     }
     let m = frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0 && !m.depth)?;
     Some(vk::Format::from_raw(m.vk as i32))
@@ -570,6 +612,48 @@ mod tests {
         let whole = image_from(0);
         let k = view_key(&whole, true, Some(&srv(3, u32::MAX)), &mut st).unwrap();
         assert_eq!((k.base_mip, k.mips), (3, 10));
+    }
+
+    /// Alpha-only read from a red image gives (0, 0, 0, stored); a format without alpha reads
+    /// alpha as one; the title's own mapping is applied over that.
+    #[test]
+    fn formats_that_do_not_store_every_channel() {
+        use vk::ComponentSwizzle as S;
+        let sw = |m: u32| {
+            let c = components(m);
+            [c.r, c.g, c.b, c.a]
+        };
+        assert_eq!(sw(format_mapping(DXGI_A8_UNORM, IDENTITY_MAPPING, false)), [S::ZERO, S::ZERO, S::ZERO, S::R]);
+        // The device's own alpha-only format already reads that way.
+        assert_eq!(format_mapping(DXGI_A8_UNORM, IDENTITY_MAPPING, true), IDENTITY_MAPPING);
+        assert_eq!(sw(format_mapping(88, IDENTITY_MAPPING, false)), [S::R, S::G, S::B, S::ONE]);
+        // The title's mapping (alpha, alpha, alpha, one) over alpha-only from red.
+        let title = 3 | 3 << 3 | 3 << 6 | 5 << 9 | 1 << 12;
+        let m = format_mapping(DXGI_A8_UNORM, title, false);
+        assert_eq!(sw(m), [S::R, S::R, S::R, S::ONE]);
+        assert_eq!(m >> 12, 1, "the mapping's upper bits are kept");
+        // Other formats: the title's mapping as it is.
+        assert_eq!(format_mapping(28, title, false), title);
+    }
+
+    /// An alpha-only view of an image of the red family is a red view with the mapping; of an
+    /// alpha-only image, its own format.
+    #[test]
+    fn alpha_only_views() {
+        let mut st = ImageStats::default();
+        let mut img = image_from(0);
+        img.format = vk::Format::R8_UNORM;
+        img.info.format = 60;
+        let k = view_key(&img, true, Some(&[DXGI_A8_UNORM, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), &mut st).unwrap();
+        assert_eq!(k.format, vk::Format::R8_UNORM);
+        let c = components(k.mapping);
+        assert_eq!((c.r, c.a), (vk::ComponentSwizzle::ZERO, vk::ComponentSwizzle::R));
+        img.format = vk::Format::A8_UNORM_KHR;
+        img.info.format = DXGI_A8_UNORM;
+        let k = view_key(&img, true, Some(&[DXGI_A8_UNORM, 4, IDENTITY_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0]), &mut st).unwrap();
+        assert_eq!((k.format, k.mapping), (vk::Format::A8_UNORM_KHR, IDENTITY_MAPPING));
+        let k = view_key(&img, true, None, &mut st).unwrap();
+        assert_eq!((k.format, k.mapping), (vk::Format::A8_UNORM_KHR, IDENTITY_MAPPING));
     }
 
     #[test]
