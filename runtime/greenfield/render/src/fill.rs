@@ -245,9 +245,24 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Bytes of the detile pass's push constants: title source, staging destination, runs, the
-/// runs' index by tiled offset (0: none), the first index and the count.
-const PUSH: usize = 40;
+/// Bytes of the detile pass's push constants: source, destination, runs, the runs' index by tiled
+/// offset (0: none), the first index and the count (`shaders/detile.comp`; every user of the
+/// pass builds them with [`detile_push`]: the write-back's own 28-byte block lost the device when
+/// the index came in, 43313ea).
+pub const PUSH: usize = 40;
+
+/// The detile pass's push constants: runs `first..first + count` of the table at `runs` (through
+/// `index` when it is not 0), from `src` into `dst`.
+pub fn detile_push(src: u64, dst: u64, runs: u64, index: u64, first: u32, count: u32) -> [u8; PUSH] {
+    let mut push = [0u8; PUSH];
+    push[0..8].copy_from_slice(&src.to_le_bytes());
+    push[8..16].copy_from_slice(&dst.to_le_bytes());
+    push[16..24].copy_from_slice(&runs.to_le_bytes());
+    push[24..32].copy_from_slice(&index.to_le_bytes());
+    push[32..36].copy_from_slice(&first.to_le_bytes());
+    push[36..40].copy_from_slice(&count.to_le_bytes());
+    push
+}
 
 /// A shape's runs: on the card (`addr`, `n` packed pairs) and on the host (`host`, the same
 /// mapped bytes), and its part index once a part refill named it.
@@ -294,14 +309,7 @@ impl Batch {
     /// One detile dispatch: runs `first..first + count` of the table at `runs` (through `index`
     /// when it is not 0), from title memory at `src` into the staging at `dst`.
     fn dispatch(&mut self, src: u64, dst: u64, runs: u64, index: u64, first: u32, count: u32) {
-        let mut push = [0u8; PUSH];
-        push[0..8].copy_from_slice(&src.to_le_bytes());
-        push[8..16].copy_from_slice(&dst.to_le_bytes());
-        push[16..24].copy_from_slice(&runs.to_le_bytes());
-        push[24..32].copy_from_slice(&index.to_le_bytes());
-        push[32..36].copy_from_slice(&first.to_le_bytes());
-        push[36..40].copy_from_slice(&count.to_le_bytes());
-        self.dispatches.push((push, count.div_ceil(64)));
+        self.dispatches.push((detile_push(src, dst, runs, index, first, count), count.div_ceil(64)));
     }
 }
 
@@ -1054,5 +1062,42 @@ mod tests {
         let plan_us = t1.elapsed().as_nanos() as f64 / n as f64 / 1000.0;
         println!("reading a 64 KiB guard block: {read_us:.1} us; a part refill's plan: {plan_us:.2} us ({spans} spans) [{fold}]");
         assert!(plan_us < read_us, "the plan ({plan_us:.2} us) costs more than the read ({read_us:.1} us): measure the check again");
+    }
+
+    /// The detile pass's push block, read from its compiled SPIR-V: the members' offsets and the
+    /// block's size are the ones `detile_push` writes (and every user's layout range, `PUSH`).
+    /// The write-back kept a 28-byte block when the index came in and lost the device.
+    #[test]
+    fn the_detile_push_block_is_the_one_its_users_write() {
+        let w: Vec<u32> = DETILE_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        // Instructions from word 5: (word count << 16 | opcode).
+        let (mut i, mut block_types, mut pc_pointee, mut pointers, mut offsets) = (5usize, vec![], None, vec![], vec![]);
+        let mut instrs = vec![];
+        while i < w.len() {
+            let (n, op) = ((w[i] >> 16) as usize, w[i] & 0xffff);
+            instrs.push((op, &w[i + 1..i + n]));
+            i += n;
+        }
+        for &(op, a) in &instrs {
+            match op {
+                71 if a[1] == 2 => block_types.push(a[0]),                  // OpDecorate Block
+                32 => pointers.push((a[0], a[1], a[2])),                    // OpTypePointer id, class, type
+                59 if a[2] == 9 => pc_pointee = Some(a[0]),                 // OpVariable PushConstant: its pointer type
+                _ => {}
+            }
+        }
+        let ptr = pc_pointee.expect("a push-constant variable");
+        let ty = pointers.iter().find(|p| p.0 == ptr).expect("its pointer type").2;
+        assert!(block_types.contains(&ty));
+        for &(op, a) in &instrs {
+            if op == 72 && a[0] == ty && a[2] == 35 {
+                offsets.push(a[3]); // OpMemberDecorate struct member Offset value
+            }
+        }
+        offsets.sort_unstable();
+        assert_eq!(offsets, vec![0, 8, 16, 24, 32, 36], "the detile push block changed: update detile_push, PUSH and every user");
+        assert_eq!(PUSH, 40);
+        let p = detile_push(1, 2, 3, 4, 5, 6);
+        assert_eq!((u64::from_le_bytes(p[24..32].try_into().unwrap()), u32::from_le_bytes(p[36..40].try_into().unwrap())), (4, 6));
     }
 }
