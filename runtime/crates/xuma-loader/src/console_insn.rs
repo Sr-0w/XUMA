@@ -120,7 +120,7 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
+/// Room for [`clzero_stub`]s near the code last patched: where it is and the bytes used.
 #[cfg_attr(not(test), allow(dead_code))]
 static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 pub(crate) const STUBS_LEN: usize = 64 << 10;
@@ -149,7 +149,10 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
         return false;
     };
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
+    // A new block where there is none, or none this place reaches from both ends (code in
+    // another image). The one before stays: code jumps into it.
+    let reached = |&(place, _): &(usize, usize)| jump(at, place).is_some() && jump(at, place + STUBS_LEN).is_some();
+    if !stubs.as_ref().is_some_and(reached) {
         *stubs = near(at).map(|place| (place, 0));
     }
     let Some((place, used)) = stubs.as_mut() else {
