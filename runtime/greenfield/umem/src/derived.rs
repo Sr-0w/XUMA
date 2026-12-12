@@ -81,7 +81,7 @@ impl Kind {
 
 /// One object became invalid: at which transition, and at which position of the title's stream
 /// (0: a change without a position, in the past of every event).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invalidation {
     pub id: DerivedId,
     pub kind: Kind,
@@ -95,6 +95,11 @@ pub struct Invalidation {
     /// A content cause: the first reported range of the batch that touched the object (address at
     /// one of the object's own views, length). (0, 0) otherwise.
     pub at: (u64, u64),
+    /// A content cause: every write of the batch that touched the object, by any writer (the
+    /// title's exact writes, the guards' blocks, our GPU's), at the object's own addresses,
+    /// clipped to the bytes it was made from and merged (a refill of those bytes only). Empty for
+    /// `Cause::Mapping`.
+    pub ranges: Vec<(u64, u64)>,
 }
 
 /// Who wrote title memory (contract C8.2; docs/xuma/one-write-path.md section 2).
@@ -272,6 +277,28 @@ fn unlink(map: &mut HashMap<u64, Vec<u64>>, key: u64, id: u64) {
             map.remove(&key);
         }
     }
+}
+
+/// The parts of `writes` (address, length) inside `ranges`, sorted and merged.
+fn clip_merge(ranges: &[(u64, u64)], writes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = Vec::new();
+    for &(a, n) in writes {
+        for &(r, rn) in ranges {
+            let (from, to) = (a.max(r), (a + n).min(r + rn));
+            if from < to {
+                v.push((from, to));
+            }
+        }
+    }
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in v {
+        match out.last_mut() {
+            Some(last) if from <= last.0 + last.1 => last.1 = last.1.max(to - last.0),
+            _ => out.push((from, to - from)),
+        }
+    }
+    out
 }
 
 /// Whether the union of `writes` (address, length) holds every byte of `ranges`.
@@ -510,7 +537,7 @@ impl Registry {
         // Per object written: the first write that touched it and the strongest writer.
         // and the exact title writes, at the object's own addresses.
         #[allow(clippy::type_complexity)]
-        let mut written: HashMap<u64, (u64, u64, (u64, u64), Writer, Vec<(u64, u64)>)> = HashMap::new();
+        let mut written: HashMap<u64, (u64, u64, (u64, u64), Writer, Vec<(u64, u64)>, Vec<(u64, u64)>)> = HashMap::new();
         let strength = |w: Writer| match w {
             Writer::Gpu => 0,
             Writer::TitlePage => 1,
@@ -534,7 +561,7 @@ impl Registry {
                         if !o.ranges.iter().any(|r| r.0 < at + p.len && at < r.0 + r.1) {
                             continue;
                         }
-                        let w = written.entry(*id).or_insert((p.seq, p.stream, (at, p.len), p.by, Vec::new()));
+                        let w = written.entry(*id).or_insert((p.seq, p.stream, (at, p.len), p.by, Vec::new(), Vec::new()));
                         if (p.seq, p.stream) < (w.0, w.1) {
                             (w.0, w.1, w.2) = (p.seq, p.stream, (at, p.len));
                         }
@@ -544,6 +571,7 @@ impl Registry {
                         if p.by == Writer::Title {
                             w.4.push((at, p.len));
                         }
+                        w.5.push((at, p.len));
                     }
                 }
                 continue;
@@ -589,9 +617,9 @@ impl Registry {
         // is (or becomes) invalid, whose owner drops it anyway.
         let going: HashSet<u64> = gone.iter().map(|g| g.2).collect();
         #[allow(clippy::type_complexity)]
-        let mut told: Vec<(u64, u64, u64, (u64, u64), Writer, Vec<(u64, u64)>)> = written.into_iter().filter(|(id, _)| !going.contains(id)).map(|(id, w)| (w.0, w.1, id, w.2, w.3, w.4)).collect();
+        let mut told: Vec<(u64, u64, u64, (u64, u64), Writer, Vec<(u64, u64)>, Vec<(u64, u64)>)> = written.into_iter().filter(|(id, _)| !going.contains(id)).map(|(id, w)| (w.0, w.1, id, w.2, w.3, w.4, w.5)).collect();
         told.sort_unstable_by_key(|w| (w.0, w.1, w.2));
-        for (seq, stream, id, at, by, exact) in told {
+        for (seq, stream, id, at, by, exact, all) in told {
             let Some(o) = self.objects.get_mut(&id) else { continue };
             if o.invalid.is_none() {
                 o.content += 1;
@@ -603,7 +631,8 @@ impl Registry {
                     Writer::Gpu => Cause::GpuContent,
                 };
                 let whole = cause == Cause::Content && covered(&o.ranges, exact.into_iter());
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole, at });
+                let ranges = clip_merge(&o.ranges, &all);
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause, whole, at, ranges });
             }
         }
         // In the order of the transitions (an object goes at the first one that changed it).
@@ -613,7 +642,7 @@ impl Registry {
             if o.invalid.is_none() {
                 o.invalid = Some((seq, stream));
                 self.stats.invalidated[o.kind.index()] += 1;
-                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping, whole: false, at: (0, 0) });
+                self.out.push(Invalidation { id: DerivedId(id), kind: o.kind, seq, stream, cause: Cause::Mapping, whole: false, at: (0, 0), ranges: Vec::new() });
             }
         }
     }
@@ -1546,6 +1575,38 @@ mod tests {
         r.advance(&mut l, 0);
         assert!(!r.take_invalidated().is_empty());
         assert_eq!(r.over_at_position(&mut l, A + PAGE, 2 * PAGE), vec![target]);
+    }
+
+    /// A content invalidation names every write of its batch, by any writer, at the object's own
+    /// addresses, clipped to its bytes and merged (a refill of those bytes only); a mapping
+    /// change names none.
+    #[test]
+    fn an_invalidation_names_the_written_bytes_of_every_writer() {
+        let (mut l, mut r, n) = setup(2);
+        l.map(B, &[n[1]]).unwrap(); // page 1 at A + PAGE and at B
+        let o = r.register(&mut l, Kind::TextureCopy, &[(A + 0x800, PAGE)]);
+        r.advance(&mut l, 0);
+        assert!(r.take_invalidated().is_empty());
+        // An exact title write at A + 0x900, a guard block through the alias (B .. B + 0x400: the
+        // object's A + PAGE ..), and our GPU writing beside the first, overlapping it.
+        r.wrote(&l, A + 0x900, 0x100, 0);
+        r.wrote_at(&mut l, B, 0x400, 0, None, Writer::TitlePage);
+        r.wrote_at(&mut l, A + 0x980, 0x100, 0, None, Writer::Gpu);
+        // Before the object: clipped away.
+        r.wrote(&l, A, 0x100, 0);
+        r.advance(&mut l, 0);
+        let inv = r.take_invalidated();
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].cause, Cause::Content);
+        assert_eq!(inv[0].ranges, vec![(A + 0x900, 0x180), (A + PAGE, 0x400)]);
+        // Clipped to its last byte.
+        r.wrote(&l, A + PAGE + 0x700, 0x400, 0);
+        r.advance(&mut l, 0);
+        assert_eq!(r.take_invalidated()[0].ranges, vec![(A + PAGE + 0x700, 0x100)]);
+        l.unmap(A, PAGE).unwrap();
+        r.advance(&mut l, 0);
+        let inv = r.take_invalidated();
+        assert!(inv.iter().all(|i| i.cause == Cause::Mapping && i.ranges.is_empty()) && !inv.is_empty());
     }
 
     #[test]
