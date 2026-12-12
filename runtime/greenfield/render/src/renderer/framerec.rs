@@ -60,11 +60,16 @@ pub(super) struct FrameRec {
     frames: BTreeMap<u64, FrameGpu>,
     last_present_ns: u64,
     /// The counts at the last Present.
-    last: [u64; 9],
+    last: [u64; COUNTS],
 }
 
-/// The counts a frame record carries, with their names.
-fn counts(c: &Counts) -> [(&'static str, u64); 9] {
+/// How many counts a frame record carries.
+const COUNTS: usize = 11;
+
+/// The counts a frame record carries, with their names: the renderer's, then the frame's draws
+/// (direct and indirect) and the title bytes its fills staged (KiB). A loading stretch shows as
+/// many fill bytes and few draws, whatever the title.
+fn counts(c: &Counts, draws: u64, fill_bytes: u64) -> [(&'static str, u64); COUNTS] {
     [
         ("exec", c.executes),
         ("lists", c.lists),
@@ -75,12 +80,14 @@ fn counts(c: &Counts) -> [(&'static str, u64); 9] {
         ("recus", c.record_us),
         ("fillus", c.fill_us),
         ("pipewaitus", c.pipeline_wait_us),
+        ("draws", draws),
+        ("fillkb", fill_bytes >> 10),
     ]
 }
 
 /// The render core's words of a frame record: its present-to-present time and what each count
 /// moved since the last record (`last` updated).
-pub(crate) fn render_words(rframe_ns: u64, now: [(&'static str, u64); 9], last: &mut [u64; 9]) -> String {
+pub(crate) fn render_words(rframe_ns: u64, now: [(&'static str, u64); COUNTS], last: &mut [u64; COUNTS]) -> String {
     use std::fmt::Write as _;
     let mut s = format!("rframeus={}", rframe_ns / 1000);
     for (k, (name, v)) in now.iter().enumerate() {
@@ -167,7 +174,8 @@ impl Renderer {
         let now = xuma_liveproto::lat::now_ns();
         let rframe = if f.last_present_ns == 0 { 0 } else { now - f.last_present_ns };
         f.last_present_ns = now;
-        let words = render_words(rframe, counts(&self.counts), &mut f.last);
+        let draws = self.list_stats.draws + self.list_stats.indirect;
+        let words = render_words(rframe, counts(&self.counts, draws, self.fills.stats.bytes), &mut f.last);
         let rec = f.rec.get_or_insert_with(xuma_liveproto::frec::Rec::new);
         rec.at_present_with(self.presents, self.counts.submit_us, Default::default(), &words);
         xuma_liveproto::lat::flush();
@@ -193,12 +201,14 @@ mod tests {
 
     #[test]
     fn render_words_say_what_moved_since_the_last_present() {
-        let mut last = [0u64; 9];
+        let mut last = [0u64; COUNTS];
         let c = Counts { executes: 10, lists: 40, submits: 12, submit_us: 9000, ..Default::default() };
-        let w = render_words(33_400_000, counts(&c), &mut last);
+        let w = render_words(33_400_000, counts(&c, 500, 4 << 20), &mut last);
         assert!(w.starts_with("rframeus=33400 exec=10 lists=40 subs=12 pipes=0 frontus=9000"), "{w}");
+        assert!(w.ends_with("draws=500 fillkb=4096"), "{w}");
         let c2 = Counts { executes: 13, lists: 52, submits: 15, submit_us: 9800, ..Default::default() };
-        let w = render_words(16_700_000, counts(&c2), &mut last);
+        let w = render_words(16_700_000, counts(&c2, 520, 4 << 20), &mut last);
         assert!(w.starts_with("rframeus=16700 exec=3 lists=12 subs=3 pipes=0 frontus=800"), "{w}");
+        assert!(w.ends_with("draws=20 fillkb=0"), "{w}");
     }
 }

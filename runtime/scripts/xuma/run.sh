@@ -4,7 +4,8 @@
 # Fullscreen; Enter every 20 s for the first 5 min; the reference save restored first.
 # Required: XUMA_RUNS_DIR, XUMA_TITLE_EXE (the title's executable). Optional: XUMA_SAVE_DIR (the title's save folder
 # the runtime uses) + XUMA_BENCH_SAVE (the reference save: saves/ and storage/), XUMA_EXE, RGD=1 (arm RGD).
-# Run switches go in the environment, e.g. VKB_STRICT=1 for a STRICT validation run, XUMA_HW_RT=1.
+# Run switches go in the environment, e.g. VKB_STRICT=1 for a STRICT validation run, XUMA_HW_RT=1. XUMA_MARKS: stretch
+# marks at given seconds (below); with VKB_LAT=<file>, fpswin.py gives frame times per window and per stretch.
 # Needs an idle machine: no build or heavy job during a run (the title's 30 s watchdogs).
 S=${XUMA_RUNS_DIR:?set XUMA_RUNS_DIR}; T=${XUMA_TITLE_EXE:?set XUMA_TITLE_EXE}; HERE=$(cd "$(dirname "$0")" && pwd)
 D=$S/$1; SECS=${2:-1200}; mkdir -p $D; rm -f $D/*
@@ -39,6 +40,12 @@ commit() { powershell -NoProfile -c "[math]::Round((Get-Counter '\Memory\Committ
 echo "commit before $(commit) GB" > $D/commit.txt
 EXE=${XUMA_EXE:-$HERE/../../target/release/xuma.exe}
 bash $HERE/stalldump.sh $D "$(dirname "$EXE")" &
+# XUMA_MARKS="95:boat,300:combat": a stretch mark (`mark <label>`, labels without spaces) written to the
+# control channel N s after launch (needs XUMA_DEBUG_DIR). The renderer puts it in the latency trace
+# beside the frame records (frmark), and fpswin.py splits the frame times by it.
+if [ -n "$XUMA_MARKS" ] && [ -n "$XUMA_DEBUG_DIR" ]; then
+  for m in ${XUMA_MARKS//,/ }; do ( sleep ${m%%:*}; tasklist | grep -q xuma.exe && echo "mark ${m#*:}" >> "$XUMA_DEBUG_DIR/ctl" ) & done
+fi
 cd $D; NO_COLOR=1 XUMA_KEYS=$KEYS RUST_LOG=info timeout $SECS "$EXE" run "$T" --execute > out.log 2> err.log
 echo "exit $?" > $D/exit.txt
 [ -f "$HML" ] && { head -3 "$HML"; tail -n +$((HML_FROM + 1)) "$HML" | grep "^80,"; } > $D/hw.hml 2>/dev/null

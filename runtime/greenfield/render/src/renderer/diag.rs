@@ -35,6 +35,13 @@ impl Renderer {
                         }
                     }
                     xuma_debug::control::Command::Other(line) if line.starts_with("probe") => probes.push(line),
+                    // `mark <label>`: a stretch of the run begins (loading, a cutscene, gameplay
+                    // after the boat...), in the latency trace beside the frame records.
+                    xuma_debug::control::Command::Other(line) if line.starts_with("mark") => {
+                        let label = line.trim_start_matches("mark").trim();
+                        xuma_liveproto::lat::ev_text("frmark", &format!("{} {label}", self.presents));
+                        c.log(&format!("mark {label}: at present {}{}", self.presents, if xuma_liveproto::lat::on() { "" } else { " (no VKB_LAT: not in a trace)" }));
+                    }
                     xuma_debug::control::Command::Other(line) => c.log(&format!("{line}: not a renderer command yet")),
                 }
             }
