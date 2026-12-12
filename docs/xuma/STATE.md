@@ -1,5 +1,39 @@
 # Vulkan backend: state (read first after a compaction)
 
+## 2026-12-12 late night: umem windows conformant; M20 measured; geometry trail; AMD reproducer
+
+- **umem windows (study branch 0443123).**
+  - The 2 GiB windows remove VUID-06409. Every umem GPU suite and render probe passes.
+  - VUID-02731 stays visible and counted, as the lead's provisional exception (CPU/GPU-shared
+    memory). A startup probe gives its verdict.
+  - Bind cost without the validation layer: about 0.3-0.45 us per bind, flat across the number of
+    bound ranges and the window size. One queue and merged adjacent binds are kept.
+  - GPU-only title memory goes to native VRAM. The mechanism passes its synthetic tests, but the
+    reference title has no GPU-only memory (headers, Ghidra, census).
+- **AMD reproducer** (xuma-work/amd-report, outside the repository; not sent): on driver 26.11.2
+  the capability is not reported (sparse + host allocation), yet it works (same bytes both ways).
+- **M20 measurements** (xr-target-probe):
+  - Sparse depth targets lose HTILE (x3-x4), so M20 uses no sparse binds.
+  - Pooled colour targets, and pooled D16, are as fast as dedicated ones (LOAD or DONT_CARE after
+    a discard).
+  - D32 and D32S8 lose about 15% out of a dedicated allocation; the rule is to be decided from the
+    page sharing.
+  - Mutable targets now list their cast family.
+- **Budget**: room is found one submission ahead and the limit is never passed (xr-image-probe
+  20/20).
+- **Geometry (T-pose).**
+  - Mesh 244ca58c reads its whole vertex blob from root SRV 3, and its ISA has no store.
+  - In xr80 the blob's head is zero while its tail is written.
+  - The page-watch runs xr82/xr83 gave nothing: the title's heap addresses change between runs,
+    and vkback had no warm cache. A watch keyed to the draw rather than the address is being made.
+- **Commands**: every barrier is scoped from the console evidence (kit guides, Ghidra).
+- **Translator**: M9 writer sets (9135e19). The ray-query lifter lifts 6 of 7 conformance cases.
+- **Next**:
+  - an integration round with every branch except the translator;
+  - the probe set;
+  - a game run;
+  - then the translator and one rebake.
+
 ## 2026-12-12 night: first integration run (xr80): lit, textured world; no device loss in 420 s
 
 Build: xuma/integration d588e1e. It merges the descriptors, commands, memory and stream-rt audits.
