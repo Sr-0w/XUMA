@@ -72,6 +72,10 @@ pub struct FillStats {
     pub part_none: u64,
     /// Bytes the part refills copied out of their images and back (their boxes).
     pub part_copied: u64,
+    /// Refills left out because every guard block they owed held the bytes of their last refill,
+    /// and the bytes of the guard blocks found unchanged.
+    pub pages_unchanged: u64,
+    pub pages_unchanged_bytes: u64,
     /// Bytes of the run tables (host memory).
     pub runs_bytes: u64,
 }
@@ -86,8 +90,11 @@ pub struct Fills {
     /// The runs of part refills, one list a fill, read once by its detile pass.
     part_runs: crate::ring::Ring,
     done: u64,
-    /// What each copy on the refill list owes.
+    /// What each copy on the refill list owes, and the hashes of the guard blocks it was refilled
+    /// for (with the bytes they are read into).
     owed: OwedBook,
+    hashes: PageHashes,
+    page_scratch: Vec<u8>,
     /// The run tables' memory: host blocks filled linearly, kept (a shape's runs are made once).
     /// One buffer per shape in card memory, as it was, held 1.5 GB of the card in 929 objects
     /// (xr56); the tables are read once per fill, front to back.
@@ -106,34 +113,52 @@ pub struct Fills {
 unsafe impl Send for Fills {}
 
 /// What a copy owes its title memory since its last fill: everything (a first fill, a new page, a
-/// fill put off), or the bytes written (title addresses), merged.
+/// fill put off), or bytes (title addresses, merged): `exact`, written for certain (the title's
+/// exact writes, our GPU's), and `pages`, guard blocks where a store may have been (refilled only
+/// if their bytes changed: [`PageHashes`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owed {
     Whole,
-    Ranges(Vec<(u64, u64)>),
+    Part { exact: Vec<(u64, u64)>, pages: Vec<(u64, u64)> },
+}
+
+/// Ranges merged: sorted, overlapping and touching ones joined.
+fn merged(mut a: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    a.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(a.len());
+    for (at, n) in a {
+        match out.last_mut() {
+            Some(l) if at <= l.0 + l.1 => l.1 = l.1.max(at + n - l.0),
+            _ => out.push((at, n)),
+        }
+    }
+    out
 }
 
 impl Owed {
-    /// What a derived invalidation of a texture copy owes: the bytes the batch wrote, at the
-    /// copy's own addresses, when the registry says them all; else the whole texture (a new
-    /// identity, or a batch whose ranges are not all known: `Invalidation::at` is only the first).
+    /// Bytes written for certain.
+    pub fn exact(ranges: Vec<(u64, u64)>) -> Owed {
+        Owed::Part { exact: merged(ranges), pages: Vec::new() }
+    }
+
+    /// What a derived invalidation of a texture copy owes: the bytes the registry names, by
+    /// writer; the whole texture for a new identity or a whole exact write.
     pub fn of(inv: &umem::derived::Invalidation) -> Owed {
         Owed::owed(inv.cause, inv.whole, &inv.ranges)
     }
 
-    fn owed(cause: umem::derived::Cause, whole: bool, ranges: &[(u64, u64)]) -> Owed {
-        use umem::derived::Cause;
+    fn owed(cause: umem::derived::Cause, whole: bool, ranges: &[(u64, u64, umem::derived::Writer)]) -> Owed {
+        use umem::derived::{Cause, Writer};
         match cause {
             Cause::Mapping => Owed::Whole,
             // Every byte it was made from written exactly: no read-back is worth it.
             Cause::Content if whole => Owed::Whole,
             // (A content change names its bytes; none named would be a registry fault: the whole.)
             _ if ranges.is_empty() => Owed::Whole,
-            _ => {
-                let mut o = Owed::Ranges(Vec::new());
-                o.add(Owed::Ranges(ranges.to_vec()));
-                o
-            }
+            _ => Owed::Part {
+                exact: merged(ranges.iter().filter(|r| r.2 != Writer::TitlePage).map(|r| (r.0, r.1)).collect()),
+                pages: merged(ranges.iter().filter(|r| r.2 == Writer::TitlePage).map(|r| (r.0, r.1)).collect()),
+            },
         }
     }
 
@@ -142,20 +167,83 @@ impl Owed {
         match (&mut *self, more) {
             (Owed::Whole, _) => {}
             (_, Owed::Whole) => *self = Owed::Whole,
-            (Owed::Ranges(a), Owed::Ranges(b)) => {
-                a.extend(b);
-                a.sort_unstable();
-                let mut out: Vec<(u64, u64)> = Vec::with_capacity(a.len());
-                for &(at, n) in a.iter() {
-                    match out.last_mut() {
-                        Some(l) if at <= l.0 + l.1 => l.1 = l.1.max(at + n - l.0),
-                        _ => out.push((at, n)),
-                    }
-                }
-                *a = out;
+            (Owed::Part { exact, pages }, Owed::Part { exact: e2, pages: p2 }) => {
+                exact.extend(e2);
+                *exact = merged(std::mem::take(exact));
+                pages.extend(p2);
+                *pages = merged(std::mem::take(pages));
             }
         }
     }
+}
+
+/// The hash of each guard block's bytes (title address, length) as a copy's last refill read
+/// them, per copy: a guard note over a block whose bytes hash the same changed nothing the copy
+/// holds, and is not refilled. Dropped for a block an exact write or our GPU's touched since (the
+/// copy then holds bytes the hash does not describe), and for the whole copy at a whole fill.
+#[derive(Default)]
+pub struct PageHashes(HashMap<u64, Vec<(u64, u64, u64)>, BuildHasherDefault<Fx>>);
+
+impl PageHashes {
+    /// `owed` for copy `id`, its guard blocks checked: those whose bytes (`read`: the title's
+    /// bytes now, `None` when they cannot be read) hash as at the copy's last refill of them are
+    /// dropped; the others stay owed and their hashes are kept for the next note. Returns what is
+    /// still owed and the bytes of guard blocks found unchanged.
+    pub fn check(&mut self, id: u64, owed: Owed, mut read: impl FnMut(u64, u64) -> Option<u64>) -> (Owed, u64) {
+        let Owed::Part { exact, pages } = owed else {
+            self.0.remove(&id);
+            return (Owed::Whole, 0);
+        };
+        let known = self.0.entry(id).or_default();
+        // Blocks a certain write touched: their hashes describe bytes the copy no longer holds.
+        known.retain(|&(a, n, _)| !exact.iter().any(|&(e, m)| e < a + n && a < e + m));
+        let mut keep = Vec::with_capacity(pages.len());
+        let mut unchanged = 0;
+        for (a, n) in pages {
+            let h = read(a, n);
+            let before = known.iter().position(|k| k.0 == a && k.1 == n);
+            match (h, before) {
+                (Some(h), Some(k)) if known[k].2 == h => unchanged += n,
+                (Some(h), Some(k)) => {
+                    known[k].2 = h;
+                    keep.push((a, n));
+                }
+                (Some(h), None) => {
+                    known.retain(|k| !(k.0 < a + n && a < k.0 + k.1));
+                    known.push((a, n, h));
+                    keep.push((a, n));
+                }
+                (None, k) => {
+                    if let Some(k) = k {
+                        known.swap_remove(k);
+                    }
+                    keep.push((a, n));
+                }
+            }
+        }
+        if known.is_empty() {
+            self.0.remove(&id);
+        }
+        (Owed::Part { exact, pages: keep }, unchanged)
+    }
+
+    /// Copy `id` was filled whole, or went.
+    pub fn forget(&mut self, id: u64) {
+        self.0.remove(&id);
+    }
+}
+
+/// The hash of `bytes` (64-bit FNV-1a over words, then the tail).
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut words = bytes.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in words.remainder() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ bytes.len() as u64
 }
 
 /// What each copy on the refill list owes since its last fill (pure: the refill path's book).
@@ -300,7 +388,7 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), by_tiled: HashMap::default(), part_runs: crate::ring::Ring::new("xuma fill part runs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Host, 4 << 20), done: 0, owed: OwedBook::default(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), by_tiled: HashMap::default(), part_runs: crate::ring::Ring::new("xuma fill part runs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Host, 4 << 20), done: 0, owed: OwedBook::default(), hashes: PageHashes::default(), page_scratch: Vec::new(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
         }
     }
 
@@ -457,9 +545,10 @@ impl Fills {
     /// refilled a whole texture).
     pub fn refill(&mut self, g: &Gpu, tape: &mut Tape, img: &Image, use_value: u64, owed: &Owed) -> Filled {
         let info = &img.info;
-        let (Owed::Ranges(ranges), Source::TitleMemory { address, tiled_bytes }) = (owed, info.source) else {
+        let (Owed::Part { exact, pages }, Source::TitleMemory { address, tiled_bytes }) = (owed, info.source) else {
             return self.fill(g, tape, img, use_value);
         };
+        let ranges = merged(exact.iter().chain(pages).copied().collect());
         if img.depth || info.contents_bytes == 0 || matches!(info.tiling, Tiling::Unknown(_)) {
             return self.fill(g, tape, img, use_value);
         }
@@ -493,10 +582,10 @@ impl Fills {
             self.stats.part_none += 1;
             return Filled::Done;
         }
-        // Most of it written: the whole fill reads no more and copies nothing back.
-        if bytes * 2 >= info.contents_bytes {
-            return self.fill(g, tape, img, use_value);
-        }
+        // (Never the whole fill for a part, however large: title memory is current only on the
+        // bytes named. A copy the GPU wrote holds its own bytes elsewhere, and a partial
+        // write-back leaves the others older in title memory; a whole fill would lose them.)
+        let _ = bytes;
         // The staging spans the touched subresources (the detile writes runs at their contents'
         // offsets); only their boxes go through the copies.
         let lo = subs.iter().zip(&boxes).filter(|x| x.1.is_some()).map(|x| x.0.offset).min().unwrap_or(0);
@@ -552,14 +641,30 @@ impl Fills {
     /// Copy `id` went (or its owed fill is no more): what it owed is dropped.
     pub fn forget(&mut self, id: u64) {
         self.owed.forget(id);
+        self.hashes.forget(id);
     }
 
     /// The refill of copy `id` (`img`) for what it owes ([`Fills::refill`]); put off, it still owes
     /// it.
     pub fn refill_owed(&mut self, g: &Gpu, tape: &mut Tape, id: u64, img: &Image, use_value: u64) -> Filled {
         let owed = self.owed.take(id);
+        // Guard blocks whose bytes are those of the copy's last refill of them: nothing to fill.
+        let scratch = &mut self.page_scratch;
+        let (owed, unchanged) = self.hashes.check(id, owed, |a, n| {
+            scratch.resize(n as usize, 0);
+            crate::selfread::read(a, scratch).then(|| hash_bytes(scratch))
+        });
+        self.stats.pages_unchanged_bytes += unchanged;
+        if let Owed::Part { exact, pages } = &owed {
+            if exact.is_empty() && pages.is_empty() {
+                self.stats.pages_unchanged += 1;
+                return Filled::Done;
+            }
+        }
         let r = self.refill(g, tape, img, use_value, &owed);
         if r == Filled::Later {
+            // Nothing was filled: the hashes just kept describe bytes the copy does not hold.
+            self.hashes.forget(id);
             self.owe(id, owed);
         }
         r
@@ -797,7 +902,7 @@ mod tests {
             for round in 0..8 {
                 // A few writes: small ones, one 64 KiB guard block, one past the end.
                 let mut after = memory.clone();
-                let mut owed = Owed::Ranges(vec![]);
+                let mut owed = Owed::exact(vec![]);
                 for k in 0..3 {
                     let n = if k == 0 && round % 2 == 0 { 0x10000 } else { 1 + rnd() % 300 };
                     let at = rnd() % tiled_bytes;
@@ -805,10 +910,10 @@ mod tests {
                     for b in &mut after[at as usize..end as usize] {
                         *b = rnd() as u8;
                     }
-                    owed.add(Owed::Ranges(vec![(address + at, n)]));
+                    owed.add(Owed::exact(vec![(address + at, n)]));
                 }
-                owed.add(Owed::Ranges(vec![(address + tiled_bytes + 16, 64)]));
-                let Owed::Ranges(ranges) = &owed else { unreachable!() };
+                owed.add(Owed::exact(vec![(address + tiled_bytes + 16, 64)]));
+                let Owed::Part { exact: ranges, .. } = &owed else { unreachable!() };
                 let rel: Vec<(u64, u64)> = ranges.iter().filter_map(|&(a, n)| {
                     let (lo, hi) = (a.max(address), (a + n).min(address + tiled_bytes));
                     (lo < hi).then(|| (lo - address, hi - lo))
@@ -858,14 +963,14 @@ mod tests {
     /// What a copy owes merges: overlapping and touching ranges join, the whole absorbs a part.
     #[test]
     fn owed_bytes_merge_and_the_whole_absorbs_them() {
-        let mut o = Owed::Ranges(vec![(10, 5)]);
-        o.add(Owed::Ranges(vec![(30, 5), (14, 6)]));
-        assert_eq!(o, Owed::Ranges(vec![(10, 10), (30, 5)]));
-        o.add(Owed::Ranges(vec![(20, 10)]));
-        assert_eq!(o, Owed::Ranges(vec![(10, 25)]));
+        let mut o = Owed::exact(vec![(10, 5)]);
+        o.add(Owed::exact(vec![(30, 5), (14, 6)]));
+        assert_eq!(o, Owed::exact(vec![(10, 10), (30, 5)]));
+        o.add(Owed::exact(vec![(20, 10)]));
+        assert_eq!(o, Owed::exact(vec![(10, 25)]));
         o.add(Owed::Whole);
         assert_eq!(o, Owed::Whole);
-        o.add(Owed::Ranges(vec![(0, 1)]));
+        o.add(Owed::exact(vec![(0, 1)]));
         assert_eq!(o, Owed::Whole);
     }
 
@@ -876,19 +981,19 @@ mod tests {
     fn a_refill_put_off_owes_again_what_it_owed() {
         let mut b = OwedBook::default();
         assert_eq!(b.take(7), Owed::Whole, "unknown: whole");
-        b.owe(7, Owed::Ranges(vec![(100, 10)]));
+        b.owe(7, Owed::exact(vec![(100, 10)]));
         let taken = b.take(7);
-        assert_eq!(taken, Owed::Ranges(vec![(100, 10)]));
+        assert_eq!(taken, Owed::exact(vec![(100, 10)]));
         assert_eq!(b.len(), 0);
         // Put off: owed again, and a write reported before the retry joins it.
         b.owe(7, taken);
-        b.owe(7, Owed::Ranges(vec![(105, 20)]));
-        assert_eq!(b.take(7), Owed::Ranges(vec![(100, 25)]));
+        b.owe(7, Owed::exact(vec![(105, 20)]));
+        assert_eq!(b.take(7), Owed::exact(vec![(100, 25)]));
         // A first fill put off owes the whole, whatever was reported.
-        b.owe(8, Owed::Ranges(vec![(0, 4)]));
+        b.owe(8, Owed::exact(vec![(0, 4)]));
         b.forget(8);
         b.owe(8, Owed::Whole);
-        b.owe(8, Owed::Ranges(vec![(0, 4)]));
+        b.owe(8, Owed::exact(vec![(0, 4)]));
         assert_eq!(b.take(8), Owed::Whole);
         // Gone: nothing kept.
         b.owe(9, Owed::Whole);
@@ -900,14 +1005,53 @@ mod tests {
     /// part write, a guard block or our GPU's write the bytes the registry names, merged.
     #[test]
     fn an_invalidation_owes_the_bytes_it_names() {
-        use umem::derived::Cause;
-        let inv = |cause, whole, ranges: Vec<(u64, u64)>| (cause, whole, ranges);
-        let of = |(c, w, r): (Cause, bool, Vec<(u64, u64)>)| Owed::owed(c, w, &r);
-        assert_eq!(of(inv(Cause::Mapping, false, vec![])), Owed::Whole);
-        assert_eq!(of(inv(Cause::Content, true, vec![(0x1000, 0x100)])), Owed::Whole);
-        assert_eq!(of(inv(Cause::Content, false, vec![(0x1080, 0x10), (0x1000, 0x100)])), Owed::Ranges(vec![(0x1000, 0x100)]));
-        assert_eq!(of(inv(Cause::PageContent, false, vec![(0x10000, 0x10000)])), Owed::Ranges(vec![(0x10000, 0x10000)]));
-        assert_eq!(of(inv(Cause::GpuContent, false, vec![(0x20, 4), (0x40, 8)])), Owed::Ranges(vec![(0x20, 4), (0x40, 8)]));
-        assert_eq!(of(inv(Cause::Content, false, vec![])), Owed::Whole, "no bytes named: the whole");
+        use umem::derived::{Cause, Writer};
+        let of = |c: Cause, w: bool, r: &[(u64, u64, Writer)]| Owed::owed(c, w, r);
+        let part = |exact: Vec<(u64, u64)>, pages: Vec<(u64, u64)>| Owed::Part { exact, pages };
+        assert_eq!(of(Cause::Mapping, false, &[]), Owed::Whole);
+        assert_eq!(of(Cause::Content, true, &[(0x1000, 0x100, Writer::Title)]), Owed::Whole);
+        assert_eq!(of(Cause::Content, false, &[(0x1080, 0x10, Writer::Title), (0x1000, 0x100, Writer::Title)]), part(vec![(0x1000, 0x100)], vec![]));
+        // A guard block is a page to check; the title's exact write and our GPU's are certain.
+        assert_eq!(
+            of(Cause::Content, false, &[(0x10000, 0x10000, Writer::TitlePage), (0x10100, 0x10, Writer::Title), (0x20, 4, Writer::Gpu)]),
+            part(vec![(0x20, 4), (0x10100, 0x10)], vec![(0x10000, 0x10000)])
+        );
+        assert_eq!(of(Cause::Content, false, &[]), Owed::Whole, "no bytes named: the whole");
+    }
+
+    /// A guard note over a block whose bytes hash as at the copy's last refill of it is left out;
+    /// a changed block, an unreadable one, and a block a certain write touched since are refilled;
+    /// a whole fill forgets the hashes.
+    #[test]
+    fn a_guard_block_whose_bytes_did_not_change_is_not_refilled() {
+        let mut memory: HashMap<u64, u64> = HashMap::new();
+        memory.insert(0x10000, 1);
+        memory.insert(0x20000, 2);
+        let page = |a: u64| Owed::Part { exact: vec![], pages: vec![(a, 0x10000)] };
+        let mut h = PageHashes::default();
+        let check = |h: &mut PageHashes, o: Owed, m: &HashMap<u64, u64>| h.check(7, o, |a, _| m.get(&a).copied());
+        // First note: no hash yet, refilled, hash kept.
+        assert_eq!(check(&mut h, page(0x10000), &memory), (page(0x10000), 0));
+        // The same bytes: nothing owed.
+        assert_eq!(check(&mut h, page(0x10000), &memory), (Owed::Part { exact: vec![], pages: vec![] }, 0x10000));
+        // Changed: refilled, and the new hash kept.
+        memory.insert(0x10000, 3);
+        assert_eq!(check(&mut h, page(0x10000), &memory).0, page(0x10000));
+        assert_eq!(check(&mut h, page(0x10000), &memory).1, 0x10000);
+        // A certain write in the block (title or GPU) drops its hash: the next note refills even
+        // if the bytes read as before (the copy holds what that write put there).
+        let both = Owed::Part { exact: vec![(0x10010, 4)], pages: vec![] };
+        check(&mut h, both, &memory);
+        assert_eq!(check(&mut h, page(0x10000), &memory).0, page(0x10000));
+        // Unreadable: refilled, no hash.
+        let mut h2 = PageHashes::default();
+        assert_eq!(h2.check(9, page(0x30000), |_, _| None), (page(0x30000), 0));
+        assert_eq!(h2.check(9, page(0x30000), |_, _| None).0, page(0x30000));
+        // A whole fill forgets.
+        assert_eq!(check(&mut h, Owed::Whole, &memory).0, Owed::Whole);
+        assert_eq!(check(&mut h, page(0x10000), &memory).0, page(0x10000), "after a whole fill the first note refills");
+        // Hashing: equal bytes equal, a byte changed differs.
+        assert_eq!(hash_bytes(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), hash_bytes(&[1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        assert_ne!(hash_bytes(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), hash_bytes(&[1, 2, 3, 4, 5, 6, 7, 8, 8]));
     }
 }

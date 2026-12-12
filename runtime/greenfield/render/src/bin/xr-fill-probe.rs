@@ -90,8 +90,8 @@ fn main() {
                 }
                 ranges.push((at + off, end - off));
             }
-            let mut owed = Owed::Ranges(vec![]);
-            owed.add(Owed::Ranges(ranges));
+            let mut owed = Owed::exact(vec![]);
+            owed.add(Owed::exact(ranges));
             (info.detile_counted(tiled), fills.refill(&g, &mut tape, img, 2, &owed) == xuma_render::fill::Filled::Done)
         };
         let part = fills.stats.part_fills > parts_before;
