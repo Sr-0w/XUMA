@@ -159,16 +159,17 @@ fn main() {
     println!("round 2: narrowed {} (before: {narrowed}), compacted copy {compacted} (saved {} B), hit through the compacted copy {round2}, stats {:?}", rt.stats.narrowed, rt.stats.compacted_saved, rt.stats);
     ok &= narrowed >= 1 && compacted && round2 && rt.stats.instances_unresolved == 0;
 
-    // Round 3 (`XUMA_RT_COMPACT_REPEAT=1`): the same source compacted a second time, into a third
-    // address, traced through a third top level: the driver alone, outside the title.
-    if std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
+    // Round 3: after the title's compacting copy, the source's address names the compacted copy
+    // (the uncompacted structure goes once nothing holds it), and a second compaction of the
+    // source makes no second copy (one lost the device in xr10-xr18): it names the compacted
+    // structure at a third address, traced through a third top level.
+    {
+        let source_moved = rt.host_address(blas_dest).is_some() && rt.host_address(blas_dest) == rt.host_address(compact_dest);
         let again = 0x7_0050_0000u64;
-        let copy3a = rt.plan_copy(&g, again, blas_dest, 1, 3);
-        // A third compaction of the same source in the same command buffer, no barrier between
-        // the two copies' reads (as ours in a setup and the title's in a list of one submission).
-        let copy3b = rt.plan_copy(&g, again + 0x10_0000, blas_dest, 1, 3);
-        let mut copy3 = copy3a.clone();
-        copy3.compactions.extend(copy3b.compactions.iter().copied());
+        let copy3 = rt.plan_copy(&g, again, blas_dest, 1, 3);
+        let same = rt.host_address(again) == rt.host_address(compact_dest);
+        println!("round 3: source names the compacted copy {source_moved}, a second compaction names it too {same}, copies recorded {}", copy3.compactions.len());
+        ok &= source_moved && same && copy3.compactions.is_empty();
         let mut d3 = d.clone();
         d3[56..64].copy_from_slice(&again.to_le_bytes());
         // SAFETY: the third record of the instance buffer, read by nothing in flight.
@@ -203,10 +204,10 @@ fn main() {
             let fence = g.dev.create_fence(&vk::FenceCreateInfo::default(), None).expect("fence");
             let r = g.dev.queue_submit(g.dev.get_device_queue(g.family, 0), &[vk::SubmitInfo::default().command_buffers(&[cb])], fence);
             let w = r.and_then(|_| g.dev.wait_for_fences(&[fence], true, 5_000_000_000));
-            println!("round 3 (second compaction of one source): submit and wait {w:?}, copies {}", copy3.compactions.len());
+            println!("round 3 (second compaction of one source): submit and wait {w:?}");
             let w3 = std::slice::from_raw_parts(out.ptr.cast::<u32>(), 16);
-            let ok3 = w.is_ok() && copy3.compactions.len() == 2 && w3[0] == 1 && w3[3] == 1 && w3[4] == 0x123;
-            println!("round 3: {}", if ok3 { "the second compacted copy traced right" } else { "FAILED" });
+            let ok3 = w.is_ok() && w3[0] == 1 && w3[3] == 1 && w3[4] == 0x123;
+            println!("round 3: {}", if ok3 { "the source's second compaction traced through the one compacted copy" } else { "FAILED" });
             ok &= ok3;
         }
     }

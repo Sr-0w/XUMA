@@ -204,8 +204,6 @@ struct Host {
     compact: bool,
     /// A top level's bitmap of the snapshot rows its instances named (host pointer, words).
     bits: Option<(*const u32, u32)>,
-    /// A compacted copy was made from it: never compacted again.
-    compacted_from: bool,
 }
 
 /// One chunk's free space: coalesced ranges indexed by offset and by size, best fit, O(log n)
@@ -407,8 +405,6 @@ pub struct RtStats {
     pub compactions_deferred: u64,
     pub compactions_own: u64,
     pub compacted_saved: u64,
-    pub compactions_repeated: u64,
-    pub compactions_repeated_made: u64,
     /// Content changes at structures' addresses (kept: see `Rt::invalidated`).
     pub dest_writes: u64,
     pub compactions_bad_size: u64,
@@ -436,7 +432,9 @@ pub struct Rt {
     scratch_align: u64,
     pub book: Book,
     hosts: HashMap<Sid, Host>,
-    snapshot_buffers: HashMap<u32, (Buffer, u32)>,
+    /// The bottom levels' table written for this round: (snapshot, round, device address, rows).
+    /// A lease of the upload ring, like the jobs it is read with.
+    table_lease: Option<(u32, u64, u64, u32)>,
     /// The top-level table (set 0 binding 7) and the empty top level at entry 0.
     pub table_buffer: Buffer,
     /// The keys' area of the heap's tables buffer (`TLAS_KEYS`), 8 bytes an entry.
@@ -539,7 +537,7 @@ impl Rt {
             scratch_align: u64::from(props.min_acceleration_structure_scratch_offset_alignment).max(256),
             book: Book::new(entries),
             hosts: HashMap::new(),
-            snapshot_buffers: HashMap::new(),
+            table_lease: None,
             table_buffer,
             keys,
             empty: None,
@@ -605,7 +603,7 @@ impl Rt {
     fn create(&mut self, g: &Gpu, size: u64, top: bool, compact: bool) -> Result<Sid, String> {
         let (accel, addr, storage) = self.make(g, size, top)?;
         let s = self.book.create(top, self.value);
-        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None, compacted_from: false });
+        self.hosts.insert(s, Host { accel, addr, storage, query: None, compacted: None, round: self.round, compact, bits: None });
         self.stats.structures += 1;
         Ok(s)
     }
@@ -980,29 +978,35 @@ impl Rt {
         Ok(s)
     }
 
-    /// The bottom levels' table now: the books' snapshot and its buffer (made when it changed).
+    /// The bottom levels' table now: the books' snapshot, written once a round into a lease of
+    /// the upload ring (read by this round's instance jobs only; the books keep the rows). It was
+    /// a buffer of its own per snapshot, a device allocation at each change of the books (609 in
+    /// xr76), and the first allocation to fail with the card full: 188 builds refused there, and
+    /// the instances that named their addresses unresolved.
     fn snapshot(&mut self, g: &Gpu) -> Result<(u32, u64, u32), String> {
         let ids: HashMap<u64, umem::derived::DerivedId> = self.derived_of.iter().map(|(&d, &id)| (d, id)).collect();
         let (k, fresh) = self.book.snapshot(self.value, |a, _| {
             let Some(&id) = ids.get(&a) else { return vec![] };
             umem::derived::other_addresses_at_position(&[id]).into_iter().flat_map(|(_, v)| v).collect()
         });
-        // Not fresh but without a buffer: its making failed before (memory), so make it now.
-        if let (false, Some((b, n))) = (fresh, self.snapshot_buffers.get(&k)) {
-            return Ok((k, b.addr, *n));
+        if fresh {
+            self.stats.tables += 1;
         }
-        let rows: Vec<(u64, u64)> = self.book.snapshot_rows(k).iter().map(|&(a, s)| (a, self.hosts[&s].addr)).collect();
-        let b = g.buffer(umem::budget::Account::Other("xuma rt bottom table"), (rows.len() as u64 * 16).max(16), vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload)?;
-        for (i, (a, h)) in rows.iter().enumerate() {
+        if let Some((_, _, addr, n)) = self.table_lease.filter(|&(lk, round, ..)| lk == k && round == self.round) {
+            return Ok((k, addr, n));
+        }
+        let rows = self.book.snapshot_rows(k);
+        let (i, o) = self.upload.alloc(g, (rows.len() as u64 * 16).max(16), 16, u32::MAX, self.value, self.done)?;
+        let b = self.upload.buffer(i);
+        for (r, &(a, s)) in rows.iter().enumerate() {
             let mut row = [0u8; 16];
             row[..8].copy_from_slice(&a.to_le_bytes());
-            row[8..].copy_from_slice(&h.to_le_bytes());
-            // SAFETY: a fresh mapped buffer, 16 bytes a row inside it.
-            unsafe { b.write(i as u64 * 16, &row) };
+            row[8..].copy_from_slice(&self.hosts[&s].addr.to_le_bytes());
+            // SAFETY: the lease just taken, 16 bytes a row inside it; no running work reads it.
+            unsafe { b.write(o + r as u64 * 16, &row) };
         }
-        let (addr, n) = (b.addr, rows.len() as u32);
-        self.snapshot_buffers.insert(k, (b, n));
-        self.stats.tables += 1;
+        let (addr, n) = (b.addr + o, rows.len() as u32);
+        self.table_lease = Some((k, self.round, addr, n));
         Ok((k, addr, n))
     }
 
@@ -1027,6 +1031,13 @@ impl Rt {
             match self.compacted(g, s) {
                 Ok(Some((c, from, to))) => {
                     rec.compactions.push((from, to));
+                    // The compacted copy holds what the source holds (a compaction changes no
+                    // traversal result), from the copy on: every address naming the source names
+                    // the copy, as our own compaction does, and the source goes once nothing
+                    // holds it. The title lets the source's memory go after its compacting copy;
+                    // the source's name kept the uncompacted structure alive on the card
+                    // (xr76: 699 compactions of ours asked again of such sources, refused).
+                    self.book.replace(s, c, self.value);
                     named = c;
                 }
                 Ok(None) => self.stats.compactions_deferred += 1,
@@ -1047,17 +1058,10 @@ impl Rt {
         if !compaction_allowed(self.compacting_own) {
             return Ok(None);
         }
+        // One compacted copy per structure, by construction: a compacted copy has no size query,
+        // and a compacted source is named by nothing after its copy (`Book::replace`). A second
+        // compaction of one source lost the device in every run that made one (xr10-xr18).
         let Some(size) = self.hosts[&s].compacted else { return Ok(None) };
-        // One compacted copy per structure: a second compaction of the same source (the title's,
-        // then ours of what stays named at the source) lost the device in every run that made
-        // both (xr10-xr18; each kind alone ran clean). The source is the title's to let go.
-        if self.hosts[&s].compacted_from {
-            if !std::env::var("XUMA_RT_COMPACT_REPEAT").is_ok_and(|v| v == "1") {
-                self.stats.compactions_repeated += 1;
-                return Ok(None);
-            }
-            self.stats.compactions_repeated_made += 1;
-        }
         // The size the query gave: above zero and at most the structure's own.
         if size == 0 || size > self.hosts[&s].storage.2 {
             self.stats.compactions_bad_size += 1;
@@ -1066,7 +1070,6 @@ impl Rt {
             return Ok(None);
         }
         let c = self.create(g, size, false, true)?;
-        self.hosts.get_mut(&s).unwrap().compacted_from = true;
         let (from, to) = (self.hosts[&s].accel, self.hosts[&c].accel);
         self.stats.compacted_saved += self.hosts[&s].storage.2.saturating_sub(size);
         Ok(Some((c, from, to)))
@@ -1157,11 +1160,7 @@ impl Rt {
                 umem::loud::fail("xuma-render RT: the books' counts disagree with what holds them", || format!("round {}: {}", self.round, bad.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
             }
         }
-        for k in released.snapshots {
-            if let Some((b, _)) = self.snapshot_buffers.remove(&k) {
-                g.destroy(b);
-            }
-        }
+        // (Released snapshots hold no memory of their own: their table was a lease of a round.)
         for e in released.entries {
             // The entry's address is the empty top level's since its release was recorded and that
             // completed: the key goes, the entry is free for another address.
