@@ -23,6 +23,7 @@
 pub mod arena;
 pub mod audit;
 pub mod barrier;
+pub mod cardpool;
 pub mod clock;
 pub mod coherence;
 pub mod compile;

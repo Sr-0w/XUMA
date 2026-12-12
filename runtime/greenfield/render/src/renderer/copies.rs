@@ -376,6 +376,14 @@ impl Renderer {
             }
         }
         if !ranges.is_empty() {
+            // (Diagnostic: a watched address a GPU store of the title's lands on, umem `pagewatch`.)
+            if umem::pagewatch::on() {
+                for &(a, n) in &ranges {
+                    for w in umem::pagewatch::covers(a, n) {
+                        eprintln!("page watch: a title GPU store covers watched {w:#x} (range {a:#x}+{n:#x}) at stream position {}", self.position);
+                    }
+                }
+            }
             umem::derived::wrote_all_at(&ranges, self.position, umem::derived::Writer::Title);
             self.counts.title_stores += ranges.len() as u64;
         }

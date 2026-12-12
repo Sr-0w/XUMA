@@ -992,16 +992,28 @@ fn addresses_in(ledger: &umem::ledger::Ledger, slice: &Slice) -> Vec<(usize, usi
 fn start_watch_sampler() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let at: Vec<usize> = history::WATCH_AT.clone();
-        if at.is_empty() || !*history::ON {
+        if !*history::ON {
             return;
         }
+        let mut at: Vec<usize> = history::WATCH_AT.clone();
         let spawned = std::thread::Builder::new().name("xmem-page-watch".into()).spawn(move || {
             const BYTES: usize = 256;
             let mut last: Vec<Option<[u8; BYTES]>> = vec![None; at.len()];
             let mut logged = vec![0u32; at.len()];
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(50));
+                // Addresses named at run time (umem `pagewatch`: the renderer's probe at a watched
+                // program's first draw): what the page went through since startup, then sampled.
+                for a in umem::pagewatch::take() {
+                    let a = a as usize;
+                    if at.contains(&a) {
+                        continue;
+                    }
+                    history::since_startup(a);
+                    at.push(a);
+                    last.push(None);
+                    logged.push(0);
+                }
                 for (k, &a) in at.iter().enumerate() {
                     let now = watch_read::<BYTES>(a);
                     if now == last[k] || logged[k] >= 400 {
@@ -1053,7 +1065,7 @@ fn floats(b: &[u8]) -> String {
 mod history {
     use std::collections::{HashMap, VecDeque};
     use std::sync::{LazyLock, Mutex};
-    const KEEP: usize = 32;
+    const KEEP: usize = 16;
     pub(super) static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("XUMA_PAGE_HISTORY").is_ok_and(|v| v != "0"));
     static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
     /// The watched addresses as given (not page-aligned): the byte sampler reads there.
@@ -1103,11 +1115,35 @@ mod history {
         }
     }
 
+    /// Address `a` is watched from now on (named at run time): what its page address and the
+    /// physical page it shows went through since startup (each kept 16 events deep), and every
+    /// address that physical page is shown at now.
+    pub(super) fn since_startup(a: usize) {
+        let t = now();
+        let page = a & !(super::PAGE - 1);
+        let slice = super::PHYSICAL.lock().unwrap_or_else(|p| p.into_inner()).slice_at_try(a);
+        let id = slice.as_ref().map(|s| (std::sync::Arc::as_ptr(&s.section) as usize, s.index));
+        if let Some(id) = id {
+            let mut w = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+            if !w.0.contains(&page) {
+                w.0.push(page);
+            }
+            if !w.1.contains(&id) {
+                w.1.push(id);
+            }
+        }
+        let by_va = BY_VA.lock().map(|g| fmt(g.get(&page), t, true)).unwrap_or_default();
+        let by_id = id.map_or_else(|| "no physical page of the title's".to_owned(), |id| BY_ID.lock().map(|g| fmt(g.get(&id), t, false)).unwrap_or_default());
+        let views = slice.map_or_else(String::new, |sl| super::addresses_in(&umem::ledger::lock(), &sl).iter().map(|x| format!("{:#x}", x.0)).collect::<Vec<_>>().join(" "));
+        tracing::warn!(at = format_args!("{a:#x}"), ms = t, physical = ?id, address_history = %by_va, page_history = %by_id, shown_at = %views, "page watch: watched from now on; its page since startup");
+    }
+
     /// `kind` for the title's calls; the remapper's own is the lowercase/'R' twin.
     pub(super) fn note(kind: u8, va: usize, section: usize, index: usize) {
         if !*ON {
             return;
         }
+        super::start_watch_sampler();
         watched(kind, va, section, index);
         let remapper = std::thread::current().name() == Some("vkback-remaps");
         let kind = match (kind, remapper) {

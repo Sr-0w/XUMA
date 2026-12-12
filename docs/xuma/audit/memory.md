@@ -17,9 +17,9 @@ Status words: **complete**, **incomplete**, **missing**, **not wired**, **violat
 | M4 | A placed view of another shape over a GPU-written texture | `placed_alias` `Over::Mismatch` | write-back after each submission that may write it (back.rs) | complete (unchanged) | render-review W1 | — | xr-writeback-probe |
 | M5 | A placed view of the same texels as a GPU-written texture | `placed_alias` `Over::Alias` | view of its image in the view's format | complete (unchanged) | vkback `alias_at` | — | alias.rs tests |
 | M6 | A placed view of the same texels as a copy of title memory (object texture, or another description) | `placed_alias` → `copy_over` | view of that image (one texture, one image) | **complete** (was: a second copy, filled and refilled) | C1 (one identity) | a7951b9 | `a_view_of_a_copys_texels_shows_its_image` |
-| M7 | A streamed texture gaining lower levels | `placed_view` (key with base level) | the image held from the lower level replaces the higher ones at once | **incomplete**: duplicates removed (a60d090); the new image is still filled whole. Native target: one image, levels bound as they stream (sparse residency) | held.rs, F1 | a60d090 | 139 lib tests |
+| M7 | A streamed texture gaining lower levels | `placed_view` (key with base level), `placed_grow` | one sparse resident image of the whole chain (`make_from` -> `make_streamed` for placed 2D textures held from a level above 0); a lower level grows it in place: levels bound (umem `bind_image_levels`), UNDEFINED -> GENERAL, registered again over the longer prefix, refilled with exactly the new levels' bytes `[old prefix end, new prefix end)` (the console lays a chain out smallest level first: `Layout::bytes_from`) | **complete** (GPU: sampling cost of sparse sampled textures still to measure) | held.rs, F1, tiling `bytes_from` | a60d090, e47fd2f, 5709eef | `a_streamed_texture_binds_only_the_levels_it_did_not_have`; lib 168 |
 | M8 | GPU→GPU over the same bytes, other identity (texture over texture, `written_over`) | alias census | measured only (census, `over_at_position` through aliases) | **incomplete**: awaiting the census run on a7951b9 | C9.3 | 54b7b50 | `the_objects_over_a_range_are_found_through_every_view_of_its_pages` |
-| M9 | Title GPU stores into title memory through buffer views / by address over a copy | — | not reported (C8 known gap; needs the translator's writer sets, C9.5) | **missing** (translator domain) | C8 gaps, C9.5 | — | — |
+| M9 | Title GPU stores into title memory through buffer views / by address over a copy | the translator's writer sets (`stores`, 9135e19), stores.rs `note` per op (skipped when the binding did not change) | ranges told to the derived registry at the op's Execute (`Writer::Title`); unknown sets (older translations, malformed) counted, never refusing the pipeline | **complete**; root stores the translator leaves unbounded are counted (none in the cohort; `Resources::buffer_at` routed if one appears) | C9.5; translator 9135e19 | 3563fba, 04c3fe3, 660d5bc, 244c027 | stores tests (translator's exact output, numeric form, one read per binding); `a_v15_meta_without_writer_sets_is_a_translation` |
 | M10 | Imported host memory bound into the sparse title window | umem `queue_bind` | as before | **violates** VUID-02731: the driver advertises host-allocation import for no sparse buffer (measured) | external buffer properties query, RX 7800 XT | startup fact logged (6d60969); lead's study b995dabe | — |
 | M11 | 16 GiB window buffers | umem `window` | as before | **violates** VUID-06409 (maxBufferSize 2 GiB) | vk-poc 2026-12-04, VVL | logged (6d60969); lead's study | — |
 | M12 | Budget: allocations at the card's limit (RT, textures) | `Gpu::buffer_within`, `Renderer::room` | within the limit or refused; room from retiring images, idle placed textures, unshown copies (made again when named) | **complete** for the interface; RT call sites: RT agent | C4, C11 L2 | 166bfd1 | lib tests; not run on GPU |
@@ -29,12 +29,16 @@ Status words: **complete**, **incomplete**, **missing**, **not wired**, **violat
 | M16 | Image and view lifetimes by timeline (C4) | images retire queue (TwoStep), arena, retire.rs | destroyed after the last submission that may read them and no descriptor shows them | complete (reviewed) | resource-lifetime.md | — | images, views tests |
 | M17 | Remaps under copies and GPU-written textures (C5) | derived `Cause::Mapping` | registered again, filled from the new pages, `gpu_ahead` and page marks dropped | complete | C5 | 92f9cc7, 420827c | derived tests |
 | M18 | CPU reads of title memory a GPU-written texture covers | the fault handler (xuma-gpu-vk watch/readguard.rs) | while a copy is ahead, every view of its pages has no CPU access (armed by the renderer at each GPU write, `back_read_guard` -> `umem::pagesync::read_guard`); the first read faults, `SYNC` "read" writes the copies back (by bytes), the block gets its protection back; a store or a writer of ours is synchronised and disarms | **complete** (was: missing; vkback wrote back four kinds from a table) | E2 (one identity, plain CPU reads after the fence); C3, C8.7 | this commit | readguard tests (armed/keep/opening/forget; a real read fault synchronised and run again; a store into an armed block) |
-| M19 | Block slack of image memory (2.3 GB in xr76) | images.rs `Blocks` | first fit in 256 MiB blocks | **incomplete**: waiting for the run's numbers | xr76 | — | — |
+| M19 | Block slack of image memory (2.3 GB in xr76) | images.rs `Blocks` | first fit in 256 MiB blocks | **incomplete**: waiting for the run's numbers (targets now leave the blocks' neighbours: M20) | xr76 | — | — |
+| M20 | Transient targets over shared pool pages (page-mapping batches, E3) | images.rs `pool_place`, cardpool.rs | colour and D16 targets bound plain at the card bytes of their pool run (intervals of pool offsets, shared by containment, the union once); partial overlap or a moved holder: own memory, counted; D32/D32S8 dedicated (15-17% faster), counted with `depth_over_pool` | **complete** (census on a game run to confirm the bytes) | E3; xr-target-probe 574bf3a, 72f306e, 0b79de5 | 4c84198, 72f306e, 0b79de5, 81c6652 | cardpool tests; probe forms |
+| M21 | Allocations at the card's limit (images, sparse levels) | images.rs `make_from`, `sparse_alloc` | never past the limit, never a CPU wait: blocks, memory the GPU passed, block ranges of ended images behind submitted work (first use ordered by an ALL_COMMANDS barrier, one queue), a new block within the limit, else put off and made at a later submission | **complete** (was: overrun accepted, 0f8eb21) | C4, C11 | 5709eef, cd74d53 | **GPU: xr-image-probe 20 ok (cd74d53)**; retire `the_items_behind_a_value_are_reached_in_place` |
+| M22 | Process end with calls inside the bridge | xuma-gpu-vk `bridge::close` | `vkback_bridge::ending()`: events refused, CPU-sync and remap waiters released, fence waiters woken; the two unbounded waits in 100 ms steps | **complete** (was: exit 139, xr81) | xr81 | e6018de | vkback-bridge `tests/ending.rs` |
+| M23 | xr80 vertex record (mesh 244ca58c, root view 3): head zero, tail written | page history, umem `pagewatch`, the probe's watched draws | diagnostic: the page's history since startup, its bytes every 50 ms, the title GPU stores on it, CPU vs GPU reads (integration agent) | **open**: the ISA of 244ca58c has no store (the writer is another program or none); xr81/xr82 invalid (0 pipelines, the parse regression fixed in 244c027); xr84 decides | Scarlett ISA of 244ca58c; xr80 probe-2285 | 74c8698, cd74d53, aba72c3 | pagewatch test |
 
 ## Counts
 
-complete 12 (M1-M6, M12-M17 less M7/M8), incomplete 3 (M7, M8, M19), missing 2 (M9, M18),
-violates 2 (M10, M11; under the lead's study).
+complete 18 (M1-M7, M9, M12-M18, M20-M22), incomplete 2 (M8, M19), open 1 (M23, the xr80
+defect: diagnostic run xr84), violates 2 (M10, M11; under the lead's study).
 
 ## Console evidence (2026-12-12, second session)
 
@@ -200,27 +204,23 @@ Consequences:
 * Budget: native VRAM chunks in umem's VRAM kind; derived card pages in a `Card` account of
   budget.rs, charged when umem makes them; images over them charge nothing; one heap.
 
-## Open at the end of session 2 (2026-12-12): what the next session continues
+## State at the end of session 3 (2026-12-12): what the next session continues
 
-* **xr80 zero vertex page (priority, lead):** page 0x22b2b0 shown at 3 addresses, CPU view of
-  0xc88765230 reads zero, no writer seen. Proven on the CPU: one page mapped into a pool,
-  scattered into a CPU view and page-mapping-copied to a third range is one page for writes
-  through any view and by number (`one_page_at_three_addresses_is_one_page`). No "pending
-  page-mapping copy" DirectStorage warning in xr80. Hypotheses left: (a) the bytes were written
-  into the page the destination showed *before* a queue-ordered mapping was applied (C3 gap G;
-  through a path that does not log: a kernel read or a CPU store); (b) a mapping refused
-  (`CopySource`: source page showed no physical page) left the destination on another page;
-  (c) nothing wrote it. The run that decides: `XUMA_PAGE_HISTORY=1
-  XUMA_PAGE_WATCH=0xc88765230,0xc887676b0` (every shown/hidden/remapped/DirectStorage event of
-  those pages and of every view of the physical pages they show, logged as it happens).
-* **M7:** image side done (`make_streamed`, `grow`); still to wire in renderer/placed.rs: one
-  texture per (address, description) for 2D streamed placed textures, `grow` instead of a new
-  texture when a lower level is named, re-registration over the longer prefix, and
-  `fills.owe(id, Part{exact: grow's ranges})` + refill.
-* **M20:** waits for `xr-target-probe` (compression of page-bound targets). Every M20 card page
-  is derived (no native VRAM title page on this title, b995dabe); M18's read guards and the SYNC
-  write-backs cover their CPU side.
-* **M9:** consumer side wired; waits for the translator's `stores` field (spec above).
+* **M23, the xr80 vertex record (priority).** Evidence: the Scarlett ISA of mesh 244ca58c has no
+  store and no atomic, so the record's head (+0..+0x60, zero) comes from another writer or none;
+  its tail is written. xr81 and xr82 are invalid: they made no pipeline, because every v15 meta
+  carries `stores` as a number and the M9 parser refused it (fixed in 244c027; 660d5bc came after
+  0b79de5). xr82 watched xr80's addresses, which differ from run to run. Next: the integration
+  agent's probe calls `umem::pagewatch::request(range.0)` for each named range of a watched draw
+  (one line). Then run xr84 with `XUMA_PAGE_HISTORY=1 XUMA_PROBE_SHADERS=244ca58c`, after
+  xr-pipe-probe passes on the store. Reading: bytes changing gives a writer and its time; a "title
+  GPU store covers" line gives our GPU's writer; CPU and GPU reads differing gives a C1 split
+  (ours). vkback only if all three are empty.
+* **M20:** done in code; a game run's census confirms the bytes (pooled against own target
+  bytes, `pool_*`, `depth_dedicated`, `depth_over_pool`).
+* **M7:** wired; the sampling cost of sparse sampled textures is to be measured (the integrator
+  offered a probe form).
+* **M8, M19:** need a run's census.
 
 ## M9: what the translator gives (C9.5 writer sets), for agent 9895ae30
 
