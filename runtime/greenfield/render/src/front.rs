@@ -216,7 +216,9 @@ pub struct ListBuilder {
     pipeline: u64,
     heap_start: u64,
     bound: vk::Pipeline,
-    offsets_for: vk::PipelineLayout,
+    /// The layout the descriptor buffers are bound for, per bind point (graphics, compute): each
+    /// point has its own bindings, though both use the same layouts.
+    offsets_for: [vk::PipelineLayout; 2],
     last_push: [u32; PUSH_WORDS],
     last_push_len: u8,
     last_push_layout: vk::PipelineLayout,
@@ -314,7 +316,7 @@ impl Default for ListBuilder {
             pipeline: 0,
             heap_start: 0,
             bound: vk::Pipeline::null(),
-            offsets_for: vk::PipelineLayout::null(),
+            offsets_for: [vk::PipelineLayout::null(); 2],
             last_push: [0; PUSH_WORDS],
             last_push_len: 0,
             last_push_layout: vk::PipelineLayout::null(),
@@ -366,7 +368,7 @@ impl ListBuilder {
         self.pipeline = initial_pipeline;
         self.heap_start = 0;
         self.bound = vk::Pipeline::null();
-        self.offsets_for = vk::PipelineLayout::null();
+        self.offsets_for = [vk::PipelineLayout::null(); 2];
         self.last_push_len = 0;
         self.last_push_layout = vk::PipelineLayout::null();
         self.gfx = Gfx::default();
@@ -722,7 +724,7 @@ impl ListBuilder {
                     self.tape.op(Op::Rt(at));
                     // The inputs' pass binds a compute pipeline and push block of its own.
                     self.bound = vk::Pipeline::null();
-                    self.offsets_for = vk::PipelineLayout::null();
+                    self.offsets_for = [vk::PipelineLayout::null(); 2];
                     self.last_push_layout = vk::PipelineLayout::null();
                 }
                 for &(address, value) in &r.postbuild {
@@ -765,12 +767,13 @@ impl ListBuilder {
             self.bound = p.pipeline;
             self.stats.binds += 1;
         }
-        if self.offsets_for != p.layout {
+        let bound_for = &mut self.offsets_for[usize::from(point == vk::PipelineBindPoint::COMPUTE)];
+        if *bound_for != p.layout {
+            *bound_for = p.layout;
             // Sets 0 and 1: the resource and sampler descriptor buffers, from their starts; set 2:
             // the pipeline's static samplers, embedded in its layout.
             self.tape.descriptor_offsets(point, p.layout, 0, &[0, 0]);
             self.tape.op(Op::EmbeddedSamplers { point, layout: p.layout, set: 2 });
-            self.offsets_for = p.layout;
         }
         Some(p)
     }
@@ -930,7 +933,7 @@ impl ListBuilder {
         self.tape.generated.push(generated);
         self.tape.op(Op::IndirectPass { at, pipeline: pass_pipeline, layout: pass_layout });
         self.bound = pass_pipeline;
-        self.offsets_for = vk::PipelineLayout::null();
+        self.offsets_for = [vk::PipelineLayout::null(); 2];
         self.last_push_layout = vk::PipelineLayout::null();
         // The title's pipeline and state; the commands' own push words, vertex and index
         // buffers come from the generated stream.
@@ -1570,6 +1573,58 @@ mod tests {
         }
         fn rt_record(&self, list: u32, ordinal: u32) -> Option<&crate::rt::RtRecord> {
             (list == 0 && ordinal == 0).then_some(&self.1)
+        }
+    }
+
+    /// A compute and a graphics pipeline of one layout.
+    struct Both(Cat, PipelineEntry);
+    impl Catalog for Both {
+        fn pipeline(&self, id: u64) -> Option<&PipelineEntry> {
+            if id == 8 { Some(&self.1) } else { self.0.pipeline(id) }
+        }
+        fn view_heap_start(&self, id: u64) -> Option<u64> {
+            self.0.view_heap_start(id)
+        }
+        fn buffer(&self, id: u64) -> Option<BufferRes> {
+            self.0.buffer(id)
+        }
+        fn locate(&self, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
+            self.0.locate(address, len)
+        }
+        fn push_ctx(&self) -> PushCtx {
+            self.0.push_ctx()
+        }
+        fn target(&self, r: u64, d: &[u32; 6], depth: bool) -> Option<TargetInfo> {
+            self.0.target(r, d, depth)
+        }
+        fn image(&self, id: u64) -> Option<ImageRef> {
+            self.0.image(id)
+        }
+        fn signature(&self, id: u64) -> Option<&Signature> {
+            self.0.signature(id)
+        }
+    }
+
+    /// One layout tracked for both bind points left the graphics one without descriptors in every
+    /// list that had dispatched first: pixel shaders read slots at random (xr30-xr72).
+    #[test]
+    fn each_bind_point_gets_its_descriptors_though_the_layout_is_the_same() {
+        let compute = cat();
+        let graphics = PipelineEntry { pipeline: vk::Pipeline::from_raw(8), point: vk::PipelineBindPoint::GRAPHICS, stages: vk::ShaderStageFlags::ALL_GRAPHICS, ..cat().p };
+        let c = Both(compute, graphics);
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        for _ in 0..2 {
+            b.pipeline = 7;
+            b.bind(&c, vk::PipelineBindPoint::COMPUTE).unwrap();
+            b.pipeline = 8;
+            b.bind(&c, vk::PipelineBindPoint::GRAPHICS).unwrap();
+        }
+        let t = b.finish();
+        for want in [vk::PipelineBindPoint::COMPUTE, vk::PipelineBindPoint::GRAPHICS] {
+            let offsets = t.ops.iter().filter(|o| matches!(o, Op::DescriptorOffsets { point, .. } if *point == want)).count();
+            let samplers = t.ops.iter().filter(|o| matches!(o, Op::EmbeddedSamplers { point, .. } if *point == want)).count();
+            assert_eq!((offsets, samplers), (1, 1), "{want:?}");
         }
     }
 
