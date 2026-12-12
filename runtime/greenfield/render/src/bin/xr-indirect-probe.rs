@@ -83,7 +83,8 @@ fn main() {
 
     let prog = program(&sig, &push, &[0; PUSH_WORDS], GROUP, 0).expect("program");
     println!("program: {} words per command, push {} words", prog.out_words(), prog.push_len);
-    let mut dgc = Dgc::new(&g).expect("device-generated commands");
+    let report = xuma_render::indirect::Report::new(&g).expect("report");
+    let mut dgc = Dgc::new(&g, report.clone()).expect("device-generated commands");
     dgc.round(1, 0);
     let generated = dgc.prepare(&prog, stride, max, args.addr, count.addr, pipeline, layout, vk::ShaderStageFlags::COMPUTE, 0, zero.addr).expect("prepare");
     println!("stream {} B, preprocess {} B", generated.stream_size, generated.preprocess_size);
@@ -127,10 +128,15 @@ fn main() {
             println!("command {i} wrote the other view too: {other:?} WRONG");
         }
     }
-    let refused = dgc.refused();
+    let refused = report.refused();
     if refused.0 != 1 || refused.1[1..] != [u32::MAX; 3] {
         ok = false;
         println!("the unfilled record's report: {refused:x?} WRONG");
+    }
+    // The first command's groups, as the title's memory holds them.
+    if report.size_of(generated.slot) != 1 {
+        ok = false;
+        println!("the first command's size: {} WRONG", report.size_of(generated.slot));
     }
     println!("{}", if ok { "xr-indirect-probe: every command ran with its own state" } else { "xr-indirect-probe: FAILED" });
     std::process::exit(if ok { 0 } else { 1 });

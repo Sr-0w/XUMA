@@ -450,6 +450,10 @@ impl Tape {
                     let g = &self.generated[at as usize];
                     args = [g.max.into(), g.stream, g.count];
                 }
+                if let Op::IndirectPass { at, .. } = *o {
+                    let g = &self.generated[at as usize];
+                    args = [at.into(), g.slot.into(), g.max.into()];
+                }
                 let pipeline = match bound {
                     Bound::Graphics => graphics,
                     Bound::Compute => compute,

@@ -1,0 +1,63 @@
+#version 460
+// What a shader sees of placed texture records (xuma-debug, the probe frame): for each record, the
+// lookup in the placed table the translated shaders make (vkshader `placed_hash`, PLACED_PROBES),
+// the texture its descriptor shows (size, its middle texel) and that texture through the title's
+// first samplers. Run by renderer/probe_frame.rs on an idle GPU; the CPU's own reading of the same
+// table and images is beside it in the file.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+const uint SAMPLERS = 8u;
+// Words out per record: found (1 or 0), heap index, width, height, the texel (4 floats), then 4
+// floats a sampler.
+const uint OUT = 8u + 4u * SAMPLERS;
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform texture2D views[];
+layout(set = 1, binding = 0) uniform sampler samplers[];
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform P {
+    uint64_t tables;
+    uint64_t records; // pairs of words
+    uint64_t outp;
+    uint keys;        // PLACED_KEYS
+    uint entries;     // PLACED_TABLE_ENTRIES
+    uint probes;      // PLACED_PROBES
+} p;
+
+void put(uint at, vec4 v) {
+    for (uint k = 0u; k < 4u; ++k) {
+        Words(p.outp).w[at + k] = floatBitsToUint(v[k]);
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint w0 = Words(p.records).w[2u * i], w1 = Words(p.records).w[2u * i + 1u];
+    uint h = (w0 * 0x9E3779B1u) ^ (w1 * 0x85EBCA6Bu);
+    uint e = h >> 14, hop = (h & (p.entries - 1u)) | 1u;
+    uint found = 0u, slot = 0u;
+    for (uint k = 0u; k < p.probes; ++k) {
+        uint at = (p.keys >> 2) + 4u * ((e + k * hop) & (p.entries - 1u));
+        if (Words(p.tables).w[at] == w0 && Words(p.tables).w[at + 1u] == w1) {
+            found = 1u;
+            slot = Words(p.tables).w[at + 2u];
+            break;
+        }
+    }
+    uint o = i * OUT;
+    Words(p.outp).w[o] = found;
+    Words(p.outp).w[o + 1u] = slot;
+    if (found == 0u) {
+        return;
+    }
+    ivec2 size = textureSize(views[nonuniformEXT(slot)], 0);
+    Words(p.outp).w[o + 2u] = uint(size.x);
+    Words(p.outp).w[o + 3u] = uint(size.y);
+    put(o + 4u, texelFetch(views[nonuniformEXT(slot)], size / 2, 0));
+    for (uint s = 0u; s < SAMPLERS; ++s) {
+        put(o + 8u + 4u * s, textureLod(sampler2D(views[nonuniformEXT(slot)], samplers[nonuniformEXT(s)]), vec2(0.5), 0.0));
+    }
+}

@@ -35,12 +35,12 @@ pub struct Worker {
 unsafe impl Send for Worker {}
 
 impl Worker {
-    pub fn new(g: &Arc<Gpu>) -> Result<Worker, String> {
+    pub fn new(g: &Arc<Gpu>, report: &Arc<crate::indirect::Report>) -> Result<Worker, String> {
         // SAFETY: object creation on a live device.
         let pool = unsafe { g.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(g.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("worker pool: {e}"))?;
         let mut builder = ListBuilder::default();
         // ExecuteIndirect's signatures need device-generated commands: no worker without them.
-        builder.dgc = Some(crate::indirect::Dgc::new(g)?);
+        builder.dgc = Some(crate::indirect::Dgc::new(g, report.clone())?);
         Ok(Worker { builder, scratch: Scratch::default(), pool, in_flight: VecDeque::new() })
     }
 
@@ -182,10 +182,6 @@ impl Job for ListJob {
                 }
                 Err(_) => undecoded += 1,
             }
-        }
-        if let Some((n, first)) = w.builder.dgc.as_mut().map(crate::indirect::Dgc::refused_since).filter(|r| r.0 > 0) {
-            w.builder.stats.indirect_run_empty += u64::from(n);
-            w.builder.indirect_error.get_or_insert_with(|| format!("a command run empty, its sizes past what can run: rewrite op {}, words {:x?}", first[0], &first[1..]));
         }
         let stats = w.builder.stats;
         let stamps = std::mem::take(&mut w.builder.stamps);

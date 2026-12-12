@@ -234,6 +234,95 @@ impl Renderer {
         }
     }
 
+    /// Runs what `record` records, after everything submitted so far, and waits for the queue (a
+    /// debug frame).
+    fn run_now(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), vk::Result> {
+        // SAFETY: a command buffer of the renderer's pool recorded on its thread, submitted to its
+        // queue and waited for.
+        unsafe {
+            let d = &self.g.dev;
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1))?[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let all = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[all]));
+            record(d, cb);
+            d.end_command_buffer(cb)?;
+            d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).and_then(|()| d.queue_wait_idle(self.queue))?;
+            d.free_command_buffers(self.pool, &[cb]);
+        }
+        Ok(())
+    }
+
+    /// What a shader sees of the placed texture records `records` (`shaders/probe_lookup.comp`):
+    /// the lookup, the texture its descriptor shows and its middle through the first samplers.
+    pub(super) fn gpu_lookups(&self, records: &[(u32, u32)]) -> Vec<String> {
+        const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe_lookup.spv"));
+        const SAMPLERS: usize = 8;
+        const OUT: usize = 8 + 4 * SAMPLERS;
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let n = records.len();
+        let run = || -> Result<Vec<u32>, String> {
+            let e = |x: vk::Result| x.to_string();
+            let (at_out, bytes) = (8 * n as u64, (8 * n + 4 * OUT * n) as u64);
+            let buf = self.g.buffer(umem::budget::Account::Other("xuma probe"), bytes, vk::BufferUsageFlags::STORAGE_BUFFER, crate::gpu::Place::Host)?;
+            let d = &self.g.dev;
+            // SAFETY: a mapped buffer of `bytes`; objects made, used by one submission that is
+            // waited for, and destroyed.
+            unsafe {
+                std::ptr::write_bytes(buf.ptr, 0, bytes as usize);
+                for (k, r) in records.iter().enumerate() {
+                    buf.write(8 * k as u64, &(u64::from(r.0) | u64::from(r.1) << 32).to_le_bytes());
+                }
+                let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
+                let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&self.heap.sets).push_constant_ranges(&range), None).map_err(e)?;
+                let code: Vec<u32> = SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(e)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(layout);
+                let made = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+                d.destroy_shader_module(module, None);
+                let pipeline = made.map_err(|(_, x)| e(x))?[0];
+                let mut push = [0u8; 40];
+                for (k, v) in [self.heap.tables.addr, buf.addr, buf.addr + at_out].iter().enumerate() {
+                    push[8 * k..8 * k + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                for (k, v) in [vkshader::emit::PLACED_KEYS, vkshader::emit::PLACED_TABLE_ENTRIES, vkshader::emit::PLACED_PROBES].iter().enumerate() {
+                    push[24 + 4 * k..28 + 4 * k].copy_from_slice(&v.to_le_bytes());
+                }
+                let r = self.run_now(|d, cb| {
+                    self.g.db.cmd_bind_descriptor_buffers(cb, &self.heap.bindings());
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    self.g.db.cmd_set_descriptor_buffer_offsets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[0, 1], &[0, 0]);
+                    d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+                    d.cmd_dispatch(cb, n as u32, 1, 1);
+                });
+                let words = std::slice::from_raw_parts(buf.ptr.add(at_out as usize).cast::<u32>(), OUT * n).to_vec();
+                d.destroy_pipeline(pipeline, None);
+                d.destroy_pipeline_layout(layout, None);
+                self.g.destroy(buf);
+                r.map_err(e).map(|()| words)
+            }
+        };
+        let words = match run() {
+            Ok(w) => w,
+            Err(e) => return vec![format!("gpu lookups: {e}")],
+        };
+        let four = |w: &[u32]| w.iter().map(|&x| format!("{:.3}", f32::from_bits(x))).collect::<Vec<_>>().join(" ");
+        records
+            .iter()
+            .zip(words.chunks_exact(OUT))
+            .map(|(r, w)| {
+                if w[0] == 0 {
+                    return format!("gpu ({:#x} {:#x}) NOT FOUND", r.0, r.1);
+                }
+                let sampled: Vec<String> = (0..SAMPLERS).map(|s| format!("s{s} ({})", four(&w[8 + 4 * s..12 + 4 * s]))).collect();
+                format!("gpu ({:#x} {:#x}) descriptor {} {}x{} middle ({}) {}", r.0, r.1, w[1], w[2], w[3], four(&w[4..8]), sampled.join(" "))
+            })
+            .collect()
+    }
+
     /// What the images `ids` hold on the GPU now (a debug frame: the GPU is idle): of a square in
     /// the middle of their first level, the bytes that are not zero and the first ones.
     pub(super) fn image_contents(&self, ids: &[u64]) -> Vec<String> {
@@ -248,17 +337,11 @@ impl Renderer {
             Ok(b) => b,
             Err(e) => return vec![format!("image contents: no readback buffer ({e})")],
         };
-        // SAFETY: a command buffer of the renderer's pool recorded on its thread, submitted to its
-        // queue and waited for; the images are in GENERAL, their layout between submissions, and
-        // the regions lie inside them and the buffer.
+        // SAFETY: the images are in GENERAL, their layout between submissions, and the regions lie
+        // inside them and the buffer.
         let done = unsafe {
             std::ptr::write_bytes(buf.ptr, 0, (EACH * images.len() as u64) as usize);
-            (|| -> Result<(), vk::Result> {
-                let d = &self.g.dev;
-                let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1))?[0];
-                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-                let all = vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ);
-                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&[all]));
+            self.run_now(|d, cb| {
                 for (k, (_, i)) in images.iter().enumerate() {
                     // Block formats copy whole blocks: the corner on a multiple of 4.
                     let at = |e: u32| (e.saturating_sub(SIDE) / 2) & !3;
@@ -269,13 +352,7 @@ impl Renderer {
                         .image_extent(vk::Extent3D { width: SIDE.min(i.extent.width), height: SIDE.min(i.extent.height), depth: 1 });
                     d.cmd_copy_image_to_buffer(cb, i.image, vk::ImageLayout::GENERAL, buf.buf, &[region]);
                 }
-                d.end_command_buffer(cb)?;
-                let r = d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[cb])], vk::Fence::null()).and_then(|()| d.queue_wait_idle(self.queue));
-                if r.is_ok() {
-                    d.free_command_buffers(self.pool, &[cb]);
-                }
-                r
-            })()
+            })
         };
         let mut out = Vec::new();
         for (k, (id, i)) in images.iter().enumerate() {

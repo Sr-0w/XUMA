@@ -29,7 +29,10 @@ layout(push_constant) uniform P {
     uint in_stride;
     uint out_words;
     uint row;           // invocations per row of the dispatch grid
-    uint64_t report;    // records run empty: their number, then the first one (kind, four words)
+    uint64_t report;    // records run empty: their number, then the first one (kind, three words);
+                        // from word 16, the first size of each call's first command, by `slot`
+    uint slot;
+    uint pad;
 } p;
 
 const uint OP_BASE = 0u;
@@ -69,11 +72,27 @@ uint commands() {
     return min(Words(p.count).w[0], p.max);
 }
 
+// The byte offset of the draw or dispatch in a command (its first size word's source).
+uint prog_run_word() {
+    Words prog = Words(p.program);
+    for (uint k = 0u; k < p.out_words; ++k) {
+        uint op = prog.w[2u * k] & 15u;
+        if (op == OP_MESH || ((op == OP_GROUPS || op == OP_DRAW) && prog.w[2u * k + 1u] == 0u)) {
+            return prog.w[2u * k] >> 4;
+        }
+    }
+    return 0u;
+}
+
 void main() {
     uint gid = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * p.row;
     uint n = commands();
     if (gid == 0u) {
         Words(p.out_count).w[0] = n;
+    }
+    if (gid == 0u) {
+        uint k = prog_run_word();
+        Words(p.report).w[16u + p.slot] = n == 0u ? 0u : Words(p.args + uint64_t(k)).w[0];
     }
     uint cmd = gid / p.out_words;
     uint word = gid - cmd * p.out_words;

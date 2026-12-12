@@ -70,8 +70,8 @@ impl Steps {
     }
 
     /// The commands the GPU had begun and not finished, from the ids it wrote last, in the order
-    /// the GPU runs them (by submission, then list). `name` says a pipeline in words.
-    pub fn report(&self, started: u32, finished: u32, name: impl Fn(u64) -> String) -> Vec<String> {
+    /// the GPU runs them (by submission, then list). `name` says a step's pipeline in words.
+    pub fn report(&self, started: u32, finished: u32, name: impl Fn(&Step) -> String) -> Vec<String> {
         let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
         // The setup (position 0xFF) runs before the lists of its submission.
         let mut order: Vec<&ListSteps> = lists.iter().collect();
@@ -85,7 +85,7 @@ impl Steps {
         let mut out = vec![format!("{} commands started and not finished (ids {finished}..{started})", (b + 1).saturating_sub(from))];
         for (l, k) in all.iter().take(b + 1).skip(from).take(REPORTED) {
             let s = l.steps[*k];
-            out.push(format!("value {} list {} op {} {} {:?} {}", l.value, l.pos, s.op, s.what, s.args, if s.pipeline == 0 { String::new() } else { name(s.pipeline) }));
+            out.push(format!("value {} list {} op {} {} {:?} {}", l.value, l.pos, s.op, s.what, s.args, name(&s)));
         }
         out
     }
@@ -160,7 +160,7 @@ mod tests {
         let late = s.keep(5, 1, vec![step(0), step(1)]);
         let early = s.keep(5, 0, vec![step(10), step(11)]);
         let setup = s.keep(5, 0xFF, vec![step(20)]);
-        let r = s.report(late, setup, |p| format!("pipe {p}"));
+        let r = s.report(late, setup, |s| format!("pipe {}", s.pipeline));
         assert_eq!(r.len(), 4, "{r:?}");
         assert!(r[1].contains("list 0 op 10") && r[2].contains("list 0 op 11") && r[3].contains("list 1 op 0 dispatch [1, 1, 1] pipe 7"), "{r:?}");
         assert!(s.report(early + 1, early + 1, |_| String::new())[0].starts_with("0 commands"));

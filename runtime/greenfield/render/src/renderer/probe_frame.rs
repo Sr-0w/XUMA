@@ -104,7 +104,20 @@ impl Renderer {
                     named.push(id);
                 }
             }
-            let contents = if waited { self.image_contents(&named) } else { Vec::new() };
+            let mut contents = if waited { self.image_contents(&named) } else { Vec::new() };
+            // The placed records the draws name, looked up and sampled by a shader.
+            let mut records: Vec<(u32, u32)> = Vec::new();
+            for r in inputs.iter().flat_map(|l| l.split("placed at ").skip(1)).filter_map(|t| t.split('(').nth(1)) {
+                let mut w = r.split(' ').filter_map(|h| u32::from_str_radix(h.strip_prefix("0x")?, 16).ok());
+                if let (Some(a), Some(b)) = (w.next(), w.next()) {
+                    if records.len() < IMAGES && !records.contains(&(a, b)) {
+                        records.push((a, b));
+                    }
+                }
+            }
+            if waited {
+                contents.extend(self.gpu_lookups(&records));
+            }
             // The title's state of each graphics pipeline the draws name.
             let mut states: Vec<String> = Vec::new();
             for id in inputs.iter().filter_map(|l| l.split(" pipeline 0x").nth(1)).filter_map(|t| u64::from_str_radix(t.split(' ').next()?, 16).ok()) {

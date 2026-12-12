@@ -154,9 +154,6 @@ pub struct ListStats {
     pub indirect_refused: u64,
     /// ExecuteIndirect calls whose generated commands could not be prepared (memory, layout).
     pub indirect_failed: u64,
-    /// Commands of ExecuteIndirect calls run empty: their sizes are past what can run (a record
-    /// the title has not filled). Told by the GPU, a few rounds later.
-    pub indirect_run_empty: u64,
     /// ExecuteIndirect calls run through device-generated commands.
     pub generated: u64,
     /// Ray tracing: postbuild answers written, answers of an unknown kind, builds and copies not
@@ -200,7 +197,6 @@ impl ListStats {
         self.indirect += o.indirect;
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
-        self.indirect_run_empty += o.indirect_run_empty;
         self.generated += o.generated;
         self.rt_postbuild += o.rt_postbuild;
         self.rt_postbuild_unknown += o.rt_postbuild_unknown;
@@ -412,19 +408,13 @@ impl ListBuilder {
 
     /// Probe frame: after a barrier that ends shader writes, the squares of the textures it
     /// names, when a dispatch ran since the last one.
-    fn probe_after_compute(&mut self, list: &[ResBarrier], cat: &dyn Catalog) {
-        const UNORDERED: u32 = 0x8;
+    fn probe_after_compute(&mut self, written: &[u64], cat: &dyn Catalog) {
         let ran = self.stats.dispatches + self.stats.indirect;
         if std::mem::replace(&mut self.probe_ran, ran) == ran {
             return;
         }
         let mut images: Vec<(vk::Image, vk::Format, vk::Extent2D, vk::ImageSubresourceLayers)> = Vec::new();
-        for b in list {
-            let resource = match *b {
-                ResBarrier::Transition { resource, before, .. } if before & UNORDERED != 0 => resource,
-                ResBarrier::Uav { resource } => resource,
-                _ => continue,
-            };
+        for &resource in written {
             if let Some(i) = cat.image(resource).filter(|i| i.samples <= 1 && i.extent.depth == 1) {
                 let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
                 if i.aspect.contains(vk::ImageAspectFlags::COLOR) && !images.iter().any(|&(x, ..)| x == i.image) {
@@ -512,7 +502,13 @@ impl ListBuilder {
                 self.end_pass();
                 self.barrier(b);
                 if self.probe.is_some() {
-                    self.probe_after_compute(b, cat);
+                    const UNORDERED: u32 = 0x8;
+                    let written: Vec<u64> = b.iter().filter_map(|b| match *b {
+                        ResBarrier::Transition { resource, before, .. } if before & UNORDERED != 0 => Some(resource),
+                        ResBarrier::Uav { resource } => Some(resource),
+                        _ => None,
+                    }).collect();
+                    self.probe_after_compute(&written, cat);
                 }
             }
             Call::BarrierGroupsFull { groups } => {
@@ -533,6 +529,15 @@ impl ListBuilder {
                 if let Some(m) = m {
                     self.tape.barrier(&[m], &[]);
                     self.stats.barriers += 1;
+                }
+                if self.probe.is_some() {
+                    // (The access bit of unordered access.)
+                    const UNORDERED: u32 = 0x10;
+                    let written: Vec<u64> = groups.iter().flat_map(|g| &g.barriers).filter_map(|b| match *b {
+                        frame::d3d::GroupBarrier::Texture { resource, access, .. } if access[0] & UNORDERED != 0 || access[0] == 0 => Some(resource),
+                        _ => None,
+                    }).collect();
+                    self.probe_after_compute(&written, cat);
                 }
             }
             // Groups without their contents: the whole of every stage waits (correct, wide).

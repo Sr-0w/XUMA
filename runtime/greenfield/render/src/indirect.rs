@@ -320,7 +320,7 @@ struct LayoutKey {
 }
 
 /// Bytes of the rewrite pass's push block.
-pub const PASS_BYTES: usize = 80;
+pub const PASS_BYTES: usize = 88;
 
 /// What a worker records for an ExecuteIndirect run through device-generated commands.
 #[derive(Clone, Copy)]
@@ -340,6 +340,42 @@ pub struct Generated {
     pub preprocess_size: u64,
     pub max: u32,
     pub count: u64,
+    /// Its place in the report ([`Report::size_of`]).
+    pub slot: u32,
+}
+
+/// What the rewrite passes of every worker tell the host (`indirect.comp`).
+pub struct Report {
+    buffer: crate::gpu::Buffer,
+    next: std::sync::atomic::AtomicU32,
+}
+
+/// Calls whose first size is kept: more than the submissions in flight hold.
+const REPORT_SLOTS: u32 = 1 << 16;
+
+impl Report {
+    pub fn new(g: &Gpu) -> Result<Arc<Report>, String> {
+        let buffer = g.buffer(umem::budget::Account::Other("xuma indirect report"), 4 * (16 + u64::from(REPORT_SLOTS)), vk::BufferUsageFlags::STORAGE_BUFFER, Place::Host)?;
+        // SAFETY: a mapped buffer nothing uses yet.
+        unsafe { std::ptr::write_bytes(buffer.ptr, 0, buffer.size as usize) };
+        Ok(Arc::new(Report { buffer, next: Default::default() }))
+    }
+
+    fn word(&self, i: u32) -> u32 {
+        // SAFETY: inside the mapped buffer (callers' indices are); the shader writes whole words.
+        unsafe { std::ptr::read_volatile(self.buffer.ptr.cast::<u32>().add(i as usize)) }
+    }
+
+    /// The commands run empty since the start, their sizes past what can run, and the first one
+    /// (its rewrite op, three words).
+    pub fn refused(&self) -> (u32, [u32; 4]) {
+        (self.word(0), [self.word(1), self.word(2), self.word(3), self.word(4)])
+    }
+
+    /// The first size (groups in x, vertices) the title's memory held for the call of slot `slot`.
+    pub fn size_of(&self, slot: u32) -> u32 {
+        self.word(16 + slot % REPORT_SLOTS)
+    }
 }
 
 impl Generated {
@@ -399,10 +435,7 @@ pub struct Dgc {
     sizes: HashMap<(dgc::IndirectCommandsLayoutEXT, vk::Pipeline, u32), (u64, u64, u32)>,
     upload: Ring,
     device: Ring,
-    /// Records the rewrite ran empty (`indirect.comp`): their number, then the first one.
-    report: crate::gpu::Buffer,
-    /// Of those, the ones already counted ([`Dgc::refused_since`]).
-    counted: u32,
+    report: Arc<Report>,
     value: u64,
     done: u64,
 }
@@ -411,7 +444,7 @@ pub struct Dgc {
 unsafe impl Send for Dgc {}
 
 impl Dgc {
-    pub fn new(g: &Arc<Gpu>) -> Result<Dgc, String> {
+    pub fn new(g: &Arc<Gpu>, report: Arc<Report>) -> Result<Dgc, String> {
         if !umem::device_generated_commands() {
             return Err("the device has no VK_EXT_device_generated_commands (ExecuteIndirect's signatures need it)".into());
         }
@@ -437,29 +470,10 @@ impl Dgc {
             sizes: HashMap::new(),
             upload: Ring::new("xuma indirect programs", vk::BufferUsageFlags::STORAGE_BUFFER, vk::BufferUsageFlags2KHR::empty(), Place::Upload, 1 << 20),
             device: Ring::new("xuma indirect commands", vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER, dgc::BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT, Place::Device, 16 << 20),
-            report: {
-                let b = g.buffer(umem::budget::Account::Other("xuma indirect report"), 64, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS, Place::Upload)?;
-                // SAFETY: a mapped buffer of 64 bytes nothing uses yet.
-                unsafe { std::ptr::write_bytes(b.ptr, 0, 64) };
-                b
-            },
-            counted: 0,
+            report,
             value: 0,
             done: 0,
         })
-    }
-
-    /// The commands run empty since the start, their sizes past what can run, and the first one.
-    pub fn refused(&self) -> (u32, [u32; 4]) {
-        // SAFETY: host-coherent words the shader writes; read as they are now.
-        let w = unsafe { std::slice::from_raw_parts(self.report.ptr.cast::<u32>(), 5) };
-        (w[0], [w[1], w[2], w[3], w[4]])
-    }
-
-    /// The commands run empty since the last call, and the first one ever.
-    pub fn refused_since(&mut self) -> (u32, [u32; 4]) {
-        let (n, first) = self.refused();
-        (n.wrapping_sub(std::mem::replace(&mut self.counted, n)), first)
     }
 
     /// The round's timeline value and the GPU's progress.
@@ -589,8 +603,10 @@ impl Dgc {
         for (k, v) in [max, stride, p.out_words(), row as u32].iter().enumerate() {
             pass[56 + 4 * k..60 + 4 * k].copy_from_slice(&v.to_le_bytes());
         }
-        pass[72..80].copy_from_slice(&self.report.addr.to_le_bytes());
-        Ok(Generated { pass, groups, layout, pipeline, stages, stream, stream_size, stream_buffer, stream_offset: so, preprocess, preprocess_size: pre_size, max, count: out_count })
+        pass[72..80].copy_from_slice(&self.report.buffer.addr.to_le_bytes());
+        let slot = self.report.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % REPORT_SLOTS;
+        pass[80..84].copy_from_slice(&slot.to_le_bytes());
+        Ok(Generated { pass, groups, layout, pipeline, stages, stream, stream_size, stream_buffer, stream_offset: so, preprocess, preprocess_size: pre_size, max, count: out_count, slot })
     }
 }
 

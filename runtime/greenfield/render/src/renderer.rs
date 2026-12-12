@@ -185,6 +185,8 @@ pub struct Renderer {
     rt: Option<crate::rt::Rt>,
     crumbs: Option<crate::crumbs::Crumbs>,
     crumb_buffer: crate::gpu::Buffer,
+    /// What the indirect rewrites told (commands run empty, sizes).
+    indirect_report: Arc<crate::indirect::Report>,
     /// Live textures' title memory: start to (end, resource), for the aliasing counts.
     texture_spans: std::collections::BTreeMap<u64, (u64, u64)>,
     span_of: FxMap<u64, u64>,
@@ -304,9 +306,10 @@ impl Renderer {
         let mesh = ash::ext::mesh_shader::Device::new(&g.instance, &g.dev);
         // Workers: the cores the title's threads leave (the front thread works in every round too).
         let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(4).clamp(1, 8);
-        let ctxs = (0..n).map(|_| crate::parallel::Worker::new(&g)).collect::<Result<Vec<_>, _>>()?;
+        let indirect_report = crate::indirect::Report::new(&g)?;
+        let ctxs = (0..n).map(|_| crate::parallel::Worker::new(&g, &indirect_report)).collect::<Result<Vec<_>, _>>()?;
         let workers = crate::workers::Pool::new(ctxs, "xuma-list").map_err(|e| format!("workers: {e}"))?;
-        let front_worker = crate::parallel::Worker::new(&g)?;
+        let front_worker = crate::parallel::Worker::new(&g, &indirect_report)?;
         let g_ref = g.clone();
         let t = Tables {
             mem: mem.clone(),
@@ -375,6 +378,7 @@ impl Renderer {
             rt,
             crumbs,
             crumb_buffer,
+            indirect_report,
             texture_spans: std::collections::BTreeMap::new(),
             span_of: FxMap::default(),
             flight: std::collections::VecDeque::new(),
@@ -1106,8 +1110,15 @@ impl Renderer {
             // SAFETY: host-coherent words the GPU wrote; read as they are.
             let w = unsafe { std::slice::from_raw_parts(self.crumb_buffer.ptr.cast::<u32>(), 4) };
             eprintln!("xuma-render: breadcrumbs: last started {} ({:#x}), last finished {} ({:#x})", crate::crumbs::describe(w[0]), w[0], crate::crumbs::describe(w[1]), w[1]);
-            let shaders = |p: u64| {
+            let shaders = |s: &crate::crumbs::Step| {
                 use ash::vk::Handle;
+                if s.what == "generated: rewrite pass" {
+                    return format!("first size {}", self.indirect_report.size_of(s.args[1] as u32));
+                }
+                let p = s.pipeline;
+                if p == 0 {
+                    return String::new();
+                }
                 let id = self.t.entries.iter().find(|(_, e)| e.pipeline.as_raw() == p).map(|(id, _)| *id);
                 let names = id.and_then(|id| self.sources.get(&id)).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect::<Vec<_>>().join(" "));
                 names.unwrap_or_else(|| format!("pipeline {p:#x} (the renderer's own)"))
@@ -1383,7 +1394,7 @@ impl Renderer {
             ("pages_changed_under_sent_work", umem::inflight::stats().changed),
             ("indirect_refused", l.indirect_refused),
             ("indirect_failed", l.indirect_failed),
-            ("indirect_run_empty", l.indirect_run_empty),
+            ("indirect_run_empty", u64::from(self.indirect_report.refused().0)),
             ("rt_builds_pending", l.rt_builds_pending),
             ("rt_copies_pending", l.rt_copies_pending),
             ("rt_builds_failed", self.rt.as_ref().map_or(0, |r| r.stats.builds_failed)),
