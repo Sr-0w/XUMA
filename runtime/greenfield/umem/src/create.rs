@@ -174,6 +174,17 @@ impl Memory {
                     f.memory_priority == vk::TRUE
                 };
                 if prio_ok { exts.push(ash::ext::memory_priority::NAME.as_ptr()); g2 = g2.push_next(&mut mprio); }
+                // Compute derivatives in mesh and task programs (VK_KHR_compute_shader_derivatives, its
+                // linear group): a console mesh program's quad is threads 4n..4n+3 of its group, and
+                // its translation reads such quads through quad operations, whose host grouping in a
+                // mesh program only the linear derivative group fixes (render gfx.rs `Raster`).
+                // (ash 0.38 has the NV structure only: the KHR feature structure is its alias.)
+                let mut derivs = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+                if crate::derivatives_offered(&instance, pdev) { exts.push(crate::COMPUTE_SHADER_DERIVATIVES.as_ptr()); g2 = g2.push_next(&mut derivs); }
+                // 64-bit image atomics (the console's `image_atomic_umax` with dmask 0x3: a 64-bit
+                // texel, Int64ImageEXT in the translation), as vkd3d-proton enables it.
+                let mut image_int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+                if has(ash::ext::shader_image_atomic_int64::NAME) { exts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr()); g2 = g2.push_next(&mut image_int64); }
                 crate::budget::MEMORY_PRIORITY.store(prio_ok, std::sync::atomic::Ordering::Relaxed);
                 // Pass E (`XUMA_HW_RT=1`, off by default): hardware ray tracing. Acceleration
                 // structures (built by vkback `hwrt.rs` from the title's builder calls) and ray queries
@@ -241,11 +252,13 @@ impl Memory {
                 DEVICE_GENERATED_COMMANDS.store(dgc && dgc_f.device_generated_commands == vk::TRUE, std::sync::atomic::Ordering::Relaxed);
                 MAINTENANCE8.store(m8 && m8_f.maintenance8 == vk::TRUE, std::sync::atomic::Ordering::Relaxed);
                 let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(memreport::callback));
+                crate::set_enabled_extensions(&exts);
                 let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut g2);
                 if va_report { dci = dci.push_next(&mut vaf); }
                 if report { dci = dci.push_next(&mut report_ci); }
                 instance.create_device(pdev, &dci, None)?
             } else {
+                crate::set_enabled_extensions(&exts);
                 let mut dci = vk::DeviceCreateInfo::default()
                     .enabled_features(&feats).queue_create_infos(&qci).enabled_extension_names(&exts).push_next(&mut f12);
                 if va_report { dci = dci.push_next(&mut vaf); }

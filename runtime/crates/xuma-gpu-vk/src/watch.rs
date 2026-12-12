@@ -1371,7 +1371,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
     g.aliased.insert(block);
     // Being made read-only by another thread ([`protect_unlocked`]): noted
     // guarded already, but maybe writable yet. Not counted as covered, so
@@ -1389,55 +1389,33 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     // Ahead of the protection.
     PROTECTED.set(block);
     if gpu_only_blocks(block, block + 1) { g.protected.insert(block); return true; } // nothing CPU-mapped to protect
-    // Armed for reads (readguard.rs): no access now, read-only when disarmed.
-    if readguard::keep(block, PAGE_READONLY) {
-        g.protected.insert(block);
-        return true;
-    }
-    let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: title view memory; only its protection changes.
-    let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    // Under the read guards' lock: armed for reads, it stays without access and gets read-only back
+    // when disarmed (readguard.rs).
+    let done = readguard::set_protection(block, block + 1, PAGE_READONLY, |old| matches!(old, PAGE_READWRITE | PAGE_READONLY));
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done {
         g.protected.insert(block);
         return true;
-    }
-    if done {
-        // Not for us to guard: as it was.
-        // SAFETY: as above.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
     PROTECTED.clear(block);
     false
 }
 
 /// Makes blocks `[from, to)` read-only; whether they are (else they are as
-/// they were: one call failed, or what is there is not ours to guard).
+/// they were: one call failed, or what is there is not ours to guard). Blocks
+/// armed for reads keep no access and get read-only when disarmed (readguard.rs).
 fn set_read_only(from: usize, to: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
     if gpu_only_blocks(from, to) { return true; } // nothing CPU-mapped to protect (gpuonly.rs)
-    // Blocks armed for reads (readguard.rs) keep no access and get read-only back when disarmed.
-    if (from..to).any(readguard::is_armed) {
-        return (from..to).fold(true, |all, b| (readguard::keep(b, PAGE_READONLY) || set_read_only(b, b + 1)) & all);
-    }
-    let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: title view memory; only its protection changes.
-    let mut done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) != 0 };
-    if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
-        // What is there is not for us to guard (code, or memory the
-        // title protects itself): as it was.
-        // SAFETY: as above.
-        unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
-        done = false;
-    }
+    let done = readguard::set_protection(from, to, PAGE_READONLY, |old| matches!(old, PAGE_READWRITE | PAGE_READONLY));
     #[cfg(feature = "diagnostics")]
     {
         tally(5, (to - from) as u64);
@@ -1650,7 +1628,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &mut Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // None is made read-only after this by a flight ([`protect_unlocked`]).
@@ -1670,16 +1648,12 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         // C8 step 6: a block opened by a mapping change is not a store; fingerprinted before it is
         // writable, guarded again with the next batch (`live::opened_by_mapping`).
         let mapping = live::opened_without_store(block);
-        let mut old = 0;
-        // SAFETY: a block we made read-only (a GPU-only one was never protected: nothing to give back).
-        unsafe {
-            if !gpu_only_blocks(block, block + 1) && VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
-            {
-                // Not what we left there: the address is other memory's
-                // (code's, say), which keeps its protection.
-                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
-            }
+        // A block we made read-only (a GPU-only one was never protected: nothing to give back).
+        // Not what we left there: the address is other memory's (code's, say), which keeps its
+        // protection. Armed for reads again since `open` disarmed it (a newer GPU write): it
+        // keeps no access and gets read-write when disarmed (readguard.rs).
+        if !gpu_only_blocks(block, block + 1) {
+            readguard::set_protection(block, block + 1, PAGE_READWRITE, |old| matches!(old, PAGE_READONLY | PAGE_READWRITE));
         }
         PROTECTED.clear(block);
         if !mapping {
@@ -2110,14 +2084,13 @@ pub(crate) fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
-            // A read of an armed block (readguard.rs): the copies over its page written back first.
-            if ours.is_none()
+            let title_read = ours.is_none()
                 && r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
                 && r.NumberParameters >= 2
-                && r.ExceptionInformation[0] == READ
-                && readguard::is_armed(r.ExceptionInformation[1] / BLOCK)
-                && readguard::read_fault(r.ExceptionInformation[1])
-            {
+                && r.ExceptionInformation[0] == READ;
+            // A read of an armed block, or of one another reader disarmed before this handler
+            // looked (readguard.rs): synchronised if armed, then it runs again.
+            if title_read && readguard::read_fault(r.ExceptionInformation[1]) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             return match ours {

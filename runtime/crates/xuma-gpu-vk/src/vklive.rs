@@ -194,8 +194,8 @@ pub(crate) fn frame_presented() {
     unsafe { crate::bridge::call(OP_LIVE_DONE, &mut call) };
     let lw: Vec<u64> = LIVE_WAITS.iter().map(|a| a.swap(0, Relaxed)).collect();
     tracing::info!(
-        "vkback standalone event stream since the last line: buffer waits {} ({:.1} ms), sending waits {} ({:.1} ms), cover prunings {} ({:.1} ms), write faults opened {}, blocks guarded again {}",
-        lw[0], lw[1] as f64 / 1e6, lw[2], lw[3] as f64 / 1e6, lw[4], lw[5] as f64 / 1e6, lw[6], lw[7]
+        "vkback standalone event stream since the last line: buffer waits {} ({:.1} ms), sending waits {} ({:.1} ms), cover prunings {} ({:.1} ms), write faults opened {}, blocks guarded again {}; read guards (M18): blocks armed {}, reads synchronised {}, disarmed by a writer {}",
+        lw[0], lw[1] as f64 / 1e6, lw[2], lw[3] as f64 / 1e6, lw[4], lw[5] as f64 / 1e6, lw[6], lw[7], crate::watch::readguard::READ_GUARDS[0].swap(0, Relaxed), crate::watch::readguard::READ_GUARDS[1].swap(0, Relaxed), crate::watch::readguard::READ_GUARDS[2].swap(0, Relaxed)
     );
     let po: Vec<u64> = PAGE_OPS.iter().map(|a| a.swap(0, Relaxed)).collect();
     tracing::info!(
