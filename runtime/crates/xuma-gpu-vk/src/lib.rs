@@ -106,6 +106,7 @@ mod spread;
 #[cfg(windows)]
 mod cores;
 #[cfg(windows)]
+#[cfg(feature = "translate")]
 pub mod shader_cache;
 pub mod signature;
 mod switch;
@@ -131,6 +132,7 @@ pub fn frames_begun() -> u64 {
 
 /// What a caught panic carried, as text (for the log of a helper thread
 /// that catches one).
+#[cfg(feature = "translate")]
 pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_owned()

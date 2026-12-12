@@ -6,7 +6,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use xuma_vkshader::{ResourceType, RootType, UsedResource};
+use xuma_vkshader::RootType;
+#[cfg(feature = "translate")]
+use xuma_vkshader::{ResourceType, UsedResource};
 
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -533,6 +535,7 @@ impl State {
 
 /// A few things, up to `N` of them without memory of the heap: the root slots of the
 /// constant-buffer tables a stage reads.
+#[cfg(feature = "translate")]
 struct Few<T, const N: usize> {
     few: [T; N],
     len: usize,
@@ -540,12 +543,14 @@ struct Few<T, const N: usize> {
     many: Vec<T>,
 }
 
+#[cfg(feature = "translate")]
 impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
     fn default() -> Self {
         Few { few: [T::default(); N], len: 0, many: Vec::new() }
     }
 }
 
+#[cfg(feature = "translate")]
 impl<T: Copy, const N: usize> Few<T, N> {
     fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
@@ -560,6 +565,7 @@ impl<T: Copy, const N: usize> Few<T, N> {
     }
 }
 
+#[cfg(feature = "translate")]
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
     type Target = [T];
     fn deref(&self) -> &[T] {
@@ -567,6 +573,7 @@ impl<T, const N: usize> std::ops::Deref for Few<T, N> {
     }
 }
 
+#[cfg(feature = "translate")]
 impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
@@ -593,10 +600,12 @@ impl RecordHash {
 #[cfg(test)]
 #[cfg(test)]
 mod record_hash_tests {
-    use super::{Few, RecordHash};
+    use super::RecordHash;
 
+    #[cfg(feature = "translate")]
     #[test]
     fn a_few_things_are_kept_in_order_however_many() {
+        use super::Few;
         for n in 0..10u32 {
             let mut few: Few<u32, 4> = Few::default();
             (0..n).for_each(|i| few.push(n - i));
@@ -639,6 +648,8 @@ mod record_hash_tests {
 #[derive(Default)]
 pub(crate) struct ReadPlan(Vec<PlanItem>);
 
+// (Planned only from the title side's translation: never in a build without it.)
+#[cfg_attr(not(feature = "translate"), allow(dead_code))]
 pub(crate) enum PlanItem {
     /// The entry at `offset` bytes into table `slot`.
     Direct { slot: u8, offset: u32 },
@@ -650,6 +661,13 @@ pub(crate) enum PlanItem {
 }
 
 impl ReadPlan {
+    /// Without the title side's translation no host pipeline is made, so none is planned.
+    #[cfg(not(feature = "translate"))]
+    pub(crate) fn of(_p: &HostPipeline) -> ReadPlan {
+        ReadPlan(Vec::new())
+    }
+
+    #[cfg(feature = "translate")]
     pub(crate) fn of(p: &HostPipeline) -> ReadPlan {
         let mut items = Vec::new();
         for stage in &p.stages {

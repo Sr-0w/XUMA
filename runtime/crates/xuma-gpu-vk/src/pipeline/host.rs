@@ -12,7 +12,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use super::{Shader, Translated};
+use super::Shader;
+#[cfg(feature = "translate")]
+use super::Translated;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -223,6 +225,7 @@ impl GraphicsState {
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
+    #[cfg(feature = "translate")]
     pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
@@ -257,19 +260,24 @@ impl GraphicsState {
 
 
     /// Whether the pipeline reads per-vertex data (an input element of the per-vertex class).
+    #[cfg(feature = "translate")]
     fn per_vertex(&self) -> bool {
         self.inputs.iter().any(|e| e.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA)
     }
 }
 
 /// The console's own primitive topology types.
+#[cfg(feature = "translate")]
 const RECTANGLES: i32 = 19;
 
 /// One stage of a pipeline: the shader, translated.
+// (Made only by the title side's translation: never in a build without it.)
+#[cfg_attr(not(feature = "translate"), allow(dead_code))]
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
 }
 
+#[cfg(feature = "translate")]
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
@@ -282,6 +290,7 @@ impl Stage {
 /// draw's descriptor slot reads follow (`draw::State::reads`), and what decides whether a draw
 /// reads them (its kind, the rectangle stage). Nothing is made on a host device: vkback makes
 /// the pipelines.
+#[cfg_attr(not(feature = "translate"), allow(dead_code))]
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -300,6 +309,7 @@ pub(crate) struct HostPipeline {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+#[cfg(feature = "translate")]
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,6 +320,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+#[cfg(feature = "translate")]
 impl HostPipeline {
     /// The pipeline of vertex (or mesh) and pixel shaders with the graphics state `g`, or of
     /// one compute shader.

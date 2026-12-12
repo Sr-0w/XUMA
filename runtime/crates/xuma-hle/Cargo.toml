@@ -65,6 +65,8 @@ tempfile.workspace = true
 vkback-bridge = { path = "../../greenfield/vkback-bridge", default-features = false }
 
 [features]
+# The title side's shader translation (xuma-gpu-vk `translate`): vkback's builds only.
+translate = ["xuma-gpu-vk/translate"]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["xuma-gpu-vk/diagnostics", "xuma-loader/diagnostics", "dep:windows", "dep:windows-core"]
 

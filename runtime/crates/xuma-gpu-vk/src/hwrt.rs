@@ -47,6 +47,7 @@ pub fn requested() -> bool {
 
 /// Translated programs that keep a traversal loop on the software walk (the translator could
 /// not lift it), by container hash, since the start: none is expected (every loop is lifted).
+#[cfg(feature = "translate")]
 static SOFTWARE: std::sync::Mutex<Option<std::collections::HashSet<[u8; 16]>>> = std::sync::Mutex::new(None);
 /// Their number (also in [`calls`]' report).
 static SOFTWARE_PROGRAMS: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +56,7 @@ static SOFTWARE_PROGRAMS: AtomicU64 = AtomicU64::new(0);
 /// software walk is counted and, unless the title's builder runs (`XUMA_HW_RT_BUILDER=1`), is a
 /// rule-32 error: its rays would read console structures nobody writes (RT audit F4; never a
 /// silent fallback). vkback's translations are checked the same way when it reads their meta.
+#[cfg(feature = "translate")]
 pub(crate) fn note_translation(container: &[u8], shader: &xuma_vkshader::emit::HostShader) {
     let q = &shader.ray_queries;
     if !xuma_vkshader::emit::hw_rt() || q.found() <= q.lifted() {

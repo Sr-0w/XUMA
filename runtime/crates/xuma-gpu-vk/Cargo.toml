@@ -31,6 +31,10 @@ umem = { path = "../../greenfield/umem" }
 vklive = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = ["vklive"]
+# The title side's translation of the title's shaders (console code to DXIL, its cache, the
+# slot-read plans the old renderer reads). Only vkback uses them: a build without it (the render
+# core alone) compiles none of it.
+translate = []
 
 [lints]
 workspace = true

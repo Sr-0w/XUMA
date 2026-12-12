@@ -146,7 +146,10 @@ pub(crate) fn frame_note(frame: u64) {
     // exempts the frame from the 30 fps goal (user rule, 2026-11-29) and, with a warmed cache, is a
     // precompilation gap.
     static MISSES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "translate")]
     let misses = crate::shader_cache::counts().1;
+    #[cfg(not(feature = "translate"))]
+    let misses = 0u64;
     let fresh = misses.saturating_sub(MISSES.swap(misses, Relaxed));
     let mut call = Call { a: [frame, wall, crate::FRAME_SYNC_US.swap(0, Relaxed), io[0], io[1] >> 10, fresh], ..Default::default() };
     // SAFETY: as in `send`.

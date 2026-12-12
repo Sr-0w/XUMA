@@ -385,7 +385,7 @@ extern "system" fn present(
                 "frame presented (since the last line: draws and dispatches, and those that read their slots)"
             );
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "translate"))]
         if frame >= 256 && !crate::xuma_render() {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");

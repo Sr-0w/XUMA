@@ -34,6 +34,7 @@ extern "system" fn create_device(
 }
 
 
+#[cfg(feature = "translate")]
 /// Translates `container` into the cache ([`use_shader_cache`]) ahead of
 /// any run: whether it was there already, or why it does not translate.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
@@ -43,6 +44,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     }
 }
 
+#[cfg(feature = "translate")]
 /// Of the cached translations met since the start: those an earlier build
 /// of the translator made, those translated again, and those that came out
 /// different (`xuma_gpu_vk::shader_cache`).
@@ -53,6 +55,7 @@ pub fn stale_shaders() -> (u64, u64, u64) {
     }
 }
 
+#[cfg(feature = "translate")]
 /// Offline warm-up (`xuma translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
@@ -62,6 +65,7 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     }
 }
 
+#[cfg(feature = "translate")]
 /// Keeps the PE side's translations of the title's shaders in `dir` (a folder of the cache)
 /// across runs.
 pub fn use_shader_cache(dir: std::path::PathBuf) {

@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(all(windows, feature = "translate"))]
+use std::sync::OnceLock;
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -61,7 +63,7 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "translate"))]
     translated: OnceLock<Option<Translated>>,
 }
 
@@ -75,6 +77,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// Shaders being translated now (for the on-screen overlay).
+#[cfg(all(windows, feature = "translate"))]
 static TRANSLATING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 
@@ -97,7 +100,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "translate"))]
                 translated: OnceLock::new(),
             })
         })
@@ -105,13 +108,13 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 }
 
 /// A translated shader and the console resources its code reads.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "translate"))]
 pub(crate) struct Translated {
     pub(crate) host: xuma_vkshader::emit::HostShader,
     pub(crate) used: Vec<xuma_vkshader::UsedResource>,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "translate"))]
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -170,13 +173,13 @@ impl Shader {
 
 /// Tells the translator, once and before the first shader, the host vkback runs shaders on
 /// (`xuma_vkshader::emit::set_vkback_host`, the settings vkback's translate-dir uses too).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "translate"))]
 pub(crate) fn translator_settings() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(xuma_vkshader::emit::set_vkback_host);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "translate"))]
 fn translate(container: &[u8]) -> Result<Translated, String> {
     use xuma_vkshader::{Container, FourCC, HwStage};
     // The translation depends on the host's settings (a view index past the heap's null slot).
@@ -239,7 +242,7 @@ struct Pipeline {
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "translate"))]
     host: Arc<make::Pending>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
@@ -276,7 +279,7 @@ pub(crate) fn bound(this: This) {
 /// use starts that, see [`make`]). Always `None` in render mode
 /// (`XUMA_RENDER=1`): the render core takes its translations from its own
 /// store and reads no slot reads, so the title side translates nothing.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "translate"))]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() || crate::xuma_render() {
         return None;
@@ -284,9 +287,20 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-#[cfg(windows)]
+/// Without the title side's translation (a build without vkback): never one.
+#[cfg(all(windows, not(feature = "translate")))]
+pub(crate) fn host_pipeline<'a>(_this: This) -> Option<&'a host::HostPipeline> {
+    None
+}
+
+#[cfg(all(windows, feature = "translate"))]
 pub(crate) fn host_pipeline_failed(this: This) -> bool {
     !this.is_null() && !crate::xuma_render() && make::is_failed(&pipeline(this).host)
+}
+
+#[cfg(all(windows, not(feature = "translate")))]
+pub(crate) fn host_pipeline_failed(_this: This) -> bool {
+    false
 }
 
 
@@ -356,14 +370,17 @@ fn hand_out(
         PipelineArgs(&shaders, graphics.as_deref()),
         crate::record::Bytes::of(iid, 1)
     );
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "translate"))]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    // (Without the title side's translation the graphics state has no further use.)
+    #[cfg(all(windows, not(feature = "translate")))]
+    drop(graphics);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "translate"))]
         host,
         #[cfg(windows)]
         builder,
@@ -553,7 +570,7 @@ const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELI
 
 #[cfg(windows)]
 pub(crate) mod host;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "translate"))]
 mod make;
 
 
@@ -620,6 +637,8 @@ mod tests {
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.
+    // (The graphics state is kept for the title side's translation only.)
+    #[cfg(feature = "translate")]
     #[test]
     fn streams_yield_their_shaders() {
         let (ms, ps) = ([9u8; 7], [4u8; 5]);
@@ -670,6 +689,8 @@ mod tests {
         }
     }
 
+    // (The graphics state is kept for the title side's translation only.)
+    #[cfg(feature = "translate")]
     #[test]
     fn compute_streams_drop_graphics_state() {
         let cs = [7u8; 9];

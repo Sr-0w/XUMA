@@ -198,8 +198,11 @@ fn contract_parts() -> Result<PathBuf> {
     for (n, v) in contract.rows() {
         println!("precompile     shader contract {}: {n} = {v}", contract.key());
     }
-    let (version, source) = xuma_gpu_vk::shader_cache::translator();
-    println!("precompile     title side shader cache: translator version {version}, source {}", &source[..16]);
+    #[cfg(feature = "vkback")]
+    {
+        let (version, source) = xuma_gpu_vk::shader_cache::translator();
+        println!("precompile     title side shader cache: translator version {version}, source {}", &source[..16]);
+    }
     Ok(probe)
 }
 
@@ -273,7 +276,7 @@ fn steps(title_dir: &Path) -> Result<()> {
     // 2. The PE side's translations, from its cache where they are. Not in render mode: the render
     // core translates in step 3 and the title side reads no slot reads, so it translates nothing
     // (xuma-gpu-vk `host_pipeline`), and a change of its cache's key costs nothing.
-    if xuma_render() {
+    if xuma_render() || !cfg!(feature = "vkback") {
         set(1, |s| {
             s.note = "render: not applicable".into();
             s.finished = true;
@@ -288,7 +291,14 @@ fn steps(title_dir: &Path) -> Result<()> {
                     let i = next.fetch_add(1, Relaxed);
                     let Some(f) = files.get(i) else { break };
                     if let Ok(bytes) = std::fs::read(f) {
-                        match xuma_hle::modules::vk_hle::d3d12x::warm_shader(&bytes) {
+                        #[cfg(feature = "vkback")]
+                        let warmed = xuma_hle::modules::vk_hle::d3d12x::warm_shader(&bytes);
+                        #[cfg(not(feature = "vkback"))]
+                        let warmed: Result<bool, String> = {
+                            let _ = bytes;
+                            Ok(false)
+                        };
+                        match warmed {
                             Ok(true) => {
                                 made.fetch_add(1, Relaxed);
                             }

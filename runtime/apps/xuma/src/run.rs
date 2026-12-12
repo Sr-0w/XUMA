@@ -52,8 +52,9 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
-    let shader_dir = cfg.cache_subdir("shaders")?;
-    xuma_hle::modules::vk_hle::d3d12x::use_shader_cache(shader_dir);
+    // The title side's shader cache: vkback's builds only (xuma-gpu-vk `translate`).
+    #[cfg(feature = "vkback")]
+    xuma_hle::modules::vk_hle::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Every shader and pipeline compiled before the title's code runs, loading screen up.
     if execute {
         crate::precompile::run(title_dir)?;

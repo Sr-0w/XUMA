@@ -206,8 +206,8 @@ fn main() -> Result<()> {
         } => census::run(paths, strict, missing),
         Command::LibExports { lib, list } => inspect::lib_exports(&lib, list),
         Command::Precompile { title_dir } => {
-            let cfg = xuma_core::Config::load()?;
-            xuma_hle::modules::vk_hle::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+            #[cfg(feature = "vkback")]
+            xuma_hle::modules::vk_hle::d3d12x::use_shader_cache(xuma_core::Config::load()?.cache_subdir("shaders")?);
             precompile::run(&title_dir)
         }
         Command::ShaderInfo {
