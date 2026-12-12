@@ -1887,7 +1887,6 @@ fn list_entry(c: &Call<'_>) -> Option<u32> {
         Call::CopyMemory { .. } => E::CopyMemory,
         Call::QueryMark { .. } => E::QueryMark,
         Call::ResolveQueries { .. } => E::ResolveQueries,
-        Call::DispatchX(_) => E::DispatchX,
         Call::Sync { .. } => E::Sync,
         Call::AllocateUpload { .. } => E::AllocateUpload,
         Call::CopyTextureRegionX(_) => E::CopyTextureRegionX,
@@ -2077,6 +2076,27 @@ mod tests {
         let d: Vec<(u32, u32, u32)> = t.flat().filter_map(|o| match *o { Op::Dispatch { x, y, z } => Some((x, y, z)), _ => None }).collect();
         assert_eq!(d, [(3, 2, 1), (3, 1, 1)], "130 threads in groups of 64: 3 groups");
         assert_eq!(b.stats.other_pending, 0);
+    }
+
+    /// Neither console dispatch is ever a left-out call: DispatchX dispatches (both count kinds)
+    /// and a plain DispatchMeshX draws; nothing goes to the pending counters.
+    #[test]
+    fn console_dispatches_are_never_left_out() {
+        let compute = cat();
+        let graphics = PipelineEntry { pipeline: vk::Pipeline::from_raw(8), point: vk::PipelineBindPoint::GRAPHICS, stages: vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::FRAGMENT, ..cat().p };
+        let c = Both(compute, graphics);
+        let words = |w: [u32; 4]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::DispatchX(&words([2, 1, 1, 0])), &c, None);
+        b.call(&Call::DispatchX(&words([100, 1, 1, 0x20])), &c, None);
+        b.call(&Call::SetPipeline(8), &c, None);
+        b.call(&Call::DispatchMeshX { groups: 3, a: 0, b: 0, c: 0 }, &c, None);
+        let t = b.finish();
+        let d: Vec<(u32, u32, u32)> = t.flat().filter_map(|o| match *o { Op::Dispatch { x, y, z } => Some((x, y, z)), _ => None }).collect();
+        assert_eq!(d, [(2, 1, 1), (2, 1, 1)], "100 threads in groups of 64: 2 groups");
+        assert!(t.flat().any(|o| matches!(o, Op::DrawMesh { x: 3, y: 1, z: 1 })));
+        assert_eq!((b.stats.dispatches, b.stats.draws, b.stats.other_pending, b.stats.graphics_pending, b.stats.other_entries), (2, 1, 0, 0, 0));
     }
 
     /// A direct DispatchMeshX draws `groups` mesh groups (vkback `dispatch_mesh_x`); one whose
