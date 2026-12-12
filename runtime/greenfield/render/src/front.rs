@@ -855,8 +855,12 @@ impl ListBuilder {
                 self.emit(barrier::transition(0, 0));
                 self.stats.barriers += 1;
             }
-            // The list's initial pipeline is taken at `begin`.
-            Call::ListReset { .. } => {}
+            // The list's initial pipeline is taken at `begin` (a ListResetX is followed by the
+            // plain ListReset it makes, which starts the recording again).
+            Call::ListReset { .. } | Call::ListResetX(_) => {}
+            // An upload block handed to the list while it was recorded: the address the title then
+            // uses is title memory like any other; nothing runs (vkback: nothing either).
+            Call::AllocateUpload { .. } => {}
             other => {
                 self.stats.other_pending += 1;
                 if let Some(e) = list_entry(other) {
