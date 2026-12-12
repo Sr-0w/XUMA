@@ -168,8 +168,21 @@ pub struct Images {
     blocks: Blocks,
     retiring: RetireQueue<Gone>,
     pub stats: ImageStats,
-    /// Whether the device has the alpha-only format (VK_KHR_maintenance5), asked once.
-    alpha8: Option<bool>,
+}
+
+/// Whether the device has the alpha-only format (VK_KHR_maintenance5): asked once per process,
+/// when a device is first at hand (the renderer's start, the warm-up), so that images, their
+/// views and the pipelines' target formats agree.
+static ALPHA8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Decides (once) and tells whether alpha-only textures are the device's alpha-only format.
+pub fn alpha8_native(g: &Gpu) -> bool {
+    *ALPHA8.get_or_init(|| g.mem.has_maintenance5())
+}
+
+/// The decision of [`alpha8_native`] where no device is at hand (false until it was made).
+pub fn alpha8_decided() -> bool {
+    ALPHA8.get().copied().unwrap_or(false)
 }
 
 /// The depth format of a depth-stencil resource's DXGI format (typeless families included). 24-bit
@@ -223,7 +236,7 @@ impl Images {
         };
         // The alpha-only format is its own format where the device has it (as a target it writes
         // alpha); elsewhere it is a red image read through a mapping (`format_mapping`).
-        let alpha8 = *self.alpha8.get_or_insert_with(|| g.mem.has_maintenance5());
+        let alpha8 = alpha8_native(g);
         let format = if info.format == DXGI_A8_UNORM && alpha8 { vk::Format::A8_UNORM_KHR } else { format };
         let stencil = has_stencil(format);
         let flags = info.desc.flags;

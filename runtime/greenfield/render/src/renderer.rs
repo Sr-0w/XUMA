@@ -254,6 +254,8 @@ impl Renderer {
     /// The renderer on umem's device; `translations`: the translator's database to read.
     pub fn new(mem: Arc<umem::Memory>, translations: Option<&std::path::Path>) -> Result<Renderer, String> {
         let g = Arc::new(Gpu::new(mem.clone()));
+        // Decided before any pipeline or image is made (images.rs).
+        crate::images::alpha8_native(&g);
         let heap = Heap::new(&g)?;
         let lim = SamplerLimits { max_aniso: g.limits.max_sampler_anisotropy, max_bias: g.limits.max_sampler_lod_bias, custom_border: true };
         let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;

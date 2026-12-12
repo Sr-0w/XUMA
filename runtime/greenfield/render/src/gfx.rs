@@ -188,6 +188,10 @@ fn attachment(b: &RtBlend) -> vk::PipelineColorBlendAttachmentState {
 
 /// A colour target format for the pipeline (the title's typeless formats as their default type).
 fn target_format(dxgi: u32) -> vk::Format {
+    // An alpha-only target is the device's alpha-only format where images are made in it.
+    if dxgi == 65 && crate::images::alpha8_decided() {
+        return vk::Format::A8_UNORM_KHR;
+    }
     frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0).map_or(vk::Format::UNDEFINED, |m| vk::Format::from_raw(m.vk as i32))
 }
 
