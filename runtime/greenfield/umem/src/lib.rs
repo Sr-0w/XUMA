@@ -87,6 +87,8 @@ pub mod runtime_thread {
 #[path = "os_win.rs"]
 mod os;
 pub mod timeline;
+mod caps;
+mod stale;
 
 /// Load the Vulkan entry point (`vulkan-1.dll` via `raw-dylib` on Windows, `ash::Entry::load` on Unix).
 pub fn load_entry() -> Result<ash::Entry> {
@@ -683,107 +685,6 @@ impl Memory {
     pub fn has_capture_replay(&self) -> bool { self.capture_replay }
     /// Whether the Vulkan driver supports host-pointer aliasing (`MapViewOfFile3` / `dma-buf` `mmap`).
     pub fn supports_host_alias(&self) -> bool { os::supports_host_alias(self) }
-    /// VK_EXT_conservative_rasterization enabled (full_features and offered: no feature struct).
-    pub fn has_conservative(&self) -> bool {
-        self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::conservative_rasterization::NAME)))
-    }
-    /// VK_EXT_image_view_min_lod enabled with its `minLod` feature (full_features, offered and supported).
-    pub fn has_min_lod(&self) -> bool {
-        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::image_view_min_lod::NAME)));
-        offered && {
-            let mut f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
-            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
-            f.min_lod == vk::TRUE
-        }
-    }
-
-    /// VK_EXT_depth_clip_enable enabled with its `depthClipEnable` feature (full_features, offered and supported).
-    pub fn has_depth_clip_enable(&self) -> bool {
-        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::depth_clip_enable::NAME)));
-        offered && {
-            let mut f = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
-            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
-            f.depth_clip_enable == vk::TRUE
-        }
-    }
-
-    /// VK_EXT_extended_dynamic_state3 enabled with every feature the per-draw fixed-function state
-    /// needs (vkback pipestate.rs `FixedDyn`): depth clamp, depth clip (with
-    /// VK_EXT_depth_clip_enable), colour blend enable, equation and write mask, and the
-    /// conservative rasterization mode where VK_EXT_conservative_rasterization is enabled.
-    pub fn has_dynamic_fixed(&self) -> bool {
-        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::extended_dynamic_state3::NAME)));
-        offered && self.has_depth_clip_enable() && {
-            let mut f = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
-            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
-            let t = |b: vk::Bool32| b == vk::TRUE;
-            t(f.extended_dynamic_state3_depth_clamp_enable)
-                && t(f.extended_dynamic_state3_depth_clip_enable)
-                && t(f.extended_dynamic_state3_color_blend_enable)
-                && t(f.extended_dynamic_state3_color_blend_equation)
-                && t(f.extended_dynamic_state3_color_write_mask)
-                && (!self.has_conservative() || t(f.extended_dynamic_state3_conservative_rasterization_mode))
-        }
-    }
-
-    /// VK_EXT_custom_border_color enabled with customBorderColors and customBorderColorWithoutFormat.
-    pub fn has_custom_border_color(&self) -> bool {
-        let offered = self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::custom_border_color::NAME)));
-        offered && {
-            let mut f = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
-            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
-            f.custom_border_colors == vk::TRUE && f.custom_border_color_without_format == vk::TRUE
-        }
-    }
-
-    /// Pass E: VK_KHR_acceleration_structure and VK_KHR_ray_query enabled on the device
-    /// (`XUMA_HW_RT=1`, full_features, offered by it, and both features on).
-    pub fn has_ray_tracing(&self) -> bool {
-        if !(self.cfg.full_features && hw_rt_requested()) {
-            return false;
-        }
-        let offered = unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }.is_ok_and(|v| {
-            [ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME, ash::khr::deferred_host_operations::NAME]
-                .iter()
-                .all(|n| v.iter().any(|e| e.extension_name_as_c_str() == Ok(*n)))
-        });
-        offered && {
-            let mut a = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
-            let mut r = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut a).push_next(&mut r);
-            unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
-            a.acceleration_structure == vk::TRUE && r.ray_query == vk::TRUE
-        }
-    }
-
-    /// G2 step 3: VK_KHR_ray_tracing_position_fetch enabled with ray tracing (the hit
-    /// triangle's vertices read from the bottom level).
-    pub fn has_position_fetch(&self) -> bool {
-        self.has_ray_tracing()
-            && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-                .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::ray_tracing_position_fetch::NAME)))
-            && {
-                let mut f = vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
-                unsafe { self.instance.get_physical_device_features2(self.pdev, &mut f2) };
-                f.ray_tracing_position_fetch == vk::TRUE
-            }
-    }
-
-    /// VK_KHR_maintenance5 enabled on the device (full_features and offered by it).
-    pub fn has_maintenance5(&self) -> bool {
-        self.cfg.full_features && unsafe { self.instance.enumerate_device_extension_properties(self.pdev) }
-            .is_ok_and(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::maintenance5::NAME)))
-    }
     pub fn physical_device(&self) -> vk::PhysicalDevice { self.pdev }
     pub fn memory_type(&self, k: Kind) -> Option<u32> { self.types[k.index()] }
     pub fn has_kind(&self, k: Kind) -> bool { self.types[k.index()].is_some() }
@@ -859,72 +760,6 @@ impl Memory {
             st.by_kind[c.kind.index()].retain(|&x| x != id);
             self.held[c.kind.index()].fetch_sub(c.size, Relaxed);
             st.stats.chunks_freed += 1;
-        }
-    }
-
-    /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges (`State::stale`) that name chunk `id` between
-    /// `from` and `to`, before that memory is freed or handed to another allocation. Queued like any
-    /// unbind, so they go in a flush numbered before the chunk's burial (`bury` forces one after them).
-    fn unbind_stale(&self, st: &mut State, id: u32, from: u64, to: u64) {
-        if st.stale.is_empty() { return; }
-        let hit: Vec<usize> = st.stale.iter()
-            .filter(|(&s, v)| v.chunk == id && v.chunk_off < to && v.chunk_off + (v.end - s) as u64 > from)
-            .map(|(&s, _)| s).collect();
-        for s in hit {
-            // A whole entry is unbound: a part of it outside [from, to) names memory that stays, but
-            // nothing reads an unviewed range, so unbinding more than needed is safe.
-            self.retire_stale(st, s);
-        }
-    }
-
-    /// Unbinds the stale entry at `s` (queued), checking its content sample first if it has one.
-    fn retire_stale(&self, st: &mut State, s: usize) {
-        let Some(v) = st.stale.remove(&s) else { return };
-        st.stats.unbinds_late += 1;
-        if let Some(before) = v.sample {
-            self.check_sample(st, s, &v, before);
-        }
-        let _ = self.queue_bind(st, s, (v.end - s) as u64, vk::DeviceMemory::null(), 0, false);
-    }
-
-    /// The stray-write detector: the range's bytes, read through a temporary CPU view of its chunk,
-    /// against the hash taken at the unview. A change while no view shows those bytes is a write
-    /// through the stale GPU binding (or another GPU write to that memory): counted and logged. It sees
-    /// writes only (and only in sampled ranges), never reads through a stale binding.
-    fn check_sample(&self, st: &mut State, s: usize, v: &Stale, before: u64) {
-        let Some(c) = st.chunks.get(&v.chunk) else { return };
-        let len = v.end - s;
-        let Some(now) = (unsafe { os::hash_sample(&c.handle, v.chunk_off, len) }) else {
-            st.stats.stale_checks_failed += 1;
-            return;
-        };
-        st.stats.stale_checks += 1;
-        if now == before { return; }
-        // Shown at another address meanwhile (the title may write it there): not a stray write.
-        let (lo, hi) = (v.chunk_off, v.chunk_off + len as u64);
-        let elsewhere = st.maps.values().any(|m| m.chunk == v.chunk && m.chunk_off < hi && m.chunk_off + m.len > lo);
-        if elsewhere {
-            st.stats.stale_changed_viewed += 1;
-        } else {
-            st.stats.stale_strays += 1;
-            if st.stats.stale_strays <= 16 {
-                self.log(&format!("umem: UMEM_LAZY_UNBIND stray-write detector: {s:#x}+{len:#x} changed while unviewed and shown nowhere ({:.0} ms after its unview): a GPU write through a stale binding?", v.made.elapsed().as_secs_f64() * 1e3));
-            }
-        }
-    }
-
-    /// `UMEM_LAZY_UNBIND`: unbinds the stale ranges older than the window (`UMEM_LAZY_UNBIND_MS`):
-    /// an unview is undone on the GPU within that bound, unless a bind of the range replaced it first.
-    pub(crate) fn expire_stale(&self, st: &mut State) {
-        let window = crate::binds::lazy_unbind_window();
-        let now = std::time::Instant::now();
-        while let Some(&(t, s)) = st.stale_age.front() {
-            if now.duration_since(t) < window { break; }
-            st.stale_age.pop_front();
-            // Gone (replaced, unbound) or made again since (then a younger queue entry stands for it).
-            if st.stale.get(&s).is_some_and(|v| v.made == t) {
-                self.retire_stale(st, s);
-            }
         }
     }
 
