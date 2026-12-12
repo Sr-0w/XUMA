@@ -67,7 +67,8 @@ impl Leaving {
         self.rows.push_back((last_use, e, r));
     }
 
-    /// Whether record `r` is leaving (its row kept for work in flight).
+    /// Whether record `r` is leaving (its row kept for work in flight). The tests' view only.
+    #[cfg(test)]
     pub(super) fn is_leaving(&self, r: (u32, u32)) -> bool {
         self.rows.iter().any(|x| x.2 == r)
     }
