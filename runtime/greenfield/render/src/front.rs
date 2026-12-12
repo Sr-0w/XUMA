@@ -655,12 +655,6 @@ impl ListBuilder {
                     self.probe_after_compute(&written, cat);
                 }
             }
-            // Groups without their contents: the whole of every stage waits (correct, wide).
-            Call::BarrierGroups { .. } => {
-                self.end_pass();
-                self.emit(barrier::transition(0, 0));
-                self.stats.barriers += 1;
-            }
             // The console serialises copies: its driver synchronises before and after each one
             // (pipeline flushes and cache write-backs) unless the list is in the no-sync copy
             // mode (`copy_begin`).
@@ -888,12 +882,13 @@ impl ListBuilder {
                     self.no_sync |= NO_SYNC_COPY;
                 }
             }
-            // The title's synchronisation point in the list: everything before it done and
-            // visible to everything after it.
-            Call::Sync { .. } => {
-                self.end_pass();
-                self.emit(barrier::transition(0, 0));
-                self.stats.barriers += 1;
+            // SyncTopOfPipeX / SyncBottomOfPipeX: what its flushes name (`barrier::sync`).
+            Call::Sync { a: flags, .. } => {
+                if let Some(m) = barrier::sync(*flags) {
+                    self.end_pass();
+                    self.emit(m);
+                    self.stats.barriers += 1;
+                }
             }
             // The list's initial pipeline is taken at `begin`.
             Call::ListReset { .. } => {}
@@ -1008,8 +1003,16 @@ impl ListBuilder {
                 ResBarrier::Transition { flags, .. } if flags & END_ONLY != 0 => {}
                 ResBarrier::Transition { before, after, .. } => barrier::merge(&mut m, barrier::transition(before, after)),
                 ResBarrier::Uav { .. } => barrier::merge(&mut m, barrier::uav()),
-                // Aliasing: the memory's previous user done before the next starts.
-                ResBarrier::Aliasing { .. } | ResBarrier::Other(_) => barrier::merge(&mut m, barrier::transition(0, 0)),
+                // Aliasing: the memory's previous user done before the next starts. The console
+                // waits on a fence for the bottom-of-pipe flushes, then synchronises the top of
+                // the pipe (its documented translation of the legacy aliasing barrier): every
+                // stage, as here.
+                ResBarrier::Aliasing { .. } => barrier::merge(&mut m, barrier::transition(0, 0)),
+                // A barrier type that is none of D3D12's three: said aloud, every stage ordered.
+                ResBarrier::Other(t) => {
+                    umem::loud::fail("xuma-render: a resource barrier of no D3D12 type (every stage ordered)", || format!("type {t}"));
+                    barrier::merge(&mut m, barrier::transition(0, 0))
+                }
             }
         }
         if let Some(m) = m {

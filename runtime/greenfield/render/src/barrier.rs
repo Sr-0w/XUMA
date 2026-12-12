@@ -23,14 +23,26 @@ const SHADERS: S = S::from_raw(
         | S::GEOMETRY_SHADER.as_raw(),
 );
 
-/// The stages and accesses a D3D12 resource state stands for (unknown bits, and `COMMON`, stand
-/// for everything).
+/// The console's resource-state modifiers (`PRESERVE_*` compression and expansion hints, bits 25
+/// to 30): they ask the driver to keep a compression state, they name no access.
+const PRESERVE: u32 = 0x7E00_0000;
+/// The console's `PRESENT` state (not `COMMON` there): the present engine reads the resource.
+const PRESENT: u32 = 0x10_0000;
+/// The video engine's states: no work of this renderer is in them.
+const VIDEO_STATES: u32 = 0x1_0000 | 0x2_0000 | 0x4_0000 | 0x8_0000 | 0x20_0000 | 0x80_0000;
+
+/// The stages and accesses a D3D12 resource state stands for, by the console's state values.
+/// `COMMON` (0) is the state of a resource another engine or the CPU accessed, and of one used
+/// through implicit promotion: any stage may have accessed it, so it stands for every stage. A
+/// bit that is no console state is said aloud (rule 32) and stands for everything.
 pub fn state_scope(state: u32) -> (S, A) {
+    let state = state & !PRESERVE;
     if state == 0 {
         return (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
     }
-    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x40_0000 | 0x100_0000;
+    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x40_0000 | 0x100_0000 | PRESENT | VIDEO_STATES;
     if state & !KNOWN != 0 {
+        umem::loud::fail("xuma-render: a resource state with bits that are no console state (every stage ordered)", || format!("{state:#x}"));
         return (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
     }
     let (mut s, mut a) = (S::empty(), A::empty());
@@ -57,6 +69,8 @@ pub fn state_scope(state: u32) -> (S, A) {
     // is not enabled, and a barrier may not name its stage then: VUID-VkMemoryBarrier2-srcStageMask-07316),
     // so only shaders read it, by address.
     add(0x100_0000, SHADERS, A::MEMORY_READ);
+    // Presented: the present's copy reads it (present.rs orders its own copy after the frame).
+    add(PRESENT, S::ALL_TRANSFER, A::TRANSFER_READ);
     (s, a)
 }
 
@@ -84,10 +98,16 @@ fn writes() -> A {
 }
 
 /// The stages a `D3D12_BARRIER_SYNC` stands for (shading covers every shader stage, as for the
-/// resource states; unknown bits and `ALL` stand for everything).
+/// resource states; `ALL` stands for everything; the video engine's syncs for none of this
+/// renderer's work). A bit that is no console sync is said aloud and stands for everything.
 pub fn sync_stages(sync: u32) -> S {
-    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000 | 0x8000_0000;
-    if sync & 1 != 0 || sync & !KNOWN != 0 {
+    const VIDEO: u32 = 0x10_0000 | 0x20_0000 | 0x40_0000;
+    const KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | VIDEO | 0x80_0000 | 0x100_0000 | 0x8000_0000;
+    if sync & !KNOWN != 0 {
+        umem::loud::fail("xuma-render: a barrier sync with bits that are no console sync (every stage ordered)", || format!("{sync:#x}"));
+        return S::ALL_COMMANDS;
+    }
+    if sync & 1 != 0 {
         return S::ALL_COMMANDS;
     }
     let mut s = S::empty();
@@ -105,6 +125,32 @@ pub fn sync_stages(sync: u32) -> S {
     add(0x800, S::DRAW_INDIRECT | SHADERS);
     add(0x80_0000 | 0x100_0000, S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ALL_TRANSFER);
     s
+}
+
+/// `SyncTopOfPipeX`/`SyncBottomOfPipeX(flags, control, address, size)`: the console's explicit
+/// pipeline synchronisation. Its partial flushes wait for the shader work of their kind (compute,
+/// vertex, pixel), its block flushes for the colour and depth back-ends, `SYNC_CPDMA` for the
+/// command processor's copies, `IDLE` for everything; its cache invalidations and write-backs
+/// order no work of their own (what they make visible was completed by a wait or a flush). Every
+/// later command waits for the work named. `None`: nothing to wait for.
+pub fn sync(flags: u32) -> Option<MemBarrier> {
+    const IDLE: u32 = 0x8000_0000;
+    let mut s = S::empty();
+    let mut add = |bits: u32, st: S| {
+        if flags & bits != 0 {
+            s |= st;
+        }
+    };
+    add(0x2_0000, S::ALL_TRANSFER);
+    add(0x10_0000, S::COMPUTE_SHADER | S::ACCELERATION_STRUCTURE_BUILD_KHR);
+    add(0x20_0000, S::PRE_RASTERIZATION_SHADERS);
+    add(0x40_0000, S::FRAGMENT_SHADER);
+    add(0x4_0000 | 0x800_0000, S::COLOR_ATTACHMENT_OUTPUT);
+    add(0x8_0000 | 0x1000_0000, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS);
+    if flags & IDLE != 0 {
+        s = S::ALL_COMMANDS;
+    }
+    (!s.is_empty()).then_some(MemBarrier { src_stage: s, src_access: A::MEMORY_WRITE, dst_stage: S::ALL_COMMANDS, dst_access: A::MEMORY_READ | A::MEMORY_WRITE })
 }
 
 /// An enhanced barrier (`D3D12_GLOBAL/TEXTURE/BUFFER_BARRIER`): sync and access before and after,
@@ -202,6 +248,28 @@ mod tests {
         assert!(begin.src_stage.contains(S::COMPUTE_SHADER) && begin.dst_stage == S::ALL_COMMANDS);
         assert!(begin.src_access.contains(A::MEMORY_WRITE) && begin.dst_access.contains(A::MEMORY_READ));
         assert!(group([SPLIT, COMPUTE], [UAV, UAV]).is_none());
+    }
+
+    /// The console's states: PRESERVE modifiers name no access; PRESENT (0x100000) is read by
+    /// the present's copy; video states order none of this renderer's work.
+    #[test]
+    fn console_states_are_read_by_their_values() {
+        assert_eq!(state_scope(0x80 | 0x1000_0000), state_scope(0x80), "a preserve modifier changes nothing");
+        assert_eq!(state_scope(PRESENT), (S::ALL_TRANSFER, A::TRANSFER_READ));
+        assert_eq!(state_scope(0x1_0000).0, S::empty());
+        assert_eq!(sync_stages(0x10_0000), S::empty());
+    }
+
+    /// A sync waits for the work its flushes name; cache operations alone order nothing; IDLE
+    /// orders everything.
+    #[test]
+    fn a_sync_waits_for_the_work_it_flushes() {
+        let cs = sync(0x10_0000 | 0x4000).unwrap();
+        assert!(cs.src_stage.contains(S::COMPUTE_SHADER) && !cs.src_stage.contains(S::FRAGMENT_SHADER));
+        assert_eq!(cs.dst_stage, S::ALL_COMMANDS);
+        assert!(sync(0x4000 | 0x8000 | 0x80).is_none(), "GL2 invalidate and write-back, K-cache invalidate");
+        assert_eq!(sync(0x8000_0000).unwrap().src_stage, S::ALL_COMMANDS);
+        assert_eq!(sync(0x40_0000 | 0x4_0000).unwrap().src_stage, S::FRAGMENT_SHADER | S::COLOR_ATTACHMENT_OUTPUT);
     }
 
     #[test]
