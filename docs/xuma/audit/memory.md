@@ -22,14 +22,14 @@ Status words: **complete**, **incomplete**, **missing**, **not wired**, **violat
 | M9 | Title GPU stores into title memory through buffer views / by address over a copy | the translator's writer sets (`stores`, 9135e19), stores.rs `note` per op (skipped when the binding did not change) | ranges told to the derived registry at the op's Execute (`Writer::Title`); unknown sets (older translations, malformed) counted, never refusing the pipeline | **complete**; root stores the translator leaves unbounded are counted (none in the cohort; `Resources::buffer_at` routed if one appears) | C9.5; translator 9135e19 | 3563fba, 04c3fe3, 660d5bc, 244c027 | stores tests (translator's exact output, numeric form, one read per binding); `a_v15_meta_without_writer_sets_is_a_translation` |
 | M10 | Imported host memory bound into the sparse title window | umem `queue_bind` | as before | **violates** VUID-02731: the driver advertises host-allocation import for no sparse buffer (measured) | external buffer properties query, RX 7800 XT | startup fact logged (6d60969); lead's study b995dabe | — |
 | M11 | 16 GiB window buffers | umem `window` | as before | **violates** VUID-06409 (maxBufferSize 2 GiB) | vk-poc 2026-12-04, VVL | logged (6d60969); lead's study | — |
-| M12 | Budget: allocations at the card's limit (RT, textures) | `Gpu::buffer_within`, `Renderer::room` | within the limit or refused; room from retiring images, idle placed textures, unshown copies (made again when named) | **complete** for the interface; RT call sites: RT agent | C4, C11 L2 | 166bfd1 | lib tests; not run on GPU |
+| M12 | Budget: allocations at the card's limit (RT, textures, put-off textures); the console frees a texture's memory when nothing names it | `Gpu::buffer_within`, `Renderer::room`, `keep_room`, `retry_put_off` | room made by **emptying whole blocks** (`Images::drain_plan`): every image of the cheapest blocks whose images are all refillable (from title memory, never GPU-written) and named by nothing (texture objects: no descriptor shows them; placed textures: not in the latest census of every live view heap, and no record since its start: a timeline floor, C4); retired behind the submission being built; refillable and GPU-written images never share a block; a put-off texture's room let go at the next submission, one still put off once the GPU passed it is a rule-32 line (`put_off_stuck`) | **complete** (was **violates** fidelity: xr93/xr94 let 27,668 / 29,180 placed textures go after 60 Presents unnamed, one range at a time in blocks that stayed: no room ever came back (26/26 asks refused), and 9,260 slots that still showed them read null) | C4, C11 L2; xr93/xr94 counters (session 6) | session 6 | `the_reclaimer_empties_whole_blocks`, `a_texture_put_off_is_counted_once_and_said_aloud_when_it_stays`, `the_fullest_block_takes_a_range`; GPU: a gameplay run (R4) |
 | M13 | ResourceMinLODClamp | `view_key` | `VkImageViewMinLodCreateInfoEXT`, null view past the last level | **complete** (was ignored) | vkback slotwrite.rs | 91ead9e | `a_shader_views_min_lod_clamp_is_applied` |
 | M14 | Storage views of sRGB textures; stencil SRV formats | `view_key` | linear twin format; stencil aspect, green | **complete** | vkback uav.rs, viewdesc | 91ead9e | images tests |
 | M15 | Image end with inline descriptors still naming it | `Images::completed` | the slots made null leave the view cache | **complete** (was: stale_inline 28, a later lookup got a null slot) | xr76 | 91ead9e | `an_inline_view_whose_image_ended_is_made_again` |
 | M16 | Image and view lifetimes by timeline (C4) | images retire queue (TwoStep), arena, retire.rs | destroyed after the last submission that may read them and no descriptor shows them | complete (reviewed) | resource-lifetime.md | — | images, views tests |
 | M17 | Remaps under copies and GPU-written textures (C5) | derived `Cause::Mapping` | registered again, filled from the new pages, `gpu_ahead` and page marks dropped | complete | C5 | 92f9cc7, 420827c | derived tests |
 | M18 | CPU reads of title memory a GPU-written texture covers | the fault handler (xuma-gpu-vk watch/readguard.rs) | while a copy is ahead, every view of its pages has no CPU access (armed by the renderer at each GPU write, `back_read_guard` -> `umem::pagesync::read_guard`); the first read faults, `SYNC` "read" writes the copies back (by bytes), the block gets its protection back; a store or a writer of ours is synchronised and disarms. Every read fault of the title's is decided under the arming lock (armed: synchronised, then run again, an arming made meanwhile faulting it again; disarmed by another reader: run again); every protection the store guards set goes through `set_protection` under that lock (on an armed block it is recorded, never put on it) | **complete** (was: missing; then the xr85 crash: two job threads reading one GPU-written buffer, a read answered "not ours" when the renderer armed the block again during its synchronisation, and the guards could put back a "no access" they found after a reader disarmed) | E2 (one identity, plain CPU reads after the fence); C3, C8.7; xr85 err.log (fault on a committed no-access page of a title view, its arming the only no-access protection of title memory in that run) | ca66858, this commit | readguard tests: plain read, atomic and plain read-modify-write, scalar and 32-byte reads across two armed blocks, another thread, eight threads; a block armed again during a read's synchronisation (the xr85 path); guards, arming and two readers at once for 1.5 s (crashed before the fix) |
-| M19 | Block slack of image memory (2.3 GB in xr76) | images.rs `Blocks` | first fit in 256 MiB blocks; an empty block goes back to the device (but the last of its type); every range taken (dense images, sparse levels, mip tails) counted by the blocks themselves where it is taken and given back; census `block_fill` (blocks by share taken) and `block_largest_free` | **incomplete**: the gauge was wrong: sparse levels and mip tails taken from the blocks were never added to `block_bytes_used`, and a streamed texture's tail was taken off at its end, so xr85/xr90's "32 blocks (8 GiB) for 2.47-4.56 GB used" mixed slack with uncounted streamed levels, and `free_in_blocks` (the room the renderer believes the blocks have) ran high. Fixed (this commit); the next run's census says the true slack and its shape, then size classes or placement by lifetime if it is real | xr85/xr90 ImageStats | this commit | `the_blocks_count_every_range_taken` |
+| M19 | Block slack of image memory | images.rs `Blocks` | 256 MiB blocks; the fullest block that fits takes each range (the emptier ones drain); two classes (refillable, GPU-written) never mixed; the reclaimer empties whole blocks (M12); an empty block goes back to the device but the last of its type and class; every range counted where it is taken (74e4166) | **complete** in code (xr93: 34 blocks = 8,704 MB of 12,207 MB of copies, 3.1-6.6 GB in them; xr94: 33 blocks, 8,448 of 11,960 MB) | xr93/xr94 budget lines | 74e4166, session 6 | `the_blocks_count_every_range_taken`, `the_fullest_block_takes_a_range`; GPU: R4 census `blocks`, `block_fill` |
 | M20 | Transient targets over shared pool pages (page-mapping batches, E3) | images.rs `pool_place`, cardpool.rs | colour and D16 targets keyed by the **ordered list of physical pages** their title range shows (the ledger's backing of each 64 KiB: pool, chunk or section page; a hash map of the exact list): the same list binds plain at offset 0 of the allocation made for it (bytes in page order: the same target made again, another format over the same pages, alias exactly as on the console); a new list gets its own allocation (the list's bytes or what the image needs), pages met in another list counted (`pool.overlap`); a holder that shows other pages now (remap), too small, another type: another allocation for the list, counted (`beside_*`); each holder a ticket of its own (an id made again no longer frees its successor's memory); a write into a shared allocation supersedes the other holders' `gpu_ahead` (`superseded_by_sharer`); D32/D32S8 dedicated, counted with `depth_over_pool` | **complete in code; census on the next run** (was: intervals of one increasing run of pool pages; xr85: `pooled (0, 0)`, `pool_not_run` 766, `pool_too_big` 5, the title's free list gives pages in any order) | E3; xr-target-probe 574bf3a, 72f306e, 0b79de5; xr85 ImageStats | 4c84198, 72f306e, 0b79de5, 81c6652, 1b18789, this commit | cardpool tests: same ordered pages share, another order does not (overlap counted), too small / other type / moved holder beside, last holder frees, an id made again keeps its memory, co-holders |
 | M21 | Allocations at the card's limit (images, sparse levels) | images.rs `make_from`, `sparse_alloc` | never past the limit, never a CPU wait: blocks, memory the GPU passed, block ranges of ended images behind submitted work (first use ordered by an ALL_COMMANDS barrier, one queue), a new block within the limit, else put off and made at a later submission | **complete** (was: overrun accepted, 0f8eb21) | C4, C11 | 5709eef, cd74d53 | **GPU: xr-image-probe 20 ok (cd74d53)**; retire `the_items_behind_a_value_are_reached_in_place` |
 | M22 | Process end with calls inside the bridge | xuma-gpu-vk `bridge::close` | `vkback_bridge::ending()`: events refused, CPU-sync and remap waiters released, fence waiters woken; the two unbounded waits in 100 ms steps | **complete** (was: exit 139, xr81) | xr81 | e6018de | vkback-bridge `tests/ending.rs` |
@@ -38,7 +38,7 @@ Status words: **complete**, **incomplete**, **missing**, **not wired**, **violat
 
 ## Counts
 
-complete 17 (M1-M7, M9, M12-M18, M21, M22), incomplete 4 (M8, M19, M20, M24), open 1 (M23, the xr80
+complete 18 (M1-M7, M9, M12-M19, M21, M22), incomplete 3 (M8, M20, M24), open 1 (M23, the xr80
 defect: diagnostic run xr84), violates 2 (M10, M11; under the lead's study).
 
 ## Console evidence (2026-12-12, second session)
@@ -302,3 +302,67 @@ with an image of another format written before each round, taken from UNDEFINED)
     first named, at the position their pages are mapped (renderer.rs `texture_made` and
     targets.rs attachments: commands domain, through the integrator);
   * `block_fill` mostly low with `block_largest_free` small: placement by size class.
+
+## Session 6 (2026-12-13): put-off textures and a reclaimer that gave no room (xr93, xr94)
+
+**Symptom.** xr93's fast montage: black characters, untextured grey buildings. xr94 (d5be2fb):
+`put_off 13707, put_off_made 467`, `stale_descriptors 9260` (inline 9248), RT room 26/26
+refused, staging refused past the limit.
+
+**What holds the card (texture copies 12,207 MB in xr93, 11,960 MB in xr94), exactly:**
+
+| | xr93 | xr94 |
+|---|---|---|
+| shared blocks (256 MiB each) | 34 = 8,704 MB | 33 = 8,448 MB |
+| of them taken by dense images (`block_bytes_used`, without sparse levels: the run predates 74e4166) | 3,078 MB | 3,234 MB |
+| streamed textures' sparse levels (in blocks, not in the gauge) | <= 2,649 MB | <= 2,718 MB |
+| own colour targets | 2,460 MB (439) | 2,469 MB (440) |
+| own depth | 729 MB (352) | 729 MB (352) |
+| depth twins | 315 MB | 315 MB |
+| sum | 12,208 MB | 11,961 MB |
+
+The blocks grew from 5 to 34 during loading (6.6 GB taken at the peak) and never went back: a
+block returns only when empty, and first fit left a few ranges in each. 2.7-5.6 GB of the budget
+was free space inside blocks, room for textures only; targets, RT and staging were refused.
+Pooled targets (M20) were 0: these runs predate a8d62a5.
+
+**Why nothing came back.** The reclaimer did let go: `evicted_for_room` 27,668 / 29,180 placed
+textures (chosen by a count of Presents unnamed), and `copies_evicted` 0 (texture objects were all
+shown). Each was one range in a block that stayed: the budget saw no room, so the next Present let
+more go. Those textures were made and filled again when named (82.9 GB filled in 284 s in xr94,
+staging full 4,285 times) and, chosen by frame count while census records still named them,
+9,260 slots read null meanwhile: the black and flat surfaces. `put_off` counted every retry (13,707
+attempts, not textures).
+
+**Fix (session 6).**
+* The reclaimer empties whole blocks (`Images::drain_plan`, room.rs `let_go`): of the blocks whose
+  images may all go, the cheapest to make again first, until the room asked is planned; blocks
+  that hold only ended images count as draining already. One plan in flight at a time (until the
+  GPU passed the submission it let go behind), timed (`drain_us`).
+* What may go is decided by the timeline (C4), never by frames: an image is stamped with the value
+  of the last submission that named it (`Images::touch`: made, view written, placed record
+  recorded or found by the census). The census thread reads the value being built when it begins
+  (census.rs); a placed texture may go when stamped at or below that floor: no live view heap
+  named it at the census and no record since. Texture objects' copies go when no descriptor shows
+  them (unchanged, kept as slots change).
+* Allocation: the fullest block that fits; refillable images and GPU-written ones in separate
+  blocks, so a block of refillable images can always be emptied.
+* Put-off textures: counted once (`put_off`), attempts apart (`put_off_tries`), `put_off_now`;
+  their room is let go at the next submission (`take_room_wanted`, copies.rs `retry_put_off`);
+  one still put off once the GPU passed the submission after its own is a rule-32 line, counted
+  (`put_off_stuck`).
+* Removed: the Present-count VRAM pressure in placed.rs (`placed_evict_idle`, the VRAM half of
+  `placed_pressure`, `free_in_blocks`): it added free block space to the room, so it never saw
+  the pressure the budget saw.
+
+**Hooks outside my files:** renderer.rs (`submitted_now` at the two submits), placed.rs
+(`Placed::has`, `placed_evict`, three `images.touch` calls; the VRAM half of `placed_pressure`
+removed), census.rs (the floor: the value being built when a census begins).
+
+**For the integrator (other domains):** a texture made and named but whose fill is put off
+(`staging_full`/`later`) is read before its fill: the lists should not sample an image before its
+first fill (fill.rs, streaming). `ended_contested` 47,212 in xr94 (placed.rs, descriptors).
+
+**What R4 reads:** `put_off`, `put_off_now`, `put_off_stuck` (0 expected), `drained_*`,
+`drain_pinned`, `drain_named`, room `drains`, `drain_us`, `drains_pending`, `blocks` and
+`block_fill`, `stale_descriptors` (near 0), fills' bytes, and frame-time stalls against drains.

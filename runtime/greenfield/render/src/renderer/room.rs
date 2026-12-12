@@ -1,21 +1,27 @@
 //! The render core's reclaimer (docs/xuma/audit/memory.md M12): room on the card under the
 //! budget's limit, made by letting go of what may go, never by passing the limit.
 //!
-//! What may go, in order of cost:
-//! 1. the memory of images that already ended: it comes back once the GPU passed the submissions
-//!    that may read them (a wait for submitted work, nothing else);
-//! 2. placed textures no record named for a while (made again when named);
-//! 3. texture copies of title memory no descriptor shows (objects the GPU does not write, made
-//!    again when a view or a copy names them: `Images::declare`). The old renderer's residency
-//!    rule L2 (CONTRACTS C11: "a copy no slot shows ... is retired behind the next serial").
+//! The budget counts the memory the renderer allocates: whole blocks of textures (images.rs
+//! `Blocks`), and the memory of targets, depth, RT and staging. A texture let go in a block that
+//! stays gives room to nothing but another texture there; the reclaimer therefore empties whole
+//! blocks (`Images::drain_plan`): it lets go of every image of the blocks it picks, the cheapest
+//! to make again first. xr93/xr94 let 27-29 thousand textures go for room, one at a time, and the
+//! room never came back (34 blocks, 8.7 GB, 3.1-3.4 GB of images in them; 26 of 26 asks refused).
 //!
-//! An image let go retires behind the submission being built (C4: work recorded may name it),
-//! so 2 and 3 give room to the next allocation, not to this one: [`Renderer::keep_room`] runs
-//! them at each Present ahead of need (one Present of slack: [`ROOM_LOW`]), and
-//! [`Renderer::room`] takes back what the GPU passed already. Nothing here waits for the GPU: an
-//! ask the room cannot answer now is refused (the caller places the memory elsewhere: RT on the
-//! PC's memory) and the room it let go serves the next asks.
-//! Neither changes a picture: what is let go is made again, the same, when next named.
+//! What may go (C4, by the timeline, never by a count of frames):
+//! * the memory of images that already ended, once the GPU passed the submissions that may read
+//!   them (a query of the timeline, never a wait);
+//! * images made again, the same, when next named (filled from title memory, never written by the
+//!   GPU) that nothing names now: a texture object's copy no descriptor shows, a placed texture
+//!   the latest census of the live view heaps did not find and no record named since.
+//!
+//! What is let go retires behind the submission being built (work recorded may name it), so its
+//! room comes back once the GPU passed that submission: [`Renderer::keep_room`] keeps
+//! [`ROOM_LOW`] free ahead of need at each Present, a texture put off for want of room has its
+//! room let go at the next submission (`retry_put_off`, copies.rs), and [`Renderer::room`]
+//! answers an ask with what the GPU passed already. A texture still put off once the GPU passed
+//! that submission is said aloud (images.rs `retry_put_off`).
+//! None changes a picture: what is let go is made again, the same, when next named.
 
 use super::Renderer;
 
@@ -32,6 +38,14 @@ pub(super) struct RoomStats {
     /// Texture copies no descriptor showed let go, and their bytes.
     pub copies_evicted: u64,
     pub copies_evicted_bytes: u64,
+    /// Drain plans made, their time (microseconds), and the plans not made because the room
+    /// of the last one was still on its way (the GPU had not passed `drain_until`, the submission
+    /// it let go behind: one plan in flight at a time; it planned `drain_planned` bytes).
+    pub drains: u64,
+    pub drain_us: u64,
+    pub drains_pending: u64,
+    pub drain_until: u64,
+    pub drain_planned: u64,
 }
 
 impl Renderer {
@@ -79,25 +93,43 @@ impl Renderer {
         }
     }
 
-    /// Lets go of about `bytes`: idle placed textures, then copies no descriptor shows.
-    fn let_go(&mut self, bytes: i64) {
-        let mut freed = self.placed_evict_idle(bytes.max(0) as u64) as i64;
-        if freed >= bytes {
+    /// Lets go of about `bytes` of the budget: every image of the blocks the plan empties
+    /// (placed textures end, texture objects' copies are declared again), not those the
+    /// submission being built fills.
+    pub(super) fn let_go(&mut self, bytes: i64) {
+        if bytes <= 0 {
             return;
         }
-        // (Not the ones the submission being built fills.)
-        for (id, n) in self.images.unshown_copies() {
-            if freed >= bytes {
-                break;
-            }
-            if self.refill.contains(&id) {
-                continue;
-            }
-            self.evict_copy(id);
-            self.room_stats.copies_evicted += 1;
-            self.room_stats.copies_evicted_bytes += n;
-            freed += n as i64;
+        // SAFETY: a query of the renderer's live timeline (never a wait).
+        let done = unsafe { self.g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        if done < self.room_stats.drain_until {
+            self.room_stats.drains_pending += 1;
+            return;
         }
+        let t0 = std::time::Instant::now();
+        let floor = self.census.floor;
+        let refill: std::collections::HashSet<u64> = self.refill.iter().copied().collect();
+        let placed = &self.placed;
+        let (ids, planned, _) = self.images.drain_plan(bytes as u64, floor, |id, object| !refill.contains(&id) && (object || placed.has(id)));
+        self.room_stats.drains += 1;
+        self.room_stats.drain_until = self.serial + 1;
+        self.room_stats.drain_planned = planned;
+        for id in ids {
+            if !self.placed_evict(id) {
+                let n = self.images.get(id).map_or(0, |i| i.info.contents_bytes);
+                self.evict_copy(id);
+                self.room_stats.copies_evicted += 1;
+                self.room_stats.copies_evicted_bytes += n;
+            }
+        }
+        self.room_stats.drain_us += t0.elapsed().as_micros() as u64;
+    }
+
+    /// The renderer submitted timeline value `value`: the images and the census are told (the
+    /// value the next submission builds is what a naming is stamped with).
+    pub(super) fn submitted_now(&mut self, value: u64) {
+        self.images.set_submitted(value);
+        self.census.building.store(value + 1, std::sync::atomic::Ordering::Release);
     }
 
     /// Texture copy `id` goes and is declared again: made, filled and registered when next named.

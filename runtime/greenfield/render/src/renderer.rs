@@ -1261,6 +1261,7 @@ impl Renderer {
                     self.flight.pop_front();
                 }
                 self.serial = value;
+                self.submitted_now(value);
                 self.counts.submits += 1;
                 if !self.stamps.is_empty() {
                     let stamps = std::mem::take(&mut self.stamps);
@@ -1367,6 +1368,7 @@ impl Renderer {
             let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&waits).wait_dst_stage_mask(&st).signal_semaphores(&signals).push_next(&mut tsi);
             if self.g.dev.queue_submit(self.queue, &[si], vk::Fence::null()).is_ok() {
                 self.serial = value;
+                self.submitted_now(value);
                 self.in_flight.push_back((value, cb));
                 self.presents += 1;
                 self.frame_ends.push_back((self.presents, value));

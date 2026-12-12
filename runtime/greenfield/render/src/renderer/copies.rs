@@ -137,10 +137,16 @@ impl Renderer {
     }
 
     /// The textures put off for want of room (images.rs `put_off`) made where memory came back,
-    /// and adopted (registered, filled) with this submission: before its copies settle.
+    /// and adopted (registered, filled) with this submission: before its copies settle. The
+    /// room the ones still put off need is let go now (room.rs: whole blocks emptied), so it is
+    /// back once the GPU passed this submission, and they are made at the next one.
     pub(super) fn retry_put_off(&mut self) {
         self.images.retry_put_off(&self.g);
         self.adopt_named();
+        let wanted = self.images.take_room_wanted();
+        if wanted > 0 {
+            self.let_go(wanted as i64);
+        }
     }
 
     /// The textures made when something named them (a view: `Images::view`; a copy:

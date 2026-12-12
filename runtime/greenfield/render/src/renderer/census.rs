@@ -27,8 +27,13 @@ const MAKE_PER_PRESENT: usize = 4096;
 pub(super) struct Census {
     /// Shader-visible view heaps: (heap object, start, bytes).
     heaps: Arc<Mutex<Vec<(u64, u64, u64)>>>,
-    /// The latest census: its number and the placed records seen.
-    latest: Arc<Mutex<(u64, Arc<HashSet<(u32, u32)>>)>>,
+    /// The latest census: its number, the timeline value being built when it began (the
+    /// reclaimer's floor: room.rs), and the placed records seen.
+    latest: Arc<Mutex<(u64, u64, Arc<HashSet<(u32, u32)>>)>>,
+    /// The timeline value being built, read by the census thread when a census begins.
+    pub(super) building: Arc<std::sync::atomic::AtomicU64>,
+    /// The floor of the latest census taken (`latest`).
+    pub(super) floor: u64,
     taken: u64,
     started: bool,
     /// Records the census found whose view could not be made, and the Present of the attempt:
@@ -52,8 +57,8 @@ impl Census {
         self.heaps.lock().unwrap_or_else(|e| e.into_inner()).push((id, start, count * 32));
         if !self.started {
             self.started = true;
-            let (heaps, latest) = (self.heaps.clone(), self.latest.clone());
-            let _ = std::thread::Builder::new().name("xuma-census".into()).spawn(move || run(heaps, latest));
+            let (heaps, latest, building) = (self.heaps.clone(), self.latest.clone(), self.building.clone());
+            let _ = std::thread::Builder::new().name("xuma-census".into()).spawn(move || run(heaps, latest, building));
         }
     }
 
@@ -66,16 +71,19 @@ impl Census {
         let l = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         (l.0 > self.taken).then(|| {
             self.taken = l.0;
-            l.1.clone()
+            self.floor = l.1;
+            l.2.clone()
         })
     }
 }
 
-fn run(heaps: Arc<Mutex<Vec<(u64, u64, u64)>>>, latest: Arc<Mutex<(u64, Arc<HashSet<(u32, u32)>>)>>) {
+fn run(heaps: Arc<Mutex<Vec<(u64, u64, u64)>>>, latest: Arc<Mutex<(u64, u64, Arc<HashSet<(u32, u32)>>)>>, building: Arc<std::sync::atomic::AtomicU64>) {
     let mut buf = vec![0u8; 32 * 1024];
     let mut n = 0u64;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
+        // (Read before the heaps: a record written after is named by a later submission.)
+        let began = building.load(std::sync::atomic::Ordering::Acquire);
         let list = heaps.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut seen = HashSet::new();
         for (_, start, bytes) in list {
@@ -94,7 +102,7 @@ fn run(heaps: Arc<Mutex<Vec<(u64, u64, u64)>>>, latest: Arc<Mutex<(u64, Arc<Hash
             }
         }
         n += 1;
-        *latest.lock().unwrap_or_else(|e| e.into_inner()) = (n, Arc::new(seen));
+        *latest.lock().unwrap_or_else(|e| e.into_inner()) = (n, began, Arc::new(seen));
     }
 }
 
