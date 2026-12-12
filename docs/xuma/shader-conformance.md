@@ -169,7 +169,29 @@ integration** (it is not on this branch).
 
 ### Effect on the store's translations
 
-STORE_EFFECT
+`conf_store_tests::the_store_translated` translates every container of the local store with
+vkback's conventions and lists a hash and the size of each translation;
+`the_translations_of_two_builds_compared` compares two lists. The translator before this branch
+against this branch, then this branch with one fix left out (`XUMA_CONF_WITHOUT`, test builds
+only):
+
+| Build | Translations changed (of 25,750 translated) | DXIL of the changed ones |
+|---|---|---|
+| every fix | 12,390 | 649.5 MB to 661.6 MB (+1.9 %) |
+| without the 16-bit rounding (3) | 3,035 | 383.2 MB to 380.9 MB (-0.6 %) |
+| without the loop region (4) | 12,058 | +2.3 % |
+| without the constant-buffer guard (2) | 12,386 | +1.9 % |
+| without the mesh lanes (5) | 12,390 | +1.9 % (the title's containers already hold the lanes' count: none of its translations changes) |
+
+So: the 16-bit rounding touches 9,355 translations (pixel, vertex and mesh programs with 16-bit
+interpolants, conversions and packed results) and is the whole growth (with the first,
+25-operation form of the rounding the changed translations grew 3.5 %); the loop region changes
+332 (their DXIL is 19 % smaller: a loop the wave takes together needs no per-lane exit); the
+constant-buffer guard changes 4; the mesh lanes change none. The remaining changes (about 2,700 translations, not broken down further) come with the other edits of the lowering: among them the offsets of gradient and comparison samples, now immediates where constant. No translation refused before is translated now in the store (its 195 refusals are containers without a program). No translation is lost.
+
+Not measured: GPU time in a run (the main agent's, after integration). A whole translation of the
+store took 586 s with 10 threads on this machine (the translator alone, without the SPIR-V
+conversion and the driver's compile that a run adds).
 
 ## Ray queries
 
