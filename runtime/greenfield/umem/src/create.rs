@@ -122,6 +122,14 @@ impl Memory {
                 if has(ash::khr::shader_maximal_reconvergence::NAME) { exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr()); g2 = g2.push_next(&mut maxrec); }
                 if has(ash::khr::swapchain::NAME) && surface { exts.push(ash::khr::swapchain::NAME.as_ptr()); }
                 if has(ash::ext::descriptor_buffer::NAME) { exts.push(ash::ext::descriptor_buffer::NAME.as_ptr()); g2 = g2.push_next(&mut descbuf); }
+                // (Its nullDescriptor: a vertex slot the title left unbound is bound to no buffer and
+                // reads zero, `null_descriptor`.)
+                let null_ok = has(ash::ext::robustness2::NAME) && {
+                    let mut f = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                    instance.get_physical_device_features2(pdev, &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f));
+                    f.null_descriptor == vk::TRUE
+                };
+                NULL_DESCRIPTOR.store(null_ok, std::sync::atomic::Ordering::Relaxed);
                 if has(ash::ext::robustness2::NAME) { exts.push(ash::ext::robustness2::NAME.as_ptr()); g2 = g2.push_next(&mut rob2); }
                 // Sized index buffer binds (vkCmdBindIndexBuffer2KHR), as vkd3d-proton requires it (device.c:2653):
                 // without a size an index view reads on to its buffer object's end (spans review #6).
