@@ -36,8 +36,8 @@ fn a_range_over_a_border_is_read_and_written_through_a_seam_over_the_same_pages(
             wr(at + 4 * i, 0x5e00_0000 ^ i as u32);
         }
     }
-    // The windows on each side, and the seam (made now, after the pages were bound: it is given what
-    // the windows hold).
+    // The windows on each side, and the seam (made by the bind that bound both sides of the border,
+    // given what the windows hold; looked up here without a lock).
     let left = h.mem.locate(at).unwrap();
     let right = h.mem.locate(border).unwrap();
     assert_ne!(left.buffer, right.buffer, "two windows meet at the border");

@@ -638,6 +638,11 @@ impl Memory {
                 flags: vk::SparseMemoryBindFlags::empty() }));
             s = hi;
         }
+        // A seam this bind completes is made now, after its window binds are queued (`seam`
+        // flushes them, then replays the book over its range once).
+        if memory != vk::DeviceMemory::null() {
+            self.make_seams(st, start as u64, start as u64 + len);
+        }
         self.order().mark_dirty();
         Ok(())
     }

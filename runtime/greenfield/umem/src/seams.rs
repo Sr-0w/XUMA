@@ -8,10 +8,14 @@
 //! (`[k*S - S/2, k*S + S/2)`), bound to the SAME pages as the windows. It is a second GPU view of
 //! the pages, never a copy (C1).
 //!
-//! A seam is made the first time a range crosses its border (`Memory::seam`). It then gets every
-//! bind of its range (`mirror`, from `queue_bind`, the single path of window binds). At its
-//! creation it gets what the windows hold, from the window binding book (`Book`): what each title
-//! range is bound to, as queued, which is what the windows show once the flushes ran.
+//! A seam is made at the window bind that first leaves its range bound on both sides of its border
+//! (`queue_bind` -> `Memory::make_seams`, on the mapping thread, under the state lock): only then
+//! can a title range cross the border. Recording only reads the published seams, without a lock
+//! (`seam_for`); a range over a border with no seam (one side never bound) gets no seam. A seam
+//! gets every later bind of its range (`mirror`, from `queue_bind`, the single path of window
+//! binds). At its creation it gets what the windows hold, from the window binding book (`Book`):
+//! what each title range is bound to, as queued, which is what the windows show once the flushes
+//! ran.
 //!
 //! Seams take fixed addresses by capture-replay from their own region below the windows, in the
 //! order they are made, so a seam made late never takes an address a window will ask for.
@@ -51,6 +55,16 @@ pub(crate) fn crossing(a: u64, len: u64) -> Option<std::result::Result<u64, u64>
     Some(if a >= seam_base(k) && end <= seam_base(k) + WIN_SIZE { Ok(k) } else { Err(k) })
 }
 
+/// The borders whose seams a bind of `[s, e)` may complete: those whose seam range it touches, with
+/// bound bytes in that range on both sides of the border (`book` as it is after the bind).
+pub(crate) fn borders_bound_both_sides(book: &Book, s: u64, e: u64) -> impl Iterator<Item = u64> + '_ {
+    let (first, last) = (seam_of(s), seam_of(e.max(s + 1) - 1));
+    (first.max(1)..=last).filter(move |&k| {
+        let border = k << WIN_SHIFT;
+        book.any(seam_base(k), border) && book.any(border, seam_base(k) + WIN_SIZE)
+    })
+}
+
 /// The window binding book: what each title range is bound to (memory, offset in it), as queued.
 /// Unbound ranges are absent. Disjoint entries keyed by start.
 #[derive(Default)]
@@ -84,6 +98,11 @@ impl Book {
         if memory != vk::DeviceMemory::null() {
             self.map.insert(s, (e, memory, moff));
         }
+    }
+
+    /// Whether anything in `[lo, hi)` is bound (no allocation: asked at every window bind).
+    pub(crate) fn any(&self, lo: u64, hi: u64) -> bool {
+        lo < hi && (self.map.range(..lo).next_back().is_some_and(|(_, &(b, _, _))| b > lo) || self.map.range(lo..hi).next().is_some())
     }
 
     /// The bound pieces within `[lo, hi)`: (start, end, memory, offset of start).
@@ -176,6 +195,17 @@ impl Memory {
         Ok(buffer)
     }
 
+    /// After the window bind of `[s, e)` (queued, in the book): the seams it completes are made now,
+    /// on the binding thread, so that recording only reads them (`seam_for`).
+    pub(crate) fn make_seams(&self, st: &mut State, s: u64, e: u64) {
+        let ks: Vec<u64> = borders_bound_both_sides(&st.book, s, e).filter(|k| !st.seams.contains_key(k)).collect();
+        for k in ks {
+            // (A seam that cannot be made is said aloud in `seam`; ranges over its border are then
+            // refused by their callers.)
+            let _ = self.seam(st, k);
+        }
+    }
+
     /// The window bind `[s, e)` -> (`memory`, `moff`) also goes to every made seam over it.
     pub(crate) fn mirror(&self, st: &mut State, s: u64, e: u64, memory: vk::DeviceMemory, moff: u64) {
         if st.seams.is_empty() {
@@ -214,20 +244,15 @@ impl Memory {
         }
     }
 
-    /// The seam buffer for `[a, a + len)` over a border (made on first use; lock-free once made).
+    /// The seam buffer for `[a, a + len)` over a border, read without a lock (seams are made by the
+    /// binds, `make_seams`). `Err(k)`: it crosses border k but no seam holds it (longer than a seam
+    /// reaches, or one side of the border was never bound).
     pub(crate) fn seam_for(&self, a: u64, len: u64) -> Option<std::result::Result<(vk::Buffer, u64), u64>> {
         let k = match crossing(a, len)? {
             Ok(k) => k,
             Err(k) => return Some(Err(k)),
         };
-        let b = match self.seam_pub.get(k) {
-            Some(b) => b,
-            None => {
-                let mut st = crate::lockwait::lock(&self.state).unwrap();
-                self.seam(&mut st, k).ok()?
-            }
-        };
-        Some(Ok((b, a - seam_base(k))))
+        Some(self.seam_pub.get(k).map(|b| (b, a - seam_base(k))).ok_or(k))
     }
 
     /// The bind cost and what it depends on, one line: `vkQueueBindSparse` calls, ranges sent, time
@@ -281,6 +306,32 @@ mod tests {
         assert_eq!(crossing(5 * s - 8, HALF + 9), Some(Err(5)), "ends past the seam");
         assert_eq!(seam_of(5 * s - HALF), 5);
         assert_eq!(seam_of(5 * s - HALF - 1), 4);
+    }
+
+    /// A seam is due at the bind that leaves its range bound on both sides of its border, never
+    /// before, and a bind far from any border completes none.
+    #[test]
+    fn a_seam_is_due_once_both_sides_of_its_border_are_bound() {
+        let s = WIN_SIZE;
+        let mut b = Book::default();
+        b.set(3 * s - 0x20000, 3 * s, m(1), 0);
+        assert_eq!(borders_bound_both_sides(&b, 3 * s - 0x20000, 3 * s).count(), 0, "one side only");
+        b.set(3 * s, 3 * s + 0x10000, m(1), 0x20000);
+        assert_eq!(borders_bound_both_sides(&b, 3 * s, 3 * s + 0x10000).collect::<Vec<_>>(), [3]);
+        // Both sides bound, but far apart: still inside the seam's range, so still due.
+        b.set(4 * s - HALF, 4 * s - HALF + 0x10000, m(2), 0);
+        b.set(4 * s + HALF - 0x10000, 4 * s + HALF, m(2), 0x10000);
+        assert_eq!(borders_bound_both_sides(&b, 4 * s + HALF - 0x10000, 4 * s + HALF).collect::<Vec<_>>(), [4]);
+        // A bind in the middle of a window (past both seams' ranges) completes none.
+        b.set(7 * s + HALF + 0x10000, 7 * s + HALF + 0x20000, m(3), 0);
+        assert_eq!(borders_bound_both_sides(&b, 7 * s + HALF + 0x10000, 7 * s + HALF + 0x20000).count(), 0);
+        // One bind over a border completes it by itself; border 0 has no seam.
+        let mut c = Book::default();
+        c.set(s - 0x10000, s + 0x10000, m(4), 0);
+        assert_eq!(borders_bound_both_sides(&c, s - 0x10000, s + 0x10000).collect::<Vec<_>>(), [1]);
+        c.set(0, 0x10000, m(4), 0);
+        assert_eq!(borders_bound_both_sides(&c, 0, 0x10000).count(), 0);
+        assert!(c.any(s - 1, s) && !c.any(0x10000, s - 0x10000) && !c.any(5, 5));
     }
 
     #[test]
