@@ -2,7 +2,14 @@
 //! state blob (source database) parsed, its stages' translations read (translation database),
 //! the pipeline made on umem's device. Prints counts and the first failures by kind.
 //!
-//! `xr-gfx-probe [STORE_DIR] [MAX]` (default: ~/.local/share/xuma/shader-store, 200).
+//! `xr-gfx-probe [STORE_DIR] [MAX] TRANSLATIONS` (default: ~/.local/share/xuma/shader-store, 200).
+//!
+//! `XR_GFX_SELECT=changed`: only the pipelines whose state uses what `gfx.rs` changed last
+//! (dual-source blending, conservative rasterization, depth clip off, depth or stencil writes,
+//! which the read-only depth-stencil views make dynamic), plus every `XR_GFX_SAMPLE`-th of the
+//! rest (default 200). Progress and the summary so far (made and failed by feature) every 500
+//! pipelines tried, and at the end; `XR_GFX_SUMMARY=<file>` keeps the latest summary there too,
+//! so an interrupted run leaves it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,6 +48,30 @@ fn main() {
     let mut fails: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut made_pipes = Vec::new();
     let t0 = Instant::now();
+    let changed_only = std::env::var("XR_GFX_SELECT").is_ok_and(|v| v == "changed");
+    let sample: usize = std::env::var("XR_GFX_SAMPLE").ok().and_then(|v| v.parse().ok()).unwrap_or(200).max(1);
+    let summary_file = std::env::var_os("XR_GFX_SUMMARY").map(std::path::PathBuf::from);
+    // Feature -> (made, failed).
+    let mut by_feature: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut rest_seen = 0usize;
+    let summary = |graphics: usize, made: usize, by_feature: &BTreeMap<&'static str, (usize, usize)>, fails: &BTreeMap<String, (usize, String)>, end: bool| {
+        let mut out = format!("{} tried {graphics}, made {made}, failed {} in {:.1} s{}", if end { "summary:" } else { "progress:" }, fails.values().map(|f| f.0).sum::<usize>(), t0.elapsed().as_secs_f64(), "
+");
+        for (k, (m, f)) in by_feature {
+            out += &format!("  feature {k}: made {m}, failed {f}
+");
+        }
+        for (k, (n, ex)) in fails {
+            out += &format!("  FAIL {n} x {k}: {ex}
+");
+        }
+        print!("{out}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        if let Some(p) = &summary_file {
+            let _ = std::fs::write(p, &out);
+        }
+    };
     for line in &lines {
         if graphics >= max {
             break;
@@ -57,6 +88,30 @@ fn main() {
             no_state += 1;
             continue;
         };
+        let mut features: Vec<&'static str> = Vec::new();
+        if xuma_render::dualsrc::is_dual_source(&state.blend[0]) {
+            features.push("dual-source blend");
+        }
+        if state.conservative != 0 {
+            features.push("conservative raster");
+        }
+        if !state.depth_clip {
+            features.push("depth clip off");
+        }
+        if (state.depth_enable && state.depth_write_mask != 0) || (state.stencil_enable && state.stencil_write_mask != 0) {
+            features.push("depth or stencil writes (dynamic)");
+        }
+        if features.is_empty() {
+            rest_seen += 1;
+            if changed_only && rest_seen % sample != 0 {
+                graphics -= 1;
+                continue;
+            }
+            features.push("other (sample)");
+        }
+        if graphics % 500 == 0 {
+            summary(graphics, made, &by_feature, &fails, false);
+        }
         if state.topology == 17 || state.topology == 0 {
             rects += 1;
         }
@@ -79,8 +134,10 @@ fn main() {
             Ok(p) => {
                 made += 1;
                 made_pipes.push(p.pipeline);
+                features.iter().for_each(|f| by_feature.entry(f).or_default().0 += 1);
             }
             Err(e) => {
+                features.iter().for_each(|f| by_feature.entry(f).or_default().1 += 1);
                 let kind = e.split(':').next().unwrap_or("").to_owned();
                 let ent = fails.entry(kind).or_insert((0, String::new()));
                 ent.0 += 1;
@@ -92,9 +149,7 @@ fn main() {
     }
     println!("recorded pipelines {}: graphics tried {graphics}, made {made}; no state {no_state}, translation missing {no_tr}; in {:.1} s", lines.len(), t0.elapsed().as_secs_f64());
     println!("  of them rectangle or unknown topology types: {rects}");
-    for (k, (n, ex)) in &fails {
-        println!("  FAIL {n} x {k}: {ex}");
-    }
+    summary(graphics, made, &by_feature, &fails, true);
     // SAFETY: nothing uses the pipelines.
     unsafe { made_pipes.iter().for_each(|&p| g.dev.destroy_pipeline(p, None)) };
     pipes.destroy(&g.dev);
