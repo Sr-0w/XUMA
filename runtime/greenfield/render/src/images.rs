@@ -79,6 +79,12 @@ pub struct ImageStats {
     /// Shared blocks alive, and the bytes their images hold (the rest is free or fragmented).
     pub blocks: u64,
     pub block_bytes_used: u64,
+    /// At the card's limit (an allocation the budget does not hold): waits for the GPU to give
+    /// back the memory of images that ended, their time, and the allocations made past the
+    /// limit all the same (nothing was retiring, or what came back was not enough).
+    pub limit_waits: u64,
+    pub limit_wait_us: u64,
+    pub limit_overruns: u64,
 }
 
 struct Gone {
@@ -118,9 +124,9 @@ struct Blocks {
 }
 
 impl Blocks {
-    /// `size` bytes aligned to `align` in a block of memory type `ty` (a new block when none has
-    /// room): the block, its memory, the aligned offset, and the range to give back.
-    fn alloc(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
+    /// `size` bytes aligned to `align` in a block of memory type `ty` that has room: the block,
+    /// its memory, the aligned offset, and the range to give back.
+    fn alloc_in(&mut self, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
         let (align, take) = (align.max(1), size);
         for (b, slot) in self.blocks.iter_mut().enumerate() {
             if let Some((mem, t, list)) = slot {
@@ -131,6 +137,12 @@ impl Blocks {
                 }
             }
         }
+        None
+    }
+
+    /// The same in a new block.
+    fn alloc_new(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
+        let (align, take) = (align.max(1), size);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(ty);
         let mem = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy).ok()?;
         let mut list = crate::rt::FreeList::new(BLOCK);
@@ -167,6 +179,8 @@ pub struct Images {
     by_id: HashMap<u64, Image, BuildHasherDefault<Fx>>,
     blocks: Blocks,
     retiring: RetireQueue<Gone>,
+    /// The renderer's timeline: waited on at the card's limit (`make_room`).
+    timeline: vk::Semaphore,
     pub stats: ImageStats,
 }
 
@@ -204,6 +218,45 @@ fn has_stencil(f: vk::Format) -> bool {
 }
 
 impl Images {
+    /// The renderer's timeline (the values `gone` is called with are its).
+    pub fn set_timeline(&mut self, timeline: vk::Semaphore) {
+        self.timeline = timeline;
+    }
+
+    /// At the card's limit: `bytes` of memory type `ty` are about to be allocated and the budget
+    /// does not hold them. The memory of the images that ended comes back only when the GPU
+    /// completed the last submission that may read them: that submission is waited for (it is
+    /// submitted: the wait ends) and their memory given back, so that the caller finds room in
+    /// the blocks or under the limit instead of passing it. (The old renderer's reclaim at the
+    /// limit, residency.rs: evict, wait for the GPU, try again. What may be evicted is its
+    /// owners' choice, made before the limit; this is the wait.) True when memory came back.
+    fn make_room(&mut self, g: &Gpu, bytes: u64, ty: u32) -> bool {
+        let Some(books) = umem::budget::for_device(g.dev.handle()) else { return false };
+        if books.fits_type(bytes, ty) {
+            return false;
+        }
+        let (Some(value), false) = (self.retiring.newest(), self.timeline == vk::Semaphore::null()) else { return false };
+        let t0 = std::time::Instant::now();
+        let (sems, vals) = ([self.timeline], [value]);
+        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+        // SAFETY: a wait on a live timeline for a value already submitted.
+        let waited = unsafe { g.dev.wait_semaphores(&info, 5_000_000_000) }.is_ok();
+        self.stats.limit_waits += 1;
+        self.stats.limit_wait_us += t0.elapsed().as_micros() as u64;
+        if waited {
+            self.completed(g, value);
+        }
+        waited
+    }
+
+    /// An allocation of `bytes` is made now: counted when the budget does not hold it (it is
+    /// made all the same, because the image is needed; the budget says the overrun aloud).
+    fn past_limit(&mut self, g: &Gpu, bytes: u64, ty: u32) {
+        if umem::budget::for_device(g.dev.handle()).is_some_and(|b| !b.fits_type(bytes, ty)) {
+            self.stats.limit_overruns += 1;
+        }
+    }
+
     #[inline]
     pub fn get(&self, id: u64) -> Option<&Image> {
         self.by_id.get(&id)
@@ -298,7 +351,16 @@ impl Images {
             // allocation (the driver's preference for attachments).
             let attachment = usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
             let (mem, memory, offset) = if !attachment && req.size <= SHARED_MAX {
-                match self.blocks.alloc(g, ty_index, req.size, req.alignment) {
+                // A block with room; else, at the card's limit, the memory of ended images
+                // first (a block's worth is about to be asked); else a new block.
+                let mut got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                if got.is_none() && self.make_room(g, BLOCK, ty_index) {
+                    got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                }
+                if got.is_none() {
+                    self.past_limit(g, BLOCK, ty_index);
+                }
+                match got.or_else(|| self.blocks.alloc_new(g, ty_index, req.size, req.alignment)) {
                     Some((b, memory, offset, (at, take))) => {
                         self.stats.block_bytes_used += take;
                         self.stats.blocks = self.blocks.blocks.iter().filter(|x| x.is_some()).count() as u64;
@@ -310,6 +372,8 @@ impl Images {
                     }
                 }
             } else {
+                self.make_room(g, req.size, ty_index);
+                self.past_limit(g, req.size, ty_index);
                 let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
                 let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty_index).push_next(&mut dedicated);
                 match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {

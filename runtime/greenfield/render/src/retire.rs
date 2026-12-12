@@ -43,6 +43,12 @@ impl<T> RetireQueue<T> {
         }
     }
 
+    /// The value the last item waits for (`None`: nothing waits): once the timeline reached it,
+    /// everything pushed so far is free.
+    pub fn newest(&self) -> Option<u64> {
+        self.items.back().map(|x| x.0)
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -69,9 +75,10 @@ mod tests {
         assert_eq!(q.len(), 1);
         q.drain(4, |x| out.push(x));
         assert_eq!(out.len(), 3);
+        assert_eq!(q.newest(), Some(5));
         q.drain(5, |x| out.push(x));
         assert_eq!(out, ['a', 'b', 'c', 'd']);
-        assert!(q.is_empty());
+        assert!(q.is_empty() && q.newest().is_none());
     }
 
     #[test]

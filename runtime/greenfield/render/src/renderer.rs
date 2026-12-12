@@ -332,7 +332,12 @@ impl Renderer {
             heap,
             table: ViewTable::default(),
             views,
-            images: Images::default(),
+            images: {
+                // (At the card's limit it waits on the timeline for the memory of ended images.)
+                let mut images = Images::default();
+                images.set_timeline(timeline);
+                images
+            },
             fills,
             pipes,
             compiler,
