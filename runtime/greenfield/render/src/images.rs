@@ -138,6 +138,19 @@ pub struct ImageStats {
     /// with memory of their own: render targets, depth, large textures. And the textures (not
     /// attachments) no view was ever made of: made, filled, and so far named by nothing.
     pub shared: (u64, u64),
+    /// Targets bound at the card bytes of their pool run (M20).
+    pub pooled: (u64, u64),
+    /// Targets that could have been pooled and were not: their pages are no single increasing
+    /// run of pool pages (or not 64 KiB aligned), the image needs more than the run, or the run's
+    /// offset or memory type does not take it.
+    pub pool_not_run: u64,
+    pub pool_too_big: u64,
+    pub pool_misfit: u64,
+    /// Depth targets of 32-bit depth kept in memory of their own (pooled, they lose about 15%:
+    /// xr-target-probe 0b79de5), and of those, the ones whose pool run meets pooled card memory
+    /// (they would have shared it): count, bytes.
+    pub depth_dedicated: (u64, u64),
+    pub depth_over_pool: (u64, u64),
     pub own_targets: (u64, u64),
     pub own_depth: (u64, u64),
     pub own_large: (u64, u64),
@@ -182,6 +195,8 @@ enum Mem {
     Own(vk::DeviceMemory),
     /// None (a sparse image's levels are elsewhere), or given back early (`reuse_retiring`).
     None,
+    /// The card bytes of a pool run (cardpool.rs, M20): image id and the run's pool offset.
+    Pooled(u64, u64),
 }
 
 impl Mem {
@@ -189,7 +204,7 @@ impl Mem {
     fn size(&self) -> u64 {
         match *self {
             Mem::Block(_, _, take) => take,
-            Mem::Own(_) | Mem::None => 0,
+            Mem::Own(_) | Mem::None | Mem::Pooled(..) => 0,
         }
     }
 
@@ -197,7 +212,8 @@ impl Mem {
         match self {
             Mem::Block(b, at, take) => blocks.free(g, b, at, take),
             Mem::Own(m) => umem::budget::free_memory(&g.dev, m),
-            Mem::None => {}
+            // (Given back through the card pool, `Images::completed`.)
+            Mem::None | Mem::Pooled(..) => {}
         }
     }
 }
@@ -350,6 +366,10 @@ pub struct Images {
     reused: bool,
     /// The last value submitted when block ranges were taken early: past it, empty blocks may go.
     reuse_upto: Option<u64>,
+    /// Card memory of targets keyed by the title's pool pages (M20), and the allocations it asked
+    /// for (by raw handle: the memory and its type).
+    pool: crate::cardpool::CardPool,
+    pool_mem: HashMap<u64, (vk::DeviceMemory, u32), BuildHasherDefault<Fx>>,
     /// The device's limits for an image of (format, type, usage, flags): asked once each.
     support: HashMap<(i32, i32, u32, u32), Option<vk::ImageFormatProperties>>,
     /// Twin images made since the owner last took them (for their move to `GENERAL`), and the
@@ -458,6 +478,7 @@ impl IdleCopies {
 fn census(stats: &mut ImageStats, img: &Image, add: bool) {
     let class = match (&img.mem, img.depth, img.target) {
         (Mem::Block(..) | Mem::None, _, _) => &mut stats.shared,
+        (Mem::Pooled(..), _, _) => &mut stats.pooled,
         (Mem::Own(_), true, _) => &mut stats.own_depth,
         (Mem::Own(_), false, true) => &mut stats.own_targets,
         (Mem::Own(_), false, false) => &mut stats.own_large,
@@ -596,6 +617,90 @@ impl Images {
     /// The textures made when named since the last call, and the errors of those that failed.
     pub fn take_named(&mut self) -> (Vec<u64>, Vec<String>) {
         (std::mem::take(&mut self.named), std::mem::take(&mut self.named_errors))
+    }
+
+    /// A target's memory from the card pool (cardpool.rs, M20): `None` when it is not pooled
+    /// (memory of its own follows), `Some(None)` when it is but there is no room now (put off),
+    /// `Some(Some(..))` the memory to bind and the offset. Colour targets and 16-bit depth are
+    /// pooled; 32-bit depth keeps memory of its own (pooled it loses about 15% of its depth
+    /// speed, xr-target-probe 0b79de5: dedicated memory itself matters), counted.
+    #[allow(clippy::too_many_arguments)]
+    fn pool_place(&mut self, g: &Gpu, id: u64, info: &TextureInfo, req: &vk::MemoryRequirements, ty: u32, format: vk::Format, depth: bool) -> Option<Option<(Mem, vk::DeviceMemory, u64)>> {
+        use crate::cardpool::{run_of, Placed, PAGE};
+        let address = info.address.filter(|&a| a != 0)?;
+        let title = info.tiled_bytes?;
+        let run = || {
+            let pages: Vec<Option<u64>> = umem::derived::backings_at_position(&[(address, title.max(1))])
+                .into_iter()
+                .map(|(_, b)| match b {
+                    Some(umem::ledger::Backing::Pool(o)) => Some(o),
+                    _ => None,
+                })
+                .collect();
+            (address % PAGE == 0).then(|| run_of(&pages)).flatten()
+        };
+        let pooled_kind = !depth || format == vk::Format::D16_UNORM;
+        if !pooled_kind {
+            self.stats.depth_dedicated = (self.stats.depth_dedicated.0 + 1, self.stats.depth_dedicated.1 + req.size);
+            if run().is_some_and(|(s, n)| self.pool.overlaps(s, n)) {
+                self.stats.depth_over_pool = (self.stats.depth_over_pool.0 + 1, self.stats.depth_over_pool.1 + req.size);
+            }
+            return None;
+        }
+        let Some((start, bytes)) = run() else {
+            self.stats.pool_not_run += 1;
+            return None;
+        };
+        if req.size > bytes {
+            self.stats.pool_too_big += 1;
+            return None;
+        }
+        let align = req.alignment.max(1);
+        // Whether a holder still shows the pool bytes it bound (a remap since moved it): an
+        // ended holder's bytes are free to share (its last use comes first in submission order).
+        let by_id = &self.by_id;
+        let still = |h: u64, s: u64, n: u64| {
+            let Some(a) = by_id.get(&h).and_then(|i| i.info.address) else { return true };
+            let pages: Vec<Option<u64>> = umem::derived::backings_at_position(&[(a, n)]).into_iter().map(|(_, b)| match b {
+                Some(umem::ledger::Backing::Pool(o)) => Some(o),
+                _ => None,
+            }).collect();
+            run_of(&pages) == Some((s, n))
+        };
+        match self.pool.place(id, start, bytes, still) {
+            Placed::Shared { memory, offset } => {
+                let fits = self.pool_mem.get(&memory).is_some_and(|&(_, t)| t == ty && req.memory_type_bits & (1 << t) != 0);
+                if !fits || offset % align != 0 {
+                    self.pool.release(id, start);
+                    self.stats.pool_misfit += 1;
+                    return None;
+                }
+                // Over bytes another image binds: its first use after that image's work.
+                self.reused = true;
+                self.reuse_upto = Some(self.reuse_upto.unwrap_or(0).max(self.submitted));
+                Some(Some((Mem::Pooled(id, start), self.pool_mem[&memory].0, offset)))
+            }
+            Placed::New { start, bytes } => {
+                if !self.make_room(g, bytes, ty) || self.device_full > 0 {
+                    return Some(None);
+                }
+                let ai = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty);
+                match umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy) {
+                    Ok(m) => {
+                        use ash::vk::Handle;
+                        self.pool.made(id, start, bytes, m.as_raw());
+                        self.pool_mem.insert(m.as_raw(), (m, ty));
+                        Some(Some((Mem::Pooled(id, start), m, 0)))
+                    }
+                    Err(_) => {
+                        self.stats.device_refused += 1;
+                        self.device_full = DEVICE_FULL_ROUNDS;
+                        Some(None)
+                    }
+                }
+            }
+            Placed::Apart => None,
+        }
     }
 
     /// Whether the budget holds `bytes` more of memory type `ty` (no budget: yes).
@@ -835,6 +940,15 @@ impl Images {
                         self.stats.blocks = self.blocks.blocks.iter().filter(|x| x.is_some()).count() as u64;
                         (Mem::Block(b, at, take), memory, offset)
                     }
+                    None => {
+                        g.dev.destroy_image(image, None);
+                        self.put_off(id, info, base);
+                        return Ok(());
+                    }
+                }
+            } else if let Some(placed) = self.pool_place(g, id, &info, &req, ty_index, format, depth) {
+                match placed {
+                    Some(x) => x,
                     None => {
                         g.dev.destroy_image(image, None);
                         self.put_off(id, info, base);
@@ -1501,6 +1615,7 @@ impl Images {
         let freed_any = !free.is_empty();
         let stats = &mut self.stats;
         let blocks = &mut self.blocks;
+        let (pool, pool_mem) = (&mut self.pool, &mut self.pool_mem);
         free.into_iter().for_each(|x| {
             // SAFETY: the GPU completed the last submission that may use it, and no descriptor
             // shows it since before the last submission still running (module note).
@@ -1519,6 +1634,14 @@ impl Images {
                 stats.block_bytes_used = stats.block_bytes_used.saturating_sub(take);
             }
             own_freed |= matches!(x.mem, Mem::Own(_));
+            if let Mem::Pooled(id, start) = x.mem {
+                if let Some(raw) = pool.release(id, start) {
+                    if let Some((m, _)) = pool_mem.remove(&raw) {
+                        umem::budget::free_memory(&g.dev, m);
+                        own_freed = true;
+                    }
+                }
+            }
             x.mem.release(g, blocks);
             for m in x.more {
                 m.release(g, blocks);
