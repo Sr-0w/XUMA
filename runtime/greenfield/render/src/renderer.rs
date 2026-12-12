@@ -28,6 +28,7 @@ use crate::front::{Catalog, PipelineEntry, TargetInfo};
 mod alias;
 mod back;
 mod census;
+mod coherence;
 mod diag;
 mod copies;
 mod held;
@@ -94,6 +95,8 @@ pub struct Counts {
     pub submits: u64,
     pub creates_failed: u64,
     pub pipelines_made: u64,
+    /// Pipelines of objects the title let go or made again, destroyed after the GPU.
+    pub pipelines_destroyed: u64,
     pub pipelines_failed: u64,
     pub pipelines_untranslated: u64,
     pub images_failed: u64,
@@ -181,6 +184,8 @@ pub struct Renderer {
     pool: vk::CommandPool,
     timeline: vk::Semaphore,
     serial: u64,
+    /// Pipelines the title let go (or made again under their id), destroyed after the GPU.
+    dead_pipelines: crate::retire::RetireQueue<vk::Pipeline>,
     mesh: ash::ext::mesh_shader::Device,
     rt: Option<crate::rt::Rt>,
     crumbs: Option<crate::crumbs::Crumbs>,
@@ -214,6 +219,7 @@ pub struct Renderer {
     placed: placed::Placed,
     /// Placed views over textures the GPU writes (renderer/alias.rs).
     aliases: alias::Aliases,
+    coherence: coherence::Coherence,
     /// Write-backs of GPU-written textures read through their title memory (renderer/back.rs).
     back: back::Back,
     /// The census of placed records in the shader-visible view heaps (renderer/census.rs).
@@ -274,6 +280,16 @@ impl Renderer {
         // later Execute: the Execute that needs it waits here (`wait_pipelines`).
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(2);
         let compiler = crate::compile::Compiler::new(g.dev.clone(), threads).map_err(|e| format!("compile threads: {e}"))?;
+        // The passes are the title's targets and the pipelines its states' formats: where one has
+        // an attachment the other does not, only VK_EXT_dynamic_rendering_unused_attachments makes
+        // the draw valid (umem create.rs).
+        if !umem::dynamic_rendering_unused_attachments() {
+            umem::loud::fail("xuma-render: the device has no VK_EXT_dynamic_rendering_unused_attachments", || "draws whose pipeline and pass name different attachments are invalid usage".into());
+        }
+        // Unbound vertex slots and null views are bound to no buffer (front.rs `ready_to_draw`, heap.rs).
+        if !umem::null_descriptor() {
+            umem::loud::fail("xuma-render: the device has no robustness2 nullDescriptor", || "null vertex bindings and descriptors are invalid usage".into());
+        }
         let zero = g.buffer(umem::budget::Account::Other("xuma zero"), 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER, crate::gpu::Place::Upload)?;
         // SAFETY: the mapped zero buffer is not read by the GPU yet.
         unsafe { std::ptr::write_bytes(zero.ptr, 0, zero.size as usize) };
@@ -375,6 +391,7 @@ impl Renderer {
             pool,
             timeline,
             serial: 0,
+            dead_pipelines: crate::retire::RetireQueue::new(),
             mesh,
             rt,
             crumbs,
@@ -395,6 +412,7 @@ impl Renderer {
             dumper: crate::dump::Dumper::from_env(),
             placed: placed::Placed::default(),
             aliases: alias::Aliases::default(),
+            coherence: coherence::Coherence::new(),
             back: back::Back::default(),
             census: census::Census::default(),
             control: xuma_debug::control::Control::from_env(),
@@ -511,7 +529,7 @@ impl Renderer {
                 let list = shaders.iter().map(|(stage, code)| ((*stage).to_owned(), hex16(code))).collect();
                 let graphics = graphics.and_then(frame::gfx::GraphicsState::parse).map(Box::new);
                 self.sources.insert(made, PipelineSource { shaders: list, graphics });
-                self.t.entries.remove(&made);
+                self.pipeline_gone(made);
                 self.compiler.forget(made);
                 self.pipelines_failed_ids.remove(&made);
             }
@@ -551,6 +569,12 @@ impl Renderer {
     /// placed texture held from a level on, renderer/held.rs); registered as a copy of the title
     /// memory `info` reads when the GPU does not write it.
     fn texture_made(&mut self, id: u64, info: frame::texture::TextureInfo, base: u32) {
+        // The id made again without a GONE between: the texture it named ends first, as if let
+        // go (its attachment views, registration, aliases and write-backs name the old image).
+        if self.images.get(id).is_some() || self.images.waits(id) {
+            self.images.stats.remade += 1;
+            self.gone(id);
+        }
         let (d, address) = (info.desc, info.address);
         // The title memory the texture takes: what it is filled from when that is narrower than
         // the whole description (a texture held from a level on).
@@ -647,6 +671,7 @@ impl Renderer {
         self.t.res.gone(id);
         self.review.sampler_heap_gone(id);
         self.written_gone(id);
+        self.coherence_gone(id);
         if let Some(a) = self.span_of.remove(&id) {
             if self.texture_spans.get(&a).is_some_and(|v| v.1 == id) {
                 self.texture_spans.remove(&a);
@@ -655,7 +680,7 @@ impl Renderer {
         // (The submission being built may name it already.)
         self.images.gone(id, self.serial + 1);
         self.t.images.remove(&id);
-        self.t.entries.remove(&id);
+        self.pipeline_gone(id);
         self.sources.remove(&id);
         self.t.view_heaps.remove(&id);
         self.census.heap_gone(id);
@@ -739,6 +764,16 @@ impl Renderer {
                 self.counts.calls_pending += 1;
                 *self.pending_by.entry(entry).or_insert(0) += 1;
             }
+        }
+    }
+
+    /// Pipeline `id` ended (let go, or made again): it is destroyed once the GPU completed the
+    /// submission being built, the last that may bind it (it was dropped and never destroyed).
+    /// Its layout is the cache's, shared by content.
+    fn pipeline_gone(&mut self, id: u64) {
+        if let Some(p) = self.t.entries.remove(&id) {
+            self.dead_pipelines.push(self.serial + 1, p.pipeline);
+            self.counts.pipelines_destroyed += 1;
         }
     }
 
@@ -1053,6 +1088,7 @@ impl Renderer {
             }
             // The renderer's own writes into title memory, at this Execute's position: the copies
             // made from those bytes are filled again before later work (C8.7).
+            self.coherence_list(&b.writes);
             if !b.gpu_writes.is_empty() {
                 umem::derived::wrote_all_at(&b.gpu_writes, self.position, umem::derived::Writer::Gpu);
                 self.counts.gpu_writes += b.gpu_writes.len() as u64;
@@ -1349,10 +1385,36 @@ impl Renderer {
                 umem::set_gpu_done_frame(f);
             }
         }
+        let dev = &self.g.dev;
+        // SAFETY: the GPU completed the last submission that could bind it.
+        self.dead_pipelines.drain(done, |p| unsafe { dev.destroy_pipeline(p, None) });
+        // The inline slots the GPU is done with read null before the images they showed are
+        // destroyed (docs/xuma/resource-lifetime.md).
+        let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
+        self.views.sweep(done.saturating_sub(64), done, &mut w);
         self.images.set_submitted(self.serial);
         self.images.completed(&self.g, done);
+        self.entries_lost();
         self.fills.completed(&self.g, done);
-        self.views.sweep(done.saturating_sub(64), done);
+    }
+
+    /// The view-table entries whose image ended while the title kept them (their slots read null
+    /// since): each is made again from what the view table says of it now (its texture made
+    /// again under the same id: the title side sends no event for a view it already has), or
+    /// waits for that resource.
+    fn entries_lost(&mut self) {
+        let slots = self.images.take_unshown();
+        for slot in slots {
+            let i = slot - VIEWS_AT;
+            self.views.entry_lost(i);
+            let mut w = EntryWriter { gpu: &self.g, heap: &self.heap, res: &self.t.res, images: &mut self.images, bias: self.g.mem.device_bias(), align: 4, stats: &mut self.entry_stats };
+            self.views.retry(i, &self.table, &mut w);
+            if self.views.is_pending(i) {
+                if let Some((View::Shader { resource, .. } | View::Unordered { resource, .. }, _)) = self.table.entries.get(i as usize) {
+                    self.waiting_for.entry(*resource).or_default().push(i);
+                }
+            }
+        }
     }
 
     /// Every operation the core did not run as the title asked, by kind. No visual or performance
@@ -1423,12 +1485,18 @@ impl Renderer {
     }
 
     fn report_counts(&self) -> String {
-        format!(
+        let mut s = format!(
             "xuma-render: {:?}; entries {:?}; images {:?}; fills {:?}; intake {:?}; lists {:?}; present {:?}; rt {:?} (first error: {}; unresolved: {})",
             self.counts, self.entry_stats, self.images.stats, self.fills.stats, self.intake.stats, self.list_stats, self.presenter.stats,
             self.rt.as_ref().map(|r| r.stats), self.rt.as_ref().and_then(|r| r.first_error.as_deref()).unwrap_or("none"),
             self.rt.as_ref().map(|r| r.unresolved_sample()).unwrap_or_default()
-        )
+        );
+        // `XUMA_VK_VALIDATION` (umem validation.rs): the layer's messages so far.
+        if let Some(v) = umem::validation::summary() {
+            s.push_str("; ");
+            s.push_str(&v);
+        }
+        s
     }
 }
 

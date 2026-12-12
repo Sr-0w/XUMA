@@ -7,7 +7,7 @@
 //! 88,579 (2026-12-07), each one a driver compile of the bake. New blobs are canonical at their
 //! entry (`live.rs`); this rewrites what is stored. Run when no run writes the store.
 
-use crate::shaderstore::{hash16, hex, Entry};
+use crate::store::{hash16, hex, Entry};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 

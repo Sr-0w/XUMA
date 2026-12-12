@@ -37,7 +37,13 @@ impl Renderer {
         let ci = vk::ImageViewCreateInfo::default().image(image).view_type(ty).format(view_format).subresource_range(range).push_next(&mut usage);
         // SAFETY: object creation on a live device; the image is alive (kept until its GONE).
         let view = match unsafe { self.g.dev.create_image_view(&ci, None) } {
-            Ok(v) => v,
+            // The view is the image's: destroyed with it, after the GPU (it was never destroyed).
+            Ok(v) if self.images.attach(resource, v) => v,
+            Ok(v) => {
+                // SAFETY: a view nothing names yet.
+                unsafe { self.g.dev.destroy_image_view(v, None) };
+                return None;
+            }
             Err(e) => {
                 let why = format!("view {e:?}: image {format:?} view {view_format:?} mip {mip} layers {first}+{count}");
                 self.target_missing("view failed", resource, d);

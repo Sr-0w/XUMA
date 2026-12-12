@@ -44,6 +44,9 @@ impl Renderer {
             if self.rt.as_mut().is_some_and(|rt| rt.invalidated(inv.id, inv.cause)) {
                 continue;
             }
+            if self.coherence_invalidated(&inv) {
+                continue;
+            }
             let Some(&id) = self.derived.get(&inv.id) else { continue };
             // A placed texture written while contested or unnamed ends (renderer/placed.rs).
             if inv.cause != umem::derived::Cause::Mapping && id & (1 << 63) != 0 && self.placed_written(id) {
@@ -90,6 +93,7 @@ impl Renderer {
         };
         self.t.images.insert(id, crate::front::ImageRef { image: i.image, extent: i.extent, mips: i.mips, layers: i.layers, aspect, format: i.info.format, samples: i.samples.as_raw(), host_format: i.format });
         self.written_made(id, &d, address);
+        self.coherence_made(id);
         if let Some(range) = from_title {
             let t_reg = std::time::Instant::now();
             self.register(id, range);

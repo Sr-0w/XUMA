@@ -1,0 +1,26 @@
+[package]
+name = "xuma-shaderstore"
+version = "0.1.0"
+edition = "2024"
+description = "Shader store, SQLite databases, shader contract, translation tools, and store CLI shared by xuma-render and vkback"
+publish = false
+
+[dependencies]
+ash = "=0.38.0"
+frame = { path = "../frame" }
+umem = { path = "../umem" }
+xuma-translate = { path = "../translate" }
+blake3 = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# fmt.rs's tests check its view constants against the translator's (fmt.rs itself is hashed into
+# the shader contract and stays as it is).
+xuma-vkshader = { path = "../vkshader" }

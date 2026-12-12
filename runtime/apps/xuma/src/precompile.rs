@@ -72,8 +72,8 @@ fn tool(name: &str) -> Result<PathBuf> {
     dirs.iter().map(|d| d.join(&bin)).find(|p| p.is_file()).with_context(|| format!("precompile: {bin} not found (looked in {dirs:?}); the run stops rather than compile shaders in game"))
 }
 
-/// The run renders with the new core (`XUMA_RENDER=1`): its pipelines are warmed instead of
-/// vkback's (whose layouts it does not use).
+/// The run renders with the new core (`XUMA_RENDER=1`; always set in a build without `vkback`,
+/// main.rs): its pipelines are warmed instead of vkback's (whose layouts it does not use).
 fn xuma_render() -> bool {
     std::env::var_os("XUMA_RENDER").is_some_and(|v| v == "1")
 }
@@ -136,7 +136,7 @@ fn warm_child(ui: usize, force: bool) -> Result<String> {
                 s.total = total;
                 s.note = "compiling into the render core's pipeline cache".into();
             });
-        } else if line.starts_with("xuma-warm: done") || line.starts_with("xuma-warm: cache part") {
+        } else if line.starts_with("xuma-warm: done") || line.starts_with("xuma-warm: cache part") || line.starts_with("xuma-warm: timeline") {
             if !summary.is_empty() {
                 summary.push_str("\n");
             }
@@ -193,7 +193,7 @@ pub fn run(title_dir: &Path) -> Result<()> {
 fn contract_parts() -> Result<PathBuf> {
     let probe = tool("dxil-probe")?;
     println!("precompile     runtime {} (sources {})", env!("XUMA_COMMIT"), env!("XUMA_SOURCES"));
-    let contract = vkback::shader::store_contract(&probe).map_err(|e| anyhow::anyhow!("precompile: shader contract: {e}"))?;
+    let contract = xuma_shaderstore::shader::store_contract(&probe).map_err(|e| anyhow::anyhow!("precompile: shader contract: {e}"))?;
     for (n, v) in contract.rows() {
         println!("precompile     shader contract {}: {n} = {v}", contract.key());
     }

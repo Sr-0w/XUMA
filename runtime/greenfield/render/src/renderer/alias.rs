@@ -30,6 +30,9 @@ use crate::entries::EntryWriter;
 /// The tag of the inline arena's keys of alias views (never a record's, nor a placed view's).
 const ALIAS_VIEW_TAG: u32 = u32::from_le_bytes(*b"xALV");
 
+/// How many distinct kinds of `written_over` the review names.
+const WRITTEN_OVER_KINDS: usize = 12;
+
 /// What makes two descriptions the same texels at one address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Shape {
@@ -72,6 +75,11 @@ pub(super) struct AliasStats {
     /// given the memory another use since (a placed texture has no end the host sees). Counted,
     /// not an error.
     pub mismatched_placed: u64,
+    /// A texture the GPU writes made at the address of another one the GPU writes, still alive.
+    /// On the console both are the same memory: the second one shows what the first one's work
+    /// wrote. Here each has its own image, so the second one starts without it (rule 32 gap,
+    /// counted with its first kinds in `written_over_kinds`).
+    pub written_over: u64,
 }
 
 #[derive(Default)]
@@ -90,6 +98,8 @@ pub(super) struct Aliases {
     pub(super) stats: AliasStats,
     pub(super) first_mismatch: Option<String>,
     pub(super) first_not_made: Option<String>,
+    /// The first distinct (earlier, later) description pairs of `written_over`.
+    pub(super) written_over_kinds: Vec<String>,
 }
 
 /// What a placed view at an address is against the texture written there.
@@ -142,6 +152,16 @@ impl Renderer {
     /// it has an address, placed views of the same shape there show it from now on.
     pub(super) fn written_made(&mut self, id: u64, d: &ResourceDesc, address: Option<u64>) {
         let Some(address) = address.filter(|&a| a != 0 && d.flags & 7 != 0) else { return };
+        if let Some(&(earlier, _)) = self.aliases.written_at.get(&address).filter(|w| w.0 != id) {
+            self.aliases.stats.written_over += 1;
+            if self.aliases.written_over_kinds.len() < WRITTEN_OVER_KINDS {
+                let named = |r: &frame::d3d::ResourceDesc| format!("fmt {} {}x{}x{} mips {} flags {:#x}", r.format, r.width, r.height, r.depth_or_array, r.mips, r.flags);
+                let kind = format!("{} -> {}", self.images.get(earlier).map_or("gone".to_owned(), |i| named(&i.info.desc)), named(d));
+                if !self.aliases.written_over_kinds.contains(&kind) {
+                    self.aliases.written_over_kinds.push(kind);
+                }
+            }
+        }
         if let Some(old) = self.aliases.written(id, address, d) {
             self.alias_end(old);
         }

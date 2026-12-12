@@ -97,6 +97,55 @@ fn main() {
     let mut fresh = Vec::new();
     images.take_new(u64::MAX, &mut fresh);
     check(fresh.iter().any(|f| f.0 == 20) && images.take_named().0.is_empty(), "it is filled with the next submission's fresh images");
+
+    // No descriptor outlives its image (docs/xuma/resource-lifetime.md). A view of an image is
+    // written to a view-table entry's slot (10,000 times: the title writes its tables again and
+    // again) and to an inline slot its owner takes back before the image ends.
+    use xuma_render::heap::{Heap, VIEWS_AT};
+    let heap = Arc::new(Heap::new(&g).expect("heap"));
+    images.set_heap(heap.clone());
+    images.set_submitted(4);
+    let (entry, inline) = (VIEWS_AT + 5, VIEWS_AT + vkshader::emit::VIEW_ENTRIES + 5);
+    images.make(&g, 30, info(30)).expect("image");
+    let v = images.view(&g, 30, true, None).expect("view");
+    for _ in 0..10_000 {
+        heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
+        images.shown(30, entry);
+    }
+    heap.image_view(&g, inline, true, v, vk::ImageLayout::GENERAL);
+    images.shown(30, inline);
+    check(heap.shows(entry) == Some(v) && heap.shows(inline) == Some(v), "the heap knows the view each slot shows");
+    heap.null_view(inline);
+    // It ends behind submission 3; 4 is submitted too.
+    images.gone(30, 3);
+    let (destroyed, stale) = (images.stats.destroyed, images.stats.stale_descriptors);
+    images.completed(&g, 2);
+    check(heap.shows(entry) == Some(v) && images.stats.destroyed == destroyed, "while its own work runs, its descriptor and the image stay");
+    images.completed(&g, 3);
+    check(heap.shows(entry).is_none() && images.stats.stale_descriptors == stale + 1 && images.stats.stale_inline == 0, "its own work done: the one slot that still showed it reads null, counted once");
+    check(images.stats.destroyed == destroyed && images.retiring() == 1, "the image waits for the work submitted before its descriptor was made null");
+    images.completed(&g, 4);
+    check(images.stats.destroyed == destroyed + 1 && images.retiring() == 0, "that work done: the image is destroyed");
+
+    // An image no slot shows any more is destroyed when its own work is done; its attachment
+    // views go with it.
+    images.make(&g, 31, info(31)).expect("image");
+    let v = images.view(&g, 31, true, None).expect("view");
+    heap.image_view(&g, entry, true, v, vk::ImageLayout::GENERAL);
+    images.shown(31, entry);
+    heap.null_view(entry);
+    let image = images.get(31).expect("image").image;
+    let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+    let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+    let ci = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM).subresource_range(range).push_next(&mut usage);
+    // SAFETY: object creation on a live device; the image is alive.
+    let extra = unsafe { g.dev.create_image_view(&ci, None) }.expect("view");
+    check(images.attach(31, extra) && !images.attach(999, extra), "a view made of an image is the image's; of no image, the caller's");
+    images.set_submitted(9);
+    images.gone(31, 5);
+    let (destroyed, stale) = (images.stats.destroyed, images.stats.stale_images);
+    images.completed(&g, 5);
+    check(images.stats.destroyed == destroyed + 1 && images.stats.stale_images == stale, "an image no slot shows is destroyed when its own work is done, whatever is in flight");
     println!("{failures} failure(s)");
     std::process::exit(i32::from(failures != 0));
 }

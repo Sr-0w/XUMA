@@ -143,8 +143,7 @@ impl Replicas {
 /// The copies' buffer usage: everything a read of title memory through the window can be (the
 /// window's own usage), and transfers for the fills and uploads.
 fn usage() -> vk::BufferUsageFlags {
-    use vk::BufferUsageFlags as U;
-    U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER | U::UNIFORM_TEXEL_BUFFER
+    crate::TITLE_BUFFER_USAGE
 }
 
 impl Memory {

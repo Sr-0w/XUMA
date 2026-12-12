@@ -1006,6 +1006,8 @@ dependencies = [
  "vicrec",
  "windows-sys",
  "xuma-formats",
+ "xuma-liveproto",
+ "xuma-shaderstore",
  "xuma-translate",
  "xuma-vkshader",
 ]
@@ -1018,7 +1020,9 @@ dependencies = [
  "umem",
  "vkback",
  "windows-sys",
+ "xuma-liveproto",
  "xuma-render",
+ "xuma-shaderstore",
  "xuma-translate",
 ]
 
@@ -1196,6 +1200,7 @@ dependencies = [
  "xuma-hle",
  "xuma-loader",
  "xuma-pe",
+ "xuma-shaderstore",
  "xuma-translate",
  "xuma-vkshader",
 ]
@@ -1291,6 +1296,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xuma-liveproto"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "umem",
+ "windows-sys",
+]
+
+[[package]]
 name = "xuma-loader"
 version = "0.1.0"
 dependencies = [
@@ -1350,6 +1364,20 @@ dependencies = [
  "clap",
  "xuma-formats",
  "xuma-hle",
+]
+
+[[package]]
+name = "xuma-shaderstore"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blake3",
+ "frame",
+ "rusqlite",
+ "serde_json",
+ "umem",
+ "windows-sys",
+ "xuma-translate",
 ]
 
 [[package]]

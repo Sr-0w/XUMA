@@ -71,6 +71,20 @@ pub fn cache_file(k: usize) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(home).join(format!(".local/share/xuma/shader-store/xuma-render-s{k}.pcache")))
 }
 
+/// Writes part `k`'s data to its file in place of the old one, whole or not at all: a temporary
+/// file, flushed to the disk, then renamed over it (a crash leaves the old file or the new one).
+pub fn write_part(k: usize, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let path = cache_file(k).ok_or("no home folder for the pipeline cache")?;
+    let tmp = path.with_extension("tmp");
+    let e = |p: &std::path::Path, x: std::io::Error| format!("{}: {x}", p.display());
+    let mut f = std::fs::File::create(&tmp).map_err(|x| e(&tmp, x))?;
+    f.write_all(data).map_err(|x| e(&tmp, x))?;
+    f.sync_all().map_err(|x| e(&tmp, x))?;
+    drop(f);
+    std::fs::rename(&tmp, &path).map_err(|x| e(&path, x))
+}
+
 /// The files of the render core's pipeline cache (contract.rs).
 pub fn cache_files() -> Option<crate::contract::CacheFiles> {
     let parts: Vec<_> = (0..CACHE_PARTS).filter_map(cache_file).collect();
@@ -140,17 +154,20 @@ impl Pipelines {
         self.caches[cache_part(shaders)]
     }
 
+    /// Part `k`'s data as the driver gives it now.
+    pub fn part_data(&self, dev: &ash::Device, k: usize) -> Result<Vec<u8>, String> {
+        // SAFETY: a query on a live cache (internally synchronized).
+        unsafe { dev.get_pipeline_cache_data(self.caches[k]) }.map_err(|e| format!("pipeline cache data: {e}"))
+    }
+
     /// Writes every part to its [`cache_file`] (whole, through a temporary file): (part, bytes).
     /// A part near the driver's limit is said: its data would come back cut.
     pub fn save_cache(&self, dev: &ash::Device) -> Result<Vec<(usize, u64)>, String> {
         let mut out = Vec::new();
         for (k, &c) in self.caches.iter().enumerate() {
-            let path = cache_file(k).ok_or("no home folder for the pipeline cache")?;
             // SAFETY: a query on a live cache.
             let data = unsafe { dev.get_pipeline_cache_data(c) }.map_err(|e| format!("pipeline cache data: {e}"))?;
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, &data).map_err(|e| format!("{}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            write_part(k, &data)?;
             out.push((k, data.len() as u64));
         }
         Ok(out)

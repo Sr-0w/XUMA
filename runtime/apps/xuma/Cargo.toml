@@ -10,9 +10,10 @@ publish.workspace = true
 [dependencies]
 # `xuma vk-store`: the shader store's tool in this executable (the driver's pipeline cache is per
 # executable name: the precompile's bake must run as xuma.exe).
-vkback = { path = "../../greenfield/vkback" }
+xuma-shaderstore = { path = "../../greenfield/shaderstore" }
+vkback = { path = "../../greenfield/vkback", optional = true }
 # `xuma xuma-warm`: the render core's pipeline cache, warmed as xuma.exe.
-vkback-bridge = { path = "../../greenfield/vkback-bridge" }
+vkback-bridge = { path = "../../greenfield/vkback-bridge", default-features = false }
 frame = { path = "../../greenfield/frame" }
 # The shader translator as subcommands of this executable, and the shader contract.
 xuma-translate = { path = "../../greenfield/translate" }
@@ -35,6 +36,9 @@ walkdir.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
+default = ["vkback"]
+# Legacy renderer and its vk-store pipeline-cache bakers (kept as reference until parity).
+vkback = ["dep:vkback", "vkback-bridge/vkback"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

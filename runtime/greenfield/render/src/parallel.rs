@@ -69,6 +69,8 @@ pub struct Built {
     pub indirect_error: Option<String>,
     /// Title memory the list's copies write.
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The list's image writes (alias census).
+    pub writes: crate::coherence::Writes,
     /// The probe frame's squares (probe.rs).
     pub probe_sites: Vec<crate::probe::ProbeSite>,
 }
@@ -187,6 +189,7 @@ impl Job for ListJob {
         let stamps = std::mem::take(&mut w.builder.stamps);
         let indirect_error = w.builder.indirect_error.take();
         let gpu_writes = std::mem::take(&mut w.builder.gpu_writes);
+        let writes = std::mem::take(&mut w.builder.writes);
         let probe_sites = std::mem::take(&mut w.builder.probe_sites);
         let tape = w.builder.finish();
         // SAFETY: a command buffer of this worker's pool, recorded on this thread from a tape whose
@@ -213,6 +216,6 @@ impl Job for ListJob {
                 Err(_) => vk::CommandBuffer::null(),
             }
         };
-        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, probe_sites }
+        Built { tape, cb, stats, undecoded, stamps, indirect_error, gpu_writes, writes, probe_sites }
     }
 }

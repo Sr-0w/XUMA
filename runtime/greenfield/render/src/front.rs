@@ -169,6 +169,12 @@ pub struct ListStats {
     /// Query results written that were not measured (occlusion: every sample passed; pipeline
     /// statistics: zero), as the imported renderer writes them: a stand-in, counted.
     pub queries_not_measured: u64,
+    /// Vertex slots a pipeline reads that the title left without a buffer: bound to no buffer
+    /// (reads give zero, the API's unbound slot) and counted.
+    pub vertex_unbound_reads: u64,
+    /// Draws not made: a vertex buffer the title gave is not in title memory the device maps
+    /// (rule 32).
+    pub vertex_unlocated: u64,
 }
 
 impl ListStats {
@@ -198,6 +204,8 @@ impl ListStats {
         self.indirect_refused += o.indirect_refused;
         self.indirect_failed += o.indirect_failed;
         self.generated += o.generated;
+        self.vertex_unbound_reads += o.vertex_unbound_reads;
+        self.vertex_unlocated += o.vertex_unlocated;
         self.rt_postbuild += o.rt_postbuild;
         self.rt_postbuild_unknown += o.rt_postbuild_unknown;
         self.rt_builds_pending += o.rt_builds_pending;
@@ -235,6 +243,9 @@ pub struct ListBuilder {
     /// Title memory the list's GPU work writes (copies): (address, length), told to the derived
     /// registry so the copies made from those bytes are filled again (C8.7).
     pub gpu_writes: Vec<(u64, u64)>,
+    /// The list's image writes, for the alias census (renderer/coherence.rs): the resources it
+    /// binds as targets, the ones its barriers say were written, the destinations of its copies.
+    pub writes: crate::coherence::Writes,
     /// The list's position in its Execute and its RT calls so far (`Catalog::rt_record`).
     list_pos: u32,
     rt_ordinal: u32,
@@ -273,6 +284,8 @@ struct Gfx {
     /// A mesh pipeline was bound since the vertex state was last set: the topology, restart and
     /// strides are undefined until a vertex pipeline sets them again (gfx.rs `dynamic_states`).
     mesh_bound: bool,
+    /// The vertex binding slots the tape has a buffer and stride for (bit per slot).
+    vertex_bound: u16,
 }
 
 const D_RECTS: u32 = 1;
@@ -307,6 +320,7 @@ impl Default for Gfx {
             dirty: D_ALL,
             restart: None,
             mesh_bound: false,
+            vertex_bound: 0,
         }
     }
 }
@@ -330,6 +344,7 @@ impl Default for ListBuilder {
             dgc: None,
             indirect_error: None,
             gpu_writes: Vec::new(),
+            writes: Default::default(),
             list_pos: 0,
             rt_ordinal: 0,
             at: 0,
@@ -367,6 +382,7 @@ impl ListBuilder {
         self.rt_ordinal = 0;
         self.at = 0;
         self.gpu_writes.clear();
+        self.writes.clear();
         self.compute.reset();
         self.graphics.reset();
         self.pipeline = initial_pipeline;
@@ -387,6 +403,7 @@ impl ListBuilder {
     pub fn resume(&mut self, tape: Tape) -> Tape {
         self.end_pass();
         self.gpu_writes.clear();
+        self.writes.clear();
         self.stamps.clear();
         self.stats = ListStats::default();
         self.indirect_error = None;
@@ -537,6 +554,7 @@ impl ListBuilder {
             Call::Barrier(b) => {
                 self.end_pass();
                 self.barrier(b);
+                self.writes.barriers(b);
                 if self.probe.is_some() {
                     const UNORDERED: u32 = 0x8;
                     let written: Vec<u64> = b.iter().filter_map(|b| match *b {
@@ -566,6 +584,7 @@ impl ListBuilder {
                     self.tape.barrier(&[m], &[]);
                     self.stats.barriers += 1;
                 }
+                self.writes.groups(groups);
                 if self.probe.is_some() {
                     // (The access bit of unordered access.)
                     const UNORDERED: u32 = 0x10;
@@ -981,6 +1000,9 @@ impl ListBuilder {
     /// A texture copy region: between images, from a buffer footprint into an image, or out of an
     /// image into a buffer footprint.
     fn copy_texture(&mut self, dst: Option<frame::d3d::TexLoc>, at: [u32; 3], src: Option<frame::d3d::TexLoc>, bx: Option<frame::d3d::Box3>, cat: &dyn Catalog) {
+        if let Some(d) = dst {
+            self.writes.copy(d.resource);
+        }
         use frame::d3d::TexLocKind as K;
         let (Some(d), Some(s)) = (dst, src) else {
             self.stats.unknown_buffer += 1;
@@ -1079,6 +1101,7 @@ impl ListBuilder {
     /// normalised and float formats, one sample for integer ones). A source with one sample is
     /// copied (the API's rule). A depth or stencil resolve is not a device resolve: counted.
     fn resolve(&mut self, dst: u64, dst_sub: u32, src: u64, src_sub: u32, cat: &dyn Catalog) {
+        self.writes.copy(dst);
         let (Some(di), Some(si)) = (cat.image(dst), cat.image(src)) else {
             self.stats.unknown_buffer += 1;
             return;
@@ -1107,6 +1130,7 @@ impl ListBuilder {
 
     /// A whole resource copied: buffer to buffer, or every subresource of an image.
     fn copy_resource(&mut self, dst: u64, src: u64, cat: &dyn Catalog) {
+        self.writes.copy(dst);
         if let (Some(d), Some(s)) = (cat.buffer(dst), cat.buffer(src)) {
             return self.copy(dst, 0, src, 0, d.size.min(s.size), cat);
         }
@@ -1182,6 +1206,10 @@ impl ListBuilder {
     }
 
     fn copy(&mut self, dst: u64, dst_offset: u64, src: u64, src_offset: u64, len: u64, cat: &dyn Catalog) {
+        // A copy of nothing copies nothing (a zero-sized region is not allowed: VUID-VkBufferCopy-size-01988).
+        if len == 0 {
+            return;
+        }
         let (Some(d), Some(s)) = (cat.buffer(dst), cat.buffer(src)) else {
             self.stats.unknown_buffer += 1;
             return;
@@ -1226,7 +1254,7 @@ impl ListBuilder {
     /// The list's targets from their records (`depth`: the depth target's slot, if any).
     fn targets(&mut self, handles: &[u64], depth: Option<u64>, cat: &dyn Catalog, list: Option<&crate::stream::ListRec>) {
         let at = self.at;
-        let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<TargetInfo> {
+        let resolve = |h: u64, is_depth: bool, stats: &mut ListStats| -> Option<(TargetInfo, u64)> {
             let Some(r) = list.and_then(|l| l.target_at(h, at)) else {
                 stats.target_no_record += 1;
                 return None;
@@ -1235,14 +1263,20 @@ impl ListBuilder {
             if t.is_none() {
                 stats.unknown_target += 1;
             }
-            t
+            t.map(|t| (t, r.resource))
         };
         let mut colors = [None; 8];
         let n = handles.len().min(8);
         for (k, &h) in handles.iter().take(n).enumerate() {
-            colors[k] = resolve(h, false, &mut self.stats);
+            colors[k] = resolve(h, false, &mut self.stats).map(|(t, r)| {
+                self.writes.target(r);
+                t
+            });
         }
-        let d = depth.and_then(|h| resolve(h, true, &mut self.stats));
+        let d = depth.and_then(|h| resolve(h, true, &mut self.stats)).map(|(t, r)| {
+            self.writes.target(r);
+            t
+        });
         if colors[..n] != self.gfx.colors[..self.gfx.color_count] || n != self.gfx.color_count || d != self.gfx.depth {
             self.end_pass();
             self.gfx.colors = colors;
@@ -1321,6 +1355,7 @@ impl ListBuilder {
         let mesh = !p.stages.contains(vk::ShaderStageFlags::VERTEX);
         if mesh {
             self.gfx.mesh_bound = true;
+            self.gfx.vertex_bound = 0;
             self.gfx.dirty |= dirty & (D_TOPOLOGY | D_VERTEX | D_INDEX);
             dirty &= !(D_TOPOLOGY | D_VERTEX | D_INDEX);
         } else if std::mem::take(&mut self.gfx.mesh_bound) {
@@ -1352,27 +1387,38 @@ impl ListBuilder {
         if dirty & D_BOUNDS != 0 {
             self.tape.op(Op::DepthBounds(self.gfx.bounds.0, self.gfx.bounds.1));
         }
+        // Every binding the pipeline reads gets a buffer and a stride (VUID-vkCmdDraw-None-04007,
+        // -pStrides-04913): a pipeline that reads a slot the tape has not bound yet binds again.
+        if vertices && !mesh && p.vertex_slots & !self.gfx.vertex_bound != 0 {
+            dirty |= D_VERTEX;
+        }
         if vertices && dirty & D_VERTEX != 0 {
+            // Each slot up to the last one the pipeline reads or the title gave: the title's buffer
+            // (its address, size and stride), or no buffer where the title gave none (reads give
+            // zero: robustness2's null binding, the API's unbound slot).
             let mut bufs = [(vk::Buffer::null(), 0u64, 0u64, 0u64); 16];
-            let mut n = 0;
-            for (slot, v) in self.gfx.vertex.iter().enumerate() {
-                let entry = v.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, u64::from(v.size), u64::from(v.stride))));
-                if let Some(e) = entry {
-                    bufs[slot] = e;
-                    n = slot + 1;
-                } else if p.vertex_slots & (1 << slot) != 0 {
-                    self.stats.unknown_buffer += 1;
+            let given = self.gfx.vertex.iter().rposition(Option::is_some).map_or(0, |k| k + 1);
+            let n = given.max(16 - p.vertex_slots.leading_zeros() as usize);
+            for slot in 0..n {
+                match self.gfx.vertex[slot] {
+                    Some(v) => match cat.locate(v.address, u64::from(v.size).max(1)) {
+                        Some((b, o)) => bufs[slot] = (b, o, u64::from(v.size), u64::from(v.stride)),
+                        None => {
+                            // Not drawn rather than drawn from other bytes.
+                            self.stats.vertex_unlocated += 1;
+                            umem::loud::fail("xuma-render: a vertex buffer outside the title memory the device maps (draw not made)", || format!("slot {slot} address {:#x} size {} stride {}", v.address, v.size, v.stride));
+                            self.gfx.dirty |= dirty & (D_VERTEX | D_INDEX);
+                            return false;
+                        }
+                    },
+                    None if p.vertex_slots & (1 << slot) != 0 => self.stats.vertex_unbound_reads += 1,
+                    None => {}
                 }
             }
-            // Slots without a buffer read nothing: VK_WHOLE_SIZE of a null buffer is not allowed,
-            // so they get the first located buffer with size 0 (robust reads return 0).
             if n > 0 {
-                let fill = bufs[..n].iter().find(|b| b.0 != vk::Buffer::null()).map_or(vk::Buffer::null(), |b| b.0);
-                for b in bufs[..n].iter_mut().filter(|b| b.0 == vk::Buffer::null()) {
-                    *b = (fill, 0, 0, 0);
-                }
                 self.tape.vertex_buffers(0, &bufs[..n]);
             }
+            self.gfx.vertex_bound = ((1u32 << n) - 1) as u16;
         }
         if indexed && dirty & D_INDEX != 0 {
             match self.gfx.index.and_then(|v| cat.locate(v.address, u64::from(v.size).max(1)).map(|(b, o)| (b, o, v.format))) {
@@ -1642,6 +1688,20 @@ mod tests {
         }
     }
 
+    /// A title copy of zero bytes records no copy: Vulkan forbids a zero-sized region
+    /// (VUID-VkBufferCopy-size-01988).
+    #[test]
+    fn a_copy_of_zero_bytes_records_nothing() {
+        let c = cat();
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 0 }, &c, None);
+        b.call(&Call::CopyBufferRegion { dst: 9, dst_offset: 0, src: 9, src_offset: 64, len: 16 }, &c, None);
+        let t = b.finish();
+        let sizes: Vec<u64> = t.ops.iter().filter_map(|o| match *o { Op::CopyBuffer { regions, .. } => Some(t.regions[regions.start as usize].size), _ => None }).collect();
+        assert_eq!(sizes, [16]);
+    }
+
     #[test]
     fn a_compacting_copy_alone_is_recorded() {
         let rec = crate::rt::RtRecord { compactions: vec![(vk::AccelerationStructureKHR::from_raw(1), vk::AccelerationStructureKHR::from_raw(2))], ..Default::default() };
@@ -1801,6 +1861,35 @@ mod tests {
         for (what, f) in [("topology", (|o: &Op| matches!(o, Op::Topology(_))) as fn(&Op) -> bool), ("restart", |o| matches!(o, Op::PrimitiveRestart(_))), ("vertex buffers", |o| matches!(o, Op::VertexBuffers { .. }))] {
             assert_eq!(after.iter().filter(|o| f(o)).count(), 1, "{what} set again after the mesh draw");
         }
+    }
+
+    /// A pipeline reads vertex slot 2 and the title gave only slot 0: slots 0 to 2 are bound (an
+    /// unbound binding read by the shader is invalid, VUID-vkCmdDraw-None-04007); and a pipeline
+    /// that reads a slot the one before it did not binds again though the title changed nothing.
+    #[test]
+    fn every_vertex_slot_the_pipeline_reads_is_bound() {
+        let push = || PushProgram::compile(&[StageInterface { push_base: 0, roots: &[], user_words: &[(0, 0, 0, 0)], user_dwords: 1 }]).unwrap();
+        let entry = |id, slots| PipelineEntry { pipeline: vk::Pipeline::from_raw(id), layout: vk::PipelineLayout::from_raw(6), point: vk::PipelineBindPoint::GRAPHICS, push: push(), threads: [1, 1, 1], vertex_slots: slots, restart: false, stages: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, cached: true };
+        let c = MeshCat(GfxCat { p: entry(5, 0b1) }, entry(9, 0b101));
+        let mut list = crate::stream::ListRec::default();
+        list.targets.push((0x500, frame::views::TargetRecord { tag: 0, described: false, resource: 42, desc: [0; 6] }));
+        let mut b = ListBuilder::default();
+        b.begin(Tape::default(), 7, 0);
+        b.call(&Call::Targets { count: 1, handles: vec![0x500], single: false, depth: None }, &c, Some(&list));
+        b.call(&Call::Viewports(vec![frame::d3d::Viewport { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, min_depth: 0.0, max_depth: 1.0 }]), &c, Some(&list));
+        b.call(&Call::VertexBuffers { start: 0, count: 1, views: vec![frame::d3d::VertexView { address: 0x1000, size: 4096, stride: 16 }] }, &c, Some(&list));
+        let draw = Call::Draw { vertex_count: 3, instance_count: 1, start_vertex: 0, start_instance: 0 };
+        b.call(&draw, &c, Some(&list));
+        b.call(&Call::SetPipeline(8), &c, Some(&list));
+        b.call(&draw, &c, Some(&list));
+        let t = b.finish();
+        let binds: Vec<Vec<(vk::Buffer, u64, u64, u64)>> = t.ops.iter().filter_map(|o| match *o { Op::VertexBuffers { first: 0, buffers } => Some(t.vertex_buffers[buffers.start as usize..(buffers.start + buffers.len) as usize].to_vec()), _ => None }).collect();
+        assert_eq!(binds.len(), 2, "the second pipeline reads slot 2: bound again");
+        assert_eq!(binds[0].len(), 1);
+        assert_eq!(binds[1].len(), 3);
+        assert_eq!(binds[1][0], (vk::Buffer::from_raw(1), 0x1000, 4096, 16), "slot 0: the title's buffer");
+        assert!(binds[1][1..].iter().all(|b| *b == (vk::Buffer::null(), 0, 0, 0)), "slots 1 and 2: no buffer, reads give zero");
+        assert_eq!(b.stats.vertex_unbound_reads, 1, "slot 2 is read and unbound");
     }
 
     /// A catalog whose targets are layered or depth slices by their resource number: 42 a plain

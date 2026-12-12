@@ -8,10 +8,17 @@ description = "The in-process call bridge between the runtime (xuma-gpu-vk, xuma
 name = "vkback_bridge"
 crate-type = ["rlib"]
 
+[features]
+default = ["vkback"]
+# Legacy renderer (kept as a reference until xuma-render reaches parity).
+vkback = ["dep:vkback"]
+
 [dependencies]
 ash = "=0.38.0"
 umem = { path = "../umem" }
-vkback = { path = "../vkback" }
+xuma-liveproto = { path = "../liveproto" }
+xuma-shaderstore = { path = "../shaderstore" }
+vkback = { path = "../vkback", optional = true }
 xuma-translate = { path = "../translate" }
 # The new render core (XUMA_RENDER=1; vkback stays the default and the reference until parity).
 xuma-render = { path = "../render" }

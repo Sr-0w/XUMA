@@ -113,7 +113,8 @@ pub struct Arm {
 
 impl Rec {
     pub fn new() -> Rec {
-        let arm = crate::envc!("VKB_FREC_ARM").ok().and_then(|v| {
+        static ARM_ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let arm = ARM_ENV.get_or_init(|| std::env::var("VKB_FREC_ARM").ok()).as_deref().and_then(|v| {
             let p: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             (p.len() >= 2).then(|| (p[0], p[1], p.get(2).copied().unwrap_or(0.0)))
         });

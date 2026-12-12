@@ -53,7 +53,10 @@ pub fn state_scope(state: u32) -> (S, A) {
     add(0x400 | 0x1000, S::ALL_TRANSFER, A::TRANSFER_WRITE);
     add(0x800 | 0x2000, S::ALL_TRANSFER, A::TRANSFER_READ);
     add(0x40_0000, S::ACCELERATION_STRUCTURE_BUILD_KHR | SHADERS, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR | A::MEMORY_READ);
-    add(0x100_0000, S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR, A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR);
+    // A shading-rate source: the device has no shading-rate attachment (VK_KHR_fragment_shading_rate
+    // is not enabled, and a barrier may not name its stage then: VUID-VkMemoryBarrier2-srcStageMask-07316),
+    // so only shaders read it, by address.
+    add(0x100_0000, SHADERS, A::MEMORY_READ);
     (s, a)
 }
 
@@ -141,6 +144,17 @@ mod tests {
     fn a_shader_read_state_covers_every_shader_stage() {
         let (s, _) = state_scope(0x80);
         assert!(s.contains(S::VERTEX_SHADER | S::COMPUTE_SHADER | S::FRAGMENT_SHADER));
+    }
+
+    /// No state or sync names a stage of a feature the device does not enable: shading-rate
+    /// attachments (VK_KHR_fragment_shading_rate is not enabled; VUID-VkMemoryBarrier2-srcStageMask-07316).
+    #[test]
+    fn no_barrier_names_the_shading_rate_attachment_stage() {
+        for bit in 0..32 {
+            let (s, a) = state_scope(1 << bit);
+            assert!(!s.contains(S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR) && !a.contains(A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR), "state bit {bit}");
+            assert!(!sync_stages(1 << bit).contains(S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR), "sync bit {bit}");
+        }
     }
 
     #[test]

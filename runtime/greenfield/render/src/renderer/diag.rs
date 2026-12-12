@@ -161,6 +161,8 @@ impl Renderer {
         // The fixed state a draw runs with, as the title set it last.
         let mut buffers: std::collections::BTreeMap<u32, String> = Default::default();
         let mut state: std::collections::BTreeMap<&'static str, String> = Default::default();
+        // The root constants the title set last, by root slot.
+        let mut constants: std::collections::BTreeMap<u32, String> = Default::default();
         for c in &list.calls {
             let Ok(rec) = decode::decode_call(c.entry, list_id, list.args(c)) else { continue };
             match rec.call {
@@ -178,15 +180,18 @@ impl Renderer {
                 Call::Scissors(r) => {
                     state.insert("scissor", format!("{:?}", r.first()));
                 }
-                Call::GraphicsConstants { values, offset, .. } => {
+                Call::GraphicsConstants { slot, values, offset, .. } => {
                     let w: Vec<String> = values.chunks_exact(4).take(16).map(|b| format!("{:#x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
-                    state.insert("constants", format!("+{offset} [{}]", w.join(" ")));
+                    constants.insert(slot, format!("+{offset} [{}]", w.join(" ")));
+                }
+                Call::GraphicsConstant { slot, value, offset } => {
+                    constants.insert(slot, format!("+{offset} [{value:#x}]"));
                 }
                 Call::GraphicsTable { slot, handle } => {
                     tables.insert(slot, handle);
                 }
                 Call::SetPipeline(p) => pipeline = p,
-                ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. }) => {
+                ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }) => {
                     let what = format!("{d:?}");
                     draw += 1;
                     let mut parts = Vec::new();
@@ -220,7 +225,7 @@ impl Renderer {
                     }
                     if lines.len() < MAX_LINES {
                         let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
-                        let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
+                        let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(constants.iter().map(|(k, v)| format!("rc{k} {v}"))).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
                         lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" ")));
                     }
                 }
