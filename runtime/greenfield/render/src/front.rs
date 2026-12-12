@@ -1485,6 +1485,8 @@ impl ListBuilder {
         let before = self.tape.ops.len();
         self.tape.op(Op::IndirectPass { at, pipeline, layout });
         if first {
+            // One barrier after all the epoch's rewrite passes (the later ones go before it).
+            self.tape.barrier(&[crate::indirect::PASSES_DONE], &[]);
             if st.compute != vk::Pipeline::null() {
                 self.tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: st.compute });
             }
@@ -2109,7 +2111,8 @@ mod tests {
             Op::Dispatch { x, .. } => format!("D{x}"),
             _ => "?".into(),
         }).collect();
-        assert_eq!(shape.join(" "), "P5 O S U D1 B I0 I1 P5 O S U D2");
+        assert_eq!(shape.join(" "), "P5 O S U D1 B I0 I1 B P5 O S U D2");
+        assert_eq!(barriers(&t)[1], crate::indirect::PASSES_DONE);
     }
 
     /// Targets given as one range: every target of the range is bound, a descriptor apart.

@@ -306,6 +306,15 @@ use umem::vkext_dgc as dgc;
 
 use crate::ring::Ring;
 
+/// After the rewrite passes: the rewritten streams and their counts, read by the driver's
+/// preprocessing and the indirect fetch.
+pub const PASSES_DONE: crate::tape::MemBarrier = crate::tape::MemBarrier {
+    src_stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+    src_access: vk::AccessFlags2::SHADER_WRITE,
+    dst_stage: vk::PipelineStageFlags2::from_raw(dgc::PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT.as_raw() | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw()),
+    dst_access: vk::AccessFlags2::from_raw(dgc::ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT.as_raw() | vk::AccessFlags2::INDIRECT_COMMAND_READ.as_raw()),
+};
+
 /// The layout of the rewritten commands: what the driver needs to read them.
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct LayoutKey {
@@ -379,7 +388,8 @@ impl Report {
 }
 
 impl Generated {
-    /// Records the rewrite pass, its barrier, and the generated commands (the title's pipeline,
+    /// Records the rewrite pass (its barrier to the readers is `PASSES_DONE`, after the epoch's
+    /// passes); `record_execute` runs the generated commands (the title's pipeline,
     /// pass and state already in place for the execution).
     ///
     /// # Safety
@@ -390,14 +400,8 @@ impl Generated {
             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &self.pass);
             dev.cmd_dispatch(cb, self.groups[0], self.groups[1], 1);
-            // The rewritten stream and its count, read by the driver's preprocessing and the
-            // indirect fetch.
-            let b = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                .dst_stage_mask(dgc::PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT | vk::PipelineStageFlags2::DRAW_INDIRECT)
-                .dst_access_mask(dgc::ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT | vk::AccessFlags2::INDIRECT_COMMAND_READ)];
-            dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b));
+            // (The barrier to the commands' readers follows the epoch's rewrite passes once:
+            // `PASSES_DONE`.)
         }
     }
 
