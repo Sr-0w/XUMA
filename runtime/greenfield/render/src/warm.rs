@@ -164,9 +164,10 @@ pub fn run(mem: Arc<umem::Memory>, store: &Path, db: &Path, contract: &str) -> R
 }
 
 /// The warm's marker: the recorded pipelines, the translations database and the rectangle stages
-/// in it that it covered (the database gets those after its translations).
+/// in it that it covered (the database gets those after its translations), and the rules the
+/// states were read with.
 pub fn stamp(pipelines: usize, db: &Path, rect_stages: usize) -> String {
-    format!("{pipelines} {} {rect_stages}", db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+    format!("{pipelines} {} {rect_stages} rules {}", db.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), crate::gfx::STATE_RULES)
 }
 
 /// How many rectangle stages of this translator the translations database `tr` has.

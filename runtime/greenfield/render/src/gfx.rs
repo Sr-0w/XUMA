@@ -198,6 +198,12 @@ fn target_format(dxgi: u32) -> vk::Format {
     frame::vkformat::vk_format(dxgi).filter(|m| m.vk != 0).map_or(vk::Format::UNDEFINED, |m| vk::Format::from_raw(m.vk as i32))
 }
 
+/// The rules that turn a recorded state into a Vulkan pipeline, by number: raised when one changes
+/// what is made (a format, a fixed state), so that the pipeline cache's warm runs again and makes
+/// what changed; the rest it finds in the cache.
+/// 2: the console's 16-bit depth with stencil is 16-bit (images.rs `depth_format`).
+pub const STATE_RULES: u32 = 2;
+
 /// The vertex input of `g` against the vertex shader's input signature: bindings (strides set
 /// per draw), attributes, and the slots read. Elements the shader does not read are left out.
 pub fn vertex_input(g: &GraphicsState, sig: &[(String, u32, u32, u32)]) -> (Vec<vk::VertexInputBindingDescription>, Vec<vk::VertexInputAttributeDescription>, u16, u32) {
@@ -258,7 +264,7 @@ pub fn build_graphics(dev: &ash::Device, cache: vk::PipelineCache, layout: vk::P
         // The same depth format the depth image was made with (images.rs).
         let depth_format = if g.depth_format == 0 { vk::Format::UNDEFINED } else { crate::images::depth_format(g.depth_format).unwrap_or_else(|| target_format(g.depth_format)) };
         let stencil_format = match depth_format {
-            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT => depth_format,
+            vk::Format::D16_UNORM_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT => depth_format,
             _ => vk::Format::UNDEFINED,
         };
         let logic = g.blend[0].logic_enable;
@@ -403,6 +409,21 @@ mod tests {
         assert_eq!(blend_factor(14), vk::BlendFactor::CONSTANT_COLOR);
         assert_eq!(alpha_factor(14), vk::BlendFactor::CONSTANT_ALPHA);
         assert_eq!(blend_op(5), vk::BlendOp::MAX);
+    }
+
+    /// A title writes class numbers n / 65535 to its 16-bit depth and draws each class with an
+    /// EQUAL test: the host's depth must round as the console's does.
+    #[test]
+    fn the_consoles_16_bit_depth_stays_16_bit() {
+        for dxgi in 118..=120 {
+            assert_eq!(crate::images::depth_format(dxgi), Some(vk::Format::D16_UNORM_S8_UINT));
+        }
+        for n in [1u32, 2, 127, 65535] {
+            let written = n as f32 / 65535.0;
+            let drawn = n as f32 * 1.525_902_2e-5;
+            let stored = |z: f32| (z * 65535.0).round() as u16;
+            assert_eq!(stored(written), stored(drawn), "{n}");
+        }
     }
 
     #[test]
