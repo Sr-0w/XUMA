@@ -4,3 +4,7 @@ target-*/
 *.spv
 .env
 .env.*
+
+# Agent rules stay local (lead, 2026-12-12): they name local tools plainly.
+/AGENTS.md
+/CLAUDE.md
