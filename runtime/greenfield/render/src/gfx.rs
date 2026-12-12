@@ -142,7 +142,10 @@ pub fn rects(vps: &[frame::d3d::Viewport], scs: &[frame::d3d::Rect], ext: vk::Ex
     for i in 0..n {
         let vp = vps.get(i).copied().unwrap_or(full_vp);
         let sc = scs.get(i).copied().unwrap_or(full_sc);
-        out_vp[i] = vk::Viewport { x: vp.x, y: vp.y + vp.h, width: vp.w, height: -vp.h, min_depth: vp.min_depth, max_depth: vp.max_depth };
+        // A viewport without width draws nothing (its scissor below is empty); Vulkan wants a
+        // positive width all the same (VUID-VkViewport-width-01770).
+        let width = if vp.w > 0.0 { vp.w } else { 1.0 };
+        out_vp[i] = vk::Viewport { x: vp.x, y: vp.y + vp.h, width, height: -vp.h, min_depth: vp.min_depth, max_depth: vp.max_depth };
         let tl_x = sc.left.max(vp.x.max(0.0) as i32);
         let tl_y = sc.top.max(vp.y.min(vp.y + vp.h).max(0.0) as i32);
         let br_x = (ext.width as i32).min((vp.x + vp.w).max(0.0) as i32).max(tl_x);
@@ -440,6 +443,19 @@ mod tests {
             let f = target_format(dxgi);
             assert!(integer_format(f), "dxgi {dxgi}: {f:?}");
         }
+    }
+
+    /// A viewport of no width (the API takes it and draws nothing) is given a positive width
+    /// (VUID-VkViewport-width-01770) and an empty scissor: still nothing drawn.
+    #[test]
+    fn a_viewport_without_width_draws_nothing_and_is_valid() {
+        use frame::d3d::Viewport;
+        let ext = vk::Extent2D { width: 1920, height: 1080 };
+        let vp = Viewport { x: 100.0, y: 50.0, w: 0.0, h: 600.0, min_depth: 0.0, max_depth: 1.0 };
+        let (v, sc, n) = rects(&[vp], &[], ext);
+        assert_eq!(n, 1);
+        assert!(v[0].width > 0.0);
+        assert_eq!(sc[0].extent.width, 0);
     }
 
     #[test]
