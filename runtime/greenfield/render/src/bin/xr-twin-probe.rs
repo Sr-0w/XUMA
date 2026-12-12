@@ -146,6 +146,8 @@ fn main() {
     g.destroy(read);
     images.gone(1, 0);
     images.completed(&g, 0);
+    // SAFETY: every command buffer of the pool was waited for and freed.
+    unsafe { g.dev.destroy_command_pool(pool, None) };
     if failures > 0 {
         eprintln!("{failures} check(s) failed");
         std::process::exit(1);
