@@ -116,12 +116,85 @@ From the last full GPU conformance (translator-opt, `XUMA_SHADER_HOSTS=d3d12,vul
 | 6.3b | `rt/culling and a mask from a constant` | ISA: `v_cmp_gt_f32 s6, t`, TMin a root constant | TMin::Value for `tmin > t` | complete, proven | rt conformance |
 | 6.3c | `rt/committed attributes` | console traversal header: instance node world-to-object packed at 64 (`XdxrMatrix_UnpackInstanceWorldToObject`), CompressionParams at 120, `GetWorldToObjectMatrix`; ISA: any width of load inside the matrices, the bounds read under the translated flag (`v_cmpx_eq_u32 exec, 1, (cp >> 30) & 1`) | matrices word by word from the host query; CompressionParams "not transformed" (0x007F7F7F); the bounds loads proven never to run | complete, proven | rt conformance |
 | 6.3d | `rt/shadow ray` | ISA: a second `global_load_dwordx4` at `inst_offset:92` beside the leaf fetch at the node address | leaf fetch = the load at the node address | complete, proven | rt conformance |
-| 6.3e | `rt/candidates accepted by the shader` | the walk resumes across `Proceed()`: its state enters as a join of the first and the resumed state, so the TLAS base is not one loop-invariant value | open: the lifter must follow the resumed state | open | - |
+| 6.3e | `rt/candidates accepted by the shader` | the walk resumes across `Proceed()` (6.5) | open: the lifter must take the outer loop as the traversal | open | - |
 
-The title's own lifts: the current store lifts all 397 traversal loops it finds (pragmatic mode),
-but 235 query sites still rest on at least one unproven substitution (`XUMA_HW_RT_WHY`). Proving
-them is the lifter's proof engine (live-out values the program observes, dropped loads that are
-read, lane-mask joins the callback reads). Not done in this audit.
+### 6.4 The title's own lifts (C10 proof engine)
+
+Census tool: `translate-dir` now writes `ray_queries.tsv` with a `heuristic` and a
+`merge_heuristic` column and `ray_query_heuristics.tsv` (every unproven substitution, one row).
+Before this, cross-query merges resting on "made before every walk, taken as no query" were
+counted nowhere. Store census (64 programs with walks, translate-dir settings, CPU):
+
+| | loops lifted | on a heuristic | heuristic merges | unproven substitutions |
+|---|---|---|---|---|
+| c463b41 | 397 | 296 | 16 | 1,916 |
+| 5b235ad | 397 | 296 | 16 | 1,867 |
+| 5b235ad, `XUMA_RT_LIFT=proven` | 65 | 0 | 0 | 0 (332 loops refused) |
+
+5b235ad proves one class: a value the walk leaves that comes around an enclosing loop into the
+replaced walk is observed only through the walk's own query inputs (`walk_inputs`): 56 such
+substitutions to 7. No loop becomes fully proven: each carries other classes. The classes left
+(counts of substitutions, `ray_query_heuristics.tsv`):
+
+| Class | Substitutions | What a proof needs |
+|---|---|---|
+| a live-out (or committed pointer, or dropped load) feeding another lifted walk's query inputs | about 690 | ISA of the chain: most go through 64-bit address arithmetic and joins where a register is reused (path sensitivity), some are real ray inputs (a bounce or shadow ray from the hit) that need the value given from the query |
+| a live-out read by a branch or EXEC write (`s_cbranch_*`, `s_and_saveexec`, `v_cmpx_*`) | about 560 | what the value is (hit flag, status, counter) and a new `LiveOutKind` giving it from the query |
+| a live-out stored or loaded through (`image_store`, `buffer_store`, `ds_min`, loads) | about 300 | as above |
+| a committed node pointer used beyond its hit status | about 330 | the address the pointer builds (attribute loads not recognised) |
+| the walk's spill register (v_writelane lanes) | in the above | its exit value rebuilt from the spilled scalars, not the entry value |
+| merges "made before every walk" | 16 | the path where no walk ran proven unreached |
+
+**Open, not done in this audit.** Proving the remaining 296 loops is per-class ISA work in the
+lifter. Making `proven` the default now would refuse 332 loops: with the title's builder off
+their software walk misses everything (`rayquery_tests::with_hardware_ray_tracing_and_no_title_
+builder_the_fallback_misses_*`), a larger fidelity loss than the heuristics. The lead decides
+between them; until then the heuristics are counted and listed, not hidden.
+
+### 6.5 `rt/candidates accepted by the shader` (Proceed() outer loop)
+
+ISA of the case (fixture `rt-candidates_accepted_by_the_shader.7873edba222aebfc`): the outer loop
+heads at 0x138 (`v_cmp_ne_u32 vcc, 0, v25`: v25 the walk state, 3 walking, 1 a candidate, 0
+done), the inner walk loops 0x160-0x89c (`v_cmpx_ne_u32 exec, 3, v25`), Proceed()'s result is
+`v31 = v25 != 0 ? -1 : 0` at 0x8ac, and the blocks 0x8b8-0x8fc are the shader's candidate code
+(CandidateType test `v_cmpx_eq_u32 exec, 1, v25`, `bary.x + bary.y < 0.75`, the commit as
+`v_cndmask` of v1, v2, v7 from the candidate's v5, v11, v6) before the outer latch 0x130. The
+lifter matches only a callback inside the walk loop. **Open, not done in this audit**: the
+refactor (outer loop as the traversal, 0x8b8-0x8fc as the callback, v25 as the state) has not
+been written; the case stays a known exception, refused visibly (software walk).
+
+### 6.6 Device capabilities of the translations (integrator's xr-gfx-probe, c463b41)
+
+| # | Input | Console reference | Gap | Fix | Test |
+|---|---|---|---|---|---|
+| 6.6a | Quad broadcasts in mesh programs | ISA mesh `03f66246`: `ds_swizzle_b32 offset:28/60/92` (and 0x1c, or 0/1/2: lane 4n+k); no implicit-LOD sample. The quad is threads 4n..4n+3; only DerivativeGroupLinear fixes it on the host, so the converter declares it (42 programs) | device made without VK_KHR_compute_shader_derivatives: VUID 08740, 08742, 10153 | a1be696 (needs per translation, refusal), 025f7a3 (umem, enabling) | `what_each_capability_needs_of_the_device`, `a_module_needing_an_extension_the_device_lacks_is_refused`; probe at 025f7a3: the three VUIDs gone |
+| 6.6b | 64-bit image atomics | ISA `b6df66af`: `image_atomic_umax v[22:23] ... dmask:0x3` (679 programs declare Int64ImageEXT) | VK_EXT_shader_image_atomic_int64 not enabled | same | same |
+| 6.6c | xr-gfx-probe kept every pipeline (19 GB after 7,000) | - | - | 2f7d2ea | - |
+
+### 6.7 M9 root stores (memory audit)
+
+| # | Input | Console reference | Gap | Fix | Test |
+|---|---|---|---|---|---|
+| 6.7 | A store through a raw view a program builds over a root descriptor | RDNA2 buffer range checking, dword 3 OOB_SELECT: 3 (raw) bounds the VGPR and instruction offsets to [0, num_records), soffset added after the check | store set unbounded; and through the host's own root view the check was not applied (a store past num_records wrote past the console's buffer) | 8c28376: the check applied through the host view too (stores dropped, loads zero); the set bounds [base + soffset, + num_records) for mode 3 with a fixed base and constant soffset, unknown otherwise | `a_host_root_view_keeps_the_consoles_range_check`, `store_sets_name_*`; cohort of 243 unchanged byte for byte |
+
+### 6.8 DispatchMeshX payload and amplification (commands agent's spec; the title never calls them)
+
+ISA, compiled by the console compiler from a minimal mesh program with `in payload` and an
+amplification program with `DispatchMesh(2, 1, 1, s)` (scratch, outside the repository):
+* mesh: `s_and_b32 s3, s10, 15`, `s_mov_b32 s2, s11`, `s_lshl_b64 s[2:3], s[2:3], 4`,
+  `global_load_dwordx2 ... v[0:1]`: the payload is at `(((s10 & 15) << 32) | s11) << 4`; s11 is
+  bits 35..4 and s10's low four bits 39..36. Root constants sit at allocated offset 8 (s16 on).
+* amplification (a compute program): s3 = payload pointer >> 8, s2 = indirect-arguments pointer
+  >> 8, s12 the group id less s4; it stores the payload at `(s3 << 8) + 16 (s12 - s4)` and the
+  record `{2, 0, hi, lo}` (groups, reserved, payload bits 39..36, bits 35..4) at
+  `(s2 << 8) + 16 (s12 - s4)`.
+* Today: the mesh program is refused ("an address not from a root parameter"), the amplification
+  container is refused ("a container without a vertex, pixel, compute or mesh program"): visible,
+  never silent.
+* The proposed host words 0x107/0x108 are taken (`USER_HEAP_BASE`); free: 0x109 and up.
+
+**Open, not done in this audit** (after the RT proof work, as asked): the host words, the mesh
+payload read by address, the amplification stage as a compute pipeline.
 
 ## Routed to other domains
 
