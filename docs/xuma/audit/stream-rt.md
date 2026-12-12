@@ -13,7 +13,7 @@ Evidence run: xr76 (2026-12-12), final report line.
 |---|---|---|---|---|---|---|
 | Texture made over title memory (placed/committed, colour, no RT/DS/UA flags) | `copies.rs` `texture_adopted` registers the copy | `fill.rs` detile pass + buffer-to-image copy in the setup tape | complete | vkback `fill.rs` `upload` | - | `xr-fill-probe` (GPU) |
 | First fill with no staging memory now | `fill_fresh` | was: dropped, texture without contents until rewritten | **was incomplete, fixed** | vkback `Prepared::Busy`/`NotNow` retried (texwatch, backoff); xr76 145 dropped fills | adc5a78 | `staging::a_refused_block_waits_for_the_oldest_submitted_reader`; `xr-fill-probe` |
-| Refill after a write of title memory (title CPU, DirectStorage, GPU) | derived registry invalidation, `reach()`, `Fills::owe` | refill in the next submission's setup, before its lists, of the written runs only (`Fills::refill`) | **fill side done (4f180b4); waits for the registry to give every written range** (memory interface, routed) | vkback `texwatch.rs`, refill-volume.md section 8 | 4f180b4, cc6b4b7 | `fill::a_part_refill_of_the_written_runs_gives_the_whole_fill`, `a_refill_put_off_owes_again_what_it_owed`; `xr-fill-probe` part pass |
+| Refill after a write of title memory (title CPU, DirectStorage, GPU) | derived registry invalidation (`ranges`), `reach()`, `Fills::owe` | refill in the next submission's setup, before its lists, of the written runs only, copying only the boxes they touch | **done** (part refills are the path); a guard note whose bytes did not change is still refilled (at most its 64 KiB): **waits for the writer of each range** (memory interface, routed) | vkback `texwatch.rs`, refill-volume.md section 8 | 4f180b4, cc6b4b7, 660827b, 73fb091 | `fill::a_part_refill_of_the_written_runs_gives_the_whole_fill`, `an_invalidation_owes_the_bytes_it_names`, `a_refill_put_off_owes_again_what_it_owed`; `xr-fill-probe` part pass |
 | Refill with no staging memory now | renderer.rs refill loop | was: dropped | **was incomplete, fixed** | as above | adc5a78 | as above |
 | Shape with no detile runs | `Fills::runs` | refused | complete; now noted with its reason (2 in xr76 had none) | - | adc5a78 | - |
 | Depth texture (XOR mode, 352 in xr76) | `fill` | not filled | complete by contract | D3D12 contract: a placed render-target or depth resource must be initialised by a clear, discard or copy before use; vkback did not fill them either | - | - |
@@ -23,7 +23,7 @@ Evidence run: xr76 (2026-12-12), final report line.
 | Fill reads title memory DirectStorage is writing | publication (`title_write ... published`) invalidates the copy | refill at the next submission, ahead of the lists that follow the title's wait | complete (a torn first fill is replaced before any ordered reader) | DS-3: status and fence after the publication; a GPU wait on that fence holds the queue (sched.rs) until the CPU signal | - | - |
 | Staging ring at its bound | `StagingPool::alloc` | waits for the oldest submitted reader | complete | staging.rs tests | - | existing tests |
 | `HwRtBuild` bottom level | `plan_rt` -> `Rt::plan_build` | inputs pass + build, compacted-size query | complete | vkback `hwrt.rs` | - | `xr-rt-probe` round 1 |
-| `HwRtBuild` with `PERFORM_UPDATE` | same | **refit** (mode UPDATE) from an updatable source of the same shape built earlier, into a new structure; else built whole (counted) | **was incomplete, fixed** | vkback `refit_enabled`, `shape_of`; Vulkan update rules | c2d276c | `rt::an_update_shape_ignores_addresses_and_sees_every_rule`, `an_update_source_lives_until_its_reader_completed`; `xr-rt-probe` rounds 4-5 |
+| `HwRtBuild` with `PERFORM_UPDATE` | same | **refit** (mode UPDATE): in place when the update's destination is its source and nothing else names it (the console's update), else into a new structure; built whole only when the source cannot take it (counted) | **was incomplete, fixed** | vkback `refit_enabled`, `shape_of`; Vulkan update rules | c2d276c, 4db1f78 | `rt::an_update_shape_ignores_addresses_and_sees_every_rule`, `an_update_source_lives_until_its_reader_completed`; `xr-rt-probe` rounds 4-5 (in place) |
 | `HwRtBuild` top level: instance resolution | `stage_top` against the books' snapshot | `rt_inputs.comp` binary search, unresolved = inactive instance, counted | **was incomplete, fixed**: the table was a device allocation per snapshot and failed with the card full (all 188 refused builds of xr76) | xr76 first error "build at ...: allocate 76544 B"; unresolved instances rise with the refused builds | 8c8a07c | `xr-rt-probe` rounds 1-3 |
 | Structure storage with the card full | `AsHeap::alloc` | was: build refused | **was incomplete, fixed**: PC's memory when the card refuses a chunk | vkback `hwrt_provision_for` (an RT block in the PC's heap) | 52fac66 | `xr-rt-probe` (normal path only) |
 | `HwRtCopy` mode 1 (compact) | `Rt::plan_copy` | compacted copy when the size is known, else the source named | **was incomplete, fixed**: the source address kept the uncompacted structure; our own compaction asked for it again (699 refused) | xr76 compactions_repeated 699 of 701 | 8c8a07c | `xr-rt-probe` rounds 2-3 |
@@ -31,11 +31,11 @@ Evidence run: xr76 (2026-12-12), final report line.
 | `HwRtCopy` of an address naming nothing | `plan_copy` | refused, destination forgotten | complete (the 1 of xr76 follows a refused build) | - | - | - |
 | Postbuild info | `answers` | the console sizes the title was told | complete | - | - | `xr-rt-probe` |
 | A structure's memory mapped elsewhere | derived `Mapping` | forgotten, its top-level entry at the empty top level | complete | vkback same; content writes leave it (xr20) | - | - |
-| RT memory under the budget authority | `AsHeap` through `place_chunk` | card within its limit, card after reclaim, PC memory, refused | **RT side done (cc6b4b7); waits for `Gpu::buffer_within` and the renderer's reclaimer** (memory interface, routed) | vkback `hwrt_provision_for` | 52fac66, cc6b4b7 | `rt::an_rt_chunk_goes_to_the_card_then_reclaims_then_the_pc` |
+| RT memory under the budget authority | `AsHeap` and the RT rings through `place_chunk` | card within its limit (`buffer_within`), card after `Renderer::room`, PC memory (last step, counted), refused; never past the limit | **done** | vkback `hwrt_provision_for` | 52fac66, cc6b4b7, 660827b | `rt::an_rt_chunk_goes_to_the_card_then_reclaims_then_the_pc` |
 | Probe setup (`xr-rt-probe`) | - | - | fixed: instance buffer for its three records (gpuav OOB at +0x7c), structures over committed title memory (rule-32 "pages nobody knows") | gpuav log, main f02c247 | 9ad7aa1 | `xr-rt-probe` plain and gpuav |
 
-Counts: 22 rows; complete 13 (3 by contract), fixed here 7 (including the probe setup), done on
-the render side and waiting for a memory interface 2 (refill ranges, RT budget).
+Counts: 22 rows; complete 13 (3 by contract), fixed here 9 (including the probe setup); one part
+open: skipping a guard note whose bytes did not change waits for the writer of each range.
 
 ## Proofs, gaps, tests
 
@@ -101,20 +101,48 @@ the render side and waiting for a memory interface 2 (refill ranges, RT budget).
   reported write. vk179's instrument in the old renderer (refill-volume.md section 8) names the
   rows: guard reports of 64 KiB blocks (266,869 fills, most reaching outside the texture's own
   bytes), CPU-written textures refilled whole for partial stores, GPU writes into a copy's memory.
-* Fix (4f180b4): a copy owes what was written (`Owed`, merged per copy in `OwedBook`), and
-  `Fills::refill` detiles only the runs those bytes meet, over the subresources they touch read
-  back from the image. A 64 KiB guard report then costs at most 64 KiB of detile, whatever the
-  texture's size; an exact write costs its bytes. Proved on the CPU model of the pass for six
-  shapes (`a_part_refill_of_the_written_runs_gives_the_whole_fill`) and on the GPU by
-  `xr-fill-probe`'s part pass.
-* What it waits for: the registry tells only the first written range of a batch
-  (`Invalidation::at`). Until it tells them all (`Invalidation::ranges`, asked of the memory
-  domain), `Owed::of` owes the whole, the behaviour of before; the switch is one line in
-  `Owed::of` with its test.
-* What remains by design: a refill per reported write between two submissions is owed by the
-  content (C8 order: the lists after the write read it). A guard report whose store was in a
-  neighbour's bytes still refills the texture's bytes of that block (at most 64 KiB): telling them
-  apart needs the exact writer, which only the guards' precision can give (memory domain).
+* Fix: a copy owes the bytes the registry names (`Owed::of` from `Invalidation::ranges`, merged per
+  copy in `OwedBook`); `Fills::refill` detiles only the runs those bytes meet and copies only the
+  box they touch out of the image and back. A guard report costs at most 64 KiB of detile and its
+  box; an exact write its bytes. A new identity (mapping) or a whole exact write still fills the
+  whole, as it must.
+* No systematic refresh: nothing in the fill path refills on a timer or a present; a copy is
+  refilled only for an invalidation (the old renderer's re-read every 30 presents of partly
+  mapped textures has no counterpart: a page mapped later is a mapping invalidation).
+* Open: a guard note does not mean the bytes changed. Telling it needs the writer of each range
+  (a guard block can be checked against a hash of its bytes at the last refill; a GPU write in the
+  same batch cannot be read by the CPU before the GPU runs). Asked of the memory domain.
+
+### Estimate on xr76's workload (to be measured on the integration run)
+
+The log does not split first fills from refills by bytes nor refills by cause; the estimate takes
+the overall mean (about 350 KB a fill) and vk179's causes.
+* First fills: about 130k (one per image made, 130,406), about 45 GB: unchanged by this work
+  (each is owed: a texture made from title memory). Their volume is the memory domain's (copies
+  made again for the same bytes).
+* Refills: about 216k, about 76 GB today. With part refills, guard reports (most of them) read at
+  most 64 KiB each and exact writes their bytes; mapping refills stay whole (vk179: 6% of the
+  bytes). Expected: about 5 to 15 GB read from title memory, plus the boxes copied inside the card
+  (about as much again), the count unchanged until unchanged guard blocks are skipped.
+* In all: about 121 GB to about 50 to 60 GB, first fills then the larger part.
+* Counters to read: `fills`, `bytes`, `part_fills`, `part_bytes`, `part_copied`, `part_none`,
+  `later`, and the review line's `room`.
+
+## RT per-frame work (xr76: 2,493 presents)
+
+| Work | xr76 | per frame | after this work |
+|---|---|---|---|
+| Bottom-level builds | 12,242 | 4.9 | updates among them refit (mode UPDATE) |
+| Updates (`PERFORM_UPDATE`) | 4,275 built whole | 1.7 | refits, in place when the destination is the source: an update's cost, no structure made |
+| Top-level builds | 2,632 | 1.06 | unchanged (built whole, as their instances are resolved again) |
+| Instance tables | 609 buffers made | 0.24 | a lease of the upload ring a round, no allocation |
+| Compacting copies, the title's | 701 | 0.28 | the source's names move to the copy: no second compaction |
+| Compacting copies, ours | 7,166 | 2.9 | unchanged (bottom levels unchanged 64 rounds); updatable ones are not compacted |
+| Refused builds | 188 | | none expected while the reclaimer or the PC's memory has room |
+
+The inputs pass copies each build's vertices and indices out of title memory (12 bytes a vertex
+and a triangle): it converts the title's formats (meshlets, quantised positions) and keeps
+out-of-range indices and non-finite positions from the driver, so it stays per build.
 
 ## The beach shot (loading fallback)
 
@@ -124,8 +152,7 @@ mechanism that matches "streaming stuck"; a run with F-1 must show whether the s
 
 ## Routed to other domains
 
-* Memory: `Invalidation::ranges` (every written range of the batch, at the object's addresses).
-* Memory: `Gpu::buffer_within` (no overrun past the limit) and the renderer's reclaimer callable
-  from RT planning; the card was full in xr76 (texture copies 11.6 GB) and the core has no
-  reclaimer of texture copies.
+* Memory: the writer of each range of an invalidation (to skip guard notes whose bytes did not
+  change). `Invalidation::ranges`, `Gpu::buffer_within` and `Renderer::room` landed (6d60969,
+  166bfd1) and are wired.
 * `ring.rs` (unowned): the RT rings charge `Account::Other`; they should charge `RtScratch`.
