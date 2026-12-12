@@ -76,7 +76,8 @@ impl Ring {
         let i = match reuse {
             Some(i) => i,
             None => {
-                let (g, account, usage, place) = (sp.g, umem::budget::Account::Other(self.account), self.usage, self.place);
+                // (The RT rings: build inputs, scratch, jobs and instance tables, charged as such.)
+                let (g, account, usage, place) = (sp.g, umem::budget::Account::RtScratch, self.usage, self.place);
                 let room = &mut *sp.room;
                 let why = std::cell::RefCell::new(String::new());
                 let (b, _) = crate::rt::place_chunk(

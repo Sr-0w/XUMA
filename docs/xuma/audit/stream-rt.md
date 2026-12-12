@@ -225,7 +225,7 @@ mechanism that matches "streaming stuck"; a run with F-1 must show whether the s
 * Memory: the writer of each range of an invalidation (to skip guard notes whose bytes did not
   change). `Invalidation::ranges`, `Gpu::buffer_within` and `Renderer::room` landed (6d60969,
   166bfd1) and are wired.
-* `ring.rs` (unowned): the RT rings charge `Account::Other`; they should charge `RtScratch`.
+* `ring.rs`: the RT rings (`Ring::alloc_within`, used by RT only) charge `Account::RtScratch`.
 
 vkback is cited where it shows what the title needs (functional reference); the semantics rest on
 E1 to E10.
