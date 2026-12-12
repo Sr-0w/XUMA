@@ -75,6 +75,8 @@ pub struct Image {
     pub info: TextureInfo,
     /// A streamed texture made as one sparse resident image (M7): the levels bound so far.
     resident: Option<Box<Resident>>,
+    /// The formats a mutable image was made viewable in (empty: any, or not mutable).
+    listed: Vec<vk::Format>,
     /// Made by `Images::make`, waiting for the layout change to `GENERAL` (`take_new`).
     fresh: bool,
     views: Vec<(ViewKey, vk::ImageView)>,
@@ -648,6 +650,10 @@ impl Images {
             umem::loud::fail("xuma-render: an image the device cannot make (not made)", || what.clone());
             return Err(what);
         }
+        // The formats it may be viewed in (its cast family): listed, the driver keeps its colour
+        // compression for them (xr-target-probe 574bf3a: a mutable image with no list loses it).
+        let listed = if create.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) { view_formats(info.format, format) } else { Vec::new() };
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&listed);
         let ci = vk::ImageCreateInfo::default()
             .flags(create)
             .image_type(ty)
@@ -658,7 +664,8 @@ impl Images {
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut list);
         // SAFETY: object creation on a live device; the image is destroyed on any failure after.
         unsafe {
             let t0 = std::time::Instant::now();
@@ -764,6 +771,7 @@ impl Images {
                 shown_at: Default::default(),
                 twin: None,
                 resident: None,
+                listed,
             };
             census(&mut self.stats, &made, true);
             self.fresh.push(id);
@@ -801,7 +809,9 @@ impl Images {
         if shape.flags.contains(vk::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE) {
             return Err(format!("{format:?}: a non-standard sparse block"));
         }
-        let ci = vk::ImageCreateInfo::default().flags(flags).image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(full).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage).initial_layout(vk::ImageLayout::UNDEFINED);
+        let listed = view_formats(info.format, format);
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&listed);
+        let ci = vk::ImageCreateInfo::default().flags(flags).image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(full).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage).initial_layout(vk::ImageLayout::UNDEFINED).push_next(&mut list);
         // SAFETY: object creation on a live device; destroyed on any failure below.
         unsafe {
             let image = g.dev.create_image(&ci, None).map_err(|e| format!("sparse image {extent:?} {format:?}: {e}"))?;
@@ -864,6 +874,7 @@ impl Images {
                 shown_at: Default::default(),
                 twin: None,
                 resident: Some(Box::new(resident)),
+                listed: listed.clone(),
             };
             census(&mut self.stats, &made, true);
             self.stats.streamed = (self.stats.streamed.0 + 1, self.stats.streamed.1 + bytes);
@@ -1018,6 +1029,13 @@ impl Images {
         }
         if let Some(&(_, v)) = img.views.iter().find(|(k, _)| *k == key) {
             return Some(TexView::View(v));
+        }
+        // A view format outside the image's list: rule 32 (the cast family holds every format the
+        // API lets the title view it in).
+        if !img.listed.is_empty() && !img.listed.contains(&key.format) {
+            self.stats.refused_view += 1;
+            umem::loud::fail("xuma-render: a view format outside the image's cast family (not made)", || format!("texture {id:#x} {key:?}, listed {:?}", img.listed));
+            return None;
         }
         let mut lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(key.min_lod as f32 / 256.0);
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if key.storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
@@ -1533,6 +1551,37 @@ fn plane_aspect(img: &Image, plane: u32) -> vk::ImageAspectFlags {
 
 /// A view's format: the view's DXGI format where it has one of the image's size, the image's own
 /// for a depth image (the depth or stencil aspect reads its own values).
+/// The DXGI formats a resource of format `dxgi` may be viewed in: its cast family (the API's
+/// typeless family; a format of no family, itself). Depth members are left out (a colour image).
+pub fn cast_family(dxgi: u32) -> Vec<u32> {
+    const FAMILIES: &[&[u32]] = &[
+        &[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12, 13, 14], &[15, 16, 17, 18], &[23, 24, 25],
+        &[27, 28, 29, 30, 31, 32], &[33, 34, 35, 36, 37, 38], &[39, 41, 42, 43], &[48, 49, 50, 51, 52],
+        &[53, 54, 56, 57, 58, 59], &[60, 61, 62, 63, 64, 65], &[70, 71, 72], &[73, 74, 75], &[76, 77, 78],
+        &[79, 80, 81], &[82, 83, 84], &[90, 87, 91], &[92, 88, 93], &[94, 95, 96], &[97, 98, 99],
+    ];
+    FAMILIES.iter().find(|f| f.contains(&dxgi)).map_or_else(|| vec![dxgi], |f| f.to_vec())
+}
+
+/// The Vulkan formats an image of `format` (DXGI `dxgi`) is listed viewable in: its cast family's
+/// colour formats of its own size, the storage forms of those (sRGB storage views are linear),
+/// and its own. An alpha-only image of its own format is viewed only so.
+fn view_formats(dxgi: u32, format: vk::Format) -> Vec<vk::Format> {
+    if format == vk::Format::A8_UNORM_KHR {
+        return vec![format];
+    }
+    let mut out = vec![format];
+    for f in cast_family(dxgi) {
+        let Some(m) = frame::vkformat::vk_format(f).filter(|m| m.vk != 0 && !m.depth && !m.typeless) else { continue };
+        for v in [vk::Format::from_raw(m.vk as i32), crate::desc::storage_format(vk::Format::from_raw(m.vk as i32))] {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<vk::Format> {
     if img.depth {
         // The aspect picks depth or stencil; the format stays the image's.
@@ -1553,6 +1602,21 @@ fn view_format(img: &Image, dxgi: u32, aspect: vk::ImageAspectFlags) -> Option<v
 
 #[cfg(test)]
 mod tests {
+    /// A mutable image lists the formats the API lets the title view it in, no other: the cast
+    /// family (typed members of its typeless family, sRGB with its linear storage form).
+    #[test]
+    fn a_mutable_image_lists_its_cast_family() {
+        use ash::vk::Format as F;
+        assert_eq!(super::cast_family(29), [27, 28, 29, 30, 31, 32]);
+        assert_eq!(super::cast_family(91), [90, 87, 91]);
+        assert_eq!(super::cast_family(26), [26], "R11G11B10 has no family");
+        let l = super::view_formats(27, F::R8G8B8A8_UNORM);
+        assert_eq!(l, [F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, F::R8G8B8A8_UINT, F::R8G8B8A8_SNORM, F::R8G8B8A8_SINT]);
+        assert_eq!(super::view_formats(10, F::R16G16B16A16_SFLOAT).len(), 5);
+        assert_eq!(super::view_formats(39, F::R32_SFLOAT), [F::R32_SFLOAT, F::R32_UINT, F::R32_SINT], "no depth member");
+        assert_eq!(super::view_formats(26, F::B10G11R11_UFLOAT_PACK32), [F::B10G11R11_UFLOAT_PACK32]);
+    }
+
     /// M7: a streamed texture binds the levels from the one named down to what is bound (the
     /// mip tail is bound with the image), each level's whole sparse blocks.
     #[test]
@@ -1651,6 +1715,7 @@ mod tests {
             shown_at: Default::default(),
             twin: None,
             resident: None,
+            listed: Vec::new(),
         }
     }
 
