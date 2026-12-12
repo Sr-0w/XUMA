@@ -150,10 +150,11 @@ impl Renderer {
     /// view of placed memory (in the placed table or MISSING: the shader reads a null), a constant
     /// buffer (read by address), or no record. Facts only: the slot's role in the shader is not
     /// known here.
-    pub(super) fn trace_draws(&mut self, list_id: u64, list: &crate::stream::ListRec) {
-        use frame::views::VIEW_TAG;
-        const SLOTS: u64 = 8;
+    pub(super) fn trace_draws(&mut self, pos: u32, list_id: u64, list: &crate::stream::ListRec, range: std::ops::Range<usize>) {
         const MAX_LINES: usize = 400;
+        // The compute state a dispatch runs with: tables, root views and constants, by root slot.
+        let (mut ctables, mut croots, mut cconstants): (std::collections::BTreeMap<u32, u64>, std::collections::BTreeMap<u32, u64>, std::collections::BTreeMap<u32, String>) = Default::default();
+        let mut dispatch = 0u32;
         let mut tables: std::collections::BTreeMap<u32, u64> = Default::default();
         let mut pipeline = 0u64;
         let mut draw = 0u32;
@@ -201,46 +202,45 @@ impl Renderer {
                 Call::GraphicsTable { slot, handle } => {
                     tables.insert(slot, handle);
                 }
+                Call::ComputeTable { slot, handle } => {
+                    ctables.insert(slot, handle);
+                }
+                Call::ComputeView { slot, address } => {
+                    croots.insert(slot, address);
+                }
+                Call::ComputeConstant { slot, value, offset } => {
+                    cconstants.insert(slot, format!("+{offset} [{value:#x}]"));
+                }
+                Call::ComputeConstants { slot, values, offset, .. } => {
+                    let w: Vec<String> = values.chunks_exact(4).take(16).map(|b| format!("{:#x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
+                    cconstants.insert(slot, format!("+{offset} [{}]", w.join(" ")));
+                }
+                // Plain dispatches: their program, tables, root views and constants (whether a
+                // compute pass runs at all in the render core, and over what).
+                ref d @ (Call::Dispatch { .. } | Call::DispatchX(_)) => {
+                    dispatch += 1;
+                    if lines.len() < MAX_LINES {
+                        let what = match d {
+                            Call::DispatchX(raw) => format!("DispatchX {:x?}", raw.chunks_exact(4).take(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>()),
+                            other => format!("{other:?}"),
+                        };
+                        let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
+                        let fixed: Vec<String> = cconstants.iter().map(|(k, v)| format!("rc{k} {v}")).chain(croots.iter().map(|(k, &a)| format!("rv{k} {}", floats(a, 32)))).collect();
+                        lines.push(format!("list {list_id:#x} dispatch {dispatch} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), self.table_parts(&ctables).join(" "), fixed.join(" ")));
+                    }
+                }
                 Call::SetPipeline(p) => pipeline = p,
                 ref d @ (Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. } | Call::DispatchMesh { .. } | Call::DispatchMeshX { .. }) => {
                     let what = format!("{d:?}");
                     draw += 1;
-                    let mut parts = Vec::new();
-                    for (&slot, &handle) in &tables {
-                        let mut names = Vec::new();
-                        for k in 0..SLOTS {
-                            let mut b = [0u8; 12];
-                            if !crate::selfread::read(handle + 32 * k, &mut b) {
-                                names.push("unreadable".to_owned());
-                                continue;
-                            }
-                            let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-                            let (tag, w0, w1) = (w(0), w(1), w(2));
-                            names.push(if tag != VIEW_TAG {
-                                if tag == 0 && w0 == 0 && w1 == 0 { "zero".to_owned() } else { format!("raw {tag:#x}") }
-                            } else {
-                                match w1 >> 30 {
-                                    0 => match self.views.entry_generation(w0) {
-                                        Some(g) if g == w1 => format!("entry {w0} {}", self.entry_trace_name(w0)),
-                                        Some(g) => format!("entry {w0} STALE (host gen {g:#x}, record {w1:#x})"),
-                                        None => format!("entry {w0} NOT MADE {}", self.entry_trace_name(w0)),
-                                    },
-                                    // (Its address and bytes as the shaders decode them.)
-                                    1 => format!("constant {}", floats(u64::from(w0 & !3) | u64::from(w1 & 0xff) << 32, 16)),
-                                    2 => self.placed_trace_name(w0, w1),
-                                    _ => format!("record kind {}", w1 >> 30),
-                                }
-                            });
-                        }
-                        parts.push(format!("t{slot}@{handle:#x}[{}]", names.join(", ")));
-                    }
+                    let parts = self.table_parts(&tables);
                     if lines.len() < MAX_LINES {
                         let shaders: Vec<String> = self.sources.get(&pipeline).map(|s| s.shaders.iter().map(|(st, h)| format!("{st}:{h}")).collect()).unwrap_or_default();
                         let fixed: Vec<String> = state.iter().map(|(k, v)| format!("{k} {v}")).chain(constants.iter().map(|(k, v)| format!("rc{k} {v}"))).chain(roots.iter().map(|(k, &a)| format!("rv{k} {}", floats(a, 32)))).chain(buffers.iter().map(|(k, v)| format!("vb{k} {v}"))).collect();
                         lines.push(format!("list {list_id:#x} draw {draw} pipeline {pipeline:#x} {}: {} | {what} {}", shaders.join(" "), parts.join(" "), fixed.join(" ")));
                     }
                     if watching {
-                        self.watch_draw(list_id, ix as u32, draw, pipeline, &tables, &roots);
+                        self.watch_draw((pos, range.contains(&ix)), list_id, ix as u32, draw, pipeline, &tables, &roots);
                     }
                 }
                 _ => {}
@@ -251,6 +251,42 @@ impl Renderer {
             let room = MAX_LINES.saturating_sub(d.trace.len());
             d.trace.extend(lines.into_iter().take(room));
         }
+    }
+
+    /// The first records of each bound table, as the trace names them (`trace_draws`).
+    fn table_parts(&self, tables: &std::collections::BTreeMap<u32, u64>) -> Vec<String> {
+        use frame::views::VIEW_TAG;
+        const SLOTS: u64 = 8;
+        let mut parts = Vec::new();
+        for (&slot, &handle) in tables {
+                let mut names = Vec::new();
+                for k in 0..SLOTS {
+                    let mut b = [0u8; 12];
+                    if !crate::selfread::read(handle + 32 * k, &mut b) {
+                        names.push("unreadable".to_owned());
+                        continue;
+                    }
+                    let w = |i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                    let (tag, w0, w1) = (w(0), w(1), w(2));
+                    names.push(if tag != VIEW_TAG {
+                        if tag == 0 && w0 == 0 && w1 == 0 { "zero".to_owned() } else { format!("raw {tag:#x}") }
+                    } else {
+                        match w1 >> 30 {
+                            0 => match self.views.entry_generation(w0) {
+                                Some(g) if g == w1 => format!("entry {w0} {}", self.entry_trace_name(w0)),
+                                Some(g) => format!("entry {w0} STALE (host gen {g:#x}, record {w1:#x})"),
+                                None => format!("entry {w0} NOT MADE {}", self.entry_trace_name(w0)),
+                            },
+                            // (Its address and bytes as the shaders decode them.)
+                            1 => format!("constant {}", floats(u64::from(w0 & !3) | u64::from(w1 & 0xff) << 32, 16)),
+                            2 => self.placed_trace_name(w0, w1),
+                            _ => format!("record kind {}", w1 >> 30),
+                        }
+                    });
+                }
+            parts.push(format!("t{slot}@{handle:#x}[{}]", names.join(", ")));
+        }
+        parts
     }
 
     /// Runs what `record` records, after everything submitted so far, and waits for the queue (a

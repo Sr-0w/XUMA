@@ -1034,7 +1034,7 @@ impl Renderer {
         for (pos, (l, r, range)) in parts.iter().enumerate() {
             self.prepare(r);
             if self.dumper.as_ref().is_some_and(|d| d.due()) || self.pixprobe.active() {
-                self.trace_draws(*l, r);
+                self.trace_draws(pos as u32, *l, r, range.clone());
             }
             self.watch_ranges_list(*l, r);
             self.plan_rt(pos as u32, *l, r, range.clone(), sent.get(pos).copied().unwrap_or(u64::MAX));
