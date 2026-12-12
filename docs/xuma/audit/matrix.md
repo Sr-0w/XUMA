@@ -16,50 +16,50 @@ Receivers: `front` = `render/src/front.rs` `ListBuilder::call_inner` (on a worke
 
 ## List calls (recorded into a list, built by `front` on the workers)
 
-| Call | Executes on Vulkan | Owner | vkback | Status |
+Console references: H = the console's D3D12 header, D = the kit's reference documentation,
+G = the title in Ghidra (read only), R = run counters. Details in [commands.md](commands.md).
+
+| Call | Executes on Vulkan | Owner | Console reference | Status |
 |---|---|---|---|---|
-| `ListReset`, `ListResetX` | list begins (initial pipeline); stream restarts the recording | commands | same | complete (ListResetX explicit, 3386fa9) |
-| `ListClose` | pass ended | commands | same | complete |
-| `Draw`, `DrawIndexed` | `vkCmdDraw(Indexed)` in a dynamic-rendering pass | commands | same | complete |
-| `Dispatch` | `vkCmdDispatch`, threads in x pushed (host word 0x106) | commands | same | complete |
-| `DispatchX` | groups, or threads (flag 0x20) as whole groups | commands | `dispatch_x` | **fixed** (was dropped) |
-| `DispatchMesh` | `vkCmdDrawMeshTasksEXT(x, 1, 1)` | commands | same | complete |
-| `DispatchMeshX` | direct: mesh draw of `groups`; count in GPU memory: not run, rule 32 | commands | same | **fixed** (was only counted) |
-| `ExecuteIndirect` | draw-only signatures and one plain dispatch native; others: GPU rewrite (sizes held) at the epoch start, then indirect draws/dispatches or generated commands | commands | clamp prologue per epoch | **fixed** (rewrite no longer breaks the pass) |
-| `CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`, `Resolve`, `CopyMemory` | copies, ordered by the title's transitions and the Execute boundary | commands (copies' derived side: memory) | copy class: full barriers around | complete (no console ordering behind vkback's bracket) |
-| `CopyTextureRegionX`, `CopyResourceX` | nothing: the plain record beside them runs | commands | same | complete |
-| `Barrier` | one global memory barrier per call from the D3D12 states; BEGIN_ONLY halves skipped | commands | full barrier | complete (split halves **fixed**) |
-| `BarrierGroupsFull` | one global barrier from the sync/access bits; SPLIT halves | commands | full barrier | complete (SPLIT **fixed**) |
-| `BarrierGroups` (count only) | full barrier (recordings before the full form only; live always records the full form) | commands | full barrier | complete |
-| `Sync` (SyncTop/BottomOfPipeX) | full barrier | commands | full barrier | complete |
-| `Write32`, `Write64` | label: every earlier command to the copy and the host, update, copy to the host; timestamps rewritten by the CPU after the list ran | commands | `write_label`, `label_release` | **fixed** (host domain; Write32 with flags wrote nothing) |
-| `WaitValue`, `WaitValue64` | `sched` cuts the list at an unmet wait (GPU-side order); a full barrier at the wait | commands | CPU hold released at a present (the hang design) | **fixed** (no barrier at a met wait) |
-| `QueryMark` | nothing; results made at the resolve | commands | nothing | complete (parity) |
-| `ResolveQueries` | stand-in results (occlusion all passed, statistics 0), timestamps from the clock | commands | same | complete (parity, counted `queries_not_measured`) |
-| `Topology`, `Viewports`, `Scissors`, `BlendFactor`, `StencilRef`, `DepthBounds` | dynamic state, on change only | commands | same | complete |
-| `IndexBuffer`, `VertexBuffers` | bound on change through the title window | commands | same | complete |
-| `Targets` | attachments from target records; one range expanded a descriptor apart | commands | expands the range | **fixed** (only the first target of a range was bound) |
-| `ClearRtv`, `ClearDsv` | image clear, or attachment clear in a pass, between attachment/clear-stage barriers | commands | full barriers | **fixed** (narrowed) |
-| `SetPipeline` | bound at the next draw/dispatch, on change | commands / pipelines | same | complete |
-| `Heaps` | the view heap's start for table offsets | descriptors | same | see descriptors.md |
-| `Compute/GraphicsTable`, `Compute/GraphicsConstant(s)`, `Compute/GraphicsView` | the push program fills the block, written on change | commands (push) / descriptors (what a table names) | slot reads | complete (push); descriptors.md |
-| `HwRtBuild`, `HwRtCopy` | planned in list order (`rt.rs`), recorded at their place; postbuild answers as labels | streaming-rt | `hwrt_build` | see streaming-rt.md |
-| `AllocateUpload` | nothing | commands | nothing | complete (explicit, 3386fa9) |
+| `ListReset`, `ListResetX` | list begins; ResetX flags 2/4: no-sync clears/copies | commands | H, D (reset flags) | **fixed** (flags never reached the list) |
+| `ListClose` | pass ended | commands | D3D12 | complete |
+| `Draw`, `DrawIndexed`, `DispatchMesh` | draws, mesh draw (x, 1, 1) | commands | D (mesh programs one-dimensional) | complete |
+| `Dispatch` | dispatch, threads in x pushed | commands | D3D12 | complete |
+| `DispatchX` | groups, or threads (flag 0x20) as whole groups | commands | H, D (dispatch flags) | **fixed** (was dropped) |
+| `DispatchMeshX` | plain form: mesh draw; amplification / payload forms refused aloud | commands | H, D (argument meaning); R (never called) | **fixed** (plain form) |
+| `ExecuteIndirect` | draw-only and plain dispatch signatures native; others GPU rewrite at the epoch start | commands | D (min(count, max), records as written) | **fixed** (pass no longer broken, no op moved) |
+| `CopyBufferRegion`, `CopyTextureRegion`, `CopyResource`, `Resolve`, `CopyMemory` | serialised (full barrier before and after) outside the no-sync copy mode | commands (derived side: memory) | D (driver hints: clears and copies serialised), G (title uses no-sync clears) | **fixed** |
+| `CopyTextureRegionX`, `CopyResourceX` | the plain record beside them runs | commands | capture (both recorded) | complete |
+| `Barrier` | global barrier from the console's states; split: at BEGIN_ONLY | commands | H (states), D (split barriers immediate at the near side; aliasing) | **fixed** |
+| `BarrierGroupsFull` | global barrier from the sync/access bits; SPLIT at its first call | commands | H (sync enum), D | **fixed** |
+| `BarrierGroups` (count only) | not captured live; pending in old recordings | commands | capture | complete |
+| `Sync` (SyncTop/BottomOfPipeX) | waits for the work its flushes name; IDLE: everything; caches alone: nothing | commands | H (sync flags), D (order of operations) | **fixed** |
+| `DriverHint` (DriverHintX) | no-sync clear/copy modes; barrier at each hint | commands | H, D, G | **fixed** (not captured before) |
+| `Write32`, `Write64` | label: waits for earlier work; write-back to the host with flush 0x800; timestamps rewritten after the list ran | commands | D (bottom of pipe), H (flags), G (title passes 0x800) | **fixed** |
+| `WaitValue`, `WaitValue64` | `sched` cuts at an unmet wait; mask applied; full barrier at the wait | commands | H, D (`(value & mask) cmp ref`) | **fixed** (mask dropped) |
+| `QueryMark`, `ResolveQueries` | results as vkback writes them, counted | commands | parity | complete |
+| `Topology`, `Viewports`, `Scissors`, `BlendFactor`, `StencilRef`, `DepthBounds` | dynamic state on change | commands | D3D12 | complete |
+| `IndexBuffer`, `VertexBuffers` | bound on change through the title window | commands | D3D12 | complete |
+| `Targets` | attachments; a range expanded 128 bytes apart | commands | D (single handle range), device increment | **fixed** |
+| `ClearRtv`, `ClearDsv` | serialised outside the no-sync clear mode | commands | D (driver hints), G | **fixed** |
+| `SetPipeline` | bound at the next draw/dispatch, on change | commands / pipelines | D3D12 | complete |
+| `Heaps`, tables, constants, root views | push program, written on change | commands (push) / descriptors | D3D12 | complete |
+| `HwRtBuild`, `HwRtCopy` | planned in list order, recorded at their place | streaming-rt | see streaming-rt.md | see streaming-rt.md |
+| `AllocateUpload` | nothing | commands | H (allocator call) | complete |
 
 ## Queue and device calls (front thread, stream order)
 
-| Call | Received | Executes | Owner | vkback | Status |
-|---|---|---|---|---|---|
-| `Execute` | `stream` -> `sched` -> `submit_parts` | lists built in parallel, one submission per run of parts, timeline value; an Execute's first list starts with a full barrier | commands | barrier at every list start | **fixed** (no barrier between Executes) |
-| `Signal` | `sched::signal` | title fence answered when the timeline reaches the submission | commands | same | complete |
-| `Wait` | `sched::wait` | the queue is held until the fence is met; the next part starts with a barrier | commands | CPU hold released at a present | complete (new design, `sched` tests) |
-| `FenceSignal` | `sched::fence_signal` | CPU signal; held queues looked at again | commands | same | complete |
-| `Present` | `sched::present` -> `present.rs` | blit of the present plane to the swapchain after the frame's work, paced on completed frames | commands | same | complete (planes and rects: review counts 0 in xr76) |
-| `CopyPageMappings`, `CopyPageMappingsRanges` | `renderer::call` -> `on_remap` | page remap released in queue order (map-order protocol) | memory | same protocol | see memory.md |
-| `CreateCbv/Srv/Uav/Rtv/Dsv`, `CreateSampler(X)`, `CreatePlacedSrv/Uav`, `CopyDescriptors(Simple)` | ignored by `renderer::call` | the view-table events below carry them | descriptors | slot mirror | see descriptors.md |
-| `ViewEntry`, `ViewForget`, `ViewShape`, `ViewPlaced` | `renderer::call` (`table.apply`) | descriptor written once per entry generation; placed table | descriptors | slot mirror | see descriptors.md |
-| `PipelineBuilder` | ignored | the creation carries it | pipelines | builder dispatches | see pipelines.md |
-| `UnregisterPagePool` | pending (counted) | — | memory | — | see memory.md |
+| Call | Executes | Owner | Console reference | Status |
+|---|---|---|---|---|
+| `Execute` | lists in parallel, one submission per run of parts; no barrier at its boundary | commands | D (no boundary flush on the console) | complete |
+| `Signal` | fence answered when the timeline reaches it | commands | D | complete |
+| `Wait` | queue held until the fence is met; its next run ordered behind everything submitted | commands | D (queue executes nothing until met) | **fixed** |
+| `FenceSignal` | CPU signal; held queues looked at again | commands | D | complete |
+| `Present` | blit after the frame's work | commands | D3D12 | complete |
+| `CopyPageMappings`, `CopyPageMappingsRanges` | remap released in queue order | memory | see memory.md | see memory.md |
+| `CreateCbv/Srv/Uav/Rtv/Dsv`, `CreateSampler(X)`, `CreatePlacedSrv/Uav`, `CopyDescriptors(Simple)`, `ViewEntry`, `ViewForget`, `ViewShape`, `ViewPlaced` | view-table events | descriptors | see descriptors.md | see descriptors.md |
+| `PipelineBuilder` | the creation carries it | pipelines | see pipelines.md | see pipelines.md |
+| `UnregisterPagePool` | pending | memory | see memory.md | see memory.md |
 
 ## Creations (`renderer::create`)
 
@@ -88,6 +88,7 @@ Receivers: `front` = `render/src/front.rs` `ListBuilder::call_inner` (on a worke
 The title's command list table maps every method the title calls; an unmapped one answers
 `E_NOTIMPL` and logs "method not implemented". No such line in xr75-xr77 (gameplay). Unmapped
 methods include ClearUnorderedAccessView*, SetPredication, FlushPipelineX, FillMemoryWith*X,
-Write*TopOfPipeX, Write*BottomOfPipe2X, ResourceBarrierX, OMSetFrontAndBackStencilRef: none is
-called by the title (no log line), and vkback had none of them either. `OMSetSampleMaskX` is taken
+Write*TopOfPipeX, Write*BottomOfPipe2X, ResourceBarrierX, OMSetFrontAndBackStencilRef,
+RSSetDepthBiasX: none is called by the title (no log line; for RSSetDepthBiasX also Ghidra: no
+call through its table slot loads its float arguments). `OMSetSampleMaskX` is taken
 and ignored, as for vkback (the lead's scope: parity with vkback).
