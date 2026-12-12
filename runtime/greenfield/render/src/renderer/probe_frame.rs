@@ -60,7 +60,8 @@ impl Renderer {
             // SAFETY: a wait on the renderer's live timeline (a debug frame: the stall is the probe's).
             let waited = value == 0 || unsafe { self.g.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sem).values(&vals), 10_000_000_000) }.is_ok();
             let used = cfg.next.load(std::sync::atomic::Ordering::Relaxed).min(cfg.size) as usize;
-            let mut text = format!("probe frame: present {present}, points {:?}, {} squares, {} of {} bytes{}\n", cfg.points, sites.len(), used, cfg.size, if waited { "" } else { " (GPU wait timed out: values may be partial)" });
+            let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let mut text = format!("probe frame: present {present}, unix {unix}, points {:?}, {} squares, {} of {} bytes{}\n", cfg.points, sites.len(), used, cfg.size, if waited { "" } else { " (GPU wait timed out: values may be partial)" });
             if !buf.ptr.is_null() {
                 // SAFETY: the mapped readback buffer; the GPU finished the frame (waited above).
                 let data = unsafe { std::slice::from_raw_parts(buf.ptr, used) };
