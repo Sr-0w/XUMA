@@ -20,8 +20,9 @@
 //!   [`IDLE_WRITTEN`] Presents, it ends instead of being filled again (refilling would show the new
 //!   texture's bytes through the old description, and keeps dead copies: 16 GB of them in xr51);
 //!   otherwise it is filled again (more levels streamed into it);
-//! * **pressure**: when the inline arena is three quarters full, or umem's VRAM room falls below
-//!   [`ROOM_LOW`], the textures idle the longest end.
+//! * **pressure**: when the inline arena is three quarters full, the textures idle the longest
+//!   end; for room on the card the reclaimer (room.rs, `Images::drain_plan`) ends the placed
+//!   textures of the blocks it empties (`placed_evict`).
 //!
 //! A record named again after its texture ended is made again. An ended texture's records leave
 //! the table at once; their slots and the image go once the GPU completed the work submitted so far.
@@ -41,6 +42,13 @@ pub(super) const PLACED_ID: u64 = 1 << 63;
 /// starts at (renderer/held.rs).
 type TextureKey = (u64, [u32; 14], u32);
 
+impl Placed {
+    /// Whether `id` is a placed texture (the reclaimer may end it: `placed_evict`).
+    pub(super) fn has(&self, id: u64) -> bool {
+        self.by_id.contains_key(&id)
+    }
+}
+
 /// Placed textures and their views.
 #[derive(Default)]
 pub(super) struct Placed {
@@ -53,8 +61,6 @@ pub(super) struct Placed {
     /// inline arena. Records naming the same view share its slot.
     views: std::collections::HashMap<(u64, [u32; 10], bool), [u32; 3]>,
     next_view: u64,
-    /// Image limit waits and overruns already seen by the pressure check.
-    limit_hits_seen: u64,
     /// Start address -> the placed textures starting there (overlap queries).
     starts: std::collections::BTreeMap<u64, Vec<u64>>,
     /// Record (w0, w1) -> its texture id.
@@ -140,6 +146,7 @@ impl Renderer {
         if let Some(t) = self.placed.by_id.get_mut(&id) {
             t.4 = self.presents;
         }
+        self.images.touch(id);
         true
     }
 
@@ -235,6 +242,7 @@ impl Renderer {
             t.3.push((w0, w1));
             t.4 = self.presents;
         }
+        self.images.touch(id);
         self.placed.record_texture.insert((w0, w1), id);
     }
 
@@ -257,6 +265,7 @@ impl Renderer {
         if let Some(t) = self.placed.by_id.get_mut(&id) {
             t.4 = self.presents;
         }
+        self.images.touch(id);
     }
 
     /// Ends the placed textures made from title memory (not GPU-written) that start at `address`
@@ -459,13 +468,8 @@ impl Renderer {
 const MAX_BASE: u32 = 15;
 /// Presents without a record named after which a written placed texture ends.
 const IDLE_WRITTEN: u64 = 60;
-/// umem's VRAM room under which idle placed textures end, and the room they end up to.
-const ROOM_LOW: i64 = 1 << 30;
-const ROOM_TARGET: i64 = 2 << 30;
 /// The longest placed texture (an overlap query looks this far below an address).
 const LONGEST: u64 = 1 << 30;
-/// Presents between two pressure scans when no image met the limit.
-const PRESSURE_EVERY: u64 = 30;
 
 impl Renderer {
     /// The title wrote bytes placed texture `id` was made from: true when it ended (contested or
@@ -494,57 +498,23 @@ const HIGH_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 4;
 const LOW_WATER: usize = (vkshader::emit::INLINE_VIEWS as usize) * 3 / 5;
 
 impl Renderer {
-    /// The reclaimer (renderer/room.rs): placed textures no record named for [`IDLE_WRITTEN`]
-    /// Presents end, the idle longest first, until about `bytes` are let go. Returns the bytes let go
-    /// (their memory comes back once the GPU passed the work submitted so far).
-    pub(super) fn placed_evict_idle(&mut self, bytes: u64) -> u64 {
-        let now = self.presents;
-        let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
-        idle.sort_unstable();
-        let mut freed = 0;
-        for (_, id, n) in idle {
-            if freed >= bytes {
-                break;
-            }
-            self.end_placed(id);
-            self.placed.stats.evicted_for_room += 1;
-            freed += n;
+    /// The reclaimer (renderer/room.rs, `Images::drain_plan`): placed texture `id` ends for room
+    /// (made again when a record names it). False when it is not a placed texture.
+    pub(super) fn placed_evict(&mut self, id: u64) -> bool {
+        if !self.placed.by_id.contains_key(&id) {
+            return false;
         }
-        freed
+        self.end_placed(id);
+        self.placed.stats.evicted_for_room += 1;
+        true
     }
+
 }
 
 impl Renderer {
     /// At each Present: under pressure (the inline arena three quarters full), the placed textures
     /// idle the longest end, down to [`LOW_WATER`].
     pub(super) fn placed_pressure(&mut self) {
-        // VRAM room (umem's budget): the textures idle the longest end, by their bytes, until the
-        // room they free reaches the target (memory comes back once the GPU passed them).
-        // At most once every [`PRESSURE_EVERY`] Presents (the scan is over every placed texture),
-        // or at once when an image just met the card's limit (Images::make_room).
-        let limit_hits = self.images.stats.put_off + self.images.stats.reused_early.0 + self.images.stats.device_refused;
-        let at_limit = limit_hits > self.placed.limit_hits_seen;
-        self.placed.limit_hits_seen = limit_hits;
-        if !at_limit && self.presents % PRESSURE_EVERY != 0 {
-            return;
-        }
-        // (The books count whole blocks: what is free inside them is room for textures too.)
-        let room = umem::budget::for_device(self.g.dev.handle()).map_or(i64::MAX, |a| a.room(umem::Kind::Vram)).saturating_add(self.images.free_in_blocks() as i64);
-        if room < ROOM_LOW || at_limit {
-            let now = self.presents;
-            let mut idle: Vec<(u64, u64, u64)> = self.placed.by_id.iter().filter(|(_, t)| now.saturating_sub(t.4) >= IDLE_WRITTEN).map(|(&id, t)| (t.4, id, t.1 - t.0)).collect();
-            idle.sort_unstable();
-            let mut freed: i64 = 0;
-            for (_, id, bytes) in idle {
-                // (After a refusal the free ranges were too small or too scattered: more must go.)
-                if room + freed >= ROOM_TARGET && (!at_limit || freed >= ROOM_LOW / 2) {
-                    break;
-                }
-                self.end_placed(id);
-                self.placed.stats.evicted_for_room += 1;
-                freed += bytes as i64;
-            }
-        }
         if self.views.inline_views() < HIGH_WATER {
             return;
         }

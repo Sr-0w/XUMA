@@ -84,6 +84,10 @@ pub struct Image {
     attachments: Vec<vk::ImageView>,
     /// The descriptor slots its views were written to.
     shown_at: crate::heap::ShownAt,
+    /// The last timeline value of a submission that named it (made, a view written, a record
+    /// naming it recorded or found live by the census: `Images::touch`). The reclaimer's age
+    /// (C4): by submissions, never by frames.
+    named_at: u64,
     /// A depth texture viewed for unordered access: the colour twins of its planes (twin.rs).
     twin: Option<Box<TwinOwned>>,
 }
@@ -136,8 +140,23 @@ pub struct ImageStats {
     /// first use of what is made there is ordered after the submitted work), and images put off
     /// to a later submission for want of room (made when room came back).
     pub reused_early: (u64, u64),
+    /// Textures put off (each once, however often tried again: before, every retry counted, so
+    /// xr94's 13,707 were attempts), the attempts, those put off now, and those made later.
+    /// `put_off_stuck`: still put off once the GPU passed the submission after theirs (rule 32,
+    /// `retry_put_off`).
     pub put_off: u64,
+    pub put_off_tries: u64,
+    pub put_off_now: u64,
     pub put_off_made: u64,
+    pub put_off_stuck: u64,
+    /// The reclaimer's drains (`drain_plan`): blocks planned empty, of them those already
+    /// draining (only ended images in them), the images let go for it and their bytes, and the
+    /// blocks it could not use: held by an image the GPU writes, or by one named since the floor.
+    pub drained_blocks: u64,
+    pub drained_already: u64,
+    pub drained_images: (u64, u64),
+    pub drain_pinned: u64,
+    pub drain_named: u64,
     /// Allocations the device refused though the budget held them (then put off too).
     pub device_refused: u64,
     /// What the images alive hold, by class (count, bytes): textures in the shared blocks;
@@ -244,7 +263,16 @@ const BLOCK: u64 = 256 << 20;
 /// Shared blocks of device memory for images (one `vkAllocateMemory` per block, not per image:
 /// the title places thousands of textures, and each allocation is a kernel call, which held the
 /// renderer's thread for seconds: xr46). First fit in each block's free list (`rt::FreeList`,
-/// fuzz-tested).
+/// fuzz-tested), the fullest block first.
+///
+/// The budget counts whole blocks: a range given back is room for another image, never for
+/// anything else, and a block goes back to the device only once empty. Two rules keep blocks
+/// from being held by a few ranges (xr93/xr94: 33-34 blocks, 8.4-8.7 GB, with 3.1-3.4 GB of
+/// images in them, the rest of the card's budget refused to targets, RT and staging):
+/// * the fullest block that fits takes each range, so the emptier blocks drain as images end;
+/// * the images the reclaimer can make again from title memory (`refillable`) and the others
+///   (written by the GPU, their content only in the image) never share a block: a block of
+///   refillable images can always be emptied (`Images::drain_plan`).
 #[derive(Default)]
 struct Blocks {
     blocks: Vec<Option<(vk::DeviceMemory, u32, crate::rt::FreeList)>>,
@@ -252,29 +280,38 @@ struct Blocks {
     /// tails) counted here, where it is taken and given back.
     used_in: Vec<u64>,
     used: u64,
+    /// Whether each block holds refillable images (the other class: GPU-written ones).
+    refill_in: Vec<bool>,
 }
 
 impl Blocks {
     /// `size` bytes aligned to `align` in a block of memory type `ty` that has room: the block,
     /// its memory, the aligned offset, and the range to give back.
-    fn alloc_in(&mut self, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
+    /// The fullest block of the class first: the emptier ones drain (struct note).
+    fn alloc_in(&mut self, ty: u32, refill: bool, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
         let (align, take) = (align.max(1), size);
-        for (b, slot) in self.blocks.iter_mut().enumerate() {
-            if let Some((mem, t, list)) = slot {
-                if *t == ty {
-                    if let Some(at) = list.alloc_aligned(take, align) {
-                        self.used_in[b] += take;
-                        self.used += take;
-                        return Some((b, *mem, at, (at, take)));
-                    }
-                }
+        let mut order: Vec<usize> = (0..self.blocks.len()).filter(|&b| self.blocks[b].as_ref().is_some_and(|k| k.1 == ty) && self.refill_in[b] == refill && BLOCK - self.used_in[b] >= take).collect();
+        order.sort_unstable_by(|&a, &b| self.used_in[b].cmp(&self.used_in[a]).then(a.cmp(&b)));
+        for b in order {
+            let Some((mem, _, list)) = self.blocks[b].as_mut() else { continue };
+            if let Some(at) = list.alloc_aligned(take, align) {
+                self.used_in[b] += take;
+                self.used += take;
+                return Some((b, *mem, at, (at, take)));
             }
         }
         None
     }
 
+    /// Whether block `b` is the last of its memory type and class (kept when empty).
+    fn last_of_kind(&self, b: usize) -> bool {
+        let Some((_, ty, _)) = &self.blocks[b] else { return false };
+        let n = (0..self.blocks.len()).filter(|&o| self.blocks[o].as_ref().is_some_and(|k| k.1 == *ty) && self.refill_in[o] == self.refill_in[b]).count();
+        n <= 1
+    }
+
     /// The same in a new block (`Err`: the device's refusal).
-    fn alloc_new(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Result<(usize, vk::DeviceMemory, u64, (u64, u64)), vk::Result> {
+    fn alloc_new(&mut self, g: &Gpu, ty: u32, refill: bool, size: u64, align: u64) -> Result<(usize, vk::DeviceMemory, u64, (u64, u64)), vk::Result> {
         let (align, take) = (align.max(1), size);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(ty);
         let mem = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy)?;
@@ -288,10 +325,12 @@ impl Blocks {
             None => {
                 self.blocks.push(None);
                 self.used_in.push(0);
+                self.refill_in.push(false);
                 self.blocks.len() - 1
             }
         };
         self.blocks[b] = Some((mem, ty, list));
+        self.refill_in[b] = refill;
         self.used_in[b] = take;
         self.used += take;
         Ok((b, mem, at, (at, take)))
@@ -311,13 +350,13 @@ impl Blocks {
         true
     }
 
-    /// The blocks left empty go back to the device, but the last of each memory type (once no
-    /// image is bound there any more: the caller's to know).
+    /// The blocks left empty go back to the device, but the last of each memory type and class
+    /// (once no image is bound there any more: the caller's to know).
     fn sweep(&mut self, g: &Gpu) {
         for b in 0..self.blocks.len() {
-            let Some((mem, ty, list)) = &self.blocks[b] else { continue };
-            let (mem, ty) = (*mem, *ty);
-            if list.is_empty() && self.blocks.iter().filter(|s| s.as_ref().is_some_and(|x| x.1 == ty)).count() > 1 {
+            let Some((mem, _, list)) = &self.blocks[b] else { continue };
+            let mem = *mem;
+            if list.is_empty() && !self.last_of_kind(b) {
                 self.blocks[b] = None;
                 umem::budget::free_memory(&g.dev, mem);
             }
@@ -325,17 +364,17 @@ impl Blocks {
     }
 
     /// Gives a range back; a block left empty goes back to the device unless it is the last of
-    /// its memory type.
+    /// its memory type and class.
     fn free(&mut self, g: &Gpu, b: usize, at: u64, take: u64) {
-        let Some(Some((mem, ty, list))) = self.blocks.get_mut(b) else { return };
+        let Some(Some((mem, _, list))) = self.blocks.get_mut(b) else { return };
         if !list.free(at, take) {
             umem::loud::invariant("xuma-render: an image's memory range given back twice or out of its block", || format!("block {b}, at {at:#x}, {take:#x} bytes"));
             return;
         }
         self.used_in[b] -= take;
         self.used -= take;
-        let (mem, ty) = (*mem, *ty);
-        if list.is_empty() && self.blocks.iter().filter(|s| s.as_ref().is_some_and(|x| x.1 == ty)).count() > 1 {
+        let (mem, empty) = (*mem, list.is_empty());
+        if empty && !self.last_of_kind(b) {
             self.blocks[b] = None;
             umem::budget::free_memory(&g.dev, mem);
         }
@@ -401,9 +440,12 @@ pub struct Images {
     timeline: vk::Semaphore,
     /// Textures put off for want of room (in `waiting` too), tried again at each submission
     /// once memory came back since (`retry_put_off`); `room_epoch` counts the times it did.
-    put_off: std::collections::BTreeSet<u64>,
+    put_off: std::collections::BTreeMap<u64, PutOff>,
     room_epoch: u64,
     put_off_epoch: u64,
+    /// Bytes of room the textures put off since the owner last asked need (`take_room_wanted`):
+    /// the reclaimer lets that much go at once, so the room is back within a submission or two.
+    room_wanted: u64,
     /// Block ranges were taken from images work in flight may still read: the first use of the
     /// images made since is ordered after all submitted work (`take_reused`).
     reused: bool,
@@ -424,6 +466,14 @@ pub struct Images {
     pub stats: ImageStats,
 }
 
+/// A texture put off for want of room: the timeline value being built when it was, and whether
+/// it was said aloud as still waiting past the submission that let its room go.
+#[derive(Clone, Copy)]
+struct PutOff {
+    at: u64,
+    told: bool,
+}
+
 /// Whether the device has the alpha-only format (VK_KHR_maintenance5): asked once per process,
 /// when a device is first at hand (the renderer's start, the warm-up), so that images, their
 /// views and the pipelines' target formats agree.
@@ -439,7 +489,17 @@ pub fn alpha8_decided() -> bool {
     ALPHA8.get().copied().unwrap_or(false)
 }
 
-/// An image joins (`add`) or leaves the counts by class.
+/// Whether a texture of `info` is made again, the same, from title memory when it is next named:
+/// filled from title memory and never written by the GPU (no render target, depth or unordered
+/// access). Only such an image may be let go while the title keeps it (the reclaimer).
+fn refillable_info(info: &TextureInfo) -> bool {
+    info.desc.flags & 7 == 0 && matches!(info.source, frame::texture::Source::TitleMemory { .. })
+}
+
+fn refillable(i: &Image) -> bool {
+    !i.target && !i.depth && refillable_info(&i.info)
+}
+
 /// Whether image `i` is a texture copy the reclaimer may let go when no slot shows it: a texture
 /// the title made as an object, that the GPU does not write, held whole, of title memory.
 fn idle_kind(i: &Image) -> bool {
@@ -594,11 +654,6 @@ fn has_stencil(f: vk::Format) -> bool {
 }
 
 impl Images {
-    /// Bytes of the shared blocks no image holds.
-    pub fn free_in_blocks(&self) -> u64 {
-        (self.stats.blocks * BLOCK).saturating_sub(self.stats.block_bytes_used)
-    }
-
     /// The renderer's timeline (the values `gone` is called with are its).
     pub fn set_timeline(&mut self, timeline: vk::Semaphore) {
         self.timeline = timeline;
@@ -652,6 +707,7 @@ impl Images {
             Ok(()) if !self.by_id.contains_key(&id) => false,
             Ok(()) => {
                 self.put_off.remove(&id);
+                self.stats.put_off_now = self.put_off.len() as u64;
                 self.named.push(id);
                 true
             }
@@ -817,14 +873,35 @@ impl Images {
         std::mem::take(&mut self.reused)
     }
 
-    /// Texture `id` cannot be made for want of room now: kept declared, made at a later
-    /// submission once memory came back (`retry_put_off`), or when named before.
-    fn put_off(&mut self, id: u64, info: TextureInfo, base: u32) {
-        self.stats.put_off += 1;
+    /// Texture `id` cannot be made for want of room now (`bytes` of it): kept declared, made at
+    /// a later submission once memory came back (`retry_put_off`), or when named before. The
+    /// room it needs is asked of the reclaimer at the next submission (`take_room_wanted`).
+    fn put_off(&mut self, id: u64, info: TextureInfo, base: u32, bytes: u64) {
+        self.stats.put_off_tries += 1;
+        if !self.put_off.contains_key(&id) {
+            self.stats.put_off += 1;
+            self.put_off.insert(id, PutOff { at: self.submitted + 1, told: false });
+        }
+        self.stats.put_off_now = self.put_off.len() as u64;
+        self.room_wanted += bytes;
         self.waiting.insert(id, (info, base));
         self.stats.declared_waiting = self.waiting.len() as u64;
-        self.put_off.insert(id);
         self.put_off_epoch = self.room_epoch;
+    }
+
+    /// The room the textures put off since the last call need (bytes): the reclaimer's to make.
+    pub fn take_room_wanted(&mut self) -> u64 {
+        std::mem::take(&mut self.room_wanted)
+    }
+
+    /// Texture `id` was named by the submission being built (a view written, a record naming it
+    /// recorded or found live by the census): it is not let go before the reclaimer's floor
+    /// passes this value (`drain_plan`).
+    #[inline]
+    pub fn touch(&mut self, id: u64) {
+        if let Some(i) = self.by_id.get_mut(&id) {
+            i.named_at = self.submitted + 1;
+        }
     }
 
     /// The textures put off for want of room, made now where memory came back since they were
@@ -839,14 +916,40 @@ impl Images {
             let done = unsafe { g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
             self.completed(g, done.min(self.submitted));
         }
-        if self.room_epoch == self.put_off_epoch {
-            return;
-        }
-        for id in std::mem::take(&mut self.put_off) {
-            if self.make_declared(g, id) {
-                self.stats.put_off_made += 1;
+        if self.room_epoch != self.put_off_epoch {
+            let ids: Vec<u64> = self.put_off.keys().copied().collect();
+            for id in ids {
+                if self.make_declared(g, id) {
+                    self.stats.put_off_made += 1;
+                }
             }
         }
+        self.stats.put_off_now = self.put_off.len() as u64;
+        // Still put off once the GPU passed the submission after the one it was put off in: the
+        // room let go for it (at the next submission) came back and was not enough. The texture
+        // reads null meanwhile (black or flat surfaces): a visible defect, said aloud once each.
+        let done = if self.timeline != vk::Semaphore::null() {
+            // SAFETY: a query of the renderer's live timeline.
+            unsafe { g.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0)
+        } else {
+            self.submitted
+        };
+        self.tell_stuck(done);
+    }
+
+    /// The textures still put off once the GPU (at `done`) passed the submission they were put
+    /// off in: said aloud once each (rule 32), counted (`put_off_stuck`).
+    fn tell_stuck(&mut self, done: u64) {
+        let mut stuck = 0;
+        for (id, p) in self.put_off.iter_mut() {
+            if !p.told && done > p.at {
+                p.told = true;
+                stuck += 1;
+                let (id, at) = (*id, p.at);
+                umem::loud::invariant("xuma-render: a texture stays put off past the submission that let its room go (it reads null)", || format!("texture {id:#x}, put off at {at}, the GPU at {done}"));
+            }
+        }
+        self.stats.put_off_stuck += stuck;
     }
 
     #[inline]
@@ -977,20 +1080,23 @@ impl Images {
             // Textures share blocks; render targets, depth and large images get their own
             // allocation (the driver's preference for attachments).
             let attachment = usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
+            // Its blocks' class: an image made again from title memory, or one whose content
+            // only the image holds (`Blocks`).
+            let refill = !attachment && refillable_info(&info);
             // Never past the budget's limit and never a wait: a block with room; at the limit, the
             // memory of ended images the GPU passed, then block ranges of ended images only
             // submitted work may read (their first use ordered after it); a new block within the
             // limit; else the texture is put off to a later submission.
             let (mem, memory, offset) = if !attachment && req.size <= SHARED_MAX {
-                let mut got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                let mut got = self.blocks.alloc_in(ty_index, refill, req.size, req.alignment);
                 if got.is_none() && !self.make_room(g, BLOCK, ty_index) {
-                    got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                    got = self.blocks.alloc_in(ty_index, refill, req.size, req.alignment);
                     if got.is_none() && self.reuse_retiring(ty_index) {
-                        got = self.blocks.alloc_in(ty_index, req.size, req.alignment);
+                        got = self.blocks.alloc_in(ty_index, refill, req.size, req.alignment);
                     }
                 }
                 if got.is_none() && self.device_full == 0 && Self::fits(g, BLOCK, ty_index) {
-                    match self.blocks.alloc_new(g, ty_index, req.size, req.alignment) {
+                    match self.blocks.alloc_new(g, ty_index, refill, req.size, req.alignment) {
                         Ok(x) => got = Some(x),
                         // The device refused what the budget held (its own count is the truth):
                         // no new block is asked of it until memory went back.
@@ -1007,7 +1113,7 @@ impl Images {
                     }
                     None => {
                         g.dev.destroy_image(image, None);
-                        self.put_off(id, info, base);
+                        self.put_off(id, info, base, BLOCK);
                         return Ok(());
                     }
                 }
@@ -1016,7 +1122,7 @@ impl Images {
                     Some(x) => x,
                     None => {
                         g.dev.destroy_image(image, None);
-                        self.put_off(id, info, base);
+                        self.put_off(id, info, base, req.size);
                         return Ok(());
                     }
                 }
@@ -1040,7 +1146,7 @@ impl Images {
                     Some(m) => (Mem::Own(m), m, 0),
                     None => {
                         g.dev.destroy_image(image, None);
-                        self.put_off(id, info, base);
+                        self.put_off(id, info, base, req.size);
                         return Ok(());
                     }
                 }
@@ -1074,6 +1180,7 @@ impl Images {
                 views: Vec::new(),
                 attachments: Vec::new(),
                 shown_at: Default::default(),
+                named_at: self.submitted + 1,
                 twin: None,
                 resident: None,
                 listed,
@@ -1176,6 +1283,7 @@ impl Images {
                 views: Vec::new(),
                 attachments: Vec::new(),
                 shown_at: Default::default(),
+                named_at: self.submitted + 1,
                 twin: None,
                 resident: Some(Box::new(resident)),
                 listed: listed.clone(),
@@ -1281,15 +1389,15 @@ impl Images {
     /// Memory for sparse binds from the shared blocks (made room for first at the limit).
     /// (As an image's: never past the limit, never a wait; `None` when there is no room now.)
     fn sparse_alloc(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
-        if let Some(x) = self.blocks.alloc_in(ty, size, align) {
+        if let Some(x) = self.blocks.alloc_in(ty, true, size, align) {
             return Some(x);
         }
         if !self.make_room(g, BLOCK, ty) {
-            if let Some(x) = self.blocks.alloc_in(ty, size, align) {
+            if let Some(x) = self.blocks.alloc_in(ty, true, size, align) {
                 return Some(x);
             }
             if self.reuse_retiring(ty) {
-                if let Some(x) = self.blocks.alloc_in(ty, size, align) {
+                if let Some(x) = self.blocks.alloc_in(ty, true, size, align) {
                     return Some(x);
                 }
             }
@@ -1298,7 +1406,7 @@ impl Images {
         if self.device_full > 0 {
             return None;
         }
-        self.blocks.alloc_new(g, ty, size, align).inspect_err(|_| {
+        self.blocks.alloc_new(g, ty, true, size, align).inspect_err(|_| {
             self.stats.device_refused += 1;
             self.device_full = DEVICE_FULL_ROUNDS;
         }).ok()
@@ -1547,8 +1655,10 @@ impl Images {
     /// every such write): the image looks at that slot when it ends.
     #[inline]
     pub fn shown(&mut self, id: u64, slot: u32) {
+        let now = self.submitted + 1;
         let (Some(img), Some(heap)) = (self.by_id.get_mut(&id), self.heap.as_ref()) else { return };
         self.idle.remove(id);
+        img.named_at = now;
         let views = &img.views;
         img.shown_at.add(slot, |s| heap.shows(s).is_some_and(|v| views.iter().any(|x| x.1 == v)));
     }
@@ -1565,6 +1675,7 @@ impl Images {
     /// The title let image `id` go; work up to timeline value `last_use` may still read it.
     pub fn gone(&mut self, id: u64, last_use: u64) {
         self.put_off.remove(&id);
+        self.stats.put_off_now = self.put_off.len() as u64;
         if self.waiting.remove(&id).is_some() {
             self.stats.declared_waiting = self.waiting.len() as u64;
         }
@@ -1623,6 +1734,95 @@ impl Images {
             }
         }
         self.idle.largest_first()
+    }
+
+    /// The reclaimer's plan (renderer/room.rs) for about `need` bytes of room under the budget:
+    /// the images to let go so that whole blocks empty (the budget counts blocks; a range let go
+    /// in a block that stays is room for nothing else: xr93/xr94 let 27,668 and 29,180 textures
+    /// go for room, and the room never came back). Returns the ids to let go, the bytes of the
+    /// blocks planned empty (those draining already included), and the ids' own bytes.
+    ///
+    /// An image may go when it is made again, the same, when next named (`refillable`), is not
+    /// waiting for its first fill, and nothing names it now:
+    /// * a texture object's copy: no descriptor shows it (`unshown_copies`, kept as slots change);
+    /// * any other (placed textures): not named since timeline value `floor` (the submission
+    ///   being built when the latest census of every live view heap began: a texture the census
+    ///   did not find and no record named since);
+    ///
+    /// and the owner can end it now (`can_end(id, is a texture object)`: not filled again by the
+    /// submission being built, a placed texture the placed table holds).
+    ///
+    /// A block is drained only when every image in it may go; the cheapest first (fewest bytes to
+    /// make again), then the longest unnamed. What is let go retires behind the submission being
+    /// built (C4): the room comes back once the GPU passed it, never by a wait.
+    pub fn drain_plan(&mut self, need: u64, floor: u64, can_end: impl Fn(u64, bool) -> bool) -> (Vec<u64>, u64, u64) {
+        if need == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let _ = self.unshown_copies();
+        let n = self.blocks.blocks.len();
+        let (mut live, mut newest, mut pinned, mut named) = (vec![0u64; n], vec![0u64; n], vec![false; n], vec![false; n]);
+        let mut ids: Vec<Vec<u64>> = vec![Vec::new(); n];
+        for (&id, i) in &self.by_id {
+            let ranges = std::iter::once(&i.mem).chain(i.resident.iter().flat_map(|r| r.levels.iter().map(|l| &l.1)));
+            let kind_ok = refillable(i) && !i.fresh;
+            let free = kind_ok
+                && match i.info.key {
+                    frame::texture::TexKey::Object(_) => i.base == 0 && self.idle.size_of.contains_key(&id) && can_end(id, true),
+                    _ => i.named_at <= floor && can_end(id, false),
+                };
+            for m in ranges {
+                let Mem::Block(b, _, take) = *m else { continue };
+                live[b] += take;
+                if free {
+                    if ids[b].last() != Some(&id) {
+                        ids[b].push(id);
+                    }
+                    newest[b] = newest[b].max(i.named_at);
+                } else if kind_ok {
+                    named[b] = true;
+                } else {
+                    pinned[b] = true;
+                }
+            }
+        }
+        let mut order: Vec<usize> = Vec::new();
+        let mut planned = 0u64;
+        for b in 0..n {
+            if self.blocks.blocks[b].is_none() || !self.blocks.refill_in[b] || self.blocks.last_of_kind(b) {
+                continue;
+            }
+            if live[b] == 0 {
+                // Only ended images' ranges: empty once the GPU passed them.
+                planned += BLOCK;
+                self.stats.drained_already += 1;
+            } else if pinned[b] {
+                self.stats.drain_pinned += 1;
+            } else if named[b] {
+                self.stats.drain_named += 1;
+            } else {
+                order.push(b);
+            }
+        }
+        order.sort_unstable_by_key(|&b| (live[b], newest[b], b));
+        let mut out = Vec::new();
+        let mut bytes = 0;
+        let mut seen = std::collections::HashSet::new();
+        for b in order {
+            if planned >= need {
+                break;
+            }
+            planned += BLOCK;
+            self.stats.drained_blocks += 1;
+            for &id in &ids[b] {
+                if seen.insert(id) {
+                    bytes += self.by_id.get(&id).map_or(0, |i| i.bytes);
+                    out.push(id);
+                }
+            }
+        }
+        self.stats.drained_images = (self.stats.drained_images.0 + out.len() as u64, self.stats.drained_images.1 + bytes);
+        (out, planned, bytes)
     }
 
     /// A slot stopped showing image view `raw` (the heap's writes return it): looked at by the
@@ -1999,15 +2199,101 @@ mod tests {
         let mut b = super::Blocks::default();
         b.blocks.push(Some((ash::vk::DeviceMemory::null(), 0, crate::rt::FreeList::new(super::BLOCK))));
         b.used_in.push(0);
-        let (_, _, _, x) = b.alloc_in(0, 100 << 20, 4096).expect("room");
-        let (_, _, _, y) = b.alloc_in(0, 8 << 20, 65536).expect("room");
-        assert!(b.alloc_in(1, 4096, 1).is_none(), "another memory type");
+        b.refill_in.push(true);
+        let (_, _, _, x) = b.alloc_in(0, true, 100 << 20, 4096).expect("room");
+        let (_, _, _, y) = b.alloc_in(0, true, 8 << 20, 65536).expect("room");
+        assert!(b.alloc_in(1, true, 4096, 1).is_none(), "another memory type");
+        assert!(b.alloc_in(0, false, 4096, 1).is_none(), "another class");
         assert_eq!(b.census(), (1, 108 << 20, [0, 1, 0, 0], super::BLOCK - (108 << 20)));
         assert!(b.give_back(0, x.0, x.1));
         assert!(!umem::loud::with_strict_hook(|_| {}, || b.give_back(0, x.0, x.1)), "twice: refused, not counted");
         assert_eq!(b.census().1, 8 << 20);
         assert!(b.give_back(0, y.0, y.1));
         assert_eq!(b.census(), (1, 0, [1, 0, 0, 0], super::BLOCK));
+    }
+
+    /// The fullest block that fits takes a range, so that the emptier blocks drain.
+    #[test]
+    fn the_fullest_block_takes_a_range() {
+        let mut b = super::Blocks::default();
+        for used in [10u64 << 20, 100 << 20] {
+            let mut list = crate::rt::FreeList::new(super::BLOCK);
+            list.alloc_aligned(used, 1).expect("room");
+            b.blocks.push(Some((ash::vk::DeviceMemory::null(), 0, list)));
+            b.used_in.push(used);
+            b.refill_in.push(true);
+        }
+        let (at, _, _, _) = b.alloc_in(0, true, 1 << 20, 4096).expect("room");
+        assert_eq!(at, 1, "the fuller block");
+        assert!(!b.last_of_kind(0) && !b.last_of_kind(1));
+        b.refill_in[1] = false;
+        assert!(b.last_of_kind(0) && b.last_of_kind(1), "one block of each class");
+    }
+
+    /// The reclaimer empties whole blocks (xr93/xr94: textures let go one at a time in blocks
+    /// that stayed gave the budget no room): a block is drained only when every image in it may
+    /// go, the cheapest first; one named since the census floor, or written by the GPU, holds its
+    /// block; what is draining already counts.
+    #[test]
+    fn the_reclaimer_empties_whole_blocks() {
+        use super::{Images, Mem, BLOCK};
+        let mut im = Images::default();
+        for _ in 0..4 {
+            im.blocks.blocks.push(Some((ash::vk::DeviceMemory::null(), 0, crate::rt::FreeList::new(BLOCK))));
+            im.blocks.used_in.push(0);
+            im.blocks.refill_in.push(true);
+        }
+        let placed = frame::texture::TexKey::Placed { address: 0x10000, desc: [0; 14] };
+        let put = |im: &mut Images, id: u64, b: usize, mb: u64, named_at: u64, flags: u32| {
+            let mut i = image_from(0);
+            i.info.key = placed.clone();
+            i.info.desc.flags = flags;
+            i.mem = Mem::Block(b, 0, mb << 20);
+            i.bytes = mb << 20;
+            i.named_at = named_at;
+            im.blocks.used_in[b] += mb << 20;
+            im.by_id.insert(id, i);
+        };
+        put(&mut im, 1, 0, 10, 5, 0);
+        put(&mut im, 2, 0, 20, 7, 0);
+        put(&mut im, 3, 1, 5, 50, 0); // named after the floor
+        put(&mut im, 4, 2, 100, 3, 0);
+        put(&mut im, 5, 3, 1, 3, 4); // written by the GPU (unordered access)
+        let all = |_: u64, _: bool| true;
+        let (mut ids, planned, bytes) = im.drain_plan(1, 10, all);
+        ids.sort_unstable();
+        assert_eq!((ids, planned, bytes), (vec![1, 2], BLOCK, 30 << 20), "the cheapest block, whole");
+        let (mut ids, planned, _) = im.drain_plan(BLOCK + 1, 10, all);
+        ids.sort_unstable();
+        assert_eq!((ids, planned), (vec![1, 2, 4], 2 * BLOCK), "then the next; never the named or pinned ones");
+        assert_eq!(im.drain_plan(1, 10, |id, _| id != 2).0, vec![4], "one the owner cannot end holds its block");
+        // A block of ended images only is draining already: no image goes for it.
+        im.by_id.remove(&1);
+        im.by_id.remove(&2);
+        assert_eq!(im.drain_plan(1, 10, all), (Vec::new(), BLOCK, 0));
+    }
+
+    /// A texture put off is counted once however often it is tried again, asks the reclaimer
+    /// for its room, and is said aloud once the GPU passed the submission after its own.
+    #[test]
+    fn a_texture_put_off_is_counted_once_and_said_aloud_when_it_stays() {
+        let mut im = super::Images::default();
+        im.set_submitted(7);
+        let info = image_from(0).info;
+        im.put_off(9, info.clone(), 0, 100);
+        im.put_off(9, info, 0, 100);
+        assert_eq!((im.stats.put_off, im.stats.put_off_tries, im.stats.put_off_now), (1, 2, 1));
+        assert_eq!(im.take_room_wanted(), 200);
+        assert_eq!(im.take_room_wanted(), 0);
+        umem::loud::with_strict_hook(|_| {}, || {
+            im.tell_stuck(8);
+            assert_eq!(im.stats.put_off_stuck, 0, "its own submission: not yet");
+            im.tell_stuck(9);
+            im.tell_stuck(10);
+            assert_eq!(im.stats.put_off_stuck, 1, "once");
+        });
+        im.gone(9, 9);
+        assert_eq!(im.stats.put_off_now, 0);
     }
 
     /// A mutable image lists the formats the API lets the title view it in, no other: the cast
@@ -2138,6 +2424,7 @@ mod tests {
             views: Vec::new(),
             attachments: Vec::new(),
             shown_at: Default::default(),
+            named_at: 0,
             twin: None,
             resident: None,
             listed: Vec::new(),
