@@ -18,8 +18,10 @@ use crate::pipelines::{CACHE_PARTS, Pipelines, STATIC_SAMPLERS, Translation};
 use crate::sampler::SamplerLimits;
 use crate::translation;
 
-/// How often a warm writes the cache compiled so far.
-const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// How often a warm writes the cache compiled so far: rarely, as the driver holds the cache while
+/// it writes its data (8 parts of about 650 MB), and every five minutes the compiles slowed
+/// eightfold (xr75).
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1200);
 
 /// The driver's limit on one part's data (~1.43 GiB, STATE.md vk24): a part near it is said aloud.
 const PART_LIMIT: u64 = 1_400 << 20;
