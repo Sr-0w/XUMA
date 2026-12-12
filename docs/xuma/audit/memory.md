@@ -221,3 +221,29 @@ Consequences:
   is derived (no native VRAM title page on this title, b995dabe); M18's read guards and the SYNC
   write-backs cover their CPU side.
 * **M9:** consumer side wired; waits for the translator's `stores` field (spec above).
+
+## M9: what the translator gives (C9.5 writer sets), for agent 9895ae30
+
+One new key in each translation's meta, `"stores"`, present for every translation from the
+contract version that adds it (absent: the program's stores are unknown, counted by the renderer):
+
+```
+"stores": {
+  "roots":  [[slot, lo, hi], ...],
+  "tables": [[slot, from, to], ...],
+  "address": false
+}
+```
+
+* `roots`: each root unordered view (root slot as in `root_uavs` and the `user_data` rows) the
+  program stores or atomically writes through; `lo`/`hi` the byte offsets from the root address
+  that bound every such access when the translator proves them (both `null` otherwise).
+* `tables`: each descriptor table (its root slot) whose descriptors the program stores through
+  with **buffer** unordered access (typed, raw, structured; atomics included), as the bytes of
+  the table `[from, to)` its descriptor loads cover (32 bytes per descriptor; the `s_load`
+  offsets); `to` `null` when the index is computed at run time and not bounded. Texture
+  unordered views are left out (they store into images, not title memory through this path).
+* `address`: true when the program stores through an address it computes or loads (a
+  `global_store`/`flat_store`/`buffer_store` whose V# it builds itself), i.e. anywhere.
+* A program with no store: `{"roots": [], "tables": [], "address": false}`.
+* Loads are not listed. The renderer side (stores.rs) is in place and tested.
