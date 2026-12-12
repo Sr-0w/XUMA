@@ -5,16 +5,20 @@
 // address; a page nothing is bound to reads zeros) into the texture's linear contents, run by
 // run. A run is (tiled byte offset, linear byte offset, bytes), all multiples of 4 (frame
 // `TextureInfo::detile_runs`). A workgroup of 64 lanes per 64 runs; each lane copies its run.
+// With an index (a part refill), lane i copies run index[first + i]: the runs of a range of
+// title memory are one span of the shape's runs sorted by tiled offset.
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Src { uint w[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Dst { uint w[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Runs { u64vec2 r[]; };
-layout(push_constant) uniform P { Src src; Dst dst; Runs runs; uint count; } p;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Index { uint i[]; };
+layout(push_constant) uniform P { Src src; Dst dst; Runs runs; Index index; uint first; uint count; } p;
 layout(local_size_x = 64) in;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.count) return;
+    uint j = uint64_t(p.index) == 0ul ? i : p.index.i[p.first + i];
     // Packed run: x = tiled offset | (bytes >> 2) << 40, y = linear offset.
-    u64vec2 run = p.runs.r[i];
+    u64vec2 run = p.runs.r[j];
     uint t = uint((run.x & 0xffffffffffUL) >> 2);
     uint n = uint(run.x >> 40);
     uint l = uint(run.y >> 2);

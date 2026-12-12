@@ -283,7 +283,7 @@ impl Renderer {
             eprintln!("xuma-render: {l}");
         }
         let pipes = Pipelines::new(&g.dev, heap.sets, lim)?;
-        let mut fills = Fills::new(&g)?;
+        let fills = Fills::new(&g)?;
         // Pipeline builds: the cores the workers leave. A draw never waits for its pipeline in a
         // later Execute: the Execute that needs it waits here (`wait_pipelines`).
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(2);
@@ -320,8 +320,6 @@ impl Renderer {
         // umem's unbinds wait for the reader timeline at the last value submitted (the contract
         // every reader of title memory keeps): this timeline is the reader.
         mem.set_reader_timeline(timeline);
-        // The fills' staging ring waits on it at its bound (fill.rs).
-        fills.set_timeline(timeline);
         mem.reader_reserve(1);
         // It publishes completed frames: the title's Present is paced on them (C6), freed view-table
         // entries wait for them (C4).
@@ -1083,6 +1081,7 @@ impl Renderer {
                 xuma_debug::record(xuma_debug::Cat::Fill, "refill", id, value, 0);
             }
         }
+        self.fills.flush(&mut setup);
         // The lists built and recorded on the workers (the front works too), in parallel.
         let refs: Vec<(u64, &crate::stream::ListRec, std::ops::Range<usize>)> = parts.to_vec();
         let n = refs.len();

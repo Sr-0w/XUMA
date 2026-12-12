@@ -79,7 +79,10 @@ fn main() {
         let img = images.get(id).expect("made");
         let contents = info.contents_bytes;
         let mut tape = Tape::default();
-        let filled = fills.fill(&g, &mut tape, img, 1) == xuma_render::fill::Filled::Done && backs.record(&g, &mut tape, img.image, &info, back_at, 1);
+        let filled = fills.fill(&g, &mut tape, img, 1) == xuma_render::fill::Filled::Done && {
+            fills.flush(&mut tape);
+            true
+        } && backs.record(&g, &mut tape, img.image, &info, back_at, 1);
         // SAFETY: one-time command buffer on this thread; every handle lives until the wait.
         unsafe {
             let cb = g.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];

@@ -84,7 +84,7 @@ impl Writebacks {
         let words: Vec<u32> = DETILE_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // SAFETY: object creation on a live device; the module goes once the pipeline is made.
         unsafe {
-            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(28)];
+            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).offset(0).size(crate::fill::PUSH as u32)];
             let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None).map_err(|e| format!("write-back layout: {e}"))?;
             let module = g.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(|e| format!("write-back module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
@@ -170,11 +170,8 @@ impl Writebacks {
         tape.copy_from_image(image, staging.buf, &regions);
         tape.barrier(&[MemBarrier { src_stage: S::COPY, src_access: A::TRANSFER_WRITE, dst_stage: S::COMPUTE_SHADER, dst_access: A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE }], &[]);
         let dst = g.mem.device_bias() + address;
-        let mut push = [0u8; 28];
-        push[0..8].copy_from_slice(&staging.addr.to_le_bytes());
-        push[8..16].copy_from_slice(&dst.to_le_bytes());
-        push[16..24].copy_from_slice(&runs.to_le_bytes());
-        push[24..28].copy_from_slice(&count.to_le_bytes());
+        // The detile pass's push block (fill.rs `detile_push`: the one layout of the shader).
+        let push = crate::fill::detile_push(staging.addr, dst, runs, 0, 0, count);
         tape.op(Op::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline: self.pipeline });
         tape.push_constants(self.layout, 0, &push);
         tape.op(Op::Dispatch { x: count.div_ceil(64), y: 1, z: 1 });

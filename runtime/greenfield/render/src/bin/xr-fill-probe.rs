@@ -79,7 +79,9 @@ fn main() {
         let mut tape = Tape::default();
         let parts_before = fills.stats.part_fills;
         let (expected, filled) = if pass == 0 {
-            (info.detile_counted(tiled), fills.fill(&g, &mut tape, img, 1) == xuma_render::fill::Filled::Done)
+            let r = fills.fill(&g, &mut tape, img, 1) == xuma_render::fill::Filled::Done;
+            fills.flush(&mut tape);
+            (info.detile_counted(tiled), r)
         } else {
             let mut ranges = vec![];
             for n in [0x10000u64, 24, 200] {
@@ -92,7 +94,9 @@ fn main() {
             }
             let mut owed = Owed::exact(vec![]);
             owed.add(Owed::exact(ranges));
-            (info.detile_counted(tiled), fills.refill(&g, &mut tape, img, 2, &owed) == xuma_render::fill::Filled::Done)
+            let r = fills.refill(&g, &mut tape, img, 2, &owed) == xuma_render::fill::Filled::Done;
+            fills.flush(&mut tape);
+            (info.detile_counted(tiled), r)
         };
         let part = fills.stats.part_fills > parts_before;
         parts += u64::from(part);

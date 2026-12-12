@@ -22,8 +22,9 @@
 //! * A build always makes a new structure: work already submitted keeps tracing the old one.
 //! * Compaction on the card: bottom levels report their compacted size (query); the title's
 //!   compacting copy (the only copy mode the console's builder acts on) gets a compacted structure, and a bottom level unchanged for a while is
-//!   compacted in place of itself. The postbuild answers stay the console's sizes, the ones the
-//!   title places its copies with.
+//!   compacted in place of itself. Postbuild answers come from the built structure, as the
+//!   console's: the compacted and serialization sizes from size queries copied by the GPU into the
+//!   title's addresses right after the build, the current size the structure's own.
 //! * Memory: structures in chunks with free lists; chunks left empty are given back under VRAM
 //!   pressure.
 //! * Counted, never approximated: every refusal is in the report's IGNORED line; an instance
@@ -177,6 +178,8 @@ pub struct AsBuild {
     pub query: Option<u32>,
     /// An update (refit) of this structure into `dst`; null: a build.
     pub src: vk::AccelerationStructureKHR,
+    /// The serialization-size query slot it reports to (a postbuild answer of that kind).
+    pub serial: Option<u32>,
 }
 
 /// What recording an [`RtRecord`] needs (cloned to the workers once per round).
@@ -186,6 +189,8 @@ pub struct RtCtx {
     pub inputs: (vk::Pipeline, vk::PipelineLayout),
     pub table: vk::Buffer,
     pub queries: vk::QueryPool,
+    /// Serialization-size queries (postbuild answers of that kind).
+    pub serial_queries: vk::QueryPool,
 }
 
 /// What is recorded for one `HwRtBuild` or `HwRtCopy` call (or the front's own maintenance),
@@ -200,13 +205,39 @@ pub struct RtRecord {
     pub compactions: Vec<(vk::AccelerationStructureKHR, vk::AccelerationStructureKHR)>,
     /// Top-level table entries to write, in this order: (entry, host structure address).
     pub table: Vec<(u32, u64)>,
-    /// Postbuild answers: (title address, value).
+    /// Postbuild answers known when planned: (title address, value), written by the front in
+    /// list order.
     pub postbuild: Vec<(u64, u64)>,
+    /// Postbuild answers the GPU writes from a size query of the structure just built, right after
+    /// its build (the console writes them from the built structure too).
+    pub queried: Vec<Queried>,
+}
+
+/// A postbuild answer from a size query: the title address, the kind (compacted size, or
+/// serialization size), the query slot, and where the address is in a buffer once the front
+/// located it (`RtRecord::locate`).
+#[derive(Clone, Copy, Debug)]
+pub struct Queried {
+    pub address: u64,
+    pub serial: bool,
+    pub query: u32,
+    pub at: Option<(vk::Buffer, u64)>,
 }
 
 impl RtRecord {
     pub fn is_empty(&self) -> bool {
-        self.inputs.is_none() && self.builds.is_empty() && self.compactions.is_empty() && self.table.is_empty()
+        self.inputs.is_none() && self.builds.is_empty() && self.compactions.is_empty() && self.table.is_empty() && self.queried.is_empty()
+    }
+
+    /// The queried answers' title addresses located in buffers (`locate`: the front's catalog);
+    /// returns how many could not be (not written: counted by the caller).
+    pub fn locate(&mut self, locate: impl Fn(u64, u64) -> Option<(vk::Buffer, u64)>) -> u32 {
+        let mut missed = 0;
+        for q in &mut self.queried {
+            q.at = locate(q.address, 8);
+            missed += u32::from(q.at.is_none());
+        }
+        missed
     }
 }
 
@@ -477,6 +508,8 @@ pub struct RtStats {
     /// Of those, in place (the update's destination is its source, named by nothing else).
     pub refits_in_place: u64,
     pub postbuild: u64,
+    /// Postbuild answers of a kind the console does not write for builds at run time.
+    pub postbuild_unknown: u64,
     pub structures: u64,
     pub destroyed: u64,
     pub forgotten: u64,
@@ -531,6 +564,10 @@ pub struct Rt {
     pub pending_table: Vec<(u32, u64)>,
     queries: vk::QueryPool,
     free_queries: Vec<u32>,
+    /// Serialization-size query slots, and those in use with the submission that writes them.
+    serial_queries: vk::QueryPool,
+    free_serial: Vec<u32>,
+    serial_pending: Vec<(u64, u32)>,
     /// Bottom levels to compact in place of themselves at the next maintenance.
     due: Vec<Sid>,
     /// Derived registrations of console structures: id to console address, and back.
@@ -553,21 +590,39 @@ pub struct Rt {
 // SAFETY: Vulkan handles and mapped buffers used by the front's thread.
 unsafe impl Send for Rt {}
 
-/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE` answers: the console's sizes,
-/// the ones the title places its copies with (our registrations cover the same bytes).
-fn answers(b: &Build, out: &mut Vec<(u64, u64)>) {
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE` answers of a built structure
+/// (the console writes them from the built structure: one GPU program for the compacted and the
+/// current size, another for the serialization; stream-rt.md E10). `size`: our structure's size;
+/// `compact`: its compacted-size query (a compactable bottom level); `serial`: a serialization
+/// query slot if one is asked; `pointers`: a top level's instances (bottom levels it points at).
+fn answers(b: &Build, size: u64, compact: Option<u32>, mut serial: impl FnMut() -> Option<u32>, pointers: u64, rec: &mut RtRecord) -> (u64, Option<u32>) {
+    let (mut unknown, mut slot) = (0, None);
     for &(address, kind) in &b.postbuild {
         match kind {
-            // Compacted and current size.
-            0 | 3 => out.push((address, b.told)),
-            // Serialization: size and bottom-level pointers.
+            // Compacted size: the query of the build; a structure built without compaction (an
+            // updatable bottom level, a top level) compacts to its own size.
+            0 => match compact {
+                Some(query) => rec.queried.push(Queried { address, serial: false, query, at: None }),
+                None => rec.postbuild.push((address, size)),
+            },
+            // Current size.
+            3 => rec.postbuild.push((address, size)),
+            // Serialization: its size (a query of the built structure) and the bottom-level pointers.
             2 => {
-                out.push((address, b.told));
-                out.push((address + 8, 0));
+                match slot.or_else(&mut serial) {
+                    Some(query) => {
+                        slot = Some(query);
+                        rec.queried.push(Queried { address, serial: true, query, at: None });
+                    }
+                    None => unknown += 1,
+                }
+                rec.postbuild.push((address + 8, pointers));
             }
-            _ => {}
+            // Tools' and the offline statistics (refused by the console for builds at run time).
+            _ => unknown += 1,
         }
     }
+    (unknown, slot)
 }
 
 /// Planning state of one call: the jobs and the record.
@@ -588,7 +643,7 @@ impl Rt {
         unsafe { g.instance.get_physical_device_properties2(g.pdev, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props)) };
         let e = |x: vk::Result| format!("rt: {x}");
         // SAFETY: object creation on a live device.
-        let (inputs_layout, inputs_pipeline, queries) = unsafe {
+        let (inputs_layout, inputs_pipeline, queries, serial_queries) = unsafe {
             let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 28 }];
             let layout = g.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None).map_err(e)?;
             let code: Vec<u32> = RT_INPUTS_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -598,7 +653,8 @@ impl Rt {
             g.dev.destroy_shader_module(module, None);
             let pipe = r.map_err(|(_, x)| e(x))?[0];
             let qp = g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR).query_count(QUERIES), None).map_err(e)?;
-            (layout, pipe, qp)
+            let sq = g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR).query_count(QUERIES), None).map_err(e)?;
+            (layout, pipe, qp, sq)
         };
         let entries = vkshader::emit::TLAS_TABLE_ENTRIES as usize;
         let table_buffer = g.buffer(umem::budget::Account::RtScratch, entries as u64 * 8, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST, Place::Upload)?;
@@ -631,6 +687,9 @@ impl Rt {
             pending_table: Vec::new(),
             queries,
             free_queries: (0..QUERIES).rev().collect(),
+            serial_queries,
+            free_serial: (0..QUERIES).rev().collect(),
+            serial_pending: Vec::new(),
             due: Vec::new(),
             derived: HashMap::new(),
             derived_of: HashMap::new(),
@@ -647,7 +706,7 @@ impl Rt {
     }
 
     pub fn ctx(&self) -> RtCtx {
-        RtCtx { accel: self.accel.clone(), inputs: (self.inputs_pipeline, self.inputs_layout), table: self.table_buffer.buf, queries: self.queries }
+        RtCtx { accel: self.accel.clone(), inputs: (self.inputs_pipeline, self.inputs_layout), table: self.table_buffer.buf, queries: self.queries, serial_queries: self.serial_queries }
     }
 
     /// The Execute's timeline value and the GPU's progress: what completed is collected first,
@@ -753,7 +812,7 @@ impl Rt {
             let (accel, addr, _) = rt.make(sp, size, true)?;
             let s = rt.scratch(sp, scratch)?;
             rt.empty = Some((accel, addr));
-            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None, src: vk::AccelerationStructureKHR::null() }], table: vec![(0, addr)], ..Default::default() })
+            Ok(RtRecord { builds: vec![AsBuild { top: true, flags: vk::BuildAccelerationStructureFlagsKHR::empty(), dst: accel, scratch: s, geoms: vec![geom], counts: vec![0], query: None, src: vk::AccelerationStructureKHR::null(), serial: None }], table: vec![(0, addr)], ..Default::default() })
         };
         Some(make(self))
     }
@@ -854,10 +913,6 @@ impl Rt {
     /// cannot be made is taken out and its address names nothing.
     pub fn plan_build(&mut self, sp: &mut Space<'_>, builds: &[Build], bias: u64, position: u64, sent: u64) -> RtRecord {
         let mut call = Call { jobs: Vec::new(), rec: RtRecord::default() };
-        for b in builds {
-            answers(b, &mut call.rec.postbuild);
-        }
-        self.stats.postbuild += call.rec.postbuild.len() as u64;
         // At most three jobs a geometry and one a top level.
         let bound: u64 = builds.iter().map(|b| if b.kind == 0 { 1 } else { 3 * b.geometries.len() as u64 }).sum();
         let jobs_at = if bound > 0 {
@@ -883,6 +938,22 @@ impl Rt {
             let staged = if b.kind == 0 { self.stage_top(sp, b, bias, &mut call) } else { self.stage_bottom(sp, b, bias, &mut call) };
             match staged {
                 Ok(s) => {
+                    // Its postbuild answers, from the structure just prepared.
+                    if !b.postbuild.is_empty() {
+                        let h = &self.hosts[&s];
+                        let (size, compact) = (h.storage.2, h.query);
+                        let pointers = if b.kind == 0 && b.instances != 0 { u64::from(b.num_descs) } else { 0 };
+                        let free = &mut self.free_serial;
+                        let (unknown, slot) = answers(b, size, compact, || free.pop(), pointers, &mut call.rec);
+                        if let Some(q) = slot {
+                            if let Some(last) = call.rec.builds.last_mut() {
+                                last.serial = Some(q);
+                            }
+                            self.serial_pending.push((self.value, q));
+                        }
+                        self.stats.postbuild += b.postbuild.len() as u64;
+                        self.stats.postbuild_unknown += unknown;
+                    }
                     if self.built_at.len() < 1 << 20 {
                         self.built_at.insert(b.dest);
                     }
@@ -890,6 +961,12 @@ impl Rt {
                     self.register(b.dest, position);
                 }
                 Err((s, e)) => {
+                    // A refused build answers the size the title was told (counted refused).
+                    for &(address, kind) in &b.postbuild {
+                        if kind != 2 {
+                            call.rec.postbuild.push((address, b.told));
+                        }
+                    }
                     call.jobs.truncate(jobs_before);
                     call.rec.builds.truncate(builds_before);
                     if let Some(s) = s {
@@ -1011,7 +1088,7 @@ impl Rt {
             self.stats.refits_in_place += 1;
             self.stats.blas += 1;
             let accel = self.hosts[&x].accel;
-            call.rec.builds.push(AsBuild { top: false, flags, dst: accel, scratch: sc, geoms, counts, query: None, src: accel });
+            call.rec.builds.push(AsBuild { top: false, flags, dst: accel, scratch: sc, geoms, counts, query: None, src: accel, serial: None });
             return Ok(x);
         }
         let s = self.create(sp, size, false, false).map_err(|e| (None, e))?;
@@ -1028,7 +1105,7 @@ impl Rt {
         let h = self.hosts.get_mut(&s).unwrap();
         h.query = query;
         h.updatable = updatable.then_some(want);
-        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query, src: src_accel });
+        call.rec.builds.push(AsBuild { top: false, flags, dst: h.accel, scratch: sc, geoms, counts, query, src: src_accel, serial: None });
         self.stats.blas += 1;
         Ok(s)
     }
@@ -1106,7 +1183,7 @@ impl Rt {
         self.book.built_from(s, k);
         let h = self.hosts.get_mut(&s).unwrap();
         h.bits = Some((bits_ptr, words));
-        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None, src: vk::AccelerationStructureKHR::null() });
+        call.rec.builds.push(AsBuild { top: true, flags, dst: h.accel, scratch: sc, geoms, counts: vec![n], query: None, src: vk::AccelerationStructureKHR::null(), serial: None });
         self.stats.tlas += 1;
         Ok(s)
     }
@@ -1277,6 +1354,14 @@ impl Rt {
             }
             self.stats.narrowed += 1;
         }
+        let free = &mut self.free_serial;
+        self.serial_pending.retain(|&(v, q)| {
+            let keep = v > done;
+            if !keep {
+                free.push(q);
+            }
+            keep
+        });
         let released = self.book.collect(done);
         for s in released.structures {
             self.destroy(s);
@@ -1356,6 +1441,11 @@ impl Rt {
     /// Host structures alive (named, held or in flight).
     pub fn structures(&self) -> usize {
         self.hosts.len()
+    }
+
+    /// The size of the host structure a console address names (tests and probes).
+    pub fn host_size(&self, dest: u64) -> Option<u64> {
+        self.book.named(dest).and_then(|s| self.hosts.get(&s)).map(|h| h.storage.2)
     }
 
     /// A console address's host structure device address (tests and probes).
@@ -1445,7 +1535,24 @@ impl RtRecord {
                     dev.cmd_reset_query_pool(cb, ctx.queries, q, 1);
                     ctx.accel.cmd_write_acceleration_structures_properties(cb, &[b.dst], vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, ctx.queries, q);
                 }
+                for b in builds.iter().filter(|b| b.serial.is_some()) {
+                    let q = b.serial.unwrap();
+                    dev.cmd_reset_query_pool(cb, ctx.serial_queries, q, 1);
+                    ctx.accel.cmd_write_acceleration_structures_properties(cb, &[b.dst], vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR, ctx.serial_queries, q);
+                }
                 mark(p, true);
+            }
+            // Postbuild answers from the size queries just written, into the title's addresses: the
+            // copy waits for the query results; the title reads them on the GPU or after its fence.
+            if self.queried.iter().any(|q| q.at.is_some()) {
+                barrier(S::ACCELERATION_STRUCTURE_BUILD_KHR, A::NONE, S::COPY, A::TRANSFER_WRITE);
+                for q in &self.queried {
+                    if let Some((buf, off)) = q.at {
+                        let pool = if q.serial { ctx.serial_queries } else { ctx.queries };
+                        dev.cmd_copy_query_pool_results(cb, pool, q.query, 1, buf, off, 8, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT);
+                    }
+                }
+                barrier(S::COPY, A::TRANSFER_WRITE, S::PRE_RASTERIZATION_SHADERS | S::FRAGMENT_SHADER | S::COMPUTE_SHADER | S::COPY | S::HOST, A::SHADER_READ | A::TRANSFER_READ | A::HOST_READ);
             }
             if !self.compactions.is_empty() {
                 mark(phase::RT_COMPACT, false);
@@ -1654,5 +1761,26 @@ mod tests {
             assert_eq!(rooms.get(), usize::from(!answers[0]));
             assert_eq!(pcs.get(), usize::from(want.is_none() || want == Some(Placed::Pc)));
         }
+    }
+
+    /// The postbuild answers of a built structure: a compactable bottom level's compacted size from
+    /// its query; current size, and the compacted size of a structure built without compaction,
+    /// its own size; serialization from one query slot with its bottom-level pointers; other kinds
+    /// counted, not answered.
+    #[test]
+    fn postbuild_answers_come_from_the_built_structure() {
+        use super::{RtRecord, answers};
+        let b = frame::hwrt::Build { postbuild: vec![(0x100, 0), (0x108, 3), (0x110, 2), (0x120, 0x10)], ..Default::default() };
+        let mut rec = RtRecord::default();
+        let mut slots = vec![9u32];
+        let (unknown, slot) = answers(&b, 4096, Some(5), || slots.pop(), 3, &mut rec);
+        assert_eq!((unknown, slot), (1, Some(9)));
+        assert_eq!(rec.queried.iter().map(|q| (q.address, q.serial, q.query)).collect::<Vec<_>>(), vec![(0x100, false, 5), (0x110, true, 9)]);
+        assert_eq!(rec.postbuild, vec![(0x108, 4096), (0x118, 3)]);
+        // Built without compaction: the compacted size is its size.
+        let mut rec = RtRecord::default();
+        answers(&frame::hwrt::Build { postbuild: vec![(0x100, 0)], ..Default::default() }, 2048, None, || None, 0, &mut rec);
+        assert!(rec.queried.is_empty());
+        assert_eq!(rec.postbuild, vec![(0x100, 2048)]);
     }
 }

@@ -76,7 +76,11 @@ fn main() {
 
     rt.round(&g, 1, 0);
     let start = rt.start(&mut Space { g: &g, room: &mut |_, _| false }).expect("first start").expect("empty top level");
-    let rec = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[bottom, unused, top], 0, 1, u64::MAX);
+    let mut rec = rt.plan_build(&mut Space { g: &g, room: &mut |_, _| false }, &[bottom, unused, top], 0, 1, u64::MAX);
+    // The bottom level's compacted-size answer comes from its query, copied by the GPU into the
+    // title's address right after the build (here a buffer's own address stands for it).
+    let missed = rec.locate(|a, n| (a >= out.addr && a + n <= out.addr + 256).then(|| (out.buf, a - out.addr)));
+    let answer_queried = missed == 0 && rec.queried.len() == 1 && !rec.queried[0].serial;
     println!("planned: {} builds, table {:?}, postbuild {:?}, inputs {:?}; stats {:?}", rec.builds.len(), rec.table, rec.postbuild, rec.inputs.map(|i| (i.1, i.2)), rt.stats);
     let entry = rec.table.iter().find(|t| t.0 != 0).map(|t| t.0).expect("a top-level entry");
     let ctx = rt.ctx();
@@ -111,11 +115,17 @@ fn main() {
         g.dev.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
     }
     // SAFETY: mapped memory the GPU finished writing.
-    let w = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u32>(), 16) };
+    let w = unsafe { std::slice::from_raw_parts(out.ptr.cast::<u32>(), 64) };
     let f = |i: usize| f32::from_bits(w[i]);
     let got_v = [[f(5), f(6), f(7)], [f(8), f(9), f(10)], [f(11), f(12), f(13)]];
     println!("hit {} t {} primitive {} geometry {} id {:#x} vertices {:?}; inputs altered {:?}, instances unresolved {}", w[0], f(1), w[2], w[3], w[4], got_v, rt.stats.inputs_altered, rt.stats.instances_unresolved);
     let mut ok = w[0] == 1 && (f(1) - 1.0).abs() < 1e-5 && w[2] == 0 && w[3] == 1 && w[4] == 0x123 && got_v == [a, b, c] && rt.stats.instances_unresolved == 0;
+    // The answer: the size the structure compacts to, above 0 and at most its size.
+    let answer = u64::from(w[32]) | u64::from(w[33]) << 32;
+    let structure = rt.host_size(blas_dest).unwrap_or(0);
+    let answered = answer_queried && answer > 0 && answer <= structure;
+    println!("round 1: postbuild compacted size {answer} for a structure of {structure} (from the query: {answer_queried})");
+    ok &= answered;
     println!("round 1: {}", if ok { "the ray hit the title's triangle with the title's indices and vertices" } else { "FAILED" });
 
     // Round 2: what round 1 built completed. The title compacts the bottom level into another
