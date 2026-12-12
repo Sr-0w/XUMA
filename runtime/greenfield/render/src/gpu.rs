@@ -13,6 +13,10 @@ pub enum Place {
     /// Mapped and written by the CPU, read by the GPU: card memory the CPU can reach (resizable
     /// BAR) where there is, else host memory.
     Upload,
+    /// Mapped, in host memory (not the card's): tables the GPU reads once in a while and that
+    /// must not take the card's memory from textures (the detile run tables: 1.5 GB of them
+    /// sat in card memory in xr56).
+    Host,
 }
 
 /// A buffer with its memory, device address and (when mapped) CPU pointer.
@@ -120,6 +124,14 @@ impl Gpu {
                 Place::Upload => self
                     .memory_type(bits, F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT)
                     .or_else(|| self.memory_type(bits, F::HOST_VISIBLE | F::HOST_COHERENT)),
+                // (The first host-visible type that is not the card's; a device with one heap
+                // only has the card's.)
+                Place::Host => (0..self.mem_props.memory_type_count)
+                    .find(|&i| bits & (1 << i) != 0 && {
+                        let f = self.mem_props.memory_types[i as usize].property_flags;
+                        f.contains(F::HOST_VISIBLE | F::HOST_COHERENT) && !f.contains(F::DEVICE_LOCAL)
+                    })
+                    .or_else(|| self.memory_type(bits, F::HOST_VISIBLE | F::HOST_COHERENT)),
             };
             let Some(ty) = ty else {
                 self.dev.destroy_buffer(buf, None);
@@ -139,7 +151,7 @@ impl Gpu {
                 umem::budget::free_memory(&self.dev, mem);
                 return Err(e(x));
             }
-            let ptr = if place == Place::Upload {
+            let ptr = if place != Place::Device {
                 match self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) {
                     Ok(p) => p.cast::<u8>(),
                     Err(x) => {

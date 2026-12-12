@@ -263,7 +263,7 @@ impl Renderer {
             self.targets_missing.iter().map(|(w, (n, f))| format!("{w}: {n} (first {f})")).collect::<Vec<_>>().join("; "),
             self.target_fail_first.as_deref().unwrap_or(""),
             umem::budget::for_device(self.g.dev.handle()).map(|a| a.report().to_string()).unwrap_or_default(),
-            crate::fill::staging_blocks(),
+            self.fills.staging_report(),
             self.placed.stats,
             self.census.stats,
             self.placed.first_fail,

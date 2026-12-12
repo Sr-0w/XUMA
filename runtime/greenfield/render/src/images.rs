@@ -118,13 +118,12 @@ impl Blocks {
     /// `size` bytes aligned to `align` in a block of memory type `ty` (a new block when none has
     /// room): the block, its memory, the aligned offset, and the range to give back.
     fn alloc(&mut self, g: &Gpu, ty: u32, size: u64, align: u64) -> Option<(usize, vk::DeviceMemory, u64, (u64, u64))> {
-        let align = align.max(1);
-        let take = size + align - 1;
+        let (align, take) = (align.max(1), size);
         for (b, slot) in self.blocks.iter_mut().enumerate() {
             if let Some((mem, t, list)) = slot {
                 if *t == ty {
-                    if let Some(at) = list.alloc(take) {
-                        return Some((b, *mem, at.next_multiple_of(align), (at, take)));
+                    if let Some(at) = list.alloc_aligned(take, align) {
+                        return Some((b, *mem, at, (at, take)));
                     }
                 }
             }
@@ -132,7 +131,7 @@ impl Blocks {
         let ai = vk::MemoryAllocateInfo::default().allocation_size(BLOCK).memory_type_index(ty);
         let mem = umem::budget::allocate_memory(&g.dev, &ai, umem::budget::Account::TextureCopy).ok()?;
         let mut list = crate::rt::FreeList::new(BLOCK);
-        let at = list.alloc(take)?;
+        let at = list.alloc_aligned(take, align)?;
         let b = match self.blocks.iter().position(Option::is_none) {
             Some(b) => b,
             None => {
@@ -141,7 +140,7 @@ impl Blocks {
             }
         };
         self.blocks[b] = Some((mem, ty, list));
-        Some((b, mem, at.next_multiple_of(align), (at, take)))
+        Some((b, mem, at, (at, take)))
     }
 
     /// Gives a range back; a block left empty goes back to the device unless it is the last of

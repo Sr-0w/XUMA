@@ -250,6 +250,38 @@ impl FreeList {
         Some(at)
     }
 
+    /// `size` bytes at a multiple of `align`, from the smallest range that holds them there:
+    /// the bytes before and after stay free (an image's memory is aligned; taking `size + align
+    /// - 1` and giving the same back, as the image blocks did, wasted up to an alignment per
+    /// image: with thousands of small textures, a large share of each block).
+    pub fn alloc_aligned(&mut self, size: u64, align: u64) -> Option<u64> {
+        let align = align.max(1);
+        if size == 0 {
+            return None;
+        }
+        let fits = |&(n, at): &(u64, u64)| at.next_multiple_of(align) + size <= at + n;
+        // The smallest ranges first (a few), then one of at least `size + align - 1`, which
+        // always fits; with none of those (a block nearly full), every range that could.
+        let found = self
+            .by_size
+            .range((size, 0)..)
+            .take(8)
+            .find(|r| fits(r))
+            .or_else(|| self.by_size.range((size + align - 1, 0)..).next())
+            .or_else(|| self.by_size.range((size, 0)..).find(|r| fits(r)))
+            .copied()?;
+        let (n, at) = found;
+        let start = at.next_multiple_of(align);
+        self.remove(at, n);
+        if start > at {
+            self.insert(at, start - at);
+        }
+        if start + size < at + n {
+            self.insert(start + size, at + n - (start + size));
+        }
+        Some(start)
+    }
+
     /// The largest free range.
     pub fn largest(&self) -> u64 {
         self.by_size.last().map_or(0, |&(n, _)| n)
@@ -1353,6 +1385,65 @@ mod tests {
                 assert!(!f.free(at, n), "step {step}: a double free taken");
             }
         }
+        for (at, n) in live.drain(..) {
+            assert!(f.free(at, n));
+        }
+        assert!(f.is_empty());
+    }
+
+    /// The same with alignments (an image's memory): each range starts at a multiple of its
+    /// alignment, takes its size only (what is given back is what was asked), and a request the
+    /// free bytes hold at that alignment is never refused.
+    #[test]
+    fn aligned_ranges_take_their_size_only() {
+        let size = 1u64 << 22;
+        let mut f = FreeList::new(size);
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut used, mut refused) = (0u64, 0u64);
+        for step in 0..200_000 {
+            if live.is_empty() || rnd() % 3 != 0 {
+                let align = [256u64, 4096, 65536][(rnd() % 3) as usize];
+                let n = (rnd() % 300 + 1) * 256;
+                // Whether some free range holds it at that alignment (the model: every gap).
+                let mut sorted = live.clone();
+                sorted.sort_unstable();
+                let mut gaps = Vec::new();
+                let mut at = 0;
+                for &(a, m) in &sorted {
+                    gaps.push((at, a));
+                    at = a + m;
+                }
+                gaps.push((at, size));
+                let room = gaps.iter().any(|&(from, to)| from.next_multiple_of(align) + n <= to);
+                match f.alloc_aligned(n, align) {
+                    Some(at) => {
+                        assert!(room, "step {step}: handed out with no room");
+                        assert!(at % align == 0 && at + n <= size, "step {step}: {at:#x} for alignment {align:#x}");
+                        assert!(live.iter().all(|&(a, m)| at + n <= a || a + m <= at), "step {step}: {at:#x}+{n:#x} overlaps a live range");
+                        live.push((at, n));
+                        used += n;
+                    }
+                    None => {
+                        assert!(!room, "step {step}: {n:#x} at alignment {align:#x} refused though a free range holds it");
+                        refused += 1;
+                    }
+                }
+            } else {
+                let i = (rnd() as usize) % live.len();
+                let (at, n) = live.swap_remove(i);
+                assert!(f.free(at, n), "step {step}: a live range refused");
+                used -= n;
+            }
+            assert!(used <= size);
+        }
+        assert!(refused > 0, "the list was never full");
         for (at, n) in live.drain(..) {
             assert!(f.free(at, n));
         }

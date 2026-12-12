@@ -42,12 +42,23 @@ pub struct FillStats {
     pub staging_us: u64,
     /// Staging ring blocks alive.
     pub staging_blocks: u64,
+    /// Waits for the GPU with the staging ring at its bound, their time, and those that failed.
+    pub staging_waits: u64,
+    pub staging_wait_us: u64,
+    pub staging_wait_failed: u64,
+    /// Bytes of the run tables (host memory).
+    pub runs_bytes: u64,
 }
 
 pub struct Fills {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    runs: HashMap<RunsKey, (Buffer, u32), BuildHasherDefault<Fx>>,
+    /// Each shape's run table: (device address, runs), in the table blocks.
+    runs: HashMap<RunsKey, (u64, u32), BuildHasherDefault<Fx>>,
+    /// The run tables' memory: host blocks filled linearly, kept (a shape's runs are made once).
+    /// One buffer per shape in card memory, as it was, held 1.5 GB of the card in 929 objects
+    /// (xr56); the tables are read once per fill, front to back.
+    tables: Vec<(Buffer, u64)>,
     staging: RetireQueue<Staged>,
     pool: StagingPool,
     pub stats: FillStats,
@@ -57,7 +68,22 @@ pub struct Fills {
     xor_filled: HashMap<(u32, u32), (u64, String)>,
 }
 
+/// Bytes of a block of run tables.
+const TABLE_BLOCK: u64 = 16 << 20;
+
 impl Fills {
+    /// The staging ring and the run tables, for the report: blocks alive, waits at the bound
+    /// (count, milliseconds, failed), the run tables' bytes and shapes.
+    pub fn staging_report(&self) -> String {
+        let s = &self.stats;
+        format!("{} (waits at the bound {} in {} ms, {} failed; run tables {} MiB host for {} shapes)", staging_blocks(), s.staging_waits, s.staging_wait_us / 1000, s.staging_wait_failed, s.runs_bytes >> 20, s.runs_shapes)
+    }
+
+    /// The renderer's timeline: the staging ring waits on it at its bound.
+    pub fn set_timeline(&mut self, timeline: vk::Semaphore) {
+        self.pool.timeline = timeline;
+    }
+
     pub fn new(g: &Gpu) -> Result<Self, String> {
         let words: Vec<u32> = DETILE_SPV.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // SAFETY: object creation on a live device; the module goes once the pipeline is made.
@@ -69,15 +95,15 @@ impl Fills {
             let r = g.dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None);
             g.dev.destroy_shader_module(module, None);
             let pipeline = r.map_err(|(_, e)| format!("detile pipeline: {e}"))?[0];
-            Ok(Self { pipeline, layout, runs: HashMap::default(), staging: RetireQueue::new(), pool: StagingPool::default(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
+            Ok(Self { pipeline, layout, runs: HashMap::default(), tables: Vec::new(), staging: RetireQueue::new(), pool: StagingPool::new(), stats: FillStats::default(), unfilled: HashMap::new(), xor_filled: HashMap::new() })
         }
     }
 
     /// The device runs of `info`'s shape (made once): packed `(tiled | words << 40, linear)`.
     fn runs(&mut self, g: &Gpu, info: &TextureInfo) -> Option<(u64, u32)> {
         let key = runs_key(info);
-        if let Some((b, n)) = self.runs.get(&key) {
-            return Some((b.addr, *n));
+        if let Some(&(addr, n)) = self.runs.get(&key) {
+            return Some((addr, n));
         }
         let runs = match info.detile_runs() {
             Ok(r) => r,
@@ -97,12 +123,19 @@ impl Fills {
         }
         let n = (packed.len() / 2) as u32;
         let bytes = packed.len() as u64 * 8;
-        let b = g.buffer(umem::budget::Account::Staging, bytes, vk::BufferUsageFlags::STORAGE_BUFFER, Place::Upload).ok()?;
-        // SAFETY: a mapped buffer of `bytes` bytes, not yet read by the GPU.
-        unsafe { b.write(0, std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), bytes as usize)) };
-        let addr = b.addr;
-        self.runs.insert(key, (b, n));
+        let take = bytes.next_multiple_of(16);
+        if !self.tables.last().is_some_and(|(b, head)| head + take <= b.size) {
+            let b = g.buffer(umem::budget::Account::Upload, take.max(TABLE_BLOCK), vk::BufferUsageFlags::STORAGE_BUFFER, Place::Host).ok()?;
+            self.tables.push((b, 0));
+        }
+        let (b, head) = self.tables.last_mut()?;
+        // SAFETY: `bytes` bytes of a mapped buffer no fill has named yet.
+        unsafe { b.write(*head, std::slice::from_raw_parts(packed.as_ptr().cast::<u8>(), bytes as usize)) };
+        let addr = b.addr + *head;
+        *head += take;
+        self.runs.insert(key, (addr, n));
         self.stats.runs_shapes += 1;
+        self.stats.runs_bytes += take;
         Some((addr, n))
     }
 
@@ -172,7 +205,7 @@ impl Fills {
             }
         }
         let t1 = std::time::Instant::now();
-        let got = self.pool.alloc(g, info.contents_bytes, use_value);
+        let got = self.pool.alloc(g, info.contents_bytes, use_value, &mut self.stats);
         self.stats.staging_us += t1.elapsed().as_micros() as u64;
         let Some((staging, sbuf, saddr, soff)) = got else {
             self.stats.no_contents += 1;
@@ -219,9 +252,10 @@ impl Fills {
 
     /// Frees the staging buffers whose fills the GPU completed.
     pub fn completed(&mut self, g: &Gpu, done: u64) {
-        self.pool.done = done;
         let pool = &mut self.pool;
         self.staging.drain(done, |b| pool.release(g, b));
+        pool.completed(g, done);
+        self.stats.staging_blocks = staging_blocks();
     }
 }
 
@@ -231,24 +265,15 @@ enum Staged {
     Own(Buffer),
 }
 
-/// Staging for fills: a ring of 256 MiB device-local blocks. Fills take bytes linearly from the
-/// current block; a block is used again once the GPU completed the last submission that reads it
-/// (fills complete in submission order, so no per-range bookkeeping). One allocation per block,
-/// O(1) per fill: per-fill allocations and then a first-fit list held the renderer's thread
-/// (xr47, xr50).
-#[derive(Default)]
+/// Staging for fills: a ring of 256 MiB device-local blocks (the policy: staging.rs). One
+/// allocation per block, O(1) per fill: per-fill allocations and then a first-fit list held the
+/// renderer's thread (xr47, xr50). Bounded and trimmed: the ring grew to 12 blocks in a load
+/// burst and kept them (3 GiB of card memory, xr56).
 struct StagingPool {
-    blocks: Vec<RingBlock>,
-    current: usize,
-    /// The timeline value the GPU completed (from `Fills::completed`).
-    done: u64,
-}
-
-struct RingBlock {
-    buf: Buffer,
-    head: u64,
-    /// The last timeline value of a submission that reads this block.
-    last_use: u64,
+    ring: crate::staging::Ring,
+    blocks: Vec<Option<Buffer>>,
+    /// The renderer's timeline: waited on when the ring is at its bound.
+    timeline: vk::Semaphore,
 }
 
 const STAGING_BLOCK: u64 = 256 << 20;
@@ -262,9 +287,14 @@ const STAGING_SHARED_MAX: u64 = 64 << 20;
 const STAGING_ALIGN: u64 = 256;
 
 impl StagingPool {
+    fn new() -> StagingPool {
+        StagingPool { ring: crate::staging::Ring::new(STAGING_BLOCK), blocks: Vec::new(), timeline: vk::Semaphore::null() }
+    }
+
     /// `bytes` of device-local staging for a fill in the submission of timeline value
     /// `use_value`: (what to give back after it, buffer, device address, offset).
-    fn alloc(&mut self, g: &Gpu, bytes: u64, use_value: u64) -> Option<(Staged, vk::Buffer, u64, u64)> {
+    fn alloc(&mut self, g: &Gpu, bytes: u64, use_value: u64, stats: &mut FillStats) -> Option<(Staged, vk::Buffer, u64, u64)> {
+        use crate::staging::Take;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
         if bytes > STAGING_SHARED_MAX {
             let b = g.buffer(umem::budget::Account::Staging, bytes, usage, Place::Device).ok()?;
@@ -272,29 +302,63 @@ impl StagingPool {
             return Some((Staged::Own(b), buf, addr, 0));
         }
         let take = bytes.next_multiple_of(STAGING_ALIGN);
-        let fits = |b: &RingBlock| b.head + take <= STAGING_BLOCK;
-        if !self.blocks.get(self.current).is_some_and(fits) {
-            // The next block the GPU is done with, from the empty start; else a new block.
-            let done = self.done;
-            let n = self.blocks.len();
-            match (1..=n).map(|k| (self.current + k) % n).find(|&k| self.blocks[k].last_use <= done) {
-                Some(k) => {
-                    self.blocks[k].head = 0;
-                    self.current = k;
+        loop {
+            match self.ring.take(take, use_value) {
+                Take::At { block, offset } => {
+                    let b = self.blocks.get(block)?.as_ref()?;
+                    return Some((Staged::Ring, b.buf, b.addr + offset, offset));
                 }
-                None => {
+                Take::New => {
                     let buf = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
-                    self.blocks.push(RingBlock { buf, head: 0, last_use: 0 });
-                    STAGING_BLOCKS.store(self.blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    self.current = self.blocks.len() - 1;
+                    let (b, addr) = (buf.buf, buf.addr);
+                    let k = self.ring.added(take, use_value);
+                    if self.blocks.len() <= k {
+                        self.blocks.resize_with(k + 1, || None);
+                    }
+                    self.blocks[k] = Some(buf);
+                    STAGING_BLOCKS.store(self.ring.blocks() as u64, std::sync::atomic::Ordering::Relaxed);
+                    return Some((Staged::Ring, b, addr, 0));
+                }
+                // The ring is at its bound: the GPU finishes the oldest submission that reads a
+                // block (it is submitted: the wait ends), rather than more card memory taken.
+                Take::Wait(value) => {
+                    let t0 = std::time::Instant::now();
+                    let waited = self.timeline != vk::Semaphore::null() && {
+                        let (sems, vals) = ([self.timeline], [value]);
+                        let info = vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals);
+                        // SAFETY: a wait on a live timeline for a value already submitted.
+                        unsafe { g.dev.wait_semaphores(&info, 5_000_000_000) }.is_ok()
+                    };
+                    stats.staging_waits += 1;
+                    stats.staging_wait_us += t0.elapsed().as_micros() as u64;
+                    if !waited {
+                        // (No timeline, a lost device or a GPU 5 s behind: said by the count; a
+                        // block is made so that the fill is not dropped.)
+                        stats.staging_wait_failed += 1;
+                        let buf = g.buffer(umem::budget::Account::Staging, STAGING_BLOCK, usage, Place::Device).ok()?;
+                        let (b, addr) = (buf.buf, buf.addr);
+                        let k = self.ring.added(take, use_value);
+                        if self.blocks.len() <= k {
+                            self.blocks.resize_with(k + 1, || None);
+                        }
+                        self.blocks[k] = Some(buf);
+                        STAGING_BLOCKS.store(self.ring.blocks() as u64, std::sync::atomic::Ordering::Relaxed);
+                        return Some((Staged::Ring, b, addr, 0));
+                    }
+                    self.completed(g, value);
                 }
             }
         }
-        let b = &mut self.blocks[self.current];
-        let at = b.head;
-        b.head += take;
-        b.last_use = b.last_use.max(use_value);
-        Some((Staged::Ring, b.buf.buf, b.buf.addr + at, at))
+    }
+
+    /// The GPU completed the submissions up to `done`: idle blocks go back to the device.
+    fn completed(&mut self, g: &Gpu, done: u64) {
+        for k in self.ring.completed(done) {
+            if let Some(b) = self.blocks.get_mut(k).and_then(Option::take) {
+                g.destroy(b);
+            }
+        }
+        STAGING_BLOCKS.store(self.ring.blocks() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Gives a fill's own staging buffer back (its fill completed).
