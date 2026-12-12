@@ -399,6 +399,15 @@ impl Module {
         }
     }
 
+    /// Whether `v` is available in `block` without its own instruction there: a constant, a
+    /// global, a function, or an instruction of `block` itself.
+    pub fn defined_in(&self, block: usize, v: V) -> bool {
+        match v {
+            V::Inst(i) => self.blocks[block].body.contains(&i),
+            _ => true,
+        }
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1

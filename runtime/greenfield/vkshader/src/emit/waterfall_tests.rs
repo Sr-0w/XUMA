@@ -669,7 +669,30 @@ const REPEATED_TEXEL_READS: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// A raw buffer read in a loop's body, its descriptor loaded there too (as the console's
+/// compiler places a descriptor load next to its use): the body is a block of its own.
+const LOOPED_BUFFER_READ: &[u32] = &[
+    0xBE84_0300, // s_mov_b32 s4, s0
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xF408_0302, 0xFA00_0040, // s_load_dwordx4 s[12:15], s[4:5], 0x40 (the UAV)
+    0xBE94_0380, // s_mov_b32 s20, 0
+    0xF408_0202, 0xFA00_0000, // loop: s_load_dwordx4 s[8:11], s[4:5], 0 (the SRV)
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF420_0404, 0xFA00_0000, // s_buffer_load_dword s16, s[8:11], 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x8014_8114, // s_add_u32 s20, s20, 1
+    0xBF0A_8214, // s_cmp_lt_u32 s20, 2
+    0xBF85_FFF7, // s_cbranch_scc1 loop
+    0x7E02_0210, // v_mov_b32 v1, s16
+    0xE070_0000, 0x8003_0100, // buffer_store_dword v1, s[12:15], 0
+    0xBF81_0000, // s_endpgm
+];
+
 fn repeated_texel_reads(render_core: bool) -> (Vec<u8>, super::bitcode::census::Census) {
+    texel_reads(REPEATED_TEXEL_READS, render_core)
+}
+
+fn texel_reads(words: &[u32], render_core: bool) -> (Vec<u8>, super::bitcode::census::Census) {
     use super::shader::{DIRECT_DESC_HERE, MATTRACK_HERE, RENDER_CORE_HERE};
 
     struct Reset;
@@ -688,7 +711,7 @@ fn repeated_texel_reads(render_core: bool) -> (Vec<u8>, super::bitcode::census::
     let fingerprint = lower::with_vkback_host(super::translation_fingerprint);
     let census = super::bitcode::census::capture(|| {
         lower::with_vkback_host(|| {
-            let mut native = program(REPEATED_TEXEL_READS, false);
+            let mut native = program(words, false);
             native.stage = HwStage::Ps;
             native.io = StageIo::Ps {
                 inputs: Vec::new(),
@@ -736,6 +759,31 @@ fn two_texel_reads_of_one_descriptor_share_the_placed_lookup() {
     let (_, census) = repeated_texel_reads(true);
     assert_eq!(instruction_count(&census, "texture_read"), 2);
     assert_eq!(instruction_count(&census, "placed_probes"), super::shader::PLACED_PROBES);
+}
+
+/// A table's descriptor at a fixed place is looked up once, in the entry block, whatever block
+/// reads it: every block follows the entry, so every read of it (in sibling branches too, where
+/// none dominates another) shares that one lookup. Before translator 17 the lookup was made in
+/// the block of the read, and again in each block no earlier read dominated.
+#[test]
+fn a_fixed_table_descriptor_is_looked_up_in_the_entry_block() {
+    use super::shader::{DIRECT_DESC_HERE, MATTRACK_HERE, RENDER_CORE_HERE};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DIRECT_DESC_HERE.set(None);
+            MATTRACK_HERE.set(None);
+            RENDER_CORE_HERE.set(None);
+        }
+    }
+    DIRECT_DESC_HERE.set(Some(true));
+    MATTRACK_HERE.set(Some(0));
+    RENDER_CORE_HERE.set(Some(true));
+    let _reset = Reset;
+    let census = super::bitcode::census::capture(|| lower::with_vkback_host(|| lower_for_host(LOOPED_BUFFER_READ, true).dxil));
+    assert!(instruction_count(&census, "blocks") > 1, "the loop's body is a block of its own");
+    assert!(instruction_count(&census, "buffer_load") > 0);
+    assert_eq!(instruction_count(&census, "descriptor_reads_late"), 0);
 }
 
 /// Pass B item 4, the use bit: with direct descriptors a texel read marks the host index its

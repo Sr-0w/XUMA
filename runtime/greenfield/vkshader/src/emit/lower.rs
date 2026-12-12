@@ -9956,6 +9956,19 @@ impl<'a> Lower<'a> {
     }
 
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        // A table's descriptor at a fixed place: its slot, record and host index are the same for
+        // the whole invocation, made once in the entry block (`fixed_table_load`).
+        let saved = self.cur;
+        if super::shader::direct_desc() && self.fixed_table_load(load) {
+            self.cur = self.s.entry;
+        }
+        let r = self.heap_index_here(load, first, sampler);
+        self.cur = saved;
+        r
+    }
+
+    /// [`Self::heap_index`] in the current block.
+    fn heap_index_here(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
         let addr = self.heap_byte(load, first)?;
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
@@ -10063,6 +10076,48 @@ impl<'a> Lower<'a> {
         if !super::shader::direct_desc() {
             return Ok(None);
         }
+        let saved = self.cur;
+        if self.fixed_source(src) {
+            self.cur = self.s.entry;
+        }
+        let r = self.source_record_here(src);
+        self.cur = saved;
+        r
+    }
+
+    /// Whether `src` is a table's descriptor at a fixed place ([`Self::fixed_table_load`]).
+    fn fixed_source(&mut self, src: &Source) -> bool {
+        matches!(src, Source::Loaded { load, .. } if self.fixed_table_load(*load))
+    }
+
+    /// Whether the descriptor load at `load` reads a root table at a fixed offset from a base
+    /// the entry block has (a user word). Its slot, its record (C9.4: a command's records do not
+    /// change while it runs) and what they decode to are then the same wherever the program
+    /// reads it: they are made once, in the entry block, and value numbering gives every later
+    /// access the same values. Reading them there for an access a branch skips reads the heap
+    /// and the host's tables only, which are always mapped (no fault, no effect).
+    fn fixed_table_load(&mut self, load: Site) -> bool {
+        let Some(a) = self.scalar.get(&load).copied() else { return false };
+        if a.dynamic.is_some() || self.x.native.layout.get(a.param).map(|p| p.root) != Some(RootType::Table) {
+            return false;
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { base, soffset, .. } = &li.fields else { return false };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return false;
+        }
+        let Operand::Scalar { code, .. } = *base else { return false };
+        let Some(b) = li.read(Reg::S(code)) else { return false };
+        match self.vals.get(&b) {
+            Some(&Val::I32(x)) => self.s.m.defined_in(self.s.entry, x),
+            Some(_) => false,
+            // A root parameter not read yet: loaded in the entry block when it is.
+            None => self.params.contains_key(&b),
+        }
+    }
+
+    /// [`Self::source_record`] in the current block.
+    fn source_record_here(&mut self, src: &Source) -> Result<Option<(V, V, V)>, Why> {
         let Some(slot) = self.title_slot(src)? else {
             return Ok(None);
         };
@@ -10089,14 +10144,24 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let key = format!("{src:?}");
+        // A table's view at a fixed place is decoded once, in the entry block, which every
+        // block's code follows.
+        let fixed = self.fixed_source(src);
         if let Some(&(block, view)) = self.direct_views.get(&key)
-            && block == self.cur
+            && (block == self.cur || fixed && block == self.s.entry)
         {
             return Ok(Some(view));
         }
-        let view = self.decode_direct_view(src)?;
+        let saved = self.cur;
+        if fixed {
+            self.cur = self.s.entry;
+        }
+        let view = self.decode_direct_view(src);
+        let block = self.cur;
+        self.cur = saved;
+        let view = view?;
         if let Some(v) = view {
-            self.direct_views.insert(key, (self.cur, v));
+            self.direct_views.insert(key, (block, v));
         }
         Ok(view)
     }

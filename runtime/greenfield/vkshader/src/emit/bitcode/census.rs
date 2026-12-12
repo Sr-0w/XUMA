@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 27] = [
+pub const KINDS: [&str; 28] = [
     "total",
     "arith",
     "math_call",
@@ -37,6 +37,9 @@ pub const KINDS: [&str; 27] = [
     "loop_counter",
     "blocks",
     "placed_probes",
+    // Descriptor record and table reads and placed probes outside the entry block (made again
+    // where a descriptor is used).
+    "descriptor_reads_late",
 ];
 
 /// Instruction counts of one written module, by [`KINDS`].
@@ -191,6 +194,9 @@ impl Module {
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
                     Some(Tag::PlacedProbe) => c.counts[k("placed_probes")] += 1,
                     Some(Tag::DescriptorLoad) | None => {}
+                }
+                if b != 0 && matches!(self.tags.get(&i), Some(Tag::PlacedProbe | Tag::DescriptorLoad)) {
+                    c.counts[k("descriptor_reads_late")] += 1;
                 }
                 let _ = V::Inst(i);
             }
