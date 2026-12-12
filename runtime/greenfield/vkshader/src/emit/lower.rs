@@ -171,9 +171,29 @@ fn counted_in_threads(parts: &Parts) -> bool {
     cs.threads[0] > 1 && crate::spill::is_spilled(parts.native)
 }
 
+/// Tests only, with `XUMA_CONF_SEEN=<file>`: the name of every console instruction a test's
+/// program has when it is lowered, once each, appended to the file (the conformance suite's
+/// coverage counts what the hand-written tests lower too: docs/xuma/shader-conformance.md).
+#[cfg(test)]
+fn lowered_names(parts: &Parts) {
+    use std::io::Write as _;
+    static SEEN: std::sync::Mutex<Option<HashSet<&'static str>>> = std::sync::Mutex::new(None);
+    let Some(path) = std::env::var_os("XUMA_CONF_SEEN") else { return };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashSet::new);
+    let new: Vec<&'static str> = parts.p.blocks.iter().flat_map(|b| &b.insts).map(|i| i.name()).filter(|n| seen.insert(n)).collect();
+    if !new.is_empty()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{}", new.join("\n"));
+    }
+}
+
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    #[cfg(test)]
+    lowered_names(parts);
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
         let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
@@ -16210,8 +16230,8 @@ mod tests {
             0x8703_FF01,
             0x0000_00FF, // s_and_b32 s3, s1, 0xff
             0xBE82_0300, // s_mov_b32 s2, s0
-            0xF404_0001,
-            0xFA00_0000, // s_load_dwordx2 s[0:1], s[2:3], 0
+            0xF404_0401,
+            0xFA00_0000, // s_load_dwordx2 s[16:17], s[2:3], 0
             0xBE80_03FF | 18 << 16,
             records, // s_mov_b32 s18, records
             0xBE80_03FF | 19 << 16,

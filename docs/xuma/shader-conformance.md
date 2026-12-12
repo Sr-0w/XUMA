@@ -29,7 +29,7 @@ dwords from a raw buffer (`FA`, `FB` floats; `IA`, `IB` integers) and writes up 
 console's registers exactly):
 
 * root constants `ku` (the input set, 5) and `kf` (0.75, -1.5);
-* a table of ten views: two raw buffers, two 8x8 RGBA32F textures, a typed and a structured
+* a table of eleven views: two raw buffers, two 8x8 RGBA32F textures, a typed and a structured
   buffer, a cube, and the input buffer again as `R8G8B8A8_UINT`, `R8G8B8A8_UNORM` and `R16_FLOAT`;
 * a table of three samplers (point clamp, linear wrap, comparison) and two immediate samplers;
 * a table of five UAVs: two raw buffers, an RGBA32F and an R32_UINT texture, an RGBA16F buffer;

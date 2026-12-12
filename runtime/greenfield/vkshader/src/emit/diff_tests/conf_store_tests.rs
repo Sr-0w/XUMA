@@ -54,6 +54,25 @@ fn the_corpus_against_a_store() {
             }
         }
     }
+    // What the crate's other tests lowered (hand-written console programs), from a run of them
+    // with `XUMA_CONF_SEEN=<file>`: counted as covered too, apart.
+    let tests: std::collections::BTreeSet<String> =
+        std::env::var_os("XUMA_CONF_SEEN").and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default();
+    if !tests.is_empty() {
+        let either = |n: &str| corpus_ops.contains_key(n) || tests.contains(n);
+        let all: usize = store.values().map(|v| v.0).sum();
+        let both: usize = store.iter().filter(|(n, _)| either(n)).map(|(_, v)| v.0).sum();
+        eprintln!(
+            "with the hand-written tests ({} names): {} of the store's {} names, {:.2}% of its instructions",
+            tests.len(),
+            store.keys().filter(|n| either(n)).count(),
+            store.len(),
+            100.0 * both as f64 / all.max(1) as f64
+        );
+        for (n, v) in store.iter().filter(|(n, _)| !either(n)).filter(|(_, v)| v.0 >= 1000) {
+            eprintln!("in neither: {n} ({} instructions, {} containers)", v.0, v.1);
+        }
+    }
     let total: usize = store.values().map(|v| v.0).sum();
     let covered: usize = store.iter().filter(|(n, _)| corpus_ops.contains_key(*n)).map(|(_, v)| v.0).sum();
     let names = store.keys().filter(|n| corpus_ops.contains_key(*n)).count();
@@ -78,7 +97,8 @@ fn the_corpus_against_a_store() {
 /// `XUMA_CONF_TRANSLATIONS` (stage, container hash, then a hash of the translated DXIL and its
 /// size, or the refusal). Two such files, of two builds of the translator, compared line by line
 /// say which translations a change touched and by how much (`diff`, or the summary of
-/// `the_translations_of_two_builds_compared`). `XUMA_CONF_THREADS` (default 4) threads.
+/// `the_translations_of_two_builds_compared`). `XUMA_CONF_THREADS` (default 4) threads, two while
+/// the file `XUMA_CONF_LOCK` names exists.
 #[test]
 #[ignore = "a tool: reads the local shader store and translates all of it"]
 fn the_store_translated() {
@@ -101,8 +121,14 @@ fn the_store_translated() {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let lines = std::sync::Mutex::new(Vec::with_capacity(all.len()));
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
+        for t in 0..threads {
+            let (next, lines, all) = (&next, &lines, &all);
+            scope.spawn(move || loop {
+                // While the file `XUMA_CONF_LOCK` names exists (a game run on this machine) two
+                // threads go on, the others wait.
+                while t >= 2 && std::env::var_os("XUMA_CONF_LOCK").is_some_and(|l| std::path::Path::new(&l).exists()) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((stage, hash, bytes)) = all.get(i) else { break };
                 let r = std::panic::catch_unwind(|| crate::emit::lower::with_vkback_host(|| translate(bytes)));
